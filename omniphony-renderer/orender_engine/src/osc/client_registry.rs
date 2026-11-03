@@ -38,6 +38,13 @@ pub(crate) struct OscClientState {
 /// negative sentinel, i.e. one of the global heatmaps, not an idle speaker.
 const MAX_GAINTABLE_TARGETS: usize = 6;
 
+/// The most clients the engine serves at once. Every one is sent every state
+/// publication and every telemetry frame, so without a bound a flood of
+/// registrations (each a datagram, from any port) made every broadcast
+/// proportionally slower; far above the few a setup has (Studio, a player's
+/// overlay, a measurement client).
+pub(crate) const MAX_CLIENTS: usize = 64;
+
 pub(crate) struct OscClientRegistry {
     clients: Mutex<HashMap<Peer, OscClientState>>,
     timeout: Duration,
@@ -165,8 +172,19 @@ impl OscClientRegistry {
         self.publish_presence(&clients);
     }
 
-    pub(crate) fn register(&self, addr: &Peer) -> (bool, bool) {
+    /// Register `addr` (or refresh it): whether it is new, and whether it
+    /// takes the meters. `None` when the registry holds [`MAX_CLIENTS`] live
+    /// clients and `addr` is not one of them: it is not served. The clients
+    /// gone silent are let go first, as a broadcast would.
+    pub(crate) fn register(&self, addr: &Peer) -> Option<(bool, bool)> {
         let mut clients = self.clients.lock().unwrap();
+        if !clients.contains_key(addr) && clients.len() >= MAX_CLIENTS {
+            let now = Instant::now();
+            clients.retain(|peer, client| !self.expired(peer, client, now));
+            if clients.len() >= MAX_CLIENTS {
+                return None;
+            }
+        }
         let prev_state = clients.get(addr).cloned();
         let (metering_enabled, diag_enabled, gaintable_enabled, gaintable_targets) = prev_state
             .map(|e| {
@@ -189,7 +207,7 @@ impl OscClientRegistry {
             },
         );
         self.publish_presence(&clients);
-        (prev.is_none(), metering_enabled)
+        Some((prev.is_none(), metering_enabled))
     }
 
     pub(crate) fn heartbeat(&self, addr: &Peer) -> bool {
@@ -432,9 +450,35 @@ mod tests {
         // Registering reuses the permanent slot (so `is_new` is false — the live
         // bundle is sent regardless), promotes it to a live client (`last_seen`
         // set), and from then on its heartbeats are acked.
-        let (is_new, _) = reg.register(&addr);
+        let (is_new, _) = reg.register(&addr).unwrap();
         assert!(!is_new, "permanent seed already occupies the slot");
         assert!(reg.heartbeat(&addr), "registered client must be acked");
+    }
+
+    /// Past MAX_CLIENTS live clients a new one is not served; one already
+    /// registered still refreshes, and a client gone silent frees its place.
+    #[test]
+    fn the_registry_holds_at_most_max_clients() {
+        let reg = OscClientRegistry::new(Duration::from_secs(60));
+        let peer = |port: u16| Peer::Udp(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        for port in 0..MAX_CLIENTS as u16 {
+            assert!(reg.register(&peer(10_000 + port)).is_some());
+        }
+        assert!(reg.register(&peer(20_000)).is_none(), "one past the bound");
+        assert!(
+            reg.register(&peer(10_000)).is_some(),
+            "a known client refreshes"
+        );
+        assert_eq!(reg.lock_for_test().len(), MAX_CLIENTS);
+
+        let silent = OscClientRegistry::new(Duration::ZERO);
+        for port in 0..MAX_CLIENTS as u16 {
+            silent.register(&peer(10_000 + port));
+        }
+        assert!(
+            silent.register(&peer(20_000)).is_some(),
+            "timed-out clients make room"
+        );
     }
 
     /// A stream client's liveness is its connection (#680): it outlives the

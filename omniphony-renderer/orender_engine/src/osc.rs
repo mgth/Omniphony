@@ -858,19 +858,27 @@ impl OscSender {
                                     if msg.addr == osc_contract::REGISTER =>
                                 {
                                     let client = resolve_register_addr(src, &msg.args);
-                                    let (is_new, metering_enabled) = clients.register(&client);
-                                    if is_new {
-                                        log::info!("OSC client registered: {}", client);
+                                    match clients.register(&client) {
+                                        Some((is_new, metering_enabled)) => {
+                                            if is_new {
+                                                log::info!("OSC client registered: {}", client);
+                                            }
+                                            // A new/reconnected client needs a complete object snapshot.
+                                            force_full_next.store(true, Ordering::Relaxed);
+                                            // Send the current state bundle, including layout and speakers.
+                                            if let Some(ref ctrl) = control {
+                                                send_live_state_to(ctrl, host_handler.as_ref(), &socket, &clients, &client);
+                                            }
+                                            send_buffered_logs_to_client(&socket, &client, 0);
+                                            send_metering_state(&socket, &client, metering_enabled);
+                                            measurement::send_noise_to(&socket, &client, last_noise);
+                                        }
+                                        // The registry is full: not served.
+                                        None => log::debug!(
+                                            "OSC client {client} not registered: {} clients already",
+                                            client_registry::MAX_CLIENTS
+                                        ),
                                     }
-                                    // A new/reconnected client needs a complete object snapshot.
-                                    force_full_next.store(true, Ordering::Relaxed);
-                                    // Send the current state bundle, including layout and speakers.
-                                    if let Some(ref ctrl) = control {
-                                        send_live_state_to(ctrl, host_handler.as_ref(), &socket, &clients, &client);
-                                    }
-                                    send_buffered_logs_to_client(&socket, &client, 0);
-                                    send_metering_state(&socket, &client, metering_enabled);
-                                    measurement::send_noise_to(&socket, &client, last_noise);
                                 }
                                 Ok((_, OscPacket::Message(msg)))
                                     if msg.addr == osc_contract::HEARTBEAT =>

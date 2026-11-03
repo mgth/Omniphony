@@ -1975,8 +1975,14 @@ fn debug_speaker_gaintable_subscribe(d: &mut Dispatch) -> ControlOutcome {
     };
     let client = &resolve_register_addr(src, &[]);
     // Ensure the client exists in the registry (refreshes liveness) so the
-    // subscribe flag sticks and the 5 s heartbeat keeps it alive.
-    clients.register(client);
+    // subscribe flag sticks and the 5 s heartbeat keeps it alive. A client
+    // the full registry does not take is not served a table either.
+    if clients.register(client).is_none() {
+        return ControlOutcome::NotAllowed(format!(
+            "{} clients already: not served",
+            super::client_registry::MAX_CLIENTS
+        ));
+    }
     clients.set_gaintable(client, true);
     // Additive: a client showing several heatmaps subscribes once per
     // target, and each must keep receiving pushes.
@@ -2108,7 +2114,10 @@ fn realtime_master_gain(d: &mut Dispatch) -> ControlOutcome {
     }
     // Same setter as `/control/gain`: one validation, one field.
     let Some(value) = runtime_control::osc::set_master_gain(control, value) else {
-        return ControlOutcome::invalid("the gain must be finite and non-negative");
+        return ControlOutcome::invalid(format!(
+            "the gain must be finite, non-negative and at most {}",
+            runtime_control::osc::MAX_LINEAR_GAIN
+        ));
     };
     realtime_seq.master_gain = Some(seq);
     // The realtime echo below is for the sender's own sequencing; the
@@ -2123,6 +2132,11 @@ fn realtime_master_gain(d: &mut Dispatch) -> ControlOutcome {
     }
     ControlOutcome::Handled
 }
+
+/// Speaker indices a realtime gain may name: far past any layout (the engine
+/// is tested to 128 speakers), a bound on the per-speaker entries a client
+/// can make.
+const MAX_SPEAKER_INDEX: usize = 4096;
 
 fn realtime_speaker_gain(d: &mut Dispatch) -> ControlOutcome {
     let msg = d.msg;
@@ -2159,9 +2173,16 @@ fn realtime_speaker_gain(d: &mut Dispatch) -> ControlOutcome {
     {
         return ControlOutcome::Handled;
     }
-    if !value.is_finite() || value < 0.0 {
+    if !value.is_finite() || !(0.0..=runtime_control::osc::MAX_LINEAR_GAIN).contains(&value) {
         log::warn!("OSC speaker gain: rejected value {value}");
-        return ControlOutcome::invalid("the gain must be finite and non-negative");
+        return ControlOutcome::invalid(format!(
+            "the gain must be finite, non-negative and at most {}",
+            runtime_control::osc::MAX_LINEAR_GAIN
+        ));
+    }
+    // Each index makes an entry: one past any layout is refused, not stored.
+    if idx >= MAX_SPEAKER_INDEX {
+        return ControlOutcome::invalid(format!("speaker index {idx} out of range"));
     }
     realtime_seq.speaker_gain.insert(idx, seq);
     control.live.write().speakers.entry(idx).or_default().gain = value;

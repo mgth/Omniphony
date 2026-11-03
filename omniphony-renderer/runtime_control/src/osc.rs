@@ -151,6 +151,12 @@ impl ControlEffects {
     }
 }
 
+/// The highest linear gain a client may set on the master or a speaker:
+/// +12 dB, the bound the headphone ears already had (Studio's sliders stop at
+/// 2, +6 dB). Without it a client could drive every output as hard as a
+/// float carries, into the speakers and the listener's ears.
+pub const MAX_LINEAR_GAIN: f32 = 4.0;
+
 /// Validate and apply a master gain (linear) from any control address.
 ///
 /// `/control/gain` and `/control/realtime/master_gain` used to write the field
@@ -158,9 +164,10 @@ impl ControlEffects {
 /// negative gain went straight to the audio thread (and on to the config as a
 /// NaN dB value). Both now land here. Returns the applied gain, or `None` when
 /// the value is rejected (non-finite or negative: a negative linear gain is a
-/// polarity flip, never what a gain control means).
+/// polarity flip, never what a gain control means; or above
+/// [`MAX_LINEAR_GAIN`]).
 pub fn set_master_gain(control: &renderer::live_params::RendererControl, gain: f32) -> Option<f32> {
-    if !gain.is_finite() || gain < 0.0 {
+    if !gain.is_finite() || !(0.0..=MAX_LINEAR_GAIN).contains(&gain) {
         log::warn!("OSC master gain: rejected value {gain}");
         return None;
     }
@@ -917,6 +924,33 @@ pub fn source_bounds_args(bounds: &renderer::live_params::SourceBounds) -> Vec<O
 }
 
 /// Gain-table chunking at both sizes (#680, step 3).
+#[cfg(test)]
+mod master_gain_tests {
+    use super::*;
+
+    /// A master gain is taken up to +12 dB, and refused past it, negative or
+    /// not a number; a refused value leaves the gain as it was.
+    #[test]
+    fn the_master_gain_is_bounded() {
+        let control = crate::test_support::fixture_control();
+        assert_eq!(set_master_gain(&control, 0.5), Some(0.5));
+        assert_eq!(
+            set_master_gain(&control, MAX_LINEAR_GAIN),
+            Some(MAX_LINEAR_GAIN)
+        );
+        for refused in [
+            MAX_LINEAR_GAIN + 0.01,
+            1000.0,
+            -0.1,
+            f32::NAN,
+            f32::INFINITY,
+        ] {
+            assert_eq!(set_master_gain(&control, refused), None, "{refused}");
+        }
+        assert_eq!(control.live.read().master_gain, MAX_LINEAR_GAIN);
+    }
+}
+
 #[cfg(test)]
 mod gaintable_chunk_tests {
     use super::*;
