@@ -293,7 +293,11 @@ The Studio deb and the AUR `orender` package install the engine as a systemd
 user service, `omniphony-renderer`. It runs
 `/usr/bin/orender` on its own: it renders what arrives on its input pipe
 (`/tmp/orender.pipe`) and answers Studio on OSC port 9000 without Studio
-having to start it. The packages install it but do not turn it on. To run it
+having to start it. The engine makes that pipe for its own user only (mode
+0600), and refuses one another account made at that path; a player running
+under another account needs the pipe made beforehand with the access it
+wants (`mkfifo -m 0620 /tmp/orender.pipe`, then `chgrp`), which is used as
+it is. The packages install it but do not turn it on. To run it
 at every login, starting now:
 
 ```bash

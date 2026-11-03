@@ -342,8 +342,9 @@ mod platform {
     pub fn open_pipe(path: &Path, drain_on_open: bool) -> std::io::Result<Box<dyn ByteSource>> {
         let c = CString::new(path.as_os_str().as_bytes())?;
         if !path.exists() {
+            // For this user alone (`sys::input::create_fifo` says why).
             // SAFETY: valid NUL-terminated path.
-            if unsafe { libc::mkfifo(c.as_ptr(), 0o666) } != 0 {
+            if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
                 return Err(std::io::Error::last_os_error());
             }
         }
@@ -352,6 +353,19 @@ mod platform {
         let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
+        }
+        // Judged on what was opened, before anything is read: a FIFO another
+        // account made at this path is refused.
+        let source = FdSource(fd);
+        {
+            use std::os::fd::FromRawFd;
+            // SAFETY: `fd` is open and owned by `source`; the `File` is
+            // forgotten, not dropped, so it is closed once, by `source`.
+            let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+            let meta = file.metadata()?;
+            sys::input::check_input_fifo(&meta, path).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{e:#}"))
+            })?;
         }
         if drain_on_open {
             let drained = drain(fd);
@@ -362,7 +376,7 @@ mod platform {
                 );
             }
         }
-        Ok(Box::new(FdSource(fd)))
+        Ok(Box::new(source))
     }
 
     /// The source, and whether a read of it can be waited out (always here:

@@ -33,17 +33,20 @@ fn is_fifo<P: AsRef<Path>>(path: P) -> Result<bool> {
     Ok((metadata.mode() & 0o170000) == 0o010000)
 }
 
-/// Create a FIFO (named pipe) on Unix systems
+/// Create a FIFO (named pipe) on Unix systems, for this user alone (0600):
+/// at a fixed path in `/tmp`, a FIFO every account may open let any of them
+/// feed this renderer's decoders, or read what the player writes to it. A
+/// renderer fed by another account (a system service, a desktop player) is
+/// given a FIFO made beforehand with the permissions wanted
+/// (`mkfifo -m 0620 …`), which is used as it is.
 #[cfg(unix)]
-fn create_fifo<P: AsRef<Path>>(path: P) -> Result<()> {
+pub(crate) fn create_fifo<P: AsRef<Path>>(path: P) -> Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
     let path_cstr = CString::new(path.as_ref().as_os_str().as_bytes())?;
 
-    // The decoder may run as a system service while mpv runs as the desktop
-    // user, so the FIFO must stay writable across users.
-    let result = unsafe { libc::mkfifo(path_cstr.as_ptr(), 0o666) };
+    let result = unsafe { libc::mkfifo(path_cstr.as_ptr(), 0o600) };
 
     if result != 0 {
         return Err(anyhow::anyhow!(
@@ -55,41 +58,26 @@ fn create_fifo<P: AsRef<Path>>(path: P) -> Result<()> {
     Ok(())
 }
 
+/// Refuse an input FIFO another user made, judged on the file actually
+/// opened (`meta`, from the open descriptor: a path swapped in between is
+/// not what is judged). The default input sits at a fixed path in `/tmp`,
+/// so another account can make it first: whoever owns that FIFO can read
+/// what the player writes to it, and feed the decoders. A FIFO of this user
+/// or of root is used with the permissions it has; anything but a FIFO is
+/// not this check's.
 #[cfg(unix)]
-fn ensure_fifo_permissions<P: AsRef<Path>>(path: P) -> Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let path_ref = path.as_ref();
-    if !is_fifo(path_ref)? {
+pub fn check_input_fifo(meta: &std::fs::Metadata, path: &Path) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    if !meta.file_type().is_fifo() {
         return Ok(());
     }
-
-    let metadata = std::fs::metadata(path_ref)?;
-    if metadata.mode() & 0o222 == 0o222 {
-        return Ok(());
+    if let Some(reason) = crate::trust::foreign_owner(meta) {
+        anyhow::bail!(
+            "input pipe {} is {reason}: another account made it, and could read or \
+             feed this renderer's input. Remove it, or choose another input path",
+            path.display()
+        );
     }
-
-    let path_cstr = CString::new(path_ref.as_os_str().as_bytes())?;
-    let result = unsafe { libc::chmod(path_cstr.as_ptr(), 0o666) };
-
-    if result != 0 {
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::PermissionDenied {
-            log::warn!(
-                "Could not chmod FIFO {} to 0666 ({}); keeping existing permissions",
-                path_ref.display(),
-                err
-            );
-            return Ok(());
-        }
-        return Err(anyhow::anyhow!(
-            "Failed to chmod FIFO {}: {}",
-            path_ref.display(),
-            err
-        ));
-    }
-
     Ok(())
 }
 
@@ -146,15 +134,28 @@ fn create_named_pipe_server(pipe_name: &str) -> Result<isize> {
     Ok(handle.0)
 }
 
+/// The input pipe's security descriptor, in SDDL: a protected DACL giving
+/// SYSTEM, the administrators and the engine's own account (the owner)
+/// full access, and nobody else anything — except, for the service, the
+/// interactive users read and write: the player writing to the service's
+/// input runs on the desktop, under another account. Remote clients are
+/// refused separately (`PIPE_REJECT_REMOTE_CLIENTS`).
+#[cfg(any(windows, test))]
+fn pipe_sddl(service: bool) -> &'static str {
+    if service {
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)"
+    } else {
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)"
+    }
+}
+
 /// One inbound, overlapped instance of the named pipe `wide_name` (UTF-16,
 /// NUL-terminated), not connected yet.
 #[cfg(windows)]
 fn create_pipe_instance(wide_name: &[u16]) -> Result<windows::Win32::Foundation::HANDLE> {
     use windows::Win32::Foundation::{BOOL, INVALID_HANDLE_VALUE};
-    use windows::Win32::Security::{
-        InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-        SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
-    };
+    use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
     use windows::Win32::System::Pipes::{CreateNamedPipeW, NAMED_PIPE_MODE};
     use windows::core::PCWSTR;
@@ -164,30 +165,43 @@ fn create_pipe_instance(wide_name: &[u16]) -> Result<windows::Win32::Foundation:
     const FILE_FLAG_OVERLAPPED_U32: u32 = 0x40000000;
     const PIPE_TYPE_BYTE_U32: u32 = 0x00000000;
     const PIPE_WAIT_U32: u32 = 0x00000000;
+    // A client on another machine (the pipe is reachable over SMB) is
+    // refused by the kernel, whatever the DACL says.
+    const PIPE_REJECT_REMOTE_CLIENTS_U32: u32 = 0x00000008;
     const PIPE_UNLIMITED_INSTANCES: u32 = 255;
 
-    // Build a null-DACL security descriptor so that any user (including
-    // interactive users in Session 1) can connect and write to the pipe,
-    // even when orender runs as a Windows service in Session 0 (under its
-    // own virtual account).  A null DACL grants full access to everyone;
-    // without this the default DACL inherited from the service's token
-    // blocks unprivileged callers such as mpv running on the desktop.
-    let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
-    let psd = PSECURITY_DESCRIPTOR(&mut sd as *mut SECURITY_DESCRIPTOR as *mut _);
+    // Who may open the pipe (`pipe_sddl`): never everyone, as the NULL DACL
+    // it had did — any account, and any machine through SMB, could feed the
+    // decoders this engine runs.
+    let sddl: Vec<u16> = pipe_sddl(crate::windows::running_as_service())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut psd = PSECURITY_DESCRIPTOR::default();
     unsafe {
-        InitializeSecurityDescriptor(psd, 1) // 1 = SECURITY_DESCRIPTOR_REVISION
-            .map_err(|e| anyhow::anyhow!("InitializeSecurityDescriptor: {e}"))?;
-        SetSecurityDescriptorDacl(
-            psd,
-            BOOL(1), // bDaclPresent = TRUE
-            None,    // pDacl = NULL → null DACL, grants access to everyone
-            BOOL(0), // bDaclDefaulted = FALSE
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            1, // SDDL_REVISION_1
+            &mut psd,
+            None,
         )
-        .map_err(|e| anyhow::anyhow!("SetSecurityDescriptorDacl: {e}"))?;
+        .map_err(|e| {
+            anyhow::anyhow!("ConvertStringSecurityDescriptorToSecurityDescriptorW: {e}")
+        })?;
     }
+    // The descriptor is the system's (LocalAlloc), freed once the pipe has it.
+    struct LocalDescriptor(PSECURITY_DESCRIPTOR);
+    impl Drop for LocalDescriptor {
+        fn drop(&mut self) {
+            unsafe {
+                windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(self.0.0));
+            }
+        }
+    }
+    let descriptor = LocalDescriptor(psd);
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: psd.0,
+        lpSecurityDescriptor: descriptor.0.0,
         bInheritHandle: BOOL(0),
     };
 
@@ -195,7 +209,7 @@ fn create_pipe_instance(wide_name: &[u16]) -> Result<windows::Win32::Foundation:
         CreateNamedPipeW(
             PCWSTR(wide_name.as_ptr()),
             FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_INBOUND_U32 | FILE_FLAG_OVERLAPPED_U32),
-            NAMED_PIPE_MODE(PIPE_TYPE_BYTE_U32 | PIPE_WAIT_U32),
+            NAMED_PIPE_MODE(PIPE_TYPE_BYTE_U32 | PIPE_WAIT_U32 | PIPE_REJECT_REMOTE_CLIENTS_U32),
             PIPE_UNLIMITED_INSTANCES,
             65536,
             65536,
@@ -746,14 +760,11 @@ impl InputReader {
                     // Path doesn't exist — create it as a FIFO and retry once.
                     log::info!("Creating named pipe: {}", path_str);
                     create_fifo(&input_path)?;
-                    ensure_fifo_permissions(&input_path)?;
                     log::info!("Named pipe created successfully: {}", path_str);
                     open_nonblock(&path_cstr).map_err(anyhow::Error::from)?
                 }
                 Err(e) => return Err(e.into()),
             };
-
-            ensure_fifo_permissions(&input_path)?;
 
             // Clear O_NONBLOCK now that open() has returned.
             let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
@@ -762,6 +773,8 @@ impl InputReader {
             }
 
             let file = unsafe { File::from_raw_fd(raw_fd) };
+            // Judged on what was opened, before anything is read from it.
+            check_input_fifo(&file.metadata()?, input_path.as_ref())?;
 
             let is_named_pipe = is_fifo(&input_path)?;
 
@@ -1162,5 +1175,77 @@ impl Drop for InputReader {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pipe is never open to everyone, and only the service's lets the
+    /// desktop's player in.
+    #[test]
+    fn the_windows_pipe_is_not_open_to_everyone() {
+        for service in [false, true] {
+            let sddl = pipe_sddl(service);
+            assert!(sddl.starts_with("D:P"), "a protected DACL: {sddl}");
+            assert!(!sddl.contains(";;;WD)"), "Everyone: {sddl}");
+            assert!(!sddl.contains(";;;AU)"), "Authenticated Users: {sddl}");
+            assert!(!sddl.contains(";;;NU)"), "network logons: {sddl}");
+            assert!(
+                sddl.contains("(A;;GA;;;OW)"),
+                "the engine's own account: {sddl}"
+            );
+            assert_eq!(
+                sddl.contains(";;;IU)"),
+                service,
+                "interactive users: {sddl}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("sys-input-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A FIFO the engine makes is this user's alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_created_fifo_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("mode");
+        let fifo = dir.join("in.pipe");
+        create_fifo(&fifo).unwrap();
+        let meta = std::fs::metadata(&fifo).unwrap();
+        assert_eq!(
+            meta.permissions().mode() & 0o077,
+            0,
+            "{:o}",
+            meta.permissions().mode()
+        );
+        check_input_fifo(&meta, &fifo).expect("this user's own FIFO");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A FIFO another account made at the input path is refused. Making one
+    /// for another account takes root: elsewhere the case is skipped.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_another_account_made_is_refused() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let dir = scratch("foreign");
+        let fifo = dir.join("in.pipe");
+        create_fifo(&fifo).unwrap();
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::chown(c.as_ptr(), 65534, 65534) }, 0);
+        let meta = std::fs::metadata(&fifo).unwrap();
+        let err = check_input_fifo(&meta, &fifo).expect_err("a foreign FIFO was taken");
+        assert!(format!("{err:#}").contains("another account"), "{err:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

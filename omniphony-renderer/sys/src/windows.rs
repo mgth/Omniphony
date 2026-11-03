@@ -58,6 +58,12 @@ use windows_service::{
 /// `service_set_running` / `service_set_stopping` read from here.
 static STATUS_HANDLE: OnceLock<ServiceStatusHandle> = OnceLock::new();
 
+/// Whether this process runs as the Windows service (the SCM started it and
+/// its service main is running).
+pub fn running_as_service() -> bool {
+    STATUS_HANDLE.get().is_some()
+}
+
 const SERVICE_NAME: &str = "omniphony-renderer";
 
 // ─── SCM entry point ──────────────────────────────────────────────────────────
