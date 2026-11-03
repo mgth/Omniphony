@@ -115,6 +115,7 @@ impl LoadedBridge {
 /// cache: each library keeps its root module in its header, so opening one
 /// file twice still yields one module, and two files yield two.
 pub fn load_bridge_library(path: &Path) -> Result<BridgeLibRef> {
+    ensure_trusted_library(path)?;
     let header = lib_header_from_path(path)
         .with_context(|| format!("Failed to load bridge plugin from {}", path.display()))?;
     check_bridge_api_version(path, header)?;
@@ -295,8 +296,8 @@ pub struct BridgeRequest {
 ///    every path is a strict instruction. It must name an existing file and
 ///    is never replaced by a discovered one; a path that does not is a
 ///    failure, reported while the others load. Only when none resolves is it
-///    an error. A **relative** path is tried against the working directory,
-///    then the host executable's directory. The one exception is the combined
+///    an error. A **relative** path is tried against the host executable's
+///    directory, never the working directory. The one exception is the combined
 ///    harletty library of `bridge_api` 0.5, replaced by its family libraries
 ///    ([`family_libraries_beside`]).
 /// 2. Nothing asked for: auto-discovery ([`discover_bridges`]), every bridge
@@ -630,6 +631,7 @@ impl LoadedBridges {
 /// The version and layout check a bridge passes before it loads, read from
 /// its header alone: what makes a discovered candidate usable.
 fn check_bridge_header(path: &Path) -> Result<()> {
+    ensure_trusted_library(path)?;
     let header = lib_header_from_path(path)
         .with_context(|| format!("Failed to load bridge plugin from {}", path.display()))?;
     check_bridge_api_version(path, header)?;
@@ -638,13 +640,28 @@ fn check_bridge_header(path: &Path) -> Result<()> {
         .with_context(|| format!("Failed to load bridge plugin from {}", path.display()))
 }
 
+/// Refuse, before it is opened, a library another account could have put
+/// there (`sys::trust::untrusted_library_reason`): opening a library runs its
+/// code, before any of the checks below.
+fn ensure_trusted_library(path: &Path) -> Result<()> {
+    match sys::trust::untrusted_library_reason(path) {
+        Ok(None) => Ok(()),
+        Ok(Some(reason)) => bail!("refusing to load bridge {}: {reason}", path.display()),
+        Err(e) => {
+            Err(e).with_context(|| format!("Failed to load bridge plugin from {}", path.display()))
+        }
+    }
+}
+
 /// Resolve a *requested* bridge path (CLI `--bridge-path`, FFI param, or
 /// `render.bridge_path`). An absolute path is taken verbatim. A **relative**
-/// path is resolved deterministically and CWD-independently: tried against the
-/// process working dir first (back-compat) then the host executable's directory,
-/// so a bare filename like `harletty_bridge.dll` dropped next to `mpv.exe` /
-/// `orender` is found no matter which folder the host was launched from. Returns
-/// the first candidate that is an existing file, else `None`.
+/// path is resolved against the host executable's directory only, so a bare
+/// filename like `harletty_bridge.dll` dropped next to `mpv.exe` / `orender`
+/// is found no matter which folder the host was launched from. Never against
+/// the working directory: a player opened by double-clicking a film starts
+/// in the film's folder, where whoever supplied the film could have put a
+/// library of the same name. Returns the candidate when it is an existing
+/// file, else `None`.
 fn resolve_requested(path: &Path) -> Option<PathBuf> {
     if path.is_absolute() {
         return path.is_file().then(|| path.to_path_buf());
@@ -655,13 +672,11 @@ fn resolve_requested(path: &Path) -> Option<PathBuf> {
         .find(|cand| cand.is_file())
 }
 
-/// Base directories a *relative* requested bridge path is resolved against, in
-/// priority order: the process CWD, then the host executable's directory.
+/// Base directories a *relative* requested bridge path is resolved against:
+/// the host executable's directory, and never the working directory (see
+/// [`resolve_requested`]).
 fn requested_search_bases() -> Vec<PathBuf> {
     let mut bases = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        bases.push(cwd);
-    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             bases.push(dir.to_path_buf());
@@ -1088,6 +1103,38 @@ mod tests {
         let got = resolve_bridge(Some(Path::new(&name)), None);
         fs::remove_file(&full).ok();
         assert_eq!(got.unwrap(), full);
+    }
+
+    // ...and never against the working directory: a player opened from a
+    // film's folder must not load a library of the requested name planted
+    // there.
+    #[test]
+    fn relative_never_resolves_in_the_working_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let name = format!("orender_{}_cwdtest_bridge.so", std::process::id());
+        let planted = cwd.join(&name);
+        fs::write(&planted, b"x").unwrap();
+        let got = resolve_bridge(Some(Path::new(&name)), None);
+        fs::remove_file(&planted).ok();
+        assert!(got.is_err(), "resolved in the working directory: {got:?}");
+    }
+
+    /// A library any user could have written is refused before it is opened
+    /// (opening runs its code).
+    #[cfg(unix)]
+    #[test]
+    fn a_world_writable_bridge_is_refused_before_it_is_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dir_with_bridge("worldwritable", "planted_bridge.so");
+        let lib = dir.join("planted_bridge.so");
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o666)).unwrap();
+        let err = load_bridge_library(&lib)
+            .err()
+            .expect("a world-writable library loaded");
+        let err = format!("{err:#}");
+        assert!(err.contains("refusing to load bridge"), "{err}");
+        assert!(err.contains("every user"), "{err}");
+        fs::remove_dir_all(&dir).ok();
     }
 
     // A scratch directory holding one bridge-looking file.

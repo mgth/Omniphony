@@ -109,6 +109,21 @@ the combined library of `bridge_api` 0.5, stands for the `harletty_*_bridge`
 family libraries in the same folder (auto-discovery when there are none), and
 the next Save writes them instead.
 
+A relative path in 1 or 2 is resolved against the host executable's folder,
+never the working directory: a player opened by double-clicking a film starts
+in the film's folder, where whoever supplied the film could have put a library
+of the requested name.
+
+Opening a library runs its code (constructors, `DllMain`) before any check of
+what it is, so some are refused before they are opened, wherever they come
+from (named or discovered), and reported like a bridge that does not load:
+- on Windows, one reached over the network (`\\server\share\…`, a mapped
+  network drive): it would run another machine's code, and hand that machine
+  the user's NTLM credentials;
+- on Unix, one another user could have written: owned by neither root nor the
+  user running the engine, writable by every user, or in a folder every user
+  may write without the sticky bit.
+
 When nothing is named and nothing is found, `orender` still starts, without a
 decoder: PCM and channel input work, and the published
 `/omniphony/state/render/bridge_error` contains `no decoder bridge found`,
