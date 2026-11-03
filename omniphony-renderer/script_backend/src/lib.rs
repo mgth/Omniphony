@@ -102,14 +102,15 @@
 //! budget so a runaway script fails the build instead of hanging it.
 
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow, bail};
 use mlua::{
-    Function, HookTriggers, Lua, LuaOptions, MetaMethod, StdLib, Table, UserData, UserDataMethods,
-    Value, VmState,
+    ChunkMode, Function, HookTriggers, Lua, LuaOptions, MetaMethod, StdLib, Table, UserData,
+    UserDataMethods, Value, VmState,
 };
 
 use renderer::backend_params::{ParamSpec, ParamValue};
@@ -351,9 +352,7 @@ impl ScriptVm {
         // `normalize_energy`) before executing the chunk so top-level code may use
         // them too.
         register_engine_api(&lua, panner, room.clone()).map_err(lua_err)?;
-        lua.load(source)
-            .exec()
-            .map_err(|e| anyhow!("failed to load script: {e}"))?;
+        exec_script(&lua, source).map_err(|e| anyhow!("failed to load script: {e}"))?;
         let globals = lua.globals();
 
         let speakers_tbl = speakers_table(&lua, speakers).map_err(lua_err)?;
@@ -430,12 +429,37 @@ impl ScriptVm {
     }
 }
 
+/// Globals of Lua's base library a script must not reach. mlua always opens
+/// the base library, whatever `StdLib` asks for:
+/// - `load` takes precompiled chunks, and Lua 5.4 does not verify bytecode: a
+///   crafted binary chunk corrupts the VM's memory, the known way out of any
+///   Lua sandbox, and the script text reaches the engine over OSC
+///   (`backend/file/put`);
+/// - `loadfile` and `dofile` read any file the engine can read, and hand
+///   back its first line in their error message;
+/// - `collectgarbage` steers the collector the memory limit relies on.
+const REMOVED_BASE_GLOBALS: &[&str] = &["load", "loadfile", "dofile", "collectgarbage"];
+
+/// A VM with only the pure libraries a gain function needs (math, table,
+/// string), the base library stripped of [`REMOVED_BASE_GLOBALS`] and of
+/// `string.dump` (the bytecode producer), a memory limit and an instruction
+/// budget.
 fn sandboxed_lua() -> Result<Lua> {
     let lua = Lua::new_with(
         StdLib::MATH | StdLib::TABLE | StdLib::STRING,
         LuaOptions::default(),
     )
     .map_err(|e| anyhow!("failed to create Lua VM: {e}"))?;
+    let strip = || -> mlua::Result<()> {
+        let globals = lua.globals();
+        for name in REMOVED_BASE_GLOBALS {
+            globals.raw_set(*name, Value::Nil)?;
+        }
+        // Also every string's `__index`, so `("").dump` goes with it.
+        let string: Table = globals.raw_get("string")?;
+        string.raw_set("dump", Value::Nil)
+    };
+    strip().map_err(|e| anyhow!("failed to sandbox the Lua VM: {e}"))?;
     let _ = lua.set_memory_limit(MEMORY_LIMIT_BYTES);
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
@@ -459,6 +483,41 @@ fn sandboxed_lua() -> Result<Lua> {
 
 fn reset_instructions() {
     INSTRUCTIONS.with(|c| c.set(0));
+}
+
+/// Largest script file read, far above any hand-written gain function (the
+/// backend file store caps its own files at 60 KB).
+const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
+
+/// Read a script file: a regular file of at most [`MAX_SCRIPT_BYTES`]. The
+/// path is a backend parameter a client sets, and `read_to_string` on a
+/// character device (`/dev/zero`) or a FIFO never returns.
+fn read_script(path: &Path) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Read};
+    let file = std::fs::File::open(path)?;
+    // Asked of the open file, not the path: what is read is what was checked.
+    if !file.metadata()?.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut source = String::new();
+    file.take(MAX_SCRIPT_BYTES + 1)
+        .read_to_string(&mut source)?;
+    if source.len() as u64 > MAX_SCRIPT_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("larger than {MAX_SCRIPT_BYTES} bytes"),
+        ));
+    }
+    Ok(source)
+}
+
+/// Run a script's top-level chunk, as text only: a precompiled (binary) chunk
+/// is refused whatever it holds, for the reason given at
+/// [`REMOVED_BASE_GLOBALS`]. The budget starts afresh for it, like every
+/// other call into the script.
+fn exec_script(lua: &Lua, source: impl AsRef<[u8]>) -> mlua::Result<()> {
+    reset_instructions();
+    lua.load(source.as_ref()).set_mode(ChunkMode::Text).exec()
 }
 
 /// A VBAP panner exposed to Lua. Callable as `v(pos [, spread])` and via
@@ -746,7 +805,7 @@ impl PluginFactory for ScriptFactory {
         // those controls too.
         if let Some(path) = params.get(PATH_KEY).and_then(ParamValue::as_str) {
             if !path.trim().is_empty() {
-                if let Ok(source) = std::fs::read_to_string(path) {
+                if let Ok(source) = read_script(Path::new(path)) {
                     schema.extend(script_declared_params(&source));
                 }
             }
@@ -801,7 +860,7 @@ impl BackendFactory for ScriptFactory {
         // message (surfaced via the recompute error banner), rather than `None`
         // (which would silently keep the previous backend).
         let load = (!path.is_empty())
-            .then(|| std::fs::read_to_string(&path))
+            .then(|| read_script(Path::new(&path)))
             .transpose();
 
         let (source, params) = match load {
@@ -850,7 +909,7 @@ impl BackendFactory for ScriptFactory {
 fn script_declared_params(source: &str) -> Vec<ParamSpec> {
     fn try_read(source: &str) -> Result<Vec<ParamSpec>> {
         let lua = sandboxed_lua()?;
-        lua.load(source).exec().map_err(lua_err)?;
+        exec_script(&lua, source).map_err(lua_err)?;
         let params_fn = match lua.globals().get::<Value>("params").map_err(lua_err)? {
             Value::Function(f) => f,
             _ => return Ok(Vec::new()),
@@ -1167,6 +1226,12 @@ mod tests {
             ("io.write('x')", "'io'"),
             ("require('os')", "'require'"),
             ("debug.getinfo(1)", "'debug'"),
+            ("load('return 1')", "'load'"),
+            ("loadfile('/etc/hostname')", "'loadfile'"),
+            ("dofile('/etc/hostname')", "'dofile'"),
+            ("collectgarbage('stop')", "'collectgarbage'"),
+            ("string.dump(function() end)", "'dump'"),
+            ("(''):dump()", "'dump'"),
         ] {
             let err = construction_error(&well_shaped(call));
             assert!(
@@ -1174,6 +1239,43 @@ mod tests {
                 "`{call}` must fail on the missing global {global}, not on something else: {err}"
             );
         }
+    }
+
+    /// A precompiled chunk never runs, as a script nor through anything the
+    /// script can still call: Lua 5.4 does not verify bytecode.
+    #[test]
+    fn sandbox_refuses_binary_chunks() {
+        let unsandboxed = Lua::new();
+        let bytecode = unsandboxed
+            .load(well_shaped(""))
+            .into_function()
+            .expect("the control script compiles")
+            .dump(false);
+        let lua = sandboxed_lua().unwrap();
+        let err = exec_script(&lua, &bytecode).expect_err("a binary chunk was accepted");
+        assert!(err.to_string().contains("binary"), "{err}");
+        // The text of the same script runs in the same VM.
+        exec_script(&lua, well_shaped("")).expect("the text chunk runs");
+    }
+
+    /// The script path is a client's: a device or an oversized file is
+    /// refused instead of read without end.
+    #[cfg(unix)]
+    #[test]
+    fn script_reads_are_bounded_to_regular_files() {
+        let err = read_script(Path::new("/dev/zero")).expect_err("/dev/zero was read");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+
+        let dir = std::env::temp_dir().join(format!("script-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.lua");
+        std::fs::write(&big, vec![b'-'; MAX_SCRIPT_BYTES as usize + 1]).unwrap();
+        let err = read_script(&big).expect_err("an oversized script was read");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+        let ok = dir.join("ok.lua");
+        std::fs::write(&ok, well_shaped("")).unwrap();
+        assert_eq!(read_script(&ok).unwrap(), well_shaped(""));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
