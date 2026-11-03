@@ -120,12 +120,18 @@ $expected = "`"$machine\studio\orender.exe`" $renderArgs"
 if ($service.PathName -ne $expected) { Fail "service command line: $($service.PathName)" }
 if ($service.StartMode -ne 'Manual') { Fail "service start mode: $($service.StartMode)" }
 if ($service.DisplayName -ne 'Omniphony Renderer') { Fail "service display name: $($service.DisplayName)" }
+# Its own virtual account, never LocalSystem, and no privilege to climb with.
+$account = 'NT SERVICE\omniphony-renderer'
+if ($service.StartName -ne $account) { Fail "service account: $($service.StartName)" }
+$privs = (& sc.exe qprivs omniphony-renderer) -join "`n"
+if ($privs -match 'SeImpersonatePrivilege' -or $privs -notmatch 'SeChangeNotifyPrivilege') { Fail "service privileges: $privs" }
 
 Write-Host '== installed again with /SERVICE=auto: the same service, reconfigured'
 if ((Setup $v2 @('/S', '/ALLUSERS', '/SERVICE=auto')) -ne 0) { Fail 'per-machine reinstall' }
 $service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
 if ($service.StartMode -ne 'Auto') { Fail "service start mode after =auto: $($service.StartMode)" }
 if ($service.PathName -ne $expected) { Fail "service command line after =auto: $($service.PathName)" }
+if ($service.StartName -ne $account) { Fail "service account after =auto: $($service.StartName)" }
 
 Write-Host '== per machine: uninstall'
 Uninstall $machine

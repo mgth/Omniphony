@@ -1642,7 +1642,7 @@ pub fn discard_live_sidecar(config_path: &Path) {
 /// - Windows: `%ProgramData%\omniphony\config.yaml`  (fallback: `C:\ProgramData\omniphony\config.yaml`)
 ///
 /// On Windows the config is machine-wide so that the user-mode renderer and a
-/// LocalSystem service resolve the *same* file — `%ProgramData%` is account
+/// service resolve the *same* file — `%ProgramData%` is account
 /// independent, unlike `%APPDATA%` which differs between the logged-in user and
 /// the service's system profile.
 pub fn default_config_path() -> Option<PathBuf> {

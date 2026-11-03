@@ -44,6 +44,11 @@ Unicode true
 !define PRODUCT "Omniphony"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Omniphony"
 !define SERVICE_NAME "omniphony-renderer"
+; The service's own virtual account, and the only privileges its token keeps
+; (`sc privs`): see the "Renderer service" section. The same as Studio's
+; "Install service" (windows_service_account in the Studio core).
+!define SERVICE_ACCOUNT "NT SERVICE\${SERVICE_NAME}"
+!define SERVICE_PRIVILEGES "SeChangeNotifyPrivilege/SeCreateGlobalPrivilege"
 ; The command line Studio gives the renderer it starts and the service it
 ; installs (orender_render_args in the Studio core), with Studio's defaults.
 !define RENDER_ARGS "render \\.\pipe\orender.input --continuous --enable-vbap --osc --osc-host 127.0.0.1 --osc-port 9000 --osc-rx-port 9000 --osc-yield"
@@ -324,6 +329,28 @@ Section "-Renderer service"
       !insertmacro Fail "The renderer service could not be installed (sc.exe returned $0)."
     ${EndIf}
     nsExec::ExecToLog 'sc.exe description ${SERVICE_NAME} "Omniphony spatial audio renderer"'
+    Pop $0
+    ; Never LocalSystem. The service reads a config every account may edit,
+    ; which names the native libraries it loads, and takes controls from any
+    ; process on this machine: as LocalSystem, that was SYSTEM for any local
+    ; user. Its own virtual account, keeping only the privileges a renderer
+    ; needs (no SeImpersonatePrivilege to climb with), stops that short. An
+    ; existing service (an upgrade) moves to it too; one that cannot is
+    ; removed rather than left on LocalSystem.
+    nsExec::ExecToLog 'sc.exe config ${SERVICE_NAME} obj= "${SERVICE_ACCOUNT}"'
+    Pop $0
+    ${If} $0 == 0
+      nsExec::ExecToLog 'sc.exe privs ${SERVICE_NAME} ${SERVICE_PRIVILEGES}'
+      Pop $0
+    ${EndIf}
+    ${If} $0 != 0
+      nsExec::ExecToLog 'sc.exe delete ${SERVICE_NAME}'
+      Pop $1
+      !insertmacro Fail "The renderer service could not be given its own account (sc.exe returned $0), and was removed."
+    ${EndIf}
+    ; Its config, its live sidecar and the HRTFs uploaded to it are written
+    ; there, by that account.
+    nsExec::ExecToLog 'icacls.exe "$ConfigDir" /grant "${SERVICE_ACCOUNT}:(OI)(CI)M"'
     Pop $0
     WriteRegStr HKLM "${UNINST_KEY}" "Service" "1"
   ${EndIf}

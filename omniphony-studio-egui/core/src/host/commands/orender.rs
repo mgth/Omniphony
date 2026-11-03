@@ -469,9 +469,89 @@ fn stop_non_service_orender_if_running(state: &SharedState) -> Result<(), String
     wait_for_orender_disconnect(state, 20_000)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn powershell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
+}
+
+/// PowerShell's `-EncodedCommand` form of `script`: the base64 of its UTF-16LE
+/// text. Handed to the elevated PowerShell on its command line, the script
+/// never touches the disk, where another process of the user could swap a
+/// file between its writing and the elevated run.
+#[cfg(any(target_os = "windows", test))]
+fn powershell_encoded_command(script: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let word = (u32::from(chunk[0]) << 16)
+            | (u32::from(chunk.get(1).copied().unwrap_or(0)) << 8)
+            | u32::from(chunk.get(2).copied().unwrap_or(0));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[((word >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// The account the renderer service runs under: its own virtual account,
+/// never LocalSystem. The service reads a config every account on the
+/// machine may edit (`%ProgramData%\omniphony`), which names the native
+/// libraries it loads, and it takes controls from any local process: as
+/// LocalSystem that handed SYSTEM to any local user. Kept equal to
+/// `SERVICE_ACCOUNT` in `packaging/installer/windows/omniphony.nsi`.
+#[cfg(any(target_os = "windows", test))]
+fn windows_service_account() -> String {
+    format!("NT SERVICE\\{ORENDER_SERVICE_NAME}")
+}
+
+/// The only privileges the service's token keeps (`sc privs`): none to climb
+/// with (no `SeImpersonatePrivilege`). Kept equal to `SERVICE_PRIVILEGES` in
+/// the installer.
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_SERVICE_PRIVILEGES: &str = "SeChangeNotifyPrivilege/SeCreateGlobalPrivilege";
+
+/// The elevated script that creates the renderer service: the shared config
+/// directory every account may write, the service on its own account with
+/// [`WINDOWS_SERVICE_PRIVILEGES`], and that account's write access to the
+/// config. A service that could not be moved off LocalSystem is deleted
+/// rather than left behind.
+#[cfg(any(target_os = "windows", test))]
+fn windows_service_install_script(bin_path: &str) -> String {
+    let account = windows_service_account();
+    format!(
+        "$created = $false\r\n\
+         try {{\r\n\
+         $cfgDir = Join-Path $env:ProgramData 'omniphony'\r\n\
+         New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null\r\n\
+         icacls $cfgDir /grant '*S-1-5-32-545:(OI)(CI)M' /T | Out-Null\r\n\
+         New-Service -Name {name} -BinaryPathName {bin} \
+         -DisplayName {display} -StartupType Manual -ErrorAction Stop | Out-Null\r\n\
+         $created = $true\r\n\
+         & sc.exe description {name} {desc} | Out-Null\r\n\
+         & sc.exe config {name} obj= {account} | Out-Null\r\n\
+         if ($LASTEXITCODE -ne 0) {{ throw \"sc.exe config obj= returned $LASTEXITCODE\" }}\r\n\
+         & sc.exe privs {name} {privs} | Out-Null\r\n\
+         if ($LASTEXITCODE -ne 0) {{ throw \"sc.exe privs returned $LASTEXITCODE\" }}\r\n\
+         icacls $cfgDir /grant {grant} /T | Out-Null\r\n\
+         exit 0\r\n\
+         }} catch {{\r\n\
+         Write-Error $_\r\n\
+         if ($created) {{ & sc.exe delete {name} | Out-Null }}\r\n\
+         exit 1\r\n\
+         }}\r\n",
+        name = powershell_single_quote(ORENDER_SERVICE_NAME),
+        bin = powershell_single_quote(bin_path),
+        display = powershell_single_quote("Omniphony Renderer"),
+        desc = powershell_single_quote("Omniphony spatial audio renderer"),
+        account = powershell_single_quote(&account),
+        privs = powershell_single_quote(WINDOWS_SERVICE_PRIVILEGES),
+        grant = powershell_single_quote(&format!("{account}:(OI)(CI)M")),
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -819,51 +899,24 @@ pub fn install_orender_service(
     {
         let bin_path = windows_service_bin_path(&spec.orender_path, &spec.args);
 
-        // Use a temp .ps1 script with New-Service so that the BinaryPathName
-        // (which contains embedded double-quotes) is passed directly to the
-        // CreateService Win32 API as a PS parameter, bypassing Win32
-        // command-line parsing entirely.  Start-Process -ArgumentList mangles
-        // embedded double-quotes when building sc.exe's command line, which is
-        // why the sc.exe create approach silently fails.
-        let script_path = {
-            let mut p = std::env::temp_dir();
-            p.push(format!("omniphony-install-{}.ps1", std::process::id()));
-            p
-        };
-        let script = format!(
-            "try {{\r\n\
-             $cfgDir = Join-Path $env:ProgramData 'omniphony'\r\n\
-             New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null\r\n\
-             icacls $cfgDir /grant '*S-1-5-32-545:(OI)(CI)M' /T | Out-Null\r\n\
-             New-Service -Name {name} -BinaryPathName {bin} \
-             -DisplayName {display} -StartupType Manual -ErrorAction Stop\r\n\
-             & sc.exe description {name} {desc}\r\n\
-             exit 0\r\n\
-             }} catch {{\r\n\
-             Write-Error $_\r\n\
-             exit 1\r\n\
-             }}\r\n",
-            name = powershell_single_quote(ORENDER_SERVICE_NAME),
-            bin = powershell_single_quote(&bin_path),
-            display = powershell_single_quote("Omniphony Renderer"),
-            desc = powershell_single_quote("Omniphony spatial audio renderer"),
-        );
-        std::fs::write(&script_path, script)
-            .map_err(|e| format!("install service: failed to write temp script: {e}"))?;
-
-        let ps_path = script_path.display().to_string();
+        // New-Service takes the BinaryPathName (which holds embedded double
+        // quotes) as a PowerShell parameter, passed straight to CreateService:
+        // Start-Process -ArgumentList mangles embedded double quotes when it
+        // builds sc.exe's command line, which is why `sc.exe create` silently
+        // failed. The script goes to the elevated PowerShell encoded on its
+        // command line (`-EncodedCommand`: base64, nothing to mangle), not in
+        // a temporary file another process could swap before it runs.
+        let script = windows_service_install_script(&bin_path);
         let command = format!(
             "$p = Start-Process powershell \
-             -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',{}) \
+             -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',{}) \
              -Verb RunAs -Wait -PassThru; \
              if ($p) {{ exit $p.ExitCode }} else {{ exit 1 }}",
-            powershell_single_quote(&ps_path),
+            powershell_single_quote(&powershell_encoded_command(&script)),
         );
         let mut ps_cmd = ProcessCommand::new("powershell");
         ps_cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command]);
-        let result = run_command(ps_cmd, "install service");
-        let _ = std::fs::remove_file(&script_path);
-        result?;
+        run_command(ps_cmd, "install service")?;
 
         disable_autostart_for_service(&state);
         return Ok(serde_json::json!({
@@ -1230,6 +1283,57 @@ mod tests {
             !launched_renderer_running(&state),
             "the grace period ended in a kill"
         );
+    }
+
+    #[test]
+    fn powershell_encoded_commands_are_base64_of_utf16le() {
+        assert_eq!(powershell_encoded_command(""), "");
+        assert_eq!(powershell_encoded_command("hi"), "aABpAA==");
+        assert_eq!(powershell_encoded_command("abc"), "YQBiAGMA");
+        assert_eq!(powershell_encoded_command("é"), "6QA=");
+    }
+
+    /// The service Studio installs runs on its own account, never
+    /// LocalSystem, with no privilege to climb with, and is deleted when it
+    /// cannot be moved there.
+    #[test]
+    fn the_windows_service_is_not_local_system() {
+        let script =
+            windows_service_install_script(r#""C:\Program Files\Omniphony\orender.exe" render"#);
+        assert!(
+            script.contains(
+                "& sc.exe config 'omniphony-renderer' obj= 'NT SERVICE\\omniphony-renderer'"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains(
+                "& sc.exe privs 'omniphony-renderer' 'SeChangeNotifyPrivilege/SeCreateGlobalPrivilege'"
+            ),
+            "{script}"
+        );
+        assert!(!WINDOWS_SERVICE_PRIVILEGES.contains("SeImpersonate"));
+        assert!(script.contains("if ($created) { & sc.exe delete 'omniphony-renderer'"));
+        assert!(script.contains("'NT SERVICE\\omniphony-renderer:(OI)(CI)M'"));
+        // The binary path's embedded quotes survive PowerShell's quoting.
+        assert!(
+            script.contains(r#"-BinaryPathName '"C:\Program Files\Omniphony\orender.exe" render'"#)
+        );
+    }
+
+    /// The installer creates the same service as Studio's "Install service".
+    #[test]
+    fn the_installer_service_account_is_studios() {
+        const INSTALLER: &str = "packaging/installer/windows/omniphony.nsi";
+        let root = repo_root().expect("tests run from a source tree");
+        let nsi = std::fs::read_to_string(root.join(INSTALLER))
+            .unwrap_or_else(|e| panic!("{INSTALLER}: {e}"));
+        assert!(nsi.contains(&format!("!define SERVICE_NAME \"{ORENDER_SERVICE_NAME}\"")));
+        assert!(nsi.contains("!define SERVICE_ACCOUNT \"NT SERVICE\\${SERVICE_NAME}\""));
+        assert!(nsi.contains(&format!(
+            "!define SERVICE_PRIVILEGES \"{WINDOWS_SERVICE_PRIVILEGES}\""
+        )));
+        assert_eq!(windows_service_account(), "NT SERVICE\\omniphony-renderer");
     }
 
     /// The unit the Studio deb and the AUR `orender` package install, from

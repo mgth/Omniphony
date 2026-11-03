@@ -168,10 +168,10 @@ fn create_pipe_instance(wide_name: &[u16]) -> Result<windows::Win32::Foundation:
 
     // Build a null-DACL security descriptor so that any user (including
     // interactive users in Session 1) can connect and write to the pipe,
-    // even when orender runs as a Windows service in Session 0 under
-    // LocalSystem.  A null DACL grants full access to everyone; without
-    // this the default DACL inherited from LocalSystem's token blocks
-    // unprivileged callers such as mpv running on the desktop.
+    // even when orender runs as a Windows service in Session 0 (under its
+    // own virtual account).  A null DACL grants full access to everyone;
+    // without this the default DACL inherited from the service's token
+    // blocks unprivileged callers such as mpv running on the desktop.
     let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
     let psd = PSECURITY_DESCRIPTOR(&mut sd as *mut SECURITY_DESCRIPTOR as *mut _);
     unsafe {
