@@ -50,9 +50,14 @@ impl ObjectTestClip {
     }
 }
 
+/// The largest clip file read: minutes of multichannel float audio, far more
+/// than a test signal needs; a device or a FIFO is not read at all.
+pub const CLIP_MAX_FILE_BYTES: u64 = 512 << 20;
+
 /// Read `path` and prepare it for playback at `target_rate`.
 pub fn load(path: &str, target_rate: u32) -> Result<ObjectTestClip, String> {
-    let bytes = std::fs::read(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = crate::bounded_read::read(Path::new(path), CLIP_MAX_FILE_BYTES)
+        .map_err(|e| format!("{path}: {e}"))?;
     from_bytes(path, &bytes, target_rate)
 }
 

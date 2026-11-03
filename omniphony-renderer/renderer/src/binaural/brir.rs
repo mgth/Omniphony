@@ -1539,12 +1539,20 @@ fn select_orientations(orientations: &[(f32, f32)], sel: OrientationSelection) -
     }
 }
 
+/// The largest room-response SOFA file read: far above the measured rooms
+/// this was written against, a bound on what a mistyped path can cost (the
+/// file is held in memory while its orientations are read). Reading stops
+/// there, and at anything but a regular file (a device never ends).
+#[cfg(feature = "sofa")]
+pub const BRIR_MAX_FILE_BYTES: u64 = 4 << 30;
+
 #[cfg(feature = "sofa")]
 impl BrirSet {
     /// Load a room-response SOFA file: its geometry, then the responses of
     /// the orientations `opts` keeps (see the module doc).
     pub fn from_sofa(path: &str, engine_rate: u32, opts: &BrirLoadOptions) -> anyhow::Result<Self> {
-        let bytes = std::fs::read(path).map_err(|e| anyhow::anyhow!("read '{path}': {e}"))?;
+        let bytes = crate::bounded_read::read(std::path::Path::new(path), BRIR_MAX_FILE_BYTES)
+            .map_err(|e| anyhow::anyhow!("read '{path}': {e}"))?;
         Self::from_sofa_bytes(path, &bytes, engine_rate, opts)
     }
 

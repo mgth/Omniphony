@@ -286,30 +286,10 @@ pub fn load_filter(source: &FilterSource, sample_rate: u32) -> Result<LoadedFilt
             if path.trim().is_empty() {
                 return Err("no filter file selected".to_string());
             }
-            use std::io::Read;
-            let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-            // Asked of the open file, and the read itself bounded: a device
-            // (`/dev/zero`) or a FIFO reports a length of 0 and never ends.
-            let meta = file.metadata().map_err(|e| format!("{path}: {e}"))?;
-            if !meta.is_file() {
-                return Err(format!("{path}: not a regular file"));
-            }
-            let too_large = |len: u64| {
-                format!(
-                    "{path}: {} MB is too large for a filter",
-                    len / (1024 * 1024)
-                )
-            };
-            if meta.len() > MAX_FILE_BYTES {
-                return Err(too_large(meta.len()));
-            }
-            let mut bytes = Vec::new();
-            file.take(MAX_FILE_BYTES + 1)
-                .read_to_end(&mut bytes)
+            // A regular file, read within the bound: a device (`/dev/zero`)
+            // or a FIFO reports a length of 0 and never ends.
+            let bytes = crate::bounded_read::read(std::path::Path::new(path), MAX_FILE_BYTES)
                 .map_err(|e| format!("{path}: {e}"))?;
-            if bytes.len() as u64 > MAX_FILE_BYTES {
-                return Err(too_large(bytes.len() as u64));
-            }
             filter_from_wav(&bytes, sample_rate)
         }
         FilterSource::Samples(samples) => {

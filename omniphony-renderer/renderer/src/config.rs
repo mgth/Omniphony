@@ -1010,7 +1010,8 @@ impl ConfigLoadStatus {
 
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
+        // A regular file within a bound far above any config.
+        let content = crate::bounded_read::read_to_string(path, 64 << 20)?;
         let mut config: Self = serde_yaml_ng::from_str(&content)?;
         if let Some(render) = config.render.as_mut() {
             render.normalize_room_meters();

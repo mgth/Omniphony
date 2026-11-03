@@ -493,22 +493,7 @@ const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
 /// path is a backend parameter a client sets, and `read_to_string` on a
 /// character device (`/dev/zero`) or a FIFO never returns.
 fn read_script(path: &Path) -> std::io::Result<String> {
-    use std::io::{Error, ErrorKind, Read};
-    let file = std::fs::File::open(path)?;
-    // Asked of the open file, not the path: what is read is what was checked.
-    if !file.metadata()?.is_file() {
-        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
-    }
-    let mut source = String::new();
-    file.take(MAX_SCRIPT_BYTES + 1)
-        .read_to_string(&mut source)?;
-    if source.len() as u64 > MAX_SCRIPT_BYTES {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            format!("larger than {MAX_SCRIPT_BYTES} bytes"),
-        ));
-    }
-    Ok(source)
+    renderer::bounded_read::read_to_string(path, MAX_SCRIPT_BYTES)
 }
 
 /// Run a script's top-level chunk, as text only: a precompiled (binary) chunk

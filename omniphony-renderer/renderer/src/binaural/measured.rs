@@ -508,7 +508,10 @@ pub fn read_hrtf_file(path: &str) -> Result<Vec<u8>, String> {
     if len > HRTF_MAX_FILE_BYTES {
         return Err(format!("SOFA '{path}': {}", file_too_large(len)));
     }
-    std::fs::read(path).map_err(|e| format!("open SOFA '{path}': {e}"))
+    // The type asked of the open file and the read bounded: a device reads
+    // 0 above and never ends.
+    crate::bounded_read::read(std::path::Path::new(path), HRTF_MAX_FILE_BYTES)
+        .map_err(|e| format!("open SOFA '{path}': {e}"))
 }
 
 /// Why the HRTF stage would not take an open SOFA file of `len` bytes, read

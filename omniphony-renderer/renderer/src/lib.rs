@@ -5,6 +5,7 @@ pub mod backend_registry;
 pub mod background_pool;
 pub mod band_gaintable;
 pub mod binaural;
+pub mod bounded_read;
 pub mod config;
 pub mod config_fields;
 pub mod crossover;

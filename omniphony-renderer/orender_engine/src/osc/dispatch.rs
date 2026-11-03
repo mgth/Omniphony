@@ -493,7 +493,9 @@ fn handle_backend_file_get(
         );
         return;
     };
-    match std::fs::read_to_string(&path) {
+    // A regular file no larger than the store takes (a local client may name
+    // any path, `/dev/zero` included).
+    match renderer::bounded_read::read_to_string(&path, BACKEND_FILE_MAX_BYTES as u64) {
         Ok(content) => send_message_to_client(
             socket,
             src,
