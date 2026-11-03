@@ -1,0 +1,346 @@
+//! What a client on another machine may not do.
+//!
+//! The control port has no authentication: whoever reaches it drives the
+//! engine. It listens on loopback by default; a user who opens it to the
+//! network (`render.osc_bind: 0.0.0.0`, for head tracking from a phone or a
+//! Studio on another machine) gives remote senders the live controls, never
+//! the ones that reach the file system, native code or the process. Before
+//! this rule a remote sender could point `render/bridge_paths` at a library
+//! it had uploaded through `binaural/hrtf_upload`, then `restart`: the engine
+//! loaded it, running the sender's code.
+//!
+//! [`remote_refusal`] says whether, and why, a control from another machine
+//! is refused. The engine's dispatcher asks it before any handler runs, for
+//! every sender that is not on this machine; the answer goes back as
+//! `/omniphony/state/control_error … not_allowed`. `OSC_PROTOCOL.md`
+//! (*Listening address*) lists what it refuses, and the tests below keep the
+//! two in step.
+
+use rosc::{OscMessage, OscType};
+
+use renderer::backend_params::{ParamKind, ParamValue};
+use renderer::live_params::RendererControl;
+use renderer::plugin::{PHANTOM_EXTRACT_ID, PluginKind};
+
+use crate::HostControlHandler;
+use crate::osc::{parse_param_value, parse_string_arg};
+use crate::osc_contract as c;
+
+/// Controls a remote sender never gets, whatever their arguments: they name
+/// files or native libraries, write files, or stop, restart or reload the
+/// engine (a restart is what loads a new bridge).
+pub const LOCAL_ONLY_ADDRESSES: &[&str] = &[
+    // Native libraries the engine loads, the pipe it reads.
+    c::CONTROL_RENDER_BRIDGE_PATH,
+    c::CONTROL_RENDER_BRIDGE_PATHS,
+    c::CONTROL_RENDER_INPUT_PIPE,
+    // A file the engine writes (a script the scriptable backend then runs).
+    c::CONTROL_BACKEND_FILE_PUT,
+    // A file written into the config directory.
+    c::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
+    c::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK,
+    c::CONTROL_BINAURAL_HRTF_UPLOAD_END,
+    c::CONTROL_LAYOUT_EXPORT,
+    // Config files written, deleted, renamed, or loaded in place of the
+    // running one.
+    c::CONTROL_PROFILE_SWITCH,
+    c::CONTROL_PROFILE_CREATE,
+    c::CONTROL_PROFILE_DELETE,
+    c::CONTROL_PROFILE_RENAME,
+    c::CONTROL_SAVE_CONFIG,
+    c::CONTROL_RELOAD_CONFIG,
+    // The process.
+    c::CONTROL_RESTART,
+    c::CONTROL_QUIT,
+    c::CONTROL_YIELD_PORT,
+    c::CONTROL_RESUME,
+];
+
+/// Live options a remote sender may not write: the file the engine writes
+/// its output to (created and truncated), and the backend that writes it.
+pub const LOCAL_ONLY_OPTIONS: &[&str] = &["output_file", "output_backend"];
+
+/// Why a control from a sender on another machine is refused, or `None` when
+/// it may run. `host` is the engine host's control handler: its own
+/// addresses are asked of it ([`HostControlHandler::remote_refusal`]).
+pub fn remote_refusal(
+    msg: &OscMessage,
+    control: &RendererControl,
+    host: Option<&dyn HostControlHandler>,
+) -> Option<String> {
+    let addr = msg.addr.as_str();
+    if LOCAL_ONLY_ADDRESSES.contains(&addr) {
+        return Some(refused(addr));
+    }
+    for (key, args) in crate::live_control::written_options(msg, host) {
+        if option_write_is_local_only(key, args.first()) {
+            return Some(refused(&format!("option {key}")));
+        }
+    }
+    if (addr == c::CONTROL_CONFIG_SPEAKERS || addr == c::CONTROL_CONFIG_LAYOUT)
+        && json_names_a_correction_filter(msg.args.first())
+    {
+        return Some(refused("a correction filter file"));
+    }
+    if let Some(what) = plugin_param_names_a_file(msg, control) {
+        return Some(refused(&what));
+    }
+    host.and_then(|host| host.remote_refusal(addr, msg))
+}
+
+/// The refusal's text, naming what was asked.
+pub fn refused(what: &str) -> String {
+    format!(
+        "{what}: refused from another machine (it reaches files, native code or the \
+         process; only a client on the engine's machine may send it)"
+    )
+}
+
+/// Whether writing option `key` with the wire value `value` is for a local
+/// client only: an option of [`LOCAL_ONLY_OPTIONS`], or an HRTF / BRIR source
+/// that names a file (`sofa:<path>`, `brir:<path>`). The bare selectors
+/// (`sofa`, `brir`, which reopen the file a local client chose) stay open.
+pub fn option_write_is_local_only(key: &str, value: Option<&OscType>) -> bool {
+    if LOCAL_ONLY_OPTIONS.contains(&key) {
+        return true;
+    }
+    if key == "hrir_source" {
+        let Some(OscType::String(value)) = value else {
+            return false;
+        };
+        let value = value.trim().to_ascii_lowercase();
+        return ["sofa:", "brir:"].iter().any(|prefix| {
+            value
+                .strip_prefix(prefix)
+                .is_some_and(|path| !path.trim().is_empty())
+        });
+    }
+    false
+}
+
+/// Whether a `config/speakers` or `config/layout` JSON patch gives a speaker
+/// a correction filter file: a non-empty `correctionFilter` anywhere in it.
+/// Removing one (`null`, `""`) stays open. A patch that is not JSON names
+/// nothing (its handler drops it).
+fn json_names_a_correction_filter(arg: Option<&OscType>) -> bool {
+    fn walk(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
+                (key == "correctionFilter"
+                    && value.as_str().is_some_and(|path| !path.trim().is_empty()))
+                    || walk(value)
+            }),
+            serde_json::Value::Array(items) => items.iter().any(walk),
+            _ => false,
+        }
+    }
+    let Some(OscType::String(text)) = arg else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| walk(&value))
+}
+
+/// What a backend, generator or phantom-extraction parameter write names, when
+/// the parameter is a file: a `Path` or `File` parameter (the scriptable
+/// backend's script), or text for a parameter its plugin does not declare
+/// (stored as given, and read by whatever declares it later). Arguments as
+/// the handlers read them: `[target?, key, value]`.
+fn plugin_param_names_a_file(msg: &OscMessage, control: &RendererControl) -> Option<String> {
+    let addr = msg.addr.as_str();
+    let (kind, explicit_target) = match addr {
+        a if a == c::CONTROL_BACKEND_PARAM => (PluginKind::Backend, true),
+        a if a == c::CONTROL_OBJECT_GENERATOR_PARAM => (PluginKind::ObjectGenerator, true),
+        a if a == c::CONTROL_PHANTOM_EXTRACT_PARAM => (PluginKind::PhantomExtract, false),
+        _ => return None,
+    };
+    let (target, key, value) = if explicit_target && msg.args.len() >= 3 {
+        (
+            parse_string_arg(msg.args.first()),
+            msg.args.get(1),
+            msg.args.get(2),
+        )
+    } else {
+        (None, msg.args.first(), msg.args.get(1))
+    };
+    let Some(OscType::String(key)) = key else {
+        return None;
+    };
+    let key = key.trim();
+    let value = value.and_then(parse_param_value)?;
+    let id = match kind {
+        PluginKind::Backend => {
+            target.unwrap_or_else(|| control.live.read().backend_id().to_string())
+        }
+        PluginKind::ObjectGenerator => {
+            target.unwrap_or_else(|| control.live.read().options.object_generator_id.clone())
+        }
+        PluginKind::PhantomExtract => PHANTOM_EXTRACT_ID.to_string(),
+    };
+    let id = id.trim();
+    // The generator handler lowercases its keys; look both spellings up.
+    let spec = control
+        .plugin_param_spec(kind, id, key)
+        .or_else(|| control.plugin_param_spec(kind, id, &key.to_ascii_lowercase()));
+    let names_a_file = match spec {
+        Some(spec) => matches!(spec.kind, ParamKind::Path | ParamKind::File { .. }),
+        None => matches!(value, ParamValue::Text(_)),
+    };
+    names_a_file.then(|| format!("parameter {id}.{key}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use renderer::test_support::fixture_control;
+
+    fn msg(addr: &str, args: Vec<OscType>) -> OscMessage {
+        OscMessage {
+            addr: addr.to_string(),
+            args,
+        }
+    }
+
+    fn s(value: &str) -> OscType {
+        OscType::String(value.to_string())
+    }
+
+    fn refusal(addr: &str, args: Vec<OscType>) -> Option<String> {
+        remote_refusal(&msg(addr, args), &fixture_control(), None)
+    }
+
+    #[test]
+    fn controls_reaching_files_code_or_the_process_are_refused_whatever_their_arguments() {
+        for addr in LOCAL_ONLY_ADDRESSES {
+            assert!(refusal(addr, Vec::new()).is_some(), "{addr}");
+            assert!(refusal(addr, vec![s("x")]).is_some(), "{addr}");
+        }
+    }
+
+    /// The remote-code chain this module exists for: each step is refused.
+    #[test]
+    fn a_remote_sender_cannot_load_a_library() {
+        assert!(refusal(c::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN, vec![s("x.sofa")]).is_some());
+        assert!(refusal(c::CONTROL_RENDER_BRIDGE_PATHS, vec![s("/tmp/x.so")]).is_some());
+        assert!(
+            refusal(
+                c::CONTROL_RENDER_BRIDGE_PATH,
+                vec![s(r"\\host\share\x.dll")]
+            )
+            .is_some()
+        );
+        assert!(refusal(c::CONTROL_SAVE_CONFIG, Vec::new()).is_some());
+        assert!(refusal(c::CONTROL_RESTART, Vec::new()).is_some());
+        assert!(refusal(c::CONTROL_RELOAD_CONFIG, Vec::new()).is_some());
+    }
+
+    #[test]
+    fn the_hrir_source_is_refused_only_when_it_names_a_file() {
+        let hrir = |value: &str| {
+            [
+                refusal(c::CONTROL_OPTION, vec![s("hrir_source"), s(value)]),
+                refusal(c::CONTROL_BINAURAL_HRIR_SOURCE, vec![s(value)]),
+                refusal(
+                    c::CONTROL_OPTIONS,
+                    vec![s("binaural_mode"), s("direct"), s("hrir_source"), s(value)],
+                ),
+            ]
+        };
+        for named in [
+            "sofa:/etc/x.sofa",
+            "BRIR:/srv/room.sofa",
+            " sofa: C:\\x.sofa",
+        ] {
+            assert!(hrir(named).iter().all(Option::is_some), "{named}");
+        }
+        for open in [
+            "saf",
+            "sofa",
+            "brir",
+            "sofa:",
+            "synthetic",
+            "pinna:pbnh:100:100",
+        ] {
+            assert!(hrir(open).iter().all(Option::is_none), "{open}");
+        }
+    }
+
+    #[test]
+    fn correction_filter_files_are_refused_and_their_removal_is_not() {
+        let speakers = |json: &str| refusal(c::CONTROL_CONFIG_SPEAKERS, vec![s(json)]);
+        assert!(
+            speakers(r#"{"speakerEdits":[{"id":0,"correctionFilter":"/dev/zero"}]}"#).is_some()
+        );
+        assert!(speakers(r#"{"speakerEdits":[{"id":0,"correctionFilter":null}]}"#).is_none());
+        assert!(speakers(r#"{"speakerEdits":[{"id":0,"correctionFilter":""}]}"#).is_none());
+        assert!(speakers(r#"{"speakerEdits":[{"id":0,"delayMs":3}]}"#).is_none());
+        let layout = r#"{"replaceLayout":{"speakers":[{"name":"L","correctionFilter":"l.wav"}]}}"#;
+        assert!(refusal(c::CONTROL_CONFIG_LAYOUT, vec![s(layout)]).is_some());
+    }
+
+    #[test]
+    fn file_parameters_are_refused_and_the_others_are_not() {
+        let control = fixture_control();
+        let backend_param = |args: Vec<OscType>| {
+            remote_refusal(&msg(c::CONTROL_BACKEND_PARAM, args), &control, None)
+        };
+        // A parameter no plugin declares, given text: refused.
+        assert!(backend_param(vec![s("nobody"), s("path"), s("/tmp/x.lua")]).is_some());
+        // A number for an undeclared one is not a file.
+        assert!(backend_param(vec![s("nobody"), s("gain"), OscType::Float(0.5)]).is_none());
+    }
+
+    /// A host declaring the audio output's string options, as `host_audio`.
+    struct OutputHost;
+
+    impl HostControlHandler for OutputHost {
+        fn handle(&self, _addr: &str, _msg: &OscMessage) -> Option<crate::osc::ControlEffects> {
+            None
+        }
+        fn extend_snapshot(&self) -> Vec<rosc::OscPacket> {
+            Vec::new()
+        }
+        fn amend_saved_config(&self, _render: &mut renderer::config::RenderConfig) {}
+        fn option_kind(&self, key: &str) -> Option<renderer::options::OptionKind> {
+            ["output_file", "output_backend", "output_device"]
+                .contains(&key)
+                .then_some(renderer::options::OptionKind::Str)
+        }
+    }
+
+    #[test]
+    fn the_output_file_and_backend_are_refused_through_the_generic_setters() {
+        let control = fixture_control();
+        let with_host = |addr: &str, args: Vec<OscType>| {
+            remote_refusal(&msg(addr, args), &control, Some(&OutputHost))
+        };
+        assert!(
+            with_host(
+                c::CONTROL_OPTION,
+                vec![s("output_file"), s("/home/u/.bashrc")]
+            )
+            .is_some()
+        );
+        assert!(
+            with_host(
+                c::CONTROL_OPTIONS,
+                vec![
+                    s("output_device"),
+                    s("hw:0"),
+                    s("output_backend"),
+                    s("file")
+                ]
+            )
+            .is_some()
+        );
+        assert!(with_host(c::CONTROL_OPTION, vec![s("output_device"), s("hw:0")]).is_none());
+    }
+
+    #[test]
+    fn live_controls_stay_open_to_the_network() {
+        assert!(refusal(c::CONTROL_GAIN, vec![OscType::Float(0.5)]).is_none());
+        assert!(refusal(c::CONTROL_HEAD_RECENTER, Vec::new()).is_none());
+        assert!(refusal(c::CONTROL_HEAD_QUAT, vec![OscType::Float(1.0); 4]).is_none());
+        assert!(refusal(c::CONTROL_BACKEND_FILE_LIST, Vec::new()).is_none());
+        assert!(refusal(c::CONTROL_OPTION, vec![s("binaural_mode"), s("direct")]).is_none());
+    }
+}

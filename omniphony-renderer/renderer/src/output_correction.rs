@@ -286,14 +286,30 @@ pub fn load_filter(source: &FilterSource, sample_rate: u32) -> Result<LoadedFilt
             if path.trim().is_empty() {
                 return Err("no filter file selected".to_string());
             }
-            let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
-            if meta.len() > MAX_FILE_BYTES {
-                return Err(format!(
-                    "{path}: {} MB is too large for a filter",
-                    meta.len() / (1024 * 1024)
-                ));
+            use std::io::Read;
+            let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+            // Asked of the open file, and the read itself bounded: a device
+            // (`/dev/zero`) or a FIFO reports a length of 0 and never ends.
+            let meta = file.metadata().map_err(|e| format!("{path}: {e}"))?;
+            if !meta.is_file() {
+                return Err(format!("{path}: not a regular file"));
             }
-            let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            let too_large = |len: u64| {
+                format!(
+                    "{path}: {} MB is too large for a filter",
+                    len / (1024 * 1024)
+                )
+            };
+            if meta.len() > MAX_FILE_BYTES {
+                return Err(too_large(meta.len()));
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("{path}: {e}"))?;
+            if bytes.len() as u64 > MAX_FILE_BYTES {
+                return Err(too_large(bytes.len() as u64));
+            }
             filter_from_wav(&bytes, sample_rate)
         }
         FilterSource::Samples(samples) => {
@@ -1344,6 +1360,16 @@ mod tests {
     }
 
     use super::test_wav as wav_f32;
+
+    /// A filter path that is not a regular file is refused, not read: a
+    /// character device reports a length of 0 and never ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_device_is_not_read_as_a_filter() {
+        let err = load_filter(&FilterSource::File("/dev/zero".into()), RATE)
+            .expect_err("/dev/zero was taken as a filter");
+        assert!(err.contains("not a regular file"), "{err}");
+    }
 
     /// `taps` written as a WAV file in a fresh temporary directory.
     fn filter_file(name: &str, rate: u32, taps: &[f32]) -> (tempdir::Dir, FilterSource) {

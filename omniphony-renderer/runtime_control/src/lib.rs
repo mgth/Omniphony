@@ -16,6 +16,7 @@ pub mod osc;
 /// get it.
 pub use omniphony_osc_contract as osc_contract;
 pub mod persist;
+pub mod remote_policy;
 pub mod snapshot;
 #[cfg(test)]
 mod test_support;

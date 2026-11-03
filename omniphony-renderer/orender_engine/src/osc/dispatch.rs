@@ -171,6 +171,18 @@ pub(crate) fn handle_control_message(
     gaintable_cache: &Arc<GaintableCache>,
 ) -> ControlOutcome {
     let addr = msg.addr.as_str();
+
+    // The port has no authentication. A client on another machine (the port
+    // opened with `render.osc_bind`) never reaches the controls that touch
+    // files, native code or the process — quit, yield and resume included
+    // (#680): `runtime_control::remote_policy`. Asked before any handler.
+    if !src.is_loopback()
+        && let Some(reason) =
+            runtime_control::remote_policy::remote_refusal(msg, control, host.map(|h| h.as_ref()))
+    {
+        return ControlOutcome::NotAllowed(reason);
+    }
+
     let runtime_ctx = RuntimeControlContext::new(Arc::clone(control));
 
     // Pure live-state writes (declared live options, monitoring cadences,
@@ -198,18 +210,8 @@ pub(crate) fn handle_control_message(
     }
 
     if let Some(command) = parse_process_command(msg) {
-        // The OSC/UDP socket listens on the network (head tracking from a
-        // phone, a remote Studio); stopping the engine or taking its port is
-        // for a client on this machine only (#680).
-        if matches!(
-            command,
-            RuntimeCommand::Quit | RuntimeCommand::YieldPort | RuntimeCommand::Resume
-        ) && !src.is_loopback()
-        {
-            return ControlOutcome::NotAllowed(
-                "only a client on this machine may stop the engine or take its port".into(),
-            );
-        }
+        // Save, reload, restart, quit, yield and resume from another machine
+        // were refused above (`remote_policy`); the log level is open.
         match command {
             RuntimeCommand::SaveConfig => save_live_config(control, host, socket, clients),
             RuntimeCommand::ReloadConfig => {
@@ -823,6 +825,81 @@ mod lifecycle_tests {
             );
         }
         assert_eq!(sys::shutdown::is_standby_requested(), standby_before);
+    }
+
+    fn outcome_on(
+        control: &Arc<RendererControl>,
+        addr: &str,
+        args: Vec<OscType>,
+        from: &Peer,
+    ) -> ControlOutcome {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        handle_control_message(
+            &OscMessage {
+                addr: addr.to_string(),
+                args,
+            },
+            from,
+            control,
+            None,
+            &mut RealtimeSeqState::default(),
+            &socket,
+            &Arc::new(OscClientRegistry::new(std::time::Duration::from_secs(60))),
+            &Arc::new(GaintableCache::new()),
+        )
+    }
+
+    /// The remote-code chain the policy exists for: from another machine,
+    /// naming a bridge is refused and leaves the requested bridges as they
+    /// were, and so is the restart that would load it. From this machine the
+    /// same control is taken.
+    #[test]
+    fn bridges_are_named_from_this_machine_only() {
+        let control = fixture_control();
+        let remote = Peer::Udp("192.0.2.10:9000".parse().unwrap());
+        let local = Peer::Udp("127.0.0.1:9000".parse().unwrap());
+        let library = || vec![OscType::String("/tmp/planted_bridge.so".into())];
+        let before = control.bridge_paths();
+        for addr in [
+            osc_contract::CONTROL_RENDER_BRIDGE_PATH,
+            osc_contract::CONTROL_RENDER_BRIDGE_PATHS,
+        ] {
+            assert!(
+                matches!(
+                    outcome_on(&control, addr, library(), &remote),
+                    ControlOutcome::NotAllowed(_)
+                ),
+                "{addr} from another machine"
+            );
+            assert_eq!(control.bridge_paths(), before, "{addr} changed the bridges");
+        }
+        for addr in [
+            osc_contract::CONTROL_RESTART,
+            osc_contract::CONTROL_RELOAD_CONFIG,
+            osc_contract::CONTROL_SAVE_CONFIG,
+            osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
+        ] {
+            assert!(
+                matches!(
+                    outcome_on(&control, addr, Vec::new(), &remote),
+                    ControlOutcome::NotAllowed(_)
+                ),
+                "{addr} from another machine"
+            );
+        }
+        assert_eq!(
+            outcome_on(
+                &control,
+                osc_contract::CONTROL_RENDER_BRIDGE_PATHS,
+                library(),
+                &local
+            ),
+            ControlOutcome::Handled
+        );
+        assert_eq!(
+            control.bridge_paths(),
+            vec![std::path::PathBuf::from("/tmp/planted_bridge.so")]
+        );
     }
 
     /// Everything else stays open to the network: a remote control reaches

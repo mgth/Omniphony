@@ -40,14 +40,22 @@ code or the process, whatever `osc_bind` says. They are refused with
 
 - `render/bridge_path`, `render/bridge_paths` (native libraries the engine
   loads), `render/input_pipe`;
-- `backend/file/get|list|put`, and `backend/param` for a file parameter;
-- `binaural/hrtf_upload/*`, and `binaural/hrir_source` naming a file;
-- an output correction filter (`config/speakers` with `correctionFilter`);
+- `backend/file/put` (a remote `backend/file/get` reads the managed store
+  only), and a file or path parameter through `backend/param`,
+  `object_generator/param` or `phantom_extract/param` (or text for a
+  parameter no plugin declares);
+- `binaural/hrtf_upload/*`, and an `hrir_source` naming a file
+  (`sofa:<path>`, `brir:<path>`; the bare `sofa` and `brir` stay open);
+- a correction filter file (a non-empty `correctionFilter` in
+  `config/speakers` or `config/layout`; removing one stays open);
 - the output file and output backend (`audio/output_file`,
-  `audio/output_backend`, and the same keys through `option`, `options`,
-  `options/apply` and `config/audio`);
+  `audio/output_backend`, the same keys through `option` and `options`,
+  and `config/audio` setting either);
 - `layout/export`, the `profile/*` controls, `save_config`,
   `reload_config`, `restart`, `quit`, `yield_port`, `resume`.
+
+The list lives in `runtime_control/src/remote_policy.rs`, whose tests hold
+it; the engine asks it before any handler runs.
 
 Everything else — gains, positions, the live options, head tracking,
 telemetry subscriptions — stays available to a remote client once the port
