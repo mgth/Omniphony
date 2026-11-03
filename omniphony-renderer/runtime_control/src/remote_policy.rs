@@ -85,6 +85,13 @@ pub fn remote_refusal(
     if let Some(what) = plugin_param_names_a_file(msg, control) {
         return Some(refused(&what));
     }
+    // The object test's clip is a file the engine reads; clearing it stays
+    // open.
+    if addr == c::CONTROL_OBJECT_TEST_CLIP
+        && matches!(msg.args.first(), Some(OscType::String(path)) if !path.trim().is_empty())
+    {
+        return Some(refused("an object test clip file"));
+    }
     host.and_then(|host| host.remote_refusal(addr, msg))
 }
 
@@ -333,6 +340,13 @@ mod tests {
             .is_some()
         );
         assert!(with_host(c::CONTROL_OPTION, vec![s("output_device"), s("hw:0")]).is_none());
+    }
+
+    #[test]
+    fn object_test_clip_files_are_refused_and_clearing_is_not() {
+        assert!(refusal(c::CONTROL_OBJECT_TEST_CLIP, vec![s("/dev/zero")]).is_some());
+        assert!(refusal(c::CONTROL_OBJECT_TEST_CLIP, vec![s("  ")]).is_none());
+        assert!(refusal(c::CONTROL_OBJECT_TEST_CLIP, Vec::new()).is_none());
     }
 
     #[test]

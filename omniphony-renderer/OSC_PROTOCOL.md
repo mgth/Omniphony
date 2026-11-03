@@ -48,6 +48,8 @@ code or the process, whatever `osc_bind` says. They are refused with
   (`sofa:<path>`, `brir:<path>`; the bare `sofa` and `brir` stay open);
 - a correction filter file (a non-empty `correctionFilter` in
   `config/speakers` or `config/layout`; removing one stays open);
+- an object test clip file (`object_test/clip` with a path; clearing it
+  stays open);
 - the output file and output backend (`audio/output_file`,
   `audio/output_backend`, the same keys through `option` and `options`,
   and `config/audio` setting either);
