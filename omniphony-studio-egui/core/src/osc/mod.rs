@@ -345,7 +345,7 @@ pub fn spawn_listener(
     stats: Arc<OscStats>,
     cfg: ListenerConfig,
 ) -> std::io::Result<(u16, ControlTx, Worker)> {
-    let socket = UdpSocket::bind(("0.0.0.0", cfg.listen_port))?;
+    let socket = UdpSocket::bind((listen_address(cfg.register), cfg.listen_port))?;
     // Every control message leaves through this socket, backend files included.
     ensure_send_buffer(&socket);
     let port = socket.local_addr()?.port();
@@ -694,6 +694,19 @@ fn listener_loop(
                 }
             }
         }
+    }
+}
+
+/// Where the listener binds: loopback when the renderer it talks to is on
+/// this machine, so nothing from the network reaches the parser at all;
+/// every interface for a renderer elsewhere, or none named (listen-only),
+/// where datagrams may come from another machine. Only the sender's address
+/// is checked then ([`accepts_sender`]): the renderer replies from a port of
+/// its own choosing, not the one it listens on.
+fn listen_address(target: Option<SocketAddr>) -> std::net::IpAddr {
+    match target {
+        Some(target) if target.ip().is_loopback() => std::net::Ipv4Addr::LOCALHOST.into(),
+        _ => std::net::Ipv4Addr::UNSPECIFIED.into(),
     }
 }
 
@@ -1246,6 +1259,20 @@ mod connection_tests {
             sender
         ));
         assert!(accepts_sender(None, sender));
+    }
+
+    /// A renderer on this machine: the listener is not on the network at all.
+    #[test]
+    fn the_listener_binds_loopback_for_a_local_renderer() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let local: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        let remote: SocketAddr = "192.168.1.20:9000".parse().unwrap();
+        assert_eq!(listen_address(Some(local)), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(
+            listen_address(Some(remote)),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(listen_address(None), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     }
 
     #[test]

@@ -1224,6 +1224,13 @@ fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> 
     }
 }
 
+/// The most crossover bands a meter message may name. The renderer splits a
+/// speaker into a handful; the bound is what keeps a datagram from sizing
+/// the per-object band list (`apply` resizes it to the band named), which
+/// an address naming band 2^64 - 1 turned into an allocation failure, and a
+/// crash of the listener while it held the live state's lock.
+pub const MAX_METER_BANDS: usize = 64;
+
 fn parse_meter(parts: &[&str], args: &[f64]) -> Option<OscEvent> {
     let meter_idx = parts.iter().position(|&p| p == "meter")?;
     let after = &parts[meter_idx..];
@@ -1231,7 +1238,7 @@ fn parse_meter(parts: &[&str], args: &[f64]) -> Option<OscEvent> {
     // band gains: meter / object / {id} / band / {b} / gains
     if after.len() >= 6 && after[1] == "object" && after[3] == "band" && after[5] == "gains" {
         let id = after[2].to_string();
-        let band: usize = after[4].parse().ok()?;
+        let band: usize = after[4].parse().ok().filter(|&b| b < MAX_METER_BANDS)?;
         let gains: Vec<f64> = args.iter().map(|&v| v.max(0.0)).collect();
         return Some(OscEvent::MeterObjectBandGains { id, band, gains });
     }
@@ -1440,6 +1447,25 @@ mod tests {
                 && rms_dbfs == -9.0
                 && band_rms_dbfs == vec![-12.0, -40.0]
         ));
+    }
+
+    /// A band index past the bound is dropped, not handed on to size a list.
+    #[test]
+    fn a_band_index_past_the_bound_is_dropped() {
+        let gains = |band: &str| {
+            parse_osc_message(
+                &format!("/omniphony/meter/object/1/band/{band}/gains"),
+                &[OscType::Float(0.5)],
+                CoordinateFormat::Cartesian,
+            )
+        };
+        assert!(matches!(
+            gains("3"),
+            Some(OscEvent::MeterObjectBandGains { band: 3, .. })
+        ));
+        for refused in ["64", "4294967296", "18446744073709551615", "-1"] {
+            assert!(gains(refused).is_none(), "band {refused}");
+        }
     }
 
     #[test]
