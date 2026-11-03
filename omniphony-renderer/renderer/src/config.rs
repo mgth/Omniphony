@@ -196,6 +196,8 @@ pub struct RenderConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub osc_bind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_port: Option<u16>,
     #[serde(
         skip_serializing_if = "Option::is_none",

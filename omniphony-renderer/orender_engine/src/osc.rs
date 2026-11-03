@@ -1,6 +1,6 @@
 use anyhow::Result;
 use rosc::{OscMessage, OscPacket};
-use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -158,6 +158,7 @@ const LOCAL_RELEASE_GRACE: Duration = Duration::from_millis(800);
 /// port to free up within `budget`. The non-conflict path is a single bind.
 /// Releases this process's own port reservation first.
 fn bind_rx_socket(
+    bind: Ipv4Addr,
     rx_port: u16,
     request_yield: bool,
     budget: Duration,
@@ -171,7 +172,7 @@ fn bind_rx_socket(
             *reservation = None;
         }
     }
-    let first_err = match UdpSocket::bind(("0.0.0.0", rx_port)) {
+    let first_err = match UdpSocket::bind((bind, rx_port)) {
         Ok(socket) => return Ok(socket),
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && request_yield => e,
         Err(e) => return Err(e),
@@ -188,7 +189,7 @@ fn bind_rx_socket(
         let deadline = std::time::Instant::now() + LOCAL_RELEASE_GRACE;
         loop {
             std::thread::sleep(YIELD_REBIND_POLL);
-            match UdpSocket::bind(("0.0.0.0", rx_port)) {
+            match UdpSocket::bind((bind, rx_port)) {
                 Ok(socket) => {
                     log::info!("OSC RX port {} reclaimed from the local listener", rx_port);
                     return Ok(socket);
@@ -212,7 +213,7 @@ fn bind_rx_socket(
     let mut resent = false;
     loop {
         std::thread::sleep(YIELD_REBIND_POLL);
-        match UdpSocket::bind(("0.0.0.0", rx_port)) {
+        match UdpSocket::bind((bind, rx_port)) {
             Ok(socket) => {
                 log::info!("OSC RX port {} acquired after yield", rx_port);
                 return Ok(socket);
@@ -238,8 +239,8 @@ fn bind_rx_socket(
 /// as a process-wide reservation, released when the real listener (or the
 /// degraded reporter) binds via `bind_rx_socket` — so the port is never
 /// observably free between negotiation and the listener coming up.
-pub fn negotiate_rx_port(rx_port: u16) -> bool {
-    match bind_rx_socket(rx_port, true, YIELD_REBIND_BUDGET) {
+pub fn negotiate_rx_port(bind: Ipv4Addr, rx_port: u16) -> bool {
+    match bind_rx_socket(bind, rx_port, true, YIELD_REBIND_BUDGET) {
         Ok(socket) => {
             *PORT_RESERVATION.lock().unwrap() = Some((rx_port, socket));
             true
@@ -397,6 +398,9 @@ pub struct OscSender {
     listener_thread: Mutex<Option<JoinHandle<()>>>,
     /// RX port the listener last bound, so `resume` re-acquires the same one.
     rx_port: u16,
+    /// Address the RX port is bound to (`render.osc_bind`): loopback unless
+    /// the host opened it with [`OscSender::set_rx_bind`].
+    rx_bind: Ipv4Addr,
     /// Stop flag + handle for the standby resume-listener thread (active only
     /// while this instance is standing by, waiting for `resume`).
     standby_stop: Arc<AtomicBool>,
@@ -554,6 +558,7 @@ impl OscSender {
             listener_stop: Arc::new(AtomicBool::new(false)),
             listener_thread: Mutex::new(None),
             rx_port: 0,
+            rx_bind: Ipv4Addr::LOCALHOST,
             standby_stop: Arc::new(AtomicBool::new(false)),
             standby_thread: Mutex::new(None),
             listener_bound: false,
@@ -572,6 +577,13 @@ impl OscSender {
     /// embedded liborender host registers nothing so the core stays audio-free.
     pub fn attach_host_handler(&mut self, handler: Arc<dyn HostControlHandler>) {
         self.host_handler = Some(handler);
+    }
+
+    /// The address the next [`Self::start_listener`] binds (and a resume
+    /// re-binds): `0.0.0.0` opens the control port to the network, which the
+    /// user asks for with `render.osc_bind`. Loopback until called.
+    pub fn set_rx_bind(&mut self, bind: Ipv4Addr) {
+        self.rx_bind = bind;
     }
 
     /// Start the OSC registration listener on `rx_port`.
@@ -618,18 +630,27 @@ impl OscSender {
             }
         }
 
-        let rx_socket = match bind_rx_socket(rx_port, request_yield, YIELD_REBIND_BUDGET) {
-            Ok(socket) => socket,
-            Err(e) => {
-                log::error!(
-                    "OSC listener: failed to bind port {} ({}); running without OSC control",
-                    rx_port,
-                    e
-                );
-                self.listener_bound = false;
-                return Ok(());
-            }
-        };
+        if !self.rx_bind.is_loopback() {
+            log::warn!(
+                "OSC: the control port listens on {}:{rx_port}, reachable from the network \
+                 (render.osc_bind); remote clients cannot reach the controls that touch \
+                 files or the process",
+                self.rx_bind
+            );
+        }
+        let rx_socket =
+            match bind_rx_socket(self.rx_bind, rx_port, request_yield, YIELD_REBIND_BUDGET) {
+                Ok(socket) => socket,
+                Err(e) => {
+                    log::error!(
+                        "OSC listener: failed to bind port {} ({}); running without OSC control",
+                        rx_port,
+                        e
+                    );
+                    self.listener_bound = false;
+                    return Ok(());
+                }
+            };
         // The stream transport on the same port number, loopback only (#680).
         // Without it the engine runs on datagrams, as before revision 2.
         let bound_port = rx_socket.local_addr().map(|a| a.port()).unwrap_or(rx_port);
@@ -1080,6 +1101,7 @@ impl OscSender {
 
         let resume_socket = RESUME_SOCKET.lock().unwrap().take();
         let rx_port = self.rx_port;
+        let rx_bind = self.rx_bind;
         let stop = Arc::clone(&self.standby_stop);
         stop.store(false, Ordering::Relaxed);
         let handle = std::thread::Builder::new()
@@ -1109,7 +1131,7 @@ impl OscSender {
                     // release immediately so `resume` can re-bind cleanly).
                     if last_probe.elapsed() >= Duration::from_secs(2) {
                         last_probe = std::time::Instant::now();
-                        if let Ok(probe) = UdpSocket::bind(("0.0.0.0", rx_port)) {
+                        if let Ok(probe) = UdpSocket::bind((rx_bind, rx_port)) {
                             drop(probe);
                             sys::shutdown::request_resume();
                             return;
@@ -1457,7 +1479,7 @@ mod yield_tests {
         });
         *LOCAL_RX_RELEASE.lock().unwrap() = Some(Arc::clone(&stop));
 
-        let socket = bind_rx_socket(port, true, YIELD_REBIND_BUDGET)
+        let socket = bind_rx_socket(Ipv4Addr::LOCALHOST, port, true, YIELD_REBIND_BUDGET)
             .expect("reclaims the port from the local listener");
         assert_eq!(socket.local_addr().unwrap().port(), port);
         // The local listener was signalled (the fast path ran, not a yield).
@@ -1682,7 +1704,8 @@ mod yield_tests {
         // EADDRINUSE — observed as a flake in a repeated release run.
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let port = free_port();
-        let socket = bind_rx_socket(port, true, Duration::from_millis(200)).expect("free port");
+        let socket = bind_rx_socket(Ipv4Addr::LOCALHOST, port, true, Duration::from_millis(200))
+            .expect("free port");
         assert_eq!(socket.local_addr().unwrap().port(), port);
     }
 
@@ -1695,7 +1718,7 @@ mod yield_tests {
             .set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
 
-        let err = bind_rx_socket(port, true, Duration::from_millis(200))
+        let err = bind_rx_socket(Ipv4Addr::LOCALHOST, port, true, Duration::from_millis(200))
             .expect_err("holder never releases the port");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
 
@@ -1717,14 +1740,17 @@ mod yield_tests {
         // listener to release the port: whichever one a sibling test started.
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let port = free_port();
-        assert!(negotiate_rx_port(port), "free port must negotiate");
+        assert!(
+            negotiate_rx_port(Ipv4Addr::LOCALHOST, port),
+            "free port must negotiate"
+        );
         // The reservation keeps the port held: an external bind must fail …
         assert_eq!(
             UdpSocket::bind(("0.0.0.0", port)).unwrap_err().kind(),
             std::io::ErrorKind::AddrInUse
         );
         // … but this process's own listener bind releases it and succeeds.
-        let socket = bind_rx_socket(port, false, Duration::from_millis(100))
+        let socket = bind_rx_socket(Ipv4Addr::LOCALHOST, port, false, Duration::from_millis(100))
             .expect("listener bind must reuse the reserved port");
         assert_eq!(socket.local_addr().unwrap().port(), port);
     }
@@ -1744,8 +1770,8 @@ mod yield_tests {
             drop(holder);
         });
 
-        let socket =
-            bind_rx_socket(port, true, Duration::from_secs(5)).expect("port freed after yield");
+        let socket = bind_rx_socket(Ipv4Addr::LOCALHOST, port, true, Duration::from_secs(5))
+            .expect("port freed after yield");
         assert_eq!(socket.local_addr().unwrap().port(), port);
         t.join().unwrap();
     }

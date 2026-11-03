@@ -15,9 +15,33 @@
 //! Studio launches it with `--osc`; and with OSC on, a CLI whose bridge is
 //! missing waits for Studio to set one instead of exiting with the error.
 
+use std::net::Ipv4Addr;
+
 use crate::engine::OscOptions;
 use renderer::config::RenderConfig;
 use renderer::config_fields;
+
+/// The address an `osc_bind` setting names, if the control port may listen
+/// there: a loopback address (the default, `127.0.0.1`), or `0.0.0.0` for
+/// every interface. A specific outside address is refused too: the local
+/// clients' own controls (quit, yield, resume) are only accepted from
+/// loopback, which such a socket never sees.
+pub fn parse_osc_bind(value: &str) -> Option<Ipv4Addr> {
+    let ip: Ipv4Addr = value.trim().parse().ok()?;
+    (ip.is_loopback() || ip.is_unspecified()).then_some(ip)
+}
+
+/// [`parse_osc_bind`], or loopback with a warning: a mistyped setting must
+/// never open the control port wider than the default.
+fn resolve_osc_bind(value: &str) -> Ipv4Addr {
+    parse_osc_bind(value).unwrap_or_else(|| {
+        log::warn!(
+            "OSC: osc_bind '{value}' is neither a loopback address nor 0.0.0.0; \
+             listening on 127.0.0.1"
+        );
+        Ipv4Addr::LOCALHOST
+    })
+}
 
 /// Settings the host itself pins, above the config: explicit CLI flags, or the
 /// non-zero fields of the C config struct. `None` defers to the config.
@@ -28,6 +52,8 @@ pub struct OscOverrides {
     pub port_out: Option<u16>,
     pub port_in: Option<u16>,
     pub metering: Option<bool>,
+    /// Address the control port listens on (see [`parse_osc_bind`]).
+    pub bind: Option<String>,
 }
 
 /// The resolved OSC server settings.
@@ -41,6 +67,9 @@ pub struct OscSettings {
     pub port_out: u16,
     /// Registration/listener port.
     pub port_in: u16,
+    /// Address the registration/listener port is bound to: loopback unless
+    /// the host or the config opens it (`render.osc_bind`).
+    pub bind: Ipv4Addr,
     /// Pre-subscribe the monitoring target to meter bundles, so a headless or
     /// config-driven target receives them without registering first.
     pub metering: bool,
@@ -89,6 +118,13 @@ impl OscSettings {
                 .metering
                 .or_else(|| render_cfg.and_then(config_fields::osc_metering::get))
                 .unwrap_or(config_fields::osc_metering::DEFAULT),
+            bind: resolve_osc_bind(
+                &overrides
+                    .bind
+                    .clone()
+                    .or_else(|| render_cfg.and_then(config_fields::osc_bind::get))
+                    .unwrap_or_else(|| config_fields::osc_bind::DEFAULT.to_string()),
+            ),
         }
     }
 
@@ -99,6 +135,7 @@ impl OscSettings {
             port_out: self.port_out,
             port_in: self.port_in,
             metering: self.metering,
+            bind: self.bind,
         })
     }
 }
@@ -136,7 +173,57 @@ mod tests {
             assert_eq!(s.host, config_fields::osc_host::DEFAULT);
             assert_eq!(s.port_out, config_fields::osc_port::DEFAULT);
             assert_eq!(s.port_in, config_fields::osc_rx_port::DEFAULT);
+            assert_eq!(s.bind, Ipv4Addr::LOCALHOST);
             assert!(s.options().is_none());
+        });
+    }
+
+    /// The control port stays on this machine unless something opens it, and
+    /// a setting that names anything but loopback or every interface keeps
+    /// it there.
+    #[test]
+    fn the_control_port_listens_on_loopback_unless_opened() {
+        with_env_port(None, || {
+            let on = OscOverrides {
+                enabled: Some(true),
+                ..OscOverrides::default()
+            };
+            let s = OscSettings::resolve(None, &on, false);
+            assert_eq!(s.bind, Ipv4Addr::LOCALHOST);
+            assert_eq!(s.options().map(|o| o.bind), Some(Ipv4Addr::LOCALHOST));
+
+            let open = RenderConfig {
+                osc_bind: Some("0.0.0.0".into()),
+                ..RenderConfig::default()
+            };
+            assert_eq!(
+                OscSettings::resolve(Some(&open), &on, false).bind,
+                Ipv4Addr::UNSPECIFIED
+            );
+            // The host's own setting wins over the config's, as for the ports.
+            let pinned = OscOverrides {
+                bind: Some("127.0.0.1".into()),
+                ..on.clone()
+            };
+            assert_eq!(
+                OscSettings::resolve(Some(&open), &pinned, false).bind,
+                Ipv4Addr::LOCALHOST
+            );
+            for refused in ["192.168.1.10", "::", "localhost", "", "0.0.0.0:9000"] {
+                let cfg = RenderConfig {
+                    osc_bind: Some(refused.into()),
+                    ..RenderConfig::default()
+                };
+                assert_eq!(
+                    OscSettings::resolve(Some(&cfg), &on, false).bind,
+                    Ipv4Addr::LOCALHOST,
+                    "{refused:?}"
+                );
+            }
+            assert_eq!(
+                parse_osc_bind(" 127.0.0.2 "),
+                Some(Ipv4Addr::new(127, 0, 0, 2))
+            );
         });
     }
 

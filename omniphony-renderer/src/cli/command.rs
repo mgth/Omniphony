@@ -219,6 +219,13 @@ pub struct RenderArgs {
     #[arg(long, value_name = "PORT", default_value_t = renderer::runtime_env::default_osc_rx_port())]
     pub osc_rx_port: u16,
 
+    /// Address the OSC control port listens on: 127.0.0.1 (the default) keeps
+    /// it on this machine; 0.0.0.0 opens it to the network (a remote Studio,
+    /// head tracking from a phone). A remote client never gets the controls
+    /// that touch files or the process (bridges, paths, uploads, save, restart).
+    #[arg(long, value_name = "ADDR", default_value = renderer::config_fields::osc_bind::DEFAULT)]
+    pub osc_bind: String,
+
     /// Run as a yieldable (standby) instance: shut down cleanly when another
     /// local instance requests the OSC port via /omniphony/control/yield_port.
     /// Used by Studio-launched standby renderers so an mpv-embedded renderer

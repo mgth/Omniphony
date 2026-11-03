@@ -19,9 +19,39 @@ This document describes the OSC messages exchanged between `orender`, Omniphony 
 | `--osc-host` | `127.0.0.1` | Fixed OSC client target |
 | `--osc-port` | `9000` | Fixed OSC client port |
 | `--osc-rx-port` | `9000` | `orender` receive port for registration and control |
+| `--osc-bind` | `127.0.0.1` | Address the receive port listens on (`render.osc_bind`) |
 
 The fixed client defined by `--osc-host:--osc-port` always receives broadcasts.
 Additional clients can register dynamically.
+
+### Listening address
+
+The receive port listens on **loopback only** by default: only a client on
+the same machine reaches it. `render.osc_bind: 0.0.0.0` (or `--osc-bind
+0.0.0.0`, or the `osc_bind` field of liborender's config struct) opens it to
+the network, for head tracking from a phone or a Studio on another machine.
+Only a loopback address or `0.0.0.0` is taken; anything else listens on
+loopback, with a warning. The stream transport (TCP) is always loopback only.
+
+There is no authentication: whoever reaches the port drives the engine. So a
+client on another machine never gets the controls that touch files, native
+code or the process, whatever `osc_bind` says. They are refused with
+`/omniphony/state/control_error … not_allowed`:
+
+- `render/bridge_path`, `render/bridge_paths` (native libraries the engine
+  loads), `render/input_pipe`;
+- `backend/file/get|list|put`, and `backend/param` for a file parameter;
+- `binaural/hrtf_upload/*`, and `binaural/hrir_source` naming a file;
+- an output correction filter (`config/speakers` with `correctionFilter`);
+- the output file and output backend (`audio/output_file`,
+  `audio/output_backend`, and the same keys through `option`, `options`,
+  `options/apply` and `config/audio`);
+- `layout/export`, the `profile/*` controls, `save_config`,
+  `reload_config`, `restart`, `quit`, `yield_port`, `resume`.
+
+Everything else — gains, positions, the live options, head tracking,
+telemetry subscriptions — stays available to a remote client once the port
+is open.
 
 ## Registration
 

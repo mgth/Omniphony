@@ -119,6 +119,7 @@ fn osc_overrides(args: &RenderArgs, sources: &RenderArgSources<'_>) -> OscOverri
         port_out: explicit("osc_port").then_some(args.osc_port),
         port_in: explicit("osc_rx_port").then_some(args.osc_rx_port),
         metering: pair("osc_metering", "no_osc_metering"),
+        bind: explicit("osc_bind").then(|| args.osc_bind.clone()),
     }
 }
 
@@ -141,6 +142,7 @@ pub(super) fn apply_osc_settings(args: &mut RenderArgs, osc: OscSettings) {
     args.osc_port = osc.port_out;
     args.osc_rx_port = osc.port_in;
     args.osc_metering = osc.metering;
+    args.osc_bind = osc.bind.to_string();
 }
 
 pub(super) fn merge_render_config(
@@ -303,6 +305,7 @@ pub(super) fn effective_to_config(
     renderer::config_fields::osc_metering::store(&mut render, args.osc_metering);
     renderer::config_fields::osc_rx_port::store(&mut render, args.osc_rx_port);
     renderer::config_fields::osc_host::store(&mut render, &args.osc_host);
+    renderer::config_fields::osc_bind::store(&mut render, &args.osc_bind);
     renderer::config_fields::osc_port::store(&mut render, args.osc_port);
     renderer::config_fields::continuous::store(&mut render, args.continuous);
     renderer::config_fields::bed_conform::store(&mut render, args.bed_conform);

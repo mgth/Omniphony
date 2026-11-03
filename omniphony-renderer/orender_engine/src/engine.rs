@@ -50,6 +50,10 @@ pub struct OscOptions {
     /// Pre-subscribe the monitoring target to meter bundles (`render.osc_metering`),
     /// so it receives them without registering first.
     pub metering: bool,
+    /// Address the control port listens on: loopback unless the host or the
+    /// config opens it (`render.osc_bind`, see
+    /// [`crate::osc_settings::parse_osc_bind`]).
+    pub bind: std::net::Ipv4Addr,
 }
 
 /// One block of rendered, interleaved multichannel `f32` PCM.
@@ -435,6 +439,7 @@ impl Engine {
         if let Some(host) = host {
             sender.attach_host_handler(host);
         }
+        sender.set_rx_bind(opts.bind);
         sender.start_listener(opts.port_in, true)?;
         // Meter cadence reads the RendererControl atomic each poll (source of
         // truth, OSC-adjustable, persisted).

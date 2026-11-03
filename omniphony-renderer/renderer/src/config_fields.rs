@@ -241,6 +241,17 @@ render_field_str! {
     field = osc_host
 }
 
+render_field_str! {
+    /// Address the OSC control port listens on (`render.osc_bind`). Loopback
+    /// by default: the control port can load native libraries and write
+    /// files, so only a client on this machine reaches it unless the user
+    /// opens it to the network with `0.0.0.0` (a remote Studio, head tracking
+    /// from a phone). A remote client never gets the controls that touch
+    /// files or the process, whatever this says.
+    pub osc_bind = "127.0.0.1",
+    field = osc_bind
+}
+
 render_field! {
     /// OSC target port (`render.osc_port`).
     pub osc_port: u16 = 9000,

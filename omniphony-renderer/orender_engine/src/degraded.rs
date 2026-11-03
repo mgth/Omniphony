@@ -183,6 +183,7 @@ impl NoBridgeRuntime {
         if let Some(handler) = host_handler {
             sender.attach_host_handler(handler);
         }
+        sender.set_rx_bind(opts.bind);
         sender.start_listener(opts.port_in, request_yield)?;
         self.osc = Some(sender);
         Ok(())
