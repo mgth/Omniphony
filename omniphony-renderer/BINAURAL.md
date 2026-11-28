@@ -239,6 +239,56 @@ Keep `head_tracking.osc_address: /gamerotationvector` and `format: auto`.
 `nxosc` also has a `--profile scenerotator` mode to drive an IEM SceneRotator
 directly instead.
 
+### Sony headphones (Windows / macOS)
+
+[Sony Head Tracker](https://github.com/NicholasSlattery/sony-head-tracker)
+reads compatible Sony headphones exposing the Android Head Tracker HID
+sensor (WH-1000XM5 is its reference device). It emits JSON over loopback UDP,
+not OSC. The optional standard-library Python 3 bridge converts that feed:
+
+```sh
+python scripts/sony_head_tracker_osc.py
+```
+
+Run it from this repository's root, alongside Sony Head Tracker and the
+renderer. OpenTrack is not needed. In Omniphony, set:
+
+```yaml
+render:
+  binaural:
+    output_mode: binaural
+    head_tracking:
+      osc_address: /sony/head
+      format: quat
+```
+
+The bridge listens on `127.0.0.1:4243` (Sony's default JSON port), and sends
+OSC to `127.0.0.1:9000`. Use `--json-port N` if Sony's `--port` is `N-1`,
+`--osc-port` for another renderer port, and `--osc-address` to change the
+tracking address on both sides. Only one consumer can own the JSON port.
+The bridge does not change the renderer's configuration or launch the tracker.
+
+It accepts telemetry schema version 2, validates and normalizes the
+`quaternion`, and changes its component order from Sony's `[w,x,y,z]` to the
+tracking input's `[x,y,z,w]`. It preserves the sensor coordinate frame;
+calibrate **front, left, up** in Studio as described above, then check that
+a fixed front sound stays in place while turning, nodding and tilting your
+head. Toggle **Invert rotation** if needed. Keep Sony's axis settings fixed
+after calibration; recenter in Omniphony after restarting or recentering Sony
+Head Tracker, since that changes the upstream reference frame.
+
+Malformed samples are ignored. If samples stop, no synthetic poses are sent;
+the renderer retains its last pose. The bridge carries orientation only,
+not head position or audio. Device compatibility, axis calibration and total
+motion-to-sound latency need testing on the actual headset; protocol tests
+alone do not establish those properties. See the mpv buffer guidance below.
+
+Bridge checks (no headset or running renderer needed):
+
+```sh
+python -m unittest discover -s scripts -p test_sony_head_tracker_osc.py
+```
+
 ## Room responses (BRIR)
 
 A **binaural room impulse response** set is a measured listening room:
