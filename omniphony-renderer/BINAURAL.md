@@ -255,6 +255,7 @@ renderer. OpenTrack is not needed. In Omniphony, set:
 
 ```yaml
 render:
+  osc: true
   binaural:
     output_mode: binaural
     head_tracking:
@@ -282,6 +283,16 @@ the renderer retains its last pose. The bridge carries orientation only,
 not head position or audio. Device compatibility, axis calibration and total
 motion-to-sound latency need testing on the actual headset; protocol tests
 alone do not establish those properties. See the mpv buffer guidance below.
+
+On Windows, Bluetooth audio can reconnect while the head-tracker HID sensor
+remains unavailable. In a WH-1000XM5 power-cycle test, playback and tracking
+did not resume automatically: reselecting the audio track in mpv and running
+Sony Head Tracker's **Repair Tracker** restored both, without restarting the
+player or this bridge. Use only one tracker instance. If the track is disabled,
+select it again; if tracking stays unavailable, use the tracker's diagnostics
+and Repair function (which may request administrator approval). Then check
+the front direction and recenter in Omniphony if needed. Seamless automatic
+reconnect is not provided by this bridge.
 
 Bridge checks (no headset or running renderer needed):
 
