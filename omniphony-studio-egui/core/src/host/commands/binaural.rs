@@ -484,3 +484,21 @@ mod tests {
         );
     }
 }
+
+/// Sony input is opt-in for this Studio session; no external process is launched.
+pub fn connect_sony_tracker(state: &SharedState) {
+    crate::host::services::sony_tracker::connect(
+        state,
+        crate::host::services::sony_tracker::DEFAULT_PORT,
+    );
+}
+
+pub fn disconnect_sony_tracker(state: &SharedState) {
+    crate::host::services::sony_tracker::disconnect(state);
+}
+
+pub use crate::host::services::sony_tracker::Phase as SonyTrackerPhase;
+
+pub fn sony_tracker_status(state: &SharedState) -> crate::host::services::sony_tracker::Status {
+    crate::host::services::sony_tracker::status(state)
+}

@@ -879,6 +879,32 @@ impl StudioSpike {
     }
 
     fn tracking_rows(&mut self, ui: &mut Ui, doc: Option<&serde_json::Value>, step: usize) {
+        let sony = cmd::sony_tracker_status(&self.host);
+        widgets::label_row(ui, t("binaural.sony.title"), |ui| {
+            if sony.enabled {
+                if ui.button(t("binaural.sony.disconnect")).clicked() {
+                    cmd::disconnect_sony_tracker(&self.host);
+                }
+            } else if ui.button(t("binaural.sony.connect")).clicked() {
+                cmd::connect_sony_tracker(&self.host);
+            }
+        });
+        let status_key = match sony.phase {
+            cmd::SonyTrackerPhase::Disconnected => "binaural.sony.disconnected",
+            cmd::SonyTrackerPhase::Waiting => "binaural.sony.waiting",
+            cmd::SonyTrackerPhase::Receiving => "binaural.sony.receiving",
+            cmd::SonyTrackerPhase::Stale => "binaural.sony.stale",
+            cmd::SonyTrackerPhase::Error => "binaural.sony.error",
+        };
+        widgets::note(ui, t(status_key));
+        if let Some(device) = &sony.device {
+            ui.label(device);
+        }
+        if let Some(error) = &sony.error {
+            ui.label(RichText::new(error).color(theme::WARN));
+        }
+        widgets::note(ui, t("binaural.sony.help"));
+
         let calibrated = flag(doc, &["tracking", "axesCalibrated"], false);
         // Where the calibration is up to, in the user's terms.
         if calibrated {

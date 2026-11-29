@@ -223,6 +223,36 @@ It is a time constant, defined for a 30 Hz source: a 100 Hz tracker settles in
 the same milliseconds for the same value, not three times slower;
 with Game Rotation Vector you can usually lower it.
 
+### Sony Head Tracker in Studio
+
+Studio can receive the version 2 JSON feed from
+[Sony Head Tracker](https://github.com/NicholasSlattery/sony-head-tracker)
+directly. The tracker application still reads the Sony HID sensor; no Python
+bridge is needed when Studio owns the connection.
+
+1. Start Sony Head Tracker with its default ports (JSON on `127.0.0.1:4243`).
+   Close any Python bridge or other consumer of that JSON port first.
+2. In Studio, select headphones, enable **Advanced settings**, expand
+   **Renderer**, and find **Head tracking**. Click **Connect** on the
+   **Sony tracking** row.
+3. The input status changes from waiting to receiving when valid samples
+   arrive, and shows the reported headset name. Studio sets the renderer's
+   tracking address to `/sony/head` and format to `quat`; save these renderer
+   options with **Save** if wanted. The connection itself is transient and
+   must be enabled again for each Studio session.
+4. Face forward and press **Recenter**. Use the three-pose axis calibration
+   above when needed; do not assume Sony's configured axes match the head.
+
+**Disconnect** stops receiving and releases the JSON port. If input stops for
+two seconds, Studio reports the interruption and keeps the renderer's last
+pose; valid samples resume tracking without reconnecting Studio. The receiver
+continues while Studio is minimised, and closes when Studio quits. A renderer
+handoff between the standalone engine and mpv restates the tracking input
+settings. This does not repair Bluetooth/HID discovery or restore a disabled
+player audio track: after a headset power cycle, Sony Head Tracker may still
+need **Repair Tracker**, and the player may need its audio track reselected.
+Check the front direction after any upstream restart and recenter as needed.
+
 ### Other sources
 
 The setup above uses a phone, but any OSC orientation source works. For the

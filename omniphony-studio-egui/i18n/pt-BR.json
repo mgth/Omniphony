@@ -846,7 +846,7 @@
   "binaural.reverbSize": "Tamanho da sala (×)",
   "binaural.reverbBassDecay": "Decaimento dos graves (× RT60)",
   "binaural.reverbTrebleDecay": "Decaimento dos agudos (× RT60)",
-  "binaural.headTrackingTitle": "Rastreamento de cabeça (Sensors2OSC)",
+  "binaural.headTrackingTitle": "Rastreamento de cabeça",
   "binaural.recenter": "Recentralizar",
   "binaural.calibrateAxes": "Calibrar eixos",
   "binaural.calibratePromptLeft": "Vire a cabeça para a esquerda e pressione de novo.",
@@ -1045,5 +1045,14 @@
   "help.sourceBounds": "Uma caixa na qual o renderizador ouve as fontes. Ligada, ela silencia toda fonte fora dela: um objeto pela sua posição, um canal do bed pela do seu alto-falante. Arraste uma borda da caixa na planta ou no perfil para mover esse lado, ou arraste dentro da caixa para movê-la inteira. As fontes em cinza são as silenciadas. Um lado deixado na parede não limita nada desse lado.",
   "help.sourceBounds.enabled": "Silencia toda fonte fora da caixa. Mover uma borda ou escolher uma predefinição a liga. Desligada, a caixa é mantida mas não silencia nada.",
   "help.sourceBounds.presets": "Alturas mantém tudo acima da camada do bed, Piso a camada do bed e abaixo; o limite fica meio passo acima do nível dos ouvidos, na resolução de altura mais fina de um fluxo. Frente e Trás mantêm as metades à frente e atrás do ouvinte. Tudo devolve todas as fontes.",
-  "sourceBounds.rowExcluded": "Fora dos limites das fontes: não renderizada"
+  "sourceBounds.rowExcluded": "Fora dos limites das fontes: não renderizada",
+  "binaural.sony.title": "Rastreamento Sony",
+  "binaural.sony.connect": "Conectar",
+  "binaural.sony.disconnect": "Desconectar",
+  "binaural.sony.disconnected": "Entrada Sony desativada.",
+  "binaural.sony.waiting": "Aguardando em UDP 127.0.0.1:4243.",
+  "binaural.sony.receiving": "Recebendo orientação Sony.",
+  "binaural.sony.stale": "Nenhuma amostra válida por 2 segundos; última pose mantida.",
+  "binaural.sony.error": "Não foi possível abrir a entrada Sony.",
+  "binaural.sony.help": "Execute o Sony Head Tracker separadamente. Feche a ponte Python e outros receptores JSON antes. Olhe para a frente e recentralize após conectar; calibre os eixos se necessário. Salve as opções do renderizador com Salvar."
 }

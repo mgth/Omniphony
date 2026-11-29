@@ -130,6 +130,7 @@ impl HostPaths {
 /// compiler saying the same thing.
 pub struct SharedState {
     pub(crate) jobs: crate::host::services::jobs::Jobs,
+    pub(crate) sony_tracker: Mutex<crate::host::services::sony_tracker::Status>,
     pub(crate) config: crate::host::config::RuntimeConfig,
     pub(crate) inner: SharedLive,
     pub(crate) osc_tx: ControlTx,
@@ -178,6 +179,7 @@ impl SharedState {
     ) -> Self {
         Self {
             jobs: Default::default(),
+            sony_tracker: Default::default(),
             config: crate::host::config::RuntimeConfig::new(&config_dir, waker.clone()),
             inner,
             osc_tx,
@@ -355,6 +357,7 @@ pub(crate) mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let state = SharedState {
             jobs: Default::default(),
+            sony_tracker: Default::default(),
             config: crate::host::config::RuntimeConfig::memory(),
             inner: Arc::new(Mutex::new(crate::osc::dispatch::Live::new(
                 crate::model::app_state::AppState::new(Vec::new()),

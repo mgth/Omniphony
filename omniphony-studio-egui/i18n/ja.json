@@ -846,7 +846,7 @@
   "binaural.reverbSize": "部屋の大きさ（×）",
   "binaural.reverbBassDecay": "低音の減衰（× RT60）",
   "binaural.reverbTrebleDecay": "高音の減衰（× RT60）",
-  "binaural.headTrackingTitle": "ヘッドトラッキング（Sensors2OSC）",
+  "binaural.headTrackingTitle": "ヘッドトラッキング",
   "binaural.recenter": "再センタリング",
   "binaural.calibrateAxes": "軸を校正",
   "binaural.calibratePromptLeft": "頭を左に向けて、もう一度押してください。",
@@ -1045,5 +1045,14 @@
   "help.sourceBounds": "レンダラーがソースを聞くボックスです。オンのとき、ボックス外のソースはすべてミュートされます。オブジェクトはその位置で、ベッドチャンネルはそのスピーカーの位置で判定されます。平面図または側面図でボックスの辺をドラッグするとその辺が動き、ボックスの内側をドラッグすると全体が動きます。灰色のソースはミュートされています。壁まで広げた辺はその側を制限しません。",
   "help.sourceBounds.enabled": "ボックス外のソースをすべてミュートします。辺を動かすかプリセットを選ぶとオンになります。オフのときボックスは保持されますが何もミュートしません。",
   "help.sourceBounds.presets": "ハイトはベッド層より上のすべてを、床はベッド層とその下を残します。境界は耳の高さから半ステップ上で、ストリームが符号化する最も細かい高さ分解能に合わせています。前方と後方はリスナーの前と後ろの半分を残します。すべてはすべてのソースを戻します。",
-  "sourceBounds.rowExcluded": "ソース範囲外：レンダリングされません"
+  "sourceBounds.rowExcluded": "ソース範囲外：レンダリングされません",
+  "binaural.sony.title": "Sony ヘッドトラッキング",
+  "binaural.sony.connect": "接続",
+  "binaural.sony.disconnect": "切断",
+  "binaural.sony.disconnected": "Sony 入力はオフです。",
+  "binaural.sony.waiting": "UDP 127.0.0.1:4243 で待機中。",
+  "binaural.sony.receiving": "Sony の姿勢データを受信中。",
+  "binaural.sony.stale": "2 秒間有効なデータがありません。最後の姿勢を保持します。",
+  "binaural.sony.error": "Sony 入力を開けませんでした。",
+  "binaural.sony.help": "Sony Head Tracker を別途起動してください。Python ブリッジや他の JSON 受信アプリを終了してください。接続後は正面を向いて再センタリングし、必要に応じて軸を校正してください。レンダラーの設定は保存ボタンで保存します。"
 }
