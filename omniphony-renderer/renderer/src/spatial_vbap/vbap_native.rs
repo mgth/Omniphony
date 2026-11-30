@@ -523,28 +523,36 @@ impl ListenerLayer {
         self.members.get(i).copied().unwrap_or(false)
     }
 
-    /// The directions to triangulate: the real loudspeakers, moved as the
-    /// mode says, then the shadows. The second list holds, per direction,
-    /// the real loudspeakers a shadow folds onto (empty for the real ones).
-    /// Build time only.
-    fn panning_dirs(&self, ls_dirs_deg: &[[f32; 2]]) -> (Vec<[f32; 2]>, Vec<Vec<usize>>) {
+    /// The real loudspeakers' directions as the panner takes them: the
+    /// listener layer at 0° when flattened, lifted to the horizon from below
+    /// it in shadow mode, everything else as placed. What a pan without a
+    /// triangulation (two loudspeakers, a layout the hull cannot close) uses
+    /// in place of the shadows. Build time only.
+    pub fn effective_dirs(&self, ls_dirs_deg: &[[f32; 2]]) -> Vec<[f32; 2]> {
         let mut dirs = ls_dirs_deg.to_vec();
+        for (i, dir) in dirs.iter_mut().enumerate() {
+            if !self.member(i) {
+                continue;
+            }
+            match self.mode {
+                ListenerLayerMode::AsPlaced => {}
+                ListenerLayerMode::Flatten => dir[1] = 0.0,
+                ListenerLayerMode::Shadow => dir[1] = dir[1].max(0.0),
+            }
+        }
+        dirs
+    }
+
+    /// The directions to triangulate: the real loudspeakers, moved as the
+    /// mode says ([`Self::effective_dirs`]), then the shadows. The second
+    /// list holds, per direction, the real loudspeakers a shadow folds onto
+    /// (empty for the real ones). Build time only.
+    fn panning_dirs(&self, ls_dirs_deg: &[[f32; 2]]) -> (Vec<[f32; 2]>, Vec<Vec<usize>>) {
+        let mut dirs = self.effective_dirs(ls_dirs_deg);
         let mut folds = vec![Vec::new(); dirs.len()];
         match self.mode {
-            ListenerLayerMode::AsPlaced => {}
-            ListenerLayerMode::Flatten => {
-                for (i, dir) in dirs.iter_mut().enumerate() {
-                    if self.member(i) {
-                        dir[1] = 0.0;
-                    }
-                }
-            }
+            ListenerLayerMode::AsPlaced | ListenerLayerMode::Flatten => {}
             ListenerLayerMode::Shadow => {
-                for (i, dir) in dirs.iter_mut().enumerate() {
-                    if self.member(i) {
-                        dir[1] = dir[1].max(0.0);
-                    }
-                }
                 // Lowest first: of loudspeakers stacked on one azimuth, the
                 // one nearest the shadow owns it.
                 let mut owners: Vec<usize> = (0..dirs.len())

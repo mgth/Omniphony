@@ -330,8 +330,11 @@ impl VbapTopologyBuildPlan {
             names,
             error
         );
+        // The listener layer moved as for the panner: flattened, or lifted
+        // to the horizon, so the fallback keeps the channels where the
+        // chosen mode puts them.
         Box::new(DegenerateVbapBackend::with_omni(
-            self.positions.clone(),
+            self.listener_layer.effective_dirs(&self.positions),
             collect_omni_mask(&self.layout),
         ))
     }
@@ -675,12 +678,13 @@ fn build_vbap_build_plan(
     };
 
     // Fewer than 3 spatializable speakers can't be triangulated: pan them with
-    // the degenerate-VBAP backend (same direction-only model) instead. Larger but
-    // still-degenerate sets are caught at build time in
-    // `VbapTopologyBuildPlan::build_gain_model`.
+    // the degenerate-VBAP backend (same direction-only model) instead, on the
+    // directions the listener-layer mode gives them (no shadows: there is no
+    // hull to close). Larger but still-degenerate sets are caught at build
+    // time in `VbapTopologyBuildPlan::build_gain_model`.
     if positions.len() < 3 {
         return Some(BackendBuildPlan::Degenerate(DegenerateVbapBuildPlan {
-            positions,
+            positions: listener_layer.effective_dirs(&positions),
             omni: collect_omni_mask(layout),
         }));
     }
@@ -1993,6 +1997,92 @@ mod tests {
             spec.default,
             ParamValue::Text(ListenerLayerMode::AsPlaced.as_str().to_string())
         );
+    }
+
+    /// The gains a model gives a source at `[azimuth, elevation]` on the
+    /// unit sphere (layout convention, negative to the left).
+    fn gains_toward(model: &dyn GainModel, direction: [f32; 2]) -> Vec<f32> {
+        let (x, y, z) = crate::spatial_vbap::spherical_to_adm(direction[0], direction[1], 1.0);
+        let mut request = build_config().request_template;
+        request.adm_position = [x as f64, y as f64, z as f64];
+        model.gains_at(&request)
+    }
+
+    /// Two loudspeakers have no hull: they pan pairwise, on the directions
+    /// the listener-layer mode gives them. A stereo pair with L 20° up
+    /// keeps the L channel on L once flattened, and a crossover band of a
+    /// centre under the screen and a raised R keeps the dialogue on C in
+    /// shadow mode. As placed, both leak to R.
+    #[test]
+    fn two_loudspeakers_pan_on_the_listener_layer_directions() {
+        use crate::backend_params::ParamValue;
+        use crate::speaker_layout::Speaker;
+        let mode = |value: &str| [("listener_layer_mode", ParamValue::Text(value.to_string()))];
+        let model = |layout: &SpeakerLayout, value: &str| {
+            let plan = volumetric_plan(layout, &mode(value)).expect("a plan");
+            assert!(
+                matches!(plan, BackendBuildPlan::Degenerate(_)),
+                "two loudspeakers pan without a hull"
+            );
+            plan.build_gain_model().expect("the model builds")
+        };
+
+        let stereo = SpeakerLayout::from_speakers(vec![
+            Speaker::new("L", -30.0, 20.0),
+            Speaker::new("R", 30.0, 0.0),
+            // A layout needs three entries; only two spatialize.
+            Speaker::new_with_spatialize("LFE", 0.0, 0.0, false),
+        ])
+        .unwrap();
+        let placed = gains_toward(model(&stereo, "as_placed").as_ref(), [-30.0, 0.0]);
+        assert!(placed[1] > 0.05, "as placed, R leaks: {placed:?}");
+        let flat = gains_toward(model(&stereo, "flatten").as_ref(), [-30.0, 0.0]);
+        assert!(flat[0] > 0.999 && flat[1] < 1e-3, "flattened: {flat:?}");
+
+        let band = SpeakerLayout::from_speakers(vec![
+            Speaker::new("C", 0.0, -10.0),
+            Speaker::new("R", 30.0, 10.0),
+            Speaker::new_with_spatialize("LFE", 0.0, 0.0, false),
+        ])
+        .unwrap();
+        let placed = gains_toward(model(&band, "as_placed").as_ref(), [0.0, 0.0]);
+        assert!(placed[1] > 0.1, "as placed, R leaks: {placed:?}");
+        let shadow = gains_toward(model(&band, "shadow").as_ref(), [0.0, 0.0]);
+        assert!(
+            shadow[0] > 0.999 && shadow[1] < 1e-3,
+            "C lifted to the horizon: {shadow:?}"
+        );
+    }
+
+    /// A layout the hull cannot close falls back to the same pairwise pan:
+    /// it too takes the directions the listener-layer mode gives.
+    #[test]
+    fn the_triangulation_fallback_pans_on_the_listener_layer_directions() {
+        use crate::backend_params::ParamValue;
+        use crate::speaker_layout::Speaker;
+        let layout = SpeakerLayout::from_speakers(vec![
+            Speaker::new("L", -30.0, 20.0),
+            Speaker::new("R", 30.0, 20.0),
+            Speaker::new("C", 0.0, -10.0),
+            Speaker::new("Ls", -110.0, 0.0),
+            Speaker::new("Rs", 110.0, 0.0),
+        ])
+        .unwrap();
+        for (value, source, speaker) in [("flatten", [-30.0, 0.0], 0), ("shadow", [0.0, 0.0], 2)] {
+            let bag = [("listener_layer_mode", ParamValue::Text(value.to_string()))];
+            let Some(BackendBuildPlan::Volumetric(plan)) = volumetric_plan(&layout, &bag) else {
+                panic!("expected a volumetric plan");
+            };
+            let fallback = plan.vbap.degenerate_fallback("forced by the test");
+            let gains = gains_toward(fallback.as_ref(), source);
+            for (i, gain) in gains.iter().enumerate() {
+                let expected = if i == speaker { 1.0 } else { 0.0 };
+                assert!(
+                    (gain - expected).abs() < 1e-3,
+                    "{value}, {source:?}: {gains:?}"
+                );
+            }
+        }
     }
 
     #[test]

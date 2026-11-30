@@ -696,6 +696,12 @@ hull cannot cut across:
   face joins — a virtual loudspeaker on the ring between them (halfway in
   azimuth, at their mean elevation) closes it, folded onto both at `1/√2`.
 
+Two loudspeakers (a stereo pair, a crossover band of two), or a layout the
+hull cannot close, pan pairwise without a triangulation: they take the
+listener layer as the mode moves it — flattened, or lifted to the horizon —
+and no shadow (`two_loudspeakers_pan_on_the_listener_layer_directions`,
+`the_triangulation_fallback_pans_on_the_listener_layer_directions`).
+
 On the home 5.1.4: L alone at (−30°, 0°) and at (−30°, 10°); L 0.740, C
 0.673 at (−15°, 0°); L 0.860, Ls 0.511 at (−60°, 0°), nothing on C; at
 (−30°, 30°) L 0.878 and TFL 0.463 (0.088 on R and TFR, from the virtual
