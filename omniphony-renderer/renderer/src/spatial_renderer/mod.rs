@@ -973,12 +973,14 @@ impl SpatialRenderer {
         // Latency of the path this frame takes: the speaker path and the
         // cascaded binaural path both mix through the main speaker stage
         // (crossover included); the plain binaural path bypasses the
-        // crossover entirely; the BRIR stage adds its own block, and the
+        // crossover entirely; the HRTF stage adds its ITD interpolator's
+        // lookahead, the BRIR stage its own block in its place, and the
         // output correction its own on the speaker path. Cached for
         // [`Self::output_latency_samples`].
+        let hrtf_stage_latency = crate::binaural::itd_delay::LOOKAHEAD;
         self.last_output_latency = if binaural_active && !(cascade_active && self.cascade.is_some())
         {
-            0
+            hrtf_stage_latency
         } else {
             self.speaker_stage
                 .crossover_filter_bank
@@ -986,6 +988,8 @@ impl SpatialRenderer {
                 .map_or(0, |b| b.latency_samples())
                 + if brir_in_use {
                     self.brir.latency_samples()
+                } else if binaural_active {
+                    hrtf_stage_latency
                 } else {
                     0
                 }
@@ -1749,8 +1753,10 @@ impl SpatialRenderer {
     /// Constant DSP latency of the rendered output, in samples at the engine
     /// sample rate: input PCM fed to [`Self::render_frame`] emerges this many
     /// samples later in the rendered stream. 0 for the default filters;
-    /// non-zero when the linear-phase FIR crossover sits on the rendered path
-    /// or the cascaded binaural path convolves a BRIR set.
+    /// non-zero when the linear-phase FIR crossover sits on the rendered path,
+    /// on the HRTF binaural paths (the ITD interpolator's lookahead, see
+    /// [`crate::binaural::itd_delay`]), or when the cascaded binaural path
+    /// convolves a BRIR set.
     /// Reflects the path the LAST rendered frame took (0 before the first
     /// frame) and may change mid-stream when the crossover engine or the
     /// output mode is switched live. Hosts subtract `latency / sample_rate`

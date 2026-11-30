@@ -35,6 +35,7 @@ pub mod diffuse_field;
 pub mod head_pose;
 pub mod hrir;
 pub mod itd;
+pub mod itd_delay;
 pub mod measured;
 pub mod prtf;
 pub mod reflections;
@@ -48,7 +49,7 @@ pub use brir_stage::{BrirStage, BrirStatus, BrirSummary};
 pub use head_pose::HeadPose;
 pub use tracking::{CalibrationStep, HeadTracking, HeadTrackingFormat};
 
-use crate::delay_line::DelayLine;
+use itd_delay::ItdDelay;
 
 /// Gain of a direct (non-spatialized) bus into each ear: constant power, the
 /// binaural stage's standing policy for the LFE (issue #156). Shared by the
@@ -263,8 +264,8 @@ const EAR_RUN: usize = 128;
 
 /// Per-input-channel binaural DSP state, lazily created on first use.
 struct ChannelDsp {
-    delay_l: DelayLine,
-    delay_r: DelayLine,
+    delay_l: ItdDelay,
+    delay_r: ItdDelay,
     conv_l: EarConvolver,
     conv_r: EarConvolver,
     /// Early-reflection bank. Allocated with the state (the ring is the big
@@ -300,8 +301,8 @@ impl ChannelDsp {
     fn new(sample_rate: u32) -> Self {
         let max_delay = (ITD_MAX_S * sample_rate as f32).ceil() as usize;
         Self {
-            delay_l: DelayLine::new(max_delay),
-            delay_r: DelayLine::new(max_delay),
+            delay_l: ItdDelay::new(max_delay),
+            delay_r: ItdDelay::new(max_delay),
             conv_l: EarConvolver::new(),
             conv_r: EarConvolver::new(),
             refl: ReflectionBank::new(sample_rate),
@@ -1165,13 +1166,17 @@ impl BinauralRenderer {
                     .max(MIN_DISTANCE_M);
                 let images = reflections::first_order_images(src_m, room_m);
                 let c_sound = itd::SPEED_OF_SOUND;
+                let itd_lookahead_s = itd_delay::LOOKAHEAD as f32 / self.sample_rate as f32;
                 for (i, img) in images.iter().enumerate() {
                     let d_img = (img[0] * img[0] + img[1] * img[1] + img[2] * img[2])
                         .sqrt()
                         .max(MIN_DISTANCE_M);
                     // Relative to the direct path so the direct sound keeps
                     // zero added latency (A/V sync unchanged).
-                    let rel_delay_s = (d_img - d_src).max(0.0) / c_sound;
+                    // Plus the direct path's interpolator lookahead (see
+                    // `itd_delay`), so the reflections keep their place
+                    // behind the direct sound.
+                    let rel_delay_s = (d_img - d_src).max(0.0) / c_sound + itd_lookahead_s;
                     // Head-relative direction → broadband ILD pan (no HRIR
                     // conv per reflection: one tap + one multiply per ear)
                     // and the image's own ITD, added to each ear's tap delay:
@@ -1922,10 +1927,13 @@ mod tests {
             .position(|(w, d)| (w[0] - d[0]).abs() > 1e-6 || (w[1] - d[1]).abs() > 1e-6)
             .expect("no reflections at all");
         // 0.7 m of extra path = 98 samples, minus the smoothing of the
-        // tap gain ramping up over the first block.
+        // tap gain ramping up over the first block, behind the direct
+        // sound's ITD interpolator lookahead.
+        let la = itd_delay::LOOKAHEAD;
         assert!(
-            (80..=100).contains(&first_diff),
-            "nearest reflection lands at sample {first_diff}, expected ≈ 98 (0.7 m)"
+            (80 + la..=100 + la).contains(&first_diff),
+            "nearest reflection lands at sample {first_diff}, expected ≈ {} (0.7 m)",
+            98 + la
         );
     }
 
@@ -2702,5 +2710,119 @@ mod tests {
         assert_eq!(render(EAR_RUN), one_at_a_time, "blocks of exactly one run");
         assert_eq!(render(EAR_RUN + 1), one_at_a_time, "a run and one sample");
         assert_eq!(render(40), one_at_a_time, "live-sized blocks");
+    }
+
+    /// Per-band energy (dB) of `h` in third-octave-ish bands centred on
+    /// `centres`, read off a zero-padded FFT.
+    fn band_db(h: &[f32], centres: &[f32]) -> Vec<f32> {
+        use realfft::RealFftPlanner;
+        let n = 4096;
+        let mut buf = vec![0.0f32; n];
+        buf[..h.len()].copy_from_slice(h);
+        let fft = RealFftPlanner::<f32>::new().plan_fft_forward(n);
+        let mut spec = fft.make_output_vec();
+        fft.process(&mut buf, &mut spec).unwrap();
+        let bin = 48_000.0 / n as f32;
+        centres
+            .iter()
+            .map(|&fc| {
+                let (lo, hi) = (fc / 2f32.powf(1.0 / 6.0), fc * 2f32.powf(1.0 / 6.0));
+                let e: f32 = spec
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| (lo..hi).contains(&(*k as f32 * bin)))
+                    .map(|(_, c)| c.norm_sqr())
+                    .sum();
+                10.0 * e.max(1e-30).log10()
+            })
+            .collect()
+    }
+
+    /// Issue #891: the shadowed ear must keep the treble of its HRIR. The
+    /// ITD is a fraction of a sample almost everywhere off the median plane,
+    /// and the delay line read that fraction by linear interpolation — a
+    /// low-pass on the far ear alone, −1 dB at 8 kHz and −3.5 to −4.6 dB
+    /// over 10–20 kHz, by an amount that followed the direction, for every
+    /// HRTF set. Per ear, the rendered response must match the kernel it
+    /// was convolved with, band by band, all round the listener (the
+    /// 7.1.4 directions and a full turn in 5° steps, off the lattice too).
+    #[test]
+    fn both_ears_keep_the_spectrum_of_their_hrir() {
+        let centres = [1_000.0f32, 2_000.0, 4_000.0, 8_000.0, 12_500.0, 16_000.0];
+        let mut dirs: Vec<(f32, f32)> = vec![
+            (0.0, 0.0),
+            (-30.0, 0.0),
+            (30.0, 0.0),
+            (-90.0, 0.0),
+            (90.0, 0.0),
+            (-135.0, 0.0),
+            (135.0, 0.0),
+            (-45.0, 45.0),
+            (45.0, 45.0),
+            (-135.0, 45.0),
+            (135.0, 45.0),
+        ];
+        dirs.extend((0..72).map(|k| (k as f32 * 5.0 + 2.5, 0.0)));
+        for source in [HrirSource::SafKemar, HrirSource::Synthetic] {
+            let mut r = BinauralRenderer::new(48_000);
+            r.set_synchronous_builds(true);
+            r.ensure_source(&source, itd::DEFAULT_HEAD_RADIUS_M, false);
+            let n = 512;
+            for &(az, el) in &dirs {
+                let (x, y, z) = omniphony_geometry::f32::from_spherical(az, el, 1.0);
+                let pos = [x as f64, y as f64, z as f64];
+                r.clear_history();
+                let silent = vec![0.0f32; n];
+                let mut sink = vec![0.0f32; n * 2];
+                r.render_frame(
+                    &silent,
+                    1,
+                    n,
+                    &dry_params(),
+                    &[pos],
+                    &[ChannelGain::flat(1.0)],
+                    &[],
+                    None,
+                    &mut sink,
+                );
+                let mut input = vec![0.0f32; n];
+                input[0] = 1.0;
+                let mut out = vec![0.0f32; n * 2];
+                r.render_frame(
+                    &input,
+                    1,
+                    n,
+                    &dry_params(),
+                    &[pos],
+                    &[ChannelGain::flat(1.0)],
+                    &[],
+                    None,
+                    &mut out,
+                );
+                let mut kernel = HrirPair {
+                    left: [0.0; HRIR_LEN],
+                    right: [0.0; HRIR_LEN],
+                };
+                let key = r.hrir.set.quantize_direction(
+                    az,
+                    el,
+                    crate::live_params::HrirUpdateLattice::default().subdiv(),
+                );
+                r.hrir.set.at_key(key, &mut kernel);
+                let len = r.hrir.set.len();
+                for (ear, k) in [(0usize, &kernel.left[..len]), (1, &kernel.right[..len])] {
+                    let rendered: Vec<f32> = (0..n).map(|s| out[2 * s + ear]).collect();
+                    let got = band_db(&rendered, &centres);
+                    let want = band_db(k, &centres);
+                    for ((fc, g), w) in centres.iter().zip(&got).zip(&want) {
+                        assert!(
+                            (g - w).abs() < 0.3,
+                            "{} at ({az}, {el}), ear {ear}, {fc} Hz: rendered {g:.2} dB, HRIR {w:.2} dB",
+                            source.as_str()
+                        );
+                    }
+                }
+            }
+        }
     }
 }
