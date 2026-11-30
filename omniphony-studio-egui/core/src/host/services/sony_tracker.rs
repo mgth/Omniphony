@@ -177,6 +177,10 @@ impl SonyTracker {
             state.pose.clear();
         }
         let socket = self.socket.as_ref().unwrap();
+        // The session the samples this pass reads belong to, read before the
+        // socket: a handoff landing in between rejects them instead of handing
+        // the previous renderer's orientation to the next one.
+        let session = state.pose.session();
         let mut buffer = [0_u8; MAX_PACKET + 1];
         let mut latest = None;
         // Bound each pass, keeping only the latest valid orientation: an input
@@ -213,9 +217,12 @@ impl SonyTracker {
         if let Some(quat) = latest {
             // The listener takes at most one pose per notice, and a newer one
             // replaces an unsent one: a tick cannot leave a rotation queued
-            // behind the ones before it.
+            // behind the ones before it. The pose is tagged with the session
+            // it was sampled in, so a handoff that happens after this read
+            // still rejects it.
             state.pose.put(
                 &state.osc_tx,
+                session,
                 ADDRESS,
                 quat.into_iter().map(rosc::OscType::Float).collect(),
             );
@@ -474,9 +481,12 @@ mod tests {
         assert!(outbox.try_recv().is_err());
         // A pose decoded for the renderer that is going away is not handed to
         // its successor.
-        state
-            .pose
-            .put(&state.osc_tx, ADDRESS, vec![rosc::OscType::Float(0.25); 4]);
+        state.pose.put(
+            &state.osc_tx,
+            state.pose.session(),
+            ADDRESS,
+            vec![rosc::OscType::Float(0.25); 4],
+        );
         assert!(state.pose.pending());
         state.inner.lock().unwrap().app.producer_epoch = Some(123);
         service.tick(&state, now + POLL * 2);

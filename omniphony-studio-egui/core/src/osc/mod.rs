@@ -207,7 +207,8 @@ impl SendWindow {
     }
 }
 
-/// The one head rotation that has not reached the renderer yet.
+/// The one head rotation that has not reached the renderer yet, bound to the
+/// connection it was sampled under.
 ///
 /// A tracker emits a pose every few tens of milliseconds, and the listener
 /// sends from a loop that also waits on the socket: a rotation queued in order
@@ -216,6 +217,14 @@ impl SendWindow {
 /// for a connection nobody wants any more. This slot holds one pose,
 /// replaceable, and one queued notice that a pose is worth sending. A newer
 /// pose overwrites an unsent one; the listener takes at most one per notice.
+///
+/// The session is what keeps a pose on the connection it was sampled under.
+/// A user can point Studio at another renderer while the listener is still on
+/// the first one: the reconnect is queued, and a sample read before the
+/// listener applies it belongs to the old renderer still. [`invalidate`]
+/// runs at the handoff, so a pose stored under the previous session — even
+/// one whose notice the listener has already taken — is dropped instead of
+/// being sent to a renderer that never saw a sample.
 #[derive(Clone, Default)]
 pub struct LatestPose {
     inner: Arc<LatestPoseInner>,
@@ -223,16 +232,36 @@ pub struct LatestPose {
 
 #[derive(Default)]
 struct LatestPoseInner {
-    /// Address and arguments of the pose waiting, if one is.
-    pose: Mutex<Option<(String, Vec<OscType>)>>,
+    /// Address and arguments of the pose waiting, and its session.
+    pose: Mutex<Option<PendingPose>>,
     /// A [`Control::SendLatest`] is already in the channel. At most one is.
     queued: AtomicBool,
+    /// Bumped at every handoff, so a pose names the session it was sampled in.
+    session: AtomicU64,
+}
+
+struct PendingPose {
+    address: String,
+    args: Vec<OscType>,
+    session: u64,
 }
 
 impl LatestPose {
-    /// Store a pose; one still waiting is replaced, not queued behind.
-    pub fn put(&self, tx: &ControlTx, address: &str, args: Vec<OscType>) {
-        *self.inner.pose.lock().unwrap() = Some((address.to_owned(), args));
+    /// The session a sample read now belongs to. The source reads this once
+    /// per pass, before it reads the socket: a handoff landing in between then
+    /// rejects the sample rather than handing the previous renderer's
+    /// orientation to the next one.
+    pub fn session(&self) -> u64 {
+        self.inner.session.load(Ordering::Acquire)
+    }
+
+    /// Store a pose sampled under `session`; one still waiting is replaced.
+    pub fn put(&self, tx: &ControlTx, session: u64, address: &str, args: Vec<OscType>) {
+        *self.inner.pose.lock().unwrap() = Some(PendingPose {
+            address: address.to_owned(),
+            args,
+            session,
+        });
         if !self.inner.queued.swap(true, Ordering::AcqRel) {
             let _ = tx.send(Control::SendLatest);
         }
@@ -246,18 +275,34 @@ impl LatestPose {
     }
 
     /// The listener's side of a [`Control::SendLatest`]: clear the notice, then
-    /// hand over the pose waiting, if any is.
+    /// hand over the pose waiting, if it belongs to the session the listener is
+    /// on now.
     pub fn next(&self) -> Option<(String, Vec<OscType>)> {
         self.notice_taken();
-        self.take()
+        let session = self.session();
+        let pose = self.inner.pose.lock().unwrap().take()?;
+        // A pose from the session that just ended is history, not orientation.
+        (pose.session == session).then_some((pose.address, pose.args))
     }
 
     /// The pose waiting for the renderer, if any is.
     pub fn take(&self) -> Option<(String, Vec<OscType>)> {
-        self.inner.pose.lock().unwrap().take()
+        self.inner
+            .pose
+            .lock()
+            .unwrap()
+            .take()
+            .map(|p| (p.address, p.args))
     }
 
-    /// Input stopped or a renderer took over: an unsent pose is not sent.
+    /// The listener is about to serve another renderer, or the source stopped:
+    /// whatever waits belongs to the session that is ending.
+    pub fn invalidate(&self) {
+        self.inner.session.fetch_add(1, Ordering::AcqRel);
+        self.inner.pose.lock().unwrap().take();
+    }
+
+    /// Input stopped: an unsent pose is not sent.
     pub fn clear(&self) {
         self.inner.pose.lock().unwrap().take();
     }
@@ -529,6 +574,10 @@ fn listener_loop(
                             );
                             if outcome.producer_changed {
                                 playout.reset();
+                                // Another renderer process answers at this
+                                // address: a pose waiting was sampled for the
+                                // one that just went away.
+                                pose.invalidate();
                             }
                             model.playout_delay = playout.delay(Instant::now());
                             // Asked here, where the model is locked anyway:
@@ -626,6 +675,10 @@ fn listener_loop(
         while let Ok(msg) = control.try_recv() {
             match msg {
                 Control::Reconnect { target, request } => {
+                    // The poses waiting belong to the renderer that is going
+                    // away: the source may have read them before this notice
+                    // reached us, and one must not open the new connection.
+                    pose.invalidate();
                     register = Some(target);
                     *stats.target.lock().unwrap() = register;
                     stats.registered.store(false, Ordering::Relaxed);
@@ -2172,6 +2225,7 @@ mod stream_link_tests {
         for step in 0..50 {
             pose.put(
                 &tx,
+                pose.session(),
                 "/sony/head",
                 vec![OscType::Float(step as f32), OscType::Float(0.0)],
             );
@@ -2182,7 +2236,12 @@ mod stream_link_tests {
         assert_eq!(sent[0].1[0], OscType::Float(49.0), "the newest one");
         assert!(!pose.pending());
         // And the next pose after the drain gets a notice of its own.
-        pose.put(&tx, "/sony/head", vec![OscType::Float(50.0)]);
+        pose.put(
+            &tx,
+            pose.session(),
+            "/sony/head",
+            vec![OscType::Float(50.0)],
+        );
         assert!(matches!(rx.try_recv(), Ok(Control::SendLatest)));
     }
 
@@ -2196,6 +2255,7 @@ mod stream_link_tests {
         // Whatever the registration sends first, the pose is what we look for.
         pose.put(
             &tx,
+            pose.session(),
             "/sony/head",
             vec![
                 OscType::Float(0.0),
@@ -2226,6 +2286,66 @@ mod stream_link_tests {
                 None => break,
             }
         }
+        worker.shutdown();
+    }
+
+    /// A renderer picked while the listener still serves the previous one must
+    /// not be handed a pose sampled under the old one. A user queues
+    /// Reconnect(B) while the source is between passes, so the sample it read
+    /// belongs to A's session; B then registers and must see no orientation
+    /// until a sample of its own.
+    #[test]
+    fn a_pose_from_the_previous_renderer_never_reaches_the_next_one() {
+        let first = FakeEngine::new(false);
+        let second = FakeEngine::new(false);
+        let pose = LatestPose::default();
+        let (_stats, tx, mut worker, _live) = start_with_model(&first, pose.clone());
+        assert_eq!(
+            first.datagram(Duration::from_secs(2)).as_deref(),
+            Some(crate::osc_contract::REGISTER)
+        );
+        // The pass that read this sample ran while A was the target.
+        let session = pose.session();
+        tx.send(Control::Reconnect {
+            request: 9,
+            target: second.addr(),
+        })
+        .unwrap();
+        pose.put(&tx, session, "/sony/head", vec![OscType::Float(0.25); 4]);
+        // B is registered before anything else arrives there.
+        assert_eq!(
+            second.datagram(Duration::from_secs(2)).as_deref(),
+            Some(crate::osc_contract::REGISTER)
+        );
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            match second.datagram(deadline.saturating_duration_since(Instant::now())) {
+                Some(address) => assert_ne!(
+                    address, "/sony/head",
+                    "a pose sampled for the previous renderer reached the new one"
+                ),
+                None => break,
+            }
+        }
+        // A sample read after the handoff does reach B.
+        pose.put(
+            &tx,
+            pose.session(),
+            "/sony/head",
+            vec![OscType::Float(0.5); 4],
+        );
+        let mut seen = false;
+        for _ in 0..16 {
+            match second.datagram(Duration::from_secs(2)) {
+                Some(address) if address == "/sony/head" => {
+                    seen = true;
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        assert!(seen, "a pose from the new session reaches the new renderer");
         worker.shutdown();
     }
 }
