@@ -45,7 +45,7 @@ path = "src/main.rs"
 product-name = "Omniphony Studio (native)"
 identifier = "fr.omniphony.studio.native"
 description = "Control and 3D visualization UI for the orender spatial audio engine"
-long-description = "Omniphony Studio drives the orender spatial audio renderer: speaker layout, binaural output, placement and live object positions in a 3D view. This package ships the renderer (orender) and its engine library, which the Studio installs for the Omniphony mpv player on first start."
+long-description = "Omniphony Studio drives the orender spatial audio renderer: speaker layout, binaural output, placement and live object positions in a 3D view. This package ships the renderer (orender), its head-tracker helper (omniphony-tracker) and its engine library, which the Studio installs for the Omniphony mpv player on first start."
 homepage = "https://github.com/mgth/Omniphony"
 authors = ["Mathieu Grenet <mathieu@mgth.fr>"]
 publisher = "Omniphony"
@@ -63,6 +63,7 @@ icons = [
 binaries = [
     { path = "omniphony-studio-egui", main = true },
     { path = "orender", main = false },
+    { path = "omniphony-tracker", main = false },
 ]
 resources = [
     { src = "../layouts/*.yaml", target = "layouts" },
@@ -72,11 +73,14 @@ resources = [
 ]
 
 [package.metadata.packager.deb]
-# What `orender` links (PipeWire) and what the Studio dlopens at runtime
-# (Vulkan through wgpu, Wayland or X11 through winit). PipeWire >= 0.3.65 is
+# What `orender` links (PipeWire), what `omniphony-tracker` links (libdbus,
+# for its Bluetooth source; BlueZ itself is only needed at run time by that
+# source and is not required) and what the Studio dlopens at runtime (Vulkan
+# through wgpu, Wayland or X11 through winit). PipeWire >= 0.3.65 is
 # pipewire-rs 0.9's floor; Ubuntu 22.04's own 0.3.48 is too old.
 depends = [
     "libpipewire-0.3-0 (>= 0.3.65)",
+    "libdbus-1-3",
     "libvulkan1",
     "libxkbcommon0",
     "libxkbcommon-x11-0",

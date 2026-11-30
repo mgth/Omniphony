@@ -16,7 +16,7 @@ hand into places that the lookup chains happen to search
 |---|---|---|
 | Player, with an engine inside | `mpv-omniphony-<tag>-<platform>.zip` (an AppImage on Linux from the next player release) | `mgth/mpv-omniphony`, published as `mpv-v*` on `mgth/Omniphony` |
 | Decoder bridges | `harletty-bridge-<ver>-<platform>.zip`: one library per codec family (`harletty_dolby_bridge`, `harletty_dts_bridge`, `harletty_iamf_bridge`) from the release built for `bridge_api` 0.6, one combined `harletty_bridge` before | `harletty/harletty-bridge`, its own version line |
-| Studio, with `orender` and the engine | archive, or deb / AppImage / NSIS / MSI / dmg | `mgth/Omniphony` `v*` |
+| Studio, with `orender`, the engine and the head-tracker helper (`omniphony-tracker`) | archive, or deb / AppImage / NSIS / MSI / dmg | `mgth/Omniphony` `v*` |
 
 The install pages' failure sections are mostly about what an installer
 would get right by construction: a bridge in the wrong folder, an engine and
