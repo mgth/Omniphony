@@ -1,9 +1,9 @@
 # Omniphony OSC control / state contract
 
-The engine is driven and observed entirely over **OSC** (UDP). This document is
+The engine is driven and observed entirely over **OSC** (UDP and local TCP). This document is
 the human-readable contract for client authors (Omniphony Studio, alternative
 front-ends, automation). The machine-readable single source of truth for the
-address strings is the dependency-free
+address strings is the default-dependency-free
 [`omniphony-osc-contract`](../osc-contract/src/lib.rs) crate (re-exported to the
 engine as `runtime_control::osc_contract`, and used by Studio too) — every
 address below has a named constant there, and the exhaustive lists are
@@ -283,7 +283,7 @@ payload shape.
 | `/control/gain` | f `≥0` (linear) | Master gain without a sequence number (scripts). Same field as the realtime address. Registry option `master_gain` (the file stores dB). |
 | `/control/object/{id}/mute` | int bool | Per-object mute. Transient: never saved. |
 | `/control/source_bounds` | enabled int bool, x_min f, x_max f, y_min f, y_max f, z_min f, z_max f `[-1,1]` | The box a source must sit in to be heard (`x` left → right, `y` back → front, `z` floor → ceiling). While enabled, every input channel outside it is muted: an object at its position, a bed channel at its speaker's, through the same gain slew as a mute. A side at the end of the cube bounds nothing. A min above its max is swapped. Transient, like a mute: never saved, off at start. Echoed on `/state/source_bounds`. |
-| `/control/config/speakers` | json | Speaker edits: delay (saved) and mute (transient, never saved). |
+| `/control/config/speakers` | json | Speaker edits: delay and room correction filter (`correctionFilter`, a file path or `null`; both saved) and mute (transient, never saved). |
 | `/control/loudness` | int bool | Dialogue-norm / loudness correction. Registry option alias (`use_loudness`). |
 | `/control/auto_gain` | int bool | Auto gain-reduction on clipping. Registry option alias. |
 | `/control/auto_gain_ceiling` | f `[-12,0]` dB | Auto-gain target ceiling. Registry option alias (`auto_gain_ceiling_db`). |
@@ -445,10 +445,11 @@ dedicated address, under `/omniphony`):
 | `auto_gain` | bool | `false` | — | — | `/control/auto_gain` |
 | `auto_gain_ceiling_db` | float [-12, 0], step 0.1 | `-1` | — | — | `/control/auto_gain_ceiling` |
 | `use_loudness` | bool | `false` | — | — | `/control/loudness` |
-| `ramp_mode` | `off` \| `frame` \| `interp` \| `sample` | `"frame"` | — | — | `/control/ramp_mode` |
+| `ramp_mode` | `off` \| `frame` \| `interp` \| `sample` | `"sample"` | — | — | `/control/ramp_mode` |
 | `sample_ramp_stride` | int [1, 32] | `8` | — | — | — |
 | `drc_mode` | string | `"Off"` | — | — | `/control/input/drc_mode` |
 | `drc_weight` | float [0, 1], step 0.01 | `1` | — | — | `/control/input/drc_weight` |
+| `output_correction` | bool | `true` | — | — | — |
 | `dialogue_gain_db` | float [-12, 12], step 0.5 | `0` | — | — | — |
 | `hrir_update_lattice` | `exact` \| `fine` \| `balanced` \| `coarse` | `"exact"` | `hrir_source` (live, reload) | — | `/control/binaural/hrir_update_lattice` |
 | `room_ratio` | 3 floats [0.01, 100], step 0.01 | `[1, 2, 1]` | `room` (live, topology) | — | `/control/room_ratio` |
@@ -704,7 +705,7 @@ and heatmap configuration.
 | `/control/debug/speaker_gaintable/unsubscribe` | — | Release the gain-table subscription. |
 | `/control/debug/speaker_gaintable/nack` | … | Request missing chunks / version. |
 | `/control/log_level` | s | `off`\|`error`\|`warn`\|`info`\|`debug`\|`trace`. |
-| `/control/ramp_mode` | s | Object-transition ramp: `off` \| `frame` \| `interp` \| `sample`. Registry option alias. |
+| `/control/ramp_mode` | s | Object-transition ramp: `off` (jump to the target) \| `frame` (one gain evaluation per block, interpolated across the block along the stream's ramp) \| `interp` (one evaluation per block at the target, ignoring the ramp length) \| `sample` (the default: an evaluation every `sample_ramp_stride` samples along the stream's ramp). Registry option alias. |
 | `/control/option` | s key, value | Generic setter for any declared live option — see [Live options](#live-options). |
 | `/control/options` | (s key, value)… | Grouped setter: several declared live options applied at once, one rebuild and one notification — see [Live options](#live-options). |
 | `/control/options/apply` | s group | Apply a group of declared options (a `staged` group's staged values; a `live` group is acknowledged) — see [Live options](#live-options). |
@@ -833,6 +834,23 @@ addresses), that the engine and Studio sources reference constants instead of
 spelling addresses, that every catalogued address appears in the index
 below, that every state address has a shape, and that the address set has not
 changed under the same `CONTRACT_REVISION`.
+
+## Measurement sessions
+
+Contract revision 9 adds `/omniphony/control/measurement` and
+`/omniphony/state/measurement`, each carrying one JSON string. This protocol
+requires the local TCP connection. Replies go only to the requesting companion,
+not to Studio subscribers. See [measurement sessions](measurement-protocol.md)
+for the versioned schema, ownership, finite signals and render-progress semantics.
+Rust clients opt into the contract crate's `measurement` feature for its serde types.
+
+Contract revision 10 adds `/omniphony/state/measurement/noise` (int, int),
+broadcast to every client: the index of the output a companion plays level noise
+on, or `-1` once none does, then `1` when that noise skips the output's gain
+(measurement protocol 6, `bypass_output_gain`), `0` when it plays through it.
+It is sent when either changes and to a client when it registers. While the
+second is `1` the output's gain does not act on what that speaker plays: Studio
+strikes it through.
 
 ## Address index
 
@@ -1025,6 +1043,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/state/layout`
 - `/omniphony/state/log_level`
 - `/omniphony/state/loudness`
+- `/omniphony/state/measurement/noise`
 - `/omniphony/state/monitoring`
 - `/omniphony/state/object_generators`
 - `/omniphony/state/object_test/clip`

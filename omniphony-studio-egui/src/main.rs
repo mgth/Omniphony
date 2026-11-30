@@ -7,6 +7,10 @@
 //! wgpu viewport hosted by an egui paint callback, and floats fixed-extent
 //! panels over the viewport so panel expansion can never resize the scene.
 
+// A GUI application on Windows: no console window opens beside it. Debug
+// builds keep theirs for the log.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod panels;
 mod prefs;
@@ -135,6 +139,10 @@ const CJK_FONT_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/droid/DroidSansFallbackFull.ttf",
     "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    // MS Gothic lacks many simplified Chinese glyphs. Prefer Chinese faces
+    // when installed, retaining the Japanese face for Windows without them.
+    "C:\\Windows\\Fonts\\msyh.ttc",
+    "C:\\Windows\\Fonts\\simsun.ttc",
     "C:\\Windows\\Fonts\\msgothic.ttc",
 ];
 

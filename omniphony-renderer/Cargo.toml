@@ -45,7 +45,7 @@ example_backend = { path = "example_backend" }
 host_audio = { path = "host_audio" }
 live_log = { path = "live_log" }
 omniphony_geometry = { path = "omniphony_geometry" }
-omniphony-osc-contract = { version = "0.1.0", path = "../osc-contract" }
+omniphony-osc-contract = { version = "0.1.0", path = "../osc-contract", features = ["measurement"] }
 orender_engine = { path = "orender_engine" }
 reference_bridge = { path = "reference_bridge" }
 renderer = { path = "renderer" }
@@ -57,7 +57,6 @@ sys = { path = "sys" }
 # Third-party crates.
 abi_stable = "0.11"
 anyhow = "1.0.99"
-chrono = "0.4.41"
 clap = "4.5.45"
 env_logger = "0.11.8"
 libc = "0.2"
@@ -71,6 +70,9 @@ serde_yaml_ng = "0.10"
 # Socket options std does not expose (the UDP send buffer). Pure Rust over
 # libc / windows-sys, both already in the lockfile.
 socket2 = "0.6"
+# The build scripts' BUILD_TIMESTAMP. Already in the build graph through
+# vergen; replaces chrono (unmaintained, RUSTSEC-2026-0543).
+time = { version = "0.3.47", default-features = false, features = ["std"] }
 vergen-gitcl = { version = "1.0.8", default-features = false, features = ["build"] }
 # Feature level v0_3_49: what cargo's feature unification made effective for
 # every member anyway (audio_output needs it).
@@ -144,7 +146,7 @@ serde_yaml_ng.workspace = true
 [build-dependencies]
 anyhow.workspace = true
 vergen-gitcl.workspace = true
-chrono.workspace = true
+time.workspace = true
 
 [profile.release-deploy]
 inherits = "release"

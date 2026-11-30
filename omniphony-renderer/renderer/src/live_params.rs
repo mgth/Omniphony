@@ -74,17 +74,22 @@ impl PreferredEvaluationMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RampMode {
+    /// No ramp: every object jumps to its target, gains held over the block.
     Off,
+    /// One gain evaluation per object per block, at the position the stream's
+    /// ramp reaches on the block's last sample, interpolated linearly across
+    /// the block from the gains the previous block ended on. Follows the ramp
+    /// at block resolution, for the cost of `Interp`.
     Frame,
-    /// The object's position advances every sample. While it moves, its gains
-    /// are evaluated every few samples (`LiveParams::sample_ramp_stride`) and
-    /// interpolated linearly in between; while it holds, they are evaluated
-    /// once per block.
+    /// The object's position advances every sample along the stream's ramp.
+    /// While it moves, its gains are evaluated every few samples
+    /// (`LiveParams::sample_ramp_stride`) and interpolated linearly in
+    /// between; while it holds, they are evaluated once per block. The default.
     Sample,
-    /// One VBAP evaluation per object per frame (the destination gains), then a
-    /// per-sample linear interpolation of the gains from the previous block's
-    /// end to this block's end. Cheaper than `Sample` (no per-sample VBAP) while
-    /// keeping per-sample smoothness.
+    /// One VBAP evaluation per object per frame at the target position,
+    /// ignoring the stream's ramp length, then a per-sample linear
+    /// interpolation of the gains from the previous block's end to it. The
+    /// cheapest smooth mode, with `Frame`.
     Interp,
 }
 
@@ -1346,6 +1351,19 @@ pub struct LiveParams {
     /// Absent entries use `SpeakerLiveParams::default()` (gain=1.0, muted=false, delay=0 ms).
     pub speakers: HashMap<usize, SpeakerLiveParams>,
 
+    /// Per-output correction filters (`output_correction`), seeded from the
+    /// layout's `correction_filter` entries like [`Self::speakers`] is from
+    /// its gains and delays. The on/off switch is the `output_correction`
+    /// option.
+    pub output_filters: crate::output_correction::OutputFilters,
+
+    /// Correction filters handed over as samples (the measurement protocol's
+    /// `set_output_filters`) and not saved yet, by speaker name. They take
+    /// the place of a speaker's `correction_filter` in [`Self::output_filters`]
+    /// (`OutputFilters::for_layout`); a Save writes them to files and empties
+    /// this, a Reload or a profile switch drops them.
+    pub inline_filters: crate::output_correction::InlineFilters,
+
     /// Speaker test signal, `None` when no test is running. Transient by
     /// design: never persisted to the config, and cleared on a fresh start, so
     /// a saved session can never come up making noise.
@@ -1849,6 +1867,9 @@ pub struct BridgeStatus {
 }
 
 pub struct RendererControl {
+    /// Transient measurement lease and prepared signals; never persisted.
+    pub measurement: crate::measurement::MeasurementControl,
+
     /// Live-tunable parameters: read lock-free, written under a mutex that
     /// only writers take (see [`LiveCell`]).
     pub live: LiveCell<LiveParams>,
@@ -1890,6 +1911,16 @@ pub struct RendererControl {
     /// file asked for, what is resident, or why it failed. Written by the
     /// BRIR stage's worker, read by the state snapshot.
     pub binaural_brir_status: ArcSwap<crate::binaural::BrirStatus>,
+
+    /// What the output correction stage last prepared: per output, the
+    /// filter file, its length, or why it plays unfiltered. Written by the
+    /// stage's worker, read by the state snapshot.
+    pub output_correction_status: ArcSwap<crate::output_correction::OutputCorrectionStatus>,
+    /// Which filter set every output plays through alone
+    /// (`output_correction::settled_key`), 0 while a change is still on its
+    /// way. Written by the output correction stage on the audio thread, read
+    /// by the measurement service before a sweep.
+    pub output_correction_settled: Arc<std::sync::atomic::AtomicU64>,
     /// Bumped with every [`Self::set_binaural_brir_status`]: identifies the
     /// set a BRIR layout was derived from (never 0, which names the user's
     /// layout in [`Self::render_layout_key`]).
@@ -2105,6 +2136,7 @@ impl RendererControl {
         backend_rebuild_params: Option<BackendRebuildParams>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            measurement: crate::measurement::MeasurementControl::default(),
             live: LiveCell::new(live),
             topology: ArcSwap::new(Arc::new(initial_topology)),
             editable_layout: Mutex::new(editable_layout),
@@ -2114,6 +2146,10 @@ impl RendererControl {
             config_dirty: AtomicBool::new(false),
             binaural_hrir_status: ArcSwap::from_pointee(crate::binaural::HrirStatus::default()),
             binaural_brir_status: ArcSwap::from_pointee(crate::binaural::BrirStatus::default()),
+            output_correction_status: ArcSwap::from_pointee(
+                crate::output_correction::OutputCorrectionStatus::default(),
+            ),
+            output_correction_settled: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             brir_status_generation: std::sync::atomic::AtomicU64::new(0),
             render_layout_key: std::sync::atomic::AtomicU64::new(0),
             speaker_stage_width: std::sync::atomic::AtomicUsize::new(0),
@@ -2652,6 +2688,23 @@ impl RendererControl {
         self.bump_live_state();
     }
 
+    /// The last filter set the output correction stage prepared.
+    pub fn output_correction_status(
+        &self,
+    ) -> Arc<crate::output_correction::OutputCorrectionStatus> {
+        self.output_correction_status.load_full()
+    }
+
+    /// Record a prepared filter set (the stage's status sink) and get it
+    /// broadcast.
+    pub fn set_output_correction_status(
+        &self,
+        status: crate::output_correction::OutputCorrectionStatus,
+    ) {
+        self.output_correction_status.store(Arc::new(status));
+        self.bump_live_state();
+    }
+
     /// Whether a host follows [`Self::render_layout_outdated`] itself (see
     /// the field). The OSC listener claims it while it runs.
     pub fn set_relayout_by_host(&self, on: bool) {
@@ -2677,6 +2730,11 @@ impl RendererControl {
     /// Record the width the speaker stage was opened with (see the field).
     pub fn set_speaker_stage_width(&self, width: usize) {
         self.speaker_stage_width.store(width, Ordering::Relaxed);
+    }
+
+    /// Width of the running speaker stage; zero until a renderer reports it.
+    pub fn speaker_stage_width(&self) -> usize {
+        self.speaker_stage_width.load(Ordering::Relaxed)
     }
 
     /// The layout a headphone render with a BRIR source pans onto, when one
