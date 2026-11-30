@@ -1179,6 +1179,11 @@ impl SpatialRenderer {
                         reverb: g.binaural.reverb.clone(),
                         air_absorption: g.binaural.air_absorption,
                         hrir_update_lattice: g.binaural.hrir_update_lattice,
+                        cue_distance: if g.binaural.reads_on_sphere() {
+                            crate::binaural::CueDistance::Sphere
+                        } else {
+                            crate::binaural::CueDistance::Cube
+                        },
                     },
                     g.binaural.ears,
                     g.binaural.reads_on_sphere(),
@@ -1186,15 +1191,38 @@ impl SpatialRenderer {
             };
             // Where the direct path hears a position: in the room cube as it
             // is, or on the listener's sphere (#773). The reading returns the
-            // room position that lies in the heard direction at the same
-            // distance to the room's surface, which is the distance the
-            // stage's cues measure, so nothing downstream knows the
-            // difference. A pose stated as an angle was stored as the
-            // reading's inverse (`OutputWarp::Sphere`) and comes out on its
-            // angle.
+            // point in the heard direction whose radius is the position's
+            // distance to the room's surface (the surface is the unit sphere,
+            // #892), and the stage's cues measure that radius
+            // (`CueDistance::Sphere`). A pose stated as an angle was
+            // stored as the reading's inverse (`OutputWarp::Sphere`) and comes
+            // out on its angle.
             let heard_position = |position: [f64; 3]| -> [f64; 3] {
                 if reads_on_sphere {
                     omniphony_geometry::f64::sphere_reading(position)
+                } else {
+                    position
+                }
+            };
+            // A bed routed straight to an output speaker is heard at that
+            // speaker's own coordinates, not read on the sphere. Its distance
+            // stays the cube's (`|p|∞`, 1 on the room's surface), so with the
+            // sphere metric in force it is handed down at that radius, in its
+            // own direction.
+            let speaker_position = |position: [f64; 3]| -> [f64; 3] {
+                if !reads_on_sphere {
+                    return position;
+                }
+                let cube = position[0]
+                    .abs()
+                    .max(position[1].abs())
+                    .max(position[2].abs());
+                let radius = (position[0] * position[0]
+                    + position[1] * position[1]
+                    + position[2] * position[2])
+                    .sqrt();
+                if radius > 1e-12 {
+                    position.map(|v| v * cube / radius)
                 } else {
                     position
                 }
@@ -1207,9 +1235,21 @@ impl SpatialRenderer {
             // signal's continuity. Which arm consumes it differs — cascaded mode
             // pans it onto the virtual speakers, direct mode gives it its own
             // HRIR pair — but both are the same block.
-            let object_test_block = self.object_test_source.next_block(
+            // The orbit is drawn in the frame this path reads positions in:
+            // the virtual room's speakers pan inside the room, the direct path
+            // hears a circle as a circle, past the walls and on the sphere
+            // too (#892).
+            let orbit_frame = if cascade_active && self.cascade.is_some() {
+                crate::live_params::OrbitFrame::Room
+            } else if reads_on_sphere {
+                crate::live_params::OrbitFrame::Sphere
+            } else {
+                crate::live_params::OrbitFrame::Cube
+            };
+            let object_test_block = self.object_test_source.next_block_in(
                 live.object_test,
                 live.object_test_rotation,
+                orbit_frame,
                 object_test_clip.as_deref(),
                 self.sample_rate,
                 sample_length,
@@ -1332,7 +1372,8 @@ impl SpatialRenderer {
                             // HRTF (issue #156).
                             if let Some(&spk) = active_label_to_speaker.get(&label) {
                                 if let Some(s) = active_layout.speakers.get(spk) {
-                                    self.binaural_pos_buf[c] = [s.x as f64, s.y as f64, s.z as f64];
+                                    self.binaural_pos_buf[c] =
+                                        speaker_position([s.x as f64, s.y as f64, s.z as f64]);
                                     self.binaural_direct_buf[c] = !s.spatialize;
                                 }
                             }
