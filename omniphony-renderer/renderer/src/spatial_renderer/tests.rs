@@ -1634,15 +1634,25 @@ fn binaural_lfe_bed_feeds_both_ears_equally_and_dry() {
         .samples;
 
     assert_eq!(out.len(), n * 2);
+    // Delayed by the HRTF stage's lookahead, like the spatialized channels
+    // it plays with — the latency `output_latency_samples` reports.
+    let at = r.output_latency_samples() * 2;
+    assert_eq!(at, crate::binaural::itd_delay::LOOKAHEAD * 2);
     let expected = 0.8 * std::f32::consts::FRAC_1_SQRT_2;
     assert!(
-        (out[0] - expected).abs() < 1e-6,
+        (out[at] - expected).abs() < 1e-6,
         "constant-power direct feed expected {expected}, got {}",
-        out[0]
+        out[at]
     );
-    assert_eq!(out[0], out[1], "both ears must carry the identical feed");
+    assert_eq!(
+        out[at],
+        out[at + 1],
+        "both ears must carry the identical feed"
+    );
     assert!(
-        out[2..].iter().all(|&x| x == 0.0),
+        out.iter()
+            .enumerate()
+            .all(|(i, &x)| i == at || i == at + 1 || x == 0.0),
         "direct feed must not ring (no HRIR/ITD tail)"
     );
 }

@@ -21,9 +21,13 @@
 //! whose ITD is zero, and every source in the median plane — reads one
 //! sample with no arithmetic, exactly as before.
 //!
-//! The kernels are tabulated once per process at [`PHASES`] fractions; the
-//! delay is rounded to the nearest one (an error of at most 1/512 sample,
-//! 0.04 µs at 48 kHz).
+//! The kernels are tabulated once per process at [`PHASES`] fractions, and
+//! the fraction in between is read by blending the two neighbouring kernels
+//! linearly. The output is then continuous in the delay: a delay that differs
+//! by a rounding error (the ITD's `sin` is not bit-identical across platforms'
+//! libm) gives an output that differs by a rounding error, where snapping to
+//! the nearest kernel jumped a whole 1/256 sample when it fell on the other
+//! side of a boundary.
 
 use std::sync::OnceLock;
 
@@ -140,21 +144,22 @@ impl ItdDelay {
             self.current += RAMP_RATE * delta.signum();
         }
 
-        // Nearest tabulated fraction; a fraction that rounds up to one is the
-        // next whole sample (the last row).
-        let scaled = self.current * PHASES as f32;
-        let q = (scaled + 0.5) as usize;
-        let whole = q / PHASES;
-        let phase = q % PHASES;
+        // Tabulated fraction just below the delay, and how far toward the
+        // next one it lies; the last row is the next whole sample.
+        let whole = self.current as usize;
+        let pos = (self.current - whole as f32) * PHASES as f32;
+        let phase = (pos as usize).min(PHASES - 1);
+        let t = pos - phase as f32;
         // Newest input the kernel reads: `whole` samples back.
         let newest = self.write.wrapping_sub(whole);
-        let out = if phase == 0 {
+        let out = if phase == 0 && t == 0.0 {
             // Integer delay: the kernel is a unit impulse at LOOKAHEAD.
             self.ring[newest.wrapping_sub(LOOKAHEAD) & mask]
         } else {
-            let row = &self.table[phase];
+            let (lo, hi) = (&self.table[phase], &self.table[phase + 1]);
             let mut acc = 0.0f32;
-            for (j, &w) in row.iter().enumerate() {
+            for j in 0..TAPS {
+                let w = lo[j] + t * (hi[j] - lo[j]);
                 acc += w * self.ring[newest.wrapping_sub(j) & mask];
             }
             acc
@@ -192,11 +197,11 @@ mod tests {
     }
 
     /// The fraction of the ITD must not filter the shadowed ear: flat within
-    /// 0.15 dB to 16 kHz at any fraction. Linear interpolation lost 6 dB
-    /// there at half a sample (issue #891).
+    /// 0.15 dB to 16 kHz at any fraction, between tabulated ones too. Linear
+    /// interpolation lost 6 dB there at half a sample (issue #891).
     #[test]
     fn a_fractional_delay_keeps_the_treble() {
-        for frac in [0.1f32, 0.25, 0.5, 0.75, 0.9] {
+        for frac in [0.1f32, 0.25, 0.5, 0.501_953, 0.75, 0.9] {
             let h = impulse_response(17.0 + frac);
             for f in [1_000.0f32, 5_000.0, 8_000.0, 10_000.0, 16_000.0] {
                 let g = gain_db(&h, f, 48_000.0);
@@ -221,6 +226,26 @@ mod tests {
                 (centroid - (d + LOOKAHEAD as f32)).abs() < 0.01,
                 "delay {d}: centred at {centroid}"
             );
+        }
+    }
+
+    /// A delay a rounding error away gives an output a rounding error away,
+    /// across a tabulated fraction too: the golden renders must not depend
+    /// on which side of a kernel boundary a platform's `sin` lands.
+    #[test]
+    fn the_output_is_continuous_in_the_delay() {
+        // On a tabulated fraction, and halfway between two (where rounding
+        // to the nearest kernel switched).
+        for step in [3.0f32, 3.5] {
+            let boundary = 17.0 + step / PHASES as f32;
+            let below = impulse_response(boundary - 1e-5);
+            let above = impulse_response(boundary + 1e-5);
+            let worst = below
+                .iter()
+                .zip(&above)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(worst < 1e-3, "jump of {worst} around {boundary}");
         }
     }
 

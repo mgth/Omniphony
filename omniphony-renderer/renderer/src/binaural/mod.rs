@@ -266,6 +266,11 @@ const EAR_RUN: usize = 128;
 struct ChannelDsp {
     delay_l: ItdDelay,
     delay_r: ItdDelay,
+    /// The direct (non-spatialized) feed's own delay of
+    /// [`itd_delay::LOOKAHEAD`] samples, so it stays aligned with the
+    /// spatialized channels, which the ITD lines delay that much.
+    direct_ring: [f32; itd_delay::LOOKAHEAD],
+    direct_pos: usize,
     conv_l: EarConvolver,
     conv_r: EarConvolver,
     /// Early-reflection bank. Allocated with the state (the ring is the big
@@ -303,6 +308,8 @@ impl ChannelDsp {
         Self {
             delay_l: ItdDelay::new(max_delay),
             delay_r: ItdDelay::new(max_delay),
+            direct_ring: [0.0; itd_delay::LOOKAHEAD],
+            direct_pos: 0,
             conv_l: EarConvolver::new(),
             conv_r: EarConvolver::new(),
             refl: ReflectionBank::new(sample_rate),
@@ -320,6 +327,8 @@ impl ChannelDsp {
     fn clear_history(&mut self) {
         self.delay_l.clear();
         self.delay_r.clear();
+        self.direct_ring = [0.0; itd_delay::LOOKAHEAD];
+        self.direct_pos = 0;
         self.conv_l.clear_history();
         self.conv_r.clear_history();
         self.refl.clear_history();
@@ -1001,19 +1010,32 @@ impl BinauralRenderer {
             // The extra source is never "direct": it is an object by definition,
             // and placing it is the entire point.
             if !in_extra_slot && chan_direct.get(c).copied().unwrap_or(false) {
-                if let Some(Some(dsp)) = self.channels.get_mut(c) {
-                    // Nothing of the spatialized state is drained on this
-                    // path; a channel switching back to it starts its
-                    // histories over.
-                    dsp.flush = 0;
-                    dsp.refl_live = false;
-                }
+                // Delayed by the ITD lines' lookahead, like every spatialized
+                // channel, so a bed's LFE lands with the rest of it (and the
+                // output latency the renderer reports holds for it too).
+                // Preallocated up to PREALLOC_CHANNELS, like the path below.
+                let rate = self.sample_rate;
+                let dsp = self.channels[c].get_or_insert_with(|| ChannelDsp::new(rate));
+                // Nothing of the spatialized state is drained on this path
+                // (a channel switching back to it starts its histories over);
+                // only the lookahead ring has to empty once the feed stops.
+                dsp.refl_live = false;
+                dsp.flush = if silent {
+                    dsp.flush.saturating_sub(span as u32)
+                } else {
+                    itd_delay::LOOKAHEAD as u32
+                };
                 for s in 0..span {
                     let g = gain.start + gain.step * s as f32;
                     let v = src_pcm[s * src_stride + src_offset] * g * DIRECT_EAR_GAIN;
+                    let delayed = std::mem::replace(&mut dsp.direct_ring[dsp.direct_pos], v);
+                    dsp.direct_pos += 1;
+                    if dsp.direct_pos == itd_delay::LOOKAHEAD {
+                        dsp.direct_pos = 0;
+                    }
                     let o = s * 2;
-                    out[o] += v;
-                    out[o + 1] += v;
+                    out[o] += delayed;
+                    out[o + 1] += delayed;
                 }
                 continue;
             }
@@ -1819,6 +1841,56 @@ mod tests {
             "reflections produced no late energy: {}",
             tail(&wet)
         );
+    }
+
+    /// The direct feed (the LFE) is delayed by the ITD lines' lookahead like
+    /// every spatialized channel: a bed's LFE impulse and the same impulse
+    /// straight ahead (zero ITD) start on the same sample, the one the
+    /// reported latency names — also when the frame is shorter than the
+    /// lookahead. Before, the direct feed came out that many samples early.
+    #[test]
+    fn the_direct_feed_lands_with_the_spatialized_channels() {
+        let n = 64;
+        let latency = itd_delay::LOOKAHEAD;
+        // Channel 0 straight ahead, channel 1 direct; an impulse on both.
+        let mut input = vec![0.0f32; n * 2];
+        input[0] = 1.0;
+        input[1] = 1.0;
+        let pos = [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        let direct = [false, true];
+        let render = |gains: [f32; 2], block: usize| -> Vec<f32> {
+            let gains = gains.map(ChannelGain::flat);
+            let mut r = BinauralRenderer::new(48_000);
+            let mut out = vec![0.0f32; n * 2];
+            for start in (0..n).step_by(block) {
+                let len = block.min(n - start);
+                r.render_frame(
+                    &input[start * 2..(start + len) * 2],
+                    2,
+                    len,
+                    &dry_params(),
+                    &pos,
+                    &gains,
+                    &direct,
+                    None,
+                    &mut out[start * 2..(start + len) * 2],
+                );
+            }
+            out
+        };
+        let onset = |out: &[f32]| out.iter().position(|v| v.abs() > 1e-6).map(|i| i / 2);
+        for block in [n, 3] {
+            let spatial = render([1.0, 0.0], block);
+            let lfe = render([0.0, 1.0], block);
+            assert_eq!(onset(&spatial), Some(latency), "spatial, block {block}");
+            assert_eq!(onset(&lfe), Some(latency), "direct, block {block}");
+            // The direct feed is the impulse itself, one sample, both ears.
+            let i = latency * 2;
+            assert_eq!(lfe[i], DIRECT_EAR_GAIN);
+            assert_eq!(lfe[i + 1], DIRECT_EAR_GAIN);
+            let rest: f32 = lfe.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
+            assert!(rest.abs() < 1e-6, "direct, block {block}: {rest}");
+        }
     }
 
     /// A source outside the room must not get a reflection on top of its
