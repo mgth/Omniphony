@@ -147,7 +147,10 @@ carries what a client needs to notice either. The contract crate's
   process-lifecycle control, `quit`, `yield_port` or `resume`, from another
   machine: the OSC/UDP socket listens on the network for head tracking and
   remote clients, but only a client on this machine may stop the engine or
-  take its port). `message` is for a person. A control
+  take its port; likewise a write of a `local_only` option, such as
+  `head_tracking_helper_path`, from another machine, on its own address,
+  `/control/option` or `/control/options` — in a grouped write only that
+  pair is dropped and the rest applies). `message` is for a person. A control
   taken and found to change nothing is not answered.
 - **Sync** (revision 2) — `/omniphony/sync [args…]` is answered with
   `/omniphony/sync/ack [args…]` (the same arguments) once every packet the
@@ -353,7 +356,7 @@ See `omniphony-renderer/BINAURAL.md`.
 | `/control/head/tracking/smoothing` | f `[0,0.999]` | Pose smoothing (higher = smoother/laggier). Registry option `head_tracking_smoothing` (group `head_tracking`). |
 | `/control/head/tracking/invert` | int bool | Mirror the applied rotation. Registry option `head_tracking_invert` (group `head_tracking`). |
 | `/control/head/tracking/source` | s | `osc` \| `nx` \| `sony`: where poses come from. `nx` and `sony` run the `omniphony-tracker` helper while the output is binaural; a change (re)starts or stops it. Registry option `head_tracking_source` (group `head_tracking`). |
-| `/control/head/tracking/helper_path` | s | Explicit path of the `omniphony-tracker` helper (`""`: search next to the executable, next to the engine library, then `PATH`). A change restarts a running helper. Registry option `head_tracking_helper_path` (group `head_tracking`). |
+| `/control/head/tracking/helper_path` | s | Explicit path of the `omniphony-tracker` helper (`""`: search next to the executable, next to the engine library, then `PATH`). A change restarts a running helper. Only a client on this machine may set it (it chooses the executable the engine starts; `not_allowed` from elsewhere). Registry option `head_tracking_helper_path` (group `head_tracking`, flag `local_only`). |
 | `/control/head/tracking/sony_port` | i `[1,65535]` | UDP port of the Sony Head Tracker app (`sony` source; default 4243). A change restarts the `sony` helper. Registry option `head_tracking_sony_port` (group `head_tracking`). |
 
 `/state/renderer` carries the input under `binaural.tracking`: `source`,
@@ -528,7 +531,7 @@ dedicated address, under `/omniphony`):
 | `head_tracking_osc_address` | string | `""` | `head_tracking` (live, none) | — | `/control/head/tracking/address` |
 | `head_tracking_format` | `auto` \| `quat` \| `rotvec` \| `euler` | `"auto"` | `head_tracking` (live, none) | — | `/control/head/tracking/format` |
 | `head_tracking_source` | `osc` \| `nx` \| `sony` | `"osc"` | `head_tracking` (live, none) | — | `/control/head/tracking/source` |
-| `head_tracking_helper_path` | string | `""` | `head_tracking` (live, none) | — | `/control/head/tracking/helper_path` |
+| `head_tracking_helper_path` | string | `""` | `head_tracking` (live, none) | local only | `/control/head/tracking/helper_path` |
 | `head_tracking_sony_port` | int [1, 65535] | `4243` | `head_tracking` (live, none) | — | `/control/head/tracking/sony_port` |
 | `binaural_ear_gains` | 2 floats [0, 4], step 0.01 | `[1, 1]` | — | — | — |
 | `master_gain` | float [0, 1000], step 0.01 | `1` | — | — | `/control/gain` |

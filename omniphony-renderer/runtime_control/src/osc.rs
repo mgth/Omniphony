@@ -109,6 +109,12 @@ pub struct ControlEffects {
     /// still apply, so a grouped write reports the pairs it dropped and keeps
     /// the ones it took.
     pub rejected: Option<String>,
+    /// Every refusal in `rejected` is about who sent the message, not what
+    /// it carries (a [`LOCAL_ONLY`] option written from another machine):
+    /// answered `not_allowed` instead of `invalid_arguments`.
+    ///
+    /// [`LOCAL_ONLY`]: renderer::options::OptionFlags::LOCAL_ONLY
+    pub rejected_sender: bool,
 }
 
 impl ControlEffects {

@@ -499,7 +499,9 @@ pub const CONTROL_ERROR_UNDECODABLE: &str = "undecodable";
 /// Revision 3: a process-lifecycle control (`quit`, `yield_port`, `resume`)
 /// from another machine. The OSC/UDP socket listens on the network (head
 /// tracking from a phone, a remote Studio), but only a client on this
-/// machine may stop the engine or take its port.
+/// machine may stop the engine or take its port. Likewise a write of a
+/// `local_only` option (schema flag) from another machine, on any address
+/// that sets options.
 pub const CONTROL_ERROR_NOT_ALLOWED: &str = "not_allowed";
 
 // ── State: engine → clients ─────────────────────────────────────────────────

@@ -151,7 +151,7 @@ Declared options (`renderer::options::LIVE_OPTIONS`):
 | `head_tracking_osc_address` | string | `""` | `head_tracking` (live, none) | — | `/control/head/tracking/address` |
 | `head_tracking_format` | `auto` \| `quat` \| `rotvec` \| `euler` | `"auto"` | `head_tracking` (live, none) | — | `/control/head/tracking/format` |
 | `head_tracking_source` | `osc` \| `nx` \| `sony` | `"osc"` | `head_tracking` (live, none) | — | `/control/head/tracking/source` |
-| `head_tracking_helper_path` | string | `""` | `head_tracking` (live, none) | — | `/control/head/tracking/helper_path` |
+| `head_tracking_helper_path` | string | `""` | `head_tracking` (live, none) | local only | `/control/head/tracking/helper_path` |
 | `head_tracking_sony_port` | int [1, 65535] | `4243` | `head_tracking` (live, none) | — | `/control/head/tracking/sony_port` |
 | `binaural_ear_gains` | 2 floats [0, 4], step 0.01 | `[1, 1]` | — | — | — |
 | `master_gain` | float [0, 1000], step 0.01 | `1` | — | — | `/control/gain` |
@@ -192,11 +192,18 @@ What the implementation settled on, where it differs from the proposal below:
   `LegacyAddr::Prefixed { prefix, tail }` for the contract's prefix families
   (`distance_diffuse/…`, `hybrid/…`, `render_evaluation/{cartesian,polar}/…`).
 - **Flags**: `REPLAN` (bump `RendererControl::options_epoch` on a real
-  change), `EMBEDDED_ONLY` (takes effect in the embedded engine only) and
+  change), `EMBEDDED_ONLY` (takes effect in the embedded engine only),
   `BRIDGE_GRID` (a value of the evaluation grid a bridge hints: while
   `evaluation_grid` is `bridge`, a client write and a command-line flag are
   refused with "the grid follows the bridge", and a save does not write it;
-  `docs/multi-bridge.md`, "Evaluation grid"). `NEEDS_TOPOLOGY` and
+  `docs/multi-bridge.md`, "Evaluation grid") and `LOCAL_ONLY` (written
+  only by a client on this machine, the config file and the command line: a
+  control write from another machine is refused on every address that sets
+  options, its own, `/control/option` and `/control/options`, with
+  `control_error … not_allowed` "only a client on this machine may change
+  it" for that pair while the rest of a grouped write applies; the schema
+  carries `local_only`. `head_tracking_helper_path` has it: it names the
+  executable the engine starts). `NEEDS_TOPOLOGY` and
   `ADVANCED` were never needed and do not exist.
   `PERSIST`, a write to `config.yaml` on every OSC set, was removed: options
   change what is heard, so every row reaches the file through the Save button

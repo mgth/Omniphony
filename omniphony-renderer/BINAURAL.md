@@ -232,7 +232,11 @@ are, for when you go back to `osc`.
   `~/Library/Application Support/omniphony/lib`,
   `%LOCALAPPDATA%\omniphony\lib`) — then every directory of `PATH`. A helper
   that is not found is reported, not fatal: audio plays untracked, and the
-  search is retried every few seconds.
+  search is retried every few seconds. `helper_path` chooses the executable
+  the engine starts, so only the config file, the command line and a client
+  on the engine's own machine may set it: a control write from another
+  machine is refused (`not_allowed`). `source` and `sony_port` stay open to
+  a remote Studio.
 - **Status**: the state snapshot's `binaural.tracking.helper` says what the
   helper is doing — `off`, `missing` (with where it was looked for),
   `starting`, `scanning`, `connecting`, `waiting`, `receiving`, `stale` or
