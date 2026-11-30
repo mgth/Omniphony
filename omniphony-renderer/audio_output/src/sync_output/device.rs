@@ -651,11 +651,11 @@ mod imp {
         let silent = move |data: &mut cpal::Data, _: &cpal::OutputCallbackInfo| {
             // All-zero bytes are silence in every signed and float format;
             // an unsigned one is mid-scale, written as such.
-            if format == cpal::SampleFormat::U16 {
-                if let Some(samples) = data.as_slice_mut::<u16>() {
-                    samples.fill(u16::MAX / 2 + 1);
-                    return;
-                }
+            if format == cpal::SampleFormat::U16
+                && let Some(samples) = data.as_slice_mut::<u16>()
+            {
+                samples.fill(u16::MAX / 2 + 1);
+                return;
             }
             data.bytes_mut().fill(0);
         };

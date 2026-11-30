@@ -303,7 +303,7 @@ mod tests {
             };
             let frames = core.process(timing, &mut out, DEVICE);
             assert_eq!(frames, MAX);
-            for frame in out[..MAX * DEVICE].chunks_exact(DEVICE) {
+            for frame in out[..MAX * DEVICE].as_chunks::<DEVICE>().0 {
                 assert!(
                     frame[LAYOUT..].iter().all(|&s| s == 0.0),
                     "cycle {k}: a channel past the layout was left non-zero"
