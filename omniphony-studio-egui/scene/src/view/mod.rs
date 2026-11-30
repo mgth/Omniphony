@@ -256,20 +256,12 @@ pub struct FrameOutput {
 
 /// Where a normalised ADM position is shown while the renderer reads
 /// positions on the listener's sphere (`RoomRatio::sphere`), in the ADM
-/// frame: in the direction it is heard at
-/// (`omniphony_geometry::sphere_reading`), at its distance to the room's
-/// surface. The room's surface is drawn as the unit sphere it is heard as,
-/// so a source sits where it sounds.
+/// frame: in the direction it is heard at, at its distance to the room's
+/// surface (`omniphony_geometry::sphere_reading`, which the renderer hears
+/// at that radius since #892). The room's surface is drawn as the unit
+/// sphere it is heard as, so a source sits where it sounds.
 pub fn sphere_heard_point(adm: [f64; 3]) -> [f64; 3] {
-    use omniphony_geometry::f64 as geometry;
-    let read = geometry::sphere_reading(adm);
-    let length = geometry::vec3::length(read);
-    if length <= 0.0 {
-        return adm;
-    }
-    let reach = adm[0].abs().max(adm[1].abs()).max(adm[2].abs());
-    let scale = reach / length;
-    [read[0] * scale, read[1] * scale, read[2] * scale]
+    omniphony_geometry::f64::sphere_reading(adm)
 }
 
 /// Normalised ADM position → three.js scene position in the frame `room`
@@ -279,11 +271,18 @@ pub fn sphere_heard_point(adm: [f64; 3]) -> [f64; 3] {
 /// ([`sphere_heard_point`]).
 pub fn scene_position(adm: [f64; 3], room: &RoomRatio) -> Vec3 {
     use omniphony_geometry::f64 as geometry;
-    let clamped = [
-        adm[0].clamp(-1.0, 1.0),
-        adm[1].clamp(-1.0, 1.0),
-        adm[2].clamp(-1.0, 1.0),
-    ];
+    // The direct headphone path renders a position past the walls where it
+    // is (the object test's orbit, #892); every other path pans inside the
+    // room.
+    let clamped = if room.direct {
+        adm
+    } else {
+        [
+            adm[0].clamp(-1.0, 1.0),
+            adm[1].clamp(-1.0, 1.0),
+            adm[2].clamp(-1.0, 1.0),
+        ]
+    };
     if room.sphere {
         return scene_point(sphere_heard_point(clamped));
     }
@@ -805,6 +804,26 @@ mod tests {
         let beyond = Vec3::new(3.0f32.sqrt(), 0.0, -1.0);
         let held = scene_position(gizmos::scene_to_normalized(beyond, &sphere), &sphere);
         assert!((held - beyond * 0.5).length() < 1e-5, "held at {held:?}");
+    }
+
+    /// The direct headphone path renders a position past the walls where it
+    /// is, so the scene draws it there; the speakers pan inside the room, and
+    /// the scene clamps it into the room (#892: a radius-1.3 orbit).
+    #[test]
+    fn only_the_direct_path_draws_a_position_past_the_walls() {
+        let beyond = [1.3, 0.0, 0.0];
+        let direct = RoomRatio {
+            direct: true,
+            ..RoomRatio::unit(1.0)
+        };
+        let unit = RoomRatio::unit(1.0);
+        assert!((scene_position(beyond, &direct).length() - 1.3).abs() < 1e-5);
+        assert!((scene_position(beyond, &unit).length() - 1.0).abs() < 1e-5);
+        let sphere = RoomRatio {
+            sphere: true,
+            ..direct
+        };
+        assert!((scene_position(beyond, &sphere).length() - 1.3).abs() < 1e-5);
     }
 
     /// The listening room is placed around the listener in the renderer's
