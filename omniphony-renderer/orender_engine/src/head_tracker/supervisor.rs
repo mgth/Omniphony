@@ -146,6 +146,10 @@ struct State {
     child_gone: bool,
     /// Last published status, handed to an engine that becomes active.
     status: HeadTrackerStatus,
+    /// The helper `status` is about, `None` for one the supervisor sets
+    /// itself whatever is asked for (off, its thread failing): an engine
+    /// that becomes active asking for another helper is not handed it.
+    status_spec: Option<HelperSpec>,
     /// Diagnostics (and tests): helpers started and reaped, the running pid.
     spawned: u64,
     reaped: u64,
@@ -163,9 +167,15 @@ impl Shared {
     }
 }
 
-/// Publish `status` to the active engine (and remember it). Called with the
-/// state locked; the engine side is an `ArcSwap` store, which takes no lock.
+/// Publish `status`, one about no helper in particular, to the active engine
+/// (and remember it). Called with the state locked; the engine side is an
+/// `ArcSwap` store, which takes no lock.
 fn publish_locked(state: &mut State, status: HeadTrackerStatus) {
+    state.status_spec = None;
+    store_status(state, status);
+}
+
+fn store_status(state: &mut State, status: HeadTrackerStatus) {
     if status.state != state.status.state {
         match &status.message {
             Some(message) => log::info!("head tracker: {} ({message})", status.state.as_str()),
@@ -176,6 +186,44 @@ fn publish_locked(state: &mut State, status: HeadTrackerStatus) {
         sink.control.set_head_tracker_status(status.clone());
     }
     state.status = status;
+}
+
+/// Whether what the helper started for `spec` may reach the active engine:
+/// it is the helper that engine asks for, or no engine is attached (a
+/// helper lingering between two, whose status the next engine inherits).
+/// Decided under the lock [`Supervisor::attach`], [`Supervisor::request`]
+/// and [`Supervisor::detach`] change the request with, so a helper the
+/// active engine no longer wants is cut off the moment the request changes,
+/// not when the supervisor thread gets round to stopping it. No allocation:
+/// the specs are compared in place.
+fn wanted_by_active(state: &State, spec: &HelperSpec) -> bool {
+    state
+        .sinks
+        .last()
+        .is_none_or(|sink| sink.spec.as_ref() == Some(spec))
+}
+
+/// [`publish_locked`] for a status about the helper started for `spec`:
+/// dropped when the active engine asks for another helper, or for none.
+fn publish_for_locked(state: &mut State, spec: &HelperSpec, status: HeadTrackerStatus) {
+    if !wanted_by_active(state, spec) {
+        return;
+    }
+    // Statuses are rare (a few per helper start); the spec is cloned only
+    // when it is another helper's turn.
+    if state.status_spec.as_ref() != Some(spec) {
+        state.status_spec = Some(spec.clone());
+    }
+    store_status(state, status);
+}
+
+/// The status to show on an engine that becomes active asking for `spec`:
+/// the last one, unless it is about another helper.
+fn status_for(state: &State, spec: Option<&HelperSpec>) -> HeadTrackerStatus {
+    match &state.status_spec {
+        Some(about) if Some(about) != spec => HeadTrackerStatus::default(),
+        _ => state.status.clone(),
+    }
 }
 
 /// See the module docs.
@@ -217,7 +265,7 @@ impl Supervisor {
                     .control
                     .set_head_tracker_status(HeadTrackerStatus::default());
             }
-            control.set_head_tracker_status(state.status.clone());
+            control.set_head_tracker_status(status_for(&state, spec.as_ref()));
             let wanted = spec.is_some();
             state.sinks.push(Sink {
                 id,
@@ -239,6 +287,12 @@ impl Supervisor {
         let start_thread = {
             let mut state = self.shared.lock();
             let wanted = spec.is_some();
+            // The active engine asks for another helper, or none: the
+            // running one's status is no longer its own.
+            if let Some(sink) = state.sinks.last().filter(|s| s.id == id && s.spec != spec) {
+                sink.control
+                    .set_head_tracker_status(status_for(&state, spec.as_ref()));
+            }
             if let Some(sink) = state.sinks.iter_mut().find(|s| s.id == id) {
                 sink.spec = spec;
             }
@@ -274,7 +328,9 @@ impl Supervisor {
         let was_active = state.sinks.last().is_some_and(|s| s.id == id);
         state.sinks.retain(|s| s.id != id);
         if was_active && let Some(active) = state.sinks.last() {
-            active.control.set_head_tracker_status(state.status.clone());
+            active
+                .control
+                .set_head_tracker_status(status_for(&state, active.spec.as_ref()));
         }
         self.shared.wake.notify_all();
     }
@@ -385,8 +441,9 @@ fn run(shared: Arc<Shared>, config: SupervisorConfig) {
                 backoff = config.backoff_min;
             }
             let mut state = shared.lock();
-            publish_locked(
+            publish_for_locked(
                 &mut state,
+                &spec,
                 HeadTrackerStatus::engine(
                     HelperState::Error,
                     Some(format!(
@@ -454,7 +511,7 @@ fn run(shared: Arc<Shared>, config: SupervisorConfig) {
                         }
                         Err(status) => {
                             let mut state = shared.lock();
-                            publish_locked(&mut state, status);
+                            publish_for_locked(&mut state, spec, status);
                             failed = Some(spec.clone());
                             retry_at = Some(Instant::now() + backoff);
                             backoff = (backoff * 2).min(config.backoff_max);
@@ -524,16 +581,18 @@ fn start(
         let mut state = shared.lock();
         state.spawned += 1;
         state.pid = Some(child.id());
-        publish_locked(
+        publish_for_locked(
             &mut state,
+            spec,
             HeadTrackerStatus::engine(HelperState::Starting, None),
         );
     }
     let reader = {
         let shared = Arc::clone(shared);
+        let spec = spec.clone();
         std::thread::Builder::new()
             .name("head-tracker-read".into())
-            .spawn(move || read_stdout(shared, generation, stdout))
+            .spawn(move || read_stdout(shared, generation, spec, stdout))
     };
     let logger = std::thread::Builder::new()
         .name("head-tracker-log".into())
@@ -630,8 +689,17 @@ fn read_line_bounded(
     }
 }
 
-/// The stdout reader: poses to the active engine, statuses published.
-fn read_stdout(shared: Arc<Shared>, generation: u64, stdout: impl Read) {
+/// The stdout reader of the helper started for `spec`: poses to the active
+/// engine, statuses published — both only while the active engine asks for
+/// that very helper ([`wanted_by_active`]). On a handoff to an engine that
+/// wants another source, or a switch to the OSC source, the request changes
+/// under the lock before the supervisor thread stops this helper; what it
+/// still prints in between is dropped here, not delivered to the wrong
+/// engine. A pose read just before the request changed may still be
+/// ingested just after: it arrived before the change, and the lock is not
+/// held across `ingest_pose` and the publisher (the live params' lock and
+/// the OSC clients' are never taken under it).
+fn read_stdout(shared: Arc<Shared>, generation: u64, spec: HelperSpec, stdout: impl Read) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::with_capacity(128);
     while let Ok(true) = read_line_bounded(&mut reader, &mut line, MAX_LINE_BYTES) {
@@ -648,9 +716,11 @@ fn read_stdout(shared: Arc<Shared>, generation: u64, stdout: impl Read) {
                     state
                         .sinks
                         .last()
+                        .filter(|sink| sink.spec.as_ref() == Some(&spec))
                         .map(|sink| (Arc::clone(&sink.control), sink.publisher.clone()))
                 };
-                // No engine (lingering between two): nothing to turn.
+                // No engine (lingering between two), or one that wants
+                // another helper or none: nothing to turn.
                 if let Some((control, publisher)) = target {
                     super::ingest_pose(&control, raw);
                     if let Some(publish) = publisher {
@@ -663,7 +733,7 @@ fn read_stdout(shared: Arc<Shared>, generation: u64, stdout: impl Read) {
                 if state.generation != generation {
                     return;
                 }
-                publish_locked(&mut state, status);
+                publish_for_locked(&mut state, &spec, status);
             }
             HelperLine::Other => {}
         }
@@ -748,6 +818,141 @@ mod tests {
         assert!(!sony.matches(&tracking));
         tracking.source = HeadTrackingSource::Osc;
         assert_eq!(HelperSpec::from_tracking(&tracking), None);
+    }
+
+    /// A pose then a status, as a helper prints them.
+    const SONY_LINES: &[u8] = b"P 0 0 0.38268343 0.9238795\n\
+        S {\"state\":\"receiving\",\"device\":\"Fake Sony\",\"battery\":80,\"message\":null}\n";
+
+    fn spec(source: HeadTrackingSource) -> HelperSpec {
+        HelperSpec {
+            source,
+            sony_port: if source == HeadTrackingSource::Sony {
+                4250
+            } else {
+                0
+            },
+            helper_path: Some("/fake/omniphony-tracker".into()),
+        }
+    }
+
+    /// A supervisor whose thread never runs: the generation never moves, so
+    /// a reader of the helper started for one spec keeps reading for as long
+    /// as the test feeds it — the window between a request changing and the
+    /// thread stopping that helper, held open.
+    fn frozen_supervisor() -> Supervisor {
+        let supervisor = Supervisor::new(SupervisorConfig::default());
+        supervisor.shared.lock().thread_started = true;
+        supervisor
+    }
+
+    /// An engine: its control and how many poses its publisher was handed.
+    fn engine() -> (
+        Arc<RendererControl>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        PosePublisher,
+    ) {
+        let control = renderer::test_support::fixture_control();
+        control.live.write().binaural.tracking.smoothing = 0.0;
+        let published = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&published);
+        let publisher: PosePublisher = Arc::new(move |_: &RendererControl| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        (control, published, publisher)
+    }
+
+    /// What the helper started for `spec` prints, read to its end.
+    fn helper_prints(supervisor: &Supervisor, spec: &HelperSpec) {
+        let generation = supervisor.shared.lock().generation;
+        read_stdout(
+            Arc::clone(&supervisor.shared),
+            generation,
+            spec.clone(),
+            SONY_LINES,
+        );
+        supervisor.shared.lock().child_gone = false;
+    }
+
+    fn turned(control: &RendererControl) -> bool {
+        control.live.read().binaural.head_pose != renderer::binaural::HeadPose::identity()
+    }
+
+    #[test]
+    fn a_helper_feeds_only_an_engine_that_asks_for_it() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let supervisor = frozen_supervisor();
+        let sony = spec(HeadTrackingSource::Sony);
+
+        // The Sony engine gets its helper's pose and status.
+        let (a, a_published, a_publisher) = engine();
+        let _a = supervisor.attach(Arc::clone(&a), Some(a_publisher), Some(sony.clone()));
+        helper_prints(&supervisor, &sony);
+        assert!(turned(&a));
+        assert_eq!(a_published.load(Relaxed), 1);
+        assert_eq!(a.head_tracker_status().state, HelperState::Receiving);
+
+        // An Nx engine takes over: the Sony helper is still running and
+        // printing (its stop is still to come), and none of it reaches the
+        // new engine — head pose, publisher or status — nor the old one.
+        let (b, b_published, b_publisher) = engine();
+        let b_id = supervisor.attach(
+            Arc::clone(&b),
+            Some(b_publisher),
+            Some(spec(HeadTrackingSource::Nx)),
+        );
+        assert_eq!(
+            b.head_tracker_status().state,
+            HelperState::Off,
+            "the Sony helper's status is not handed to the Nx engine"
+        );
+        let a_pose = a.live.read().binaural.head_pose;
+        helper_prints(&supervisor, &sony);
+        assert!(!turned(&b), "a Sony pose reached the Nx engine");
+        assert_eq!(b_published.load(Relaxed), 0, "and its clients");
+        assert_eq!(b.head_tracker_status().state, HelperState::Off);
+        assert_eq!(a.live.read().binaural.head_pose, a_pose);
+        assert_eq!(a_published.load(Relaxed), 1);
+        supervisor.detach(b_id);
+
+        // The same spec, handed over (the linger): it flows to the next one.
+        let (c, c_published, c_publisher) = engine();
+        let c_id = supervisor.attach(Arc::clone(&c), Some(c_publisher), Some(sony.clone()));
+        assert_eq!(c.head_tracker_status().state, HelperState::Receiving);
+        helper_prints(&supervisor, &sony);
+        assert!(turned(&c));
+        assert_eq!(c_published.load(Relaxed), 1);
+
+        // That engine switches to the OSC source: nothing more from the
+        // helper, though it still runs, and its status is gone at once.
+        supervisor.request(c_id, None);
+        assert_eq!(c.head_tracker_status().state, HelperState::Off);
+        c.live.write().binaural.head_pose = renderer::binaural::HeadPose::identity();
+        helper_prints(&supervisor, &sony);
+        assert!(!turned(&c), "a helper pose reached an engine on OSC");
+        assert_eq!(c_published.load(Relaxed), 1);
+        assert_eq!(c.head_tracker_status().state, HelperState::Off);
+    }
+
+    /// With no engine attached (a helper lingering between two), statuses
+    /// are kept for the next engine, which inherits them on attach.
+    #[test]
+    fn a_lingering_helper_status_is_handed_to_the_next_engine() {
+        let supervisor = frozen_supervisor();
+        let sony = spec(HeadTrackingSource::Sony);
+        helper_prints(&supervisor, &sony);
+        let (next, _, publisher) = engine();
+        let id = supervisor.attach(Arc::clone(&next), Some(publisher), Some(sony));
+        assert_eq!(next.head_tracker_status().state, HelperState::Receiving);
+        supervisor.detach(id);
+        // Not to one that asks for another helper.
+        let (other, _, publisher) = engine();
+        supervisor.attach(
+            Arc::clone(&other),
+            Some(publisher),
+            Some(spec(HeadTrackingSource::Nx)),
+        );
+        assert_eq!(other.head_tracker_status().state, HelperState::Off);
     }
 
     #[test]

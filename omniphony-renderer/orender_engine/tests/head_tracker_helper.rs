@@ -9,7 +9,8 @@
 //!
 //! - `--source nx`, or `sony` on any port but those below: a banner, a
 //!   stderr line, `scanning` then `receiving` (device `Fake NX` / `Fake
-//!   Sony`, battery 80), then a pose every 10 ms until its stdin closes.
+//!   Sony`, battery 80), then a pose every 10 ms until its stdin closes (45°
+//!   of yaw for the Nx, 90° for Sony).
 //! - `--source sony --sony-port 1`: reports an error and exits at once.
 //! - `--source sony --sony-port 2`: reports `waiting` and ignores its
 //!   stdin's EOF, so only a kill stops it.
@@ -80,9 +81,15 @@ fn fake_helper(args: &[String]) {
     say(&format!(
         r#"S {{"state":"receiving","device":"{device}","battery":80,"message":null}}"#
     ));
+    // 45° about the sensor's z axis for the Nx, 90° for Sony, in `quat`
+    // order (x y z w): which helper a pose came from shows in the head.
+    let pose = if source == "nx" {
+        "P 0 0 0.38268343 0.9238795"
+    } else {
+        "P 0 0 0.70710677 0.70710677"
+    };
     loop {
-        // 45° about the sensor's z axis, in `quat` order (x y z w).
-        say("P 0 0 0.38268343 0.9238795");
+        say(pose);
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -114,6 +121,10 @@ fn run_tests(args: &[String]) {
         (
             "the_next_engine_takes_over_a_lingering_helper",
             the_next_engine_takes_over_a_lingering_helper,
+        ),
+        (
+            "a_handoff_to_another_source_never_turns_the_head_with_the_old_one",
+            a_handoff_to_another_source_never_turns_the_head_with_the_old_one,
         ),
     ];
     if args.iter().any(|a| a == "--list") {
@@ -462,4 +473,56 @@ fn the_next_engine_takes_over_a_lingering_helper() {
     assert!(wait_until(WAIT, || reaped(pid)));
     supervisor.shutdown();
     assert_eq!(supervisor.helper_counts(), (1, 1));
+}
+
+/// A player hands over from an engine on the Sony app to one on the Nx: the
+/// Sony helper still prints until the supervisor gets round to stopping it,
+/// and none of that may turn the new engine's head or reach its clients.
+/// Every pose the new engine publishes is the Nx one.
+fn a_handoff_to_another_source_never_turns_the_head_with_the_old_one() {
+    let supervisor = Supervisor::new(SupervisorConfig {
+        linger: Duration::from_millis(500),
+        ..quick_config()
+    });
+    let sony = tracked_control(HeadTrackingSource::Sony, 4250);
+    let sony_id = supervisor.attach(Arc::clone(&sony), None, spec_of(&sony));
+    assert!(wait_until(WAIT, || {
+        state_of(&sony) == HelperState::Receiving
+            && sony.live.read().binaural.head_pose != HeadPose::identity()
+    }));
+    let sony_pose = sony.live.read().binaural.head_pose;
+    let sony_pid = supervisor.helper_pid().unwrap();
+
+    let published = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let publisher: orender_engine::head_tracker::PosePublisher = {
+        let published = Arc::clone(&published);
+        Arc::new(move |control: &RendererControl| {
+            published
+                .lock()
+                .unwrap()
+                .push(control.live.read().binaural.head_pose);
+        })
+    };
+    let nx = tracked_control(HeadTrackingSource::Nx, 4250);
+    let nx_id = supervisor.attach(Arc::clone(&nx), Some(publisher), spec_of(&nx));
+    supervisor.detach(sony_id);
+    assert!(wait_until(WAIT, || {
+        nx.head_tracker_status().device.as_deref() == Some("Fake NX")
+            && published.lock().unwrap().len() >= 5
+    }));
+    assert!(
+        wait_until(WAIT, || reaped(sony_pid)),
+        "{sony_pid} not reaped"
+    );
+    let nx_pose = nx.live.read().binaural.head_pose;
+    assert_ne!(nx_pose, sony_pose, "the fake helpers print distinct poses");
+    let published = published.lock().unwrap();
+    assert!(
+        published.iter().all(|pose| *pose == nx_pose),
+        "a Sony pose reached the Nx engine's clients: {published:?}"
+    );
+    supervisor.detach(nx_id);
+    supervisor.shutdown();
+    let (spawned, reaped_count) = supervisor.helper_counts();
+    assert_eq!((spawned, reaped_count), (2, 2));
 }
