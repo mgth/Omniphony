@@ -150,6 +150,9 @@ Declared options (`renderer::options::LIVE_OPTIONS`):
 | `head_tracking_invert` | bool | `false` | `head_tracking` (live, none) | — | `/control/head/tracking/invert` |
 | `head_tracking_osc_address` | string | `""` | `head_tracking` (live, none) | — | `/control/head/tracking/address` |
 | `head_tracking_format` | `auto` \| `quat` \| `rotvec` \| `euler` | `"auto"` | `head_tracking` (live, none) | — | `/control/head/tracking/format` |
+| `head_tracking_source` | `osc` \| `nx` \| `sony` | `"osc"` | `head_tracking` (live, none) | — | `/control/head/tracking/source` |
+| `head_tracking_helper_path` | string | `""` | `head_tracking` (live, none) | — | `/control/head/tracking/helper_path` |
+| `head_tracking_sony_port` | int [1, 65535] | `4243` | `head_tracking` (live, none) | — | `/control/head/tracking/sony_port` |
 | `binaural_ear_gains` | 2 floats [0, 4], step 0.01 | `[1, 1]` | — | — | — |
 | `master_gain` | float [0, 1000], step 0.01 | `1` | — | — | `/control/gain` |
 <!-- END GENERATED live-options -->
@@ -286,7 +289,10 @@ The binaural groups' effect is `Reload`: the HRIR grid, the BRIR set and
 the crossover bank are rebuilt by the stage that uses them when it sees the
 value change, so the engine has nothing to trigger — the effect is declared
 so a client knows the change is not instant. `head_tracking` has none: each
-incoming packet is matched against the address as it arrives. Rows whose
+incoming packet is matched against the address as it arrives, and a change of
+the tracker-helper source, port or path is followed by the engine's helper
+supervisor at the next rendered frame (the helper restarts; its progress is
+published as `binaural.tracking.helper`). Rows whose
 pre-registry address takes another shape (one ear of the pair, by index)
 declare `LegacyAddr::None` and are reached through the generic setters only.
 

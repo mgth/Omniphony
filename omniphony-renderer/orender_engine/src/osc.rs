@@ -561,6 +561,16 @@ impl OscSender {
         })
     }
 
+    /// Publishes the live head pose on `/state/head_pose` to this server's
+    /// clients, throttled to ~30 Hz like the OSC-fed pose: what the
+    /// head-tracker helper's poses go out through, since they never cross
+    /// the listener.
+    pub fn head_pose_publisher(&self) -> crate::head_tracker::PosePublisher {
+        let socket = Arc::clone(&self.socket);
+        let clients = Arc::clone(&self.clients);
+        Arc::new(move |ctrl: &RendererControl| maybe_broadcast_head_pose(ctrl, &socket, &clients))
+    }
+
     /// Attach the renderer control object so the OSC listener can read/write live params
     /// and trigger VBAP recomputes.  Must be called **before** `start_listener`.
     pub fn attach_renderer_control(&mut self, control: Arc<RendererControl>) {
@@ -1254,47 +1264,28 @@ fn collect_f32(args: &[rosc::OscType]) -> Vec<f32> {
 /// address. Recurses into bundles (sensor apps often batch readings). Reads the
 /// config from the live params and writes them only on a match.
 /// Returns `true` if the pose was updated.
+///
+/// While a tracker-helper source is selected (`head_tracking.source` other
+/// than `osc`), OSC poses are ignored: the helper owns the pose, and two
+/// sources would fight over it (see [`crate::head_tracker`]).
 fn apply_head_tracking_packet(packet: &OscPacket, ctrl: &RendererControl) -> bool {
     match packet {
         OscPacket::Message(msg) => {
             let format = {
                 let live = ctrl.live.read();
-                if !live.binaural.tracking.matches(&msg.addr) {
+                if !live.binaural.tracking.accepts_osc(&msg.addr) {
                     return false;
                 }
                 live.binaural.tracking.format
             };
             let args = collect_f32(&msg.args);
-            if let Some(raw) = format.parse(&args) {
-                {
-                    let mut live = ctrl.live.write();
-                    let current = live.binaural.head_pose;
-                    live.binaural.head_pose =
-                        live.binaural
-                            .tracking
-                            .ingest(raw, current, std::time::Instant::now());
+            match format.parse(&args) {
+                Some(raw) => {
+                    crate::head_tracker::ingest_pose(ctrl, raw);
+                    true
                 }
-                // The moving pose rides the dedicated ~30 Hz `/state/head_pose`
-                // channel (see `maybe_broadcast_head_pose`); the full live-state
-                // bundle only needs to go out when the *stream* (re)starts, so
-                // Studio's tracking gate arms from a snapshot that carries a
-                // valid pose. Bumping it per packet — even throttled — kept the
-                // entire state bundle rebroadcasting for as long as the tracker
-                // ran, and every idle client re-applied an unchanged snapshot.
-                static LAST_PACKET_MS: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                const STREAM_RESUME_GAP_MS: u64 = 2_000;
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                let last = LAST_PACKET_MS.swap(now_ms, std::sync::atomic::Ordering::Relaxed);
-                if last == 0 || now_ms.saturating_sub(last) >= STREAM_RESUME_GAP_MS {
-                    ctrl.bump_live_state();
-                }
-                return true;
+                None => false,
             }
-            false
         }
         OscPacket::Bundle(bundle) => {
             let mut updated = false;
@@ -1781,5 +1772,47 @@ mod send_size_tests {
         let mut buf = vec![0u8; 70_000];
         let len = receiver.recv(&mut buf).expect("the datagram arrives");
         assert_eq!(len, MAX_STATE_DATAGRAM);
+    }
+}
+
+#[cfg(test)]
+mod head_tracking_tests {
+    use super::*;
+
+    /// OSC poses on the configured address turn the head with the OSC source
+    /// only: a helper source owns the pose, and the address and format the
+    /// user set stay as they were.
+    #[test]
+    fn osc_poses_are_ignored_while_a_helper_source_is_selected() {
+        let control = renderer::test_support::fixture_control();
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.address = Some("/rot".into());
+            live.binaural.tracking.format = renderer::binaural::HeadTrackingFormat::Euler;
+            live.binaural.tracking.smoothing = 0.0;
+        }
+        let pose = OscPacket::Message(OscMessage {
+            addr: "/rot".into(),
+            args: vec![
+                rosc::OscType::Float(90.0),
+                rosc::OscType::Float(0.0),
+                rosc::OscType::Float(0.0),
+            ],
+        });
+        let identity = renderer::binaural::HeadPose::identity();
+
+        control.live.write().binaural.tracking.source = renderer::binaural::HeadTrackingSource::Nx;
+        assert!(!apply_head_tracking_packet(&pose, &control));
+        assert_eq!(control.live.read().binaural.head_pose, identity);
+
+        control.live.write().binaural.tracking.source = renderer::binaural::HeadTrackingSource::Osc;
+        assert!(apply_head_tracking_packet(&pose, &control));
+        let live = control.live.read();
+        assert_ne!(live.binaural.head_pose, identity);
+        assert_eq!(live.binaural.tracking.address.as_deref(), Some("/rot"));
+        assert_eq!(
+            live.binaural.tracking.format,
+            renderer::binaural::HeadTrackingFormat::Euler
+        );
     }
 }

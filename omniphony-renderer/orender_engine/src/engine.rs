@@ -192,6 +192,12 @@ pub struct Engine {
     /// Opt-in per-frame perf accumulator (env `ORENDER_PERF_LOG`). `None` = off
     /// (zero overhead). Diagnostic only; safe to remove once perf work lands.
     perf: Option<PerfLog>,
+    /// The tie to the process-wide head-tracker helper supervisor
+    /// ([`crate::head_tracker`]): followed once per frame, it runs the
+    /// `omniphony-tracker` helper while a hardware source is selected and
+    /// the output is binaural. Here, in the engine both hosts run, so a
+    /// player tracks the head without Studio and without the OSC server.
+    head_tracker: crate::head_tracker::EngineLink,
 }
 
 /// Throttled (~1 Hz) aggregate of per-frame render/decode cost, correlated with
@@ -330,6 +336,10 @@ impl Engine {
         let log_level = std::mem::take(&mut bridge.log_level);
         let coordinate_format = bridge.bridge.coordinate_format();
         let bridge_has_objects = Arc::new(AtomicBool::new(bridge.bridge.has_objects()));
+        let head_tracker = crate::head_tracker::EngineLink::new(
+            crate::head_tracker::global(),
+            renderer.renderer_control(),
+        );
         let engine = Self {
             bridge: Arc::new(Mutex::new(bridge)),
             decode_worker: None,
@@ -358,6 +368,7 @@ impl Engine {
             perf: std::env::var_os("ORENDER_PERF_LOG")
                 .is_some()
                 .then(PerfLog::new),
+            head_tracker,
         };
         engine
             .pipeline
@@ -436,6 +447,10 @@ impl Engine {
             sender.attach_host_handler(host);
         }
         sender.start_listener(opts.port_in, true)?;
+        // Helper poses never cross the OSC listener: they reach the clients'
+        // `/state/head_pose` channel through this.
+        self.head_tracker
+            .set_pose_publisher(Some(sender.head_pose_publisher()));
         // Meter cadence reads the RendererControl atomic each poll (source of
         // truth, OSC-adjustable, persisted).
         self.audio_meter = Some(AudioMeter::new_with_rate_atomic(
@@ -1548,6 +1563,9 @@ impl Engine {
         let channel_count = frame.channel_count as usize;
         let sample_count = frame.sample_count as usize;
         let sample_pos_at_start = self.decoded_samples;
+        // Start, restart or stop the head-tracker helper as the live options
+        // say (one lock-free load when nothing changed).
+        self.head_tracker.sync();
 
         // A mid-stream format change (the initial TrueHD layout settling, or a
         // 7.1<->5.1 boundary) invalidates the per-segment spatial state: a

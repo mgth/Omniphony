@@ -591,9 +591,9 @@ impl Default for BinauralReverb {
 pub struct BrirLiveParams {
     /// Keep every measured head orientation resident (head tracking) rather
     /// than only the one nearest straight ahead. `None` follows the
-    /// head-tracking input: orientations are loaded when an OSC address is
-    /// configured, otherwise a single one — the memory difference is the
-    /// whole set versus one orientation of it.
+    /// head-tracking input: orientations are loaded when it is in use (an OSC
+    /// address configured, or a helper source), otherwise a single one — the
+    /// memory difference is the whole set versus one orientation of it.
     pub head_tracking: Option<bool>,
     /// Longest response kept, seconds (`0` = whole responses).
     pub max_length_s: f32,
@@ -1912,6 +1912,11 @@ pub struct RendererControl {
     /// BRIR stage's worker, read by the state snapshot.
     pub binaural_brir_status: ArcSwap<crate::binaural::BrirStatus>,
 
+    /// What the head-tracker helper last reported (or the engine's own
+    /// `off` / `missing`). Written by the engine's tracker supervisor on the
+    /// helper's status lines — never per pose — and read by the snapshot.
+    pub head_tracker_status: ArcSwap<crate::binaural::HeadTrackerStatus>,
+
     /// What the output correction stage last prepared: per output, the
     /// filter file, its length, or why it plays unfiltered. Written by the
     /// stage's worker, read by the state snapshot.
@@ -2146,6 +2151,9 @@ impl RendererControl {
             config_dirty: AtomicBool::new(false),
             binaural_hrir_status: ArcSwap::from_pointee(crate::binaural::HrirStatus::default()),
             binaural_brir_status: ArcSwap::from_pointee(crate::binaural::BrirStatus::default()),
+            head_tracker_status: ArcSwap::from_pointee(
+                crate::binaural::HeadTrackerStatus::default(),
+            ),
             output_correction_status: ArcSwap::from_pointee(
                 crate::output_correction::OutputCorrectionStatus::default(),
             ),
@@ -2685,6 +2693,21 @@ impl RendererControl {
     pub fn set_binaural_brir_status(&self, status: crate::binaural::BrirStatus) {
         self.binaural_brir_status.store(Arc::new(status));
         self.brir_status_generation.fetch_add(1, Ordering::Release);
+        self.bump_live_state();
+    }
+
+    /// The head-tracker helper's last status (see the field).
+    pub fn head_tracker_status(&self) -> Arc<crate::binaural::HeadTrackerStatus> {
+        self.head_tracker_status.load_full()
+    }
+
+    /// Record the head-tracker helper's status and get it broadcast — only
+    /// when it differs, so a helper repeating itself costs nothing.
+    pub fn set_head_tracker_status(&self, status: crate::binaural::HeadTrackerStatus) {
+        if **self.head_tracker_status.load() == status {
+            return;
+        }
+        self.head_tracker_status.store(Arc::new(status));
         self.bump_live_state();
     }
 

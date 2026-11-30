@@ -230,6 +230,7 @@ fn snapshot_json(control: &Arc<RendererControl>) -> serde_json::Value {
         &control.binaural_hrir_status(),
         &control.binaural_brir_status(),
         brir_layout_error,
+        &control.head_tracker_status(),
     );
     serde_json::from_str(&json).expect("snapshot is valid JSON")
 }
@@ -388,6 +389,10 @@ mod registry {
                 RawOptionValue::Str("/rotation"),
             ),
             ("head_tracking_format", RawOptionValue::Str("quat")),
+            (
+                "head_tracking_helper_path",
+                RawOptionValue::Str("/opt/omniphony/omniphony-tracker"),
+            ),
             ("head_tracking_smoothing", RawOptionValue::Number(0.5)),
             ("head_tracking_invert", RawOptionValue::Bool(true)),
             ("binaural_ear_gains", RawOptionValue::Numbers(&[0.8, 1.2])),

@@ -130,6 +130,9 @@ pub fn build_renderer_state_json(
     // headphone render pans onto (`RendererControl::brir_layout`). Read
     // by the caller before it takes the live params' lock.
     brir_layout_error: Option<String>,
+    // The head-tracker helper's last status
+    // (`RendererControl::head_tracker_status`).
+    head_tracker: &renderer::binaural::HeadTrackerStatus,
 ) -> String {
     let effective_backend = active_topology.backend.backend_id();
     let effective_evaluation_mode = active_topology.backend.evaluation_mode().as_str();
@@ -382,6 +385,19 @@ pub fn build_renderer_state_json(
                 "z": live.binaural.head_pose.z
             },
             "tracking": {
+                // Where poses come from (`osc`, `nx`, `sony`); the OSC
+                // address and format below are kept whatever it is.
+                "source": live.binaural.tracking.source.as_str(),
+                "helperPath": live.binaural.tracking.helper_path,
+                "sonyPort": live.binaural.tracking.sony_port,
+                // The tracker helper the engine runs for a hardware source:
+                // `off` when none runs, `missing` when it was not found.
+                "helper": {
+                    "state": head_tracker.state.as_str(),
+                    "device": head_tracker.device,
+                    "battery": head_tracker.battery,
+                    "message": head_tracker.message,
+                },
                 "address": live.binaural.tracking.address,
                 "format": live.binaural.tracking.format.as_str(),
                 "smoothing": live.binaural.tracking.smoothing,
@@ -770,6 +786,7 @@ pub fn build_live_state_bundle_with_host(
         &control.binaural_hrir_status(),
         &control.binaural_brir_status(),
         brir_layout_error,
+        &control.head_tracker_status(),
     );
 
     let mut messages = vec![

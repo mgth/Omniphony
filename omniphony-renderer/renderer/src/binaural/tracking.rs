@@ -93,11 +93,143 @@ fn rotvec_to_pose(x: f32, y: f32, z: f32) -> HeadPose {
     HeadPose::from_quat(w, x, y, z)
 }
 
+/// Where head orientations come from.
+///
+/// `Osc` is the original input: any program sending OSC to the configured
+/// address. The other sources are tracker hardware read by the separate
+/// `omniphony-tracker` helper executable, which the engine launches and
+/// supervises itself (the Bluetooth / vendor plumbing stays out of the
+/// engine's address space). While a helper source is selected, OSC poses on
+/// the configured address are ignored, so two sources never fight; the
+/// address and format stay as the user set them for when `Osc` comes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HeadTrackingSource {
+    /// OSC on `address`, decoded per `format`. Nothing is spawned.
+    #[default]
+    Osc,
+    /// Waves Nx Head Tracker (Bluetooth LE), through the helper.
+    Nx,
+    /// Sony's Head Tracker app (Windows / macOS) over its local UDP port,
+    /// through the helper.
+    Sony,
+}
+
+/// Default UDP port of the Sony Head Tracker app.
+pub const DEFAULT_SONY_PORT: u16 = 4243;
+
+impl HeadTrackingSource {
+    pub const ALL: [&'static str; 3] = ["osc", "nx", "sony"];
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "osc" => Some(Self::Osc),
+            "nx" => Some(Self::Nx),
+            "sony" => Some(Self::Sony),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Osc => "osc",
+            Self::Nx => "nx",
+            Self::Sony => "sony",
+        }
+    }
+
+    /// Whether this source is read by the helper executable.
+    pub fn uses_helper(self) -> bool {
+        self != Self::Osc
+    }
+}
+
+/// What the tracker helper is doing, as published to clients
+/// (`binaural.tracking.helper.state`). The helper reports the states from
+/// `Starting` to `Error` itself; `Off` and `Missing` are the engine's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HelperState {
+    /// No helper runs (OSC source, or tracking not in use).
+    #[default]
+    Off,
+    /// The helper executable was not found.
+    Missing,
+    Starting,
+    Scanning,
+    Connecting,
+    Waiting,
+    Receiving,
+    Stale,
+    Error,
+}
+
+impl HelperState {
+    pub fn from_str(s: &str) -> Option<Self> {
+        Some(match s {
+            "off" => Self::Off,
+            "missing" => Self::Missing,
+            "starting" => Self::Starting,
+            "scanning" => Self::Scanning,
+            "connecting" => Self::Connecting,
+            "waiting" => Self::Waiting,
+            "receiving" => Self::Receiving,
+            "stale" => Self::Stale,
+            "error" => Self::Error,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Missing => "missing",
+            Self::Starting => "starting",
+            Self::Scanning => "scanning",
+            Self::Connecting => "connecting",
+            Self::Waiting => "waiting",
+            Self::Receiving => "receiving",
+            Self::Stale => "stale",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// The tracker helper's last reported status (see [`HelperState`]), kept on
+/// `RendererControl` and published in the state snapshot.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HeadTrackerStatus {
+    pub state: HelperState,
+    /// Device name, when the helper knows it.
+    pub device: Option<String>,
+    /// Battery level as the helper reports it (percent), when known.
+    pub battery: Option<f32>,
+    /// Human-readable detail: what failed, what is awaited.
+    pub message: Option<String>,
+}
+
+impl HeadTrackerStatus {
+    /// A status the engine sets itself, with an optional message.
+    pub fn engine(state: HelperState, message: Option<String>) -> Self {
+        Self {
+            state,
+            device: None,
+            battery: None,
+            message,
+        }
+    }
+}
+
 /// Head-tracking configuration *and* live recenter/smoothing state. Written by
 /// the OSC listener thread; the smoothed result is mirrored into
 /// `BinauralLiveParams::head_pose`, which the render thread reads.
 #[derive(Debug, Clone)]
 pub struct HeadTracking {
+    /// Where poses come from (see [`HeadTrackingSource`]).
+    pub source: HeadTrackingSource,
+    /// Explicit path of the `omniphony-tracker` helper; `None` searches for
+    /// it (next to the executable, next to the engine library, `PATH`).
+    pub helper_path: Option<String>,
+    /// UDP port of the Sony Head Tracker app (the `sony` source).
+    pub sony_port: u16,
     /// OSC address carrying the orientation. `None`/empty → tracking disabled.
     pub address: Option<String>,
     /// Value format of the payload.
@@ -173,6 +305,9 @@ impl Calibration {
 impl Default for HeadTracking {
     fn default() -> Self {
         Self {
+            source: HeadTrackingSource::Osc,
+            helper_path: None,
+            sony_port: DEFAULT_SONY_PORT,
             address: None,
             format: HeadTrackingFormat::Auto,
             smoothing: 0.2,
@@ -202,6 +337,25 @@ impl HeadTracking {
         self.address
             .as_deref()
             .is_some_and(|a| !a.is_empty() && a == addr)
+    }
+
+    /// Whether an OSC message on `addr` is a pose to ingest: the configured
+    /// address, while the OSC source is selected. A helper source owns the
+    /// pose alone, so a stray OSC feed cannot fight it.
+    pub fn accepts_osc(&self, addr: &str) -> bool {
+        self.source == HeadTrackingSource::Osc && self.matches(addr)
+    }
+
+    /// Whether the listener is tracked at all: an OSC address is configured
+    /// for the OSC source, or a helper source is selected.
+    pub fn in_use(&self) -> bool {
+        match self.source {
+            HeadTrackingSource::Osc => self
+                .address
+                .as_deref()
+                .is_some_and(|a| !a.trim().is_empty()),
+            _ => true,
+        }
     }
 
     /// Convert a raw device orientation, relative to the recenter reference, into
@@ -356,6 +510,26 @@ mod tests {
         let h = std::f32::consts::FRAC_1_SQRT_2;
         let q = HeadTrackingFormat::Quat.parse(&[0.0, 0.0, h, h]).unwrap();
         approx(q, HeadPose::from_quat(h, 0.0, 0.0, h));
+    }
+
+    #[test]
+    fn a_helper_source_takes_the_pose_from_osc_and_counts_as_tracking() {
+        let mut t = HeadTracking {
+            address: Some("/rot".into()),
+            ..HeadTracking::default()
+        };
+        assert!(t.accepts_osc("/rot") && t.in_use());
+        t.source = HeadTrackingSource::Nx;
+        assert!(!t.accepts_osc("/rot"), "a helper source ignores OSC poses");
+        t.address = None;
+        assert!(t.in_use(), "a helper source tracks without an address");
+        t.source = HeadTrackingSource::Osc;
+        assert!(!t.in_use());
+        for name in HeadTrackingSource::ALL {
+            let source = HeadTrackingSource::from_str(name).unwrap();
+            assert_eq!(source.as_str(), name);
+        }
+        assert_eq!(HeadTrackingSource::from_str("bogus"), None);
     }
 
     #[test]

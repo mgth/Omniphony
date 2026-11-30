@@ -61,7 +61,7 @@ pub mod stream;
 /// a change to arguments only is for the author to remember.
 ///
 /// An engine that predates this advertises none, which a client reads as 0.
-pub const CONTRACT_REVISION: u32 = 10;
+pub const CONTRACT_REVISION: u32 = 11;
 
 /// Versioned local TCP measurement requests; one JSON string. See docs/measurement-protocol.md.
 pub const CONTROL_MEASUREMENT: &str = "/omniphony/control/measurement";
@@ -177,6 +177,13 @@ pub const CONTROL_HEAD_TRACKING_ADDRESS: &str = "/omniphony/control/head/trackin
 pub const CONTROL_HEAD_TRACKING_FORMAT: &str = "/omniphony/control/head/tracking/format";
 pub const CONTROL_HEAD_TRACKING_INVERT: &str = "/omniphony/control/head/tracking/invert";
 pub const CONTROL_HEAD_TRACKING_SMOOTHING: &str = "/omniphony/control/head/tracking/smoothing";
+/// `s`: `osc` | `nx` | `sony` — where poses come from; the two hardware
+/// sources run the `omniphony-tracker` helper, which the engine launches.
+pub const CONTROL_HEAD_TRACKING_SOURCE: &str = "/omniphony/control/head/tracking/source";
+/// `s`: explicit path of the `omniphony-tracker` helper (`""` = search).
+pub const CONTROL_HEAD_TRACKING_HELPER_PATH: &str = "/omniphony/control/head/tracking/helper_path";
+/// `i`: UDP port of the Sony Head Tracker app (`sony` source).
+pub const CONTROL_HEAD_TRACKING_SONY_PORT: &str = "/omniphony/control/head/tracking/sony_port";
 pub const CONTROL_INPUT_APPLY: &str = "/omniphony/control/input/apply";
 pub const CONTROL_INPUT_DRC_MODE: &str = "/omniphony/control/input/drc_mode";
 pub const CONTROL_INPUT_DRC_WEIGHT: &str = "/omniphony/control/input/drc_weight";
@@ -850,6 +857,9 @@ pub const ALL_CONTROL: &[&str] = &[
     CONTROL_HEAD_TRACKING_FORMAT,
     CONTROL_HEAD_TRACKING_INVERT,
     CONTROL_HEAD_TRACKING_SMOOTHING,
+    CONTROL_HEAD_TRACKING_SOURCE,
+    CONTROL_HEAD_TRACKING_HELPER_PATH,
+    CONTROL_HEAD_TRACKING_SONY_PORT,
     CONTROL_LATENCY_TARGET,
     CONTROL_OUTPUT_MODE,
     CONTROL_RENDER_EVALUATION_OBJECT_SIZE_INTERVALS,
@@ -1140,7 +1150,7 @@ mod tests {
     /// `(revision, fingerprint)`. Change both together, and only together with
     /// a bump: a new fingerprint under the old revision tells clients nothing
     /// changed when it did.
-    const PINNED_ADDRESS_SET: (u32, u64) = (10, 0xacf1dc3deedb5625);
+    const PINNED_ADDRESS_SET: (u32, u64) = (11, 0x5cde803785fd9b8f);
 
     /// FNV-1a over the sorted catalogue, so the fingerprint follows the set
     /// and not the order the lists happen to be written in.

@@ -293,6 +293,8 @@ pub static CROSSOVER: OptionGroup = OptionGroup {
 
 /// The head-tracking input. Every incoming packet is matched against the
 /// address and decoded with the format as it arrives: nothing to restart.
+/// A change of the helper source, port or path restarts the tracker helper,
+/// which the engine's supervisor does by itself when it sees it.
 pub static HEAD_TRACKING: OptionGroup = OptionGroup {
     key: "head_tracking",
     mode: GroupMode::Live,
@@ -704,6 +706,11 @@ const SAMPLE_RAMP_STRIDE_KIND: OptionKind = OptionKind::Int {
 const OBJECT_SIZE_INTERVALS_KIND: OptionKind = OptionKind::Int {
     min: 0,
     max: i32::MAX as i64,
+};
+/// A UDP port (the Sony Head Tracker app's).
+const SONY_PORT_KIND: OptionKind = OptionKind::Int {
+    min: 1,
+    max: u16::MAX as i64,
 };
 /// The polar grid's distance range: above zero, as the old handler floored it.
 const POLAR_DISTANCE_MAX_KIND: OptionKind = OptionKind::Float {
@@ -2187,7 +2194,7 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
         i18n_key: "binaural.brirHeadTracking",
         help_i18n_key: Some("help.binaural.brirHeadTracking"),
         legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_BRIR_HEAD_TRACKING),
-        // `auto` follows the head-tracking address; a bool (or on / off)
+        // `auto` follows whether head tracking is in use; a bool (or on / off)
         // forces every orientation resident, or only the front one.
         set: |live, raw, _env| {
             let value = match raw {
@@ -2882,6 +2889,112 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
                 .and_then(crate::binaural::HeadTrackingFormat::from_str)
             {
                 live.binaural.tracking.format = format;
+            }
+        },
+    },
+    // The helper sources leave the OSC address and format alone: they are
+    // what the user set for the OSC source, and come back with it.
+    OptionSpec {
+        key: "head_tracking_source",
+        kind: OptionKind::Enum(&crate::binaural::HeadTrackingSource::ALL),
+        default: OptionDefault::Str("osc"),
+        flags: OptionFlags::NONE,
+        group: Some(&HEAD_TRACKING),
+        i18n_key: "binaural.trackSourceLabel",
+        help_i18n_key: Some("help.binaural.trackSource"),
+        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_SOURCE),
+        set: |live, raw, _env| {
+            let source = crate::binaural::HeadTrackingSource::from_str(raw_str(raw)?)?;
+            live.binaural.tracking.source = source;
+            Some(source.as_str().to_string())
+        },
+        get_json: |live| live.binaural.tracking.source.as_str().into(),
+        // Omitted at the default, except that a value this build does not
+        // know (a newer build's source) is kept while the default is live.
+        config_store: |render, live, _env| {
+            let source = live.binaural.tracking.source;
+            let ht = head_tracking_cfg_mut(render);
+            if source.uses_helper() {
+                ht.source = Some(source.as_str().to_string());
+            } else if ht
+                .source
+                .as_deref()
+                .is_none_or(|s| crate::binaural::HeadTrackingSource::from_str(s).is_some())
+            {
+                ht.source = None;
+            }
+        },
+        config_seed: |live, render, _env| {
+            if let Some(raw) = head_tracking_cfg(render).and_then(|h| h.source.as_deref()) {
+                match crate::binaural::HeadTrackingSource::from_str(raw) {
+                    Some(source) => live.binaural.tracking.source = source,
+                    None => log::warn!(
+                        "render.binaural.head_tracking.source: unknown value '{raw}', \
+                         using osc (the value is kept in the file)"
+                    ),
+                }
+            }
+        },
+    },
+    OptionSpec {
+        key: "head_tracking_helper_path",
+        kind: OptionKind::Str,
+        default: OptionDefault::Str(""),
+        flags: OptionFlags::NONE,
+        group: Some(&HEAD_TRACKING),
+        i18n_key: "binaural.trackHelperPathLabel",
+        help_i18n_key: Some("help.binaural.trackHelperPath"),
+        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_HELPER_PATH),
+        // Empty searches for the helper.
+        set: |live, raw, _env| {
+            let path = raw_str(raw)?.trim();
+            live.binaural.tracking.helper_path = (!path.is_empty()).then(|| path.to_string());
+            Some(path.to_string())
+        },
+        get_json: |live| {
+            live.binaural
+                .tracking
+                .helper_path
+                .as_deref()
+                .unwrap_or("")
+                .into()
+        },
+        config_store: |render, live, _env| {
+            head_tracking_cfg_mut(render).helper_path = live.binaural.tracking.helper_path.clone();
+        },
+        config_seed: |live, render, _env| {
+            if let Some(path) = head_tracking_cfg(render).and_then(|h| h.helper_path.as_deref()) {
+                let path = path.trim();
+                live.binaural.tracking.helper_path = (!path.is_empty()).then(|| path.to_string());
+            }
+        },
+    },
+    OptionSpec {
+        key: "head_tracking_sony_port",
+        kind: SONY_PORT_KIND,
+        default: OptionDefault::Int(crate::binaural::DEFAULT_SONY_PORT as i64),
+        flags: OptionFlags::NONE,
+        group: Some(&HEAD_TRACKING),
+        i18n_key: "binaural.trackSonyPortLabel",
+        help_i18n_key: Some("help.binaural.trackSonyPort"),
+        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_SONY_PORT),
+        set: |live, raw, _env| {
+            let port = raw_int(raw, SONY_PORT_KIND)? as u16;
+            live.binaural.tracking.sony_port = port;
+            Some(port.to_string())
+        },
+        get_json: |live| live.binaural.tracking.sony_port.into(),
+        // Omitted at the default.
+        config_store: |render, live, _env| {
+            let port = live.binaural.tracking.sony_port;
+            head_tracking_cfg_mut(render).sony_port =
+                (port != crate::binaural::DEFAULT_SONY_PORT).then_some(port);
+        },
+        config_seed: |live, render, _env| {
+            if let Some(port) = head_tracking_cfg(render).and_then(|h| h.sony_port)
+                && port != 0
+            {
+                live.binaural.tracking.sony_port = port;
             }
         },
     },

@@ -1,0 +1,171 @@
+//! The helper's stdout protocol, one event per line:
+//!
+//! - `P <x> <y> <z> <w>`: a unit quaternion in the tracker's sensor frame,
+//!   in the order of the OSC `quat` format. The engine applies its own
+//!   recenter, axis calibration and smoothing, as for an OSC pose.
+//! - `S <json>`: the helper's status, `{"state": "starting" | "scanning" |
+//!   "connecting" | "waiting" | "receiving" | "stale" | "error", "device":
+//!   string|null, "battery": number|null, "message": string|null}`.
+//!
+//! Anything else is ignored, so the helper may print a banner, and a later
+//! helper may add line kinds without breaking an older engine.
+
+use renderer::binaural::{HeadPose, HeadTrackerStatus, HeadTrackingFormat, HelperState};
+
+/// One parsed stdout line.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HelperLine {
+    Pose(HeadPose),
+    Status(HeadTrackerStatus),
+    /// Not a protocol line, or a malformed one.
+    Other,
+}
+
+/// Parse one line (with or without its line ending).
+pub fn parse_line(line: &str) -> HelperLine {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if let Some(rest) = line.strip_prefix("P ") {
+        return parse_pose(rest).map_or(HelperLine::Other, HelperLine::Pose);
+    }
+    if let Some(rest) = line.strip_prefix("S ") {
+        return parse_status(rest).map_or(HelperLine::Other, HelperLine::Status);
+    }
+    HelperLine::Other
+}
+
+fn parse_pose(rest: &str) -> Option<HeadPose> {
+    let mut values = [0.0f32; 4];
+    let mut fields = rest.split_ascii_whitespace();
+    for value in values.iter_mut() {
+        *value = fields
+            .next()?
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())?;
+    }
+    if fields.next().is_some() {
+        return None;
+    }
+    // A zero quaternion carries no orientation: drop it rather than let it
+    // snap the head to identity.
+    let norm2: f32 = values.iter().map(|v| v * v).sum();
+    if norm2 < 1e-6 {
+        return None;
+    }
+    HeadTrackingFormat::Quat.parse(&values)
+}
+
+fn parse_status(rest: &str) -> Option<HeadTrackerStatus> {
+    let json: serde_json::Value = serde_json::from_str(rest.trim()).ok()?;
+    let state = HelperState::from_str(json.get("state")?.as_str()?)?;
+    // `off` and `missing` are the engine's own words, never the helper's.
+    if matches!(state, HelperState::Off | HelperState::Missing) {
+        return None;
+    }
+    let text = |key: &str| {
+        json.get(key)
+            .and_then(|v| v.as_str())
+            .map(|s| s.chars().take(MAX_TEXT_CHARS).collect::<String>())
+    };
+    Some(HeadTrackerStatus {
+        state,
+        device: text("device"),
+        battery: json
+            .get("battery")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .map(|v| v as f32),
+        message: text("message"),
+    })
+}
+
+/// A device name or message longer than this is cut: it is shown, not read.
+const MAX_TEXT_CHARS: usize = 512;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pose_line_is_a_quaternion_in_quat_order() {
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let HelperLine::Pose(pose) = parse_line("P 0 0 0.70710677 0.70710677\n") else {
+            panic!("not a pose");
+        };
+        assert_eq!(pose, HeadPose::from_quat(h, 0.0, 0.0, h));
+        // CRLF, scientific notation, extra spaces.
+        assert!(matches!(
+            parse_line("P  1e-1 0 0   0.99\r\n"),
+            HelperLine::Pose(_)
+        ));
+    }
+
+    #[test]
+    fn malformed_poses_are_ignored() {
+        for line in [
+            "P",
+            "P 0 0 1",
+            "P 0 0 0 1 5",
+            "P a b c d",
+            "P 0 0 0 NaN",
+            "P 0 0 0 inf",
+            "P 0 0 0 0",
+            "p 0 0 0 1",
+            "P0 0 0 1",
+        ] {
+            assert_eq!(parse_line(line), HelperLine::Other, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_status_line_carries_state_device_battery_message() {
+        let line = r#"S {"state":"receiving","device":"Nx 1234","battery":80,"message":null}"#;
+        assert_eq!(
+            parse_line(line),
+            HelperLine::Status(HeadTrackerStatus {
+                state: HelperState::Receiving,
+                device: Some("Nx 1234".into()),
+                battery: Some(80.0),
+                message: None,
+            })
+        );
+        let HelperLine::Status(minimal) = parse_line(r#"S {"state":"scanning"}"#) else {
+            panic!("minimal status refused");
+        };
+        assert_eq!(minimal.state, HelperState::Scanning);
+        assert_eq!(minimal.device, None);
+    }
+
+    #[test]
+    fn bad_or_engine_only_statuses_are_ignored() {
+        for line in [
+            "S",
+            "S {",
+            "S []",
+            r#"S {"device":"x"}"#,
+            r#"S {"state":"dancing"}"#,
+            r#"S {"state":"off"}"#,
+            r#"S {"state":"missing"}"#,
+            r#"S {"state":3}"#,
+        ] {
+            assert_eq!(parse_line(line), HelperLine::Other, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn other_lines_are_ignored() {
+        for line in ["", "omniphony-tracker 0.1.0", "hello", "X 1 2 3"] {
+            assert_eq!(parse_line(line), HelperLine::Other);
+        }
+    }
+
+    #[test]
+    fn long_texts_are_cut() {
+        let long = "y".repeat(5000);
+        let line = format!(r#"S {{"state":"error","message":"{long}"}}"#);
+        let HelperLine::Status(status) = parse_line(&line) else {
+            panic!("refused");
+        };
+        assert_eq!(status.message.unwrap().len(), MAX_TEXT_CHARS);
+    }
+}

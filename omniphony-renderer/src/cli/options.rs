@@ -324,6 +324,7 @@ mod tests {
             "drc_mode" => "Light",
             "hrir_source" => "sofa:/tmp/hrtf.sofa",
             "head_tracking_osc_address" => "/head/quat",
+            "head_tracking_helper_path" => "/opt/omniphony/omniphony-tracker",
             "render_backend" | "hybrid_external_backend" | "hybrid_internal_backend" => {
                 "barycenter"
             }

@@ -189,6 +189,59 @@ follow the same reading (the cartesian columns stay the room position).
 
 ## Head tracking
 
+Head orientations come from one of three sources,
+`render.binaural.head_tracking.source` (Studio, or
+`/omniphony/control/head/tracking/source`):
+
+| `source` | Where poses come from |
+|---|---|
+| `osc` (default) | Any program sending OSC to the configured `osc_address`, decoded per `format` (below). Nothing is launched. |
+| `nx` | A **Waves Nx Head Tracker** over Bluetooth LE, read by the `omniphony-tracker` helper the engine launches. |
+| `sony` | **Sony's Head Tracker** app, read by the same helper on the app's local UDP port (`sony_port`, default `4243`). |
+
+```yaml
+render:
+  binaural:
+    output_mode: binaural
+    head_tracking:
+      source: nx          # osc | nx | sony
+      # sony_port: 4243   # sony only
+      # helper_path: /opt/omniphony/omniphony-tracker
+```
+
+For `nx` and `sony` the engine itself starts the helper
+(`omniphony-tracker run --source <nx|sony> --output stdio`), reads the poses
+it prints and restarts it if it exits — in the standalone renderer and in a
+player alike, with or without Studio, with or without OSC enabled. It runs
+only while the output is binaural, and it stops with the engine (it exits
+when the engine's end of its stdin pipe closes). The recenter, axis
+calibration, smoothing and invert below apply to its poses as to OSC ones.
+While a helper source is selected, OSC poses on `osc_address` are ignored so
+that two sources never fight; `osc_address` and `format` are kept as they
+are, for when you go back to `osc`.
+
+- **`nx` replaces running the separate `nxosc` CLI** (see *Other sources*
+  below): no OSC address to set, nothing else to start.
+- **`sony` needs the Sony Head Tracker app itself running** (it exists for
+  Windows and macOS only); the helper listens to what it sends.
+- **Finding the helper**: `helper_path` when set (and then only there);
+  otherwise `omniphony-tracker` (`omniphony-tracker.exe` on Windows) next to
+  the running executable (`orender`, or the player), then next to the engine
+  library — the directory of `$ORENDER_LIBRARY`, then the per-user engine
+  directory Studio deploys `liborender` to (`~/.local/share/omniphony/lib`,
+  `~/Library/Application Support/omniphony/lib`,
+  `%LOCALAPPDATA%\omniphony\lib`) — then every directory of `PATH`. A helper
+  that is not found is reported, not fatal: audio plays untracked, and the
+  search is retried every few seconds.
+- **Status**: the state snapshot's `binaural.tracking.helper` says what the
+  helper is doing — `off`, `missing` (with where it was looked for),
+  `starting`, `scanning`, `connecting`, `waiting`, `receiving`, `stale` or
+  `error` — with the device name, battery level and a message when known.
+  A helper that exits is restarted after 2 s, then up to 15 s apart while it
+  keeps failing. Changing `source`, `sony_port` or `helper_path` restarts it.
+
+### OSC
+
 Any app or device that sends an orientation over OSC works; the address and
 format are free. The reference setup is the Android app **Sensors2OSC** with
 the phone strapped to the headband:
@@ -226,8 +279,10 @@ with Game Rotation Vector you can usually lower it.
 ### Other sources
 
 The setup above uses a phone, but any OSC orientation source works. For the
-**Waves Nx Head Tracker** (Bluetooth LE, Linux/BlueZ) there is a small Rust
-CLI — **[`nxosc`](https://github.com/mgth/nx-tracker-osc)** — that decodes the
+**Waves Nx Head Tracker**, `source: nx` (above) is the simpler way now. The
+older route, still working with `source: osc`, is a small Rust
+CLI — **[`nxosc`](https://github.com/mgth/nx-tracker-osc)** (Bluetooth LE,
+Linux/BlueZ) — that decodes the
 tracker and emits the same `/gamerotationvector` feed, so it drops straight
 into the steps above in place of Sensors2OSC:
 
@@ -279,7 +334,8 @@ How it renders:
   what lies further into the response is computed ahead on larger blocks
   and follows later, never later than it lies into the response (within
   19 ms for reflections up to 83 ms in, 83 ms up to 0.34 s, 0.34 s for the
-  tail beyond). Without a tracking address only the orientation nearest
+  tail beyond). Without head tracking (no OSC tracking address, and the
+  `osc` source) only the orientation nearest
   straight ahead is loaded: the memory difference is the whole set versus
   one orientation of it (a 12-loudspeaker set at 2° steps over 360° and
   half a second of response is some 400 MB resident with tracking, a few MB

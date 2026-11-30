@@ -46,7 +46,10 @@ mod validation;
 
 pub use brir_stage::{BrirStage, BrirStatus, BrirSummary};
 pub use head_pose::HeadPose;
-pub use tracking::{CalibrationStep, HeadTracking, HeadTrackingFormat};
+pub use tracking::{
+    CalibrationStep, DEFAULT_SONY_PORT, HeadTrackerStatus, HeadTracking, HeadTrackingFormat,
+    HeadTrackingSource, HelperState,
+};
 
 use crate::delay_line::DelayLine;
 
