@@ -37,7 +37,6 @@ pub struct RenderBackendStateSnapshot {
     pub allowed_evaluation_modes: Vec<String>,
     pub frozen_room_ratio: bool,
     pub frozen_speakers: bool,
-    pub restore_backend_available: bool,
     pub hybrid: HybridOptionsSnapshot,
 }
 
@@ -81,7 +80,6 @@ pub fn build_render_backend_state_snapshot(
         allowed_evaluation_modes: allowed_evaluation_modes(backend, capabilities),
         frozen_room_ratio: false,
         frozen_speakers: false,
-        restore_backend_available: false,
         hybrid: HybridOptionsSnapshot {
             external_backend: live.hybrid.external_backend_id.clone(),
             internal_backend: live.hybrid.internal_backend_id.clone(),
