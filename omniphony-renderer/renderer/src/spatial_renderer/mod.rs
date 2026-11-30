@@ -1200,6 +1200,29 @@ impl SpatialRenderer {
                     position
                 }
             };
+            // A bed routed straight to an output speaker is heard at that
+            // speaker's own coordinates, not read on the sphere. Its distance
+            // stays the cube's (`|p|∞`, 1 on the room's surface), so with the
+            // sphere metric in force it is handed down at that radius, in its
+            // own direction.
+            let speaker_position = |position: [f64; 3]| -> [f64; 3] {
+                if !reads_on_sphere {
+                    return position;
+                }
+                let cube = position[0]
+                    .abs()
+                    .max(position[1].abs())
+                    .max(position[2].abs());
+                let radius = (position[0] * position[0]
+                    + position[1] * position[1]
+                    + position[2] * position[2])
+                    .sqrt();
+                if radius > 1e-12 {
+                    position.map(|v| v * cube / radius)
+                } else {
+                    position
+                }
+            };
             let mut output = samples_buf;
             output.clear();
             output.resize(sample_length * 2, 0.0);
@@ -1345,7 +1368,8 @@ impl SpatialRenderer {
                             // HRTF (issue #156).
                             if let Some(&spk) = active_label_to_speaker.get(&label) {
                                 if let Some(s) = active_layout.speakers.get(spk) {
-                                    self.binaural_pos_buf[c] = [s.x as f64, s.y as f64, s.z as f64];
+                                    self.binaural_pos_buf[c] =
+                                        speaker_position([s.x as f64, s.y as f64, s.z as f64]);
                                     self.binaural_direct_buf[c] = !s.spatialize;
                                 }
                             }
