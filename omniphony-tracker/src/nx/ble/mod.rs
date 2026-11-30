@@ -1,0 +1,15 @@
+//! Bluetooth LE layer: discovery, connection, start command, and the raw
+//! notification stream.
+
+pub mod gatt;
+pub mod uuids;
+
+mod device;
+mod stream;
+
+pub use device::{
+    BatteryStatus, ConnectOptions, LOW_BATTERY_PCT, ScannedDevice, Tracker, connect_raw,
+    disconnect, first_adapter, is_connected, read_battery, scan, scan_for_match, start_on,
+    wait_for_connection,
+};
+pub use stream::{Frame, frames};

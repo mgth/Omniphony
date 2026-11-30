@@ -1,0 +1,39 @@
+# Head-tracker helper. Standalone on purpose (own workspace, own lock file):
+# the engine launches it as a child process so the Bluetooth stack is never
+# linked into the renderer. See README.md for the stdio protocol.
+[workspace]
+
+[package]
+name = "omniphony-tracker"
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-3.0-or-later"
+description = "Head-tracker helper for Omniphony: Waves Nx Head Tracker (BLE) and Sony Head Tracker (UDP JSON) to stdio or OSC"
+publish = false
+
+[[bin]]
+name = "omniphony-tracker"
+path = "src/main.rs"
+
+[features]
+default = ["nx"]
+# Waves Nx Head Tracker over Bluetooth LE. Pulls btleplug (BlueZ/D-Bus on
+# Linux) and tokio; without it the helper only has the `sony` source.
+nx = ["dep:btleplug", "dep:tokio", "dep:futures", "dep:uuid", "dep:thiserror"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ctrlc = { version = "3", features = ["termination"] }
+rosc = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+btleplug = { version = "0.11", optional = true }
+futures = { version = "0.3", optional = true }
+thiserror = { version = "2", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"], optional = true }
+uuid = { version = "1", optional = true }

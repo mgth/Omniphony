@@ -1,0 +1,192 @@
+//! End-to-end tests of the built binary with the `sony` source (no Bluetooth
+//! hardware needed): the stdio protocol, stdin-EOF exit, fatal errors.
+
+use std::io::{BufRead, BufReader};
+use std::net::{Ipv4Addr, UdpSocket};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_omniphony-tracker");
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Helper {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+}
+
+impl Helper {
+    fn spawn(port: u16) -> Self {
+        let mut child = Command::new(BIN)
+            .args([
+                "run",
+                "--source",
+                "sony",
+                "--output",
+                "stdio",
+                "--sony-port",
+            ])
+            .arg(port.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn helper");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+        }
+    }
+
+    fn next_line(&self) -> String {
+        self.lines
+            .recv_timeout(TIMEOUT)
+            .expect("helper printed nothing in time")
+    }
+
+    /// Next `S` line, parsed.
+    fn next_status(&self) -> serde_json::Value {
+        let line = self.next_line();
+        let json = line
+            .strip_prefix("S ")
+            .unwrap_or_else(|| panic!("expected a status line, got {line:?}"));
+        serde_json::from_str(json).expect("status is JSON")
+    }
+
+    fn wait_exit(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                panic!("helper did not exit in time");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Wait for `waiting` and return the bound UDP port.
+    fn wait_listening(&self) -> u16 {
+        assert_eq!(self.next_status()["state"], "starting");
+        let waiting = self.next_status();
+        assert_eq!(waiting["state"], "waiting");
+        let message = waiting["message"].as_str().unwrap();
+        message
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or_else(|| panic!("no port in {message:?}"))
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn exits_on_stdin_eof() {
+    let mut helper = Helper::spawn(0);
+    helper.wait_listening();
+    drop(helper.stdin.take());
+    let status = helper.wait_exit();
+    assert!(status.success(), "{status:?}");
+}
+
+#[test]
+fn streams_poses_and_status_then_goes_stale() {
+    let mut helper = Helper::spawn(0);
+    let port = helper.wait_listening();
+    let source = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let target = (Ipv4Addr::LOCALHOST, port);
+    source.send_to(b"bad JSON", target).unwrap();
+    source
+        .send_to(
+            br#"{"version":2,"device":"WH-1000XM5","quaternion":[2,0,0,2],"extra":true}"#,
+            target,
+        )
+        .unwrap();
+
+    let receiving = helper.next_status();
+    assert_eq!(receiving["state"], "receiving");
+    assert_eq!(receiving["device"], "WH-1000XM5");
+    assert!(receiving["battery"].is_null());
+    assert_eq!(helper.next_line(), "P 0 0 0.70710677 0.70710677");
+
+    // Same status again: a second sample emits a pose only.
+    source
+        .send_to(
+            br#"{"version":2,"device":"WH-1000XM5","quaternion":[1,0,0,0]}"#,
+            target,
+        )
+        .unwrap();
+    assert_eq!(helper.next_line(), "P 0 0 0 1");
+
+    // No input for 2 s: stale, and no invented pose.
+    let stale = helper.next_status();
+    assert_eq!(stale["state"], "stale");
+
+    // Recovers on the next sample.
+    source
+        .send_to(br#"{"version":2,"quaternion":[1,0,0,0]}"#, target)
+        .unwrap();
+    let back = helper.next_status();
+    assert_eq!(back["state"], "receiving");
+    assert!(back["device"].is_null());
+    assert_eq!(helper.next_line(), "P 0 0 0 1");
+
+    drop(helper.stdin.take());
+    assert!(helper.wait_exit().success());
+    // The socket is released on exit.
+    let _reclaimed = UdpSocket::bind(target).unwrap();
+}
+
+#[test]
+fn occupied_port_is_a_fatal_error_status() {
+    let owner = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = owner.local_addr().unwrap().port();
+    let mut helper = Helper::spawn(port);
+    assert_eq!(helper.next_status()["state"], "starting");
+    let error = helper.next_status();
+    assert_eq!(error["state"], "error");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains(&port.to_string()),
+        "{error}"
+    );
+    let status = helper.wait_exit();
+    assert!(!status.success(), "{status:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn exits_cleanly_on_sigterm() {
+    let mut helper = Helper::spawn(0);
+    helper.wait_listening();
+    let killed = Command::new("kill")
+        .args(["-TERM", &helper.child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let status = helper.wait_exit();
+    assert!(status.success(), "{status:?}");
+}
