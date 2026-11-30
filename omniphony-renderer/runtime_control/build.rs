@@ -111,10 +111,15 @@ fn main() -> Result<()> {
         Ok(val) => time::OffsetDateTime::from_unix_timestamp(val.parse::<i64>()?)?,
         Err(_) => time::OffsetDateTime::now_utc(),
     };
-    let format =
-        time::format_description::parse("[year]-[month]-[day] [hour]:[minute]:[second] UTC")?;
-
-    println!("cargo:rustc-env=BUILD_TIMESTAMP={}", now.format(&format)?);
+    println!(
+        "cargo:rustc-env=BUILD_TIMESTAMP={:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
 
     Ok(())
 }

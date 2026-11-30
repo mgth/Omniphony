@@ -71,8 +71,8 @@ serde_yaml_ng = "0.10"
 # libc / windows-sys, both already in the lockfile.
 socket2 = "0.6"
 # The build scripts' BUILD_TIMESTAMP. Already in the build graph through
-# vergen with these features; replaces chrono (unmaintained, RUSTSEC-2026-0543).
-time = { version = "0.3.47", default-features = false, features = ["std", "formatting"] }
+# vergen; replaces chrono (unmaintained, RUSTSEC-2026-0543).
+time = { version = "0.3.47", default-features = false, features = ["std"] }
 vergen-gitcl = { version = "1.0.8", default-features = false, features = ["build"] }
 # Feature level v0_3_49: what cargo's feature unification made effective for
 # every member anyway (audio_output needs it).
