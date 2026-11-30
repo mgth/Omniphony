@@ -45,6 +45,17 @@ renderer. Do not use an installed renderer or service manager in automated
 tests. Native dialogs may appear on the UI thread; reading/writing their chosen
 files belongs in a core job.
 
+## Checking CJK text
+
+On Windows, automatic font discovery prefers Microsoft YaHei, then SimSun,
+then MS Gothic. MS Gothic alone lacks many simplified Chinese glyphs: the
+translation can be correct in the accessibility tree while the rendered label
+shows missing-glyph boxes. To check the font independently of a build, start
+Studio with `--cjk-font C:\Windows\Fonts\msyh.ttc`, select Simplified Chinese,
+and compare the actual labels with the default launch. The startup log names
+the selected fallback face. `--cjk-font` remains an explicit override on every
+platform.
+
 ## Where a change belongs
 
 | Change | Start here | Rule |
