@@ -1,5 +1,4 @@
 use anyhow::Result;
-use chrono::TimeZone;
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
@@ -109,14 +108,13 @@ fn main() -> Result<()> {
     }
 
     let now = match env::var("SOURCE_DATE_EPOCH") {
-        Ok(val) => chrono::Utc.timestamp_opt(val.parse::<i64>()?, 0).unwrap(),
-        Err(_) => chrono::Utc::now(),
+        Ok(val) => time::OffsetDateTime::from_unix_timestamp(val.parse::<i64>()?)?,
+        Err(_) => time::OffsetDateTime::now_utc(),
     };
+    let format =
+        time::format_description::parse("[year]-[month]-[day] [hour]:[minute]:[second] UTC")?;
 
-    println!(
-        "cargo:rustc-env=BUILD_TIMESTAMP={}",
-        now.format("%Y-%m-%d %H:%M:%S UTC")
-    );
+    println!("cargo:rustc-env=BUILD_TIMESTAMP={}", now.format(&format)?);
 
     Ok(())
 }
