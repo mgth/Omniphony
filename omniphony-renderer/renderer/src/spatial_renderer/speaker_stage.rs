@@ -10,7 +10,7 @@
 //! slew), which the binaural branch advances too — stays on `SpatialRenderer`
 //! and is passed in explicitly.
 //!
-//! NOTE (cascaded mode, phase B): `ChannelState::interp_prev_gains` and the
+//! NOTE (cascaded mode, phase B): `ChannelState::last_block_gains` and the
 //! gain slew are stateful *per channel* and layout-sized; two stages sharing
 //! one `channel_states` in the same frame would double-slew and thrash the
 //! interp re-seed check. Exactly one mix pass per `channel_states` per frame —
@@ -35,6 +35,7 @@ use std::sync::Arc;
 
 use super::ChannelRoute;
 use super::components::{BandRenderer, BandScratch, ChannelState};
+use super::schedule::{self, EventSchedule};
 use super::{GAIN_SLEW_SECS, SpatialRenderer};
 use crate::ramp_strategy::RampProgress;
 
@@ -185,7 +186,7 @@ pub(super) struct SpeakerRenderStage {
     pub(super) object_test_filter_states: Option<CrossoverStates>,
     /// Previous block's destination gains for the object test, per band — the
     /// start point of this block's interpolation. Exactly the role
-    /// `ChannelState::interp_prev_gains` plays for a real object; the test has
+    /// `ChannelState::last_block_gains` plays for a real object; the test has
     /// no `ChannelState` of its own, so it keeps its own copy. Empty when no
     /// test is running, which is also how a fresh start is detected.
     pub(super) object_test_prev_gains: BandGains,
@@ -303,6 +304,9 @@ pub(super) struct SpeakerStageFrame<'a> {
     pub(super) sample_ramp_stride: usize,
     pub(super) ramp_strategy: &'a dyn RampStrategy,
     pub(super) ramp_context: &'a RampContext,
+    /// The block's first sample on the renderer's clock, which scheduled
+    /// object events are dated on (`schedule.rs`).
+    pub(super) block_start: u64,
     pub(super) log_object_positions: bool,
     pub(super) is_first: bool,
     pub(super) measure_breakdown: bool,
@@ -618,6 +622,11 @@ impl LaneScratch {
 /// lookup per sample was eight times the work for a difference far below
 /// audibility.
 ///
+/// A move scheduled on a sample of the block (`schedule`, on the renderer's
+/// clock from `block_start`) starts on that sample: the pass runs up to it,
+/// starts it, and goes on. The samples are mixed exactly as they would be had
+/// the move arrived there, and a block without one is a single pass.
+///
 /// `band_gains` is left holding the gains of the block's last sample, which
 /// are those of its position; `segment_end` is scratch.
 #[inline(always)]
@@ -627,6 +636,8 @@ fn mix_sample_ramp<S: RampStrategy + ?Sized>(
     bands: &[Vec<f32>],
     sample_length: usize,
     ramp: &mut crate::ramp_strategy::ChannelRampState,
+    schedule: &mut EventSchedule,
+    block_start: u64,
     ramp_strategy: &S,
     ramp_context: &RampContext,
     stride: usize,
@@ -674,52 +685,87 @@ fn mix_sample_ramp<S: RampStrategy + ?Sized>(
             bus.add_lerp(bands, band_gains, end, &fractions[..len], range);
         };
 
-    for sample_idx in 0..sample_length {
-        let progress = ramp.current_progress().unwrap_or(RampProgress {
-            completed_units: 0,
-            total_units: 0,
-        });
-        ramp_strategy.evaluate(ramp, progress, ramp_context);
-        let position = ramp.output_position;
-        let size = ramp.current_size;
+    let block_end = block_start + sample_length as u64;
+    let mut pass_start = 0;
+    loop {
+        // This pass runs up to the next move scheduled in the block.
+        let next_move = schedule.next_at();
+        let pass_end = if next_move < block_end {
+            (next_move.saturating_sub(block_start) as usize).max(pass_start)
+        } else {
+            sample_length
+        };
+        for sample_idx in pass_start..pass_end {
+            let progress = ramp.current_progress().unwrap_or(RampProgress {
+                completed_units: 0,
+                total_units: 0,
+            });
+            ramp_strategy.evaluate(ramp, progress, ramp_context);
+            let position = ramp.output_position;
+            let size = ramp.current_size;
 
-        if position != last_pos || size != last_size {
-            if !moving {
-                if have_gains {
-                    // The run so far keeps its gains; a segment starts here.
-                    bus.add_constant(bands, band_gains, run_start..sample_idx);
-                    moving = true;
-                    run_start = sample_idx;
-                    segment_last = (sample_idx + stride).min(sample_length) - 1;
-                } else {
-                    // Nothing to interpolate from: the block starts on the
-                    // gains of its first sample's position.
-                    lookup(position, size, band_gains);
-                    have_gains = true;
+            if position != last_pos || size != last_size {
+                if !moving {
+                    if have_gains {
+                        // The run so far keeps its gains; a segment starts here.
+                        bus.add_constant(bands, band_gains, run_start..sample_idx);
+                        moving = true;
+                        run_start = sample_idx;
+                        segment_last = (sample_idx + stride).min(sample_length) - 1;
+                    } else {
+                        // Nothing to interpolate from: the block starts on the
+                        // gains of its first sample's position.
+                        lookup(position, size, band_gains);
+                        have_gains = true;
+                    }
                 }
+                last_pos = position;
+                last_size = size;
+            } else if moving {
+                // The movement stopped on the previous sample: the segment ends
+                // there, and this sample starts a run on the gains it reached.
+                lookup(last_pos, last_size, segment_end);
+                mix_segment(bus, band_gains, segment_end, run_start..sample_idx);
+                std::mem::swap(band_gains, segment_end);
+                moving = false;
+                run_start = sample_idx;
             }
-            last_pos = position;
-            last_size = size;
-        } else if moving {
-            // The movement stopped on the previous sample: the segment ends
-            // there, and this sample starts a run on the gains it reached.
-            lookup(last_pos, last_size, segment_end);
-            mix_segment(bus, band_gains, segment_end, run_start..sample_idx);
-            std::mem::swap(band_gains, segment_end);
-            moving = false;
-            run_start = sample_idx;
-        }
-        if moving && sample_idx == segment_last {
-            lookup(position, size, segment_end);
-            mix_segment(bus, band_gains, segment_end, run_start..sample_idx + 1);
-            std::mem::swap(band_gains, segment_end);
-            moving = false;
-            run_start = sample_idx + 1;
-            moving_until = sample_idx;
-        }
+            if moving && sample_idx == segment_last {
+                lookup(position, size, segment_end);
+                mix_segment(bus, band_gains, segment_end, run_start..sample_idx + 1);
+                std::mem::swap(band_gains, segment_end);
+                moving = false;
+                run_start = sample_idx + 1;
+                moving_until = sample_idx;
+            }
 
-        ramp.commit_output_position();
-        ramp.advance_ramp(1);
+            ramp.commit_output_position();
+            ramp.advance_ramp(1);
+        }
+        if pass_end == sample_length {
+            break;
+        }
+        // A segment under way ends on the sample before the move, on the
+        // gains of its position there, as it would at the end of a block:
+        // finished later, it would interpolate those samples toward wherever
+        // the move goes — a jump would be heard before its sample.
+        if moving {
+            lookup(last_pos, last_size, segment_end);
+            mix_segment(bus, band_gains, segment_end, run_start..pass_end);
+            std::mem::swap(band_gains, segment_end);
+            moving = false;
+            run_start = pass_end;
+        }
+        // The move (and any due with it) starts on this sample, from the
+        // position committed on the one before.
+        schedule::start_due_moves(
+            ramp,
+            schedule,
+            block_start + pass_end as u64,
+            ramp_strategy,
+            ramp_context,
+        );
+        pass_start = pass_end;
     }
     bus.add_constant(bands, band_gains, run_start..sample_length);
 
@@ -803,6 +849,7 @@ impl SpeakerRenderStage {
             sample_ramp_stride,
             ramp_strategy,
             ramp_context,
+            block_start,
             log_object_positions,
             is_first,
             measure_breakdown,
@@ -1093,6 +1140,16 @@ impl SpeakerRenderStage {
                 let mut band_gains = std::mem::take(&mut self.band_gains_scratch);
                 match ramp_mode {
                     RampMode::Off => {
+                        // No ramp: the block jumps to where its moves lead.
+                        if let Some(last) = sample_length.checked_sub(1) {
+                            schedule::start_due_moves(
+                                &mut state.ramp,
+                                &mut state.schedule,
+                                block_start + last as u64,
+                                ramp_strategy,
+                                ramp_context,
+                            );
+                        }
                         state.ramp.remaining_ramp_units = None;
                         state.ramp.start_position = state.ramp.target_position;
                         state.ramp.current_position = state.ramp.target_position;
@@ -1112,27 +1169,7 @@ impl SpeakerRenderStage {
                             &mut band_gains,
                         );
                         bus.add_constant(bands, &band_gains, 0..sample_length);
-                    }
-                    RampMode::Frame => {
-                        let progress = state.ramp.current_progress().unwrap_or(RampProgress {
-                            completed_units: 0,
-                            total_units: 0,
-                        });
-                        ramp_strategy.evaluate(&mut state.ramp, progress, &ramp_context);
-                        let position = state.ramp.output_position;
-                        let size = state.ramp.current_size;
-                        Self::fill_band_gains(
-                            &self.unified_table,
-                            Some(&mut self.table_caches[input_channel_idx]),
-                            (&self.render_bands, &mut self.band_scratches),
-                            render_params,
-                            position,
-                            size,
-                            &mut band_gains,
-                        );
-                        bus.add_constant(bands, &band_gains, 0..sample_length);
-                        state.ramp.commit_output_position();
-                        state.ramp.advance_ramp(sample_length as u64);
+                        state.last_block_gains.copy_from(&band_gains);
                     }
                     RampMode::Sample => {
                         // One gain set per band, reused across the block (and
@@ -1167,6 +1204,8 @@ impl SpeakerRenderStage {
                                 bands,
                                 sample_length,
                                 &mut state.ramp,
+                                &mut state.schedule,
+                                block_start,
                                 position,
                                 ramp_context,
                                 sample_ramp_stride,
@@ -1181,6 +1220,8 @@ impl SpeakerRenderStage {
                                 bands,
                                 sample_length,
                                 &mut state.ramp,
+                                &mut state.schedule,
+                                block_start,
                                 ramp_strategy,
                                 ramp_context,
                                 sample_ramp_stride,
@@ -1191,18 +1232,56 @@ impl SpeakerRenderStage {
                                 lookup,
                             ),
                         }
+                        // `band_gains` holds the last sample's gains, once
+                        // there is a sample.
+                        if sample_length > 0 {
+                            state.last_block_gains.copy_from(&band_gains);
+                        }
                     }
-                    RampMode::Interp => {
-                        // Destination gains for this block: one VBAP evaluation per
-                        // band at the target position. The object's audible path is
-                        // then a per-sample linear interpolation from the previous
-                        // block's end gains to these — no per-sample VBAP.
-                        state.ramp.remaining_ramp_units = None;
-                        state.ramp.current_position = state.ramp.target_position;
-                        state.ramp.current_size = state.ramp.target_size;
-                        state.ramp.output_position = state.ramp.target_position;
-                        let position = state.ramp.target_position;
-                        let size = state.ramp.target_size;
+                    RampMode::Frame | RampMode::Interp => {
+                        // This block's end gains: one evaluation per band. The
+                        // object's audible path is then a per-sample linear
+                        // interpolation from the gains the previous block ended
+                        // on to these — no per-sample VBAP, and no step at the
+                        // block boundary.
+                        if ramp_mode == RampMode::Frame {
+                            // Where the stream's ramp is on the block's last
+                            // sample: `sample_length - 1` steps on, each move
+                            // scheduled on the way started on its sample.
+                            match sample_length.checked_sub(1) {
+                                Some(last) => schedule::walk_to(
+                                    &mut state.ramp,
+                                    &mut state.schedule,
+                                    block_start,
+                                    0,
+                                    last,
+                                    ramp_strategy,
+                                    ramp_context,
+                                ),
+                                None => {
+                                    state.ramp.advance_ramp(0);
+                                }
+                            }
+                            schedule::evaluate(&mut state.ramp, ramp_strategy, ramp_context);
+                        } else {
+                            // Straight to the target of the block's last move,
+                            // whatever the ramp length.
+                            if let Some(last) = sample_length.checked_sub(1) {
+                                schedule::start_due_moves(
+                                    &mut state.ramp,
+                                    &mut state.schedule,
+                                    block_start + last as u64,
+                                    ramp_strategy,
+                                    ramp_context,
+                                );
+                            }
+                            state.ramp.remaining_ramp_units = None;
+                            state.ramp.current_position = state.ramp.target_position;
+                            state.ramp.current_size = state.ramp.target_size;
+                            state.ramp.output_position = state.ramp.target_position;
+                        }
+                        let position = state.ramp.output_position;
+                        let size = state.ramp.current_size;
 
                         Self::fill_band_gains(
                             &self.unified_table,
@@ -1215,14 +1294,14 @@ impl SpeakerRenderStage {
                         );
 
                         // First block for this channel → start == end (no jump in).
-                        if !state.interp_prev_gains.same_shape(&self.interp_end_scratch) {
-                            state.interp_prev_gains.copy_from(&self.interp_end_scratch);
+                        if !state.last_block_gains.same_shape(&self.interp_end_scratch) {
+                            state.last_block_gains.copy_from(&self.interp_end_scratch);
                         }
 
                         block_fractions(&mut self.block_fractions, sample_length);
                         bus.add_lerp(
                             bands,
-                            &state.interp_prev_gains,
+                            &state.last_block_gains,
                             &self.interp_end_scratch,
                             &self.block_fractions,
                             0..sample_length,
@@ -1238,7 +1317,7 @@ impl SpeakerRenderStage {
                                     for ((gain, &g0), &g1) in band_gains
                                         .as_mut_slice()
                                         .iter_mut()
-                                        .zip(state.interp_prev_gains.as_slice())
+                                        .zip(state.last_block_gains.as_slice())
                                         .zip(end.as_slice())
                                     {
                                         *gain = g0 * (1.0 - f) + g1 * f;
@@ -1250,7 +1329,15 @@ impl SpeakerRenderStage {
                         }
 
                         // Cache this block's destination as the next block's start.
-                        state.interp_prev_gains.copy_from(&self.interp_end_scratch);
+                        state.last_block_gains.copy_from(&self.interp_end_scratch);
+                        if ramp_mode == RampMode::Frame {
+                            // The last sample is mixed: step past it, as the
+                            // per-sample ramp does.
+                            state.ramp.commit_output_position();
+                            if sample_length > 0 {
+                                state.ramp.advance_ramp(1);
+                            }
+                        }
                     }
                 };
 
