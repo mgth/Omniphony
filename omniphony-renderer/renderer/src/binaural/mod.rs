@@ -271,6 +271,11 @@ struct ChannelDsp {
     /// spatialized channels, which the ITD lines delay that much.
     direct_ring: [f32; itd_delay::LOOKAHEAD],
     direct_pos: usize,
+    /// Samples still in `direct_ring` that the output has not had yet: the
+    /// whole ring after a direct block. When the channel leaves direct
+    /// routing they are played out on schedule by the spatialized path,
+    /// so the ring holds nothing to replay if it comes back.
+    direct_pending: usize,
     conv_l: EarConvolver,
     conv_r: EarConvolver,
     /// Early-reflection bank. Allocated with the state (the ring is the big
@@ -310,6 +315,7 @@ impl ChannelDsp {
             delay_r: ItdDelay::new(max_delay),
             direct_ring: [0.0; itd_delay::LOOKAHEAD],
             direct_pos: 0,
+            direct_pending: 0,
             conv_l: EarConvolver::new(),
             conv_r: EarConvolver::new(),
             refl: ReflectionBank::new(sample_rate),
@@ -329,6 +335,7 @@ impl ChannelDsp {
         self.delay_r.clear();
         self.direct_ring = [0.0; itd_delay::LOOKAHEAD];
         self.direct_pos = 0;
+        self.direct_pending = 0;
         self.conv_l.clear_history();
         self.conv_r.clear_history();
         self.refl.clear_history();
@@ -1037,6 +1044,7 @@ impl BinauralRenderer {
                     out[o] += delayed;
                     out[o + 1] += delayed;
                 }
+                dsp.direct_pending = itd_delay::LOOKAHEAD;
                 continue;
             }
             let pos = match extra_here {
@@ -1098,6 +1106,22 @@ impl BinauralRenderer {
                 // first use (an allocation on this thread, once per slot).
                 self.channels[c].get_or_insert_with(|| ChannelDsp::new(rate))
             };
+            // The channel was routed direct until now: what its lookahead
+            // ring still holds comes out at the times it was due, oldest
+            // first, and leaves the ring silent.
+            if dsp.direct_pending > 0 {
+                let n = dsp.direct_pending.min(span);
+                for s in 0..n {
+                    let v = std::mem::take(&mut dsp.direct_ring[dsp.direct_pos]);
+                    dsp.direct_pos += 1;
+                    if dsp.direct_pos == itd_delay::LOOKAHEAD {
+                        dsp.direct_pos = 0;
+                    }
+                    out[s * 2] += v;
+                    out[s * 2 + 1] += v;
+                }
+                dsp.direct_pending -= n;
+            }
             if dsp.last_dir != Some(dir) {
                 dsp.last_dir = Some(dir);
                 self.hrir.set.at_key(dir.1, &mut self.hrir_scratch);
@@ -1891,6 +1915,49 @@ mod tests {
             let rest: f32 = lfe.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
             assert!(rest.abs() < 1e-6, "direct, block {block}: {rest}");
         }
+    }
+
+    /// A channel that leaves direct routing plays out what its lookahead
+    /// ring holds on schedule, and does not replay it when it comes back:
+    /// direct with an impulse on the last sample, spatialized on silence,
+    /// direct on silence. Before, the ring froze while spatialized and the
+    /// impulse came out again in the third block.
+    #[test]
+    fn leaving_direct_routing_drains_the_lookahead() {
+        let n = 64;
+        let latency = itd_delay::LOOKAHEAD;
+        let mut r = BinauralRenderer::new(48_000);
+        let pos = [[0.0, 1.0, 0.0]];
+        let gains = [ChannelGain::flat(1.0)];
+        let mut block = |input: &[f32], direct: bool| -> Vec<f32> {
+            let mut out = vec![0.0f32; n * 2];
+            r.render_frame(
+                input,
+                1,
+                n,
+                &dry_params(),
+                &pos,
+                &gains,
+                &[direct],
+                None,
+                &mut out,
+            );
+            out
+        };
+        let mut impulse = vec![0.0f32; n];
+        impulse[n - 1] = 1.0;
+        let silence = vec![0.0f32; n];
+        let first = block(&impulse, true);
+        let second = block(&silence, false);
+        let third = block(&silence, true);
+        assert!(first.iter().all(|&v| v == 0.0), "first: {first:?}");
+        // Due `latency` samples after the last frame of the first block.
+        let at = (latency - 1) * 2;
+        assert_eq!(second[at], DIRECT_EAR_GAIN);
+        assert_eq!(second[at + 1], DIRECT_EAR_GAIN);
+        let rest: f32 = second.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
+        assert!(rest.abs() < 1e-6, "second: {rest}");
+        assert!(third.iter().all(|&v| v == 0.0), "replayed: {third:?}");
     }
 
     /// A source outside the room must not get a reflection on top of its
