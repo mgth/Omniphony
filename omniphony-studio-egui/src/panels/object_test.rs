@@ -782,8 +782,9 @@ impl StudioSpike {
     /// The renderer owns the phase, so Studio can never know where the source is
     /// at a given instant — but it can know the *path*, and drawing it is the
     /// only way the radius and axis controls mean anything before play. It
-    /// mirrors the room clamp too: a drawn circle where the heard one is
-    /// flattened against a wall would be a picture of something not happening.
+    /// mirrors the output's frame too (`RoomRatio::orbit_point`): a drawn
+    /// circle where the heard one is flattened against a wall would be a
+    /// picture of something not happening.
     fn rebuild_object_test_orbit(&mut self) {
         let r = &self.prefs.object_test.rotation;
         if r.radius <= 0.0 {
@@ -793,15 +794,19 @@ impl StudioSpike {
         let (u, v) = orbit_plane(r);
         let base = self.prefs.object_test.position;
         let radius = r.radius;
+        let frame = self.host.read().app.display_room();
         self.object_test_orbit.clear();
         for i in 0..=ORBIT_SAMPLES {
             let theta = (i as f64 / ORBIT_SAMPLES as f64) * std::f64::consts::TAU;
             let (s, c) = theta.sin_cos();
-            self.object_test_orbit.push([
-                (base[0] + radius * (u[0] * c + v[0] * s)).clamp(-1.0, 1.0),
-                (base[1] + radius * (u[1] * c + v[1] * s)).clamp(-1.0, 1.0),
-                (base[2] + radius * (u[2] * c + v[2] * s)).clamp(-1.0, 1.0),
-            ]);
+            self.object_test_orbit.push(frame.orbit_point(
+                base,
+                [
+                    radius * (u[0] * c + v[0] * s),
+                    radius * (u[1] * c + v[1] * s),
+                    radius * (u[2] * c + v[2] * s),
+                ],
+            ));
         }
     }
 

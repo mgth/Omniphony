@@ -13,13 +13,14 @@
 //!   → (+ shoebox early reflections, see [`reflections`])
 //!   → sum into `[L, R]`.
 //!
-//! The position is the one the source is heard at. The stage reads it in the
-//! room cube: the direction straight off it, the distance against the cube's
-//! surface. The caller decides what that position is: the source's own, or
-//! the one the sphere reading returns for it
-//! ([`omniphony_geometry::f32::sphere_reading`], the `sphere_coordinates`
-//! option), which sits in the direction a layout's speaker standing there is
-//! heard at, at the same distance to the surface.
+//! The position is the one the source is heard at: the direction straight
+//! off it, the distance as [`CueDistance`] measures it. The caller decides
+//! what that position is: the source's own, read in the room cube with the
+//! distance against the cube's surface, or the one the sphere reading
+//! returns for it ([`omniphony_geometry::f32::sphere_reading`], the
+//! `sphere_coordinates` option), which sits in the direction a layout's
+//! speaker standing there is heard at, with the distance to the room's
+//! surface as its radius.
 //!
 //! Space scaling is a single **isotropic** `unit_scale_m` (metres per ADM unit);
 //! the anisotropic `room_ratio` is deliberately *not* reused here because it
@@ -232,14 +233,34 @@ const MAX_REVERB_SEND: f32 = 4.0;
 /// Delay-line capacity for the ITD (s) — comfortably above the ~0.7 ms max.
 const ITD_MAX_S: f32 = 0.003;
 
-/// The distance (in ADM units) the distance cues — air absorption, reverb
-/// send, early reflections — see for a source at `pos`: the Chebyshev norm,
-/// which is the distance relative to the room cube's surface in the source's
-/// direction. Every point of the surface is at 1, so the speakers of a
-/// layout, which sit on that surface, read as equidistant, as they are in a
-/// real room. One max-abs per source per block, outside the sample loop.
-fn cue_distance_norm(pos: [f64; 3]) -> f32 {
-    pos[0].abs().max(pos[1].abs()).max(pos[2].abs()) as f32
+/// How the distance cues (air absorption, reverb send, early reflections)
+/// measure the distance (in ADM units) of a source at a heard position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CueDistance {
+    /// The Chebyshev norm: the distance relative to the room cube's surface
+    /// in the source's direction. Every point of the surface is at 1, so the
+    /// speakers of a layout, which sit on that surface, read as equidistant,
+    /// as they are in a real room (#753).
+    #[default]
+    Cube,
+    /// The Euclidean radius, for positions the sphere reading returns
+    /// ([`omniphony_geometry::f64::sphere_reading`]): it hears the room's
+    /// surface on the unit sphere, so the radius already is the distance to
+    /// that surface. Measuring it with the cube norm would pull a source at
+    /// a 45° bearing to 0.71 of its distance (#892).
+    Sphere,
+}
+
+impl CueDistance {
+    /// The cue distance of `pos`. One norm per source per block, outside the
+    /// sample loop.
+    #[inline]
+    pub fn of(self, pos: [f64; 3]) -> f32 {
+        match self {
+            Self::Cube => pos[0].abs().max(pos[1].abs()).max(pos[2].abs()) as f32,
+            Self::Sphere => (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt() as f32,
+        }
+    }
 }
 
 /// Cutoff (Hz) of the air-absorption low-pass for a path of `dist_m`, or
@@ -404,6 +425,9 @@ pub struct BinauralFrameParams {
     pub air_absorption: bool,
     /// How finely a direction must change before its HRIR is rebuilt.
     pub hrir_update_lattice: crate::live_params::HrirUpdateLattice,
+    /// How the distance cues measure a position's distance: against the
+    /// cube, or as the radius of a position read on the sphere.
+    pub cue_distance: CueDistance,
 }
 
 /// What the last HRIR grid build produced, for the control surface.
@@ -886,6 +910,7 @@ impl BinauralRenderer {
             ref reverb,
             air_absorption,
             hrir_update_lattice,
+            cue_distance,
         } = *params;
         debug_assert_eq!(out.len(), sample_length * 2);
         if sample_length == 0 || (input_channel_count == 0 && extra.is_none()) {
@@ -1036,15 +1061,17 @@ impl BinauralRenderer {
             // cues are therefore expressed relative to the direct sound: the
             // 1/d the direct path does not apply is folded into them.
             //
-            // The distance is measured against the room cube's surface, not
-            // as a Euclidean radius (#753): positions sit on the cube, so a
+            // The distance is measured against the room's surface, not as a
+            // raw Euclidean radius (#753): positions sit on the cube, so a
             // corner of a 7.1.4 is √2 or √3 farther than a face centre while
             // a listener hears a room's speakers as equidistant. The radius
             // of the cube in the source's direction is |p|₂/|p|∞, so this
             // distance is |p|∞: 1 anywhere on the surface, nearer inside,
-            // farther outside. The cue position below keeps the direction and
-            // takes that radius.
-            let dist_norm = cue_distance_norm(pos);
+            // farther outside. A position read on the sphere already has the
+            // distance to the surface as its radius, so it is measured as
+            // one (#892). The cue position below keeps the direction and
+            // takes that distance.
+            let dist_norm = cue_distance.of(pos);
             let dist_m = (dist_norm * unit_scale_m).max(0.0);
 
             // ITD stays continuous: it is the dominant lateralisation cue, and
@@ -1136,7 +1163,7 @@ impl BinauralRenderer {
             if reflections.enabled {
                 let bank = &mut dsp.refl;
                 // The source as the distance cues see it: its direction, at
-                // the cue distance (see `cue_distance_norm`).
+                // the cue distance (see [`CueDistance`]).
                 let euclid = ((pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt()) as f32;
                 let to_cue = if euclid > 1e-9 {
                     dist_norm / euclid * unit_scale_m
@@ -1320,6 +1347,7 @@ mod tests {
             },
             air_absorption: false,
             hrir_update_lattice: crate::live_params::HrirUpdateLattice::default(),
+            cue_distance: CueDistance::Cube,
         }
     }
 
@@ -2030,11 +2058,11 @@ mod tests {
     /// speakers a room puts at one distance.
     #[test]
     fn the_cube_surface_is_equidistant_to_the_reverb() {
-        assert_eq!(cue_distance_norm([0.0, 1.0, 0.0]), 1.0);
-        assert_eq!(cue_distance_norm([1.0, 1.0, 0.0]), 1.0);
-        assert_eq!(cue_distance_norm([-1.0, -1.0, 1.0]), 1.0);
-        assert_eq!(cue_distance_norm([0.0, 0.5, 0.25]), 0.5);
-        assert_eq!(cue_distance_norm([0.0, 2.0, 0.0]), 2.0);
+        assert_eq!(CueDistance::Cube.of([0.0, 1.0, 0.0]), 1.0);
+        assert_eq!(CueDistance::Cube.of([1.0, 1.0, 0.0]), 1.0);
+        assert_eq!(CueDistance::Cube.of([-1.0, -1.0, 1.0]), 1.0);
+        assert_eq!(CueDistance::Cube.of([0.0, 0.5, 0.25]), 0.5);
+        assert_eq!(CueDistance::Cube.of([0.0, 2.0, 0.0]), 2.0);
 
         let n = 24_000;
         let mut input = vec![0.0f32; n];

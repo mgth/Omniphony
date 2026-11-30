@@ -1881,7 +1881,7 @@ pub(crate) mod tests {
     /// applies none, and for the live room wherever the speaker stage does
     /// (#781). On the direct path it also sits on the unit sphere (Euclidean
     /// radius 1). That is not an equal distance cue: the binaural stage
-    /// measures cues with the cube norm (`cue_distance_norm`), so C reads 1
+    /// measures cues with the cube norm (`CueDistance::Cube`), so C reads 1
     /// and L about 0.87.
     #[test]
     fn angle_poses_render_at_their_angles_on_every_output() {
@@ -2926,12 +2926,13 @@ pub(crate) mod tests {
     }
 
     /// Azimuth and elevation the direct binaural stage hears a normalized
-    /// pose at under the sphere reading, and the distance its cues measure
-    /// (the pose's distance to the room's surface, which the reading keeps).
+    /// pose at under the sphere reading, and the distance its cues measure:
+    /// the heard point's length, which the reading sets to the pose's
+    /// distance to the room's surface (#892).
     fn sphere_read_angles(pos: (f32, f32, f32)) -> (f32, f32, f32) {
         let [x, y, z] = omniphony_geometry::f32::sphere_reading([pos.0, pos.1, pos.2]);
         let (az, el, _) = direct_binaural_angles((x, y, z));
-        (az, el, x.abs().max(y.abs()).max(z.abs()))
+        (az, el, omniphony_geometry::f32::vec3::length([x, y, z]))
     }
 
     /// Angle between two directions given as azimuth and elevation, degrees:

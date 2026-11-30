@@ -384,9 +384,9 @@ macro_rules! geometry_for {
             }
 
             /// Read a normalized room position on the listener's sphere: the
-            /// room position that lies in the direction the sphere reading
-            /// hears `position` at, at the same distance relative to the
-            /// room's surface.
+            /// point the sphere reading hears `position` at, in the heard
+            /// direction, its distance relative to the room's surface taken
+            /// as the radius.
             ///
             /// A room position is a point of the unit cube, and the direction
             /// straight off it is a cube's: a front corner at 45°, a top
@@ -408,12 +408,18 @@ macro_rules! geometry_for {
             ///
             /// The direction depends on the direction of `position` only, so
             /// a source moving along a line through the listener keeps its
-            /// bearing. The returned point has the same `max(|x|, |y|, |z|)`
-            /// as `position`: a point of the room's surface stays on it, in
-            /// the heard direction. Straight up, straight down and the origin
-            /// are returned as they are.
+            /// bearing. The returned point's length is `position`'s
+            /// `max(|x|, |y|, |z|)`, its distance relative to the room's
+            /// surface: the room's surface is heard as the unit sphere, every
+            /// point of it at radius 1, corners included, and a point halfway
+            /// to a wall at radius 0.5. (It used to keep the point on the
+            /// cube's surface instead, so a wall near a front corner was
+            /// heard up to 15% farther than the wall's centre, and the Studio,
+            /// which draws the sphere, disagreed with what was heard: #892.)
+            /// Straight up, straight down and the origin are returned as they
+            /// are.
             ///
-            /// One `sin_cos` per call; no allocation.
+            /// One `sin_cos` and one `sqrt` per call; no allocation.
             #[inline]
             pub fn sphere_reading(position: [$f; 3]) -> [$f; 3] {
                 let [x, y, z] = position;
@@ -437,12 +443,14 @@ macro_rules! geometry_for {
                     90.0 - (SPHERE_REAR_CORNER_DEG - 90.0) * uy
                 };
                 let (sin, cos) = azimuth.to_radians().sin_cos();
-                let heard = [reach * sin.copysign(x), reach * cos, z];
-                // Back onto the room's surface at the distance `position`
-                // had: the largest component carries it.
-                let scale =
-                    reach.max(z.abs()) / heard[0].abs().max(heard[1].abs()).max(heard[2].abs());
-                [heard[0] * scale, heard[1] * scale, heard[2] * scale]
+                // The horizontal part is a unit vector, so the heard
+                // direction is `(sin, cos, z / reach)` and its length the
+                // hypotenuse.
+                let rise = z / reach;
+                // The room's surface is the unit sphere: the distance to it
+                // (the largest component of `position`) is the radius.
+                let scale = (1.0 as $f).max(rise.abs()) * reach / (1.0 + rise * rise).sqrt();
+                [scale * sin.copysign(x), scale * cos, scale * rise]
             }
 
             /// The room position [`sphere_reading`] hears in the direction of
@@ -1114,34 +1122,71 @@ mod tests {
         out
     }
 
-    /// The distance relative to the room's surface is the reading's to keep:
-    /// the distance cues are measured against it.
+    /// The distance relative to the room's surface is the heard radius: the
+    /// room's surface is the unit sphere, corners as much as wall centres.
     #[test]
-    fn the_sphere_reading_keeps_the_distance_to_the_rooms_surface() {
+    fn the_sphere_reading_hears_the_distance_to_the_rooms_surface_as_the_radius() {
         for position in sample_positions() {
-            close(reach(sphere_reading(position)), reach(position));
+            close(vec3::length(sphere_reading(position)), reach(position));
         }
+        // A front corner and the front centre are both on the sphere (#892:
+        // the corner used to be heard 15% farther, on the cube's surface).
+        close(vec3::length(sphere_reading([1.0, 1.0, 0.0])), 1.0);
+        close(vec3::length(sphere_reading([0.0, 1.0, 0.0])), 1.0);
+        close(vec3::length(sphere_reading([1.0, 1.0, 1.0])), 1.0);
     }
 
     #[test]
     fn the_inverse_sphere_reading_undoes_the_reading() {
         for position in sample_positions() {
-            // The reading lands on the room's surface scaled to the reach;
-            // the inverse takes a direction and a radius.
-            let read = sphere_reading(position);
-            let radius = reach(position);
-            let length = vec3::length(read);
-            let direction = [
-                read[0] / length * radius,
-                read[1] / length * radius,
-                read[2] / length * radius,
-            ];
-            let back = inverse_sphere_reading(direction);
+            // The inverse takes a direction and a radius, which is what the
+            // reading gives back.
+            let back = inverse_sphere_reading(sphere_reading(position));
             for axis in 0..3 {
                 assert!(
                     (back[axis] - position[axis]).abs() < 1e-9,
                     "{position:?} came back as {back:?}"
                 );
+            }
+        }
+    }
+
+    /// A circle stated in heard space (what the object test orbits, #892)
+    /// survives the inverse then the reading: constant radius, bearing
+    /// turning one way only, no step. Before #892 the round trip was exact
+    /// in direction but not in length (a wall near a front corner came out
+    /// up to 15% farther).
+    #[test]
+    fn a_heard_circle_round_trips_through_the_reading() {
+        for radius in [0.5, 1.0, 1.3] {
+            for elevation in [0.0f64, 20.0, 50.0] {
+                let mut last = None::<f64>;
+                for step in 0..720 {
+                    let turn = step as f64 / 720.0 * std::f64::consts::TAU;
+                    let (s, c) = turn.sin_cos();
+                    let horizontal = radius * elevation.to_radians().cos();
+                    let wanted = [
+                        horizontal * s,
+                        horizontal * c,
+                        radius * elevation.to_radians().sin(),
+                    ];
+                    let heard = sphere_reading(inverse_sphere_reading(wanted));
+                    close(vec3::length(heard), radius);
+                    for axis in 0..3 {
+                        assert!(
+                            (heard[axis] - wanted[axis]).abs() < 1e-9,
+                            "{wanted:?} heard at {heard:?}"
+                        );
+                    }
+                    let bearing = heard[0].atan2(heard[1]);
+                    if let Some(previous) = last {
+                        let delta = (bearing - previous + std::f64::consts::PI)
+                            .rem_euclid(std::f64::consts::TAU)
+                            - std::f64::consts::PI;
+                        assert!(delta > 0.0 && delta < 0.02, "bearing stepped {delta}");
+                    }
+                    last = Some(bearing);
+                }
             }
         }
     }
