@@ -110,6 +110,53 @@ pub fn output_host_label() -> Option<&'static str> {
     imp::output_host_label()
 }
 
+/// The channels to open a device's stream with, for an output `needed`
+/// channels wide (the layout's speakers, port N carrying speaker N) on an
+/// offer `offered` wide: no wider than needed where the host can open a
+/// stream narrower than the device (`host_narrows`: CoreAudio, whose output
+/// unit leaves the device's remaining ports silent), else the offer's width,
+/// the output core zeroing every channel past the layout's (#886).
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", feature = "cpal-check")),
+    allow(dead_code)
+)]
+fn stream_channels(offered: u16, needed: u32, host_narrows: bool) -> u16 {
+    if host_narrows {
+        needed.clamp(1, u32::from(offered.max(1))) as u16
+    } else {
+        offered
+    }
+}
+
+#[cfg(test)]
+mod width_tests {
+    use super::stream_channels;
+
+    /// #886: a 12-speaker layout on a 64-output CoreAudio interface opens
+    /// 12 channels, not 64.
+    #[test]
+    fn a_host_that_narrows_opens_only_the_layouts_channels() {
+        assert_eq!(stream_channels(64, 12, true), 12);
+        assert_eq!(stream_channels(12, 12, true), 12);
+        assert_eq!(stream_channels(2, 2, true), 2);
+    }
+
+    /// A host that cannot (the Windows mixer, a host whose offers are
+    /// already exact) opens the offer: the core zeroes the rest.
+    #[test]
+    fn a_host_that_does_not_keeps_the_offer() {
+        assert_eq!(stream_channels(64, 12, false), 64);
+        assert_eq!(stream_channels(8, 6, false), 8);
+    }
+
+    /// Never wider than the offer, never zero channels.
+    #[test]
+    fn the_width_stays_within_the_offer() {
+        assert_eq!(stream_channels(8, 12, true), 8);
+        assert_eq!(stream_channels(8, 0, true), 1);
+    }
+}
+
 #[cfg(all(target_os = "linux", not(feature = "cpal-check")))]
 mod imp {
     use anyhow::Result;
@@ -337,6 +384,12 @@ mod imp {
         label: &'static str,
         /// WASAPI shared mode: the Windows mixer fixes the channel count.
         shared_mode: bool,
+        /// The host can open a stream narrower than the device's own width
+        /// though it only lists that width (CoreAudio: the output unit takes
+        /// a client format with fewer channels and leaves the device's other
+        /// ports silent). ASIO and ALSA list every width they can open, so
+        /// [`choose_offer`] already picks the narrowest.
+        narrows_streams: bool,
     }
 
     #[cfg(target_os = "windows")]
@@ -382,6 +435,7 @@ mod imp {
             name: choice.host_name(),
             label: choice.label(),
             shared_mode: matches!(choice, HostChoice::WasapiFallback(_)),
+            narrows_streams: false,
         })
     }
 
@@ -392,6 +446,7 @@ mod imp {
             name: "CoreAudio",
             label: "CoreAudio",
             shared_mode: false,
+            narrows_streams: true,
         })
     }
 
@@ -403,6 +458,7 @@ mod imp {
             name: "ALSA",
             label: "ALSA",
             shared_mode: false,
+            narrows_streams: false,
         })
     }
 
@@ -504,6 +560,7 @@ mod imp {
             name,
             label,
             shared_mode,
+            narrows_streams,
         } = output_host(config.target.as_deref())?;
         let device = match config.target.as_deref() {
             Some(target) => host
@@ -550,17 +607,61 @@ mod imp {
                 config.rate
             );
         }
+        let format = range.sample_format();
+        let mut stream_config = range.with_sample_rate(cpal::SampleRate(rate)).config();
+        let narrow = super::stream_channels(range.channels(), config.channels, narrows_streams);
+        if narrow < stream_config.channels {
+            // Open no more ports than the layout uses (#886). A device that
+            // refuses the narrower stream is played at its own width: the
+            // output core zeroes every channel past the layout's.
+            let narrowed = cpal::StreamConfig {
+                channels: narrow,
+                ..stream_config.clone()
+            };
+            match accepts(&device, &narrowed, format) {
+                Ok(()) => stream_config = narrowed,
+                Err(e) => log::warn!(
+                    "{name} device '{device_name}' refused a {narrow}-channel stream ({e}): \
+                     opening its {} channels, the ones past the layout silent",
+                    stream_config.channels
+                ),
+            }
+        }
         log::info!(
-            "{label} output on '{device_name}': {} channels at {rate} Hz, {:?}",
+            "{label} output on '{device_name}': {} of its {} channels at {rate} Hz, {format:?}",
+            stream_config.channels,
             range.channels(),
-            range.sample_format()
         );
         Ok(Negotiated {
-            format: range.sample_format(),
-            config: range.with_sample_rate(cpal::SampleRate(rate)).config(),
+            format,
+            config: stream_config,
             device,
             label,
         })
+    }
+
+    /// Whether `device` opens a stream of `config`: one is built, playing
+    /// silence, and dropped at once. Only asked for a width the device does
+    /// not list (see `OutputHost::narrows_streams`).
+    fn accepts(
+        device: &cpal::Device,
+        config: &cpal::StreamConfig,
+        format: cpal::SampleFormat,
+    ) -> Result<(), cpal::BuildStreamError> {
+        let silent = move |data: &mut cpal::Data, _: &cpal::OutputCallbackInfo| {
+            // All-zero bytes are silence in every signed and float format;
+            // an unsigned one is mid-scale, written as such.
+            if format == cpal::SampleFormat::U16 {
+                if let Some(samples) = data.as_slice_mut::<u16>() {
+                    samples.fill(u16::MAX / 2 + 1);
+                    return;
+                }
+            }
+            data.bytes_mut().fill(0);
+        };
+        let probe = device.build_output_stream_raw(config, format, silent, |_| {}, None)?;
+        drop(probe);
+        Ok(())
     }
 
     pub fn list_output_devices() -> Vec<(String, String)> {
