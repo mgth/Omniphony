@@ -134,6 +134,8 @@ pub struct SharedState {
     pub(crate) config: crate::host::config::RuntimeConfig,
     pub(crate) inner: SharedLive,
     pub(crate) osc_tx: ControlTx,
+    /// The listener's one unsent pose, shared with the source that fills it.
+    pub(crate) pose: crate::osc::LatestPose,
     /// Where this host keeps its configuration. A path, so reading it is
     /// harmless; the UI names it when asking the core to load a file.
     pub config_dir: PathBuf,
@@ -171,6 +173,7 @@ impl SharedState {
     pub fn new(
         inner: SharedLive,
         osc_tx: ControlTx,
+        pose: crate::osc::LatestPose,
         config_dir: PathBuf,
         listen_port: u16,
         paths: HostPaths,
@@ -183,6 +186,7 @@ impl SharedState {
             config: crate::host::config::RuntimeConfig::new(&config_dir, waker.clone()),
             inner,
             osc_tx,
+            pose,
             config_dir,
             listen_port: Arc::new(Mutex::new(listen_port)),
             realtime_seq: AtomicI32::new(0),
@@ -363,6 +367,7 @@ pub(crate) mod tests {
                 crate::model::app_state::AppState::new(Vec::new()),
             ))),
             osc_tx: tx,
+            pose: crate::osc::LatestPose::default(),
             config_dir: std::path::PathBuf::from("/nonexistent"),
             listen_port: Arc::new(Mutex::new(0)),
             realtime_seq: AtomicI32::new(0),

@@ -207,6 +207,68 @@ impl SendWindow {
     }
 }
 
+/// The one head rotation that has not reached the renderer yet.
+///
+/// A tracker emits a pose every few tens of milliseconds, and the listener
+/// sends from a loop that also waits on the socket: a rotation queued in order
+/// is history before it leaves, and a listener stuck behind a blocked write
+/// would deliver a burst of obsolete rotations — after a disconnect, even ones
+/// for a connection nobody wants any more. This slot holds one pose,
+/// replaceable, and one queued notice that a pose is worth sending. A newer
+/// pose overwrites an unsent one; the listener takes at most one per notice.
+#[derive(Clone, Default)]
+pub struct LatestPose {
+    inner: Arc<LatestPoseInner>,
+}
+
+#[derive(Default)]
+struct LatestPoseInner {
+    /// Address and arguments of the pose waiting, if one is.
+    pose: Mutex<Option<(String, Vec<OscType>)>>,
+    /// A [`Control::SendLatest`] is already in the channel. At most one is.
+    queued: AtomicBool,
+}
+
+impl LatestPose {
+    /// Store a pose; one still waiting is replaced, not queued behind.
+    pub fn put(&self, tx: &ControlTx, address: &str, args: Vec<OscType>) {
+        *self.inner.pose.lock().unwrap() = Some((address.to_owned(), args));
+        if !self.inner.queued.swap(true, Ordering::AcqRel) {
+            let _ = tx.send(Control::SendLatest);
+        }
+    }
+
+    /// The listener has taken the notice: the next pose may queue its own.
+    /// Called before [`take`](Self::take), so a pose stored in between is
+    /// taken by this pass and any extra notice finds nothing to send.
+    fn notice_taken(&self) {
+        self.inner.queued.store(false, Ordering::Release);
+    }
+
+    /// The listener's side of a [`Control::SendLatest`]: clear the notice, then
+    /// hand over the pose waiting, if any is.
+    pub fn next(&self) -> Option<(String, Vec<OscType>)> {
+        self.notice_taken();
+        self.take()
+    }
+
+    /// The pose waiting for the renderer, if any is.
+    pub fn take(&self) -> Option<(String, Vec<OscType>)> {
+        self.inner.pose.lock().unwrap().take()
+    }
+
+    /// Input stopped or a renderer took over: an unsent pose is not sent.
+    pub fn clear(&self) {
+        self.inner.pose.lock().unwrap().take();
+    }
+
+    /// Whether a pose is still waiting. At most one ever is, which is the
+    /// property the tests and the source's own bookkeeping assert.
+    pub fn pending(&self) -> bool {
+        self.inner.pose.lock().unwrap().is_some()
+    }
+}
+
 impl OscStats {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -255,6 +317,10 @@ pub struct ListenerConfig {
     /// Hold what describes a block of audio until it is heard (`playout`),
     /// the user's "follow the sound" switch.
     pub playout_sync: bool,
+    /// Where a continuous source leaves its newest pose. The listener sends at
+    /// most one per [`Control::SendLatest`] notice, so a rotation is never
+    /// queued behind older ones.
+    pub pose: LatestPose,
 }
 
 /// Messages the UI sends to the renderer through the listener's socket: the
@@ -268,6 +334,10 @@ pub enum Control {
         address: String,
         args: Vec<OscType>,
     },
+    /// One notice that a pose waits in the listener's [`LatestPose`] slot. The
+    /// pose itself is not queued: a newer one replaces it, so a stalled or slow
+    /// listener sends the newest rotation once instead of a backlog of them.
+    SendLatest,
     /// [`Control::Send`] for a chunk of a large transfer whose `bytes` were
     /// reserved in [`OscStats::send_window`]: released once handled.
     SendCounted {
@@ -352,6 +422,7 @@ pub fn spawn_listener(
     socket.set_read_timeout(Some(READ_TIMEOUT))?;
     stats.listen_port.store(u64::from(port), Ordering::Relaxed);
     let (tx, rx) = mpsc::channel();
+    let pose = cfg.pose.clone();
     let worker = Worker::spawn("osc-listener", move |stop| {
         listener_loop(
             socket,
@@ -362,6 +433,7 @@ pub fn spawn_listener(
             cfg.register,
             cfg.metering,
             cfg.playout_sync,
+            pose,
             rx,
             stop,
         )
@@ -379,6 +451,7 @@ fn listener_loop(
     register: Option<SocketAddr>,
     metering: bool,
     playout_sync: bool,
+    pose: LatestPose,
     control: Receiver<Control>,
     stop: StopToken,
 ) {
@@ -586,6 +659,16 @@ fn listener_loop(
                 Control::SetPlayoutSync { enabled } => playout.set_enabled(enabled),
                 Control::Send { address, args } => {
                     if let Some(addr) = register {
+                        send_args(&mut link, &socket, addr, &address, args);
+                    }
+                }
+                Control::SendLatest => {
+                    // One notice, one send: a pose stored after this take has
+                    // queued a notice of its own, and one stored before it is
+                    // the pose sent here.
+                    if let Some((address, args)) = pose.next()
+                        && let Some(addr) = register
+                    {
                         send_args(&mut link, &socket, addr, &address, args);
                     }
                 }
@@ -1131,6 +1214,7 @@ mod nesting_tests {
                 register: Some(renderer.local_addr().unwrap()),
                 metering: false,
                 playout_sync: false,
+                pose: LatestPose::default(),
             },
         )
         .unwrap();
@@ -1202,6 +1286,7 @@ mod connection_tests {
                     register: Some(renderer.local_addr().unwrap()),
                     metering: false,
                     playout_sync: true,
+                    pose: LatestPose::default(),
                 },
             )
             .unwrap();
@@ -1651,6 +1736,7 @@ mod send_size_tests {
                 register: Some(renderer.local_addr().unwrap()),
                 metering: false,
                 playout_sync: true,
+                pose: LatestPose::default(),
             },
         )
         .unwrap();
@@ -1845,11 +1931,14 @@ mod stream_link_tests {
     }
 
     fn start(engine: &FakeEngine) -> (Arc<OscStats>, ControlTx, Worker) {
-        let (stats, tx, worker, _) = start_with_model(engine);
+        let (stats, tx, worker, _) = start_with_model(engine, LatestPose::default());
         (stats, tx, worker)
     }
 
-    fn start_with_model(engine: &FakeEngine) -> (Arc<OscStats>, ControlTx, Worker, SharedLive) {
+    fn start_with_model(
+        engine: &FakeEngine,
+        pose: LatestPose,
+    ) -> (Arc<OscStats>, ControlTx, Worker, SharedLive) {
         let stats = OscStats::new();
         let live: SharedLive = Arc::new(Mutex::new(Live::new(
             crate::model::app_state::AppState::new(Vec::new()),
@@ -1863,6 +1952,7 @@ mod stream_link_tests {
                 register: Some(engine.addr()),
                 metering: false,
                 playout_sync: false,
+                pose,
             },
         )
         .unwrap();
@@ -1999,7 +2089,7 @@ mod stream_link_tests {
     #[test]
     fn an_initialized_session_goes_back_to_the_stream() {
         let engine = FakeEngine::new(true);
-        let (stats, _tx, mut worker, live) = start_with_model(&engine);
+        let (stats, _tx, mut worker, live) = start_with_model(&engine, LatestPose::default());
         let mut stream = engine.accept(Duration::from_secs(5)).unwrap();
         let _ = read_message(&mut stream);
         send_message(
@@ -2050,6 +2140,92 @@ mod stream_link_tests {
         answering.store(false, Ordering::Relaxed);
         answer.join().unwrap();
         assert!(again.is_some(), "the stream is taken back");
+        worker.shutdown();
+    }
+
+    /// A listener slower than the pose source must still send one rotation,
+    /// the newest: the slot replaces a pose it has not taken yet, instead of
+    /// queueing one rotation per tick for the listener to send in a burst.
+    #[test]
+    fn a_slow_listener_sends_one_pose_and_the_newest() {
+        let (tx, rx) = mpsc::channel();
+        let pose = LatestPose::default();
+        // The listener's own receive wait, on a quiet connection: the consumer
+        // here is deliberately that late.
+        let ready = Arc::new(std::sync::Barrier::new(2));
+        let consumer = {
+            let pose = pose.clone();
+            let ready = ready.clone();
+            std::thread::spawn(move || {
+                ready.wait();
+                std::thread::sleep(Duration::from_millis(150));
+                let mut sent = Vec::new();
+                while let Ok(Control::SendLatest) = rx.try_recv() {
+                    if let Some((address, args)) = pose.next() {
+                        sent.push((address, args));
+                    }
+                }
+                (sent, rx)
+            })
+        };
+        ready.wait();
+        for step in 0..50 {
+            pose.put(
+                &tx,
+                "/sony/head",
+                vec![OscType::Float(step as f32), OscType::Float(0.0)],
+            );
+        }
+        let (sent, rx) = consumer.join().unwrap();
+        assert_eq!(sent.len(), 1, "a stalled 20 ms source queues one pose");
+        assert_eq!(sent[0].0, "/sony/head");
+        assert_eq!(sent[0].1[0], OscType::Float(49.0), "the newest one");
+        assert!(!pose.pending());
+        // And the next pose after the drain gets a notice of its own.
+        pose.put(&tx, "/sony/head", vec![OscType::Float(50.0)]);
+        assert!(matches!(rx.try_recv(), Ok(Control::SendLatest)));
+    }
+
+    /// The notice is only a notice: the listener sends the pose the slot holds
+    /// at that moment, and sends nothing for a notice whose pose was dropped.
+    #[test]
+    fn the_listener_sends_the_pose_the_slot_holds() {
+        let engine = FakeEngine::new(false);
+        let pose = LatestPose::default();
+        let (_stats, tx, mut worker, _live) = start_with_model(&engine, pose.clone());
+        // Whatever the registration sends first, the pose is what we look for.
+        pose.put(
+            &tx,
+            "/sony/head",
+            vec![
+                OscType::Float(0.0),
+                OscType::Float(0.5),
+                OscType::Float(0.0),
+                OscType::Float(0.5),
+            ],
+        );
+        let mut seen = false;
+        for _ in 0..16 {
+            match engine.datagram(Duration::from_secs(2)) {
+                Some(address) if address == "/sony/head" => {
+                    seen = true;
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        assert!(seen, "the pose reached the renderer");
+        // Disconnected with a notice already queued: nothing is sent for it.
+        pose.clear();
+        tx.send(Control::SendLatest).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < deadline {
+            match engine.datagram(deadline.saturating_duration_since(Instant::now())) {
+                Some(address) => assert_ne!(address, "/sony/head", "a cleared pose was sent"),
+                None => break,
+            }
+        }
         worker.shutdown();
     }
 }

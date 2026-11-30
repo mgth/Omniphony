@@ -6,7 +6,7 @@ use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
 use super::Tick;
-use crate::host::commands::{OscControlMsg, SharedState, binaural, send_control};
+use crate::host::commands::{SharedState, binaural};
 
 pub const DEFAULT_PORT: u16 = 4243;
 const ADDRESS: &str = "/sony/head";
@@ -50,6 +50,28 @@ impl Default for Status {
     }
 }
 
+/// The part of [`Status`] the panel draws, and the whole of what asks for a
+/// frame: `packets` and `invalid` change with every datagram and appear
+/// nowhere, so a stationary headset or a rejected sample must not repaint.
+#[derive(Clone, PartialEq, Eq)]
+struct Shown {
+    enabled: bool,
+    phase: Phase,
+    device: Option<String>,
+    error: Option<String>,
+}
+
+impl Status {
+    fn shown(&self) -> Shown {
+        Shown {
+            enabled: self.enabled,
+            phase: self.phase,
+            device: self.device.clone(),
+            error: self.error.clone(),
+        }
+    }
+}
+
 pub fn status(state: &SharedState) -> Status {
     state.sony_tracker.lock().unwrap().clone()
 }
@@ -62,6 +84,7 @@ pub fn connect(state: &SharedState, port: u16) {
         phase: Phase::Waiting,
         ..Default::default()
     };
+    state.pose.clear();
     (state.waker)();
 }
 
@@ -70,6 +93,8 @@ pub fn disconnect(state: &SharedState) {
     status.enabled = false;
     status.phase = Phase::Disconnected;
     drop(status);
+    // Nothing received before the click is worth sending after it.
+    state.pose.clear();
     (state.waker)();
 }
 
@@ -114,9 +139,10 @@ impl SonyTracker {
             self.socket = None;
             self.last_sample = None;
             self.configured_epoch = None;
+            state.pose.clear();
             return Tick::idle();
         }
-        let before = status.clone();
+        let before = status.shown();
         if self.socket.is_none() {
             match UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, status.port)).and_then(|socket| {
                 socket.set_nonblocking(true)?;
@@ -132,6 +158,7 @@ impl SonyTracker {
                     status.enabled = false;
                     status.phase = Phase::Error;
                     status.error = Some(error.to_string());
+                    state.pose.clear();
                     return Tick {
                         changed: true,
                         next: None,
@@ -141,10 +168,13 @@ impl SonyTracker {
         }
         // Restate the input settings when a new renderer takes over (CLI/mpv).
         // They remain ordinary unsaved renderer options until the user saves.
+        // A pose decoded for the renderer that just went away is not handed to
+        // its successor: the next sample arrives within one poll interval.
         if self.configured_epoch != Some(epoch) {
             binaural::control_head_tracking_format(state, "quat".into());
             binaural::control_head_tracking_address(state, ADDRESS.into());
             self.configured_epoch = Some(epoch);
+            state.pose.clear();
         }
         let socket = self.socket.as_ref().unwrap();
         let mut buffer = [0_u8; MAX_PACKET + 1];
@@ -172,6 +202,7 @@ impl SonyTracker {
                     status.phase = Phase::Error;
                     status.enabled = false;
                     self.socket = None;
+                    state.pose.clear();
                     return Tick {
                         changed: true,
                         next: None,
@@ -180,12 +211,13 @@ impl SonyTracker {
             }
         }
         if let Some(quat) = latest {
-            send_control(
+            // The listener takes at most one pose per notice, and a newer one
+            // replaces an unsent one: a tick cannot leave a rotation queued
+            // behind the ones before it.
+            state.pose.put(
                 &state.osc_tx,
-                OscControlMsg::SendArgs {
-                    address: ADDRESS.into(),
-                    args: quat.into_iter().map(rosc::OscType::Float).collect(),
-                },
+                ADDRESS,
+                quat.into_iter().map(rosc::OscType::Float).collect(),
             );
         }
         status.phase = match self.last_sample {
@@ -194,7 +226,7 @@ impl SonyTracker {
             Some(_) => Phase::Receiving,
         };
         Tick {
-            changed: *status != before,
+            changed: status.shown() != before,
             next: Some(now + POLL),
         }
     }
@@ -223,6 +255,28 @@ mod tests {
         assert!(decode(&vec![b' '; MAX_PACKET + 1]).is_none());
     }
 
+    /// A loopback datagram is not in the socket's buffer the instant `send_to`
+    /// returns on every platform — macOS delivers it asynchronously — so a
+    /// test ticks until the sample is in instead of assuming it already is.
+    fn tick_until(
+        service: &mut SonyTracker,
+        state: &SharedState,
+        mut now: Instant,
+        what: &str,
+        done: impl Fn(&Status) -> bool,
+    ) -> (Instant, bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "{what}");
+            now += POLL;
+            let tick = service.tick(state, now);
+            if done(&status(state)) {
+                return (now, tick.changed);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     #[test]
     fn udp_input_forwards_normalized_xyzw_then_goes_stale_and_recovers() {
         let (state, outbox) = crate::host::commands::tests::state_with_outbox(Arc::new(|| {}));
@@ -239,44 +293,160 @@ mod tests {
         source.send_to(b"bad JSON", target).unwrap();
         let packet = br#"{"version":2,"device":"WH-1000XM5","quaternion":[2,0,0,2],"extra":true}"#;
         source.send_to(packet, target).unwrap();
-        service.tick(&state, now + POLL);
+        let (now, _) = tick_until(&mut service, &state, now, "the sample never arrived", |s| {
+            s.packets == 1
+        });
         let received = status(&state);
         assert_eq!(received.phase, Phase::Receiving);
         assert_eq!(received.invalid, 1);
         assert_eq!(received.packets, 1);
         assert_eq!(received.device.as_deref(), Some("WH-1000XM5"));
+        // The pose is not on the channel: one notice is, and the slot holds
+        // the rotation itself.
         let commands: Vec<_> = outbox.try_iter().collect();
         assert_eq!(commands.len(), 1);
-        let Control::Send { address, args } = &commands[0] else {
-            panic!("expected pose")
-        };
+        assert!(matches!(commands[0], Control::SendLatest));
+        let (address, args) = state.pose.next().expect("a pose waits for the renderer");
         assert_eq!(address, ADDRESS);
         let half = std::f32::consts::FRAC_1_SQRT_2;
         assert_eq!(
             args,
-            &vec![
+            vec![
                 rosc::OscType::Float(0.0),
                 rosc::OscType::Float(0.0),
                 rosc::OscType::Float(half),
                 rosc::OscType::Float(half)
             ]
         );
-        service.tick(&state, now + POLL + STALE);
+        service.tick(&state, now + STALE);
         assert_eq!(status(&state).phase, Phase::Stale);
         assert!(
             outbox.try_recv().is_err(),
             "stale input must not invent poses"
         );
+        assert!(!state.pose.pending(), "stale input must not queue a pose");
         source.send_to(packet, target).unwrap();
-        service.tick(&state, now + POLL + STALE + POLL);
+        tick_until(
+            &mut service,
+            &state,
+            now + STALE,
+            "the resumed sample never arrived",
+            |s| s.packets == 2,
+        );
         assert_eq!(status(&state).phase, Phase::Receiving);
         assert_eq!(status(&state).packets, 2);
-        assert!(outbox.try_recv().is_ok());
+        assert!(matches!(outbox.try_recv(), Ok(Control::SendLatest)));
+        assert!(state.pose.pending());
         disconnect(&state);
+        assert!(
+            !state.pose.pending(),
+            "disconnect drops the pose nobody wants"
+        );
         service.tick(&state, now + STALE + POLL * 3);
         assert_eq!(status(&state).phase, Phase::Disconnected);
         // Disconnect really relinquishes the input socket.
         let _reclaimed = UdpSocket::bind(target).unwrap();
+    }
+
+    /// A listener that is late must not be handed a backlog of rotations: the
+    /// next tick overwrites the pose it has not taken, and one notice covers
+    /// them all. Before the slot, each tick queued its own rotation and the
+    /// listener sent every one of them when it finally woke.
+    #[test]
+    fn a_stalled_listener_keeps_only_the_newest_pose() {
+        let (state, outbox) = crate::host::commands::tests::state_with_outbox(Arc::new(|| {}));
+        let mut service = SonyTracker::default();
+        let mut now = Instant::now();
+        connect(&state, 0);
+        service.tick(&state, now);
+        let port = status(&state).port;
+        outbox.try_iter().for_each(drop);
+        let source = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = (std::net::Ipv4Addr::LOCALHOST, port);
+        // Five rotations arrive while the listener is stuck behind a write.
+        for step in 1..=5u64 {
+            let x = step as f32 / 10.0;
+            let sample = format!(r#"{{"version":2,"quaternion":[1,{x},0,0]}}"#);
+            source.send_to(sample.as_bytes(), target).unwrap();
+            now = tick_until(&mut service, &state, now, "a sample never arrived", |s| {
+                s.packets >= step
+            })
+            .0;
+        }
+        let notices: Vec<_> = outbox.try_iter().collect();
+        assert_eq!(notices.len(), 1, "one notice covers the burst");
+        assert!(matches!(notices[0], Control::SendLatest));
+        // What the listener sends when it wakes is the newest rotation, once.
+        let (_, args) = state.pose.next().expect("the newest pose waits");
+        let x = 0.5_f32;
+        let expected = x / (1.0 + x * x).sqrt();
+        assert!(
+            matches!(args[0], rosc::OscType::Float(v) if (v - expected).abs() < 1e-5),
+            "sent {args:?} rather than the last sample"
+        );
+        assert!(!state.pose.pending());
+        assert!(outbox.try_recv().is_err(), "and it asked for nothing more");
+        // A sample after the drain gets a notice of its own.
+        source
+            .send_to(br#"{"version":2,"quaternion":[0,1,0,0]}"#, target)
+            .unwrap();
+        tick_until(
+            &mut service,
+            &state,
+            now,
+            "the sample after the drain never arrived",
+            |s| s.packets >= 6,
+        );
+        assert!(matches!(outbox.try_recv(), Ok(Control::SendLatest)));
+    }
+
+    /// The panel draws the phase, the device and the error, so a counter that
+    /// no one sees must not ask for a frame at the poll rate.
+    #[test]
+    fn counters_alone_do_not_ask_for_a_frame() {
+        let state = crate::host::commands::tests::state();
+        let mut service = SonyTracker::default();
+        let now = Instant::now();
+        connect(&state, 0);
+        // Connect already shows "waiting"; the first tick adds nothing.
+        assert!(!service.tick(&state, now).changed);
+        assert_eq!(status(&state).phase, Phase::Waiting);
+        let port = status(&state).port;
+        let source = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = (std::net::Ipv4Addr::LOCALHOST, port);
+        let packet = br#"{"version":2,"device":"WH-1000XM5","quaternion":[1,0,0,0]}"#;
+        source.send_to(packet, target).unwrap();
+        let (mut now, shown) = tick_until(&mut service, &state, now, "no sample arrived", |s| {
+            s.packets == 1
+        });
+        // The phase moved from waiting to receiving: that is worth a frame.
+        assert_eq!(status(&state).phase, Phase::Receiving);
+        assert!(shown, "receiving is shown");
+        // Same phase and device: the packet counter moved, nothing visible did.
+        source.send_to(packet, target).unwrap();
+        let (next, shown) =
+            tick_until(&mut service, &state, now, "no second sample arrived", |s| {
+                s.packets == 2
+            });
+        now = next;
+        assert!(!shown, "a packet counter alone is not drawn");
+        // A rejected datagram moves `invalid` and nothing else.
+        source.send_to(b"bad JSON", target).unwrap();
+        let (next, shown) = tick_until(
+            &mut service,
+            &state,
+            now,
+            "no rejected sample arrived",
+            |s| s.invalid == 1,
+        );
+        now = next;
+        assert!(!shown, "a rejection counter alone is not drawn");
+        assert_eq!(status(&state).invalid, 1);
+        assert_eq!(status(&state).packets, 2);
+        // Input stopping is shown, once.
+        assert!(service.tick(&state, now + STALE).changed);
+        assert_eq!(status(&state).phase, Phase::Stale);
+        assert!(!service.tick(&state, now + STALE + POLL).changed);
     }
 
     #[test]
@@ -302,14 +472,22 @@ mod tests {
         assert_eq!(first.len(), 2);
         service.tick(&state, now + POLL);
         assert!(outbox.try_recv().is_err());
+        // A pose decoded for the renderer that is going away is not handed to
+        // its successor.
+        state
+            .pose
+            .put(&state.osc_tx, ADDRESS, vec![rosc::OscType::Float(0.25); 4]);
+        assert!(state.pose.pending());
         state.inner.lock().unwrap().app.producer_epoch = Some(123);
         service.tick(&state, now + POLL * 2);
+        assert!(!state.pose.pending(), "handoff drops the unsent pose");
         let second: Vec<_> = outbox.try_iter().collect();
-        assert_eq!(second.len(), 2);
-        assert!(matches!(&second[0], Control::Send { address, args }
+        assert_eq!(second.len(), 3);
+        assert!(matches!(second[0], Control::SendLatest));
+        assert!(matches!(&second[1], Control::Send { address, args }
             if address == crate::osc_contract::CONTROL_HEAD_TRACKING_FORMAT
             && args == &vec![rosc::OscType::String("quat".into())]));
-        assert!(matches!(&second[1], Control::Send { address, args }
+        assert!(matches!(&second[2], Control::Send { address, args }
             if address == crate::osc_contract::CONTROL_HEAD_TRACKING_ADDRESS
             && args == &vec![rosc::OscType::String(ADDRESS.into())]));
     }
@@ -348,11 +526,14 @@ mod tests {
             .unwrap();
         loop {
             let command = outbox.recv_timeout(Duration::from_secs(3)).unwrap();
-            if matches!(command, Control::Send { address, .. } if address == ADDRESS) {
+            if matches!(command, Control::SendLatest) {
                 break;
             }
             assert!(Instant::now() < until, "no pose reached the renderer");
         }
+        let (address, args) = state.pose.take().expect("the pose waits for the renderer");
+        assert_eq!(address, ADDRESS);
+        assert_eq!(args.len(), 4);
         assert_eq!(status(&state).packets, 1);
         runtime.shutdown();
         let _reclaimed = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();

@@ -491,6 +491,7 @@ mod tests {
                 crate::model::app_state::AppState::new(Vec::new()),
             ))),
             tx,
+            crate::osc::LatestPose::default(),
             dir.path().join("config"),
             0,
             crate::host::commands::HostPaths::default(),

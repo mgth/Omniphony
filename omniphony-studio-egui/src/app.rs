@@ -329,6 +329,10 @@ impl StudioSpike {
                 clock.nudge();
             })
         };
+        // Where continuous tracking input leaves its newest pose. Created
+        // before the listener, which owns the sending end; the host keeps the
+        // other to put poses in.
+        let pose = osc::LatestPose::default();
         let (port, control, listener) = osc::spawn_listener(
             live.clone(),
             waker.clone(),
@@ -340,6 +344,7 @@ impl StudioSpike {
                 // The prefs' choice follows in `restore_view`, before the
                 // first frame.
                 playout_sync: true,
+                pose: pose.clone(),
             },
         )?;
         log::info!("[osc] listening on udp/{port}");
@@ -390,6 +395,7 @@ impl StudioSpike {
         let host = std::sync::Arc::new(crate::host::commands::SharedState::new(
             live_for_host,
             control_for_host,
+            pose,
             config_dir.clone(),
             port,
             crate::host::commands::HostPaths::bundled().with_layouts_dir(args.layouts_dir.clone()),
