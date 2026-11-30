@@ -13,12 +13,15 @@ use crate::app::StudioSpike;
 use crate::host::commands::SharedState;
 use crate::host::commands::binaural as cmd;
 use crate::i18n::{t, tf};
-use crate::model::binaural::{HRIR_SOURCES, OutputMode, hrir_source_offered, last_hrir_file};
+use crate::model::binaural::{
+    DEFAULT_SONY_PORT, HRIR_SOURCES, HelperState, HelperStatus, OutputMode, TrackingSource,
+    helper_path, hrir_source_offered, last_hrir_file, sony_port,
+};
 use crate::ui::group::Group;
 use crate::ui::{theme, widgets};
 
 /// Which measured head orientations of a BRIR stay resident, as the
-/// renderer reports it (`auto` follows the head-tracking address).
+/// renderer reports it (`auto` follows whether head tracking is in use).
 const BRIR_TRACKING: &[(&str, &str)] = &[
     ("auto", "binaural.brirHeadTracking.auto"),
     ("on", "binaural.brirHeadTracking.on"),
@@ -897,6 +900,134 @@ impl StudioSpike {
             );
         }
 
+        let source = TrackingSource::from_state(doc);
+        let mut chosen_source = source;
+        widgets::label_row_help(
+            ui,
+            t("binaural.trackSourceLabel"),
+            "help.binaural.trackSource",
+            |ui| {
+                widgets::bounded_combo(ui, 170.0, |ui, w| {
+                    egui::ComboBox::from_id_salt("track-source")
+                        .selected_text(t(source.i18n_key()))
+                        .width(w)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for option in TrackingSource::ALL {
+                                ui.selectable_value(
+                                    &mut chosen_source,
+                                    option,
+                                    t(option.i18n_key()),
+                                );
+                            }
+                        })
+                });
+            },
+        );
+        if chosen_source != source {
+            cmd::control_head_tracking_source(&self.host, chosen_source);
+        }
+
+        // The rows the source reads, in the place of one another so the rows
+        // below move as little as possible: the OSC address and format (two
+        // rows), or the helper's status (two lines) and the Sony app's port.
+        // The engine keeps the OSC settings while a helper source is chosen.
+        match source.helper_help_key() {
+            None => self.tracking_osc_rows(ui, doc),
+            Some(help) => {
+                tracker_status(ui, &HelperStatus::from_state(doc), help);
+                if source == TrackingSource::Sony {
+                    let port = sony_port(doc).to_string();
+                    let typed = widgets::label_row_help(
+                        ui,
+                        t("binaural.trackSonyPortLabel"),
+                        "help.binaural.trackSonyPort",
+                        |ui| {
+                            self.tracker_port_edit.show(
+                                ui,
+                                "tracker-sony-port",
+                                &port,
+                                &DEFAULT_SONY_PORT.to_string(),
+                                64.0,
+                                false,
+                            )
+                        },
+                    );
+                    if let Some(typed) = typed {
+                        // A value that is not a port is not sent; the field
+                        // then shows the engine's port again.
+                        cmd::control_head_tracking_sony_port(&self.host, &typed);
+                    }
+                }
+            }
+        }
+
+        let mut smoothing = number(doc, &["tracking", "smoothing"], 0.2) as f32;
+        if widgets::value_slider_help(
+            ui,
+            t("binaural.trackSmoothing"),
+            "help.binaural.trackSmoothing",
+            &mut smoothing,
+            0.0..=0.99,
+            0.01,
+            |v| format!("{v:.2}"),
+        ) {
+            cmd::control_head_tracking_smoothing(&self.host, smoothing);
+        }
+        let mut invert = flag(doc, &["tracking", "invert"], false);
+        if widgets::switch_row_help(
+            ui,
+            t("binaural.invertRotation"),
+            "help.binaural.invertRotation",
+            &mut invert,
+        ) {
+            cmd::control_head_tracking_invert(&self.host, i32::from(invert));
+        }
+
+        // Rarely needed: the engine finds the helper by itself. Last, so it
+        // moves nothing when it comes and goes with the source.
+        if source.uses_helper() {
+            let path = helper_path(doc).to_owned();
+            let edited = widgets::label_row_help(
+                ui,
+                t("binaural.trackHelperPathLabel"),
+                "help.binaural.trackHelperPath",
+                |ui| {
+                    self.tracker_helper_edit.show(
+                        ui,
+                        "tracker-helper-path",
+                        &path,
+                        t("binaural.trackHelperPathHint"),
+                        170.0,
+                        true,
+                    )
+                },
+            );
+            if let Some(path) = edited {
+                cmd::control_head_tracking_helper_path(&self.host, path);
+            }
+        }
+
+        // The live pose, as the tracker reports it.
+        let pose = self.host.read().head_pose;
+        if let Some([w, x, y, z]) = pose {
+            let (yaw, pitch, roll) = euler_degrees(w, x, y, z);
+            ui.horizontal(|ui| {
+                crate::ui::help::label(ui, t("binaural.pose"), "help.binaural.pose");
+                ui.label(
+                    RichText::new(format!("yaw {yaw:.0}°  pitch {pitch:.0}°  roll {roll:.0}°"))
+                        .monospace()
+                        .size(theme::FONT_SIZE_SMALL)
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+            crate::ui::help::card(ui, "help.binaural.pose");
+        }
+    }
+
+    /// The OSC source's rows: the address the orientation arrives on and how
+    /// it is encoded.
+    fn tracking_osc_rows(&mut self, ui: &mut Ui, doc: Option<&serde_json::Value>) {
         let address = text(doc, &["tracking", "address"]).unwrap_or_default();
         let edited = widgets::label_row_help(
             ui,
@@ -944,45 +1075,69 @@ impl StudioSpike {
         if chosen != format {
             cmd::control_head_tracking_format(&self.host, chosen.clone());
         }
-
-        let mut smoothing = number(doc, &["tracking", "smoothing"], 0.2) as f32;
-        if widgets::value_slider_help(
-            ui,
-            t("binaural.trackSmoothing"),
-            "help.binaural.trackSmoothing",
-            &mut smoothing,
-            0.0..=0.99,
-            0.01,
-            |v| format!("{v:.2}"),
-        ) {
-            cmd::control_head_tracking_smoothing(&self.host, smoothing);
-        }
-        let mut invert = flag(doc, &["tracking", "invert"], false);
-        if widgets::switch_row_help(
-            ui,
-            t("binaural.invertRotation"),
-            "help.binaural.invertRotation",
-            &mut invert,
-        ) {
-            cmd::control_head_tracking_invert(&self.host, i32::from(invert));
-        }
-
-        // The live pose, as the tracker reports it.
-        let pose = self.host.read().head_pose;
-        if let Some([w, x, y, z]) = pose {
-            let (yaw, pitch, roll) = euler_degrees(w, x, y, z);
-            ui.horizontal(|ui| {
-                crate::ui::help::label(ui, t("binaural.pose"), "help.binaural.pose");
-                ui.label(
-                    RichText::new(format!("yaw {yaw:.0}°  pitch {pitch:.0}°  roll {roll:.0}°"))
-                        .monospace()
-                        .size(theme::FONT_SIZE_SMALL)
-                        .color(theme::TEXT_MUTED),
-                );
-            });
-            crate::ui::help::card(ui, "help.binaural.pose");
-        }
     }
+}
+
+/// The tracker helper's status, in two lines that keep their height
+/// whatever they hold: the state with its dot, opening `help`, and under it
+/// the device, its battery and the engine's message, cut to one line (the
+/// whole on hover) and kept blank when there is nothing to say.
+fn tracker_status(ui: &mut Ui, status: &HelperStatus, help: &str) {
+    let state = match status.state.i18n_key() {
+        Some(key) => t(key).to_owned(),
+        None => status.code.clone(),
+    };
+    let colour = match status.state {
+        HelperState::Receiving => theme::OK,
+        HelperState::Starting
+        | HelperState::Scanning
+        | HelperState::Connecting
+        | HelperState::Waiting => theme::ACCENT,
+        HelperState::Stale => theme::WARN,
+        HelperState::Missing | HelperState::Error => theme::ERROR,
+        HelperState::Off | HelperState::Unknown => theme::TEXT_DIM,
+    };
+    widgets::label_row_help(ui, t("binaural.trackerStatusLabel"), help, |ui| {
+        // Right to left: the text at the edge, its dot before it.
+        ui.add(egui::Label::new(state).truncate());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 4.0, colour);
+    });
+
+    let battery = status.battery.map(|percent| {
+        tf(
+            "binaural.trackerBattery",
+            &[("percent", &percent.to_string())],
+        )
+    });
+    let detail = [
+        status.device.as_deref(),
+        battery.as_deref(),
+        status.message.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let detail_colour = if status.state.is_problem() && status.message.is_some() {
+        theme::WARN
+    } else {
+        theme::TEXT_MUTED
+    };
+    // A space holds the line's height while it is empty.
+    let line = if detail.is_empty() {
+        " ".to_owned()
+    } else {
+        detail
+    };
+    ui.add(
+        egui::Label::new(
+            RichText::new(line)
+                .size(theme::FONT_SIZE_SMALL)
+                .color(detail_colour),
+        )
+        .truncate(),
+    );
 }
 
 /// The readout's angles, from the tracker's quaternion.
