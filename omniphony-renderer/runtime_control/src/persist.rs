@@ -700,7 +700,7 @@ mod tests {
         std::fs::write(
             &path,
             "render:\n  crossover_type: brickwall\n  surround_placement: ceiling\n  \
-             channel_render_mode: hologram\n  placement:\n    generic:\n      mode: hemisphere\n",
+             placement:\n    generic:\n      mode: hemisphere\n",
         )
         .unwrap();
         let control = crate::test_support::fixture_control();
@@ -719,7 +719,6 @@ mod tests {
         let render = &saved["render"];
         assert_eq!(render["crossover_type"], "brickwall", "{yaml}");
         assert_eq!(render["surround_placement"], "ceiling", "{yaml}");
-        assert_eq!(render["channel_render_mode"], "hologram", "{yaml}");
         assert_eq!(
             render["placement"]["generic"]["mode"], "hemisphere",
             "{yaml}"
@@ -885,89 +884,35 @@ mod tests {
         dir.join("config.yaml")
     }
 
+    /// The global `channel_render_mode` key is legacy (issue #858): a file
+    /// still carrying `host` loads, the engine stays on the spatial path
+    /// (mpv's `--ad-orender-channel-mode=auto` keeps the engine's mode), and
+    /// the next Save drops the key, from the file and from a pending handoff.
     #[test]
-    fn persist_channel_render_mode_writes_host_and_amends_sidecar() {
-        let path = temp_config_path("host");
-        // A config with an unknown render key and a known one, both must survive.
-        std::fs::write(
-            &path,
-            "render:\n  bridge_path: /tmp/libbridge.so\n  some_future_key: 42\n",
-        )
-        .unwrap();
-        // A pending handoff holding an unrelated unsaved edit: the persist
-        // must add its field there and keep the edit.
-        let sidecar = renderer::config::live_sidecar_path(&path);
-        std::fs::write(&sidecar, "render:\n  surround_placement: back\n").unwrap();
+    fn a_save_drops_the_legacy_channel_render_mode() {
+        let path = temp_config_path("legacy-crm");
+        std::fs::write(&path, "render:\n  channel_render_mode: host\n").unwrap();
+        let control = crate::test_support::fixture_control();
+        *control.config_path.lock() = Some(path.clone());
+        let (config, status) = renderer::config::Config::load_or_default_with_status(&path);
+        assert_eq!(status, ConfigLoadStatus::Loaded);
+        renderer::options::seed_live_from_config(
+            &mut control.live.write(),
+            config.render.as_ref().unwrap(),
+            &renderer::options::OptionEnv::of(&control),
+        );
+        assert_eq!(
+            control.live.read().channel_render_mode,
+            ChannelRenderMode::Spatial,
+            "the legacy key must not seed the live mode"
+        );
 
-        persist_render_fields_to_path(&path, |render| {
-            renderer::config_fields::channel_render_mode::store(render, ChannelRenderMode::Host)
-        });
-
+        save_live_config(&control, None).expect("save");
         let written = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            written.contains("channel_render_mode: host"),
-            "host not written: {written}"
-        );
-        assert!(
-            written.contains("bridge_path: /tmp/libbridge.so"),
-            "known key lost: {written}"
-        );
-        assert!(
-            written.contains("some_future_key: 42"),
-            "unknown key lost: {written}"
-        );
-        assert_sidecar(
-            &sidecar,
-            &["channel_render_mode: host", "surround_placement: back"],
-            &[],
-        );
-
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn persist_channel_render_mode_spatial_omits_key_and_amends_sidecar() {
-        let path = temp_config_path("spatial");
-        std::fs::write(
-            &path,
-            "render:\n  bridge_path: /tmp/libbridge.so\n  channel_render_mode: host\n",
-        )
-        .unwrap();
-        let sidecar = renderer::config::live_sidecar_path(&path);
-        std::fs::write(
-            &sidecar,
-            "render:\n  channel_render_mode: host\n  surround_placement: back\n",
-        )
-        .unwrap();
-
-        persist_render_fields_to_path(&path, |render| {
-            renderer::config_fields::channel_render_mode::store(render, ChannelRenderMode::Spatial)
-        });
-
-        let written = std::fs::read_to_string(&path).unwrap();
-        // Spatial is the default → skip-if-default omits the key entirely.
         assert!(
             !written.contains("channel_render_mode"),
-            "default spatial should omit the key: {written}"
+            "legacy key written back: {written}"
         );
-        assert!(
-            written.contains("bridge_path: /tmp/libbridge.so"),
-            "known key lost: {written}"
-        );
-        assert_sidecar(
-            &sidecar,
-            &["surround_placement: back"],
-            &["channel_render_mode"],
-        );
-
-        // Reloading yields the default (Spatial).
-        let cfg = renderer::config::Config::load_or_default(&path);
-        let mode = cfg
-            .render
-            .as_ref()
-            .and_then(renderer::config_fields::channel_render_mode::get)
-            .unwrap_or(ChannelRenderMode::Spatial);
-        assert_eq!(mode, ChannelRenderMode::Spatial);
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -982,7 +927,7 @@ mod tests {
         )
         .unwrap();
         let sidecar = renderer::config::live_sidecar_path(&path);
-        std::fs::write(&sidecar, "render:\n  channel_render_mode: host\n").unwrap();
+        std::fs::write(&sidecar, "render:\n  crossover_type: fir\n").unwrap();
 
         persist_render_fields_to_path(&path, |render| {
             renderer::options::store::surround_placement(render, SurroundPlacement::Back)
@@ -1003,7 +948,7 @@ mod tests {
         );
         assert_sidecar(
             &sidecar,
-            &["surround_placement: back", "channel_render_mode: host"],
+            &["surround_placement: back", "crossover_type: fir"],
             &[],
         );
 
@@ -1078,7 +1023,7 @@ mod tests {
         let sidecar = renderer::config::live_sidecar_path(&path);
         std::fs::write(
             &sidecar,
-            "render:\n  surround_placement: back\n  channel_render_mode: host\n",
+            "render:\n  surround_placement: back\n  crossover_type: fir\n",
         )
         .unwrap();
 
@@ -1096,11 +1041,7 @@ mod tests {
             written.contains("bridge_path: /tmp/libbridge.so"),
             "known key lost: {written}"
         );
-        assert_sidecar(
-            &sidecar,
-            &["channel_render_mode: host"],
-            &["surround_placement"],
-        );
+        assert_sidecar(&sidecar, &["crossover_type: fir"], &["surround_placement"]);
 
         let cfg = renderer::config::Config::load_or_default(&path);
         let placement = cfg
