@@ -2926,12 +2926,13 @@ pub(crate) mod tests {
     }
 
     /// Azimuth and elevation the direct binaural stage hears a normalized
-    /// pose at under the sphere reading, and the distance its cues measure
-    /// (the pose's distance to the room's surface, which the reading keeps).
+    /// pose at under the sphere reading, and the distance its cues measure:
+    /// the heard point's length, which the reading sets to the pose's
+    /// distance to the room's surface (#892).
     fn sphere_read_angles(pos: (f32, f32, f32)) -> (f32, f32, f32) {
         let [x, y, z] = omniphony_geometry::f32::sphere_reading([pos.0, pos.1, pos.2]);
         let (az, el, _) = direct_binaural_angles((x, y, z));
-        (az, el, x.abs().max(y.abs()).max(z.abs()))
+        (az, el, omniphony_geometry::f32::vec3::length([x, y, z]))
     }
 
     /// Angle between two directions given as azimuth and elevation, degrees:

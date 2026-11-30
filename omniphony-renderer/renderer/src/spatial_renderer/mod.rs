@@ -1182,12 +1182,12 @@ impl SpatialRenderer {
             };
             // Where the direct path hears a position: in the room cube as it
             // is, or on the listener's sphere (#773). The reading returns the
-            // room position that lies in the heard direction at the same
-            // distance to the room's surface, which is the distance the
-            // stage's cues measure, so nothing downstream knows the
-            // difference. A pose stated as an angle was stored as the
-            // reading's inverse (`OutputWarp::Sphere`) and comes out on its
-            // angle.
+            // point in the heard direction whose radius is the position's
+            // distance to the room's surface (the surface is the unit sphere,
+            // #892), and the stage's cues measure that radius, so nothing
+            // downstream knows the difference. A pose stated as an angle was
+            // stored as the reading's inverse (`OutputWarp::Sphere`) and comes
+            // out on its angle.
             let heard_position = |position: [f64; 3]| -> [f64; 3] {
                 if reads_on_sphere {
                     omniphony_geometry::f64::sphere_reading(position)
@@ -1203,9 +1203,21 @@ impl SpatialRenderer {
             // signal's continuity. Which arm consumes it differs — cascaded mode
             // pans it onto the virtual speakers, direct mode gives it its own
             // HRIR pair — but both are the same block.
-            let object_test_block = self.object_test_source.next_block(
+            // The orbit is drawn in the frame this path reads positions in:
+            // the virtual room's speakers pan inside the room, the direct path
+            // hears a circle as a circle, past the walls and on the sphere
+            // too (#892).
+            let orbit_frame = if cascade_active && self.cascade.is_some() {
+                crate::live_params::OrbitFrame::Room
+            } else if reads_on_sphere {
+                crate::live_params::OrbitFrame::Sphere
+            } else {
+                crate::live_params::OrbitFrame::Cube
+            };
+            let object_test_block = self.object_test_source.next_block_in(
                 live.object_test,
                 live.object_test_rotation,
+                orbit_frame,
                 object_test_clip.as_deref(),
                 self.sample_rate,
                 sample_length,
