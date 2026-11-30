@@ -276,6 +276,10 @@ struct ChannelDsp {
     /// routing they are played out on schedule by the spatialized path,
     /// so the ring holds nothing to replay if it comes back.
     direct_pending: usize,
+    /// The spatialized path has run on this state since it last entered
+    /// direct routing: its ITD, convolver and reflection histories may hold
+    /// a tail, which the direct path does not advance.
+    spatial_live: bool,
     conv_l: EarConvolver,
     conv_r: EarConvolver,
     /// Early-reflection bank. Allocated with the state (the ring is the big
@@ -316,6 +320,7 @@ impl ChannelDsp {
             direct_ring: [0.0; itd_delay::LOOKAHEAD],
             direct_pos: 0,
             direct_pending: 0,
+            spatial_live: false,
             conv_l: EarConvolver::new(),
             conv_r: EarConvolver::new(),
             refl: ReflectionBank::new(sample_rate),
@@ -331,11 +336,18 @@ impl ChannelDsp {
     /// windows, reflection ring, air filter), keeping its kernels: nothing
     /// is left to drain.
     fn clear_history(&mut self) {
-        self.delay_l.clear();
-        self.delay_r.clear();
         self.direct_ring = [0.0; itd_delay::LOOKAHEAD];
         self.direct_pos = 0;
         self.direct_pending = 0;
+        self.clear_spatial_history();
+    }
+
+    /// Zero the spatialized path's histories (ITD lines, convolver windows,
+    /// reflection ring, air filter) in place, keeping its kernels.
+    fn clear_spatial_history(&mut self) {
+        self.spatial_live = false;
+        self.delay_l.clear();
+        self.delay_r.clear();
         self.conv_l.clear_history();
         self.conv_r.clear_history();
         self.refl.clear_history();
@@ -1023,10 +1035,14 @@ impl BinauralRenderer {
                 // Preallocated up to PREALLOC_CHANNELS, like the path below.
                 let rate = self.sample_rate;
                 let dsp = self.channels[c].get_or_insert_with(|| ChannelDsp::new(rate));
-                // Nothing of the spatialized state is drained on this path
-                // (a channel switching back to it starts its histories over);
-                // only the lookahead ring has to empty once the feed stops.
-                dsp.refl_live = false;
+                // Nothing of the spatialized state is drained on this path:
+                // entering it drops that path's tail, once, so a channel
+                // switching back starts its histories over instead of
+                // replaying what they held. Only the lookahead ring has to
+                // empty once the feed stops.
+                if dsp.spatial_live {
+                    dsp.clear_spatial_history();
+                }
                 dsp.flush = if silent {
                     dsp.flush.saturating_sub(span as u32)
                 } else {
@@ -1109,6 +1125,7 @@ impl BinauralRenderer {
             // The channel was routed direct until now: what its lookahead
             // ring still holds comes out at the times it was due, oldest
             // first, and leaves the ring silent.
+            dsp.spatial_live = true;
             if dsp.direct_pending > 0 {
                 let n = dsp.direct_pending.min(span);
                 for s in 0..n {
@@ -1921,7 +1938,9 @@ mod tests {
     /// ring holds on schedule, and does not replay it when it comes back:
     /// direct with an impulse on the last sample, spatialized on silence,
     /// direct on silence. Before, the ring froze while spatialized and the
-    /// impulse came out again in the third block.
+    /// impulse came out again in the third block. And back: the spatialized
+    /// tail is dropped when the channel goes direct, not replayed when it
+    /// returns.
     #[test]
     fn leaving_direct_routing_drains_the_lookahead() {
         let n = 64;
@@ -1957,6 +1976,16 @@ mod tests {
         assert_eq!(second[at + 1], DIRECT_EAR_GAIN);
         let rest: f32 = second.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
         assert!(rest.abs() < 1e-6, "second: {rest}");
+        assert!(third.iter().all(|&v| v == 0.0), "replayed: {third:?}");
+
+        // The reverse: spatialized with an impulse on the last sample, direct
+        // on silence, spatialized on silence. The spatial tail is dropped at
+        // the switch, not frozen and replayed when the channel comes back.
+        let first = block(&impulse, false);
+        let second = block(&silence, true);
+        let third = block(&silence, false);
+        assert!(first.iter().all(|&v| v == 0.0), "first: {first:?}");
+        assert!(second.iter().all(|&v| v == 0.0), "second: {second:?}");
         assert!(third.iter().all(|&v| v == 0.0), "replayed: {third:?}");
     }
 
