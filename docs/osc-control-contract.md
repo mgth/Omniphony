@@ -854,8 +854,9 @@ strikes it through.
 Contract revision 11 removes `/omniphony/control/render_backend/restore`, which
 had been accepted and ignored since the backend override it reverted was
 removed. An engine now answers it like any address it does not know
-(`/omniphony/state/control_error … unknown_address`), and the render backend
-state no longer carries `restore_backend_available`.
+(`/omniphony/state/control_error … unknown_address`). The render backend
+state still carries `restore_backend_available`, always `false`, because
+Studios before this revision require the field.
 
 ## Address index
 

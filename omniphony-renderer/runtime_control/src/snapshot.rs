@@ -37,6 +37,11 @@ pub struct RenderBackendStateSnapshot {
     pub allowed_evaluation_modes: Vec<String>,
     pub frozen_room_ratio: bool,
     pub frozen_speakers: bool,
+    /// Deprecated, always `false`: the restore action it advertised was
+    /// removed (contract revision 11). Still serialised because Studios
+    /// built against an earlier revision require the field and drop the
+    /// whole renderer snapshot when it is missing.
+    pub restore_backend_available: bool,
     pub hybrid: HybridOptionsSnapshot,
 }
 
@@ -80,6 +85,7 @@ pub fn build_render_backend_state_snapshot(
         allowed_evaluation_modes: allowed_evaluation_modes(backend, capabilities),
         frozen_room_ratio: false,
         frozen_speakers: false,
+        restore_backend_available: false,
         hybrid: HybridOptionsSnapshot {
             external_backend: live.hybrid.external_backend_id.clone(),
             internal_backend: live.hybrid.internal_backend_id.clone(),
@@ -551,6 +557,38 @@ fn build_renderer_capabilities_json(has_audio: bool, has_input: bool) -> String 
         "contractRevision": crate::osc_contract::CONTRACT_REVISION
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod render_backend_snapshot_tests {
+    use super::{HybridOptionsSnapshot, RenderBackendStateSnapshot};
+
+    /// Older Studios deserialise `restore_backend_available` without a
+    /// default, so dropping it would make them discard the whole snapshot.
+    #[test]
+    fn keeps_the_deprecated_restore_flag_for_older_studios() {
+        let snapshot = RenderBackendStateSnapshot {
+            selection: String::new(),
+            effective: String::new(),
+            effective_label: String::new(),
+            available_backends: Vec::new(),
+            backend_param_values_by_id: Default::default(),
+            capabilities: Default::default(),
+            allowed_evaluation_modes: Vec::new(),
+            frozen_room_ratio: false,
+            frozen_speakers: false,
+            restore_backend_available: false,
+            hybrid: HybridOptionsSnapshot {
+                external_backend: String::new(),
+                internal_backend: String::new(),
+                curve: Vec::new(),
+                curve_smoothing: 0.0,
+                metric: String::new(),
+            },
+        };
+        let v = serde_json::to_value(&snapshot).expect("serialisable snapshot");
+        assert_eq!(v["restore_backend_available"], false);
+    }
 }
 
 #[cfg(test)]
