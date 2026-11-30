@@ -1881,7 +1881,7 @@ pub(crate) mod tests {
     /// applies none, and for the live room wherever the speaker stage does
     /// (#781). On the direct path it also sits on the unit sphere (Euclidean
     /// radius 1). That is not an equal distance cue: the binaural stage
-    /// measures cues with the cube norm (`cue_distance_norm`), so C reads 1
+    /// measures cues with the cube norm (`CueDistance::Cube`), so C reads 1
     /// and L about 0.87.
     #[test]
     fn angle_poses_render_at_their_angles_on_every_output() {

@@ -1175,6 +1175,11 @@ impl SpatialRenderer {
                         reverb: g.binaural.reverb.clone(),
                         air_absorption: g.binaural.air_absorption,
                         hrir_update_lattice: g.binaural.hrir_update_lattice,
+                        cue_distance: if g.binaural.reads_on_sphere() {
+                            crate::binaural::CueDistance::Sphere
+                        } else {
+                            crate::binaural::CueDistance::Cube
+                        },
                     },
                     g.binaural.ears,
                     g.binaural.reads_on_sphere(),
@@ -1184,8 +1189,8 @@ impl SpatialRenderer {
             // is, or on the listener's sphere (#773). The reading returns the
             // point in the heard direction whose radius is the position's
             // distance to the room's surface (the surface is the unit sphere,
-            // #892), and the stage's cues measure that radius, so nothing
-            // downstream knows the difference. A pose stated as an angle was
+            // #892), and the stage's cues measure that radius
+            // (`CueDistance::Sphere`). A pose stated as an angle was
             // stored as the reading's inverse (`OutputWarp::Sphere`) and comes
             // out on its angle.
             let heard_position = |position: [f64; 3]| -> [f64; 3] {

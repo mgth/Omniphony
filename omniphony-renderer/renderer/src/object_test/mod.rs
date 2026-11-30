@@ -899,6 +899,50 @@ mod tests {
         }
     }
 
+    /// Sphere reading on: the distance cues hear a listener-centred orbit at
+    /// its radius all the way round, as the Studio draws it. The heard point
+    /// was right, but the cues measured it with the cube norm, so a unit
+    /// orbit's reverb and absorption saw 0.71 at a 45° bearing (#892).
+    #[test]
+    fn a_sphere_orbit_reaches_the_distance_cues_at_its_radius() {
+        use crate::binaural::CueDistance;
+        for radius in [1.0f32, 1.3, 0.6] {
+            let rot = ObjectTestRotation {
+                axis: crate::live_params::RotationAxis::Z,
+                radius,
+                period_s: 2.0,
+            };
+            let mut src = ObjectTestSource::default();
+            let (mut lo, mut hi, mut cube_lo) = (f32::INFINITY, 0.0f32, f32::INFINITY);
+            for _ in 0..(2 * 48_000 / 256) {
+                let p = src
+                    .next_block_in(
+                        Some(test_at([0.0; 3], 0.5)),
+                        rot,
+                        OrbitFrame::Sphere,
+                        None,
+                        48_000,
+                        256,
+                    )
+                    .expect("running")
+                    .position;
+                let heard = omniphony_geometry::f32::sphere_reading(p).map(f64::from);
+                let d = CueDistance::Sphere.of(heard);
+                lo = lo.min(d);
+                hi = hi.max(d);
+                cube_lo = cube_lo.min(CueDistance::Cube.of(heard));
+            }
+            assert!(
+                (lo - radius).abs() < 1e-4 && (hi - radius).abs() < 1e-4,
+                "radius {radius}: cue distance between {lo} and {hi}"
+            );
+            assert!(
+                cube_lo < 0.75 * radius,
+                "the cube norm would have measured it at {cube_lo}"
+            );
+        }
+    }
+
     /// Sphere reading off, on the direct path: a radius past the room stays a
     /// circle. The room clamp made a radius-1.3 orbit a rounded square on the
     /// walls, between 1.0 and 1.3 from the centre (#892).

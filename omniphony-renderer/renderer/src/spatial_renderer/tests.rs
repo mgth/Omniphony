@@ -1370,11 +1370,12 @@ fn render_binaural_object(
 }
 
 /// With the sphere reading on (#773), the direct path hears an object where
-/// the reading puts it: the room's front-left corner sounds exactly like an
-/// object the cube reading has at −30° on the front wall, and no longer like
+/// the reading puts it: the room's front-left corner sounds exactly like the
+/// speaker the cube reading has at −30° on the front wall, and no longer like
 /// the cube's own corner at −45°. The distance cues are part of "exactly":
-/// reflections and reverb are on, and the reading keeps the distance to the
-/// room's surface.
+/// reflections and reverb are on, and the corner is on the room's surface
+/// like the wall speaker. They used to measure the read point with the cube
+/// norm, which put the corner at 0.87 of the wall speaker's distance (#892).
 #[test]
 fn binaural_sphere_reading_hears_a_room_corner_where_its_speaker_stands() {
     let with_cues = |sphere: bool| {
@@ -1382,21 +1383,38 @@ fn binaural_sphere_reading_hears_a_room_corner_where_its_speaker_stands() {
             binaural.sphere_coordinates = sphere;
             binaural.reflections.enabled = true;
             binaural.reverb.enabled = true;
-            binaural.unit_scale_m = 4.0;
+            binaural.air_absorption = true;
+            binaural.unit_scale_m = 8.0;
         }
     };
     let corner = [-1.0, 1.0, 0.0];
     let read = omniphony_geometry::f64::sphere_reading(corner);
-    let (azimuth, elevation, _) = omniphony_geometry::f64::to_spherical(read[0], read[1], read[2]);
+    let (azimuth, elevation, radius) =
+        omniphony_geometry::f64::to_spherical(read[0], read[1], read[2]);
     assert!((azimuth + 30.0).abs() < 1e-9 && elevation.abs() < 1e-9);
+    assert!(
+        (radius - 1.0).abs() < 1e-9,
+        "the corner is heard at {radius}"
+    );
+    let wall_speaker = [-(30.0f64.to_radians().tan()), 1.0, 0.0];
 
     let sphere = render_binaural_object(corner, with_cues(true));
-    let cube_at_the_angle = render_binaural_object(read, with_cues(false));
+    let cube_wall_speaker = render_binaural_object(wall_speaker, with_cues(false));
+    let cube_at_the_read_point = render_binaural_object(read, with_cues(false));
     let cube = render_binaural_object(corner, with_cues(false));
     assert!(sphere.iter().any(|x| x.abs() > 1e-6), "silent render");
-    assert_eq!(
-        sphere, cube_at_the_angle,
-        "the reading is the cube reading of the position it returns"
+    let gap = sphere
+        .iter()
+        .zip(&cube_wall_speaker)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        gap < 1e-5,
+        "the corner is not heard as the wall speaker at -30 deg: max sample gap {gap}"
+    );
+    assert_ne!(
+        sphere, cube_at_the_read_point,
+        "the cues measured the read point with the cube norm"
     );
     assert_ne!(sphere, cube, "the option changed nothing");
 }
