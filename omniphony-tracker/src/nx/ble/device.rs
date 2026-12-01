@@ -139,19 +139,22 @@ pub async fn first_adapter() -> Result<Adapter, NxError> {
 ///
 /// A tracker paired through a second adapter (a USB dongle beside the built-in
 /// controller) is only found by scanning that adapter, so the loop moves on to
-/// the next one after each scan that misses the tracker ([`Adapters::advance`]).
+/// the next one after each scan that misses the tracker or fails (a controller
+/// that is listed but radio-blocked) ([`Adapters::advance`]). Adapters are
+/// taken in the order of their name (`hci0`, `hci1`, …), so the rotation is
+/// stable whatever order the backend lists them in.
 pub struct Adapters {
     manager: Manager,
     current: Adapter,
-    index: usize,
+    /// The current adapter's name, to find its place in a fresh listing.
+    key: String,
 }
 
 impl Adapters {
     /// Open the session and start on its first adapter.
     pub async fn open() -> Result<Self, NxError> {
         let manager = Manager::new().await?;
-        let current = manager
-            .adapters()
+        let (key, current) = Self::listed(&manager)
             .await?
             .into_iter()
             .next()
@@ -159,16 +162,30 @@ impl Adapters {
         Ok(Self {
             manager,
             current,
-            index: 0,
+            key,
         })
+    }
+
+    /// The adapters there are now, by name; one whose name is unreadable
+    /// (going away) is left out.
+    async fn listed(manager: &Manager) -> Result<Vec<(String, Adapter)>, NxError> {
+        let mut listed = Vec::new();
+        for adapter in manager.adapters().await? {
+            if let Ok(key) = adapter.adapter_info().await {
+                listed.push((key, adapter));
+            }
+        }
+        listed.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(listed)
     }
 
     pub fn current(&self) -> &Adapter {
         &self.current
     }
 
-    /// Move to the next adapter there is now (wrapping round; the same one when
-    /// it is the only one). None at all is an error.
+    /// Move to the adapter after the current one, by name, among those there
+    /// are now (wrapping round; the same one when it is the only one). None at
+    /// all is an error.
     ///
     /// On macOS CoreBluetooth has a single adapter, and btleplug builds a new
     /// one (with its own CoreBluetooth thread, never stopped) on every
@@ -177,38 +194,44 @@ impl Adapters {
         if cfg!(target_os = "macos") {
             return Ok(());
         }
-        let adapters = self.manager.adapters().await?;
-        if adapters.is_empty() {
+        let mut listed = Self::listed(&self.manager).await?;
+        if listed.is_empty() {
             return Err(NxError::NoAdapter);
         }
-        let count = adapters.len();
-        self.index = (self.index + 1) % count;
-        self.current = adapters.into_iter().nth(self.index).expect("index < count");
+        let count = listed.len();
+        // The first one named after the current one; the first of all when
+        // the current one is the last (or gone).
+        let next = listed
+            .iter()
+            .position(|(key, _)| *key > self.key)
+            .unwrap_or(0);
+        let (key, adapter) = listed.swap_remove(next);
         if count > 1 {
-            info!(
-                adapter = self.index + 1,
-                of = count,
-                "trying the next Bluetooth adapter"
-            );
+            info!(from = %self.key, to = %key, "trying the next Bluetooth adapter");
         }
+        self.key = key;
+        self.current = adapter;
         Ok(())
     }
 
     /// If the current adapter is gone (unplugged, hci0 replaced by hci1),
-    /// start again from the first one there is now.
-    pub async fn replace_if_gone(&mut self) -> Result<(), NxError> {
-        if let Err(gone) = self.current.adapter_info().await {
-            warn!("the Bluetooth adapter is gone ({gone}): looking for another");
-            self.current = self
-                .manager
-                .adapters()
-                .await?
-                .into_iter()
-                .next()
-                .ok_or(NxError::NoAdapter)?;
-            self.index = 0;
+    /// start again from the first one there is now. Whether it was replaced.
+    pub async fn replace_if_gone(&mut self) -> Result<bool, NxError> {
+        if cfg!(target_os = "macos") {
+            return Ok(false);
         }
-        Ok(())
+        let Err(gone) = self.current.adapter_info().await else {
+            return Ok(false);
+        };
+        warn!("the Bluetooth adapter is gone ({gone}): looking for another");
+        let (key, adapter) = Self::listed(&self.manager)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(NxError::NoAdapter)?;
+        self.key = key;
+        self.current = adapter;
+        Ok(true)
     }
 }
 

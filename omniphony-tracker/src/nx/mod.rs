@@ -101,7 +101,11 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
             Err(e) => {
                 warn!("scan failed: {e} — retrying");
                 out.set_state(State::Scanning, Some(e.to_string()));
-                adapters.replace_if_gone().await?;
+                // A controller that is listed but cannot scan (radio-blocked)
+                // is skipped like one that missed the tracker.
+                if !adapters.replace_if_gone().await? {
+                    adapters.advance().await?;
+                }
                 pause(RETRY_DELAY, shutdown).await;
                 continue;
             }
