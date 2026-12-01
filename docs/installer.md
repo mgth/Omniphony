@@ -300,7 +300,11 @@ enabled, which the installer does not do.
   write access to the config directory; a service that cannot be moved off
   LocalSystem is removed. A per-machine upgrade moves a service it finds
   there whether or not `/SERVICE` is repeated, keeps its start type and its
-  command line, and reads the account back before starting it again; it
+  arguments, points it at the `orender.exe` it installs (the one Studio
+  registered may be an earlier release's, in a folder the installer does
+  not update, which would otherwise go on running with that release's
+  listeners), and reads the binary and the account back before starting it
+  again; it
   waits for a service it stopped to be running again, for as long as the
   service's own start hint allows (120 s for the renderer), and fails
   when it is not. `%LOCALAPPDATA%` is the service profile's, so the

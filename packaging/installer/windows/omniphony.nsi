@@ -21,8 +21,9 @@
 ;   /SERVICE          with /ALLUSERS: install the renderer as a Windows
 ;   /SERVICE=auto     service, started on demand, or at boot with =auto.
 ;                     A service that is already there (an upgrade) is kept
-;                     without the switch, with its start type, and moved
-;                     to its own account.
+;                     without the switch, with its start type and its
+;                     arguments, moved to its own account, and pointed at
+;                     this install's orender.exe.
 ;                     Not offered by the wizard: audio output from session 0
 ;                     is untested (docs/installer.md, step 6).
 ;   /D=<dir>          the install directory (last on the line, no quotes)
@@ -382,7 +383,11 @@ SectionEnd
 ; service" creates: same name, same command line. A service that is already
 ; there is put on its own account whatever the switches: an upgrade that
 ; names only /ALLUSERS must not start an earlier release's LocalSystem
-; service again, on the new binaries.
+; service again, on the new binaries. Nor an earlier release's binary: the
+; one Studio's "Install service" registered may sit in another folder this
+; installer does not update (an earlier Studio install, a per-user engine),
+; and kept as it was, it would go on running that release's renderer, its
+; listeners and its library loading included, on the new account.
 Section "-Renderer service"
   !insertmacro ServiceState $0
   ; $3: "1" when there is a service to put on its own account.
@@ -405,6 +410,53 @@ Section "-Renderer service"
     Pop $0
   ${EndIf}
   ${If} $3 == "1"
+  ${AndIf} $Service == ""
+  ${AndIf} $Machine == "1"
+    ; Kept without /SERVICE: the arguments it was given stay (the options
+    ; Studio added, a slower start hint), the executable becomes this
+    ; install's. Set through the service manager, whose record the registry
+    ; holds, and read back from there.
+    StrCpy $0 0
+    ReadRegStr $4 HKLM "SYSTEM\CurrentControlSet\Services\${SERVICE_NAME}" "ImagePath"
+    ; $5: what follows the executable, " render ..." or "". Quoted, it ends
+    ; at the second quote; unquoted (no space in its path, or a service
+    ; registered by hand), at the first ".exe".
+    StrCpy $6 $4 1
+    ClearErrors
+    ${If} $6 == '"'
+      ${WordFind} $4 '"' "E+2}" $5
+    ${Else}
+      ${WordFind} $4 ".exe" "E+1}" $5
+    ${EndIf}
+    ${If} ${Errors}
+      ; Not a command line this can take apart: Studio's own one instead.
+      DetailPrint "The renderer service's command line was not understood ($4): it gets the default one."
+      StrCpy $5 " ${RENDER_ARGS}"
+    ${EndIf}
+    StrCpy $6 '"$INSTDIR\studio\orender.exe"$5'
+    ${If} $4 != $6
+      DetailPrint "The renderer service ran $4; now $6."
+      ; SC_MANAGER_CONNECT, then SERVICE_CHANGE_CONFIG; SERVICE_NO_CHANGE
+      ; for the type, the start type and the error control.
+      StrCpy $0 "binary"
+      System::Call 'advapi32::OpenSCManagerW(p 0, p 0, i 0x0001) p .R0'
+      ${If} $R0 P<> 0
+        System::Call 'advapi32::OpenServiceW(p R0, w "${SERVICE_NAME}", i 0x0002) p .R1'
+        ${If} $R1 P<> 0
+          System::Call 'advapi32::ChangeServiceConfigW(p R1, i 0xffffffff, i 0xffffffff, i 0xffffffff, w r6, p 0, p 0, p 0, p 0, p 0, p 0) i .R2'
+          System::Call 'advapi32::CloseServiceHandle(p R1)'
+        ${EndIf}
+        System::Call 'advapi32::CloseServiceHandle(p R0)'
+      ${EndIf}
+      ReadRegStr $4 HKLM "SYSTEM\CurrentControlSet\Services\${SERVICE_NAME}" "ImagePath"
+      ${If} $4 == $6
+        StrCpy $0 0
+      ${Else}
+        DetailPrint "The renderer service still runs '$4'."
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  ${If} $3 == "1"
     ; Never LocalSystem. The service reads a config every account may edit,
     ; which names the native libraries it loads, and takes controls from any
     ; process on this machine: as LocalSystem, that was SYSTEM for any local
@@ -413,8 +465,13 @@ Section "-Renderer service"
     ; existing service (an upgrade, with or without /SERVICE) moves to it
     ; too, keeping its start type and its command line; one that cannot is
     ; removed rather than left on LocalSystem.
-    nsExec::ExecToLog 'sc.exe config ${SERVICE_NAME} obj= "${SERVICE_ACCOUNT}"'
-    Pop $0
+    ; $0 is "binary" when the executable above could not be replaced.
+    ${If} $0 == 0
+    ${OrIf} $Machine != "1"
+    ${OrIf} $Service != ""
+      nsExec::ExecToLog 'sc.exe config ${SERVICE_NAME} obj= "${SERVICE_ACCOUNT}"'
+      Pop $0
+    ${EndIf}
     ${If} $0 == 0
       nsExec::ExecToLog 'sc.exe privs ${SERVICE_NAME} ${SERVICE_PRIVILEGES}'
       Pop $0
@@ -432,7 +489,7 @@ Section "-Renderer service"
       ${If} $Machine == "1"
         nsExec::ExecToLog 'sc.exe delete ${SERVICE_NAME}'
         Pop $1
-        !insertmacro Fail "The renderer service could not be given its own account (sc.exe: $0), and was removed."
+        !insertmacro Fail "The renderer service could not be moved to this release's renderer on its own account ($0), and was removed."
       ${EndIf}
       ; A per-user run has no rights over a service: it stays as it was, and
       ; is not started from here.
