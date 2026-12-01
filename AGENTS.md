@@ -73,12 +73,16 @@ not follow it does not count, and the pull request waits.
      realtime path) are follow-ups: the review queue opens an issue for
      each, and the gate resolves their threads. A P2 on the realtime path
      still blocks there.
-   - When decisions (a maintainer's acceptance, verifications) settle every
-     blocking finding of a blocking review, the gate waits for a new review
-     of the same commit; the review queue runs it as the final, full review.
+   - When a blocking review has no blocking finding left open (decisions
+     settled them, or they no longer block under the current rules), the
+     gate waits for a new review of the same commit; the review queue runs
+     it as the final, full review, which confirms or blocks again. A
+     blocking review never passes without that new review.
    - After **three blocking reviews in a row**, the review queue stops
      re-reviewing that pull request and asks the maintainer to decide:
      accept the remaining risk (rule 6), split the pull request, or waive it.
+     Once the maintainer's decisions leave nothing blocking, the confirming
+     review runs despite that budget.
 
 5. If the head differs from your last reviewed commit only by merges of
    `main`, post nothing: the gate carries the review forward when the head's
