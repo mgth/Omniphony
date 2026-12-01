@@ -1064,9 +1064,14 @@ impl BinauralRenderer {
                 // entering it drops that path's tail, once, so a channel
                 // switching back starts its histories over instead of
                 // replaying what they held. Only the lookahead ring has to
-                // empty once the feed stops.
+                // empty once the feed stops — including what an earlier
+                // direct block left in it that the spatialized path has not
+                // played out yet: the drain counter restarts from that, not
+                // from zero, or a muted channel would skip the rest and
+                // replay it on unmute.
                 if dsp.spatial_live {
                     dsp.clear_spatial_history();
+                    dsp.flush = dsp.direct_pending as u32;
                 }
                 dsp.flush = if silent {
                     dsp.flush.saturating_sub(span as u32)
@@ -2015,6 +2020,54 @@ mod tests {
         assert!(first.iter().all(|&v| v == 0.0), "first: {first:?}");
         assert!(second.iter().all(|&v| v == 0.0), "second: {second:?}");
         assert!(third.iter().all(|&v| v == 0.0), "replayed: {third:?}");
+    }
+
+    /// A muted channel that switches back to direct routing before its
+    /// lookahead ring has drained still plays the rest out on schedule:
+    /// direct with an impulse on the last sample, one muted spatialized
+    /// sample, then muted direct, then direct at unity on silence. Before,
+    /// entering direct routing reset the drain counter, the muted channel
+    /// was skipped with the impulse still in the ring, and it came out on
+    /// unmute — 64 samples late.
+    #[test]
+    fn switching_back_mid_drain_keeps_the_direct_schedule() {
+        let n = 64;
+        let latency = itd_delay::LOOKAHEAD;
+        for spatial_len in 1..latency {
+            let mut r = BinauralRenderer::new(48_000);
+            let pos = [[0.0, 1.0, 0.0]];
+            let mut out = Vec::new();
+            let mut block = |input: &[f32], direct: bool, gain: f32| {
+                let mut o = vec![0.0f32; input.len() * 2];
+                r.render_frame(
+                    input,
+                    1,
+                    input.len(),
+                    &dry_params(),
+                    &pos,
+                    &[ChannelGain::flat(gain)],
+                    &[direct],
+                    None,
+                    &mut o,
+                );
+                out.extend_from_slice(&o);
+            };
+            let mut impulse = vec![0.0f32; n];
+            impulse[n - 1] = 1.0;
+            block(&impulse, true, 1.0);
+            block(&vec![0.0; spatial_len], false, 0.0);
+            block(&[0.0], true, 0.0);
+            block(&vec![0.0; n], true, 0.0);
+            block(&vec![0.0; n], true, 1.0);
+            let at = (n - 1 + latency) * 2;
+            assert_eq!(out[at], DIRECT_EAR_GAIN, "after {spatial_len} spatial");
+            assert_eq!(out[at + 1], DIRECT_EAR_GAIN, "after {spatial_len} spatial");
+            let rest: f32 = out.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
+            assert!(
+                rest.abs() < 1e-6,
+                "after {spatial_len} spatial: replayed {rest}"
+            );
+        }
     }
 
     /// A source outside the room must not get a reflection on top of its
