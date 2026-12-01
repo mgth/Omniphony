@@ -25,54 +25,93 @@ use std::path::Path;
 /// judged is the file that would be opened. An error when it cannot be
 /// resolved.
 pub fn untrusted_library_reason(path: &Path) -> io::Result<Option<String>> {
+    Ok(trusted_library(path)?.err())
+}
+
+/// [`untrusted_library_reason`], giving the path to load when the library
+/// may be: `Ok(Ok(path))`, or `Ok(Err(reason))`.
+///
+/// On Unix that path is the resolved one, and it is the one to open: every
+/// folder from the root down to the file has been found to be root's or
+/// this user's and closed to everybody else ([`untrusted_folder_reason`]),
+/// so no other account can put another file at any step of it between this
+/// check and the load. The path as given carries no such promise: a
+/// symbolic link in a folder somebody else may write can be pointed
+/// elsewhere in between.
+pub fn trusted_library(path: &Path) -> io::Result<Result<std::path::PathBuf, String>> {
     if is_network_path(path) {
-        return Ok(Some(NETWORK_REASON.into()));
+        return Ok(Err(NETWORK_REASON.into()));
     }
     let canonical = std::fs::canonicalize(path)?;
     if is_network_path(&canonical) {
-        return Ok(Some(NETWORK_REASON.into()));
+        return Ok(Err(NETWORK_REASON.into()));
     }
     let meta = std::fs::metadata(&canonical)?;
     if !meta.is_file() {
-        return Ok(Some("not a regular file".into()));
+        return Ok(Err("not a regular file".into()));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if let Some(reason) = foreign_owner(&meta) {
-            return Ok(Some(reason));
+            return Ok(Err(reason));
         }
         if meta.mode() & 0o002 != 0 {
-            return Ok(Some("writable by every user".into()));
+            return Ok(Err("writable by every user".into()));
         }
         if let Some(gid) = shared_group_write(&meta) {
-            return Ok(Some(format!(
+            return Ok(Err(format!(
                 "writable by group {gid}, which is not known to be its owner's alone \
                  (chmod g-w {})",
                 canonical.display()
             )));
         }
-        if let Some(dir) = canonical.parent() {
-            let dir_meta = std::fs::metadata(dir)?;
-            // The sticky bit keeps a file to its owner in a shared folder.
-            if dir_meta.mode() & 0o1000 == 0 {
-                if dir_meta.mode() & 0o002 != 0 {
-                    return Ok(Some(format!(
-                        "in {}, a folder every user may write",
-                        dir.display()
-                    )));
-                }
-                if let Some(gid) = shared_group_write(&dir_meta) {
-                    return Ok(Some(format!(
-                        "in {dir}, a folder group {gid} may write, which is not known to be \
-                         its owner's alone (chmod g-w {dir})",
-                        dir = dir.display()
-                    )));
-                }
+        // Every folder on the way, the file's own first: whoever may write
+        // one of them may put another file, or another folder, in its place.
+        for dir in canonical.ancestors().skip(1) {
+            if let Some(reason) = untrusted_folder_reason(dir, &std::fs::metadata(dir)?) {
+                return Ok(Err(reason));
             }
         }
+        Ok(Ok(canonical))
     }
-    Ok(None)
+    #[cfg(not(unix))]
+    {
+        // The path as given: a resolved Windows path is a verbatim one
+        // (`\\?\…`), which not every loader takes.
+        Ok(Ok(path.to_path_buf()))
+    }
+}
+
+/// Why what `dir` holds is not this user's to trust, from the folder's own
+/// `meta`: it belongs to another account (which can rename or replace
+/// anything in it, whatever its mode), or every user or a shared group
+/// ([`shared_group_write`]) may write it. The sticky bit excuses the write
+/// access, not the owner: in such a folder (`/tmp`) an entry is its owner's
+/// to rename or remove, and the entries on a library's path are checked to
+/// be root's or this user's in their own turn.
+#[cfg(unix)]
+fn untrusted_folder_reason(dir: &Path, meta: &std::fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(reason) = foreign_owner(meta) {
+        return Some(format!("under {}, a folder {reason}", dir.display()));
+    }
+    if meta.mode() & 0o1000 != 0 {
+        return None;
+    }
+    if meta.mode() & 0o002 != 0 {
+        return Some(format!(
+            "under {}, a folder every user may write",
+            dir.display()
+        ));
+    }
+    shared_group_write(meta).map(|gid| {
+        format!(
+            "under {dir}, a folder group {gid} may write, which is not known to be its \
+             owner's alone (chmod g-w {dir})",
+            dir = dir.display()
+        )
+    })
 }
 
 const NETWORK_REASON: &str =
@@ -111,8 +150,7 @@ pub fn shared_group_write(meta: &std::fs::Metadata) -> Option<u32> {
         // Every account must be in `/etc/passwd` for it to show who has the
         // group as primary: with a directory behind (LDAP, sssd, NIS) it
         // does not, and nothing then shows the group private.
-        let nsswitch = std::fs::read_to_string("/etc/nsswitch.conf").ok();
-        if !accounts_are_all_local(nsswitch.as_deref()) {
+        if !accounts_are_all_local(std::fs::read_to_string("/etc/nsswitch.conf")) {
             return false;
         }
         // Unreadable: nothing shows the group private either.
@@ -152,20 +190,24 @@ fn group_is_private(user: &str, gid: u32, group: &str, members: &[String], passw
 }
 
 /// Whether every account of this machine is listed in `/etc/passwd`, from
-/// the text of `/etc/nsswitch.conf` (`None` when there is no such file):
+/// the result of reading `/etc/nsswitch.conf`:
 /// its `passwd` line names nothing but local sources. `sss`, `ldap`, `nis`,
 /// `winbind`, `compat` or anything unknown is a directory whose accounts
 /// that file does not show, and the answer is then no. So is it when the
-/// line is missing, and without the file anywhere but on Linux (where the C
-/// library then reads the local files only): macOS keeps its accounts in a
-/// directory service of its own.
+/// line is missing, and when the file could not be read (no permission, not
+/// text): the sources are then unknown, which is not the same as local.
+/// Only a file that does not exist has an answer of its own: yes on Linux,
+/// where the C library then reads the local files only, and no elsewhere
+/// (macOS keeps its accounts in a directory service of its own).
 ///
 /// `systemd` is local too: its accounts (homed, dynamic users) each come
 /// with a group of their own.
 #[cfg(unix)]
-fn accounts_are_all_local(nsswitch: Option<&str>) -> bool {
-    let Some(text) = nsswitch else {
-        return cfg!(target_os = "linux");
+fn accounts_are_all_local(nsswitch: io::Result<String>) -> bool {
+    let text = match nsswitch {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return cfg!(target_os = "linux"),
+        Err(_) => return false,
     };
     let sources = text.lines().find_map(|line| {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -326,6 +368,66 @@ mod tests {
         );
     }
 
+    /// The whole path is judged, not the library's own folder alone: a
+    /// folder of another account, or one others may write, anywhere above
+    /// it, lets them put another file on the path after it was checked.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_others_control_anywhere_on_the_path_is_refused() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let top = std::env::temp_dir().join(format!("sys-trust-path-{}", std::process::id()));
+        let dir = top.join("a").join("b");
+        std::fs::create_dir_all(&dir).unwrap();
+        for folder in [&top, &top.join("a"), &dir] {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let lib = dir.join("x_bridge.so");
+        std::fs::write(&lib, b"x").unwrap();
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // The path to load is the resolved one.
+        assert_eq!(
+            trusted_library(&lib).unwrap(),
+            Ok(std::fs::canonicalize(&lib).unwrap())
+        );
+
+        // A writable ancestor, two levels up: refused, and named.
+        std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let reason = untrusted_library_reason(&lib).unwrap().expect("ancestor");
+        assert!(reason.contains("every user"), "{reason}");
+        assert!(reason.contains(&*top.to_string_lossy()), "{reason}");
+        // Sticky, as /tmp: what it holds is its owner's to replace.
+        std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(untrusted_library_reason(&lib).unwrap(), None);
+        std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // A folder of another account, mode 0755: its owner can still swap
+        // what it holds. Giving a folder away takes root; elsewhere the
+        // rule is checked on a folder that already is somebody else's.
+        let meta = std::fs::metadata(&dir).unwrap();
+        assert_eq!(untrusted_folder_reason(&dir, &meta), None);
+        if unsafe { libc::geteuid() } == 0 {
+            let c = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::chown(c.as_ptr(), 65534, 65534) }, 0);
+            let reason = untrusted_library_reason(&lib).unwrap().expect("foreign");
+            assert!(reason.contains("owned by another user"), "{reason}");
+        } else if let Some(foreign) = std::fs::read_dir("/home")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|home| {
+                std::fs::metadata(home).is_ok_and(|m| {
+                    m.is_dir() && m.uid() != 0 && m.uid() != unsafe { libc::geteuid() }
+                })
+            })
+        {
+            let meta = std::fs::metadata(&foreign).unwrap();
+            let reason = untrusted_folder_reason(&foreign, &meta).expect("foreign");
+            assert!(reason.contains("owned by another user"), "{reason}");
+        }
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
     /// A group is private to an account by its name, its listed members and
     /// the primary groups of the other accounts: never on being the
     /// account's primary group alone.
@@ -372,7 +474,7 @@ mod tests {
             "passwd: files [NOTFOUND=return] systemd # trailing\n",
             "passwd: files mymachines systemd\n",
         ] {
-            assert!(accounts_are_all_local(Some(local)), "{local}");
+            assert!(accounts_are_all_local(Ok(local.into())), "{local}");
         }
         for directory in [
             "passwd: files sss systemd\n",
@@ -383,9 +485,23 @@ mod tests {
             "group: files\n",
             "",
         ] {
-            assert!(!accounts_are_all_local(Some(directory)), "{directory:?}");
+            assert!(
+                !accounts_are_all_local(Ok(directory.into())),
+                "{directory:?}"
+            );
         }
-        assert_eq!(accounts_are_all_local(None), cfg!(target_os = "linux"));
+        // No such file: the C library's own default. Any other failure to
+        // read it leaves the sources unknown, and nothing is assumed.
+        let failed = |kind: io::ErrorKind| Err(io::Error::new(kind, "test"));
+        assert_eq!(
+            accounts_are_all_local(failed(io::ErrorKind::NotFound)),
+            cfg!(target_os = "linux")
+        );
+        assert!(!accounts_are_all_local(failed(
+            io::ErrorKind::PermissionDenied
+        )));
+        // What `read_to_string` returns for a file that is not UTF-8.
+        assert!(!accounts_are_all_local(failed(io::ErrorKind::InvalidData)));
     }
 
     /// Group write access counts as another account's, unless the group is
@@ -415,9 +531,8 @@ mod tests {
                 user_name(me)
                     .zip(group_entry(my_group))
                     .is_some_and(|(user, (group, members))| {
-                        let nsswitch = std::fs::read_to_string("/etc/nsswitch.conf").ok();
                         let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-                        accounts_are_all_local(nsswitch.as_deref())
+                        accounts_are_all_local(std::fs::read_to_string("/etc/nsswitch.conf"))
                             && group_is_private(&user, my_group, &group, &members, &passwd)
                     });
             assert_eq!(shared_group_write(&meta).is_none(), private);
