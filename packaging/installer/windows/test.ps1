@@ -150,6 +150,34 @@ if ($service.PathName -ne $expected) { Fail "service command line after an upgra
 $privs = (& sc.exe qprivs omniphony-renderer) -join "`n"
 if ($privs -match 'SeImpersonatePrivilege' -or $privs -notmatch 'SeChangeNotifyPrivilege') { Fail "service privileges after an upgrade without /SERVICE: $privs" }
 
+Write-Host '== an upgrade over a running LocalSystem service: it runs again, on its own account'
+# An earlier release in use: the upgrade stops the service, and must not
+# report success before it is running again.
+& sc.exe config omniphony-renderer obj= LocalSystem | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "could not put the service back on LocalSystem ($LASTEXITCODE)" }
+Start-Service omniphony-renderer
+if ((Get-Service omniphony-renderer).Status -ne 'Running') { Fail 'the stand-in service did not start' }
+if ((Setup $v2 @('/S', '/ALLUSERS')) -ne 0) { Fail 'per-machine upgrade over a running service' }
+$service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
+if ($service.StartName -ne $account) { Fail "service account after an upgrade over a running service: $($service.StartName)" }
+if ($service.State -ne 'Running') { Fail "the service the upgrade stopped is not running again: $($service.State)" }
+
+Write-Host '== a service that cannot start again fails the upgrade'
+# The service's own account cannot read a binary only administrators may:
+# the start is refused, and the installer must say so with its exit code.
+$denied = Join-Path $env:ProgramData 'omniphony-test-denied'
+New-Item -ItemType Directory -Force $denied | Out-Null
+Copy-Item "$machine\studio\orender.exe" "$denied\orender.exe"
+& icacls.exe $denied /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+Stop-Service omniphony-renderer
+& sc.exe config omniphony-renderer obj= LocalSystem binPath= "`"$denied\orender.exe`" $renderArgs" | Out-Null
+Start-Service omniphony-renderer
+$code = Setup $v2 @('/S', '/ALLUSERS')
+if ($code -eq 0) { Fail 'the upgrade reported success with its service left stopped' }
+if ((Get-Service omniphony-renderer).Status -eq 'Running') { Fail 'the service runs from a binary its account cannot read' }
+& sc.exe config omniphony-renderer binPath= $expected | Out-Null
+Remove-Item -Recurse -Force $denied
+
 Write-Host '== per machine: uninstall'
 Uninstall $machine
 HasNot $machine
