@@ -16,9 +16,14 @@
 //!
 //! Threads, none of them on the audio path and none of them real-time:
 //!
-//! - the supervisor (`head-tracker`), asleep on a condition variable except
-//!   when an engine changes what it wants, a retry falls due or the helper
-//!   exits; started only when a helper is first wanted;
+//! - the supervisor (`head-tracker`), parked except when an engine changes
+//!   what it wants, a retry falls due or the helper exits; started when an
+//!   engine attaches ([`Supervisor::attach_engine`]) or a helper is first
+//!   requested, never from the audio path. It is woken with
+//!   [`std::thread::Thread::unpark`], which takes no lock and allocates
+//!   nothing, so an engine's render thread can wake it ([`Notifier`]);
+//!   everything a change costs — re-reading the options, building the
+//!   [`HelperSpec`], locking, spawning — happens on this thread;
 //! - a stdout reader per helper (`head-tracker-read`), blocked on the pipe
 //!   between lines, which feeds poses to the active engine's live params;
 //! - a stderr reader per helper (`head-tracker-log`), which logs what the
@@ -33,14 +38,19 @@
 //! engine before dropping the previous one): the last one attached is the
 //! active one, whose spec runs and which gets the poses and the status.
 //! With [`SupervisorConfig::linger`], a helper outlives the last engine by
-//! that long, so the next one takes it over without a reconnection.
+//! that long, so the next one takes it over without a reconnection. An
+//! engine that yields the tracker to another process
+//! ([`Supervisor::release`], a renderer entering standby for a player) gets
+//! no linger: its helper is stopped at once, so the other process's helper
+//! can open the device or port.
 
 use super::protocol::{self, HelperLine};
 use renderer::binaural::{HeadTrackerStatus, HeadTracking, HeadTrackingSource, HelperState};
 use renderer::live_params::RendererControl;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Publishes the live head pose to the OSC clients (`/state/head_pose`),
@@ -75,7 +85,7 @@ impl HelperSpec {
             && self.helper_path == tracking.helper_path
     }
 
-    fn port_for(tracking: &HeadTracking) -> u16 {
+    pub(super) fn port_for(tracking: &HeadTracking) -> u16 {
         if tracking.source == HeadTrackingSource::Sony {
             tracking.sony_port
         } else {
@@ -130,10 +140,38 @@ struct Sink {
     control: Arc<RendererControl>,
     spec: Option<HelperSpec>,
     publisher: Option<PosePublisher>,
+    /// Bumped by the engine's render thread when its head-tracking options
+    /// moved ([`Notifier`]); while it differs from `seen`, the supervisor
+    /// thread re-derives `spec` from the engine's live params.
+    notified: Arc<AtomicU64>,
+    seen: u64,
+    /// The engine yielded the tracker ([`Supervisor::release`]): it wants
+    /// no helper, whatever its options say, until
+    /// [`Supervisor::reacquire`].
+    released: bool,
+}
+
+impl Sink {
+    fn new(
+        id: u64,
+        control: Arc<RendererControl>,
+        spec: Option<HelperSpec>,
+        publisher: Option<PosePublisher>,
+    ) -> Self {
+        Self {
+            id,
+            control,
+            spec,
+            publisher,
+            notified: Arc::new(AtomicU64::new(0)),
+            seen: 0,
+            released: false,
+        }
+    }
 }
 
 #[derive(Default)]
-struct State {
+pub(super) struct State {
     /// Attached engines; the last one is active.
     sinks: Vec<Sink>,
     next_id: u64,
@@ -156,16 +194,51 @@ struct State {
     pid: Option<u32>,
     /// Pose lines read from the current helpers, ingested or not.
     poses_read: u64,
+    /// A helper process is being started or runs: set by the supervisor
+    /// thread before it starts one, cleared once it failed to start or was
+    /// reaped. What [`Supervisor::release`] waits on.
+    helper_up: bool,
+    /// The last error the current helper reported (an `error` status line
+    /// with a message), kept for the status published when it exits: its
+    /// own diagnosis beats a bare exit code.
+    helper_error: Option<String>,
 }
 
 struct Shared {
     state: Mutex<State>,
-    wake: Condvar,
+    /// The supervisor thread, once it runs (it registers itself first).
+    worker: OnceLock<std::thread::Thread>,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wake the supervisor thread: no lock, no allocation. A wake before
+    /// the thread registered is not lost: its first pass reads everything.
+    fn wake(&self) {
+        if let Some(worker) = self.worker.get() {
+            worker.unpark();
+        }
+    }
+}
+
+/// Lets an engine's render thread tell the supervisor its head-tracking
+/// options changed, without blocking or allocating: one atomic increment
+/// and an [`unpark`](std::thread::Thread::unpark). The supervisor thread
+/// then re-reads that engine's live params and does the rest.
+#[derive(Clone)]
+pub struct Notifier {
+    notified: Arc<AtomicU64>,
+    shared: Arc<Shared>,
+}
+
+impl Notifier {
+    /// Have the supervisor follow the engine's current options.
+    pub fn notify(&self) {
+        self.notified.fetch_add(1, Ordering::Release);
+        self.shared.wake();
     }
 }
 
@@ -248,6 +321,43 @@ fn status_for(state: &State, spec: Option<&HelperSpec>) -> HeadTrackerStatus {
     }
 }
 
+/// Record that engine `id` wants `spec` (`None`: no helper). If it is the
+/// active engine and that is another helper, the running one's status is
+/// no longer its own: it shows what it inherits for `spec` at once.
+fn set_request_locked(state: &mut State, id: u64, spec: Option<HelperSpec>) {
+    if let Some(sink) = state.sinks.last().filter(|s| s.id == id && s.spec != spec) {
+        sink.control
+            .set_head_tracker_status(status_for(state, spec.as_ref()));
+    }
+    if let Some(sink) = state.sinks.iter_mut().find(|s| s.id == id) {
+        sink.spec = spec;
+    }
+}
+
+/// Follow the engines whose render thread noticed an option change
+/// ([`Notifier`]): their spec is re-derived from their live params here, on
+/// the supervisor thread, never on the audio path. The live params' read is
+/// a lock-free load, safe under the supervisor's lock.
+fn refresh_requests(state: &mut State) {
+    for i in 0..state.sinks.len() {
+        let sink = &mut state.sinks[i];
+        let notified = sink.notified.load(Ordering::Acquire);
+        if notified == sink.seen {
+            continue;
+        }
+        sink.seen = notified;
+        let spec = if sink.released {
+            None
+        } else {
+            super::wanted_spec(&sink.control.live.read())
+        };
+        if sink.spec != spec {
+            let id = sink.id;
+            set_request_locked(state, id, spec);
+        }
+    }
+}
+
 /// See the module docs.
 pub struct Supervisor {
     shared: Arc<Shared>,
@@ -261,7 +371,7 @@ impl Supervisor {
         Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(State::default()),
-                wake: Condvar::new(),
+                worker: OnceLock::new(),
             }),
             config,
             thread: Mutex::new(None),
@@ -270,14 +380,47 @@ impl Supervisor {
 
     /// Attach an engine wanting `spec`; it becomes the active one. Returns
     /// its id. The spec comes with the attach so that a helper lingering
-    /// from the previous engine is never stopped in between.
+    /// from the previous engine is never stopped in between. The engine's
+    /// later wishes come through [`request`](Self::request).
     pub fn attach(
         &self,
         control: Arc<RendererControl>,
         publisher: Option<PosePublisher>,
         spec: Option<HelperSpec>,
     ) -> u64 {
-        let (id, start_thread) = {
+        self.attach_sink(control, publisher, spec, false).0
+    }
+
+    /// Attach an engine whose wishes its own live params tell (what
+    /// [`super::wanted_spec`] makes of them, now and at each
+    /// [`Notifier::notify`]); it becomes the active one. Called from the
+    /// control side (engine construction): it locks, allocates and starts
+    /// the supervisor thread if need be, so that the notifier it returns —
+    /// what the render thread uses — never has to.
+    pub fn attach_engine(
+        &self,
+        control: Arc<RendererControl>,
+        publisher: Option<PosePublisher>,
+    ) -> (u64, Notifier) {
+        let spec = super::wanted_spec(&control.live.read());
+        let (id, notified) = self.attach_sink(control, publisher, spec, true);
+        (
+            id,
+            Notifier {
+                notified,
+                shared: Arc::clone(&self.shared),
+            },
+        )
+    }
+
+    fn attach_sink(
+        &self,
+        control: Arc<RendererControl>,
+        publisher: Option<PosePublisher>,
+        spec: Option<HelperSpec>,
+        always_start_thread: bool,
+    ) -> (u64, Arc<AtomicU64>) {
+        let (id, notified, start_thread) = {
             let mut state = self.shared.lock();
             state.next_id += 1;
             let id = state.next_id;
@@ -288,20 +431,17 @@ impl Supervisor {
                     .set_head_tracker_status(HeadTrackerStatus::default());
             }
             control.set_head_tracker_status(status_for(&state, spec.as_ref()));
-            let wanted = spec.is_some();
-            state.sinks.push(Sink {
-                id,
-                control,
-                spec,
-                publisher,
-            });
-            self.shared.wake.notify_all();
-            (id, Self::claim_thread(&mut state, wanted))
+            let wanted = always_start_thread || spec.is_some();
+            let sink = Sink::new(id, control, spec, publisher);
+            let notified = Arc::clone(&sink.notified);
+            state.sinks.push(sink);
+            self.shared.wake();
+            (id, notified, Self::claim_thread(&mut state, wanted))
         };
         if start_thread {
             self.start_thread();
         }
-        id
+        (id, notified)
     }
 
     /// The helper engine `id` wants (`None`: none).
@@ -309,16 +449,65 @@ impl Supervisor {
         let start_thread = {
             let mut state = self.shared.lock();
             let wanted = spec.is_some();
-            // The active engine asks for another helper, or none: the
-            // running one's status is no longer its own.
-            if let Some(sink) = state.sinks.last().filter(|s| s.id == id && s.spec != spec) {
-                sink.control
-                    .set_head_tracker_status(status_for(&state, spec.as_ref()));
+            set_request_locked(&mut state, id, spec);
+            self.shared.wake();
+            Self::claim_thread(&mut state, wanted)
+        };
+        if start_thread {
+            self.start_thread();
+        }
+    }
+
+    /// Engine `id` yields the tracker to another process (a renderer
+    /// entering standby for a player): it wants no helper until
+    /// [`reacquire`](Self::reacquire), whatever its options say, and the
+    /// helper is stopped at once — no linger — unless a later engine of
+    /// this process wants it. Waits, bounded, until that helper is gone, so
+    /// the device or port is free when this returns. Control side only.
+    pub fn release(&self, id: u64) {
+        {
+            let mut state = self.shared.lock();
+            let Some(sink) = state.sinks.iter_mut().find(|s| s.id == id) else {
+                return;
+            };
+            sink.released = true;
+            set_request_locked(&mut state, id, None);
+            self.shared.wake();
+        }
+        // A grace period, the kill and the reap, with room to spare.
+        let deadline = Instant::now() + self.config.stop_grace + Duration::from_secs(2);
+        loop {
+            {
+                let state = self.shared.lock();
+                let other_wants_it = state.sinks.last().is_some_and(|s| s.spec.is_some());
+                if !state.helper_up || other_wants_it {
+                    return;
+                }
             }
-            if let Some(sink) = state.sinks.iter_mut().find(|s| s.id == id) {
-                sink.spec = spec;
+            if Instant::now() >= deadline {
+                log::warn!("head tracker: the helper did not stop in time on release");
+                return;
             }
-            self.shared.wake.notify_all();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Engine `id` takes the tracker back after [`release`](Self::release):
+    /// it wants the helper its live params call for again. Control side.
+    pub fn reacquire(&self, id: u64) {
+        let start_thread = {
+            let mut state = self.shared.lock();
+            let Some(sink) = state.sinks.iter_mut().find(|s| s.id == id) else {
+                return;
+            };
+            if !sink.released {
+                return;
+            }
+            sink.released = false;
+            let spec = super::wanted_spec(&sink.control.live.read());
+            let wanted = spec.is_some();
+            set_request_locked(&mut state, id, spec);
+            self.shared.wake();
             Self::claim_thread(&mut state, wanted)
         };
         if start_thread {
@@ -354,7 +543,7 @@ impl Supervisor {
                 .control
                 .set_head_tracker_status(status_for(&state, active.spec.as_ref()));
         }
-        self.shared.wake.notify_all();
+        self.shared.wake();
     }
 
     /// Stop the helper (stdin closed, then killed after the grace period,
@@ -363,7 +552,7 @@ impl Supervisor {
         {
             let mut state = self.shared.lock();
             state.shutdown = true;
-            self.shared.wake.notify_all();
+            self.shared.wake();
         }
         let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(handle) = handle {
@@ -395,13 +584,24 @@ impl Supervisor {
         self.shared.lock().status.clone()
     }
 
+    /// The supervisor's state, held: tests use it to show a path takes no
+    /// lock (it would block while this is held).
+    #[cfg(test)]
+    pub(super) fn lock_for_test(&self) -> MutexGuard<'_, State> {
+        self.shared.lock()
+    }
+
     fn start_thread(&self) {
         let shared = Arc::clone(&self.shared);
         let config = self.config.clone();
         match std::thread::Builder::new()
             .name("head-tracker".into())
-            .spawn(move || run(shared, config))
-        {
+            .spawn(move || {
+                // Registered before the first pass, which reads everything:
+                // no wake is lost in between.
+                let _ = shared.worker.set(std::thread::current());
+                run(shared, config)
+            }) {
             Ok(handle) => {
                 *self.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
             }
@@ -458,10 +658,15 @@ fn run(shared: Arc<Shared>, config: SupervisorConfig) {
             return;
         }
 
+        refresh_requests(&mut state);
+
         // The helper exited (or closed its stdout) by itself.
         if state.child_gone && running.is_some() {
             state.child_gone = false;
             state.generation += 1;
+            // Its reader is done (it reported the EOF): what the helper last
+            // said was wrong is all in.
+            let reported = state.helper_error.take();
             drop(state);
             let helper = running.take().expect("checked above");
             let ran = helper.started.elapsed();
@@ -470,17 +675,16 @@ fn run(shared: Arc<Shared>, config: SupervisorConfig) {
             if ran >= config.healthy_run {
                 backoff = config.backoff_min;
             }
+            let retry = format!("restarting in {} s", backoff.as_secs_f32().ceil());
+            let message = match reported {
+                Some(reported) => format!("{reported}; {retry}"),
+                None => format!("the tracker helper exited ({exit}); {retry}"),
+            };
             let mut state = shared.lock();
             publish_for_locked(
                 &mut state,
                 &spec,
-                HeadTrackerStatus::engine(
-                    HelperState::Error,
-                    Some(format!(
-                        "the tracker helper exited ({exit}); restarting in {} s",
-                        backoff.as_secs_f32().ceil()
-                    )),
-                ),
+                HeadTrackerStatus::engine(HelperState::Error, Some(message)),
             );
             failed = Some(spec);
             retry_at = Some(Instant::now() + backoff);
@@ -531,6 +735,8 @@ fn run(shared: Arc<Shared>, config: SupervisorConfig) {
                 if retry_at.is_none_or(|at| now >= at) {
                     state.generation += 1;
                     state.child_gone = false;
+                    state.helper_up = true;
+                    state.helper_error = None;
                     let generation = state.generation;
                     drop(state);
                     match start(&shared, spec, generation) {
@@ -541,6 +747,7 @@ fn run(shared: Arc<Shared>, config: SupervisorConfig) {
                         }
                         Err(status) => {
                             let mut state = shared.lock();
+                            state.helper_up = false;
                             publish_for_locked(&mut state, spec, status);
                             failed = Some(spec.clone());
                             retry_at = Some(Instant::now() + backoff);
@@ -563,14 +770,16 @@ fn run(shared: Arc<Shared>, config: SupervisorConfig) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        // Parked with the lock released: a wake ([`Shared::wake`]) between
+        // the release and the park leaves the park token set, so the park
+        // returns at once and the next pass sees the change. Spurious
+        // returns only cost a pass.
+        drop(state);
         match deadline {
             Some(deadline) => {
-                let wait = deadline.saturating_duration_since(Instant::now());
-                drop(shared.wake.wait_timeout(state, wait));
+                std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
             }
-            None => {
-                drop(shared.wake.wait(state));
-            }
+            None => std::thread::park(),
         }
     }
 }
@@ -581,8 +790,13 @@ fn start(
     spec: &HelperSpec,
     generation: u64,
 ) -> Result<Running, HeadTrackerStatus> {
-    let path = super::resolve::resolve(spec.helper_path.as_deref())
-        .map_err(|message| HeadTrackerStatus::engine(HelperState::Missing, Some(message)))?;
+    let super::resolve::Resolved { path, note } =
+        super::resolve::resolve(spec.helper_path.as_deref())
+            .map_err(|message| HeadTrackerStatus::engine(HelperState::Missing, Some(message)))?;
+    if let Some(note) = &note {
+        log::warn!("head tracker: {note}");
+    }
+    // An absolute path (see `resolve`): exactly the file found is started.
     let mut command = Command::new(&path);
     command
         .args(spec.args())
@@ -614,7 +828,7 @@ fn start(
         publish_for_locked(
             &mut state,
             spec,
-            HeadTrackerStatus::engine(HelperState::Starting, None),
+            HeadTrackerStatus::engine(HelperState::Starting, note),
         );
     }
     let reader = {
@@ -667,6 +881,7 @@ fn stop(shared: &Arc<Shared>, mut helper: Running, config: &SupervisorConfig) ->
         let mut state = shared.lock();
         state.reaped += 1;
         state.pid = None;
+        state.helper_up = false;
     }
     let exit = match status {
         Some(status) => status.to_string(),
@@ -806,6 +1021,14 @@ fn read_stdout(shared: Arc<Shared>, generation: u64, spec: HelperSpec, stdout: i
                 if state.generation != generation {
                     return;
                 }
+                // Kept whoever is listening: if the helper now exits, this
+                // is the why the restart status carries. A later status
+                // other than an error means it recovered from that one.
+                state.helper_error = if status.state == HelperState::Error {
+                    status.message.clone()
+                } else {
+                    None
+                };
                 publish_for_locked_shown(&mut state, &spec, status, shown);
             }
             HelperLine::Other => {}
@@ -814,7 +1037,7 @@ fn read_stdout(shared: Arc<Shared>, generation: u64, spec: HelperSpec, stdout: i
     let mut state = shared.lock();
     if state.generation == generation {
         state.child_gone = true;
-        shared.wake.notify_all();
+        shared.wake();
     }
 }
 

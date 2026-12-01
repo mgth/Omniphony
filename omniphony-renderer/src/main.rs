@@ -73,6 +73,14 @@ fn run_as_service() -> anyhow::Result<()> {
     use cli::command::Commands;
     use cli::decode::cmd_render;
 
+    // The service may run as LocalSystem while ordinary users reach its
+    // loopback control port and its shared configuration: never let them
+    // choose the executable it starts. Only the tracker helper installed
+    // next to this binary (under Program Files) is run; `helper_path`,
+    // `PATH` and the per-user directories are ignored. Decided at each
+    // helper start, so it covers the live options and the saved config.
+    orender_engine::head_tracker::resolve::restrict_to_install_dir();
+
     let parsed = ParsedCli::parse_from(normalize_cli_args(std::env::args_os()))?;
     let render_sources = parsed.render_sources();
     match parsed.cli.command {

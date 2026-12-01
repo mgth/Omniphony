@@ -232,17 +232,31 @@ are, for when you go back to `osc`.
   `~/Library/Application Support/omniphony/lib`,
   `%LOCALAPPDATA%\omniphony\lib`) — then every directory of `PATH`. A helper
   that is not found is reported, not fatal: audio plays untracked, and the
-  search is retried every few seconds. `helper_path` chooses the executable
-  the engine starts, so only the config file, the command line and a client
-  on the engine's own machine may set it: a control write from another
-  machine is refused (`not_allowed`). `source` and `sony_port` stay open to
-  a remote Studio.
+  search is retried every few seconds. The file found is started by its
+  absolute path. `helper_path` chooses the executable the engine starts, so
+  only the config file, the command line and a client on the engine's own
+  machine may set it: a control write from another machine is refused
+  (`not_allowed`). `source` and `sony_port` stay open to a remote Studio.
+- **Windows service**: `orender` running as a service may hold more
+  privileges than the users who can reach its control port or edit its
+  shared configuration, so it only ever starts the helper installed next to
+  its own executable (`omniphony-tracker.exe` in the install's `studio`
+  folder). `helper_path`, `$ORENDER_LIBRARY`, the per-user engine directory
+  and `PATH` are not searched; a `helper_path` that is set is ignored, and
+  the helper status and the log say so.
+- **Standby**: a renderer that stands by for a player (`--osc-yield`) stops
+  its helper as it releases the OSC port, without waiting, so the player's
+  own helper can take the tracker (the Sony port, the Nx connection); it
+  starts it again when it resumes. A player changing tracks keeps the
+  helper running across the change (5 s handoff).
 - **Status**: the state snapshot's `binaural.tracking.helper` says what the
   helper is doing — `off`, `missing` (with where it was looked for),
   `starting`, `scanning`, `connecting`, `waiting`, `receiving`, `stale` or
   `error` — with the device name, battery level and a message when known.
   A helper that exits is restarted after 2 s, then up to 15 s apart while it
-  keeps failing. Changing `source`, `sony_port` or `helper_path` restarts it.
+  keeps failing; meanwhile the message is the helper's own last error (a
+  port already in use, say) with the retry delay, or its exit status when it
+  gave none. Changing `source`, `sony_port` or `helper_path` restarts it.
 
 ### OSC
 

@@ -526,20 +526,26 @@ impl Engine {
     }
 
     /// Release the OSC port and stop listening: the standby of a host that
-    /// yields the port to a player's embedded engine (`--osc-yield`). A no-op
-    /// without an OSC server.
+    /// yields the port to a player's embedded engine (`--osc-yield`). The
+    /// head tracker is yielded too: this engine withdraws its helper request
+    /// and the helper is stopped before this returns (no handoff linger), so
+    /// the player's own helper can take the device or port. The OSC part is
+    /// a no-op without an OSC server.
     pub fn osc_enter_standby(&mut self) {
         if let Some(osc) = self.osc.as_mut() {
             osc.enter_standby();
         }
+        self.head_tracker.standby();
     }
 
     /// Take the OSC port back after a standby. Whether the server listens
     /// again: `false` when the port is still held, and the host should stand
-    /// by again rather than run without a listener. `true` without an OSC
-    /// server, which has nothing to take back.
+    /// by again rather than run without a listener (the head tracker then
+    /// stays yielded). `true` without an OSC server, which has nothing to
+    /// take back. On `true` the head-tracker helper the options call for is
+    /// requested again.
     pub fn osc_resume(&mut self) -> bool {
-        match self.osc.as_mut() {
+        let listening = match self.osc.as_mut() {
             Some(osc) => {
                 if let Err(e) = osc.resume() {
                     log::error!("standby resume: failed to re-bind the OSC port: {e}");
@@ -547,7 +553,11 @@ impl Engine {
                 osc.is_listening()
             }
             None => true,
+        };
+        if listening {
+            self.head_tracker.resume();
         }
+        listening
     }
 
     /// The output stage's latency and resampling figures, carried by every
@@ -1563,8 +1573,9 @@ impl Engine {
         let channel_count = frame.channel_count as usize;
         let sample_count = frame.sample_count as usize;
         let sample_pos_at_start = self.decoded_samples;
-        // Start, restart or stop the head-tracker helper as the live options
-        // say (one lock-free load when nothing changed).
+        // Have the supervisor start, restart or stop the head-tracker helper
+        // as the live options say: a lock-free load and a comparison, plus
+        // an atomic bump and an unpark on a change; no lock or allocation.
         self.head_tracker.sync();
 
         // A mid-stream format change (the initial TrueHD layout settling, or a

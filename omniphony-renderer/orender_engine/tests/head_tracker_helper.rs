@@ -14,15 +14,70 @@
 //! - `--source sony --sony-port 1`: reports an error and exits at once.
 //! - `--source sony --sony-port 2`: reports `waiting` and ignores its
 //!   stdin's EOF, so only a kill stops it.
+//! - `--source sony --sony-port 3`: exits at once, saying nothing.
+//!
+//! The binary also counts the heap allocations of chosen calls on the
+//! calling thread (a counting global allocator), to show the render
+//! thread's `EngineLink::sync` makes none.
 
 use orender_engine::head_tracker::{EngineLink, HelperSpec, Supervisor, SupervisorConfig};
 use renderer::binaural::{
     HeadPose, HeadTrackerStatus, HeadTrackingFormat, HeadTrackingSource, HelperState,
 };
 use renderer::live_params::{OutputMode, RendererControl};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+// ── Allocation counting ─────────────────────────────────────────────────────
+
+struct CountingAlloc;
+
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static COUNTED: Cell<u64> = const { Cell::new(0) };
+}
+
+fn note_heap_call() {
+    let _ = COUNTING.try_with(|on| {
+        if on.get() {
+            let _ = COUNTED.try_with(|n| n.set(n.get() + 1));
+        }
+    });
+}
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        note_heap_call();
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        note_heap_call();
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        note_heap_call();
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        note_heap_call();
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAlloc = CountingAlloc;
+
+/// Allocations, reallocations and frees `f` makes on this thread.
+fn heap_calls(f: impl FnOnce()) -> u64 {
+    COUNTED.with(|n| n.set(0));
+    COUNTING.with(|on| on.set(true));
+    f();
+    COUNTING.with(|on| on.set(false));
+    COUNTED.with(|n| n.get())
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -56,6 +111,7 @@ fn fake_helper(args: &[String]) {
             say(r#"S {"state":"error","message":"crash"}"#);
             std::process::exit(3);
         }
+        ("sony", 3) => std::process::exit(4),
         ("sony", 2) => {
             say(r#"S {"state":"waiting","message":"deaf to EOF"}"#);
             loop {
@@ -117,6 +173,18 @@ fn run_tests(args: &[String]) {
         (
             "an_exiting_helper_is_restarted",
             an_exiting_helper_is_restarted,
+        ),
+        (
+            "a_silent_exit_reports_the_exit_status",
+            a_silent_exit_reports_the_exit_status,
+        ),
+        (
+            "sync_neither_allocates_nor_blocks",
+            sync_neither_allocates_nor_blocks,
+        ),
+        (
+            "standby_releases_the_tracker_at_once_and_resume_takes_it_back",
+            standby_releases_the_tracker_at_once_and_resume_takes_it_back,
         ),
         (
             "the_next_engine_takes_over_a_lingering_helper",
@@ -446,10 +514,137 @@ fn an_exiting_helper_is_restarted() {
         "not restarted: {:?}",
         supervisor.helper_counts()
     );
-    assert!(wait_until(WAIT, || state_of(&control) == HelperState::Error));
+    // The helper's own diagnosis survives its exit, with the retry delay.
+    assert!(
+        wait_until(WAIT, || {
+            state_of(&control) == HelperState::Error
+                && control
+                    .head_tracker_status()
+                    .message
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with("crash; restarting in "))
+        }),
+        "{:?}",
+        control.head_tracker_status()
+    );
     supervisor.shutdown();
     let (spawned, reaped_count) = supervisor.helper_counts();
     assert_eq!(spawned, reaped_count, "every restarted helper is reaped");
+}
+
+/// A helper that exits with no explanation: the exit status is reported.
+fn a_silent_exit_reports_the_exit_status() {
+    let control = tracked_control(HeadTrackingSource::Sony, 3);
+    let supervisor = Supervisor::new(quick_config());
+    let _id = supervisor.attach(Arc::clone(&control), None, spec_of(&control));
+    assert!(
+        wait_until(WAIT, || {
+            control
+                .head_tracker_status()
+                .message
+                .as_deref()
+                .is_some_and(|m| {
+                    m.starts_with("the tracker helper exited (") && m.contains("restarting in ")
+                })
+        }),
+        "{:?}",
+        control.head_tracker_status()
+    );
+    supervisor.shutdown();
+}
+
+/// The render thread's per-frame `sync` makes no heap call — steady, or on
+/// the frame a helper is turned on, re-ported, switched or turned off —
+/// and so neither starts a thread nor builds a request; the supervisor
+/// thread follows all the same. (That it takes no lock is shown by the
+/// engine's unit test `sync_takes_no_supervisor_lock`.)
+fn sync_neither_allocates_nor_blocks() {
+    let control = tracked_control(HeadTrackingSource::Osc, 4250);
+    let supervisor: &'static Supervisor = Box::leak(Box::new(Supervisor::new(quick_config())));
+    let mut link = EngineLink::new(supervisor, Arc::clone(&control));
+    // First use of the live params on this thread (its lock-free read
+    // registers the thread once).
+    link.sync();
+    assert!(
+        heap_calls(|| drop(std::hint::black_box(vec![0u8; 16]))) >= 2,
+        "the counting allocator counts"
+    );
+    let mut frame = |what: &str, change: &dyn Fn(&mut renderer::live_params::LiveParams)| {
+        change(&mut control.live.write());
+        let calls = heap_calls(|| {
+            link.sync();
+            link.sync();
+        });
+        assert_eq!(calls, 0, "{what}: sync made {calls} heap call(s)");
+    };
+    frame("steady, OSC", &|_| {});
+    frame("Sony on", &|live| {
+        live.binaural.tracking.source = HeadTrackingSource::Sony
+    });
+    assert!(wait_until(WAIT, || {
+        control.head_tracker_status().device.as_deref() == Some("Fake Sony")
+    }));
+    let sony = supervisor.helper_pid().expect("running");
+    frame("steady, Sony", &|_| {});
+    frame("another port", &|live| {
+        live.binaural.tracking.sony_port = 4251
+    });
+    assert!(wait_until(WAIT, || {
+        supervisor.helper_pid().is_some_and(|pid| pid != sony)
+    }));
+    frame("Nx", &|live| {
+        live.binaural.tracking.source = HeadTrackingSource::Nx
+    });
+    assert!(wait_until(WAIT, || {
+        control.head_tracker_status().device.as_deref() == Some("Fake NX")
+    }));
+    frame("another helper path", &|live| {
+        live.binaural.tracking.helper_path = Some(format!("{}-missing", this_exe()))
+    });
+    assert!(wait_until(WAIT, || state_of(&control) == HelperState::Missing));
+    frame("speakers", &|live| {
+        live.binaural.output_mode = OutputMode::SpeakerArray
+    });
+    assert!(wait_until(WAIT, || state_of(&control) == HelperState::Off));
+    drop(link);
+    supervisor.shutdown();
+    let (spawned, reaped_count) = supervisor.helper_counts();
+    assert_eq!(spawned, reaped_count);
+}
+
+/// A renderer standing by for a player yields the tracker: the helper is
+/// stopped and reaped before `standby` returns, despite a long handoff
+/// linger, and is not restarted while standing by. `resume` takes it back.
+fn standby_releases_the_tracker_at_once_and_resume_takes_it_back() {
+    let supervisor: &'static Supervisor = Box::leak(Box::new(Supervisor::new(SupervisorConfig {
+        linger: Duration::from_secs(30),
+        ..quick_config()
+    })));
+    let control = tracked_control(HeadTrackingSource::Sony, 4250);
+    let mut link = EngineLink::new(supervisor, Arc::clone(&control));
+    assert!(wait_until(WAIT, || state_of(&control) == HelperState::Receiving));
+    let pid = supervisor.helper_pid().expect("running");
+
+    link.standby();
+    assert_eq!(supervisor.helper_pid(), None, "still running after standby");
+    assert!(wait_until(WAIT, || reaped(pid)), "{pid} not reaped");
+    assert_eq!(supervisor.helper_counts(), (1, 1));
+    assert!(wait_until(WAIT, || state_of(&control) == HelperState::Off));
+
+    // An option change noticed while standing by does not bring it back.
+    control.live.write().binaural.tracking.sony_port = 4251;
+    link.sync();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(supervisor.helper_pid(), None, "restarted during standby");
+
+    link.resume();
+    assert!(wait_until(WAIT, || {
+        state_of(&control) == HelperState::Receiving && supervisor.helper_pid().is_some()
+    }));
+    drop(link);
+    supervisor.shutdown();
+    let (spawned, reaped_count) = supervisor.helper_counts();
+    assert_eq!((spawned, reaped_count), (2, 2));
 }
 
 fn the_next_engine_takes_over_a_lingering_helper() {
