@@ -13,8 +13,8 @@ use std::path::Path;
 ///   a device namespace path): loading it runs another machine's code, and
 ///   the SMB connection hands that machine the user's NTLM credentials;
 /// - on Unix, a file another user could have written: owned by neither root
-///   nor this user, writable by every user or by a group that is not the
-///   owner's own ([`shared_group_write`]), or in a folder every user or such
+///   nor this user, writable by every user or by a group that is not shown
+///   to be its owner's alone ([`shared_group_write`]), or in a folder every user or such
 ///   a group may write without the sticky bit (a planted `/tmp/x.so` belongs
 ///   to whoever planted it).
 ///
@@ -74,20 +74,130 @@ const NETWORK_REASON: &str =
     "a library on another machine is never loaded (network paths are refused)";
 
 /// The group whose members may write the file or folder `meta` describes,
-/// when that is more people than its owner: `None` when the group has no
-/// write access, is root's, or is this user's own group on a file of this
-/// user (a user-private group and a umask of 002 make every build output
-/// `0775`). A library of root in mode `0775` with any other group (`staff`,
-/// `users`, `wheel`) is every member's to replace.
+/// unless that group is shown to be one account's alone: `None` when the
+/// group has no write access, or is private ([`group_is_private`]) to root
+/// (group 0) or to this user (their own group, on a file of theirs: a
+/// user-private group and a umask of 002 make every build output `0775`).
+///
+/// Group write access is refused by default: a group that cannot be shown
+/// private counts as shared, whoever is in it today. A primary group several
+/// accounts share (`users`, `staff`) is every member's way to replace the
+/// library.
 #[cfg(unix)]
 pub fn shared_group_write(meta: &std::fs::Metadata) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
-    if meta.mode() & 0o020 == 0 || meta.gid() == 0 {
+    if meta.mode() & 0o020 == 0 {
         return None;
     }
+    let gid = meta.gid();
     // SAFETY: neither call has preconditions, and neither can fail.
     let (me, my_group) = unsafe { (libc::geteuid(), libc::getegid()) };
-    (meta.uid() != me || meta.gid() != my_group).then(|| meta.gid())
+    let sole_account = if gid == 0 {
+        Some(0)
+    } else if meta.uid() == me && gid == my_group {
+        Some(me)
+    } else {
+        None
+    };
+    let private = sole_account.is_some_and(|uid| {
+        let (Some(user), Some((group, members))) = (user_name(uid), group_entry(gid)) else {
+            return false;
+        };
+        // Unreadable: nothing shows the group private.
+        let Ok(passwd) = std::fs::read_to_string("/etc/passwd") else {
+            return false;
+        };
+        group_is_private(&user, gid, &group, &members, &passwd)
+    });
+    (!private).then_some(gid)
+}
+
+/// Whether group `gid`, named `group` with the supplementary `members` its
+/// entry lists, is the account `user`'s alone:
+///
+/// - it carries the account's own name, the convention of user-private
+///   groups (`root`'s is `root`): a group named `users` or `staff` is
+///   shared by design, whoever is in it today;
+/// - its entry lists no member but that account;
+/// - no other account of `passwd` (the text of `/etc/passwd`) has it as its
+///   primary group, which the group's entry does not show.
+///
+/// Accounts that only a network directory knows (LDAP, sssd) are not in
+/// `/etc/passwd`; the name rule is what stands against a group shared that
+/// way.
+#[cfg(unix)]
+fn group_is_private(user: &str, gid: u32, group: &str, members: &[String], passwd: &str) -> bool {
+    if group != user || members.iter().any(|member| member != user) {
+        return false;
+    }
+    !passwd.lines().any(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next().unwrap_or("");
+        // name:password:uid:gid:…
+        let primary = fields.nth(2).and_then(|g| g.trim().parse::<u32>().ok());
+        primary == Some(gid) && name != user && !name.starts_with('#') && !name.is_empty()
+    })
+}
+
+/// The login name of `uid`, through the system's own lookup.
+#[cfg(unix)]
+fn user_name(uid: u32) -> Option<String> {
+    let mut buf = vec![0 as libc::c_char; 4096];
+    // SAFETY: an all-zero passwd is a valid value for the call to fill.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call, and `buf` for its length.
+    let rc = unsafe { libc::getpwuid_r(uid, &mut entry, buf.as_mut_ptr(), buf.len(), &mut found) };
+    if rc != 0 || found.is_null() {
+        return None;
+    }
+    // SAFETY: on success `pw_name` is a NUL-terminated string inside `buf`.
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// The name of group `gid` and the members its entry lists (supplementary
+/// members only: an account's primary group is in its passwd entry).
+#[cfg(unix)]
+fn group_entry(gid: u32) -> Option<(String, Vec<String>)> {
+    // Grown when the entry does not fit: a group can list many members.
+    let mut buf = vec![0 as libc::c_char; 4096];
+    loop {
+        // SAFETY: an all-zero group is a valid value for the call to fill.
+        let mut entry: libc::group = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: every pointer is valid for the call, and `buf` for its length.
+        let rc =
+            unsafe { libc::getgrgid_r(gid, &mut entry, buf.as_mut_ptr(), buf.len(), &mut found) };
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 4, 0);
+            continue;
+        }
+        if rc != 0 || found.is_null() {
+            return None;
+        }
+        // SAFETY: on success the name and the NULL-terminated member list
+        // are NUL-terminated strings inside `buf`.
+        unsafe {
+            let name = std::ffi::CStr::from_ptr(entry.gr_name)
+                .to_string_lossy()
+                .into_owned();
+            let mut members = Vec::new();
+            let mut member = entry.gr_mem;
+            while !member.is_null() && !(*member).is_null() {
+                members.push(
+                    std::ffi::CStr::from_ptr(*member)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                member = member.add(1);
+            }
+            return Some((name, members));
+        }
+    }
 }
 
 /// Why a file is not this user's to trust, on its ownership alone: owned by
@@ -167,8 +277,43 @@ mod tests {
         );
     }
 
+    /// A group is private to an account by its name, its listed members and
+    /// the primary groups of the other accounts: never on being the
+    /// account's primary group alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_primary_group_is_not_private() {
+        let passwd = "root:x:0:0::/root:/bin/sh\nme:x:1000:1000::/home/me:/bin/sh\n\
+                      other:x:1001:1001::/home/other:/bin/sh\n";
+        assert!(group_is_private("me", 1000, "me", &[], passwd));
+        assert!(group_is_private("me", 1000, "me", &["me".into()], passwd));
+        assert!(group_is_private("root", 0, "root", &[], passwd));
+        // Another account listed in the group.
+        assert!(!group_is_private(
+            "me",
+            1000,
+            "me",
+            &["other".into()],
+            passwd
+        ));
+        // Another account with the same primary group.
+        let shared = "me:x:1000:100::/home/me:/bin/sh\nother:x:1001:100::/home/other:/bin/sh\n";
+        assert!(!group_is_private("me", 100, "me", &[], shared));
+        // A group that is shared by its very name, alone in it or not.
+        assert!(!group_is_private("me", 100, "users", &[], passwd));
+        assert!(!group_is_private("me", 20, "staff", &[], passwd));
+        // wheel as group 0 (BSD, macOS): the administrators'.
+        assert!(!group_is_private(
+            "root",
+            0,
+            "wheel",
+            &["admin".into()],
+            passwd
+        ));
+    }
+
     /// Group write access counts as another account's, unless the group is
-    /// root's or the owner's own.
+    /// shown to be root's or the owner's alone.
     #[cfg(unix)]
     #[test]
     fn a_library_a_group_could_have_written_is_refused() {
@@ -182,9 +327,22 @@ mod tests {
         // This user's file, this user's group: a umask of 002, nobody else.
         std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o775)).unwrap();
         let (me, my_group) = unsafe { (libc::geteuid(), libc::getegid()) };
+        // Accepted exactly when that group is shown private (it is, on a
+        // machine with user-private groups; a shared `users` is not).
         let meta = std::fs::metadata(&lib).unwrap();
-        if meta.gid() == my_group || meta.gid() == 0 {
-            assert_eq!(untrusted_library_reason(&lib).unwrap(), None);
+        assert_eq!(
+            untrusted_library_reason(&lib).unwrap().is_none(),
+            shared_group_write(&meta).is_none()
+        );
+        if meta.gid() == my_group {
+            let private =
+                user_name(me)
+                    .zip(group_entry(my_group))
+                    .is_some_and(|(user, (group, members))| {
+                        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+                        group_is_private(&user, my_group, &group, &members, &passwd)
+                    });
+            assert_eq!(shared_group_write(&meta).is_none(), private);
         }
 
         // Another group: one this user belongs to besides their own, or any
