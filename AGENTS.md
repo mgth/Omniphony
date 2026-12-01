@@ -33,7 +33,11 @@ not follow it does not count, and the pull request waits.
    its own thread, starting with exactly one of (`<sha>` is the full
    40-character head SHA, followed by a colon):
    - `Verified fixed on <sha>:` then how you verified it;
-   - `Still open on <sha>:` then what remains.
+   - `Still open on <sha>:` then what remains;
+   - `Accepted risk on <sha>:` only when the remaining risk is listed under
+     "Accepted risks" below; name the entry. Do not use it for anything
+     else, and do not raise a new finding for a listed risk unless the
+     change makes it worse.
 
    The latest such reply in a thread decides it, so a later `Still open on`
    reopens a finding. Then post the new review with its marker for the new
@@ -50,8 +54,32 @@ not follow it does not count, and the pull request waits.
 ### For pull request authors
 
 - Answer a finding in its thread with `Fixed in <sha>: ...` (or explain why
-  not). Never start a reply with `Verified fixed on` or `Still open on`, or
-  put a `<!-- review-gate` line in a review: those are the reviewer's, and
-  the gate counts them.
+  not). Never start a reply with `Verified fixed on`, `Still open on` or
+  `Accepted risk on`, or put a `<!-- review-gate` line in a review: those
+  are the reviewer's, and the gate counts them.
+- A risk is accepted only by a maintainer, by adding it to "Accepted risks"
+  in a reviewed change; an author never adds one to settle their own finding.
 - A change that needs no review (CI configuration only, for instance) can
   carry the `review-waived` label, set by a maintainer.
+
+### Accepted risks
+
+Residual risks the maintainer has accepted. Each names what remains, why it
+is accepted, and what would close it.
+
+- **review-gate status publisher** (accepted 2026-12-01, mgth/Omniphony#905).
+  Any workflow run with a write token, on any branch a collaborator pushes,
+  can set a `review-gate` commit status: branch protection can bind a
+  required context to an app, not to one workflow file. review-gate.yml
+  only runs from main and never runs pull request code, but a collaborator
+  with write access could still publish a status from another branch.
+  Accepted because only the maintainer has write access to this
+  repository. Closed by a dedicated GitHub App whose key only main's runs
+  can reach (an environment limited to main), bound to the required check.
+- **Shared-head window** (accepted 2026-12-01, mgth/Omniphony#905). A status
+  belongs to a commit: a pull request that appears on a head already green
+  for another pull request inherits that status until its own
+  `pull_request_target` run re-evaluates the commit, a matter of seconds
+  (auto-merge also waits for that head's CI). Every transition and a
+  15-minute sweep re-evaluate shared heads. Closed by a
+  pull-request-scoped check, which needs the same GitHub App.

@@ -25,9 +25,10 @@
 #     [P0]-[P2] block, [P3] never does. Other comments (a contributor's
 #     "[P1] ..." discussion, a "[P4]") are not the gate's;
 #   - in a finding's thread (replies linked to it, ordered by time then id),
-#     the latest trusted reply starting with
-#     "Verified fixed on <40-hex sha>:" or "Still open on <40-hex sha>:"
-#     decides it; no decision leaves it open.
+#     the latest trusted reply starting with "Verified fixed on <40-hex>:",
+#     "Accepted risk on <40-hex>:" (a risk listed under "Accepted risks" in
+#     AGENTS.md) or "Still open on <40-hex>:" decides it; no decision
+#     leaves it open.
 #
 # One pull request's verdict:
 #
@@ -138,7 +139,7 @@ judge_reviews() {
     def tag: (.body | capture("^\\s*\\[P(?<p>[0-3])\\]") | .p | tonumber) // null;
     def marker: (.body // "")
       | capture("^\\s*<!-- review-gate v1 sha=(?<sha>[0-9a-f]{40}) verdict=(?<verdict>clean|blocking) -->");
-    def decision: (.body | capture("^\\s*(?<d>Verified fixed on|Still open on) [0-9a-f]{40}:") | .d) // null;
+    def decision: (.body | capture("^\\s*(?<d>Verified fixed on|Still open on|Accepted risk on) [0-9a-f]{40}:") | .d) // null;
     ($comments | map(select(.created_at <= $asof))) as $comments
     | [ $reviews[]
         | select((.submitted_at // "") <= $asof
@@ -158,7 +159,7 @@ judge_reviews() {
         | select(.in_reply_to_id != null and trusted)
         | (decision) as $d
         | select($d != null)
-        | {thread: .in_reply_to_id, at: .created_at, id, fixed: ($d == "Verified fixed on")} ] as $decisions
+        | {thread: .in_reply_to_id, at: .created_at, id, fixed: ($d != "Still open on")} ] as $decisions
     | { reviewed: ($marked | length > 0),
         verdict: ($marked | last | .verdict),
         commit: ($marked | last | .sha),
