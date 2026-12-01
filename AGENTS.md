@@ -20,7 +20,8 @@ not follow it does not count, and the pull request waits.
    the review (what was not run or not covered).
 
 2. **Each new finding is one top-level inline comment** on the line it is
-   about, submitted with the review. First line: `[P<n>] <imperative title>`.
+   about, submitted with the review. First line, in column one:
+   `[P<n>] <imperative title>`.
    Then the triggering scenario (inputs and state, observed against
    expected), why it matters, and a suggested fix.
    - **P0**: crash, data loss, security, corrupted audio output.
@@ -30,8 +31,8 @@ not follow it does not count, and the pull request waits.
    - **P3**: style, documentation, naming. Never blocking.
 
 3. **On a re-review** (the head moved), answer every finding still open, in
-   its own thread, starting with exactly one of (`<sha>` is the full
-   40-character head SHA, followed by a colon):
+   its own thread, starting the reply, in column one, with exactly one of
+   (`<sha>` is the full 40-character head SHA, followed by a colon):
    - `Verified fixed on <sha>:` then how you verified it;
    - `Still open on <sha>:` then what remains;
    - `Accepted risk on <sha>:` only when the remaining risk is listed under
@@ -64,9 +65,10 @@ not follow it does not count, and the pull request waits.
   it was added on; after a push that changes the change, add it again.
 - A pull request from a fork is not reviewed automatically: the automated
   reviewer builds and runs the code it reviews. A maintainer who has read
-  the change adds the `review-requested` label; the reviewer then reviews
-  the head it first sees the label on, and removes the label (one review
-  per label; a new push needs it again).
+  the change adds the `review-requested` label. The review gate workflow
+  records the head the label was added on; the reviewer only builds and
+  reviews that recorded head, never a later push, and removes the label
+  after the review (one review per label; a new push needs it again).
 
 ### Accepted risks
 

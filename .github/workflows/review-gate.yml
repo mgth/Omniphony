@@ -53,17 +53,21 @@ permissions:
   actions: write        # `sha: all` starts one run per head
   statuses: write       # the review-gate status on the head
   pull-requests: write  # resolve the reviewer's settled finding threads
-  issues: write         # record the commit a waiver was granted on
+  issues: write         # record the head a waiver or review request label was added on
 
 jobs:
   # Outside the per-commit queue below: GitHub keeps only the newest waiting
   # run of a concurrency group, so a sweep arriving for the same commit
   # could otherwise drop the one run that knows the label was just added.
-  record-waiver:
-    name: Record the waiver
+  #
+  # It records the head a `review-waived` label (a waiver) or a
+  # `review-requested` label (a maintainer's go-ahead for the local reviewer
+  # to build a fork's head) was added on.
+  record-label:
+    name: Record the label's head
     if: >-
       github.event_name == 'pull_request_target' && github.event.action == 'labeled'
-      && github.event.label.name == 'review-waived'
+      && (github.event.label.name == 'review-waived' || github.event.label.name == 'review-requested')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -77,7 +81,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha }}
-          RECORD_WAIVER: ${{ github.event.pull_request.number }}
+          RECORD_LABEL: ${{ github.event.label.name }}
+          RECORD_PR: ${{ github.event.pull_request.number }}
         run: |
           if [ ! -x .github/scripts/review-gate.sh ]; then
             echo "::notice::review-gate.sh is not on main yet; nothing to record"
@@ -87,10 +92,10 @@ jobs:
 
   evaluate:
     name: Check the review
-    needs: record-waiver
+    needs: record-label
     # A dispatch must be of main; the other triggers already run a protected
     # branch's copy (pull_request_target: the base, here main or release).
-    # Runs after the waiver record, whether that job ran, was skipped or failed.
+    # Runs after the label record, whether that job ran, was skipped or failed.
     if: >-
       !cancelled()
       && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')

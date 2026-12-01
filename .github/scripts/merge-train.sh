@@ -109,16 +109,21 @@ gate_state() { # <sha>
 # and be dispatched again, forever. Runs carry their head in their name.
 gate_cooldown_minutes=30
 dispatch_gate() { # <number> <sha>
-  local last since
+  local found since count last
   # Every run created in the cooldown window, not the latest N: many heads
-  # can have newer runs than this one.
+  # can have newer runs than this one. A listing that hits its limit may
+  # hide a match, so a full listing without one counts as unknown.
   since="$(date -u -d "-${gate_cooldown_minutes} min" +%Y-%m-%dT%H:%M:%SZ)"
-  if ! last="$(gh run list -R "$repo" --workflow review-gate.yml --created ">=$since" --limit 1000 \
+  if ! found="$(gh run list -R "$repo" --workflow review-gate.yml --created ">=$since" --limit 1000 \
     --json displayTitle,createdAt \
-    --jq "[.[] | select(.displayTitle | contains(\"$2\")) | .createdAt] | max // empty")"; then
+    --jq "\"\(length) \([.[] | select(.displayTitle | contains(\"$2\")) | .createdAt] | max // \"\")\"")"; then
+    found=""
+  fi
+  read -r count last <<<"$found"
+  if [ -z "$count" ] || { [ -z "$last" ] && [ "$count" -ge 1000 ]; }; then
     # Unknown history: do not dispatch (each completion would start another
     # one); the scheduled tick tries again.
-    log "::warning::#$1: could not read the review gate's recent runs; not dispatching this tick"
+    log "::warning::#$1: could not read all of the review gate's recent runs; not dispatching this tick"
     return 0
   fi
   if [ -n "$last" ] && [ $(( ($(date -u +%s) - $(date -u -d "$last" +%s)) / 60 )) -lt "$gate_cooldown_minutes" ]; then

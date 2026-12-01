@@ -69,8 +69,8 @@
 # Inputs (environment): GITHUB_REPOSITORY, GH_TOKEN, and either SHA (one
 # head commit to publish for, or `all`, which starts one run per open head
 # into main) or PR (one pull request, DRY_RUN only: prints its verdict, as the
-# local review queue reads it). RECORD_WAIVER=<number> with SHA only records
-# that the waiver label of that pull request was just added on SHA. Run from a checkout of main with full
+# local review queue reads it). RECORD_LABEL=<label> RECORD_PR=<number> with
+# SHA only records that the label was just added to that pull request on SHA. Run from a checkout of main with full
 # history. DRY_RUN=1 prints the changes instead of making them, and may
 # replay a pull request as it stood at AS_OF (an ISO time) with head
 # AS_HEAD, or read REVIEWS_FILE and COMMENTS_FILE (one JSON object per line,
@@ -140,10 +140,12 @@ judge_reviews() {
     def trusted: (.author_association // "") | IN("OWNER", "MEMBER", "COLLABORATOR");
     # Bodies can be empty or null (a thread reply files an empty review):
     # every match reads a string, never null.
-    def tag: ((.body // "") | capture("^\\s*\\[P(?<p>[0-3])\\]") | .p | tonumber) // null;
+    # Tags and decisions start the body, in column one: an indented line is
+    # a Markdown code block (an example), not a decision.
+    def tag: ((.body // "") | capture("^\\[P(?<p>[0-3])\\]") | .p | tonumber) // null;
     def marker: (.body // "") | (split("\n") | .[0] // "") | sub("\r$"; "")
       | capture("^<!-- review-gate v1 sha=(?<sha>[0-9a-f]{40}) verdict=(?<verdict>clean|blocking) -->$");
-    def decision: ((.body // "") | capture("^\\s*(?<d>Verified fixed on|Still open on|Accepted risk on) [0-9a-f]{40}:") | .d) // null;
+    def decision: ((.body // "") | capture("^(?<d>Verified fixed on|Still open on|Accepted risk on) [0-9a-f]{40}:") | .d) // null;
     ($comments | map(select(.created_at <= $asof))) as $comments
     | [ $reviews[]
         | select((.submitted_at // "") <= $asof
@@ -216,25 +218,41 @@ publish() { # <sha> <state> <description>
     -f description="${3:0:140}" -f target_url="$run_url" >/dev/null
 }
 
-# The commit the waiver record of the latest label event names (empty when
-# there is none). Only the workflow's own comments count, and records are
-# ordered by the run of the `labeled` event that wrote them (run ids follow
-# event order, and a re-run keeps its id), not by when they were posted.
-waiver_sha() { # <number>
+# Label records: the run of a `labeled` event writes, in a comment of its
+# own, the head the label was added on: "waiver" for `review-waived`,
+# "review-request" for `review-requested` (a maintainer's go-ahead to review
+# a fork's head on their machine, read by the local review queue).
+#
+# The commit the record of the latest label event of <kind> names (empty
+# when there is none). Only the workflow's own comments count, and records
+# are ordered by the run of the `labeled` event that wrote them (run ids
+# follow event order, and a re-run keeps its id), not by when they were
+# posted.
+label_sha() { # <kind> <number>
   local bodies
-  bodies="$(gh api "repos/$repo/issues/$1/comments" --paginate \
+  bodies="$(gh api "repos/$repo/issues/$2/comments" --paginate \
     --jq ".[] | select(.user.login == \"github-actions[bot]\") | .body")" || return 1
-  { grep -oE "^<!-- review-gate waiver sha=[0-9a-f]{40} run=[0-9]+ -->" <<<"$bodies" || true; } \
+  { grep -oE "^<!-- review-gate $1 sha=[0-9a-f]{40} run=[0-9]+ -->" <<<"$bodies" || true; } \
     | sed -E 's/.*sha=([0-9a-f]{40}) run=([0-9]+).*/\2 \1/' | sort -n | tail -n 1 | cut -d' ' -f2
 }
 
-# Records the commit a waiver label was added on, with the run of that
-# label event. Fails when the comment could not be posted: the waiver then
-# does not hold.
-record_waiver() { # <number> <sha>
-  log "#$1: recording the waiver on ${2:0:8}"
-  act gh api -X POST "repos/$repo/issues/$1/comments" -f body="<!-- review-gate waiver sha=$2 run=${GITHUB_RUN_ID:-0} -->
-Review gate: the \`$waiver\` label covers \`$2\`. A later push that changes the change needs a review, or the label again (remove and re-add it)." >/dev/null
+waiver_sha() { label_sha waiver "$1"; }
+
+# Records the commit a label was added on, with the run of that label event.
+# Fails when the comment could not be posted: the label then does not count.
+record_label() { # <label> <number> <sha>
+  local kind text
+  case "$1" in
+    "$waiver") kind=waiver
+      text="the \`$waiver\` label covers \`$3\`. A later push that changes the change needs a review, or the label again (remove and re-add it)." ;;
+    review-requested) kind=review-request
+      text="the \`review-requested\` label lets the automated reviewer build and review \`$3\` only. A later push needs the label again." ;;
+    *) log "::error::no record for the label $1"; return 1 ;;
+  esac
+  log "#$2: recording the $1 label on ${3:0:8}"
+  act gh api -X POST "repos/$repo/issues/$2/comments" \
+    -f body="<!-- review-gate $kind sha=$3 run=${GITHUB_RUN_ID:-0} -->
+Review gate: $text" >/dev/null
 }
 
 # One pull request's verdict into v_state, v_desc and v_findings (node ids
@@ -356,12 +374,13 @@ if [ -n "${SHA:-}" ]; then
   # One commit per publishing run: the run's concurrency group is that
   # commit, so no other run writes it meanwhile.
   [[ "$SHA" =~ $sha_re ]] || { log "::error::SHA must be one full commit id, or all"; exit 1; }
-  if [ -n "${RECORD_WAIVER:-}" ]; then
+  if [ -n "${RECORD_LABEL:-}" ]; then
     # Record mode (its own job, outside the per-commit queue, so a sweep
-    # coalescing the queue cannot drop it): the label was just added on SHA,
-    # the event's head even if the pull request has moved since.
-    record_waiver "$RECORD_WAIVER" "$SHA" || {
-      log "::error::#$RECORD_WAIVER: could not record the waiver; it does not hold until the label is added again"
+    # coalescing the queue cannot drop it): RECORD_LABEL was just added to
+    # pull request RECORD_PR on SHA, the event's head even if the pull
+    # request has moved since.
+    record_label "$RECORD_LABEL" "${RECORD_PR:?}" "$SHA" || {
+      log "::error::#$RECORD_PR: could not record the $RECORD_LABEL label; it does not count until it is added again"
       exit 1
     }
     exit 0
