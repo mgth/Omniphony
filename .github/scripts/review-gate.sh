@@ -184,7 +184,15 @@ judge_reviews() {
         | select(.state != "PENDING" and .state != "DISMISSED" and trusted)
         | . as $r
         | marker
-        | {id: $r.id, at: $r.submitted_at, sha, verdict, scope} ]
+        | {id: $r.id, at: $r.submitted_at, sha, verdict, scope,
+           # Findings the queue could not place on a line (a binary-only
+           # change) are listed in the body; their blockers have no thread
+           # to settle, so they stay open until a new review.
+           body_blocking: ([ ($r.body // "")
+             | (split("\nFindings outside any commentable line:\n")[1] // "")
+             | split("\n")[]
+             | capture("^- `(?<path>.*):[^:`]*` \\[P(?<p>[0-3])\\]")
+             | select(blocks(.p | tonumber)) ] | length)} ]
     | sort_by(.at) as $marked
     | ($marked | map(.id)) as $ids
     | [ $comments[]
@@ -202,6 +210,7 @@ judge_reviews() {
         verdict: ($marked | last | .verdict),
         scope: ($marked | last | .scope),
         commit: ($marked | last | .sha),
+        body_blocking: ($marked | last | .body_blocking),
         findings: ($findings | map(.node_id)),
         undecided: [ $findings[]
                 | . as $f
@@ -350,6 +359,8 @@ evaluate() { # <number> <head> <waived>
       # The digest names which findings are open, so a change of thread
       # with the same count still refreshes the status and its link.
       v_state=failure v_desc="$open review finding(s) open, last review on ${commit:0:8} [$(jq -r '[.open[].id] | sort | map(tostring) | join(",")' <<<"$verdict" | sha256sum | cut -c1-8)]"
+    elif [ "$(jq -r .body_blocking <<<"$verdict")" != 0 ]; then
+      v_state=failure v_desc="$(jq -r .body_blocking <<<"$verdict") blocking finding(s) listed in the body of the review of ${commit:0:8}; waiting for a fix and a new review"
     elif [ "$(jq -r .verdict <<<"$verdict")" != clean ]; then
       # Blocking verdict, yet nothing blocking is open: decisions (a
       # maintainer's acceptance, a verification) settled it since. The gate

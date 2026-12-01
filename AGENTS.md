@@ -111,8 +111,10 @@ not follow it does not count, and the pull request waits.
 - Before pushing a fix, look for the same class of bug elsewhere in the
   change, and run the gate on the pull request's real reviews
   (`PR=<n> GITHUB_REPOSITORY=mgth/Omniphony DRY_RUN=1 .github/scripts/review-gate.sh`).
-- A risk is accepted only by a maintainer, by adding it to "Accepted risks"
-  in a reviewed change; an author never adds one to settle their own finding.
+- A risk is accepted only by a maintainer: for this pull request, by a
+  reply in the finding's thread (rule 6), which needs no commit; for a
+  lasting risk, by adding it to "Accepted risks" in a reviewed change. An
+  author never does either to settle their own finding.
 - A change that needs no review (CI configuration only, for instance) can
   carry the `review-waived` label, set by a maintainer. It covers the commit
   it was added on; after a push that changes the change, add it again.
@@ -123,8 +125,9 @@ not follow it does not count, and the pull request waits.
   the change adds the `review-requested` label. The review gate workflow
   records the head the label was added on; the reviewer only builds and
   reviews that recorded head, never a later push, once per addition of the
-  label. The label stays; to ask for another review (after a push), add it
-  again.
+  label. The label stays; to ask for another review (after a push, or for
+  the final full review of the same head after a clean delta review, rule
+  4), remove it and add it again.
 
 ### Accepted risks
 
