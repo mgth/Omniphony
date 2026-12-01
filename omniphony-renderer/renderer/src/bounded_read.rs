@@ -5,6 +5,11 @@
 //! returns, and a size check through `metadata` reads 0 for them; a file
 //! that grows between the check and the read goes past it too. So the type
 //! is asked of the open file, and the read itself stops at the bound.
+//!
+//! The open must not wait either: on Unix, opening a FIFO for reading blocks
+//! until a writer comes, which for a path in `config.yaml` is a start that
+//! never ends. So the file is opened without blocking, and its type is known
+//! before anything could wait.
 
 use std::io::{self, Read};
 use std::path::Path;
@@ -13,7 +18,7 @@ use std::path::Path;
 /// `max` bytes. Errors: `InvalidInput` for anything but a regular file (a
 /// device, a FIFO, a folder), `InvalidData` for a file over the bound.
 pub fn read(path: &Path, max: u64) -> io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
+    let file = open_without_waiting(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(
@@ -30,6 +35,21 @@ pub fn read(path: &Path, max: u64) -> io::Result<Vec<u8>> {
         return Err(too_large(max));
     }
     Ok(bytes)
+}
+
+/// Open `path` for reading without waiting on it. `O_NONBLOCK` returns at
+/// once from a FIFO nobody writes to (and from a device that would wait for
+/// its line), and changes nothing for a regular file, the only kind read
+/// afterwards; `O_NOCTTY` keeps a terminal from becoming this process's.
+fn open_without_waiting(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    options.open(path)
 }
 
 /// [`read`], as UTF-8 text (`InvalidData` when it is not).
@@ -60,6 +80,34 @@ mod tests {
     fn a_device_is_refused_unread() {
         let err = read(Path::new("/dev/zero"), 1 << 20).expect_err("/dev/zero was read");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    }
+
+    /// A FIFO with no writer: a blocking open would wait for one, for ever.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_nobody_writes_to_is_refused_at_once() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("bounded-read-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("filter.wav");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read(&path, 1 << 20));
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if result.is_err() {
+            // Let the stuck reader go before failing.
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        }
+        let err = result
+            .expect("the open waited for a writer")
+            .expect_err("a FIFO was read");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
