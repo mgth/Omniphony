@@ -1,9 +1,8 @@
 //! App-level commands: the full UI state snapshot, OSC connection config
-//! (load/save + metering toggle), the About box, and the auto-tune snapshot
-//! store.
+//! (load/save + metering toggle) and the About box.
 //!
-//! These touch the shared [`AppState`], the on-disk OSC config and the
-//! auto-tune snapshot mutex rather than only forwarding over OSC.
+//! These touch the shared [`AppState`] and the on-disk OSC config rather than
+//! only forwarding over OSC.
 //!
 //! [`AppState`]: crate::model::app_state::AppState
 
