@@ -144,10 +144,10 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
             }
         }
 
-        let tracker = match ble::start_on(target.clone(), name, opts).await {
+        let tracker = match ble::subscribe_on(target.clone(), name).await {
             Ok(t) => t,
             Err(e) => {
-                warn!("starting the stream failed: {e} — retrying");
+                warn!("subscribing to the tracker failed: {e} — retrying");
                 out.set_state(State::Connecting, Some(e.to_string()));
                 let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await;
                 pause(RETRY_DELAY, shutdown).await;
@@ -168,14 +168,27 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
         match ble::frames(&tracker).await {
             Ok(stream) => {
                 pin_mut!(stream);
-                // The battery is read beside the stream, never before it: a
-                // slow gauge must not hold back the first poses.
+                // The start command and the battery read both run beside the
+                // open stream: the tracker may stream before acknowledging
+                // the start, and a slow gauge must not hold back the poses.
+                let mut start = Some(tokio::spawn(ble::send_start(&tracker, opts.rate_hz)));
                 let peripheral = tracker.peripheral.clone();
                 let mut battery =
                     Battery::Reading(tokio::spawn(
                         async move { ble::read_battery(&peripheral).await },
                     ));
-                follow_stream(&mut stream, &tracker, &mut battery, out, shutdown).await;
+                follow_stream(
+                    &mut stream,
+                    &tracker,
+                    &mut start,
+                    &mut battery,
+                    out,
+                    shutdown,
+                )
+                .await;
+                if let Some(task) = start {
+                    task.abort();
+                }
                 if let Battery::Reading(task) = battery {
                     task.abort();
                 }
@@ -216,6 +229,7 @@ async fn replace_if_gone(adapter: &mut btleplug::platform::Adapter) -> Result<()
 async fn follow_stream<S>(
     stream: &mut S,
     tracker: &Tracker,
+    start: &mut Option<tokio::task::JoinHandle<Result<(), NxError>>>,
     battery: &mut Battery,
     out: &mut Output,
     shutdown: &Shutdown,
@@ -245,6 +259,20 @@ async fn follow_stream<S>(
                 return;
             }
             Err(_) => {}
+        }
+        if start.as_ref().is_some_and(|t| t.is_finished()) {
+            let result = match start.take().expect("checked above").await {
+                Ok(r) => r.map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(e) = result {
+                warn!("the start command failed: {e} — reconnecting");
+                out.set_state(
+                    State::Connecting,
+                    Some(format!("start command failed: {e}")),
+                );
+                return;
+            }
         }
         battery.collect(out).await;
 

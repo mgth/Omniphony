@@ -57,6 +57,8 @@ pub struct ConnectOptions {
 pub struct Tracker {
     pub peripheral: Peripheral,
     pub notify_char: Characteristic,
+    /// `a011`, where the start command goes ([`send_start`]).
+    pub write_char: Characteristic,
     pub name: Option<String>,
     pub address: String,
 }
@@ -252,21 +254,19 @@ pub(super) fn find_char(peripheral: &Peripheral, uuid: uuid::Uuid) -> Option<Cha
 }
 
 /// On a peripheral found by [`scan_for_match`] whose link is up (see
-/// [`wait_for_connection`]): discover services, subscribe to `a015`, and write
-/// the start command to `a011`.
+/// [`wait_for_connection`]): discover services and subscribe to `a015`. The
+/// start command is the caller's ([`send_start`]), written once it has opened
+/// the notification stream ([`super::frames`]), so frames the tracker sends
+/// before acknowledging the write are not lost.
 ///
-/// The caller drives the three steps (scan, connect, start) itself so it can
+/// The caller drives the steps (scan, connect, subscribe, start) itself so it can
 /// report each phase and abandon a pending connect on shutdown. A reconnect
 /// loop reuses one caller-owned [`Adapter`] (one D-Bus session for the whole
 /// loop; avoids the socket leak that ends in `EMFILE`), and waits for a
 /// sleeping tracker through [`wait_for_connection`], which issues `connect()`
 /// once and then waits, so BlueZ is never spammed with repeated Connect calls
 /// (`In Progress` / `Timeout waiting for reply`).
-pub async fn start_on(
-    target: Peripheral,
-    name: Option<String>,
-    opts: &ConnectOptions,
-) -> Result<Tracker, NxError> {
+pub async fn subscribe_on(target: Peripheral, name: Option<String>) -> Result<Tracker, NxError> {
     let address = device_address(&target);
     target.discover_services().await?;
 
@@ -283,23 +283,35 @@ pub async fn start_on(
         );
     }
 
-    // Subscribe before issuing start so the first packets are not missed.
     target.subscribe(&notify_char).await?;
-    debug!(rate_hz = opts.rate_hz, "writing start command to a011");
-    target
-        .write(
-            &write_char,
-            &uuids::start_cmd(opts.rate_hz),
-            write_type_for(&write_char),
-        )
-        .await?;
-
     Ok(Tracker {
         peripheral: target,
         notify_char,
+        write_char,
         name,
         address,
     })
+}
+
+/// The start-command write to `a011`, owned so it can run beside the
+/// notification stream: the tracker may stream before it acknowledges it.
+pub fn send_start(
+    tracker: &Tracker,
+    rate_hz: u32,
+) -> impl std::future::Future<Output = Result<(), NxError>> + Send + 'static {
+    let peripheral = tracker.peripheral.clone();
+    let write_char = tracker.write_char.clone();
+    async move {
+        debug!(rate_hz, "writing start command to a011");
+        peripheral
+            .write(
+                &write_char,
+                &uuids::start_cmd(rate_hz),
+                write_type_for(&write_char),
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 /// Log a battery reading taken on a live link (see [`read_battery`]). The
