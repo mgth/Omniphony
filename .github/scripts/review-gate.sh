@@ -199,6 +199,10 @@ judge_reviews() {
         | select(.in_reply_to_id == null and (.pull_request_review_id as $i | $ids | index($i)))
         | (tag) as $p
         | select($p != null)
+        # A finding on a file with no commentable line is attached to another
+        # file, with its own path in a note under the title: judge that path.
+        | .path = ((.body // "" | gsub("\r"; "")
+            | capture("^[^\n]*\n\n\\(About `(?<p>[^`]+)` line") | .p) // .path)
         | {id, node_id, at: .created_at, url: .html_url, blocking: blocks($p),
            title: (.body | split("\n")[0] | .[0:120])} ] as $findings
     | [ $comments[]
