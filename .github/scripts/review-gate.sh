@@ -198,14 +198,8 @@ judge_reviews() {
         | (decision) as $d
         | select($d != null)
         | {thread: .in_reply_to_id, at: .created_at, id, fixed: ($d != "Still open on")} ] as $decisions
-    | ($marked | last | .at // "") as $last_at
     | { reviewed: ($marked | length > 0),
         verdict: ($marked | last | .verdict),
-        # A settling decision on a blocking finding, posted with or after the
-        # last review: with no blocking finding left open, it accounts for the
-        # blocking verdict of that review. Decisions in other threads do not.
-        settled_since: ([ $findings[] | select(.blocking) | .id ] as $blockers
-          | any($decisions[]; .fixed and .at >= $last_at and (.thread as $t | $blockers | index($t)))),
         scope: ($marked | last | .scope),
         commit: ($marked | last | .sha),
         findings: ($findings | map(.node_id)),
@@ -356,13 +350,15 @@ evaluate() { # <number> <head> <waived>
       # The digest names which findings are open, so a change of thread
       # with the same count still refreshes the status and its link.
       v_state=failure v_desc="$open review finding(s) open, last review on ${commit:0:8} [$(jq -r '[.open[].id] | sort | map(tostring) | join(",")' <<<"$verdict" | sha256sum | cut -c1-8)]"
-    elif { [ "$(jq -r .verdict <<<"$verdict")" = clean ] || [ "$(jq -r .settled_since <<<"$verdict")" = true ]; } \
-         && [ "$(jq -r .scope <<<"$verdict")" != full ]; then
+    elif [ "$(jq -r .verdict <<<"$verdict")" != clean ]; then
+      # Blocking verdict, yet nothing blocking is open: decisions (a
+      # maintainer's acceptance, a verification) settled it since. The gate
+      # does not judge which decision accounts for which verdict: a new
+      # review of the same commit confirms it (the local queue starts it).
+      v_state=pending v_desc="Blocking findings of the review of ${commit:0:8} are settled; waiting for a new review to confirm"
+    elif [ "$(jq -r .scope <<<"$verdict")" != full ]; then
       # Nothing blocks after a delta review: the final, full review is due.
       v_state=pending v_desc="Nothing blocking after the delta review of ${commit:0:8}; waiting for the final full review"
-    elif [ "$(jq -r .verdict <<<"$verdict")" != clean ] && [ "$(jq -r .settled_since <<<"$verdict")" != true ]; then
-      # A blocking verdict that no later decision accounts for.
-      v_state=failure v_desc="The review of ${commit:0:8} says blocking"
     elif [ "$commit" = "$head" ]; then
       v_state=success v_desc="Reviewed at the head, no finding open"
     else

@@ -8,7 +8,8 @@ reads it and nothing else, so the format is not optional: a review that does
 not follow it does not count, and the pull request waits.
 
 1. **One review per head commit**, except the final review (rule 4), which
-   may follow a clean delta review of the same commit. The first line of the review body is
+   may follow a clean delta review, or a blocking review whose blockers were
+   all settled since, of the same commit. The first line of the review body is
    exactly this, and nothing else (an HTML comment, invisible on GitHub):
 
    ```
@@ -72,8 +73,9 @@ not follow it does not count, and the pull request waits.
      realtime path) are follow-ups: the review queue opens an issue for
      each, and the gate resolves their threads. A P2 on the realtime path
      still blocks there.
-   - When a maintainer's decision settles the last blocker of a delta
-     review, the final full review is still due before the gate passes.
+   - When decisions (a maintainer's acceptance, verifications) settle every
+     blocking finding of a blocking review, the gate waits for a new review
+     of the same commit; the review queue runs it as the final, full review.
    - After **three blocking reviews in a row**, the review queue stops
      re-reviewing that pull request and asks the maintainer to decide:
      accept the remaining risk (rule 6), split the pull request, or waive it.
