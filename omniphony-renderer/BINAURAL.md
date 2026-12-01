@@ -26,6 +26,18 @@ reflections and the reverb send are expressed relative to it, so their ratio
 to the direct sound falls with distance the way it does in a room, and the
 air absorption dulls far sources.
 
+The ITD is a fraction of a sample almost everywhere off the median plane.
+The per-ear delay reads that fraction through a 12-tap Kaiser-windowed sinc
+(flat within 0.1 dB to 18 kHz at 48 kHz), not by linear interpolation, which
+low-passed the shadowed ear by 1 dB at 8 kHz and up to 6 dB at 16 kHz,
+varying with direction (#891). The interpolator looks 5 samples ahead, so the
+HRTF paths are 5 samples (~0.1 ms at 48 kHz) behind their input; the
+reflections keep their place behind the direct sound, the direct
+(`spatialize: false`) feed is delayed by the same 5 samples, and the delay is
+reported to the host with the rest of the output latency. The kernels are
+tabulated at 1/256 sample and blended between neighbours, so the output is
+continuous in the delay.
+
 Measured cost: ~0.09 ms per 40-sample block for a 16-channel Atmos stream
 (~11 % of the realtime budget), reflections included.
 
