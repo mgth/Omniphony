@@ -13,12 +13,20 @@ use crate::pose::Orientation;
 
 /// Fixed-point divisor (Q1.14).
 const Q14: f32 = 16384.0;
+/// Accepted range of the decoded quaternion's norm. Real frames sit at 1.0000
+/// (sd 2e-5); anything far from it (an all-zero notification, a corrupted or
+/// foreign payload) is not an orientation and must not count as a sample.
+const MIN_NORM: f32 = 0.5;
+const MAX_NORM: f32 = 1.5;
 
 fn read_i16le(p: &[u8], i: usize) -> f32 {
     i16::from_le_bytes([p[2 * i], p[2 * i + 1]]) as f32
 }
 
 /// Decode a raw `a015` payload: 4x `int16` LE, scale 1/16384, order `(x, y, z, w)`.
+///
+/// Rejects a payload whose quaternion is not close to unit norm (e.g. ten
+/// zero bytes), so the caller never reports it as a received sample.
 pub fn decode(payload: &[u8]) -> Result<Orientation> {
     ensure!(
         payload.len() >= 8,
@@ -29,6 +37,11 @@ pub fn decode(payload: &[u8]) -> Result<Orientation> {
     let y = read_i16le(payload, 1) / Q14;
     let z = read_i16le(payload, 2) / Q14;
     let w = read_i16le(payload, 3) / Q14;
+    let norm = (x * x + y * y + z * z + w * w).sqrt();
+    ensure!(
+        norm.is_finite() && (MIN_NORM..=MAX_NORM).contains(&norm),
+        "Nx quaternion is not a unit quaternion (norm {norm})"
+    );
     Ok(Orientation::from_quat(w, x, y, z))
 }
 
@@ -109,6 +122,22 @@ mod tests {
     #[test]
     fn rejects_short_payload() {
         assert!(decode(&[0, 1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_quaternion() {
+        assert!(decode(&[0; 10]).is_err());
+        assert!(decode(&[0; 8]).is_err());
+    }
+
+    #[test]
+    fn rejects_quaternion_far_from_unit_norm() {
+        // w = 0.25: norm 0.25.
+        assert!(decode(&[0, 0, 0, 0, 0, 0, 0x00, 0x10, 0x00, 0x03]).is_err());
+        // All components at i16::MAX: norm ~4.
+        assert!(decode(&[0xff, 0x7f, 0xff, 0x7f, 0xff, 0x7f, 0xff, 0x7f]).is_err());
+        // w = 1.0 exactly is accepted.
+        assert!(decode(&[0, 0, 0, 0, 0, 0, 0x00, 0x40, 0x00, 0x03]).is_ok());
     }
 
     #[test]

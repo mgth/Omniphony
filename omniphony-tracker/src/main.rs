@@ -16,6 +16,7 @@ use std::io::BufRead as _;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
@@ -42,8 +43,14 @@ fn main() -> ExitCode {
     }
 }
 
+/// How long a requested shutdown may take before the process exits regardless
+/// (see `shutdown.rs`): time for an orderly BLE disconnect, while bounding a
+/// backend call that never returns. Matters most in stdio mode, where the
+/// engine is the only supervisor and may already be gone.
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(1000);
+
 fn run(args: RunArgs) -> ExitCode {
-    let shutdown = Shutdown::new();
+    let shutdown = Shutdown::new().with_exit_deadline(SHUTDOWN_GRACE);
     shutdown.install_signal_handler();
 
     let mut out = match args.output {
@@ -91,6 +98,11 @@ fn run(args: RunArgs) -> ExitCode {
 
 fn run_source(args: &RunArgs, out: &mut Output, shutdown: &Shutdown) -> Result<()> {
     match args.source {
+        // Hidden test source: stands in for a backend call that never returns
+        // and never polls the shutdown flag (tests/stdio.rs).
+        Source::Stall => loop {
+            std::thread::park();
+        },
         Source::Sony => sony::run(args.sony_port, out, shutdown),
         #[cfg(feature = "nx")]
         Source::Nx => {
@@ -162,8 +174,8 @@ fn diagnostics(command: cli::Command) -> Result<()> {
                     gatt::ProbeAction::Stop
                 } else if let Some(hz) = args.rate {
                     gatt::ProbeAction::Rate(hz)
-                } else if let Some(hex) = args.cmd.as_deref() {
-                    gatt::ProbeAction::Raw(parse_hex(hex)?)
+                } else if let Some(cmd) = args.cmd {
+                    gatt::ProbeAction::Raw(cmd.0)
                 } else {
                     anyhow::bail!(
                         "specify one of --rate <hz>, --stop, --cmd <hex>, or --sweep <spec>"
@@ -195,26 +207,6 @@ fn print_scan(devices: &[nx::ble::ScannedDevice]) {
     }
 }
 
-/// Parse a hex byte string, tolerating spaces, commas, colons and `0x` prefixes
-/// (e.g. "32 00 00 00 01", "0x32,0x00,…", or "3200000001").
-#[cfg(feature = "nx")]
-fn parse_hex(s: &str) -> Result<Vec<u8>> {
-    let cleaned: String = s
-        .replace("0x", "")
-        .replace("0X", "")
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .collect();
-    anyhow::ensure!(
-        !cleaned.is_empty() && cleaned.len().is_multiple_of(2),
-        "hex command must be an even number of hex digits (e.g. \"3200000001\")"
-    );
-    (0..cleaned.len())
-        .step_by(2)
-        .map(|i| -> Result<u8> { Ok(u8::from_str_radix(&cleaned[i..i + 2], 16)?) })
-        .collect()
-}
-
 /// Parse a `probe --sweep` spec: a comma list ("50,60,70") or a range
 /// ("lo:hi:step", e.g. "50:100:5") of notification rates in Hz.
 #[cfg(feature = "nx")]
@@ -241,13 +233,6 @@ fn parse_rate_list(spec: &str) -> Result<Vec<u32>> {
 #[cfg(all(test, feature = "nx"))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hex_commands_tolerate_separators() {
-        assert_eq!(parse_hex("32 00 00 00 01").unwrap(), vec![0x32, 0, 0, 0, 1]);
-        assert_eq!(parse_hex("0x32,0x00").unwrap(), vec![0x32, 0]);
-        assert!(parse_hex("123").is_err());
-    }
 
     #[test]
     fn rate_lists_and_ranges() {

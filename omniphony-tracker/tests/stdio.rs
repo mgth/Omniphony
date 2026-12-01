@@ -1,5 +1,7 @@
 //! End-to-end tests of the built binary with the `sony` source (no Bluetooth
-//! hardware needed): the stdio protocol, stdin-EOF exit, fatal errors.
+//! hardware needed): the stdio protocol, stdin-EOF exit, fatal errors. The
+//! hidden `stall` source stands in for a Bluetooth backend call that never
+//! returns, to check that shutdown stays bounded.
 
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, UdpSocket};
@@ -18,16 +20,14 @@ struct Helper {
 
 impl Helper {
     fn spawn(port: u16) -> Self {
+        Self::spawn_with(&["--source", "sony", "--sony-port", &port.to_string()])
+    }
+
+    /// Spawn `run --output stdio` with extra arguments.
+    fn spawn_with(args: &[&str]) -> Self {
         let mut child = Command::new(BIN)
-            .args([
-                "run",
-                "--source",
-                "sony",
-                "--output",
-                "stdio",
-                "--sony-port",
-            ])
-            .arg(port.to_string())
+            .args(["run", "--output", "stdio"])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -189,4 +189,42 @@ fn exits_cleanly_on_sigterm() {
     assert!(killed.success());
     let status = helper.wait_exit();
     assert!(status.success(), "{status:?}");
+}
+
+/// Upper bound on exit after a shutdown request while the source is blocked:
+/// the 1 s grace plus generous scheduling slack.
+const BLOCKED_EXIT_BOUND: Duration = Duration::from_millis(2500);
+
+/// Spawn the stalled source and wait until it is running.
+fn spawn_stalled() -> Helper {
+    let helper = Helper::spawn_with(&["--source", "stall"]);
+    assert_eq!(helper.next_status()["state"], "starting");
+    helper
+}
+
+#[test]
+fn exits_on_stdin_eof_while_the_source_is_blocked() {
+    let mut helper = spawn_stalled();
+    let closed = Instant::now();
+    drop(helper.stdin.take());
+    let status = helper.wait_exit();
+    let took = closed.elapsed();
+    assert!(status.success(), "{status:?}");
+    assert!(took < BLOCKED_EXIT_BOUND, "took {took:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn exits_on_sigterm_while_the_source_is_blocked() {
+    let mut helper = spawn_stalled();
+    let sent = Instant::now();
+    let killed = Command::new("kill")
+        .args(["-TERM", &helper.child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let status = helper.wait_exit();
+    let took = sent.elapsed();
+    assert!(status.success(), "{status:?}");
+    assert!(took < BLOCKED_EXIT_BOUND, "took {took:?}");
 }

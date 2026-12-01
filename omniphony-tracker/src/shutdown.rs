@@ -1,27 +1,50 @@
 //! Process-wide shutdown request: Ctrl-C / SIGINT / SIGTERM, stdin EOF (the
 //! engine keeps the write end of the child's stdin, so its death closes it),
 //! or a dead stdout. The sources poll it at least every few hundred ms.
+//!
+//! The request is also bounded: a source can be stuck inside a backend call
+//! that never returns (e.g. Bluetooth adapter setup against a D-Bus peer that
+//! accepted the connection but never answers), and in stdio mode, once the
+//! engine is gone, nothing else would kill us. So the first request arms a
+//! timer that hard-exits the process if the orderly shutdown (BLE disconnect,
+//! socket release) has not finished within the grace period.
 
 use std::io::Read as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use tracing::{debug, warn};
 
 #[derive(Clone, Default)]
-pub struct Shutdown(Arc<AtomicBool>);
+pub struct Shutdown {
+    flag: Arc<AtomicBool>,
+    /// When set, the first request starts a timer that exits the process
+    /// after this long.
+    exit_grace: Option<Duration>,
+}
 
 impl Shutdown {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Bound the shutdown: once requested, the process exits (code 0) after
+    /// `grace` even if the main loop is still blocked. Call before cloning.
+    pub fn with_exit_deadline(mut self, grace: Duration) -> Self {
+        self.exit_grace = Some(grace);
+        self
+    }
+
     pub fn request(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        let first = !self.flag.swap(true, Ordering::Relaxed);
+        if first && let Some(grace) = self.exit_grace {
+            arm_exit_timer(grace);
+        }
     }
 
     pub fn requested(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.flag.load(Ordering::Relaxed)
     }
 
     /// Request shutdown on Ctrl-C, SIGINT and SIGTERM (console close on
@@ -59,5 +82,21 @@ impl Shutdown {
         if let Err(e) = spawned {
             warn!("cannot watch stdin: {e}");
         }
+    }
+}
+
+/// Exit the process after `grace` unless `main` returns first. A requested
+/// shutdown is a success, so the code is 0 either way.
+fn arm_exit_timer(grace: Duration) {
+    let spawned = std::thread::Builder::new()
+        .name("shutdown-deadline".into())
+        .spawn(move || {
+            std::thread::sleep(grace);
+            warn!("shutdown did not complete within {grace:?} — exiting now");
+            std::process::exit(0);
+        });
+    if let Err(e) = spawned {
+        // Without the timer we can still exit through the normal path.
+        warn!("cannot arm the shutdown deadline: {e}");
     }
 }

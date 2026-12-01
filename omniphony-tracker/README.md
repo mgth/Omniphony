@@ -100,7 +100,9 @@ stdout.
 Lifetime: the helper exits with code 0 as soon as its stdin reaches EOF (the
 engine keeps the write end of the child's stdin, so the helper dies with the
 engine even if the engine is killed), on SIGINT / SIGTERM / Ctrl-C, or when
-stdout is closed. On exit it releases the BLE link or the UDP socket. A fatal
+stdout is closed. On exit it releases the BLE link or the UDP socket; if that
+orderly shutdown has not finished within 1 s (e.g. a Bluetooth backend call
+that never returns), the process exits anyway, still with code 0. A fatal
 error (port already bound, no Bluetooth adapter) is reported as an `error`
 status followed by a non-zero exit; retrying is the caller's job.
 
