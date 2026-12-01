@@ -242,22 +242,67 @@ pub fn check_descriptor(
     Ok(())
 }
 
-/// Check the installed `helper` with the security descriptors `read`
-/// returns: the canonical file, its folder, and each folder above up to the
-/// root. Returns the canonical path, the one to launch.
+/// The canonical path of `helper` if it is a file of its own folder: the
+/// canonical form of `helper`'s folder joined with its name. A `helper`
+/// that is a link to a file elsewhere (a symbolic link placed in the
+/// installation folder, say) is refused, so whatever the checks below
+/// accept is the installation's own file, not some other executable the
+/// link selects.
+pub fn local_sibling(helper: &Path) -> Result<PathBuf, String> {
+    let resolve = |path: &Path| {
+        std::fs::canonicalize(path)
+            .map_err(|e| format!("'{}' cannot be resolved: {e}", display_path(path)))
+    };
+    let (Some(dir), Some(name)) = (helper.parent(), helper.file_name()) else {
+        return Err(format!("'{}' has no folder", display_path(helper)));
+    };
+    let expected = resolve(dir)?.join(name);
+    let canonical = resolve(helper)?;
+    if canonical != expected {
+        return Err(format!(
+            "'{}' leads to '{}': a service only starts the helper file in its own \
+             installation folder",
+            display_path(helper),
+            display_path(&canonical)
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Check the installed `helper` with the security descriptors `read`: it
+/// must be a file of its own folder ([`local_sibling`]); then the file, its
+/// folder and each folder above up to the root are checked, both as
+/// written (`helper`'s folder may be reached through a junction, whose
+/// entry lives in the folders on that path) and as resolved. Returns the
+/// canonical path, the one to launch.
 pub fn check_install_with(
     helper: &Path,
     read: &dyn Fn(&Path) -> Result<Descriptor, String>,
 ) -> Result<PathBuf, String> {
-    let canonical = std::fs::canonicalize(helper)
-        .map_err(|e| format!("'{}' cannot be resolved: {e}", display_path(helper)))?;
-    let dir = canonical
-        .parent()
-        .ok_or_else(|| format!("'{}' has no folder", display_path(&canonical)))?;
-    let objects = std::iter::once((ObjectKind::File, canonical.as_path()))
-        .chain(std::iter::once((ObjectKind::HelperDir, dir)))
-        .chain(dir.ancestors().skip(1).map(|a| (ObjectKind::Ancestor, a)));
+    let canonical = local_sibling(helper)?;
+    let mut objects: Vec<(ObjectKind, &Path)> = vec![(ObjectKind::File, canonical.as_path())];
+    for dir in [canonical.parent(), helper.parent()].into_iter().flatten() {
+        objects.push((ObjectKind::HelperDir, dir));
+        objects.extend(dir.ancestors().skip(1).map(|a| (ObjectKind::Ancestor, a)));
+    }
+    // The written and resolved chains share most folders, spelled with and
+    // without the `\\?\` prefix (and, on Windows, in any case): each folder
+    // is read once.
+    let key = |path: &Path| {
+        let shown = display_path(path);
+        if cfg!(windows) {
+            shown.to_lowercase()
+        } else {
+            shown
+        }
+    };
+    let mut seen: Vec<String> = Vec::with_capacity(objects.len());
     for (kind, path) in objects {
+        let key = key(path);
+        if path.as_os_str().is_empty() || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
         let what = display_path(path);
         let descriptor =
             read(path).map_err(|e| format!("the permissions of '{what}' cannot be read: {e}"))?;
@@ -267,8 +312,8 @@ pub fn check_install_with(
 }
 
 /// [`check_install_with`] the platform's security descriptors. Only Windows
-/// has them; elsewhere the canonical path is accepted (the service mode that
-/// calls this is Windows-only).
+/// has them; elsewhere only [`local_sibling`] is checked (the service mode
+/// that calls this is Windows-only).
 pub fn check_install(helper: &Path) -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
@@ -276,8 +321,7 @@ pub fn check_install(helper: &Path) -> Result<PathBuf, String> {
     }
     #[cfg(not(windows))]
     {
-        std::fs::canonicalize(helper)
-            .map_err(|e| format!("'{}' cannot be resolved: {e}", display_path(helper)))
+        local_sibling(helper)
     }
 }
 
@@ -718,5 +762,45 @@ mod tests {
             .is_err()
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A link in the installation folder to an executable elsewhere is
+    /// refused before any permission is read.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_elsewhere_is_refused() {
+        let root = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("orender-tracker-protection-link");
+        let _ = std::fs::remove_dir_all(&root);
+        let (install, elsewhere) = (root.join("install"), root.join("elsewhere"));
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let target = elsewhere.join("tool");
+        std::fs::write(&target, b"").unwrap();
+        let helper = install.join("omniphony-tracker");
+        std::os::unix::fs::symlink(&target, &helper).unwrap();
+        let read_nothing = |_: &Path| -> Result<Descriptor, String> { panic!("read") };
+        let refused = check_install_with(&helper, &read_nothing).unwrap_err();
+        assert!(refused.contains("own installation folder"), "{refused}");
+
+        // Even to another file of the same folder: only the file itself.
+        std::fs::remove_file(&helper).unwrap();
+        let other = install.join("tracker-other");
+        std::fs::write(&other, b"").unwrap();
+        std::os::unix::fs::symlink(&other, &helper).unwrap();
+        assert!(local_sibling(&helper).is_err());
+        // The file itself, reached through a linked folder, is accepted.
+        std::fs::remove_file(&helper).unwrap();
+        std::fs::write(&helper, b"").unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&install, &alias).unwrap();
+        assert_eq!(
+            local_sibling(&alias.join("omniphony-tracker")).unwrap(),
+            helper.canonicalize().unwrap()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
