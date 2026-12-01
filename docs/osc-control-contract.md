@@ -248,7 +248,6 @@ rebuild the topology.
 | Address | Args | Meaning |
 |---|---|---|
 | `/control/render_backend` | s | Select active backend by id (built-in or contributor). Registry option `render_backend` (group `backend`). |
-| `/control/render_backend/restore` | — | No longer supported: logged and ignored. |
 | `/control/backend/param` | `[key, value]` or `[backend_id, key, value]` | Generic backend parameter setter (schema-driven). With an explicit backend id, targets that backend (e.g. a hybrid inner backend); otherwise the selected one. |
 | `/control/hybrid/external_backend` | s | Hybrid outer backend id. Registry option `hybrid_external_backend` (group `backend`). |
 | `/control/hybrid/internal_backend` | s | Hybrid inner backend id. Registry option `hybrid_internal_backend` (group `backend`). |
@@ -877,9 +876,16 @@ It is sent when either changes and to a client when it registers. While the
 second is `1` the output's gain does not act on what that speaker plays: Studio
 strikes it through.
 
+Contract revision 11 removes `/omniphony/control/render_backend/restore`, which
+had been accepted and ignored since the backend override it reverted was
+removed. An engine now answers it like any address it does not know
+(`/omniphony/state/control_error … unknown_address`). The render backend
+state still carries `restore_backend_available`, always `false`, because
+Studios before this revision require the field.
+
 ## Tracker helper
 
-Contract revision 11 adds `/omniphony/control/head/tracking/source`,
+Contract revision 12 adds `/omniphony/control/head/tracking/source`,
 `/omniphony/control/head/tracking/helper_path` and
 `/omniphony/control/head/tracking/sony_port` (registry options
 `head_tracking_source`, `head_tracking_helper_path`,
@@ -1025,7 +1031,6 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/control/render/bridge_paths`
 - `/omniphony/control/render/input_pipe`
 - `/omniphony/control/render_backend`
-- `/omniphony/control/render_backend/restore`
 - `/omniphony/control/render_evaluation/object_size_intervals`
 - `/omniphony/control/render_evaluation/position_interpolation`
 - `/omniphony/control/render_evaluation_mode`

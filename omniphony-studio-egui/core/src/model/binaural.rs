@@ -718,6 +718,7 @@ mod tests {
             center_blend: 0.5,
             scale_m: 1.7,
             sphere: false,
+            direct: false,
         };
         let loaded = json!({
             "emittersM": [[-1.0, 1.7, 0.0], [1.0, 1.7, 0.0], [0.0, -2.0, 0.6]],

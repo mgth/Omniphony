@@ -1116,19 +1116,65 @@ impl ObjectTestRotation {
     /// 1 centred at x = 0.9, 47% of the turn runs along the wall and the source
     /// never once stops. The alternative — shrinking the radius until the circle
     /// fits — would quietly hand back a smaller circle than the one asked for.
+    ///
+    /// This is the speaker frame's orbit ([`OrbitFrame::Room`]); see
+    /// [`Self::position_in`] for the headphone frames.
     pub fn position_at(&self, base: [f32; 3], phase_turns: f32) -> [f32; 3] {
+        self.position_in(base, phase_turns, OrbitFrame::Room)
+    }
+
+    /// Where the source sits `phase_turns` into the orbit, in the frame the
+    /// output reads positions in (#892).
+    ///
+    /// - [`OrbitFrame::Room`]: the circle in room coordinates, clamped per
+    ///   axis ([`Self::position_at`]). The speakers pan inside the room.
+    /// - [`OrbitFrame::Cube`]: the same circle, not clamped. The direct
+    ///   headphone path reads a direction and a distance straight off the
+    ///   position, beyond the walls too, so a radius past the room stays a
+    ///   circle instead of running along the walls as a rounded square.
+    /// - [`OrbitFrame::Sphere`]: the circle drawn where it is heard, round the
+    ///   heard position of `base`, and stored as the sphere reading's inverse,
+    ///   the way a pose stated as an angle is. A circle in room coordinates
+    ///   is not one under the reading: its diagonals are inside the room, so
+    ///   a radius-1 orbit dipped to 0.71 between the walls.
+    ///
+    /// One `sin_cos`, plus one reading and its inverse on the sphere; no
+    /// allocation.
+    pub fn position_in(&self, base: [f32; 3], phase_turns: f32, frame: OrbitFrame) -> [f32; 3] {
         if !self.is_active() {
             return base;
         }
         let (_, u, v) = self.axis.frame();
         let (s, c) = (phase_turns * std::f32::consts::TAU).sin_cos();
         let r = self.radius;
+        let centre = match frame {
+            OrbitFrame::Sphere => omniphony_geometry::f32::sphere_reading(base),
+            OrbitFrame::Room | OrbitFrame::Cube => base,
+        };
         let mut out = [0.0f32; 3];
         for i in 0..3 {
-            out[i] = (base[i] + r * (u[i] * c + v[i] * s)).clamp(-1.0, 1.0);
+            out[i] = centre[i] + r * (u[i] * c + v[i] * s);
         }
-        out
+        match frame {
+            OrbitFrame::Room => out.map(|value| value.clamp(-1.0, 1.0)),
+            OrbitFrame::Cube => out,
+            OrbitFrame::Sphere => omniphony_geometry::f32::inverse_sphere_reading(out),
+        }
     }
+}
+
+/// The frame the object test's orbit is drawn in: the frame the output reads
+/// positions in ([`ObjectTestRotation::position_in`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrbitFrame {
+    /// The speakers, and the headphone paths that pan on loudspeakers (a
+    /// virtual room, a BRIR set): room coordinates, inside the room.
+    Room,
+    /// The direct headphone path reading the cube: room coordinates, beyond
+    /// the walls too.
+    Cube,
+    /// The direct headphone path reading the listener's sphere.
+    Sphere,
 }
 
 /// Per-speaker live params seeded from a layout: the configured delays and

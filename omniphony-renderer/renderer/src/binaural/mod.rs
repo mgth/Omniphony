@@ -13,13 +13,14 @@
 //!   → (+ shoebox early reflections, see [`reflections`])
 //!   → sum into `[L, R]`.
 //!
-//! The position is the one the source is heard at. The stage reads it in the
-//! room cube: the direction straight off it, the distance against the cube's
-//! surface. The caller decides what that position is: the source's own, or
-//! the one the sphere reading returns for it
-//! ([`omniphony_geometry::f32::sphere_reading`], the `sphere_coordinates`
-//! option), which sits in the direction a layout's speaker standing there is
-//! heard at, at the same distance to the surface.
+//! The position is the one the source is heard at: the direction straight
+//! off it, the distance as [`CueDistance`] measures it. The caller decides
+//! what that position is: the source's own, read in the room cube with the
+//! distance against the cube's surface, or the one the sphere reading
+//! returns for it ([`omniphony_geometry::f32::sphere_reading`], the
+//! `sphere_coordinates` option), which sits in the direction a layout's
+//! speaker standing there is heard at, with the distance to the room's
+//! surface as its radius.
 //!
 //! Space scaling is a single **isotropic** `unit_scale_m` (metres per ADM unit);
 //! the anisotropic `room_ratio` is deliberately *not* reused here because it
@@ -235,14 +236,34 @@ const MAX_REVERB_SEND: f32 = 4.0;
 /// Delay-line capacity for the ITD (s) — comfortably above the ~0.7 ms max.
 const ITD_MAX_S: f32 = 0.003;
 
-/// The distance (in ADM units) the distance cues — air absorption, reverb
-/// send, early reflections — see for a source at `pos`: the Chebyshev norm,
-/// which is the distance relative to the room cube's surface in the source's
-/// direction. Every point of the surface is at 1, so the speakers of a
-/// layout, which sit on that surface, read as equidistant, as they are in a
-/// real room. One max-abs per source per block, outside the sample loop.
-fn cue_distance_norm(pos: [f64; 3]) -> f32 {
-    pos[0].abs().max(pos[1].abs()).max(pos[2].abs()) as f32
+/// How the distance cues (air absorption, reverb send, early reflections)
+/// measure the distance (in ADM units) of a source at a heard position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CueDistance {
+    /// The Chebyshev norm: the distance relative to the room cube's surface
+    /// in the source's direction. Every point of the surface is at 1, so the
+    /// speakers of a layout, which sit on that surface, read as equidistant,
+    /// as they are in a real room (#753).
+    #[default]
+    Cube,
+    /// The Euclidean radius, for positions the sphere reading returns
+    /// ([`omniphony_geometry::f64::sphere_reading`]): it hears the room's
+    /// surface on the unit sphere, so the radius already is the distance to
+    /// that surface. Measuring it with the cube norm would pull a source at
+    /// a 45° bearing to 0.71 of its distance (#892).
+    Sphere,
+}
+
+impl CueDistance {
+    /// The cue distance of `pos`. One norm per source per block, outside the
+    /// sample loop.
+    #[inline]
+    pub fn of(self, pos: [f64; 3]) -> f32 {
+        match self {
+            Self::Cube => pos[0].abs().max(pos[1].abs()).max(pos[2].abs()) as f32,
+            Self::Sphere => (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt() as f32,
+        }
+    }
 }
 
 /// Cutoff (Hz) of the air-absorption low-pass for a path of `dist_m`, or
@@ -407,6 +428,9 @@ pub struct BinauralFrameParams {
     pub air_absorption: bool,
     /// How finely a direction must change before its HRIR is rebuilt.
     pub hrir_update_lattice: crate::live_params::HrirUpdateLattice,
+    /// How the distance cues measure a position's distance: against the
+    /// cube, or as the radius of a position read on the sphere.
+    pub cue_distance: CueDistance,
 }
 
 /// What the last HRIR grid build produced, for the control surface.
@@ -889,6 +913,7 @@ impl BinauralRenderer {
             ref reverb,
             air_absorption,
             hrir_update_lattice,
+            cue_distance,
         } = *params;
         debug_assert_eq!(out.len(), sample_length * 2);
         if sample_length == 0 || (input_channel_count == 0 && extra.is_none()) {
@@ -916,9 +941,9 @@ impl BinauralRenderer {
 
         // Late-reverb bus: per-channel sends accumulate here; the shared FDN
         // turns the mono sum into a decorrelated stereo tail after the loop.
-        // The reflection room, grown to contain the scene (see
-        // `reflections::room_containing_scene`): once per frame, for every
-        // channel's image sources below.
+        // The reflection room, grown to contain the scene, proportions kept
+        // (see `reflections::room_containing_scene`): once per frame, for
+        // every channel's image sources below.
         let room_m = reflections::room_containing_scene(reflections.room_size_m, unit_scale_m);
 
         let reverb_active = reverb.enabled;
@@ -1039,15 +1064,17 @@ impl BinauralRenderer {
             // cues are therefore expressed relative to the direct sound: the
             // 1/d the direct path does not apply is folded into them.
             //
-            // The distance is measured against the room cube's surface, not
-            // as a Euclidean radius (#753): positions sit on the cube, so a
+            // The distance is measured against the room's surface, not as a
+            // raw Euclidean radius (#753): positions sit on the cube, so a
             // corner of a 7.1.4 is √2 or √3 farther than a face centre while
             // a listener hears a room's speakers as equidistant. The radius
             // of the cube in the source's direction is |p|₂/|p|∞, so this
             // distance is |p|∞: 1 anywhere on the surface, nearer inside,
-            // farther outside. The cue position below keeps the direction and
-            // takes that radius.
-            let dist_norm = cue_distance_norm(pos);
+            // farther outside. A position read on the sphere already has the
+            // distance to the surface as its radius, so it is measured as
+            // one (#892). The cue position below keeps the direction and
+            // takes that distance.
+            let dist_norm = cue_distance.of(pos);
             let dist_m = (dist_norm * unit_scale_m).max(0.0);
 
             // ITD stays continuous: it is the dominant lateralisation cue, and
@@ -1139,7 +1166,7 @@ impl BinauralRenderer {
             if reflections.enabled {
                 let bank = &mut dsp.refl;
                 // The source as the distance cues see it: its direction, at
-                // the cue distance (see `cue_distance_norm`).
+                // the cue distance (see [`CueDistance`]).
                 let euclid = ((pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt()) as f32;
                 let to_cue = if euclid > 1e-9 {
                     dist_norm / euclid * unit_scale_m
@@ -1158,6 +1185,10 @@ impl BinauralRenderer {
                 // past the 20 m cap of the grown room) had every reflection
                 // arrive early by the excess, and the near wall's at zero
                 // delay — a coincident copy of the direct sound.
+                // Both come back listener-relative (the walls are mirrored
+                // in room coordinates, where the ears sit a seated height
+                // above the floor, see `reflections::EAR_HEIGHT_M`), so
+                // every distance below is measured from the ears.
                 let src_m = reflections::clamp_into_room(phys, room_m);
                 let d_src = (src_m[0] * src_m[0] + src_m[1] * src_m[1] + src_m[2] * src_m[2])
                     .sqrt()
@@ -1319,6 +1350,7 @@ mod tests {
             },
             air_absorption: false,
             hrir_update_lattice: crate::live_params::HrirUpdateLattice::default(),
+            cue_distance: CueDistance::Cube,
         }
     }
 
@@ -1876,17 +1908,18 @@ mod tests {
     }
 
     /// The room grows to contain the scene: at unit scale 3 in the default
-    /// 4 × 5 × 2.7 m room a source at the ADM boundary (3 m to the right)
-    /// used to be pulled back to the 2 m wall, with the wall's image 0.1 m
-    /// behind it. Now the room is 6.7 m wide, the source is 0.35 m from
-    /// the wall, and the nearest image trails the direct sound by 0.7 m —
-    /// 98 samples at 48 kHz — with nothing before it.
+    /// 4 × 5 × 2.7 m room a source at the ADM boundary (3 m above the ears)
+    /// used to be pulled back to the ceiling, with the ceiling's image 0.1 m
+    /// behind it. Now the room grows until the ceiling — the wall that
+    /// binds, the ears staying 1.2 m above the floor — is 0.35 m over the
+    /// cube, and the nearest image trails the direct sound by 0.7 m — 98
+    /// samples at 48 kHz — with nothing before it.
     #[test]
     fn room_grows_to_contain_the_scene() {
         let n = 2_048;
         let mut input = vec![0.0f32; n];
         input[0] = 1.0;
-        let pos = [[1.0, 0.0, 0.0]];
+        let pos = [[0.0, 0.0, 1.0]];
         let render = |enabled: bool| -> Vec<f32> {
             let params = BinauralFrameParams {
                 unit_scale_m: 3.0,
@@ -2028,11 +2061,11 @@ mod tests {
     /// speakers a room puts at one distance.
     #[test]
     fn the_cube_surface_is_equidistant_to_the_reverb() {
-        assert_eq!(cue_distance_norm([0.0, 1.0, 0.0]), 1.0);
-        assert_eq!(cue_distance_norm([1.0, 1.0, 0.0]), 1.0);
-        assert_eq!(cue_distance_norm([-1.0, -1.0, 1.0]), 1.0);
-        assert_eq!(cue_distance_norm([0.0, 0.5, 0.25]), 0.5);
-        assert_eq!(cue_distance_norm([0.0, 2.0, 0.0]), 2.0);
+        assert_eq!(CueDistance::Cube.of([0.0, 1.0, 0.0]), 1.0);
+        assert_eq!(CueDistance::Cube.of([1.0, 1.0, 0.0]), 1.0);
+        assert_eq!(CueDistance::Cube.of([-1.0, -1.0, 1.0]), 1.0);
+        assert_eq!(CueDistance::Cube.of([0.0, 0.5, 0.25]), 0.5);
+        assert_eq!(CueDistance::Cube.of([0.0, 2.0, 0.0]), 2.0);
 
         let n = 24_000;
         let mut input = vec![0.0f32; n];
@@ -2079,11 +2112,12 @@ mod tests {
     }
 
     /// A reflection arrives at the two ears with the interaural delay of its
-    /// own direction. Source at (0.9, 0.3, 0) in the default room: the first
-    /// image to land is the ceiling's (image at z = 2.7, 1.9 m beyond the
-    /// source: 267 samples), whose lateral sine is 0.9 / 2.86 = 0.31, i.e. an
-    /// ITD of 0.16 ms ≈ 8 samples with the left ear the far one. Before, both
-    /// ears received it at the same instant.
+    /// own direction. Source at (0.9, 0.3, 0) in the default room, ears
+    /// 1.2 m above the floor: the first image to land is the floor's (image
+    /// at z = −2.4, 1.63 m beyond the source: 228 samples), whose lateral
+    /// sine is 0.9 / 2.58 = 0.35, i.e. an ITD of 0.18 ms ≈ 9 samples with
+    /// the left ear the far one. Before, both ears received it at the same
+    /// instant.
     #[test]
     fn reflections_carry_their_own_itd() {
         let n = 1_024;
@@ -2123,11 +2157,11 @@ mod tests {
                 .expect("no reflection energy at all")
         };
         let (l, r) = (onset(0), onset(1));
-        assert!((250..290).contains(&r), "right-ear first reflection at {r}");
+        assert!((210..250).contains(&r), "right-ear first reflection at {r}");
         let itd = l as i64 - r as i64;
         assert!(
-            (5..=11).contains(&itd),
-            "left minus right onset {itd} samples, expected ≈ 8 (L={l}, R={r})"
+            (6..=12).contains(&itd),
+            "left minus right onset {itd} samples, expected ≈ 9 (L={l}, R={r})"
         );
     }
 

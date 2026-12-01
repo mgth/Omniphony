@@ -735,10 +735,6 @@ pub static SIMPLE_CONTROL_COMMANDS: &[Command<SimpleHandler>] = &[
     ),
     Command::exact(osc_contract::CONTROL_HEAD_CALIBRATE, head_calibrate),
     Command::exact(osc_contract::CONTROL_HEAD_RECENTER, head_recenter),
-    Command::exact(
-        osc_contract::CONTROL_RENDER_BACKEND_RESTORE,
-        render_backend_restore,
-    ),
     Command::exact(osc_contract::CONTROL_BACKEND_PARAM, backend_param),
     Command::exact(
         osc_contract::CONTROL_RENDER_EVALUATION_MODE_FROM_FILE,
@@ -2136,19 +2132,6 @@ fn head_recenter(_msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
     effects.publish_only = true;
     effects.log_message = Some("OSC: head/recenter".to_string());
     Some(effects)
-}
-
-fn render_backend_restore(
-    _msg: &OscMessage,
-    _ctx: &RuntimeControlContext,
-) -> Option<ControlEffects> {
-    Some(ControlEffects {
-        log_message: Some(
-            "OSC: render_backend/restore is no longer supported after removing from_file"
-                .to_string(),
-        ),
-        ..Default::default()
-    })
 }
 
 /// Generic backend parameter set. Two forms:
