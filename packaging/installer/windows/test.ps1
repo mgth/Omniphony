@@ -133,6 +133,23 @@ if ($service.StartMode -ne 'Auto') { Fail "service start mode after =auto: $($se
 if ($service.PathName -ne $expected) { Fail "service command line after =auto: $($service.PathName)" }
 if ($service.StartName -ne $account) { Fail "service account after =auto: $($service.StartName)" }
 
+Write-Host '== an earlier release left the service on LocalSystem: /ALLUSERS alone moves it'
+# What 0.7.x installed. The upgrade names neither /SERVICE nor a start type:
+# the service keeps its start type and its command line, and changes account.
+& sc.exe config omniphony-renderer obj= LocalSystem | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "could not put the service back on LocalSystem ($LASTEXITCODE)" }
+& sc.exe privs omniphony-renderer 'SeChangeNotifyPrivilege/SeImpersonatePrivilege' | Out-Null
+$service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
+if ($service.StartName -ne 'LocalSystem') { Fail "the stand-in for an old service: $($service.StartName)" }
+if ((Setup $v2 @('/S', '/ALLUSERS')) -ne 0) { Fail 'per-machine upgrade without /SERVICE' }
+$service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
+if ($null -eq $service) { Fail 'the upgrade removed the service' }
+if ($service.StartName -ne $account) { Fail "service account after an upgrade without /SERVICE: $($service.StartName)" }
+if ($service.StartMode -ne 'Auto') { Fail "service start mode after an upgrade without /SERVICE: $($service.StartMode)" }
+if ($service.PathName -ne $expected) { Fail "service command line after an upgrade without /SERVICE: $($service.PathName)" }
+$privs = (& sc.exe qprivs omniphony-renderer) -join "`n"
+if ($privs -match 'SeImpersonatePrivilege' -or $privs -notmatch 'SeChangeNotifyPrivilege') { Fail "service privileges after an upgrade without /SERVICE: $privs" }
+
 Write-Host '== per machine: uninstall'
 Uninstall $machine
 HasNot $machine

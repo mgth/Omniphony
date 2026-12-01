@@ -20,6 +20,9 @@
 ;                     otherwise).
 ;   /SERVICE          with /ALLUSERS: install the renderer as a Windows
 ;   /SERVICE=auto     service, started on demand, or at boot with =auto.
+;                     A service that is already there (an upgrade) is kept
+;                     without the switch, with its start type, and moved
+;                     to its own account.
 ;                     Not offered by the wizard: audio output from session 0
 ;                     is untested (docs/installer.md, step 6).
 ;   /D=<dir>          the install directory (last on the line, no quotes)
@@ -314,11 +317,20 @@ Section "-Logon start off"
   ${EndIf}
 SectionEnd
 
-; Per machine with /SERVICE only. The service Studio's "Install service"
-; creates: same name, same command line.
+; Created per machine with /SERVICE only. The service Studio's "Install
+; service" creates: same name, same command line. A service that is already
+; there is put on its own account whatever the switches: an upgrade that
+; names only /ALLUSERS must not start an earlier release's LocalSystem
+; service again, on the new binaries.
 Section "-Renderer service"
+  !insertmacro ServiceState $0
+  ; $3: "1" when there is a service to put on its own account.
+  StrCpy $3 ""
+  ${If} $0 != ""
+    StrCpy $3 "1"
+  ${EndIf}
   ${If} $Service != ""
-    !insertmacro ServiceState $0
+    StrCpy $3 "1"
     ${If} $0 != ""
       nsExec::ExecToLog 'sc.exe config ${SERVICE_NAME} binPath= "\"$INSTDIR\studio\orender.exe\" ${RENDER_ARGS}" start= $Service DisplayName= "Omniphony Renderer"'
     ${Else}
@@ -330,12 +342,15 @@ Section "-Renderer service"
     ${EndIf}
     nsExec::ExecToLog 'sc.exe description ${SERVICE_NAME} "Omniphony spatial audio renderer"'
     Pop $0
+  ${EndIf}
+  ${If} $3 == "1"
     ; Never LocalSystem. The service reads a config every account may edit,
     ; which names the native libraries it loads, and takes controls from any
     ; process on this machine: as LocalSystem, that was SYSTEM for any local
     ; user. Its own virtual account, keeping only the privileges a renderer
     ; needs (no SeImpersonatePrivilege to climb with), stops that short. An
-    ; existing service (an upgrade) moves to it too; one that cannot is
+    ; existing service (an upgrade, with or without /SERVICE) moves to it
+    ; too, keeping its start type and its command line; one that cannot is
     ; removed rather than left on LocalSystem.
     nsExec::ExecToLog 'sc.exe config ${SERVICE_NAME} obj= "${SERVICE_ACCOUNT}"'
     Pop $0
@@ -343,18 +358,37 @@ Section "-Renderer service"
       nsExec::ExecToLog 'sc.exe privs ${SERVICE_NAME} ${SERVICE_PRIVILEGES}'
       Pop $0
     ${EndIf}
-    ${If} $0 != 0
-      nsExec::ExecToLog 'sc.exe delete ${SERVICE_NAME}'
-      Pop $1
-      !insertmacro Fail "The renderer service could not be given its own account (sc.exe returned $0), and was removed."
+    ; Read back from the service manager's own record before anything starts
+    ; the service again: an exit code alone is not the account.
+    ${If} $0 == 0
+      ReadRegStr $4 HKLM "SYSTEM\CurrentControlSet\Services\${SERVICE_NAME}" "ObjectName"
+      ${If} $4 != "${SERVICE_ACCOUNT}"
+        DetailPrint "The renderer service is still registered as '$4'."
+        StrCpy $0 "account"
+      ${EndIf}
     ${EndIf}
-    ; Its config, its live sidecar and the HRTFs uploaded to it are written
-    ; there, by that account.
-    nsExec::ExecToLog 'icacls.exe "$ConfigDir" /grant "${SERVICE_ACCOUNT}:(OI)(CI)M"'
-    Pop $0
-    WriteRegStr HKLM "${UNINST_KEY}" "Service" "1"
+    ${If} $0 != 0
+      ${If} $Machine == "1"
+        nsExec::ExecToLog 'sc.exe delete ${SERVICE_NAME}'
+        Pop $1
+        !insertmacro Fail "The renderer service could not be given its own account (sc.exe: $0), and was removed."
+      ${EndIf}
+      ; A per-user run has no rights over a service: it stays as it was, and
+      ; is not started from here.
+      DetailPrint "The renderer service (${SERVICE_NAME}) could not be moved to its own account from a per-user install. Run the installer with /ALLUSERS, or install the service again from Omniphony Studio."
+      StrCpy $WasRunning ""
+    ${Else}
+      ; Its config, its live sidecar and the HRTFs uploaded to it are written
+      ; there, by that account.
+      nsExec::ExecToLog 'icacls.exe "$ConfigDir" /grant "${SERVICE_ACCOUNT}:(OI)(CI)M"'
+      Pop $0
+      ${If} $Service != ""
+        WriteRegStr HKLM "${UNINST_KEY}" "Service" "1"
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
-  ; A service stopped for the upgrade goes back to running.
+  ; A service stopped for the upgrade goes back to running, on the account
+  ; checked above.
   ${If} $WasRunning == "1"
     nsExec::ExecToLog 'sc.exe start ${SERVICE_NAME}'
     Pop $0
