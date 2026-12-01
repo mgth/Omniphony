@@ -161,31 +161,28 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
         info!(
             name = ?tracker.name,
             address = %tracker.address,
-            battery = %tracker.battery,
             "connected — streaming"
         );
-        let battery_message = match tracker.battery {
-            BatteryStatus::Invalid(_) | BatteryStatus::Unreadable => {
-                Some("battery gauge not answering — flat batteries are the usual cause".to_string())
-            }
-            BatteryStatus::Ok(pct) if pct <= ble::LOW_BATTERY_PCT => {
-                Some("battery low — replace the batteries soon".to_string())
-            }
-            _ => None,
-        };
         out.update(|s| {
             s.state = State::Waiting;
-            s.battery = match tracker.battery {
-                BatteryStatus::Ok(pct) => Some(pct),
-                _ => None,
-            };
-            s.message = battery_message;
+            s.battery = None;
+            s.message = None;
         });
 
         match ble::frames(&tracker).await {
             Ok(stream) => {
                 pin_mut!(stream);
-                follow_stream(&mut stream, &tracker, out, shutdown).await;
+                // The battery is read beside the stream, never before it: a
+                // slow gauge must not hold back the first poses.
+                let peripheral = tracker.peripheral.clone();
+                let mut battery =
+                    Battery::Reading(tokio::spawn(
+                        async move { ble::read_battery(&peripheral).await },
+                    ));
+                follow_stream(&mut stream, &tracker, &mut battery, out, shutdown).await;
+                if let Battery::Reading(task) = battery {
+                    task.abort();
+                }
             }
             Err(e) => warn!("could not subscribe to notifications: {e} — reconnecting"),
         }
@@ -209,8 +206,13 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
 /// that connection (rather than reconnecting, which is the churn that wedges
 /// this device) lets it resume on the same link when the user moves it or
 /// short-presses its button.
-async fn follow_stream<S>(stream: &mut S, tracker: &Tracker, out: &mut Output, shutdown: &Shutdown)
-where
+async fn follow_stream<S>(
+    stream: &mut S,
+    tracker: &Tracker,
+    battery: &mut Battery,
+    out: &mut Output,
+    shutdown: &Shutdown,
+) where
     S: futures::Stream<Item = ble::Frame> + Unpin,
 {
     let connected_at = Instant::now();
@@ -237,6 +239,7 @@ where
             }
             Err(_) => {}
         }
+        battery.collect(out).await;
 
         let now = Instant::now();
         let silent_for = now.duration_since(last_frame.unwrap_or(connected_at));
@@ -265,9 +268,9 @@ where
             if last_frame.is_some() {
                 info!("{DOZE_HINT} (holding the connection)");
             } else {
-                let hint = never_started_hint(tracker.battery);
+                let hint = never_started_hint(battery.known());
                 warn!(
-                    battery = %tracker.battery,
+                    battery = ?battery.known(),
                     "no orientation frame since connect — the tracker is connected but not \
                      streaming. {hint}"
                 );
@@ -280,20 +283,68 @@ where
     }
 }
 
+/// The battery reading of one connection: in flight beside the stream, then
+/// known.
+enum Battery {
+    Reading(tokio::task::JoinHandle<BatteryStatus>),
+    Known(BatteryStatus),
+}
+
+impl Battery {
+    /// Once the read has finished: log it and publish the level (and a
+    /// warning about it, if any). Costs a flag check until then.
+    async fn collect(&mut self, out: &mut Output) {
+        let Battery::Reading(task) = self else {
+            return;
+        };
+        if !task.is_finished() {
+            return;
+        }
+        let status = task.await.unwrap_or(BatteryStatus::Unreadable);
+        *self = Battery::Known(status);
+        ble::log_battery(status);
+        let warning = match status {
+            BatteryStatus::Invalid(_) | BatteryStatus::Unreadable => {
+                Some("battery gauge not answering — flat batteries are the usual cause")
+            }
+            BatteryStatus::Ok(pct) if pct <= ble::LOW_BATTERY_PCT => {
+                Some("battery low — replace the batteries soon")
+            }
+            _ => None,
+        };
+        out.update(|s| {
+            s.battery = match status {
+                BatteryStatus::Ok(pct) => Some(pct),
+                _ => None,
+            };
+            if let Some(warning) = warning {
+                s.message = Some(warning.to_string());
+            }
+        });
+    }
+
+    fn known(&self) -> Option<BatteryStatus> {
+        match self {
+            Battery::Known(status) => Some(*status),
+            Battery::Reading(_) => None,
+        }
+    }
+}
+
 /// What to try when the tracker connects but never emits a frame, ordered by
-/// what the battery reading taken at connect says.
+/// what the battery reading says (`None`: not read yet).
 ///
 /// Flat batteries are the documented first cause: the tracker accepts the
 /// link and the start command and simply never streams, which reads exactly
 /// like a doze. The tell is the battery — a dozing tracker still answers a
 /// 0x2A19 read, a flat one does not.
-fn never_started_hint(battery: BatteryStatus) -> &'static str {
+fn never_started_hint(battery: Option<BatteryStatus>) -> &'static str {
     match battery {
-        BatteryStatus::Invalid(_) | BatteryStatus::Unreadable => {
+        Some(BatteryStatus::Invalid(_) | BatteryStatus::Unreadable) => {
             "The battery gauge is not answering: replace the batteries first — that alone \
              explains a connected-but-silent tracker."
         }
-        BatteryStatus::Ok(pct) if pct <= ble::LOW_BATTERY_PCT => {
+        Some(BatteryStatus::Ok(pct)) if pct <= ble::LOW_BATTERY_PCT => {
             "Battery is low: replace the batteries before chasing anything else."
         }
         _ => {
@@ -309,9 +360,11 @@ mod tests {
 
     #[test]
     fn silent_tracker_hint_follows_the_battery() {
-        assert!(never_started_hint(BatteryStatus::Unreadable).contains("replace the batteries"));
-        assert!(never_started_hint(BatteryStatus::Invalid(255)).contains("not answering"));
-        assert!(never_started_hint(BatteryStatus::Ok(10)).contains("low"));
-        assert!(never_started_hint(BatteryStatus::Ok(90)).contains("Short-press"));
+        let hint = |b| never_started_hint(Some(b));
+        assert!(hint(BatteryStatus::Unreadable).contains("replace the batteries"));
+        assert!(hint(BatteryStatus::Invalid(255)).contains("not answering"));
+        assert!(hint(BatteryStatus::Ok(10)).contains("low"));
+        assert!(hint(BatteryStatus::Ok(90)).contains("Short-press"));
+        assert!(never_started_hint(None).contains("Short-press"));
     }
 }

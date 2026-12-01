@@ -59,9 +59,6 @@ pub struct Tracker {
     pub notify_char: Characteristic,
     pub name: Option<String>,
     pub address: String,
-    /// Battery reading taken once at connect. Flat batteries are the first
-    /// thing to rule out when no frame arrives — see [`BatteryStatus`].
-    pub battery: BatteryStatus,
 }
 
 /// At or below this percentage, warn that the batteries are about to take the
@@ -297,16 +294,23 @@ pub async fn start_on(
         )
         .await?;
 
-    // Read the battery only once the stream is armed, so a slow or failing read
-    // can never delay the first frames.
-    let battery = read_battery(&target).await;
+    Ok(Tracker {
+        peripheral: target,
+        notify_char,
+        name,
+        address,
+    })
+}
+
+/// Log a battery reading taken on a live link (see [`read_battery`]). The
+/// read is the caller's, made once the notification stream is open, so a
+/// slow or failing gauge never delays the first poses.
+pub fn log_battery(battery: BatteryStatus) {
     match battery {
         BatteryStatus::Ok(pct) if pct <= LOW_BATTERY_PCT => {
             warn!(battery = %battery, "battery low — expect the stream to stop before long")
         }
-        // A healthy level is not logged here: callers surface it on their
-        // "connected" line, so it costs no extra output.
-        BatteryStatus::Ok(_) => {}
+        BatteryStatus::Ok(pct) => info!(battery = pct, "battery level"),
         BatteryStatus::Invalid(_) | BatteryStatus::Unreadable => warn!(
             battery = %battery,
             "battery gauge is not answering sanely on a live link — flat batteries are the \
@@ -314,14 +318,6 @@ pub async fn start_on(
         ),
         BatteryStatus::Absent => debug!("device exposes no battery characteristic"),
     }
-
-    Ok(Tracker {
-        peripheral: target,
-        notify_char,
-        name,
-        address,
-        battery,
-    })
 }
 
 /// Bring up the link to a possibly-asleep tracker without spamming BlueZ.
@@ -395,8 +391,12 @@ pub fn is_definitive(error: &btleplug::Error) -> bool {
     match error {
         E::PermissionDenied | E::DeviceNotFound | E::NotSupported(_) => true,
         E::TimedOut(_) | E::NotConnected => false,
+        // BlueZ errors arrive boxed (bluez-async's `DbusError`): their
+        // display text is the D-Bus message alone ("Authentication
+        // Rejected"); the error name is only in the debug form ("D-Bus
+        // error: <message> (<name>)"), so both are searched.
         other => {
-            let text = other.to_string();
+            let text = format!("{other} {other:?}");
             DEFINITIVE_CONNECT_ERRORS
                 .iter()
                 .any(|name| text.contains(name))
@@ -484,6 +484,25 @@ mod definitive_tests {
 
     fn other(text: &str) -> E {
         E::Other(text.to_string().into())
+    }
+
+    /// As BlueZ reports it: the error name and message apart, the display
+    /// text only the message.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bluez_rejection_is_definitive_by_its_dbus_name() {
+        let rejected = E::from(bluez_async::BluetoothError::DbusError(
+            dbus::Error::new_custom(
+                "org.bluez.Error.AuthenticationRejected",
+                "Authentication Rejected",
+            ),
+        ));
+        assert!(!rejected.to_string().contains("org.bluez"), "{rejected}");
+        assert!(is_definitive(&rejected));
+        let pending = E::from(bluez_async::BluetoothError::DbusError(
+            dbus::Error::new_custom("org.bluez.Error.InProgress", "In Progress"),
+        ));
+        assert!(!is_definitive(&pending));
     }
 
     #[test]
