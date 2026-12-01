@@ -366,6 +366,11 @@ mod platform {
             sys::input::check_input_fifo(&meta, path).map_err(|e| {
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{e:#}"))
             })?;
+            // And one an earlier release left open to every account is
+            // closed to them, as `InputReader` does for the other hosts.
+            sys::input::narrow_legacy_fifo(&file, path).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{e:#}"))
+            })?;
         }
         if drain_on_open {
             let drained = drain(fd);
@@ -599,6 +604,37 @@ mod tests {
             .write_all(bytes)
             .unwrap();
         Scratch(path)
+    }
+
+    /// `orender render` on a pipe reads through this opener, not through
+    /// `sys::input::InputReader`: the FIFO an earlier release left at 0666
+    /// is narrowed here too, and one shared through a group is kept.
+    #[cfg(unix)]
+    #[test]
+    fn opening_the_pipe_closes_an_old_open_fifo_and_keeps_a_group_one() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let fifo = |name: &str, mode: u32| {
+            let path = std::env::temp_dir().join(format!(
+                "orender-sync-reader-{}-{name}.pipe",
+                std::process::id()
+            ));
+            let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            Scratch(path)
+        };
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let old = fifo("legacy", 0o666);
+        let source = platform::open_pipe(&old.0, false).expect("this user's FIFO");
+        assert_eq!(mode(&old.0), 0o600);
+        drop(source);
+
+        let shared = fifo("group", 0o620);
+        let source = platform::open_pipe(&shared.0, false).expect("this user's FIFO");
+        assert_eq!(mode(&shared.0), 0o620);
+        drop(source);
     }
 
     fn next(capture: &Capture) -> Option<ReaderMsg> {
