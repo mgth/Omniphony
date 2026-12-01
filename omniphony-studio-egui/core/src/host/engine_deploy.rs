@@ -73,6 +73,13 @@ fn deploy_dir(src_dir: &Path, dest_dir: &Path) {
             return;
         }
     };
+    // Before any file is compared: an engine that is up to date leaves its
+    // folder untouched below, and the folder must be put right all the same.
+    if dest_dir.is_dir() {
+        if let Err(e) = keep_to_owner(dest_dir) {
+            log::warn!("engine deploy: {dest_dir:?}: {e}");
+        }
+    }
     for entry in entries.flatten() {
         let src = entry.path();
         if !src.is_file() {
@@ -87,6 +94,24 @@ fn deploy_dir(src_dir: &Path, dest_dir: &Path) {
     }
 }
 
+/// Take group and other write access off the engine folder. The engine loads
+/// its bridges from it, and refuses one in a folder a group or every user
+/// may write (a umask of 002 makes it so): it is Studio's own folder, kept
+/// to its owner. Nothing to do off Unix.
+fn keep_to_owner(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir)?.permissions().mode();
+        if mode & 0o022 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode & !0o022))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 fn deploy_one(src: &Path, dest: &Path) -> std::io::Result<()> {
     let src_bytes = fs::read(src)?;
     // Copy only when the content actually changed, so an unchanged engine
@@ -97,17 +122,7 @@ fn deploy_one(src: &Path, dest: &Path) -> std::io::Result<()> {
     }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
-        // The engine loads its bridges from this folder, and refuses one in
-        // a folder a group or every user may write (a umask of 002 makes it
-        // so): it is Studio's own folder, kept to its owner.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(parent)?.permissions().mode();
-            if mode & 0o022 != 0 {
-                fs::set_permissions(parent, fs::Permissions::from_mode(mode & !0o022))?;
-            }
-        }
+        keep_to_owner(parent)?;
     }
     // Temp file + rename: atomic on the same filesystem, so a consumer either
     // sees the old library or the new one, never a torn write.
@@ -180,12 +195,25 @@ mod tests {
             .modified()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
+        // A folder an earlier Studio made under a umask of 002: put right
+        // even though no file needs copying.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o775)).unwrap();
+        }
         deploy_dir(&src, &dest);
         let after = fs::metadata(dest.join("orender.dll"))
             .unwrap()
             .modified()
             .unwrap();
         assert_eq!(before, after);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&dest).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "{mode:o}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
