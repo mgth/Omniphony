@@ -162,6 +162,22 @@ $service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
 if ($service.StartName -ne $account) { Fail "service account after an upgrade over a running service: $($service.StartName)" }
 if ($service.State -ne 'Running') { Fail "the service the upgrade stopped is not running again: $($service.State)" }
 
+Write-Host '== a service that takes 35 s to start is waited for'
+# The real renderer loads its tables before it reports running, and says so
+# with a wait hint of 120 s: a start slower than the installer's own 30 s is
+# not a failure.
+Stop-Service omniphony-renderer
+& sc.exe config omniphony-renderer binPath= "$expected --standin-start-delay 35" | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "could not slow the stand-in service down ($LASTEXITCODE)" }
+Start-Service omniphony-renderer
+if ((Get-Service omniphony-renderer).Status -ne 'Running') { Fail 'the slow stand-in service did not start' }
+$clock = [System.Diagnostics.Stopwatch]::StartNew()
+if ((Setup $v2 @('/S', '/ALLUSERS')) -ne 0) { Fail 'the upgrade gave up on a service that was still starting' }
+if ($clock.Elapsed.TotalSeconds -lt 35) { Fail "the upgrade did not wait for the service ($($clock.Elapsed.TotalSeconds) s)" }
+if ((Get-Service omniphony-renderer).Status -ne 'Running') { Fail 'the slow service is not running after the upgrade' }
+Stop-Service omniphony-renderer
+& sc.exe config omniphony-renderer binPath= $expected | Out-Null
+
 Write-Host '== a service that cannot start again fails the upgrade'
 # The service's own account cannot read a binary only administrators may:
 # the start is refused, and the installer must say so with its exit code.
