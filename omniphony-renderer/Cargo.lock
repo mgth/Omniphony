@@ -189,8 +189,7 @@ dependencies = [
 [[package]]
 name = "asio-sys"
 version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "826194e1612938c9be09b78b58323fbb2e326de3d491b4230186cf6e832d8ded"
+source = "git+https://github.com/mgth/cpal?rev=bc8d2ddaad4ca955bc6c054cfdae1fb96d570109#bc8d2ddaad4ca955bc6c054cfdae1fb96d570109"
 dependencies = [
  "bindgen 0.72.1",
  "cc",
