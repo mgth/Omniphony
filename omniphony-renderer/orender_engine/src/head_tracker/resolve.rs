@@ -183,14 +183,18 @@ pub fn engine_module_dir() -> Option<PathBuf> {
 }
 
 /// The absolute path of the file mapped at this function's address, from
-/// `/proc/self/maps` (`start-end perms offset dev inode path`).
+/// `/proc/self/maps` (`start-end perms offset dev inode path`). Read as
+/// bytes: a path there may be any bytes (another mapped file's name need
+/// not be UTF-8), and only the address fields are text.
 #[cfg(target_os = "linux")]
 fn mapped_module_path() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
     let addr = mapped_module_path as fn() -> Option<PathBuf> as usize;
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
-    maps.lines().find_map(|line| {
-        let mut fields = line.splitn(6, ' ');
-        let (start, end) = fields.next()?.split_once('-')?;
+    let maps = std::fs::read("/proc/self/maps").ok()?;
+    maps.split(|&b| b == b'\n').find_map(|line| {
+        let mut fields = line.splitn(6, |&b| b == b' ');
+        let range = std::str::from_utf8(fields.next()?).ok()?;
+        let (start, end) = range.split_once('-')?;
         let (start, end) = (
             usize::from_str_radix(start, 16).ok()?,
             usize::from_str_radix(end, 16).ok()?,
@@ -198,7 +202,9 @@ fn mapped_module_path() -> Option<PathBuf> {
         if !(start..end).contains(&addr) {
             return None;
         }
-        let path = PathBuf::from(fields.nth(4)?.trim_start());
+        let raw = fields.nth(4)?;
+        let raw = &raw[raw.iter().position(|&b| b != b' ')?..];
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(raw));
         path.is_absolute().then_some(path)
     })
 }
@@ -775,7 +781,33 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn the_mapped_module_is_this_executable() {
+        // Another mapped file whose name is not UTF-8 does not get in the
+        // way of the lookup.
+        use std::os::unix::ffi::OsStrExt;
+        let odd = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(std::ffi::OsStr::from_bytes(b"orender-tracker-maps-\xff"));
+        std::fs::write(&odd, [0u8; 4096]).unwrap();
+        let file = std::fs::File::open(&odd).unwrap();
+        // SAFETY: a private read-only mapping of a file this test owns,
+        // unmapped below.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                std::os::fd::AsRawFd::as_raw_fd(&file),
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
         let mapped = mapped_module_path().expect("this code is mapped from a file");
+        // SAFETY: the mapping made above, 4096 bytes.
+        unsafe { libc::munmap(map, 4096) };
+        std::fs::remove_file(&odd).unwrap();
         assert!(mapped.is_absolute(), "{}", mapped.display());
         assert_eq!(
             mapped.canonicalize().unwrap(),
