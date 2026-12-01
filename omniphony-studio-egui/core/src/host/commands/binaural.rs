@@ -120,7 +120,8 @@ pub fn control_brir_file(state: &SharedState, path: &str) {
 
 pub fn control_brir_head_tracking(state: &SharedState, keep_all: Option<bool>) {
     // Which measured head orientations of the room stay resident: `None`
-    // ("auto") follows the head-tracking address, `Some` forces all / front.
+    // ("auto") follows whether head tracking is in use (a helper source, or
+    // the OSC source with an address), `Some` forces all / front.
     let address = osc_contract::CONTROL_BINAURAL_BRIR_HEAD_TRACKING.to_string();
     let msg = match keep_all {
         None => OscControlMsg::SendString {

@@ -41,16 +41,19 @@ socket2.workspace = true
 # system deps — safe for the liborender cdylib). Already in the workspace lock.
 realfft.workspace = true
 
-# The helper lookup's execute-access check (faccessat with AT_EACCESS).
+# The helper lookup: its execute-access check (faccessat with AT_EACCESS)
+# and the loaded engine module's path (dladdr).
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
-# The service-mode helper check reads file permissions (owner and DACL).
+# The service-mode helper check reads file permissions (owner and DACL);
+# the helper search asks the loader which module holds the engine.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_System_LibraryLoader",
 ] }
 
 [features]

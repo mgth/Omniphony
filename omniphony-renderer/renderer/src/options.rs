@@ -899,7 +899,8 @@ fn hrir_selector(source: &crate::binaural::HrirSource) -> String {
     }
 }
 
-/// `auto` (follow the head-tracking address), `on` (every orientation) or
+/// `auto` (follow whether head tracking is in use: a helper source, or the
+/// `osc` source with an address), `on` (every orientation) or
 /// `off` (the front one only).
 fn brir_head_tracking_str(value: Option<bool>) -> &'static str {
     match value {
@@ -2841,7 +2842,8 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
         i18n_key: "binaural.oscAddressLabel",
         help_i18n_key: Some("help.binaural.oscAddress"),
         legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_ADDRESS),
-        // Empty disables tracking.
+        // Empty disables tracking with the `osc` source (a helper source
+        // ignores the address).
         set: |live, raw, _env| {
             let address = raw_str(raw)?.trim();
             live.binaural.tracking.address = (!address.is_empty()).then(|| address.to_string());

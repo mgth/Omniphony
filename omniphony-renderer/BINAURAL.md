@@ -109,10 +109,10 @@ smaller.
 | `hrir_source` | `saf` | `saf`/`kemar` (embedded measured KEMAR), `synthetic` (analytic head shadow), `sofa` (personalised set, needs the `sofa` build feature), `brir` (a measured room, see *Room responses* below; same build feature) |
 | `hrtf_sofa_path` | — | SOFA file used when `hrir_source: sofa`; kept while another source is selected, and reopened by a bare `sofa` |
 | `brir_sofa_path` | — | SOFA room-response file used when `hrir_source: brir`; kept while another source is selected, and reopened by a bare `brir` |
-| `brir_head_tracking` | — | keep every measured head orientation of the BRIR resident. Unset: follows `head_tracking.osc_address` (orientations are loaded when it is set, a single one otherwise) |
+| `brir_head_tracking` | — | keep every measured head orientation of the BRIR resident. Unset: follows whether head tracking is in use — every orientation is loaded with a helper source (`head_tracking.source: nx` or `sony`, whatever the OSC address), or with `source: osc` and `head_tracking.osc_address` set; a single one otherwise |
 | `brir_max_length_s` | `2.0` | longest response kept, seconds (`0` = whole responses) |
 | `brir_tail_floor_db` | `60` | decibels below a response's total energy at which its tail is cut |
-| `head_tracking.osc_address` | — | OSC address carrying the orientation (empty disables tracking) |
+| `head_tracking.osc_address` | — | OSC address carrying the orientation with `source: osc` (empty then disables tracking; a helper source, `nx` or `sony`, does not use it) |
 | `head_tracking.format` | `auto` | `auto` / `quat` / `rotvec` / `euler` |
 | `reflections.enabled` | `false` | shoebox early reflections (externalization) |
 | `reflections.room_width_m` | `4.0` | room extent, x (clamped 1–20 m). The three extents are minimums: the room grows to contain the scene (see *Scale* below) |
@@ -239,7 +239,11 @@ are, for when you go back to `osc`.
   executable the engine starts, and neither the machine-wide config file nor
   the control port may choose it. The engine looks for `omniphony-tracker`
   (`omniphony-tracker.exe` on Windows) next to the running executable (`orender`, or the player), then next to the engine
-  library — the directory of `$ORENDER_LIBRARY`, then the per-user engine
+  library — the directory the engine library was actually loaded from (as
+  the dynamic loader reports it, so a player that loads a standalone
+  `liborender` archive by its absolute path, like mpv's
+  `--ad-orender-library`, finds the helper shipped beside it), then the
+  directory of `$ORENDER_LIBRARY`, then the per-user engine
   directory Studio deploys `liborender` to (`~/.local/share/omniphony/lib`,
   `~/Library/Application Support/omniphony/lib`,
   `%LOCALAPPDATA%\omniphony\lib`) — then every directory of `PATH`. The
@@ -259,8 +263,9 @@ are, for when you go back to `osc`.
   privileges than the users who can reach its control port or edit its
   shared configuration, so it only ever starts the helper installed next to
   its own executable (`omniphony-tracker.exe` in the install's `studio`
-  folder). `$ORENDER_TRACKER_HELPER`, `$ORENDER_LIBRARY`, the per-user
-  engine directory and `PATH` are not searched; an `$ORENDER_TRACKER_HELPER`
+  folder). `$ORENDER_TRACKER_HELPER`, the engine library's own directory,
+  `$ORENDER_LIBRARY`, the per-user engine directory and `PATH` are not
+  searched; an `$ORENDER_TRACKER_HELPER`
   that is set is ignored, and the helper status and the log say so. Before
   starting it the service reads its permissions: the helper file, its
   folder and every folder above it must be owned by, and only modifiable
@@ -384,8 +389,9 @@ How it renders:
   what lies further into the response is computed ahead on larger blocks
   and follows later, never later than it lies into the response (within
   19 ms for reflections up to 83 ms in, 83 ms up to 0.34 s, 0.34 s for the
-  tail beyond). Without head tracking (no OSC tracking address, and the
-  `osc` source) only the orientation nearest
+  tail beyond). Without head tracking (the `osc` source with no OSC
+  tracking address; a helper source, `nx` or `sony`, always counts as
+  tracking) only the orientation nearest
   straight ahead is loaded: the memory difference is the whole set versus
   one orientation of it (a 12-loudspeaker set at 2° steps over 360° and
   half a second of response is some 400 MB resident with tracking, a few MB
@@ -549,7 +555,7 @@ carry no license at all). Accordingly:
 |---|---|---|
 | `/omniphony/control/output_mode` | `s: speaker\|binaural` | select the output stage |
 | `/omniphony/control/binaural/hrir_source` | `s: synthetic\|saf\|sofa:<path>\|brir:<path>` | HRIR set, or a room response (see *Room responses*); a bare `sofa` / `brir` reopens the file last named for it |
-| `/omniphony/control/binaural/brir/head_tracking` | `s: auto` or `i\|f` (bool) | which head orientations of a BRIR stay resident: `auto` follows the tracking address, true = all, false = front only |
+| `/omniphony/control/binaural/brir/head_tracking` | `s: auto` or `i\|f` (bool) | which head orientations of a BRIR stay resident: `auto` = all when head tracking is in use (a helper source, `nx` or `sony`, or the `osc` source with a tracking address), the front one otherwise; true = all, false = front only |
 | `/omniphony/control/binaural/brir/max_length` | `f` (s) | longest response kept (0 = whole) |
 | `/omniphony/control/binaural/brir/tail_floor` | `f` (dB) | tail cut, decibels below the response's total energy |
 | `/omniphony/control/binaural/unit_scale` | `f` (m/unit) | distance scale |
@@ -574,7 +580,7 @@ carry no license at all). Accordingly:
 | `/omniphony/control/head/quat` | `ffff` | set pose directly |
 | `/omniphony/control/head/recenter` | — | current orientation becomes "front" |
 | `/omniphony/control/head/calibrate` | `s: front\|left\|up\|reset` | three-pose sensor axis calibration (`front` also recenters) |
-| `/omniphony/control/head/tracking/address` | `s` | tracking OSC address ("" disables) |
+| `/omniphony/control/head/tracking/address` | `s` | tracking OSC address of the `osc` source ("" disables tracking there; the `nx` and `sony` sources ignore it) |
 | `/omniphony/control/head/tracking/format` | `s` | `auto\|quat\|rotvec\|euler` |
 | `/omniphony/control/head/tracking/smoothing` | `f` (0–0.99) | pose smoothing |
 | `/omniphony/control/head/tracking/invert` | `i` (bool) | mirror the rotation |

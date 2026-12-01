@@ -12,11 +12,17 @@
 //!    silently replaced by another helper found elsewhere.
 //! 2. Next to the current executable (`orender`, or the player embedding the
 //!    engine): the "one folder" install and the build tree.
-//! 3. Next to the engine library, as far as that is known without asking
-//!    the dynamic loader: the directory of `$ORENDER_LIBRARY` (how a player
-//!    is pointed at a given `liborender`), then the per-user engine directory
-//!    Studio deploys `liborender` to (`<local data>/omniphony/lib`), which is
-//!    where a player finds it by default.
+//! 3. Next to the engine library: first the directory of the module this
+//!    code was actually loaded from, as the dynamic loader reports it
+//!    (`dladdr` on Unix and macOS, `GetModuleHandleExW` on Windows), so a
+//!    host that loads a standalone `liborender` by its absolute path (mpv's
+//!    `--ad-orender-library`) finds the helper shipped beside it; then the
+//!    directory of `$ORENDER_LIBRARY` (how a player is pointed at a given
+//!    `liborender`), then the per-user engine directory Studio deploys
+//!    `liborender` to (`<local data>/omniphony/lib`), which is where a
+//!    player finds it by default. When the engine is linked into the
+//!    executable (`orender`), the module is the executable: step 2 already
+//!    covers it.
 //! 4. Every directory of `PATH` (a packaged install's `/usr/bin`).
 //!
 //! The search (steps 2 to 4) passes over a file the process cannot execute
@@ -30,8 +36,9 @@
 //! port or edit its shared configuration, so it must not start an
 //! executable they choose. Only step 2 is then tried — the service binary's
 //! own directory, the installation folder —
-//! and `$ORENDER_TRACKER_HELPER`, `$ORENDER_LIBRARY`, the per-user engine
-//! directory and `PATH` are ignored; an `$ORENDER_TRACKER_HELPER` that is
+//! and `$ORENDER_TRACKER_HELPER`, the engine module's directory,
+//! `$ORENDER_LIBRARY`, the per-user engine directory and `PATH` are
+//! ignored; an `$ORENDER_TRACKER_HELPER` that is
 //! set is reported as ignored. Where that directory is proves nothing, so
 //! before the helper found there is accepted its permissions are read
 //! ([`super::protection`]): the helper file, its folder and every folder
@@ -83,11 +90,13 @@ fn override_path(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     env(HELPER_ENV).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// The places [`resolve`] tries, in order. `exe_dir`, `env` and
-/// `restricted` ([`restrict_to_install_dir`]) are passed in so the order is
-/// testable without touching the process.
+/// The places [`resolve`] tries, in order. `exe_dir`, `module_dir` (the
+/// directory of the module holding the engine, see [`engine_module_dir`]),
+/// `env` and `restricted` ([`restrict_to_install_dir`]) are passed in so the
+/// order is testable without touching the process.
 pub fn candidates(
     exe_dir: Option<PathBuf>,
+    module_dir: Option<PathBuf>,
     env: &dyn Fn(&str) -> Option<OsString>,
     restricted: bool,
 ) -> Vec<PathBuf> {
@@ -100,6 +109,7 @@ pub fn candidates(
     }
     let mut dirs: Vec<PathBuf> = Vec::new();
     dirs.extend(exe_dir);
+    dirs.extend(module_dir);
     if let Some(lib) = env("ORENDER_LIBRARY").filter(|v| !v.is_empty()) {
         dirs.extend(Path::new(&lib).parent().map(Path::to_path_buf));
     }
@@ -134,25 +144,121 @@ pub fn resolve() -> Result<Resolved, String> {
     // integration tests point the engine at their fake helper through
     // `$ORENDER_TRACKER_HELPER`.
     if cfg!(test) {
-        return resolve_in(None, &|_| None, false);
+        return resolve_in(None, None, &|_| None, false);
     }
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let restricted = restricted_to_install_dir();
+    // Service mode never looks there: skip asking the loader at all.
+    let module_dir = if restricted {
+        None
+    } else {
+        engine_module_dir()
+    };
     resolve_in(
         exe_dir,
+        module_dir,
         &|key| std::env::var_os(key),
-        restricted_to_install_dir(),
+        restricted,
     )
+}
+
+/// The directory of the module (shared library, or executable when the
+/// engine is linked in) this code was loaded from, as the dynamic loader
+/// reports it. `None` when the loader cannot say, or names it by a relative
+/// path (glibc reports the main program by its `argv[0]`): the executable's
+/// own directory comes from [`std::env::current_exe`] instead.
+pub fn engine_module_dir() -> Option<PathBuf> {
+    module_path()
+        .filter(|path| path.is_absolute())
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+}
+
+/// The file the module containing this function was loaded from.
+#[cfg(unix)]
+fn module_path() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let addr = module_path as fn() -> Option<PathBuf> as *const libc::c_void;
+    // SAFETY: `Dl_info` is plain data (pointers and integers): all-zero is a
+    // valid value for `dladdr` to fill in.
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    // SAFETY: `addr` is the address of a function in this module and `info`
+    // a valid, writable `Dl_info`.
+    if unsafe { libc::dladdr(addr, &mut info) } == 0 || info.dli_fname.is_null() {
+        return None;
+    }
+    // SAFETY: on success `dli_fname` points to a NUL-terminated string owned
+    // by the loader, valid while the module stays loaded (this code runs in
+    // it); it is copied before returning.
+    let name = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) };
+    let bytes = name.to_bytes();
+    (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+/// The file the module containing this function was loaded from.
+#[cfg(windows)]
+fn module_path() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    let addr = module_path as fn() -> Option<PathBuf> as *const u16;
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: with FROM_ADDRESS the "name" is an address inside the module
+    // (this function); UNCHANGED_REFCOUNT takes no reference, so nothing is
+    // to be released, and this module stays loaded while its code runs.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            addr,
+            &mut module,
+        )
+    };
+    if found == 0 || module.is_null() {
+        return None;
+    }
+    // Long paths can exceed MAX_PATH: grow until the name fits.
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: `buf` is writable for `buf.len()` UTF-16 units.
+        let len =
+            unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() {
+            buf.truncate(len);
+            return Some(PathBuf::from(OsString::from_wide(&buf)));
+        }
+        if buf.len() >= 1 << 16 {
+            return None;
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn module_path() -> Option<PathBuf> {
+    None
 }
 
 /// [`resolve`] with the process's state passed in (see [`candidates`]).
 pub fn resolve_in(
     exe_dir: Option<PathBuf>,
+    module_dir: Option<PathBuf>,
     env: &dyn Fn(&str) -> Option<OsString>,
     restricted: bool,
 ) -> Result<Resolved, String> {
-    resolve_checked(exe_dir, env, restricted, &super::protection::check_install)
+    resolve_checked(
+        exe_dir,
+        module_dir,
+        env,
+        restricted,
+        &super::protection::check_install,
+    )
 }
 
 /// [`resolve_in`] with the service-mode check passed in: `protected` takes
@@ -160,11 +266,12 @@ pub fn resolve_in(
 /// checked), or why the service may not trust it.
 pub fn resolve_checked(
     exe_dir: Option<PathBuf>,
+    module_dir: Option<PathBuf>,
     env: &dyn Fn(&str) -> Option<OsString>,
     restricted: bool,
     protected: &dyn Fn(&Path) -> Result<PathBuf, String>,
 ) -> Result<Resolved, String> {
-    let candidates = candidates(exe_dir, env, restricted);
+    let candidates = candidates(exe_dir, module_dir, env, restricted);
     let overridden = override_path(env);
     let ignored = restricted.then_some(overridden.as_deref()).flatten();
     // Only a search with somewhere else to look skips what cannot run: the
@@ -311,18 +418,18 @@ mod tests {
             ("PATH", OsString::from("/usr/bin")),
             (HELPER_ENV, OsString::from("/opt/x/tracker")),
         ]);
-        let found = candidates(Some("/exe".into()), &env, false);
+        let found = candidates(Some("/exe".into()), None, &env, false);
         assert_eq!(found, vec![PathBuf::from("/opt/x/tracker")]);
         // Empty means search.
         let env = env_of(&[
             ("PATH", OsString::from("/usr/bin")),
             (HELPER_ENV, OsString::new()),
         ]);
-        assert!(candidates(Some("/exe".into()), &env, false).len() > 1);
+        assert!(candidates(Some("/exe".into()), None, &env, false).len() > 1);
     }
 
     #[test]
-    fn the_search_order_is_exe_library_engine_dir_then_path() {
+    fn the_search_order_is_exe_module_library_engine_dir_then_path() {
         let root = std::env::temp_dir().join("orender-tracker-resolve-order");
         let lib_dir = root.join("lib");
         let path_dirs = std::env::join_paths([root.join("bin1"), root.join("bin2")]).unwrap();
@@ -338,13 +445,19 @@ mod tests {
             pairs.push((key, root.join("data").into_os_string()));
         }
         let env = env_of(&pairs);
-        let found = candidates(Some(root.join("exe")), &env, false);
+        let found = candidates(
+            Some(root.join("exe")),
+            Some(root.join("module")),
+            &env,
+            false,
+        );
         let name = helper_file_name();
         let engine_dir = crate::bridge_loader::user_engine_dir(&env).unwrap();
         assert_eq!(
             found,
             vec![
                 root.join("exe").join(&name),
+                root.join("module").join(&name),
                 lib_dir.join(&name),
                 engine_dir.join(&name),
                 root.join("bin1").join(&name),
@@ -370,15 +483,20 @@ mod tests {
         }
         let exe = root.join("install");
         let only = vec![exe.join(helper_file_name())];
-        assert_eq!(candidates(Some(exe.clone()), &env_of(&pairs), true), only);
+        let module = Some(root.join("module"));
+        assert_eq!(
+            candidates(Some(exe.clone()), module.clone(), &env_of(&pairs), true),
+            only,
+            "the engine module's directory is ignored"
+        );
         pairs.push((HELPER_ENV, OsString::from("/home/user/evil")));
         let env = env_of(&pairs);
         assert_eq!(
-            candidates(Some(exe.clone()), &env, true),
+            candidates(Some(exe.clone()), None, &env, true),
             only,
             "the override is ignored"
         );
-        assert!(candidates(None, &env, true).is_empty());
+        assert!(candidates(None, None, &env, true).is_empty());
     }
 
     /// The installed helper is trusted only once the service-mode check
@@ -408,7 +526,7 @@ mod tests {
                 path.display()
             ))
         };
-        let refused = resolve_checked(Some(dir.clone()), &env, true, &refuse).unwrap_err();
+        let refused = resolve_checked(Some(dir.clone()), None, &env, true, &refuse).unwrap_err();
         assert!(
             refused.contains("only administrators can modify")
                 && refused.contains("Users (S-1-5-32-545) add files"),
@@ -419,21 +537,21 @@ mod tests {
         // Accepted: the path the check returns is the one launched.
         let launched = PathBuf::from("/checked/canonical/omniphony-tracker");
         let accept = |_: &Path| Ok(launched.clone());
-        let found = resolve_checked(Some(dir.clone()), &env, true, &accept).unwrap();
+        let found = resolve_checked(Some(dir.clone()), None, &env, true, &accept).unwrap();
         assert_eq!(found.path, launched);
 
         // Outside service mode the check is never consulted.
         checked.borrow_mut().clear();
-        let found = resolve_checked(Some(dir.clone()), &env, false, &refuse).unwrap();
+        let found = resolve_checked(Some(dir.clone()), None, &env, false, &refuse).unwrap();
         assert_eq!(found.path, installed);
         assert!(checked.borrow().is_empty());
 
         // No helper installed: not found, and nothing to check.
         std::fs::remove_dir_all(&dir).unwrap();
-        let missing = resolve_checked(Some(dir), &env, true, &refuse).unwrap_err();
+        let missing = resolve_checked(Some(dir), None, &env, true, &refuse).unwrap_err();
         assert!(missing.contains("not found"), "{missing}");
         assert!(checked.borrow().is_empty());
-        assert!(resolve_checked(None, &env, true, &refuse).is_err());
+        assert!(resolve_checked(None, None, &env, true, &refuse).is_err());
     }
 
     /// The ignored override is said, found or not, accepted or refused.
@@ -449,7 +567,7 @@ mod tests {
         std::fs::write(&installed, b"").unwrap();
         let env = env_of(&[(HELPER_ENV, OsString::from("/elsewhere/tracker"))]);
         let accept = |path: &Path| Ok(path.to_path_buf());
-        let found = resolve_checked(Some(dir.clone()), &env, true, &accept).unwrap();
+        let found = resolve_checked(Some(dir.clone()), None, &env, true, &accept).unwrap();
         assert_eq!(found.path, installed);
         assert!(
             found
@@ -459,13 +577,13 @@ mod tests {
             "{found:?}"
         );
         assert_eq!(
-            resolve_checked(Some(dir.clone()), &env_of(&[]), true, &accept)
+            resolve_checked(Some(dir.clone()), None, &env_of(&[]), true, &accept)
                 .unwrap()
                 .note,
             None
         );
         let refuse = |_: &Path| Err("'x' is owned by S-1-5-21-1".to_string());
-        let refused = resolve_checked(Some(dir.clone()), &env, true, &refuse).unwrap_err();
+        let refused = resolve_checked(Some(dir.clone()), None, &env, true, &refuse).unwrap_err();
         assert!(
             refused.contains("owned by") && refused.contains("/elsewhere/tracker"),
             "{refused}"
@@ -473,7 +591,7 @@ mod tests {
         // The platform check: off Windows it accepts the canonical path; on
         // Windows it reads the build folder's permissions, which only an
         // elevated run creates administrator-owned.
-        let platform = resolve_in(Some(dir.clone()), &env_of(&[]), true);
+        let platform = resolve_in(Some(dir.clone()), None, &env_of(&[]), true);
         #[cfg(not(windows))]
         assert_eq!(platform.unwrap().path, installed.canonicalize().unwrap());
         #[cfg(windows)]
@@ -486,7 +604,7 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).unwrap();
 
-        let missing = resolve_checked(Some(dir), &env, true, &accept).unwrap_err();
+        let missing = resolve_checked(Some(dir), None, &env, true, &accept).unwrap_err();
         assert!(
             missing.contains("service") && missing.contains("/elsewhere/tracker"),
             "{missing}"
@@ -509,7 +627,7 @@ mod tests {
         // Relative to the working directory, without touching it.
         let relative = pathdiff(&file, &cwd);
         let env = env_of(&[(HELPER_ENV, relative.into_os_string())]);
-        let found = resolve_in(None, &env, false).unwrap();
+        let found = resolve_in(None, None, &env, false).unwrap();
         assert!(found.path.is_absolute(), "{found:?}");
         assert_eq!(
             found.path.canonicalize().unwrap(),
@@ -557,26 +675,26 @@ mod tests {
         std::fs::set_permissions(&working, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = env_of(&[("PATH", bin.clone().into_os_string())]);
 
-        let found = resolve_in(Some(exe_dir.clone()), &env, false).unwrap();
+        let found = resolve_in(Some(exe_dir.clone()), None, &env, false).unwrap();
         assert_eq!(found.path, working);
         // An execute bit for others only does not let its owner run it
         // (root may run anything with an execute bit: not checked there).
         // SAFETY: `geteuid` has no preconditions.
         if unsafe { libc::geteuid() } != 0 {
             std::fs::set_permissions(&stray, std::fs::Permissions::from_mode(0o641)).unwrap();
-            let found = resolve_in(Some(exe_dir.clone()), &env, false).unwrap();
+            let found = resolve_in(Some(exe_dir.clone()), None, &env, false).unwrap();
             assert_eq!(found.path, working);
         }
         // Nothing runnable anywhere: not found.
         std::fs::set_permissions(&working, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(resolve_in(Some(exe_dir.clone()), &env, false).is_err());
+        assert!(resolve_in(Some(exe_dir.clone()), None, &env, false).is_err());
         // Named by the override, it is taken (and fails at its start,
         // reported).
         let env = env_of(&[
             ("PATH", bin.clone().into_os_string()),
             (HELPER_ENV, stray.clone().into_os_string()),
         ]);
-        let explicit = resolve_in(Some(exe_dir), &env, false).unwrap();
+        let explicit = resolve_in(Some(exe_dir), None, &env, false).unwrap();
         assert_eq!(explicit.path, stray);
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -585,8 +703,58 @@ mod tests {
     fn duplicates_keep_their_first_place() {
         let dir = PathBuf::from("/same");
         let env = env_of(&[("PATH", dir.clone().into_os_string())]);
-        let found = candidates(Some(dir.clone()), &env, false);
+        // The engine linked into the executable: its module is the executable.
+        let found = candidates(Some(dir.clone()), Some(dir.clone()), &env, false);
         assert_eq!(found, vec![dir.join(helper_file_name())]);
+    }
+
+    /// The engine library loaded by absolute path from its own folder (a
+    /// standalone `liborender` archive): the helper beside it is found
+    /// without `$ORENDER_LIBRARY`.
+    #[test]
+    fn the_helper_beside_the_loaded_engine_module_is_found() {
+        let root = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("orender-tracker-resolve-module");
+        let _ = std::fs::remove_dir_all(&root);
+        let (exe_dir, module_dir) = (root.join("player"), root.join("archive"));
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&module_dir).unwrap();
+        let helper = module_dir.join(helper_file_name());
+        std::fs::write(&helper, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env = env_of(&[]);
+        let found = resolve_in(Some(exe_dir.clone()), Some(module_dir), &env, false).unwrap();
+        assert_eq!(found.path, helper);
+        assert!(resolve_in(Some(exe_dir), None, &env, false).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The loader names the module holding this code (here the test
+    /// executable) by an absolute path to an existing folder, or not at all.
+    #[test]
+    fn the_engine_module_dir_is_an_absolute_folder() {
+        if let Some(dir) = engine_module_dir() {
+            assert!(dir.is_absolute() && dir.is_dir(), "{}", dir.display());
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            let exe = std::env::current_exe().unwrap();
+            let module = module_path().expect("the loader knows this module");
+            assert_eq!(
+                module.file_name(),
+                exe.file_name(),
+                "{} vs {}",
+                module.display(),
+                exe.display()
+            );
+        }
     }
 
     #[test]
@@ -602,7 +770,7 @@ mod tests {
             HELPER_ENV,
             OsString::from("/definitely/not/here/omniphony-tracker"),
         )]);
-        let missing = resolve_in(Some("/exe".into()), &env, false).unwrap_err();
+        let missing = resolve_in(Some("/exe".into()), None, &env, false).unwrap_err();
         assert!(
             missing.contains("/definitely/not/here/omniphony-tracker"),
             "{missing}"
