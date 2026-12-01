@@ -1580,6 +1580,7 @@ dependencies = [
  "anyhow",
  "bridge_api",
  "example_backend",
+ "libc",
  "live_log",
  "log",
  "omniphony-osc-contract",

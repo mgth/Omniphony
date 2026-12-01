@@ -32,7 +32,12 @@
 //! own directory, under the administrator-protected installation folder —
 //! and `$ORENDER_TRACKER_HELPER`, `$ORENDER_LIBRARY`, the per-user engine
 //! directory and `PATH` are ignored; an `$ORENDER_TRACKER_HELPER` that is
-//! set is reported as ignored. The switch is read here, at every start.
+//! set is reported as ignored. That directory must lie under a Program
+//! Files folder (`%ProgramFiles%`, `%ProgramFiles(x86)%`,
+//! `%ProgramW6432%`): a service registered from anywhere else (a custom or
+//! per-user folder, which ordinary users may be able to write to) starts
+//! no helper at all, and says so in its status. The switch is read here,
+//! at every start.
 //!
 //! The file found is launched by its absolute path: a relative candidate
 //! (a relative `$ORENDER_TRACKER_HELPER`, a relative `PATH` entry) names the
@@ -143,6 +148,13 @@ pub fn resolve_in(
     env: &dyn Fn(&str) -> Option<OsString>,
     restricted: bool,
 ) -> Result<Resolved, String> {
+    if restricted
+        && !exe_dir
+            .as_deref()
+            .is_some_and(|dir| in_protected_dir(dir, env))
+    {
+        return Err(unprotected_message(exe_dir.as_deref()));
+    }
     let candidates = candidates(exe_dir, env, restricted);
     let overridden = override_path(env);
     let ignored = restricted.then_some(overridden.as_deref()).flatten();
@@ -172,22 +184,59 @@ fn first_file(candidates: &[PathBuf], executable_only: bool) -> Option<PathBuf> 
         .cloned()
 }
 
-/// Whether the file at `path` can be executed, as far as its permissions
-/// tell: on Unix, any execute bit (owner, group or others — the search is
-/// a best effort, and a file only someone else may run fails at its start,
-/// reported); elsewhere every file is a candidate (`.exe` by its name).
+/// Whether this process may execute the file at `path`: on Unix, the
+/// kernel's answer for the effective user and group (`faccessat` with
+/// `AT_EACCESS`), so a file whose execute bit is someone else's is skipped
+/// like one with none; elsewhere every file is a candidate (`.exe` by its
+/// name).
 fn may_execute(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated string for the call.
+        unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                libc::X_OK,
+                libc::AT_EACCESS,
+            ) == 0
+        }
     }
     #[cfg(not(unix))]
     {
         let _ = path;
         true
     }
+}
+
+/// The administrator-protected installation roots a service's helper may
+/// come from: the Program Files folders, as the environment names them.
+const PROTECTED_ROOTS: [&str; 3] = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"];
+
+/// Whether `dir` lies under one of the [`PROTECTED_ROOTS`] (compared
+/// without regard to case, as Windows paths are).
+fn in_protected_dir(dir: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> bool {
+    let fold = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    let dir = fold(dir);
+    PROTECTED_ROOTS
+        .iter()
+        .filter_map(|key| env(key).filter(|v| !v.is_empty()))
+        .any(|root| dir.starts_with(fold(Path::new(&root))))
+}
+
+fn unprotected_message(exe_dir: Option<&Path>) -> String {
+    let dir = exe_dir.map_or_else(
+        || "an unknown folder".into(),
+        |d| format!("'{}'", d.display()),
+    );
+    format!(
+        "head tracking hardware is not available to a service run from {dir}: \
+         a service only starts the tracker helper installed under Program Files"
+    )
 }
 
 fn ignored_message(path: &Path) -> String {
@@ -330,6 +379,35 @@ mod tests {
         assert!(candidates(None, &env, true).is_empty());
     }
 
+    /// A service run from outside Program Files starts no helper, even one
+    /// installed next to it.
+    #[test]
+    fn service_mode_needs_a_protected_install_dir() {
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("orender-tracker-resolve-service-unprotected");
+        std::fs::create_dir_all(&dir).unwrap();
+        let installed = dir.join(helper_file_name());
+        std::fs::write(&installed, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let elsewhere = env_of(&[("ProgramFiles", OsString::from("/program-files"))]);
+        let refused = resolve_in(Some(dir.clone()), &elsewhere, true).unwrap_err();
+        assert!(refused.contains("Program Files"), "{refused}");
+        assert!(resolve_in(Some(dir.clone()), &env_of(&[]), true).is_err());
+        assert!(resolve_in(None, &elsewhere, true).is_err());
+        // Case does not matter; outside service mode nothing is required.
+        let upper = OsString::from(dir.parent().unwrap().to_string_lossy().to_uppercase());
+        assert!(resolve_in(Some(dir.clone()), &env_of(&[("ProgramW6432", upper)]), true).is_ok());
+        assert!(resolve_in(Some(dir.clone()), &elsewhere, false).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The ignored override is said, found or not.
     #[test]
     fn service_mode_reports_an_ignored_override() {
@@ -341,7 +419,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let installed = dir.join(helper_file_name());
         std::fs::write(&installed, b"").unwrap();
-        let env = env_of(&[(HELPER_ENV, OsString::from("/elsewhere/tracker"))]);
+        let root = dir.parent().unwrap().as_os_str().to_owned();
+        let env = env_of(&[
+            (HELPER_ENV, OsString::from("/elsewhere/tracker")),
+            ("ProgramFiles", root.clone()),
+        ]);
         let found = resolve_in(Some(dir.clone()), &env, true).unwrap();
         assert_eq!(found.path, installed);
         assert!(
@@ -352,7 +434,7 @@ mod tests {
             "{found:?}"
         );
         assert_eq!(
-            resolve_in(Some(dir.clone()), &env_of(&[]), true)
+            resolve_in(Some(dir.clone()), &env_of(&[("ProgramFiles", root)]), true)
                 .unwrap()
                 .note,
             None
@@ -432,6 +514,14 @@ mod tests {
 
         let found = resolve_in(Some(exe_dir.clone()), &env, false).unwrap();
         assert_eq!(found.path, working);
+        // An execute bit for others only does not let its owner run it
+        // (root may run anything with an execute bit: not checked there).
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::set_permissions(&stray, std::fs::Permissions::from_mode(0o641)).unwrap();
+            let found = resolve_in(Some(exe_dir.clone()), &env, false).unwrap();
+            assert_eq!(found.path, working);
+        }
         // Nothing runnable anywhere: not found.
         std::fs::set_permissions(&working, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(resolve_in(Some(exe_dir.clone()), &env, false).is_err());

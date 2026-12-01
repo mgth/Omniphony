@@ -261,7 +261,11 @@ are, for when you go back to `osc`.
   its own executable (`omniphony-tracker.exe` in the install's `studio`
   folder). `$ORENDER_TRACKER_HELPER`, `$ORENDER_LIBRARY`, the per-user
   engine directory and `PATH` are not searched; an `$ORENDER_TRACKER_HELPER`
-  that is set is ignored, and the helper status and the log say so.
+  that is set is ignored, and the helper status and the log say so. That
+  folder must lie under Program Files (`%ProgramFiles%`,
+  `%ProgramFiles(x86)%`, `%ProgramW6432%`): a service registered from any
+  other folder, which ordinary users may be able to write to, starts no
+  helper, and its helper status says why.
 - **Standby**: a renderer that stands by for a player (`--osc-yield`) stops
   its helper, and waits until it has exited, before it releases the OSC
   port, so the player's own helper finds the tracker free (the Sony port,

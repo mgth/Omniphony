@@ -817,7 +817,6 @@ fn the_live_options_silence_the_helper_with_no_render(
             && published.load(std::sync::atomic::Ordering::SeqCst) > 0
     }));
     let pid = supervisor.helper_pid().expect("running");
-    let generation = control.live_state_generation();
 
     // The option change, the head re-centred in the same write: whatever
     // turns it from here on came after the change.
@@ -849,11 +848,9 @@ fn the_live_options_silence_the_helper_with_no_render(
         published_at_change,
         "a pose read after the change was published"
     );
-    assert_eq!(state_of(&control), HelperState::Off);
-    assert!(
-        control.live_state_generation() > generation,
-        "no state rebroadcast for a paused client"
-    );
+    // The engine keeps the helper's report, which names that helper; the
+    // snapshot hides it while the options select another (the option write
+    // itself rebroadcasts the state).
     assert_eq!(
         snapshot(&control)["binaural"]["tracking"]["helper"]["state"],
         "off"

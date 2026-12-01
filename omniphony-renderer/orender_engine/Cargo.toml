@@ -41,6 +41,10 @@ socket2.workspace = true
 # system deps — safe for the liborender cdylib). Already in the workspace lock.
 realfft.workspace = true
 
+# The helper lookup's execute-access check (faccessat with AT_EACCESS).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [features]
 # Personalised HRTF loading (SOFA files) in the binaural stage.
 sofa = ["renderer/sofa"]

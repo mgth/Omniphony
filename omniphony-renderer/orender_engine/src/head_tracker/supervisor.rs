@@ -217,15 +217,15 @@ impl Notifier {
 /// `ArcSwap` store, which takes no lock.
 fn publish_locked(state: &mut State, status: HeadTrackerStatus) {
     state.status_spec = None;
-    store_status(state, status, true);
+    store_status(state, status);
 }
 
-/// Remember `status` and show it on the active engine — or `off` there when
-/// `shown` is false: the engine's live params no longer call for the helper
-/// it is about (see [`read_stdout`]), which then goes on running silenced
-/// until the engine's next rendered frame stops it. A later accepted pose
-/// shows the remembered status again ([`restore_status`]).
-fn store_status(state: &mut State, status: HeadTrackerStatus, shown: bool) {
+/// Remember `status` and publish it on the active engine with the helper it
+/// is about. The state snapshot shows it only while the engine's live
+/// options select that helper, so a status from a helper the options have
+/// moved off (still running until the supervisor stops it) is hidden, and
+/// shown again if the user switches back to it.
+fn store_status(state: &mut State, status: HeadTrackerStatus) {
     if status.state != state.status.state {
         match &status.message {
             Some(message) => log::info!("head tracker: {} ({message})", status.state.as_str()),
@@ -233,13 +233,8 @@ fn store_status(state: &mut State, status: HeadTrackerStatus, shown: bool) {
         }
     }
     if let Some(sink) = state.sinks.last() {
-        if shown {
-            sink.control
-                .set_head_tracker_status_about(status.clone(), state.status_spec.as_ref());
-        } else {
-            sink.control
-                .set_head_tracker_status(HeadTrackerStatus::default());
-        }
+        sink.control
+            .set_head_tracker_status_about(status.clone(), state.status_spec.as_ref());
     }
     state.status = status;
 }
@@ -262,17 +257,6 @@ fn wanted_by_active(state: &State, spec: &HelperSpec) -> bool {
 /// [`publish_locked`] for a status about the helper started for `spec`:
 /// dropped when the active engine asks for another helper, or for none.
 fn publish_for_locked(state: &mut State, spec: &HelperSpec, status: HeadTrackerStatus) {
-    publish_for_locked_shown(state, spec, status, true);
-}
-
-/// [`publish_for_locked`], shown on the active engine only if `shown`
-/// ([`store_status`]).
-fn publish_for_locked_shown(
-    state: &mut State,
-    spec: &HelperSpec,
-    status: HeadTrackerStatus,
-    shown: bool,
-) {
     if !wanted_by_active(state, spec) {
         return;
     }
@@ -281,7 +265,7 @@ fn publish_for_locked_shown(
     if state.status_spec.as_ref() != Some(spec) {
         state.status_spec = Some(spec.clone());
     }
-    store_status(state, status, shown);
+    store_status(state, status);
 }
 
 /// Show on `control`, an engine that becomes active asking for `spec`, the
@@ -984,8 +968,8 @@ fn read_stdout(shared: Arc<Shared>, generation: u64, spec: HelperSpec, stdout: i
                         .filter(|sink| sink.spec.as_ref() == Some(&spec))
                         .map(|sink| {
                             // The engine shows another status than this
-                            // helper's last one only after a refused pose
-                            // cleared it (below): no clone in steady state.
+                            // helper's last one only after another engine's
+                            // attach cleared it: no clone in steady state.
                             let cleared = state.status_spec.as_ref() == Some(&spec)
                                 && sink.control.head_tracker_status.load().status != state.status;
                             (Arc::clone(&sink.control), sink.publisher.clone(), cleared)
@@ -1003,26 +987,13 @@ fn read_stdout(shared: Arc<Shared>, generation: u64, spec: HelperSpec, stdout: i
                     if cleared {
                         restore_status(&shared, generation, &spec, &control);
                     }
-                } else {
-                    // The live options moved off this helper: say so now
-                    // (`set_head_tracker_status` does nothing when it is
-                    // already `off`).
-                    control.set_head_tracker_status(HeadTrackerStatus::default());
                 }
+                // A refused pose (the live options moved off this helper)
+                // leaves the engine's report alone: it names this helper,
+                // so the snapshot hides it until the options select this
+                // helper again, and then shows its latest status.
             }
             HelperLine::Status(status) => {
-                // Read before the lock, which is never held across the
-                // live params'. Statuses are rare: one more lock is fine.
-                let active = {
-                    let state = shared.lock();
-                    state
-                        .sinks
-                        .last()
-                        .filter(|sink| sink.spec.as_ref() == Some(&spec))
-                        .map(|sink| Arc::clone(&sink.control))
-                };
-                let shown =
-                    active.is_none_or(|control| super::helper_wanted(&control.live.read(), &spec));
                 let mut state = shared.lock();
                 if state.generation != generation {
                     return;
@@ -1035,7 +1006,7 @@ fn read_stdout(shared: Arc<Shared>, generation: u64, spec: HelperSpec, stdout: i
                 } else {
                     None
                 };
-                publish_for_locked_shown(&mut state, &spec, status, shown);
+                publish_for_locked(&mut state, &spec, status);
             }
             HelperLine::Other => {}
         }
@@ -1338,18 +1309,20 @@ mod tests {
         ];
         for (what, change) in changes {
             reset(change);
-            let generation = control.live_state_generation();
             helper_prints(&supervisor, &sony);
             assert!(!turned(&control), "{what}: a helper pose turned the head");
             assert_eq!(published.load(Relaxed), 1, "{what}: a pose was published");
-            assert_eq!(
-                control.head_tracker_status().state,
-                HelperState::Off,
-                "{what}: the helper's status is still shown"
-            );
+            // The report stays, naming its helper: hidden while the
+            // options select another.
             assert!(
-                control.live_state_generation() > generation,
-                "{what}: no state rebroadcast"
+                control
+                    .head_tracker_status()
+                    .shown_for(
+                        &control.live.read().binaural.tracking,
+                        control.live.read().binaural.output_mode == OutputMode::Binaural
+                    )
+                    .is_none(),
+                "{what}: the helper's status is still shown"
             );
 
             // Back to the helper's options, still with no request: its next
