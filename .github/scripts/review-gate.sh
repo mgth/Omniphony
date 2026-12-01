@@ -17,7 +17,7 @@
 # what (the reviewer and the author post from the same account):
 #
 #   - a review counts when it is submitted by an owner, member or
-#     collaborator and its body starts with
+#     collaborator and the first line of its body is exactly
 #       <!-- review-gate v1 sha=<40-hex head> verdict=<clean|blocking> -->
 #     Any other review (the author's replies, a maintainer's remark) is not
 #     a review event;
@@ -36,8 +36,8 @@
 #     review is wanted, such as a CI-only change) and the head is the commit
 #     the waiver was granted on, or covered by it (below). The run of the
 #     `labeled` event records the commit the label was added on (the event's
-#     head) in a comment of its own ("<!-- review-gate waiver sha=... -->",
-#     the latest one counts). A label without a record (the record failed,
+#     head) in a comment of its own ("<!-- review-gate waiver sha=... run=...
+#     -->"; the record of the latest label event counts, by run id). A label without a record (the record failed,
 #     or the label predates the gate) does not waive: re-add it. A push that
 #     changes the tree needs the label again or a review. A waiver does not
 #     stop the gate resolving its findings;
@@ -69,8 +69,8 @@
 # Inputs (environment): GITHUB_REPOSITORY, GH_TOKEN, and either SHA (one
 # head commit to publish for, or `all`, which starts one run per open head
 # into main) or PR (one pull request, DRY_RUN only: prints its verdict, as the
-# local review queue reads it). WAIVER_EVENT is the number of a pull request
-# whose waiver label was just added on SHA (recorded before evaluating). Run from a checkout of main with full
+# local review queue reads it). RECORD_WAIVER=<number> with SHA only records
+# that the waiver label of that pull request was just added on SHA. Run from a checkout of main with full
 # history. DRY_RUN=1 prints the changes instead of making them, and may
 # replay a pull request as it stood at AS_OF (an ISO time) with head
 # AS_HEAD, or read REVIEWS_FILE and COMMENTS_FILE (one JSON object per line,
@@ -139,8 +139,8 @@ judge_reviews() {
     --slurpfile reviews "$tmp/reviews" --slurpfile comments "$tmp/comments" '
     def trusted: (.author_association // "") | IN("OWNER", "MEMBER", "COLLABORATOR");
     def tag: (.body | capture("^\\s*\\[P(?<p>[0-3])\\]") | .p | tonumber) // null;
-    def marker: (.body // "")
-      | capture("^\\s*<!-- review-gate v1 sha=(?<sha>[0-9a-f]{40}) verdict=(?<verdict>clean|blocking) -->");
+    def marker: (.body // "") | split("\n")[0] | sub("\r$"; "")
+      | capture("^<!-- review-gate v1 sha=(?<sha>[0-9a-f]{40}) verdict=(?<verdict>clean|blocking) -->$");
     def decision: (.body | capture("^\\s*(?<d>Verified fixed on|Still open on|Accepted risk on) [0-9a-f]{40}:") | .d) // null;
     ($comments | map(select(.created_at <= $asof))) as $comments
     | [ $reviews[]
@@ -214,23 +214,24 @@ publish() { # <sha> <state> <description>
     -f description="${3:0:140}" -f target_url="$run_url" >/dev/null
 }
 
-waiver_marker="<!-- review-gate waiver sha="
-
-# The commit the latest waiver record names (empty when there is none).
-# Only the workflow's own comments count.
+# The commit the waiver record of the latest label event names (empty when
+# there is none). Only the workflow's own comments count, and records are
+# ordered by the run of the `labeled` event that wrote them (run ids follow
+# event order, and a re-run keeps its id), not by when they were posted.
 waiver_sha() { # <number>
   local bodies
   bodies="$(gh api "repos/$repo/issues/$1/comments" --paginate \
     --jq ".[] | select(.user.login == \"github-actions[bot]\") | .body")" || return 1
-  { grep -oE "^<!-- review-gate waiver sha=[0-9a-f]{40} -->" <<<"$bodies" || true; } \
-    | tail -n 1 | grep -oE "[0-9a-f]{40}" || true
+  { grep -oE "^<!-- review-gate waiver sha=[0-9a-f]{40} run=[0-9]+ -->" <<<"$bodies" || true; } \
+    | sed -E 's/.*sha=([0-9a-f]{40}) run=([0-9]+).*/\2 \1/' | sort -n | tail -n 1 | cut -d' ' -f2
 }
 
-# Records the commit a waiver label was added on. Fails when the comment
-# could not be posted: the waiver then does not hold.
+# Records the commit a waiver label was added on, with the run of that
+# label event. Fails when the comment could not be posted: the waiver then
+# does not hold.
 record_waiver() { # <number> <sha>
   log "#$1: recording the waiver on ${2:0:8}"
-  act gh api -X POST "repos/$repo/issues/$1/comments" -f body="$waiver_marker$2 -->
+  act gh api -X POST "repos/$repo/issues/$1/comments" -f body="<!-- review-gate waiver sha=$2 run=${GITHUB_RUN_ID:-0} -->
 Review gate: the \`$waiver\` label covers \`$2\`. A later push that changes the change needs a review, or the label again (remove and re-add it)." >/dev/null
 }
 
@@ -353,11 +354,15 @@ if [ -n "${SHA:-}" ]; then
   # One commit per publishing run: the run's concurrency group is that
   # commit, so no other run writes it meanwhile.
   [[ "$SHA" =~ $sha_re ]] || { log "::error::SHA must be one full commit id, or all"; exit 1; }
-  if [ -n "${WAIVER_EVENT:-}" ]; then
-    # The label was just added on this head (the event's, even if the pull
-    # request has moved since): record it before anything reads it.
-    record_waiver "$WAIVER_EVENT" "$SHA" \
-      || log "::error::#$WAIVER_EVENT: could not record the waiver; it does not hold until the label is added again"
+  if [ -n "${RECORD_WAIVER:-}" ]; then
+    # Record mode (its own job, outside the per-commit queue, so a sweep
+    # coalescing the queue cannot drop it): the label was just added on SHA,
+    # the event's head even if the pull request has moved since.
+    record_waiver "$RECORD_WAIVER" "$SHA" || {
+      log "::error::#$RECORD_WAIVER: could not record the waiver; it does not hold until the label is added again"
+      exit 1
+    }
+    exit 0
   fi
   publish_sha "$SHA"
   exit

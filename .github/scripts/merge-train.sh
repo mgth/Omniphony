@@ -109,8 +109,12 @@ gate_state() { # <sha>
 # and be dispatched again, forever. Runs carry their head in their name.
 gate_cooldown_minutes=30
 dispatch_gate() { # <number> <sha>
-  local last
-  if ! last="$(gh run list -R "$repo" --workflow review-gate.yml --limit 100 --json displayTitle,createdAt \
+  local last since
+  # Every run created in the cooldown window, not the latest N: many heads
+  # can have newer runs than this one.
+  since="$(date -u -d "-${gate_cooldown_minutes} min" +%Y-%m-%dT%H:%M:%SZ)"
+  if ! last="$(gh run list -R "$repo" --workflow review-gate.yml --created ">=$since" --limit 1000 \
+    --json displayTitle,createdAt \
     --jq "[.[] | select(.displayTitle | contains(\"$2\")) | .createdAt] | max // empty")"; then
     # Unknown history: do not dispatch (each completion would start another
     # one); the scheduled tick tries again.

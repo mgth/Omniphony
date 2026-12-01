@@ -7,8 +7,8 @@ Every review posted on a pull request into `main` follows this contract. The
 reads it and nothing else, so the format is not optional: a review that does
 not follow it does not count, and the pull request waits.
 
-1. **One review per head commit.** The review body starts with this line,
-   exactly (an HTML comment, invisible on GitHub):
+1. **One review per head commit.** The first line of the review body is
+   exactly this, and nothing else (an HTML comment, invisible on GitHub):
 
    ```
    <!-- review-gate v1 sha=<full 40-character head SHA> verdict=<clean|blocking> -->
@@ -60,7 +60,13 @@ not follow it does not count, and the pull request waits.
 - A risk is accepted only by a maintainer, by adding it to "Accepted risks"
   in a reviewed change; an author never adds one to settle their own finding.
 - A change that needs no review (CI configuration only, for instance) can
-  carry the `review-waived` label, set by a maintainer.
+  carry the `review-waived` label, set by a maintainer. It covers the commit
+  it was added on; after a push that changes the change, add it again.
+- A pull request from a fork is not reviewed automatically: the automated
+  reviewer builds and runs the code it reviews. A maintainer who has read
+  the change adds the `review-requested` label; the reviewer then reviews
+  the head it first sees the label on, and removes the label (one review
+  per label; a new push needs it again).
 
 ### Accepted risks
 
@@ -83,3 +89,12 @@ is accepted, and what would close it.
   (auto-merge also waits for that head's CI). Every transition and a
   15-minute sweep re-evaluate shared heads. Closed by a
   pull-request-scoped check, which needs the same GitHub App.
+- **Review edits between evaluations** (accepted 2026-12-01,
+  mgth/Omniphony#905). A pull request can remove the review-events.yml
+  relay, the only trigger that runs on review edits and dismissals. A review
+  edited from clean to blocking on such a pull request then keeps its earlier
+  success until the local review queue notices the divergence (each 5
+  minutes while the maintainer's machine is on, at most one re-run per
+  commit every 15 minutes) or the 15-minute sweep runs; removing the relay
+  is also a visible change the review would report. Closed by the same
+  GitHub App, receiving review events directly.

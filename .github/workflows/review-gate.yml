@@ -48,14 +48,6 @@ on:
         required: true
         default: all
 
-# One writer per commit: a status belongs to a commit, and two pull requests
-# can share a head. Runs queue rather than overlap, so a run that read an
-# older review never publishes after one that read a newer one; GitHub keeps
-# only the newest waiting run, which reads the review when it starts.
-concurrency:
-  group: review-gate-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || inputs.sha || 'sweep' }}
-  cancel-in-progress: false
-
 permissions:
   contents: read
   actions: write        # `sha: all` starts one run per head
@@ -64,11 +56,52 @@ permissions:
   issues: write         # record the commit a waiver was granted on
 
 jobs:
+  # Outside the per-commit queue below: GitHub keeps only the newest waiting
+  # run of a concurrency group, so a sweep arriving for the same commit
+  # could otherwise drop the one run that knows the label was just added.
+  record-waiver:
+    name: Record the waiver
+    if: >-
+      github.event_name == 'pull_request_target' && github.event.action == 'labeled'
+      && github.event.label.name == 'review-waived'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: main
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Record the head the label was added on
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RECORD_WAIVER: ${{ github.event.pull_request.number }}
+        run: |
+          if [ ! -x .github/scripts/review-gate.sh ]; then
+            echo "::notice::review-gate.sh is not on main yet; nothing to record"
+            exit 0
+          fi
+          .github/scripts/review-gate.sh
+
   evaluate:
     name: Check the review
+    needs: record-waiver
     # A dispatch must be of main; the other triggers already run a protected
     # branch's copy (pull_request_target: the base, here main or release).
-    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    # Runs after the waiver record, whether that job ran, was skipped or failed.
+    if: >-
+      !cancelled()
+      && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
+    # One writer per commit: a status belongs to a commit, and two pull
+    # requests can share a head. Runs queue rather than overlap, so a run that
+    # read an older review never publishes after one that read a newer one;
+    # GitHub keeps only the newest waiting run, which reads the review when it
+    # starts.
+    concurrency:
+      group: review-gate-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || inputs.sha || 'sweep' }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -101,7 +134,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || inputs.sha || 'all' }}
-          WAIVER_EVENT: ${{ github.event.action == 'labeled' && github.event.label.name == 'review-waived' && github.event.pull_request.number || '' }}
         run: |
           if [ ! -x .github/scripts/review-gate.sh ]; then
             echo "::notice::review-gate.sh is not on main yet; nothing to check"
