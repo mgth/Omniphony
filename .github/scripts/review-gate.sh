@@ -50,7 +50,8 @@
 #
 # The last review covers the head when the head is the commit it names, or
 # when the head's tree is exactly what merging that commit with the main
-# commit the head contains gives, without conflict. So the merge train's
+# commit the head contains gives, without conflict, and that main commit
+# descends from the one the reviewed commit was on. So the merge train's
 # "merge main" commits keep the review; any other change, a moved edit, a
 # changed binary or a hand-resolved conflict asks for a re-review.
 #
@@ -72,14 +73,12 @@
 # local review queue reads it). RECORD_LABEL=<label> RECORD_PR=<number> with
 # SHA and LABELED_AT (the event's time) only records that the label was just
 # added to that pull request on SHA. Run from a checkout of main with full
-# history. DRY_RUN=1 prints the changes instead of making them, and may
-# replay a pull request as it stood at AS_OF (an ISO time) with head
-# AS_HEAD (reviews only: a pull request that ever carried the waiver label,
-# or whose review comments were edited after AS_OF, is refused, since the
-# replay reads today's labels and texts; review bodies have no edit time), or read REVIEWS_FILE and COMMENTS_FILE (one JSON object per line,
-# as the API pages them) instead of the API:
+# history. DRY_RUN=1 prints the changes instead of making them, and may read
+# REVIEWS_FILE and COMMENTS_FILE (one JSON object per line, as the API pages
+# them) instead of the API, for tests on fixtures. There is no replay of a
+# past state: labels, records and comment texts are only known as they are
+# now.
 #   PR=903 GITHUB_REPOSITORY=mgth/Omniphony DRY_RUN=1 .github/scripts/review-gate.sh
-#   PR=901 AS_OF=2026-11-30T18:20:00Z AS_HEAD=f9477007 DRY_RUN=1 ...
 set -euo pipefail
 
 repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must name the repository}"
@@ -115,9 +114,15 @@ have_commit() { # <sha>
 # exactly the conflict-free merge of <reviewed> with the main commit the
 # head contains.
 covered() { # <reviewed> <head>
-  local mb merged
+  local mb rmb merged
   have_commit "$1" && have_commit "$2" || return 1
   mb="$(git merge-base "origin/$base" "$2")" || return 1
+  # The head must not sit on an older main than the reviewed commit did: a
+  # force-push onto an earlier base can rebuild the same tree while the
+  # change against today's main grows (a feature main reverted since
+  # comes back on merge).
+  rmb="$(git merge-base "origin/$base" "$1")" || return 1
+  git merge-base --is-ancestor "$rmb" "$mb" || return 1
   merged="$(git merge-tree --write-tree --no-messages "$1" "$mb" 2>/dev/null)" || return 1
   [ "$merged" = "$(git rev-parse "$2^{tree}")" ]
 }
@@ -139,8 +144,7 @@ fetch_reviews() { # <number>
 # without a settling decision, P3 included: the re-review answers them all),
 # findings: [GraphQL node ids of every finding of a marked review]}.
 judge_reviews() {
-  # AS_OF (a dry run only) replays the reviews as they stood at that time.
-  jq -n --arg asof "${AS_OF:-9999}" \
+  jq -n \
     --slurpfile reviews "$tmp/reviews" --slurpfile comments "$tmp/comments" '
     def trusted: (.author_association // "") | IN("OWNER", "MEMBER", "COLLABORATOR");
     # Bodies can be empty or null (a thread reply files an empty review):
@@ -151,10 +155,8 @@ judge_reviews() {
     def marker: (.body // "") | (split("\n") | .[0] // "") | sub("\r$"; "")
       | capture("^<!-- review-gate v1 sha=(?<sha>[0-9a-f]{40}) verdict=(?<verdict>clean|blocking) -->$");
     def decision: ((.body // "") | capture("^(?<d>Verified fixed on|Still open on|Accepted risk on) [0-9a-f]{40}:") | .d) // null;
-    ($comments | map(select(.created_at <= $asof))) as $comments
-    | [ $reviews[]
-        | select((.submitted_at // "") <= $asof
-                 and .state != "PENDING" and .state != "DISMISSED" and trusted)
+    [ $reviews[]
+        | select(.state != "PENDING" and .state != "DISMISSED" and trusted)
         | . as $r
         | marker
         | {id: $r.id, at: $r.submitted_at, sha, verdict} ]
@@ -431,23 +433,7 @@ fi
 n="${PR:?set SHA, or PR with DRY_RUN=1}"
 pr="$(gh api "repos/$repo/pulls/$n")" || { log "::error::#$n: could not read the pull request"; exit 1; }
 head="$(jq -r .head.sha <<<"$pr")"
-head="$(git rev-parse "${AS_HEAD:-$head}" 2>/dev/null || echo "${AS_HEAD:-$head}")"
 waived="$(jq --arg w "$waiver" '[.labels[].name] | index($w) != null' <<<"$pr")"
-if [ -n "${AS_OF:-}" ]; then
-  # A replay reads today's labels, waiver records and comment bodies; it
-  # does not rebuild them as they stood at AS_OF. Refuse what it cannot
-  # reconstruct rather than print a wrong verdict.
-  if [ "$waived" = true ] || [ -n "$(gh api "repos/$repo/issues/$n/events?per_page=100" --paginate \
-       --jq ".[] | select(.event == \"labeled\" and .label.name == \"$waiver\") | .created_at")" ]; then
-    log "::error::#$n: AS_OF replays do not reconstruct waivers, and this pull request has carried the $waiver label"
-    exit 1
-  fi
-  if [ -z "${COMMENTS_FILE:-}" ] && [ -n "$(gh api "repos/$repo/pulls/$n/comments" --paginate \
-       --jq ".[] | select(.created_at <= \"$AS_OF\" and .updated_at > \"$AS_OF\") | .id")" ]; then
-    log "::error::#$n: a review comment written before AS_OF was edited after it; the replay cannot read its earlier text"
-    exit 1
-  fi
-fi
 evaluate "$n" "$head" "$waived"
 if [ "$v_state" = success ]; then
   resolve_findings "$n" "$v_findings"
