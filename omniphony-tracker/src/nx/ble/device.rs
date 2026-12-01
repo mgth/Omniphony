@@ -150,6 +150,8 @@ pub struct Adapters {
     key: String,
     /// Whether discovery runs on `current` for good ([`DISCOVERY_STAYS_ON`]).
     discovering: bool,
+    /// How many adapters the last listing had.
+    count: usize,
 }
 
 /// CoreBluetooth (macOS) and WinRT (Windows) give one adapter, and btleplug
@@ -170,16 +172,15 @@ impl Adapters {
     /// Open the session and start on its first adapter.
     pub async fn open() -> Result<Self, NxError> {
         let manager = Manager::new().await?;
-        let (key, current) = Self::listed(&manager)
-            .await?
-            .into_iter()
-            .next()
-            .ok_or(NxError::NoAdapter)?;
+        let listed = Self::listed(&manager).await?;
+        let count = listed.len();
+        let (key, current) = listed.into_iter().next().ok_or(NxError::NoAdapter)?;
         Ok(Self {
             manager,
             current,
             key,
             discovering: false,
+            count,
         })
     }
 
@@ -211,6 +212,11 @@ impl Adapters {
         &self.current
     }
 
+    /// Whether there is another adapter to try (as of the last listing).
+    pub fn several(&self) -> bool {
+        self.count > 1
+    }
+
     /// Move to the adapter after the current one, by name, among those there
     /// are now (wrapping round; the same one when it is the only one). None at
     /// all is an error.
@@ -226,6 +232,7 @@ impl Adapters {
             return Err(NxError::NoAdapter);
         }
         let count = listed.len();
+        self.count = count;
         // The first one named after the current one; the first of all when
         // the current one is the last (or gone).
         let next = listed
@@ -252,11 +259,9 @@ impl Adapters {
             return Ok(false);
         };
         warn!("the Bluetooth adapter is gone ({gone}): looking for another");
-        let (key, adapter) = Self::listed(&self.manager)
-            .await?
-            .into_iter()
-            .next()
-            .ok_or(NxError::NoAdapter)?;
+        let listed = Self::listed(&self.manager).await?;
+        self.count = listed.len();
+        let (key, adapter) = listed.into_iter().next().ok_or(NxError::NoAdapter)?;
         self.key = key;
         self.current = adapter;
         self.discovering = false;
@@ -486,7 +491,16 @@ pub fn log_battery(battery: BatteryStatus) {
 /// A connect error that waiting cannot cure ([`is_definitive`]: pairing
 /// rejected, permission denied, the device or adapter gone) is returned, so
 /// the caller reports it instead of showing a sleeping tracker.
-pub async fn wait_for_connection(target: &Peripheral) -> Result<(), NxError> {
+///
+/// `limit` bounds the wait ([`NxError::ConnectTimeout`]): with another adapter
+/// to try, a tracker this one keeps failing to reach (a stale pairing whose
+/// connects abort) may be reachable there. `None` waits for as long as it
+/// takes, the right thing for a sleeping tracker on the only adapter.
+pub async fn wait_for_connection(
+    target: &Peripheral,
+    limit: Option<Duration>,
+) -> Result<(), NxError> {
+    let started = Instant::now();
     const POLL: Duration = Duration::from_secs(2);
     const REARM_EVERY: Duration = Duration::from_secs(60);
     const HINT_EVERY: Duration = Duration::from_secs(120);
@@ -510,6 +524,11 @@ pub async fn wait_for_connection(target: &Peripheral) -> Result<(), NxError> {
         }
         tokio::time::sleep(POLL).await;
         let now = Instant::now();
+        if let Some(limit) = limit
+            && now.duration_since(started) >= limit
+        {
+            return Err(NxError::ConnectTimeout(limit.as_secs()));
+        }
         if now.duration_since(last_rearm) >= REARM_EVERY {
             // Re-arm in case the pending connect was dropped; "In Progress" (one
             // is still pending) is expected and harmless here.

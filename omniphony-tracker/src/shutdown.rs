@@ -93,7 +93,10 @@ impl Shutdown {
     /// source may never write again, and would keep its device or port.
     ///
     /// Unix: `poll` reports the closed peer as an error or hang-up on the
-    /// write end.
+    /// write end. Linux raises `POLLERR` there with no event requested. XNU
+    /// (macOS) registers no filter for an empty event mask, so `POLLIN` is
+    /// asked for: on a pipe's write end its read filter fires only with the
+    /// peer's EOF (`POLLHUP`), as nothing is ever read from that end.
     #[cfg(unix)]
     pub fn watch_stdout_closed(&self) {
         // SAFETY: `fstat` fills a zeroed, owned `stat` for fd 1.
@@ -111,14 +114,19 @@ impl Shutdown {
         let spawned = std::thread::Builder::new()
             .name("stdout-closed".into())
             .spawn(move || {
+                const EVENTS: libc::c_short = if cfg!(target_os = "macos") {
+                    libc::POLLIN
+                } else {
+                    0
+                };
                 loop {
                     let mut fd = libc::pollfd {
                         fd: libc::STDOUT_FILENO,
-                        events: 0,
+                        events: EVENTS,
                         revents: 0,
                     };
-                    // SAFETY: one valid pollfd; no events requested, so only
-                    // POLLERR / POLLHUP / POLLNVAL can wake it.
+                    // SAFETY: one valid pollfd; only POLLERR / POLLHUP /
+                    // POLLNVAL (and, on macOS, POLLIN) can wake it.
                     let n = unsafe { libc::poll(&mut fd, 1, -1) };
                     if n < 0 {
                         if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
@@ -130,6 +138,9 @@ impl Shutdown {
                     if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                         break;
                     }
+                    // Readable without a hang-up: a socket whose peer sent
+                    // something. Not a closure; do not spin on it.
+                    std::thread::sleep(Duration::from_millis(100));
                 }
                 // Arm the deadline first: a log line can block on stderr.
                 me.request();

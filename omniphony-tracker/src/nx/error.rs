@@ -19,6 +19,9 @@ pub enum NxError {
     #[error("characteristic {0} not found on the device (wrong device, or not yet paired?)")]
     MissingCharacteristic(&'static str),
 
+    #[error("the tracker did not connect on this adapter within {0} s")]
+    ConnectTimeout(u64),
+
     #[error("bluetooth error: {0}")]
     Bt(#[from] btleplug::Error),
 }

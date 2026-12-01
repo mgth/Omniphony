@@ -45,6 +45,10 @@ const NOT_FOUND_HINT: &str =
 const DOZE_HINT: &str =
     "stream stopped — tracker dozing; move it or short-press its button to wake it";
 
+/// With several adapters, how long a connection may stay pending on one before
+/// the next is tried (one adapter: no limit, the tracker may just be asleep).
+const PENDING_CONNECT_LIMIT: Duration = Duration::from_secs(20);
+
 /// Run the source until shutdown. `Err` only for fatal errors (no adapter, no
 /// Bluetooth service).
 pub fn run(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdown) -> Result<()> {
@@ -135,7 +139,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
         } else {
             info!(?name, %address, "connecting to tracker (will wait if it is asleep)");
             let connected = tokio::select! {
-                r = ble::wait_for_connection(&target) => r,
+                r = ble::wait_for_connection(&target, adapters.several().then_some(PENDING_CONNECT_LIMIT)) => r,
                 _ = wait_shutdown(shutdown) => {
                     // Drop the pending connect so BlueZ does not complete it
                     // for nobody.
@@ -148,9 +152,10 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                 out.set_state(State::Connecting, Some(e.to_string()));
                 // A device that vanished with its adapter is found again,
                 // on the replacement, by the next scan. Otherwise the error
-                // is definitive for this controller (`wait_for_connection`
-                // returns no other: a stale pairing, permission refused), so
-                // the next scan is on the next one, which may reach it.
+                // is definitive for this controller (a stale pairing,
+                // permission refused), or the pending connect outlived its
+                // limit with another adapter to try: either way the next
+                // scan is on the next adapter, which may reach it.
                 if !adapters.replace_if_gone().await? {
                     adapters.advance().await?;
                 }
