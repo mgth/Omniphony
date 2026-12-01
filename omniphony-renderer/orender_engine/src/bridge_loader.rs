@@ -514,7 +514,7 @@ fn is_combined_library(path: &Path) -> bool {
 /// `combined`, sorted by name, whether `combined` itself is still there or
 /// not; a relative folder is tried where a relative bridge path is.
 fn family_libraries_beside(combined: &Path) -> Vec<PathBuf> {
-    if sys::trust::is_network_path(combined) {
+    if sys::trust::is_network_path(combined) || is_drive_relative(combined) {
         return Vec::new();
     }
     let parent = combined.parent().unwrap_or(Path::new(""));
@@ -695,6 +695,14 @@ fn network_refusal(path: &Path, origin: &str) -> Option<String> {
 /// library of the same name. Returns the candidate when it is an existing
 /// file, else `None`.
 fn resolve_requested(path: &Path) -> Option<PathBuf> {
+    if is_drive_relative(path) {
+        log::warn!(
+            "bridge path '{}' is relative to the current folder of its drive, which \
+             changes with the folder the host was started from; give the full path",
+            path.display()
+        );
+        return None;
+    }
     if path.is_absolute() {
         return path.is_file().then(|| path.to_path_buf());
     }
@@ -702,6 +710,27 @@ fn resolve_requested(path: &Path) -> Option<PathBuf> {
         .into_iter()
         .map(|base| base.join(path))
         .find(|cand| cand.is_file())
+}
+
+/// Whether `path` is a Windows drive-relative path (`C:plugins`,
+/// `C:x_bridge.dll`): a drive letter without a root, which names a place
+/// under that drive's *current* folder. It is not absolute, and joining it
+/// to a folder gives it back unchanged, so it would be looked up wherever
+/// the host was started from: exactly what a relative bridge path must
+/// never do. Such a path is refused, unprobed. Always `false` off Windows.
+fn is_drive_relative(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        ) && !path.is_absolute()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// Base directories a *relative* requested bridge path is resolved against:
@@ -860,7 +889,13 @@ fn discovery_dirs(
     dirs.extend(exe_dir.clone());
     if let Some(dir) = env("ORENDER_BRIDGE_DIR").filter(|dir| !dir.is_empty()) {
         let dir = PathBuf::from(dir);
-        if dir.is_absolute() {
+        if is_drive_relative(&dir) {
+            log::warn!(
+                "ORENDER_BRIDGE_DIR names '{}', relative to the current folder of its \
+                 drive; ignored (give the full path)",
+                dir.display()
+            );
+        } else if dir.is_absolute() {
             dirs.push(dir);
         } else if let Some(exe_dir) = &exe_dir {
             // Against the host executable's folder, as a relative bridge
@@ -1178,6 +1213,61 @@ mod tests {
         let got = resolve_bridge(Some(Path::new(&name)), None);
         fs::remove_file(&planted).ok();
         assert!(got.is_err(), "resolved in the working directory: {got:?}");
+    }
+
+    /// A Windows drive-relative path (`C:plugins`) names a place under the
+    /// drive's current folder, and joining it to the executable's folder
+    /// gives it back unchanged: it is refused for a requested path and for
+    /// both discovery variables, never probed or scanned.
+    #[cfg(windows)]
+    #[test]
+    fn drive_relative_paths_are_refused_unprobed() {
+        // On the drive of the working directory, so that probing it would
+        // find the planted files.
+        let cwd = std::env::current_dir().unwrap();
+        let drive = match cwd.components().next() {
+            Some(std::path::Component::Prefix(prefix)) => {
+                prefix.as_os_str().to_string_lossy().into_owned()
+            }
+            other => panic!("the working directory has no drive: {other:?}"),
+        };
+        if !drive.ends_with(':') {
+            return; // a UNC working directory has no drive-relative form
+        }
+        let name = format!("orender_{}_drive_bridge.dll", std::process::id());
+        let folder = format!("orender_{}_drive_dir", std::process::id());
+        fs::write(cwd.join(&name), b"x").unwrap();
+        fs::create_dir_all(cwd.join(&folder)).unwrap();
+        fs::write(cwd.join(&folder).join("planted_bridge.dll"), b"x").unwrap();
+        let file = PathBuf::from(format!("{drive}{name}"));
+        let dir = PathBuf::from(format!("{drive}{folder}"));
+        // What makes the case: the file is there for whoever probes it.
+        let probed = file.is_file() && dir.is_dir();
+
+        assert!(is_drive_relative(&file) && is_drive_relative(&dir));
+        assert!(!is_drive_relative(&cwd));
+        assert!(!is_drive_relative(Path::new("plugins")));
+        assert!(!is_drive_relative(Path::new(
+            r"\\server\share\x_bridge.dll"
+        )));
+        let requested = resolve_requested(&file);
+        let file_env = |key: &str| (key == BRIDGE_FILE_ENV).then(|| OsString::from(&file));
+        let by_file = discover_bridges(&file_env, &[], &usable);
+        let dir_env = |key: &str| (key == "ORENDER_BRIDGE_DIR").then(|| OsString::from(&dir));
+        let exe_dir = current_exe_dir().expect("the test binary's folder");
+        let dirs = discovery_dirs(Some(exe_dir.clone()), &dir_env);
+        let without = discovery_dirs(Some(exe_dir), &|_| None);
+
+        fs::remove_file(cwd.join(&name)).ok();
+        fs::remove_dir_all(cwd.join(&folder)).ok();
+
+        assert!(
+            probed,
+            "the planted files were not reachable drive-relative"
+        );
+        assert_eq!(requested, None);
+        assert!(by_file.is_err(), "{by_file:?}");
+        assert_eq!(dirs, without, "the drive-relative folder was kept");
     }
 
     /// The same for the two variables of auto-discovery: a relative
