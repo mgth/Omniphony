@@ -168,9 +168,13 @@ eject() { # <number> <reason>
   log "#$1 off the train: $2"
   unboard "$1" || return 1
   act gh pr merge "$1" -R "$repo" --disable-auto || true
+  # The comment only explains: once the label is off, the ejection holds
+  # even if it fails.
   act gh pr comment "$1" -R "$repo" --body "Merge train: $2
 
-Auto-merge has been disabled. Re-enable it to put this pull request back in the queue." >/dev/null
+Auto-merge has been disabled. Re-enable it to put this pull request back in the queue." >/dev/null \
+    || log "::warning::#$1: could not comment on the ejection"
+  return 0
 }
 
 # Id of the pull_request CI run held for approval on a commit, if any.

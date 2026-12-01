@@ -74,8 +74,9 @@
 # added to that pull request on SHA. Run from a checkout of main with full
 # history. DRY_RUN=1 prints the changes instead of making them, and may
 # replay a pull request as it stood at AS_OF (an ISO time) with head
-# AS_HEAD (reviews only: a waived pull request is refused, its waiver
-# history is not rebuilt), or read REVIEWS_FILE and COMMENTS_FILE (one JSON object per line,
+# AS_HEAD (reviews only: a pull request that ever carried the waiver label,
+# or whose review comments were edited after AS_OF, is refused, since the
+# replay reads today's labels and texts; review bodies have no edit time), or read REVIEWS_FILE and COMMENTS_FILE (one JSON object per line,
 # as the API pages them) instead of the API:
 #   PR=903 GITHUB_REPOSITORY=mgth/Omniphony DRY_RUN=1 .github/scripts/review-gate.sh
 #   PR=901 AS_OF=2026-11-30T18:20:00Z AS_HEAD=f9477007 DRY_RUN=1 ...
@@ -432,11 +433,20 @@ pr="$(gh api "repos/$repo/pulls/$n")" || { log "::error::#$n: could not read the
 head="$(jq -r .head.sha <<<"$pr")"
 head="$(git rev-parse "${AS_HEAD:-$head}" 2>/dev/null || echo "${AS_HEAD:-$head}")"
 waived="$(jq --arg w "$waiver" '[.labels[].name] | index($w) != null' <<<"$pr")"
-if [ -n "${AS_OF:-}" ] && [ "$waived" = true ]; then
-  # A replay reads today's labels and waiver records; it does not rebuild
-  # them as they stood at AS_OF, so its verdict would be wrong.
-  log "::error::#$n: AS_OF replays do not reconstruct waivers, and this pull request carries the $waiver label"
-  exit 1
+if [ -n "${AS_OF:-}" ]; then
+  # A replay reads today's labels, waiver records and comment bodies; it
+  # does not rebuild them as they stood at AS_OF. Refuse what it cannot
+  # reconstruct rather than print a wrong verdict.
+  if [ "$waived" = true ] || [ -n "$(gh api "repos/$repo/issues/$n/events?per_page=100" --paginate \
+       --jq ".[] | select(.event == \"labeled\" and .label.name == \"$waiver\") | .created_at")" ]; then
+    log "::error::#$n: AS_OF replays do not reconstruct waivers, and this pull request has carried the $waiver label"
+    exit 1
+  fi
+  if [ -z "${COMMENTS_FILE:-}" ] && [ -n "$(gh api "repos/$repo/pulls/$n/comments" --paginate \
+       --jq ".[] | select(.created_at <= \"$AS_OF\" and .updated_at > \"$AS_OF\") | .id")" ]; then
+    log "::error::#$n: a review comment written before AS_OF was edited after it; the replay cannot read its earlier text"
+    exit 1
+  fi
 fi
 evaluate "$n" "$head" "$waived"
 if [ "$v_state" = success ]; then
