@@ -7,10 +7,10 @@ Every review posted on a pull request into `main` follows this contract. The
 reads it and nothing else, so the format is not optional: a review that does
 not follow it does not count, and the pull request waits.
 
-1. **One review per head commit**, except the final review (rule 4), which
-   may follow a clean delta review, or a blocking review whose blockers were
-   all settled since, of the same commit. The first line of the review body is
-   exactly this, and nothing else (an HTML comment, invisible on GitHub):
+1. **One review per head commit**, except the final review, which may
+   follow another review of the same commit in the cases rule 4 lists. The
+   first line of the review body is exactly this, and nothing else (an HTML
+   comment, invisible on GitHub):
 
    ```
    <!-- review-gate v1 sha=<full 40-character head SHA> verdict=<clean|blocking> scope=<full|delta> -->
