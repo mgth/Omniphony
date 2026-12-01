@@ -126,6 +126,18 @@ fn run_tests(args: &[String]) {
             "a_handoff_to_another_source_never_turns_the_head_with_the_old_one",
             a_handoff_to_another_source_never_turns_the_head_with_the_old_one,
         ),
+        (
+            "a_switch_to_osc_with_no_render_silences_the_helper_at_once",
+            a_switch_to_osc_with_no_render_silences_the_helper_at_once,
+        ),
+        (
+            "a_switch_to_another_helper_with_no_render_silences_the_old_one",
+            a_switch_to_another_helper_with_no_render_silences_the_old_one,
+        ),
+        (
+            "a_switch_to_speakers_with_no_render_silences_the_helper_at_once",
+            a_switch_to_speakers_with_no_render_silences_the_helper_at_once,
+        ),
     ];
     if args.iter().any(|a| a == "--list") {
         for (name, _) in tests {
@@ -525,4 +537,99 @@ fn a_handoff_to_another_source_never_turns_the_head_with_the_old_one() {
     supervisor.shutdown();
     let (spawned, reaped_count) = supervisor.helper_counts();
     assert_eq!((spawned, reaped_count), (2, 2));
+}
+
+fn a_switch_to_osc_with_no_render_silences_the_helper_at_once() {
+    the_live_options_silence_the_helper_with_no_render(|live| {
+        live.binaural.tracking.source = HeadTrackingSource::Osc;
+    });
+}
+
+fn a_switch_to_another_helper_with_no_render_silences_the_old_one() {
+    the_live_options_silence_the_helper_with_no_render(|live| {
+        live.binaural.tracking.source = HeadTrackingSource::Nx;
+    });
+}
+
+fn a_switch_to_speakers_with_no_render_silences_the_helper_at_once() {
+    the_live_options_silence_the_helper_with_no_render(|live| {
+        live.binaural.output_mode = OutputMode::SpeakerArray;
+    });
+}
+
+/// A paused player: the live options move off the Sony helper and no frame
+/// is rendered, so the engine's request — and the running helper — stay as
+/// they were. Not one pose of the many the helper goes on printing may turn
+/// the head or reach the clients, and its status goes `off` with a state
+/// rebroadcast. The next rendered frame stops it.
+fn the_live_options_silence_the_helper_with_no_render(
+    change: impl FnOnce(&mut renderer::live_params::LiveParams),
+) {
+    let control = tracked_control(HeadTrackingSource::Sony, 4250);
+    let supervisor: &'static Supervisor = Box::leak(Box::new(Supervisor::new(quick_config())));
+    let published = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut link = EngineLink::new(supervisor, Arc::clone(&control));
+    link.set_pose_publisher(Some({
+        let published = Arc::clone(&published);
+        Arc::new(move |_: &RendererControl| {
+            published.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+    }));
+    link.sync();
+    assert!(wait_until(WAIT, || {
+        state_of(&control) == HelperState::Receiving
+            && published.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }));
+    let pid = supervisor.helper_pid().expect("running");
+    let generation = control.live_state_generation();
+
+    // The option change, the head re-centred in the same write: whatever
+    // turns it from here on came after the change.
+    {
+        let mut live = control.live.write();
+        change(&mut live);
+        live.binaural.head_pose = HeadPose::identity();
+    }
+    // Every pose counted after this one was read after the change. Once the
+    // count passes it, the poses before it are done with (one reader thread,
+    // in order), publisher included.
+    let read_at_change = supervisor.helper_poses_read();
+    assert!(wait_until(WAIT, || {
+        supervisor.helper_poses_read() > read_at_change
+    }));
+    let published_at_change = published.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        wait_until(WAIT, || supervisor.helper_poses_read()
+            >= read_at_change + 20),
+        "the helper stopped printing"
+    );
+    assert_eq!(
+        control.live.read().binaural.head_pose,
+        HeadPose::identity(),
+        "a pose read after the change turned the head"
+    );
+    assert_eq!(
+        published.load(std::sync::atomic::Ordering::SeqCst),
+        published_at_change,
+        "a pose read after the change was published"
+    );
+    assert_eq!(state_of(&control), HelperState::Off);
+    assert!(
+        control.live_state_generation() > generation,
+        "no state rebroadcast for a paused client"
+    );
+    assert_eq!(
+        snapshot(&control)["binaural"]["tracking"]["helper"]["state"],
+        "off"
+    );
+    assert_eq!(supervisor.helper_pid(), Some(pid), "no frame, no stop yet");
+
+    // The next rendered frame stops it.
+    link.sync();
+    assert!(wait_until(WAIT, || supervisor.helper_pid() != Some(pid)));
+    assert!(wait_until(WAIT, || reaped(pid)), "{pid} not reaped");
+    drop(link);
+    supervisor.shutdown();
+    let (spawned, reaped_count) = supervisor.helper_counts();
+    assert_eq!(spawned, reaped_count);
 }

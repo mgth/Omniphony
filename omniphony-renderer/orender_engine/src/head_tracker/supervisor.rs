@@ -154,6 +154,8 @@ struct State {
     spawned: u64,
     reaped: u64,
     pid: Option<u32>,
+    /// Pose lines read from the current helpers, ingested or not.
+    poses_read: u64,
 }
 
 struct Shared {
@@ -172,10 +174,15 @@ impl Shared {
 /// `ArcSwap` store, which takes no lock.
 fn publish_locked(state: &mut State, status: HeadTrackerStatus) {
     state.status_spec = None;
-    store_status(state, status);
+    store_status(state, status, true);
 }
 
-fn store_status(state: &mut State, status: HeadTrackerStatus) {
+/// Remember `status` and show it on the active engine — or `off` there when
+/// `shown` is false: the engine's live params no longer call for the helper
+/// it is about (see [`read_stdout`]), which then goes on running silenced
+/// until the engine's next rendered frame stops it. A later accepted pose
+/// shows the remembered status again ([`restore_status`]).
+fn store_status(state: &mut State, status: HeadTrackerStatus, shown: bool) {
     if status.state != state.status.state {
         match &status.message {
             Some(message) => log::info!("head tracker: {} ({message})", status.state.as_str()),
@@ -183,7 +190,11 @@ fn store_status(state: &mut State, status: HeadTrackerStatus) {
         }
     }
     if let Some(sink) = state.sinks.last() {
-        sink.control.set_head_tracker_status(status.clone());
+        sink.control.set_head_tracker_status(if shown {
+            status.clone()
+        } else {
+            HeadTrackerStatus::default()
+        });
     }
     state.status = status;
 }
@@ -206,6 +217,17 @@ fn wanted_by_active(state: &State, spec: &HelperSpec) -> bool {
 /// [`publish_locked`] for a status about the helper started for `spec`:
 /// dropped when the active engine asks for another helper, or for none.
 fn publish_for_locked(state: &mut State, spec: &HelperSpec, status: HeadTrackerStatus) {
+    publish_for_locked_shown(state, spec, status, true);
+}
+
+/// [`publish_for_locked`], shown on the active engine only if `shown`
+/// ([`store_status`]).
+fn publish_for_locked_shown(
+    state: &mut State,
+    spec: &HelperSpec,
+    status: HeadTrackerStatus,
+    shown: bool,
+) {
     if !wanted_by_active(state, spec) {
         return;
     }
@@ -214,7 +236,7 @@ fn publish_for_locked(state: &mut State, spec: &HelperSpec, status: HeadTrackerS
     if state.status_spec.as_ref() != Some(spec) {
         state.status_spec = Some(spec.clone());
     }
-    store_status(state, status);
+    store_status(state, status, shown);
 }
 
 /// The status to show on an engine that becomes active asking for `spec`:
@@ -358,6 +380,14 @@ impl Supervisor {
     pub fn helper_counts(&self) -> (u64, u64) {
         let state = self.shared.lock();
         (state.spawned, state.reaped)
+    }
+
+    /// Pose lines the helpers printed and the supervisor read, whether or
+    /// not they were ingested (diagnostics and tests). Counted before the
+    /// pose is handled: one read thread handles them in order, so when the
+    /// count passes N, the pose counted N is done with.
+    pub fn helper_poses_read(&self) -> u64 {
+        self.shared.lock().poses_read
     }
 
     /// The last status published.
@@ -691,14 +721,27 @@ fn read_line_bounded(
 
 /// The stdout reader of the helper started for `spec`: poses to the active
 /// engine, statuses published — both only while the active engine asks for
-/// that very helper ([`wanted_by_active`]). On a handoff to an engine that
-/// wants another source, or a switch to the OSC source, the request changes
+/// that very helper ([`wanted_by_active`]) *and* its live params still call
+/// for it ([`super::helper_wanted`]).
+///
+/// The request is what the supervisor runs, but [`super::EngineLink::sync`]
+/// only brings it in line with the options at the next rendered frame: a
+/// paused player switched to the OSC source, to another helper source or
+/// port, or to the speaker output keeps this helper running and printing
+/// until it renders again. The live params decide what it may still do:
+/// a pose is checked and committed in one write section of the live params
+/// ([`super::ingest_helper_pose`]), which an option change waits for, so no
+/// pose lands — and none is published — after the change; the first pose
+/// refused clears the engine's helper status (`off`, and a state
+/// rebroadcast), and a status line is remembered but not shown. Switching
+/// back while the helper still runs shows its status again at its next
+/// pose.
+///
+/// On a handoff to an engine that wants another source the request changes
 /// under the lock before the supervisor thread stops this helper; what it
 /// still prints in between is dropped here, not delivered to the wrong
-/// engine. A pose read just before the request changed may still be
-/// ingested just after: it arrived before the change, and the lock is not
-/// held across `ingest_pose` and the publisher (the live params' lock and
-/// the OSC clients' are never taken under it).
+/// engine. The supervisor's lock is never held across the live params' lock
+/// or the publisher (the OSC clients').
 fn read_stdout(shared: Arc<Shared>, generation: u64, spec: HelperSpec, stdout: impl Read) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::with_capacity(128);
@@ -709,31 +752,61 @@ fn read_stdout(shared: Arc<Shared>, generation: u64, spec: HelperSpec, stdout: i
         match protocol::parse_line(text) {
             HelperLine::Pose(raw) => {
                 let target = {
-                    let state = shared.lock();
+                    let mut state = shared.lock();
                     if state.generation != generation {
                         return;
                     }
+                    state.poses_read += 1;
                     state
                         .sinks
                         .last()
                         .filter(|sink| sink.spec.as_ref() == Some(&spec))
-                        .map(|sink| (Arc::clone(&sink.control), sink.publisher.clone()))
+                        .map(|sink| {
+                            // The engine shows another status than this
+                            // helper's last one only after a refused pose
+                            // cleared it (below): no clone in steady state.
+                            let cleared = state.status_spec.as_ref() == Some(&spec)
+                                && **sink.control.head_tracker_status.load() != state.status;
+                            (Arc::clone(&sink.control), sink.publisher.clone(), cleared)
+                        })
                 };
                 // No engine (lingering between two), or one that wants
                 // another helper or none: nothing to turn.
-                if let Some((control, publisher)) = target {
-                    super::ingest_pose(&control, raw);
+                let Some((control, publisher, cleared)) = target else {
+                    continue;
+                };
+                if super::ingest_helper_pose(&control, &spec, raw) {
                     if let Some(publish) = publisher {
                         publish(&control);
                     }
+                    if cleared {
+                        restore_status(&shared, generation, &spec, &control);
+                    }
+                } else {
+                    // The live options moved off this helper: say so now
+                    // (`set_head_tracker_status` does nothing when it is
+                    // already `off`).
+                    control.set_head_tracker_status(HeadTrackerStatus::default());
                 }
             }
             HelperLine::Status(status) => {
+                // Read before the lock, which is never held across the
+                // live params'. Statuses are rare: one more lock is fine.
+                let active = {
+                    let state = shared.lock();
+                    state
+                        .sinks
+                        .last()
+                        .filter(|sink| sink.spec.as_ref() == Some(&spec))
+                        .map(|sink| Arc::clone(&sink.control))
+                };
+                let shown =
+                    active.is_none_or(|control| super::helper_wanted(&control.live.read(), &spec));
                 let mut state = shared.lock();
                 if state.generation != generation {
                     return;
                 }
-                publish_for_locked(&mut state, &spec, status);
+                publish_for_locked_shown(&mut state, &spec, status, shown);
             }
             HelperLine::Other => {}
         }
@@ -742,6 +815,29 @@ fn read_stdout(shared: Arc<Shared>, generation: u64, spec: HelperSpec, stdout: i
     if state.generation == generation {
         state.child_gone = true;
         shared.wake.notify_all();
+    }
+}
+
+/// Show the remembered status of the helper started for `spec` again on
+/// `control`, whose live params call for that helper again after a refused
+/// pose cleared it: still the active engine asking for it, and the status
+/// still that helper's.
+fn restore_status(
+    shared: &Shared,
+    generation: u64,
+    spec: &HelperSpec,
+    control: &Arc<RendererControl>,
+) {
+    let state = shared.lock();
+    if state.generation != generation || state.status_spec.as_ref() != Some(spec) {
+        return;
+    }
+    if let Some(sink) = state
+        .sinks
+        .last()
+        .filter(|sink| Arc::ptr_eq(&sink.control, control) && sink.spec.as_ref() == Some(spec))
+    {
+        sink.control.set_head_tracker_status(state.status.clone());
     }
 }
 
@@ -846,14 +942,29 @@ mod tests {
         supervisor
     }
 
-    /// An engine: its control and how many poses its publisher was handed.
-    fn engine() -> (
+    /// The live options that call for the helper `spec` names.
+    fn select(control: &RendererControl, spec: &HelperSpec) {
+        let mut live = control.live.write();
+        live.binaural.output_mode = renderer::live_params::OutputMode::Binaural;
+        live.binaural.tracking.source = spec.source;
+        if spec.source == HeadTrackingSource::Sony {
+            live.binaural.tracking.sony_port = spec.sony_port;
+        }
+        live.binaural.tracking.helper_path = spec.helper_path.clone();
+    }
+
+    /// An engine whose live options call for the helper `wants` names: its
+    /// control and how many poses its publisher was handed.
+    fn engine(
+        wants: &HelperSpec,
+    ) -> (
         Arc<RendererControl>,
         Arc<std::sync::atomic::AtomicUsize>,
         PosePublisher,
     ) {
         let control = renderer::test_support::fixture_control();
         control.live.write().binaural.tracking.smoothing = 0.0;
+        select(&control, wants);
         let published = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = Arc::clone(&published);
         let publisher: PosePublisher = Arc::new(move |_: &RendererControl| {
@@ -864,12 +975,16 @@ mod tests {
 
     /// What the helper started for `spec` prints, read to its end.
     fn helper_prints(supervisor: &Supervisor, spec: &HelperSpec) {
+        helper_prints_lines(supervisor, spec, SONY_LINES);
+    }
+
+    fn helper_prints_lines(supervisor: &Supervisor, spec: &HelperSpec, lines: &[u8]) {
         let generation = supervisor.shared.lock().generation;
         read_stdout(
             Arc::clone(&supervisor.shared),
             generation,
             spec.clone(),
-            SONY_LINES,
+            lines,
         );
         supervisor.shared.lock().child_gone = false;
     }
@@ -885,7 +1000,7 @@ mod tests {
         let sony = spec(HeadTrackingSource::Sony);
 
         // The Sony engine gets its helper's pose and status.
-        let (a, a_published, a_publisher) = engine();
+        let (a, a_published, a_publisher) = engine(&sony);
         let _a = supervisor.attach(Arc::clone(&a), Some(a_publisher), Some(sony.clone()));
         helper_prints(&supervisor, &sony);
         assert!(turned(&a));
@@ -895,7 +1010,8 @@ mod tests {
         // An Nx engine takes over: the Sony helper is still running and
         // printing (its stop is still to come), and none of it reaches the
         // new engine — head pose, publisher or status — nor the old one.
-        let (b, b_published, b_publisher) = engine();
+        let nx = spec(HeadTrackingSource::Nx);
+        let (b, b_published, b_publisher) = engine(&nx);
         let b_id = supervisor.attach(
             Arc::clone(&b),
             Some(b_publisher),
@@ -916,7 +1032,7 @@ mod tests {
         supervisor.detach(b_id);
 
         // The same spec, handed over (the linger): it flows to the next one.
-        let (c, c_published, c_publisher) = engine();
+        let (c, c_published, c_publisher) = engine(&sony);
         let c_id = supervisor.attach(Arc::clone(&c), Some(c_publisher), Some(sony.clone()));
         assert_eq!(c.head_tracker_status().state, HelperState::Receiving);
         helper_prints(&supervisor, &sony);
@@ -941,18 +1057,87 @@ mod tests {
         let supervisor = frozen_supervisor();
         let sony = spec(HeadTrackingSource::Sony);
         helper_prints(&supervisor, &sony);
-        let (next, _, publisher) = engine();
+        let (next, _, publisher) = engine(&sony);
         let id = supervisor.attach(Arc::clone(&next), Some(publisher), Some(sony));
         assert_eq!(next.head_tracker_status().state, HelperState::Receiving);
         supervisor.detach(id);
         // Not to one that asks for another helper.
-        let (other, _, publisher) = engine();
+        let (other, _, publisher) = engine(&spec(HeadTrackingSource::Nx));
         supervisor.attach(
             Arc::clone(&other),
             Some(publisher),
             Some(spec(HeadTrackingSource::Nx)),
         );
         assert_eq!(other.head_tracker_status().state, HelperState::Off);
+    }
+
+    /// The live options move off the helper with no rendered frame in
+    /// between (a paused player): the request still names the helper, which
+    /// still runs and prints, and the live options alone silence it. Moving
+    /// back while it runs lets it through again, status included.
+    #[test]
+    fn the_live_options_decide_before_the_request_follows_them() {
+        use renderer::live_params::OutputMode;
+        use std::sync::atomic::Ordering::Relaxed;
+        let supervisor = frozen_supervisor();
+        let sony = spec(HeadTrackingSource::Sony);
+        let (control, published, publisher) = engine(&sony);
+        supervisor.attach(Arc::clone(&control), Some(publisher), Some(sony.clone()));
+        helper_prints(&supervisor, &sony);
+        assert!(turned(&control));
+        assert_eq!(control.head_tracker_status().state, HelperState::Receiving);
+        let reset = |change: &dyn Fn(&mut renderer::live_params::LiveParams)| {
+            let mut live = control.live.write();
+            change(&mut live);
+            live.binaural.head_pose = renderer::binaural::HeadPose::identity();
+        };
+        let changes: [(&str, &dyn Fn(&mut renderer::live_params::LiveParams)); 4] = [
+            ("the OSC source", &|live| {
+                live.binaural.tracking.source = HeadTrackingSource::Osc
+            }),
+            ("the Nx source", &|live| {
+                live.binaural.tracking.source = HeadTrackingSource::Nx
+            }),
+            ("another Sony port", &|live| {
+                live.binaural.tracking.sony_port = 4251
+            }),
+            ("the speakers", &|live| {
+                live.binaural.output_mode = OutputMode::SpeakerArray
+            }),
+        ];
+        for (what, change) in changes {
+            reset(change);
+            let generation = control.live_state_generation();
+            helper_prints(&supervisor, &sony);
+            assert!(!turned(&control), "{what}: a helper pose turned the head");
+            assert_eq!(published.load(Relaxed), 1, "{what}: a pose was published");
+            assert_eq!(
+                control.head_tracker_status().state,
+                HelperState::Off,
+                "{what}: the helper's status is still shown"
+            );
+            assert!(
+                control.live_state_generation() > generation,
+                "{what}: no state rebroadcast"
+            );
+
+            // Back to the helper's options, still with no request: its next
+            // pose turns the head and brings its status back.
+            select(&control, &sony);
+            helper_prints_lines(&supervisor, &sony, b"P 0 0 0.38268343 0.9238795\n");
+            assert!(turned(&control), "{what}: not back");
+            assert_eq!(published.swap(1, Relaxed), 2);
+            assert_eq!(
+                *control.head_tracker_status(),
+                HeadTrackerStatus {
+                    state: HelperState::Receiving,
+                    device: Some("Fake Sony".into()),
+                    battery: Some(80.0),
+                    message: None,
+                },
+                "{what}: the status is not restored"
+            );
+        }
     }
 
     #[test]

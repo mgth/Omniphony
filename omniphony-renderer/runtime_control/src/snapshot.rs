@@ -138,6 +138,18 @@ pub fn build_renderer_state_json(
     // (`RendererControl::head_tracker_status`).
     head_tracker: &renderer::binaural::HeadTrackerStatus,
 ) -> String {
+    // The helper's status only while the live params call for a helper (a
+    // helper source, binaural output): switched to the OSC source or to the
+    // speakers, the helper is `off` from the option change on, though the
+    // engine only stops it at its next rendered frame — none while paused.
+    let helper_off = renderer::binaural::HeadTrackerStatus::default();
+    let head_tracker = if live.binaural.tracking.source.uses_helper()
+        && live.binaural.output_mode == renderer::live_params::OutputMode::Binaural
+    {
+        head_tracker
+    } else {
+        &helper_off
+    };
     let effective_backend = active_topology.backend.backend_id();
     let effective_evaluation_mode = active_topology.backend.evaluation_mode().as_str();
     // The spread addresses write the "vbap" param bag, not the live fields, so

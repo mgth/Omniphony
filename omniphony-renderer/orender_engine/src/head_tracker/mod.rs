@@ -18,17 +18,20 @@
 //! helper source is selected while the output is binaural. The per-frame
 //! check ([`EngineLink::sync`]) is one lock-free load of the live params.
 //!
-//! Poses from the helper and from OSC go through the same
-//! [`ingest_pose`]. While a helper source is selected OSC poses on the
-//! configured address are ignored (`HeadTracking::accepts_osc`), so two
-//! sources never fight over the head.
+//! Poses from the helper and from OSC go through the same recenter,
+//! calibration and smoothing ([`ingest_pose`], [`ingest_helper_pose`]).
+//! While a helper source is selected OSC poses on the configured address are
+//! ignored (`HeadTracking::accepts_osc`), and a helper's poses are ingested
+//! only while the live params call for that helper ([`helper_wanted`]), so
+//! two sources never fight over the head — also between an option change
+//! and the next rendered frame, which stops the helper.
 
 pub mod protocol;
 pub mod resolve;
 pub mod supervisor;
 
 use renderer::binaural::HeadPose;
-use renderer::live_params::{OutputMode, RendererControl};
+use renderer::live_params::{LiveParams, OutputMode, RendererControl};
 use std::sync::{Arc, OnceLock};
 
 pub use supervisor::{HelperSpec, PosePublisher, Supervisor, SupervisorConfig};
@@ -46,12 +49,51 @@ pub use supervisor::{HelperSpec, PosePublisher, Supervisor, SupervisorConfig};
 pub fn ingest_pose(ctrl: &RendererControl, raw: HeadPose) {
     {
         let mut live = ctrl.live.write();
-        let current = live.binaural.head_pose;
-        live.binaural.head_pose =
-            live.binaural
-                .tracking
-                .ingest(raw, current, std::time::Instant::now());
+        ingest_into(&mut live, raw);
     }
+    note_packet(ctrl);
+}
+
+/// [`ingest_pose`] for a pose from the helper started for `spec`: ingested
+/// only if the live params still call for that very helper — a helper
+/// source with these options ([`HelperSpec::matches`]) and the binaural
+/// output, the condition [`EngineLink::sync`] starts it on. Returns whether
+/// it was.
+///
+/// The live params, not the request [`EngineLink::sync`] last made, decide:
+/// that request only follows the options at the next rendered frame, and a
+/// paused player renders none, so the helper keeps running until then. The
+/// check and the commit are one write section, which an option change waits
+/// for, so no pose lands after the change. A refused pose takes no copy of
+/// the params (a write guard only read through publishes nothing).
+pub fn ingest_helper_pose(ctrl: &RendererControl, spec: &HelperSpec, raw: HeadPose) -> bool {
+    {
+        let mut live = ctrl.live.write();
+        if !helper_wanted(&live, spec) {
+            return false;
+        }
+        ingest_into(&mut live, raw);
+    }
+    note_packet(ctrl);
+    true
+}
+
+/// Whether `live` calls for the helper `spec` names (allocation-free).
+pub fn helper_wanted(live: &LiveParams, spec: &HelperSpec) -> bool {
+    live.binaural.output_mode == OutputMode::Binaural && spec.matches(&live.binaural.tracking)
+}
+
+fn ingest_into(live: &mut LiveParams, raw: HeadPose) {
+    let current = live.binaural.head_pose;
+    live.binaural.head_pose =
+        live.binaural
+            .tracking
+            .ingest(raw, current, std::time::Instant::now());
+}
+
+/// After a pose: bump the live state when the stream (re)starts (see
+/// [`ingest_pose`]). Called once the write guard is dropped.
+fn note_packet(ctrl: &RendererControl) {
     static LAST_PACKET_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     const STREAM_RESUME_GAP_MS: u64 = 2_000;
     let now_ms = std::time::SystemTime::now()
