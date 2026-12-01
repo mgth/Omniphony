@@ -32,6 +32,9 @@ the same machine reaches it. `render.osc_bind: 0.0.0.0` (or `--osc-bind
 the network, for head tracking from a phone or a Studio on another machine.
 Only a loopback address or `0.0.0.0` is taken; anything else listens on
 loopback, with a warning. The stream transport (TCP) is always loopback only.
+A starting engine asks the one that holds the port to yield at that same
+address (at `127.0.0.1` for `0.0.0.0`), so the engines of one machine must
+share the setting: they do when they read the same `config.yaml`.
 
 There is no authentication: whoever reaches the port drives the engine. So a
 client on another machine never gets the controls that touch files, native

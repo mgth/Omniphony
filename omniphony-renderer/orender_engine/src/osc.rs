@@ -64,7 +64,12 @@ static RESUME_TARGET: Mutex<Option<u16>> = Mutex::new(None);
 /// port on which it will accept a later `resume`; we stash it in
 /// [`RESUME_TARGET`]. A holder that just shuts down (older, or non-standby)
 /// sends no reply — harmless.
-fn send_yield_request(rx_port: u16) {
+///
+/// The request goes to the address this instance listens on ([`yield_target`]):
+/// two engines sharing a config share `render.osc_bind`, and a holder bound to
+/// `127.0.0.2` never sees a datagram sent to `127.0.0.1`.
+fn send_yield_request(bind: Ipv4Addr, rx_port: u16) {
+    let target = yield_target(bind);
     let Ok(socket) = UdpSocket::bind("127.0.0.1:0") else {
         return;
     };
@@ -73,7 +78,7 @@ fn send_yield_request(rx_port: u16) {
         args: vec![],
     };
     if let Ok(bytes) = rosc::encoder::encode(&OscPacket::Message(msg)) {
-        let _ = socket.send_to(&bytes, ("127.0.0.1", rx_port));
+        let _ = socket.send_to(&bytes, (target, rx_port));
     }
     // Wait briefly for the standby's resume-port reply (point-to-point).
     let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
@@ -89,6 +94,18 @@ fn send_yield_request(rx_port: u16) {
                 }
             }
         }
+    }
+}
+
+/// Where the holder of the RX port is asked to yield: the loopback address the
+/// port is bound to, or `127.0.0.1` when it listens on every interface (a
+/// holder on `0.0.0.0` or on `127.0.0.1` both receive it there). Never an
+/// outside address: the holder only takes `yield_port` from loopback.
+fn yield_target(bind: Ipv4Addr) -> Ipv4Addr {
+    if bind.is_loopback() {
+        bind
+    } else {
+        Ipv4Addr::LOCALHOST
     }
 }
 
@@ -208,7 +225,7 @@ fn bind_rx_socket(
         "OSC RX port {} is busy; asking the holder to yield",
         rx_port
     );
-    send_yield_request(rx_port);
+    send_yield_request(bind, rx_port);
     let start = std::time::Instant::now();
     let mut resent = false;
     loop {
@@ -225,7 +242,7 @@ fn bind_rx_socket(
                 // One UDP retry in case the first request was lost.
                 if !resent && start.elapsed() >= budget / 2 {
                     resent = true;
-                    send_yield_request(rx_port);
+                    send_yield_request(bind, rx_port);
                 }
             }
             Err(e) => return Err(e),
@@ -1616,7 +1633,7 @@ mod yield_tests {
         });
 
         *RESUME_TARGET.lock().unwrap() = None;
-        send_yield_request(rx_port);
+        send_yield_request(Ipv4Addr::LOCALHOST, rx_port);
         assert_eq!(*RESUME_TARGET.lock().unwrap(), Some(resume_port));
 
         send_resume_to_standby();
@@ -1740,6 +1757,49 @@ mod yield_tests {
             }
             other => panic!("expected a message, got {other:?}"),
         }
+    }
+
+    /// Two engines configured with `osc_bind: 127.0.0.2`: the one that starts
+    /// (the player) must ask the standby where it listens. Sent to
+    /// `127.0.0.1`, the request reached nobody, the standby kept the port and
+    /// the player ran without OSC control.
+    #[cfg(not(target_os = "macos"))] // only 127.0.0.1 is configured there
+    #[test]
+    fn yield_request_reaches_a_holder_on_another_loopback_address() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let bind = Ipv4Addr::new(127, 0, 0, 2);
+        let holder = UdpSocket::bind((bind, 0)).unwrap();
+        holder
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let port = holder.local_addr().unwrap().port();
+        // The standby: releases the port when it is asked to yield, and only
+        // then.
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            let (len, _) = holder.recv_from(&mut buf).expect("yield datagram");
+            let (_, packet) = rosc::decoder::decode_udp(&buf[..len]).expect("valid OSC");
+            match packet {
+                OscPacket::Message(msg) => {
+                    assert_eq!(msg.addr, runtime_control::osc_contract::CONTROL_YIELD_PORT)
+                }
+                other => panic!("expected a message, got {other:?}"),
+            }
+        });
+        let socket = bind_rx_socket(bind, port, true, Duration::from_secs(3))
+            .expect("the holder yields the port");
+        assert_eq!(socket.local_addr().unwrap().port(), port);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn yield_request_never_leaves_the_machine() {
+        assert_eq!(yield_target(Ipv4Addr::UNSPECIFIED), Ipv4Addr::LOCALHOST);
+        assert_eq!(yield_target(Ipv4Addr::LOCALHOST), Ipv4Addr::LOCALHOST);
+        assert_eq!(
+            yield_target(Ipv4Addr::new(127, 0, 0, 2)),
+            Ipv4Addr::new(127, 0, 0, 2)
+        );
     }
 
     #[test]
