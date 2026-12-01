@@ -189,7 +189,7 @@ dependencies = [
 [[package]]
 name = "asio-sys"
 version = "0.2.6"
-source = "git+https://github.com/mgth/cpal?rev=07e6da27dda160b143bc7bb2cbc73dd8edab6809#07e6da27dda160b143bc7bb2cbc73dd8edab6809"
+source = "git+https://github.com/mgth/cpal?rev=75ee82ee903d79bce93c72aec8bf914cc87ae9ca#75ee82ee903d79bce93c72aec8bf914cc87ae9ca"
 dependencies = [
  "bindgen 0.72.1",
  "cc",

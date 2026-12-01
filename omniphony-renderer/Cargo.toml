@@ -220,5 +220,5 @@ pipewire = []
 # every PCM output channel; its mock-driver test of the first period runs in
 # CI (build-windows). Drop once an upstream release carries it.
 [patch.crates-io]
-asio-sys = { git = "https://github.com/mgth/cpal", rev = "07e6da27dda160b143bc7bb2cbc73dd8edab6809" }
+asio-sys = { git = "https://github.com/mgth/cpal", rev = "75ee82ee903d79bce93c72aec8bf914cc87ae9ca" }
 sofar = { git = "https://github.com/mgth/sofar", rev = "01a08d71ca6e9576443aed1b68cd122efe0f010e" }
