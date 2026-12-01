@@ -79,14 +79,17 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
 
     while !shutdown.requested() {
         out.set_state(State::Scanning, None);
-        let found = tokio::select! {
-            r = ble::scan_for_match(adapters.current(), opts) => r,
-            _ = wait_shutdown(shutdown) => {
-                // The dropped scan never reached its own stop: release the
-                // discovery session so BlueZ does not keep it for this client.
-                ble::stop_scan(adapters.current()).await;
-                return Ok(());
-            }
+        let found = match adapters.start_discovery().await {
+            Err(e) => Err(e),
+            Ok(()) => tokio::select! {
+                r = ble::scan_for_match(adapters.current(), opts) => r,
+                _ = wait_shutdown(shutdown) => {
+                    // The dropped scan never reached its own stop: release the
+                    // discovery session so BlueZ does not keep it for this client.
+                    ble::stop_scan(adapters.current()).await;
+                    return Ok(());
+                }
+            },
         };
         let target = match found {
             Ok(t) => t,
@@ -144,8 +147,13 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                 warn!("connection failed: {e} — scanning again");
                 out.set_state(State::Connecting, Some(e.to_string()));
                 // A device that vanished with its adapter is found again,
-                // on the replacement, by the next scan.
-                adapters.replace_if_gone().await?;
+                // on the replacement, by the next scan. Otherwise the error
+                // is definitive for this controller (`wait_for_connection`
+                // returns no other: a stale pairing, permission refused), so
+                // the next scan is on the next one, which may reach it.
+                if !adapters.replace_if_gone().await? {
+                    adapters.advance().await?;
+                }
                 pause(RETRY_DELAY, shutdown).await;
                 continue;
             }

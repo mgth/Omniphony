@@ -113,7 +113,7 @@ fn exits_on_stdin_eof() {
 /// The reader of stdout goes away while stdin stays open and the source is
 /// idle (no sample, so no write would notice): the helper exits and frees its
 /// port.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn exits_when_stdout_closes_while_idle() {
     let mut child = Command::new(BIN)

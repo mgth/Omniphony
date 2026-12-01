@@ -753,12 +753,17 @@ jobs:
       # build takes btleplug's WinRT backend, which only this job compiles.
       # No tracker is needed by the tests. The default build runs last, so
       # the executable the import check below reads is the shipped one.
+      # Two steps, not two lines of one: PowerShell takes the step's exit
+      # code from its last command, so a failed first run would pass.
+      - name: Test the head-tracker helper without the Bluetooth source (Windows x64)
+        if: ${{ !cancelled() }}
+        working-directory: omniphony-tracker
+        run: cargo test --locked --no-fail-fast --no-default-features
+
       - name: Test the head-tracker helper (Windows x64)
         if: ${{ !cancelled() }}
         working-directory: omniphony-tracker
-        run: |
-          cargo test --locked --no-fail-fast --no-default-features
-          cargo test --locked --no-fail-fast
+        run: cargo test --locked --no-fail-fast
 
       # The static C runtime (each workspace's .cargo/config.toml): a binary
       # built without it runs here, where the redistributable is installed,

@@ -92,10 +92,8 @@ impl Shutdown {
     /// (a pipe or socket) is gone, not only at the next write — an idle
     /// source may never write again, and would keep its device or port.
     ///
-    /// Unix only, through `poll`, which reports the closed peer as an error or
-    /// hang-up on the write end. On Windows an anonymous pipe has no such
-    /// signal; there the engine closing stdin (it closes both when it lets the
-    /// helper go) remains the way out.
+    /// Unix: `poll` reports the closed peer as an error or hang-up on the
+    /// write end.
     #[cfg(unix)]
     pub fn watch_stdout_closed(&self) {
         // SAFETY: `fstat` fills a zeroed, owned `stat` for fd 1.
@@ -142,9 +140,77 @@ impl Shutdown {
         }
     }
 
-    #[cfg(not(unix))]
+    /// Windows: an anonymous pipe is a named pipe whose write end reports the
+    /// read end's departure as its state (`FILE_PIPE_CLOSING_STATE`), queried
+    /// every [`STDOUT_POLL`].
+    #[cfg(windows)]
+    pub fn watch_stdout_closed(&self) {
+        use windows_sys::Wdk::Storage::FileSystem::{
+            FILE_PIPE_CLOSING_STATE, FILE_PIPE_DISCONNECTED_STATE, FILE_PIPE_LOCAL_INFORMATION,
+            FilePipeLocalInformation, NtQueryInformationFile,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+        use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
+        use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+        // The handle value, as an integer so the thread can own it.
+        // SAFETY: plain queries of this process's standard output handle.
+        let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) } as usize;
+        if handle == 0
+            || handle == usize::MAX
+            || unsafe { GetFileType(handle as _) } != FILE_TYPE_PIPE
+        {
+            return; // a console or a file has no reader to lose
+        }
+        // The pipe's state; `None` if it cannot be read.
+        let state = move || {
+            // SAFETY: zeroed out-structs of the documented sizes for one
+            // query of a valid pipe handle (kept open by the process).
+            unsafe {
+                let mut iosb: IO_STATUS_BLOCK = std::mem::zeroed();
+                let mut info: FILE_PIPE_LOCAL_INFORMATION = std::mem::zeroed();
+                let status = NtQueryInformationFile(
+                    handle as _,
+                    &mut iosb,
+                    (&mut info as *mut FILE_PIPE_LOCAL_INFORMATION).cast(),
+                    std::mem::size_of::<FILE_PIPE_LOCAL_INFORMATION>() as u32,
+                    FilePipeLocalInformation,
+                );
+                (status >= 0).then_some(info.NamedPipeState)
+            }
+        };
+        if state().is_none() {
+            debug!("stdout pipe state is not readable: not watched");
+            return;
+        }
+        let me = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("stdout-closed".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(STDOUT_POLL);
+                    match state() {
+                        Some(FILE_PIPE_CLOSING_STATE | FILE_PIPE_DISCONNECTED_STATE) | None => {
+                            break;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                me.request();
+                debug!("stdout closed — shutting down");
+            });
+        if let Err(e) = spawned {
+            warn!("cannot watch stdout: {e}");
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     pub fn watch_stdout_closed(&self) {}
 }
+
+/// How often the Windows watcher reads the stdout pipe's state.
+#[cfg(windows)]
+const STDOUT_POLL: Duration = Duration::from_millis(250);
 
 /// Exit the process after `grace` unless `main` returns first. A requested
 /// shutdown is a success, so the code is 0 either way.
