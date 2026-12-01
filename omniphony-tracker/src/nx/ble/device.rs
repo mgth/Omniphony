@@ -134,6 +134,77 @@ pub async fn first_adapter() -> Result<Adapter, NxError> {
     adapters.into_iter().next().ok_or(NxError::NoAdapter)
 }
 
+/// Every Bluetooth adapter of one `Manager` (one D-Bus session, kept for the
+/// whole reconnect loop), with the one currently scanned.
+///
+/// A tracker paired through a second adapter (a USB dongle beside the built-in
+/// controller) is only found by scanning that adapter, so the loop moves on to
+/// the next one after each scan that misses the tracker ([`Adapters::advance`]).
+pub struct Adapters {
+    manager: Manager,
+    current: Adapter,
+    index: usize,
+}
+
+impl Adapters {
+    /// Open the session and start on its first adapter.
+    pub async fn open() -> Result<Self, NxError> {
+        let manager = Manager::new().await?;
+        let current = manager
+            .adapters()
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(NxError::NoAdapter)?;
+        Ok(Self {
+            manager,
+            current,
+            index: 0,
+        })
+    }
+
+    pub fn current(&self) -> &Adapter {
+        &self.current
+    }
+
+    /// Move to the next adapter there is now (wrapping round; the same one when
+    /// it is the only one). None at all is an error.
+    pub async fn advance(&mut self) -> Result<(), NxError> {
+        let adapters = self.manager.adapters().await?;
+        if adapters.is_empty() {
+            return Err(NxError::NoAdapter);
+        }
+        let count = adapters.len();
+        self.index = (self.index + 1) % count;
+        self.current = adapters.into_iter().nth(self.index).expect("index < count");
+        if count > 1 {
+            info!(
+                adapter = self.index + 1,
+                of = count,
+                "trying the next Bluetooth adapter"
+            );
+        }
+        Ok(())
+    }
+
+    /// If the current adapter is gone (unplugged, hci0 replaced by hci1),
+    /// start again from the first one there is now.
+    pub async fn replace_if_gone(&mut self) -> Result<(), NxError> {
+        if let Err(gone) = self.current.adapter_info().await {
+            warn!("the Bluetooth adapter is gone ({gone}): looking for another");
+            self.current = self
+                .manager
+                .adapters()
+                .await?
+                .into_iter()
+                .next()
+                .ok_or(NxError::NoAdapter)?;
+            self.index = 0;
+        }
+        Ok(())
+    }
+}
+
 /// Scan for `duration` and return everything seen, Nx-trackers first.
 pub async fn scan(duration: Duration) -> Result<Vec<ScannedDevice>, NxError> {
     let adapter = first_adapter().await?;

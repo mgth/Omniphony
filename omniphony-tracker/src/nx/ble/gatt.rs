@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use btleplug::api::{CharPropFlags, Characteristic, Peripheral as _};
 use btleplug::platform::Peripheral;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use uuid::Uuid;
 
 use super::device::{ConnectOptions, connect_raw, find_char, write_type_for};
@@ -110,7 +110,13 @@ pub async fn probe(opts: &ConnectOptions, action: ProbeAction, secs: u64) -> Res
     let is_stop = matches!(action, ProbeAction::Stop);
 
     for (label, cmd) in &steps {
-        p.write(&write_char, cmd, write_type).await?;
+        // The window opens when the write is issued, and the count with it:
+        // drop what was queued before, and count what arrives while the write
+        // awaits its acknowledgement (the tracker may stream before it).
+        while let Some(Some(_)) = s.next().now_or_never() {}
+        let write = p.write(&write_char, cmd, write_type);
+        tokio::pin!(write);
+        let mut written = false;
         let sleep = tokio::time::sleep(Duration::from_secs(secs));
         tokio::pin!(sleep);
         let start = Instant::now();
@@ -119,6 +125,10 @@ pub async fn probe(opts: &ConnectOptions, action: ProbeAction, secs: u64) -> Res
         loop {
             tokio::select! {
                 _ = &mut sleep => break,
+                r = &mut write, if !written => {
+                    r?;
+                    written = true;
+                }
                 frame = s.next() => match frame {
                     Some(f) => {
                         count += 1;
@@ -129,6 +139,10 @@ pub async fn probe(opts: &ConnectOptions, action: ProbeAction, secs: u64) -> Res
             }
         }
         let hz = count as f64 / start.elapsed().as_secs_f64().max(1e-9);
+        if !written {
+            println!("{label}: the write was still unacknowledged after {secs}s");
+            write.await?;
+        }
         if is_stop {
             if count == 0 {
                 println!("{label}: no notifications in {secs}s — stream stopped");

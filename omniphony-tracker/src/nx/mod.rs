@@ -72,18 +72,19 @@ async fn pause(d: Duration, shutdown: &Shutdown) {
 }
 
 async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdown) -> Result<()> {
-    // One adapter (one D-Bus session) reused for every reconnect: creating a new
-    // Manager per attempt leaks a socket each time until the process hits EMFILE.
-    let mut adapter = ble::first_adapter().await?;
+    // One D-Bus session (and its adapters) reused for every reconnect: creating
+    // a new Manager per attempt leaks a socket each time until the process hits
+    // EMFILE.
+    let mut adapters = ble::Adapters::open().await?;
 
     while !shutdown.requested() {
         out.set_state(State::Scanning, None);
         let found = tokio::select! {
-            r = ble::scan_for_match(&adapter, opts) => r,
+            r = ble::scan_for_match(adapters.current(), opts) => r,
             _ = wait_shutdown(shutdown) => {
                 // The dropped scan never reached its own stop: release the
                 // discovery session so BlueZ does not keep it for this client.
-                ble::stop_scan(&adapter).await;
+                ble::stop_scan(adapters.current()).await;
                 return Ok(());
             }
         };
@@ -92,13 +93,15 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
             Err(NxError::NotFound(_) | NxError::NotFoundAddress(_)) => {
                 info!("{NOT_FOUND_HINT}");
                 out.set_state(State::Scanning, Some(NOT_FOUND_HINT.into()));
+                // The tracker may sit on another adapter: scan that one next.
+                adapters.advance().await?;
                 pause(RETRY_DELAY, shutdown).await;
                 continue;
             }
             Err(e) => {
                 warn!("scan failed: {e} — retrying");
                 out.set_state(State::Scanning, Some(e.to_string()));
-                replace_if_gone(&mut adapter).await?;
+                adapters.replace_if_gone().await?;
                 pause(RETRY_DELAY, shutdown).await;
                 continue;
             }
@@ -138,7 +141,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                 out.set_state(State::Connecting, Some(e.to_string()));
                 // A device that vanished with its adapter is found again,
                 // on the replacement, by the next scan.
-                replace_if_gone(&mut adapter).await?;
+                adapters.replace_if_gone().await?;
                 pause(RETRY_DELAY, shutdown).await;
                 continue;
             }
@@ -206,17 +209,6 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
             break;
         }
         pause(RETRY_DELAY, shutdown).await;
-    }
-    Ok(())
-}
-
-/// If the adapter is gone (unplugged, hci0 replaced by hci1), take the first
-/// one there is now. None at all is fatal; the engine restarts the helper with
-/// a backoff (a new Manager per retry would leak a D-Bus socket each).
-async fn replace_if_gone(adapter: &mut btleplug::platform::Adapter) -> Result<()> {
-    if let Err(gone) = btleplug::api::Central::adapter_info(adapter).await {
-        warn!("the Bluetooth adapter is gone ({gone}): looking for another");
-        *adapter = ble::first_adapter().await?;
     }
     Ok(())
 }
