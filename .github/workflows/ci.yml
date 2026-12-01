@@ -719,6 +719,18 @@ jobs:
             omniphony-renderer/target/debug/orender.dll \
             omniphony-studio-egui/target/debug/omniphony-studio-egui.exe
 
+      # The asio-sys the workspace pins ([patch.crates-io], the mgth/cpal
+      # fork) must clear both output buffer halves before the first ASIO
+      # cycle, or a driver that does not (JackRouter) plays garbage at every
+      # stream start. Its test drives a mock driver from the stub bindings
+      # (DOCS_RS), so it needs no SDK or device; it fails on stock 0.2.6. Own
+      # target dir: the stub build must not replace the SDK-built crate.
+      - name: Test the pinned asio-sys clears the first output period (Windows x64)
+        if: ${{ !cancelled() }}
+        working-directory: omniphony-renderer
+        shell: bash
+        run: DOCS_RS=1 cargo test --locked -p asio-sys --lib --target-dir target/asio-stub
+
   build-linux-arm64:
     # Linux arm64 build and test gate, on GitHub's native arm64 runner (no
     # emulation). The embedded target — an aarch64 box running mpv with
