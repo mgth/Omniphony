@@ -1,13 +1,57 @@
 /* A stand-in for orender.exe in the installer's tests (test.ps1): it answers
  * `--version` and `check-bridges` as the real one does, without an engine.
  * `check-bridges` reports a bridge when a *bridge*.dll sits in the per-user
- * engine folder, and fails without one. */
+ * engine folder, and fails without one. Started with `render`, as the
+ * renderer service is, it runs as a Windows service until it is stopped, so
+ * the tests can upgrade over a service that is running. */
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
 
+static SERVICE_STATUS_HANDLE service_handle;
+
+static void report(DWORD state)
+{
+    SERVICE_STATUS status = {0};
+    status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    status.dwCurrentState = state;
+    status.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP : 0;
+    SetServiceStatus(service_handle, &status);
+}
+
+static HANDLE stop_event;
+
+static void WINAPI on_control(DWORD control)
+{
+    if (control == SERVICE_CONTROL_STOP) {
+        report(SERVICE_STOP_PENDING);
+        SetEvent(stop_event);
+    }
+}
+
+static void WINAPI service_main(DWORD argc, LPSTR *argv)
+{
+    (void)argc;
+    (void)argv;
+    service_handle = RegisterServiceCtrlHandlerA("omniphony-renderer", on_control);
+    if (!service_handle)
+        return;
+    report(SERVICE_RUNNING);
+    WaitForSingleObject(stop_event, INFINITE);
+    report(SERVICE_STOPPED);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "render")) {
+        SERVICE_TABLE_ENTRYA table[] = {{"omniphony-renderer", service_main}, {NULL, NULL}};
+        stop_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+        /* Fails at once when a console started it: not a service then. */
+        if (StartServiceCtrlDispatcherA(table))
+            return 0;
+        puts("orender stand-in (render, not started as a service)");
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--version")) {
         puts("omniphony-renderer stand-in");
         puts("liborender ABI: 0.12");

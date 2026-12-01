@@ -194,6 +194,48 @@ Var WasRunning     ; "1" when the service was stopped for an upgrade
   ${Loop}
 !macroend
 
+; Start the service and wait until it runs: `sc start` returns as soon as the
+; request is taken, while the service is still starting or already failing.
+; OK is "1" once the service manager reports it running, "" when the start
+; was refused, when the service fell back to stopped, or after 30 s.
+!macro StartService OK
+  StrCpy ${OK} ""
+  nsExec::ExecToLog 'sc.exe start ${SERVICE_NAME}'
+  Pop $R6
+  ${If} $R6 == 0
+    StrCpy $R3 0
+    ${Do}
+      ; dwCurrentState, as in ServiceState: 4 is SERVICE_RUNNING, 1 is
+      ; SERVICE_STOPPED; 0 here when the service cannot be asked.
+      StrCpy $R2 0
+      System::Call 'advapi32::OpenSCManagerW(p 0, p 0, i 0x0001) p .R0'
+      ${If} $R0 P<> 0
+        System::Call 'advapi32::OpenServiceW(p R0, w "${SERVICE_NAME}", i 0x0004) p .R1'
+        ${If} $R1 P<> 0
+          System::Call '*(i 0, i 0, i 0, i 0, i 0, i 0, i 0) p .R7'
+          System::Call 'advapi32::QueryServiceStatus(p R1, p R7) i .R8'
+          ${If} $R8 != 0
+            System::Call '*$R7(i, i .R2)'
+          ${EndIf}
+          System::Free $R7
+          System::Call 'advapi32::CloseServiceHandle(p R1)'
+        ${EndIf}
+        System::Call 'advapi32::CloseServiceHandle(p R0)'
+      ${EndIf}
+      ${If} $R2 == 4
+        StrCpy ${OK} "1"
+        ${ExitDo}
+      ${EndIf}
+      ${If} $R2 == 1
+      ${OrIf} $R3 >= 60
+        ${ExitDo}
+      ${EndIf}
+      Sleep 500
+      IntOp $R3 $R3 + 1
+    ${Loop}
+  ${EndIf}
+!macroend
+
 !define SERVICE_HINT "Stop it from Omniphony Studio, or with `sc stop ${SERVICE_NAME}` from an administrator prompt, then run this again."
 
 ; A file that exists and cannot be opened for writing is loaded by a running
@@ -388,10 +430,13 @@ Section "-Renderer service"
     ${EndIf}
   ${EndIf}
   ; A service stopped for the upgrade goes back to running, on the account
-  ; checked above.
+  ; checked above. An upgrade that leaves it stopped has not succeeded: the
+  ; files are in place, the renderer the machine relied on is not.
   ${If} $WasRunning == "1"
-    nsExec::ExecToLog 'sc.exe start ${SERVICE_NAME}'
-    Pop $0
+    !insertmacro StartService $0
+    ${If} $0 != "1"
+      !insertmacro Fail "Omniphony was upgraded, but the renderer service (${SERVICE_NAME}) that was running did not start again (sc.exe start returned $R6; see the Windows event log). Start it from Omniphony Studio or with `sc start ${SERVICE_NAME}` once the cause is fixed."
+    ${EndIf}
   ${EndIf}
 SectionEnd
 
