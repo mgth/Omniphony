@@ -128,6 +128,100 @@ fn stream_channels(offered: u16, needed: u32, host_narrows: bool) -> u16 {
     }
 }
 
+/// The names of the devices `devices` yields, each device dropped before the
+/// next is asked for. An ASIO device holds its driver loaded, and ASIO loads
+/// one driver at a time per process: while one device is alive, the host's
+/// iterator fails to load the next driver and skips it silently. Collecting
+/// the devices first therefore lists only the first ASIO driver installed.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", feature = "cpal-check")),
+    allow(dead_code)
+)]
+fn names_one_at_a_time<D>(
+    devices: impl Iterator<Item = D>,
+    name: impl Fn(&D) -> Option<String>,
+) -> Vec<String> {
+    // `filter_map` takes each device by value and drops it once its name
+    // is read, before `next` loads the following one.
+    devices.filter_map(|device| name(&device)).collect()
+}
+
+#[cfg(test)]
+mod device_name_tests {
+    use super::names_one_at_a_time;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// A device that holds its "driver" loaded until dropped.
+    struct Loaded {
+        name: &'static str,
+        alive: Rc<Cell<usize>>,
+    }
+
+    impl Drop for Loaded {
+        fn drop(&mut self) {
+            self.alive.set(self.alive.get() - 1);
+        }
+    }
+
+    /// A host that, like ASIO, cannot load a driver while another device is
+    /// alive, and skips that driver silently (cpal's ASIO `Devices::next`).
+    struct OneDriverAtATime {
+        drivers: std::vec::IntoIter<&'static str>,
+        alive: Rc<Cell<usize>>,
+    }
+
+    impl Iterator for OneDriverAtATime {
+        type Item = Loaded;
+
+        fn next(&mut self) -> Option<Loaded> {
+            for name in self.drivers.by_ref() {
+                if self.alive.get() == 0 {
+                    self.alive.set(1);
+                    return Some(Loaded {
+                        name,
+                        alive: self.alive.clone(),
+                    });
+                }
+            }
+            None
+        }
+    }
+
+    fn host(drivers: &[&'static str]) -> OneDriverAtATime {
+        OneDriverAtATime {
+            drivers: Vec::from(drivers).into_iter(),
+            alive: Rc::new(Cell::new(0)),
+        }
+    }
+
+    /// Every driver installed is listed, not only the first.
+    #[test]
+    fn every_driver_is_listed() {
+        let names = names_one_at_a_time(host(&["ASIO4ALL v2", "JackRouter"]), |d| {
+            Some(d.name.into())
+        });
+        assert_eq!(names, ["ASIO4ALL v2", "JackRouter"]);
+    }
+
+    /// What the list did before: collecting the devices first keeps the
+    /// first one loaded, and the host skips the rest.
+    #[test]
+    fn collecting_the_devices_first_loses_all_but_one() {
+        let devices: Vec<Loaded> = host(&["ASIO4ALL v2", "JackRouter"]).collect();
+        assert_eq!(devices.len(), 1);
+    }
+
+    /// A device whose name cannot be read is left out, the others kept.
+    #[test]
+    fn an_unnamed_device_is_skipped() {
+        let names = names_one_at_a_time(host(&["A", "", "B"]), |d| {
+            (!d.name.is_empty()).then(|| d.name.into())
+        });
+        assert_eq!(names, ["A", "B"]);
+    }
+}
+
 #[cfg(test)]
 mod width_tests {
     use super::stream_channels;
@@ -392,10 +486,11 @@ mod imp {
         narrows_streams: bool,
     }
 
-    #[cfg(target_os = "windows")]
+    /// The host's output devices by name, one device alive at a time
+    /// ([`super::names_one_at_a_time`]: ASIO loads one driver at a time).
     fn device_names(host: &cpal::Host) -> Option<Vec<String>> {
         host.output_devices()
-            .map(|devices| devices.filter_map(|d| d.name().ok()).collect())
+            .map(|devices| super::names_one_at_a_time(devices, |d| d.name().ok()))
             .map_err(|e| log::debug!("{:?} host cannot list output devices: {e}", host.id()))
             .ok()
     }
@@ -666,12 +761,14 @@ mod imp {
 
     pub fn list_output_devices() -> Vec<(String, String)> {
         let _one_at_a_time = host_lock();
+        // Names only: holding the devices would keep the first ASIO driver
+        // loaded and hide every other one.
         output_host(None)
-            .and_then(|opened| Ok(opened.host.output_devices()?.collect::<Vec<_>>()))
             .map_err(|e| log::debug!("listing the output devices: {e:#}"))
+            .ok()
+            .and_then(|opened| device_names(&opened.host))
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|device| device.name().ok())
             .map(|name| (name.clone(), name))
             .collect()
     }
