@@ -138,10 +138,12 @@ judge_reviews() {
   jq -n --arg asof "${AS_OF:-9999}" \
     --slurpfile reviews "$tmp/reviews" --slurpfile comments "$tmp/comments" '
     def trusted: (.author_association // "") | IN("OWNER", "MEMBER", "COLLABORATOR");
-    def tag: (.body | capture("^\\s*\\[P(?<p>[0-3])\\]") | .p | tonumber) // null;
-    def marker: (.body // "") | split("\n")[0] | sub("\r$"; "")
+    # Bodies can be empty or null (a thread reply files an empty review):
+    # every match reads a string, never null.
+    def tag: ((.body // "") | capture("^\\s*\\[P(?<p>[0-3])\\]") | .p | tonumber) // null;
+    def marker: (.body // "") | (split("\n") | .[0] // "") | sub("\r$"; "")
       | capture("^<!-- review-gate v1 sha=(?<sha>[0-9a-f]{40}) verdict=(?<verdict>clean|blocking) -->$");
-    def decision: (.body | capture("^\\s*(?<d>Verified fixed on|Still open on|Accepted risk on) [0-9a-f]{40}:") | .d) // null;
+    def decision: ((.body // "") | capture("^\\s*(?<d>Verified fixed on|Still open on|Accepted risk on) [0-9a-f]{40}:") | .d) // null;
     ($comments | map(select(.created_at <= $asof))) as $comments
     | [ $reviews[]
         | select((.submitted_at // "") <= $asof
