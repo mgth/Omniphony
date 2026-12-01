@@ -13,18 +13,24 @@ use std::path::Path;
 ///   a device namespace path): loading it runs another machine's code, and
 ///   the SMB connection hands that machine the user's NTLM credentials;
 /// - on Unix, a file another user could have written: owned by neither root
-///   nor this user, writable by every user, or in a folder every user may
-///   write without the sticky bit (a planted `/tmp/x.so` belongs to whoever
-///   planted it).
+///   nor this user, writable by every user or by a group that is not the
+///   owner's own ([`shared_group_write`]), or in a folder every user or such
+///   a group may write without the sticky bit (a planted `/tmp/x.so` belongs
+///   to whoever planted it).
 ///
-/// The path is resolved first (symbolic links, `..`), so what is judged is
-/// the file that would be opened. An error when it cannot be resolved.
+/// The path as given is judged first, on its spelling and its drive alone
+/// ([`is_network_path`]): nothing may ask the share anything, not even
+/// whether the file exists, since the question is already a connection to
+/// that machine. It is then resolved (symbolic links, `..`), so what is
+/// judged is the file that would be opened. An error when it cannot be
+/// resolved.
 pub fn untrusted_library_reason(path: &Path) -> io::Result<Option<String>> {
+    if is_network_path(path) {
+        return Ok(Some(NETWORK_REASON.into()));
+    }
     let canonical = std::fs::canonicalize(path)?;
-    if is_network_path(path) || is_network_path(&canonical) {
-        return Ok(Some(
-            "a library on another machine is never loaded (network paths are refused)".into(),
-        ));
+    if is_network_path(&canonical) {
+        return Ok(Some(NETWORK_REASON.into()));
     }
     let meta = std::fs::metadata(&canonical)?;
     if !meta.is_file() {
@@ -39,17 +45,49 @@ pub fn untrusted_library_reason(path: &Path) -> io::Result<Option<String>> {
         if meta.mode() & 0o002 != 0 {
             return Ok(Some("writable by every user".into()));
         }
+        if let Some(gid) = shared_group_write(&meta) {
+            return Ok(Some(format!("writable by the members of group {gid}")));
+        }
         if let Some(dir) = canonical.parent() {
-            let dir_mode = std::fs::metadata(dir)?.mode();
-            if dir_mode & 0o002 != 0 && dir_mode & 0o1000 == 0 {
-                return Ok(Some(format!(
-                    "in {}, a folder every user may write",
-                    dir.display()
-                )));
+            let dir_meta = std::fs::metadata(dir)?;
+            // The sticky bit keeps a file to its owner in a shared folder.
+            if dir_meta.mode() & 0o1000 == 0 {
+                if dir_meta.mode() & 0o002 != 0 {
+                    return Ok(Some(format!(
+                        "in {}, a folder every user may write",
+                        dir.display()
+                    )));
+                }
+                if let Some(gid) = shared_group_write(&dir_meta) {
+                    return Ok(Some(format!(
+                        "in {}, a folder the members of group {gid} may write",
+                        dir.display()
+                    )));
+                }
             }
         }
     }
     Ok(None)
+}
+
+const NETWORK_REASON: &str =
+    "a library on another machine is never loaded (network paths are refused)";
+
+/// The group whose members may write the file or folder `meta` describes,
+/// when that is more people than its owner: `None` when the group has no
+/// write access, is root's, or is this user's own group on a file of this
+/// user (a user-private group and a umask of 002 make every build output
+/// `0775`). A library of root in mode `0775` with any other group (`staff`,
+/// `users`, `wheel`) is every member's to replace.
+#[cfg(unix)]
+pub fn shared_group_write(meta: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    if meta.mode() & 0o020 == 0 || meta.gid() == 0 {
+        return None;
+    }
+    // SAFETY: neither call has preconditions, and neither can fail.
+    let (me, my_group) = unsafe { (libc::geteuid(), libc::getegid()) };
+    (meta.uid() != me || meta.gid() != my_group).then(|| meta.gid())
 }
 
 /// Why a file is not this user's to trust, on its ownership alone: owned by
@@ -64,17 +102,25 @@ pub fn foreign_owner(meta: &std::fs::Metadata) -> Option<String> {
 }
 
 /// Whether `path` names a file through the network or a device namespace:
-/// `\\server\share\…`, `\\?\UNC\server\share\…`, `\\.\…`. Always `false` off
-/// Windows, where such paths do not exist.
+/// `\\server\share\…`, `\\?\UNC\server\share\…`, `\\.\…`, or a drive letter
+/// mapped to a share. Always `false` off Windows, where such paths do not
+/// exist.
+///
+/// Answered without touching the file or its share: from the spelling of the
+/// path, and for a drive letter from what the system already knows of the
+/// drive. Callers rely on that to refuse a network path before any access
+/// (`exists`, `is_file`, `read_dir`, `canonicalize`), which would connect to
+/// the server, wait on it, and offer it the user's credentials.
 pub fn is_network_path(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
         if let Some(Component::Prefix(prefix)) = path.components().next() {
-            return matches!(
-                prefix.kind(),
-                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
-            );
+            return match prefix.kind() {
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..) => true,
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => is_remote_drive(letter),
+                Prefix::Verbatim(..) => false,
+            };
         }
         false
     }
@@ -85,9 +131,99 @@ pub fn is_network_path(path: &Path) -> bool {
     }
 }
 
+/// Whether drive `letter` (ASCII) is a mapped network drive. The drive's
+/// type is the system's own record of it: no request goes to the share.
+#[cfg(windows)]
+fn is_remote_drive(letter: u8) -> bool {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::core::PCWSTR;
+    const DRIVE_REMOTE: u32 = 4;
+    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: `root` is a NUL-terminated UTF-16 string that outlives the call.
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_REMOTE }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A network path is refused on its spelling: the check answers for a
+    /// server that does not exist, at once, where resolving the path first
+    /// would have waited on the name lookup and the connection.
+    #[cfg(windows)]
+    #[test]
+    fn a_network_library_is_refused_before_the_share_is_asked() {
+        let started = std::time::Instant::now();
+        let reason = untrusted_library_reason(Path::new(
+            r"\\omniphony-no-such-host.invalid\share\x_bridge.dll",
+        ))
+        .expect("refused, not looked up")
+        .expect("a network path");
+        assert!(reason.contains("network"), "{reason}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "the share was asked: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Group write access counts as another account's, unless the group is
+    /// root's or the owner's own.
+    #[cfg(unix)]
+    #[test]
+    fn a_library_a_group_could_have_written_is_refused() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("sys-trust-group-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let lib = dir.join("x_bridge.so");
+        std::fs::write(&lib, b"x").unwrap();
+
+        // This user's file, this user's group: a umask of 002, nobody else.
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let (me, my_group) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let meta = std::fs::metadata(&lib).unwrap();
+        if meta.gid() == my_group || meta.gid() == 0 {
+            assert_eq!(untrusted_library_reason(&lib).unwrap(), None);
+        }
+
+        // Another group: one this user belongs to besides their own, or any
+        // group at all for root. Without either, the case cannot be made.
+        let mut groups = [0 as libc::gid_t; 64];
+        let n = unsafe { libc::getgroups(groups.len() as i32, groups.as_mut_ptr()) };
+        let other = if me == 0 {
+            Some(65534)
+        } else {
+            groups[..n.max(0) as usize]
+                .iter()
+                .copied()
+                .find(|&g| g != my_group && g != 0)
+        };
+        if let Some(other) = other {
+            let c = std::ffi::CString::new(lib.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::chown(c.as_ptr(), me, other) }, 0);
+            let reason = untrusted_library_reason(&lib)
+                .unwrap()
+                .expect("group-writable");
+            assert!(reason.contains(&format!("group {other}")), "{reason}");
+            // Without the write bit the group does not matter.
+            std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(untrusted_library_reason(&lib).unwrap(), None);
+
+            // The same for the folder: a member could replace the file.
+            let d = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::chown(d.as_ptr(), me, other) }, 0);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+            let reason = untrusted_library_reason(&lib)
+                .unwrap()
+                .expect("group-writable folder");
+            assert!(reason.contains("folder"), "{reason}");
+            // Sticky: only a file's owner replaces it there.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1775)).unwrap();
+            assert_eq!(untrusted_library_reason(&lib).unwrap(), None);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[cfg(windows)]
     #[test]

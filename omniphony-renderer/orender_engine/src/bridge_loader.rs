@@ -328,10 +328,11 @@ fn resolve_bridges_with(
     } else {
         return discover_bridges(env, dirs, usable);
     };
-    if requested
-        .iter()
-        .all(|path| is_combined_library(path) && family_libraries_beside(path).is_empty())
-    {
+    if requested.iter().all(|path| {
+        !sys::trust::is_network_path(path)
+            && is_combined_library(path)
+            && family_libraries_beside(path).is_empty()
+    }) {
         // Only the old library was asked for, with no family library beside
         // it: as if nothing had been, and nothing discovered is recorded.
         log::warn!(
@@ -346,6 +347,16 @@ fn resolve_bridges_with(
     let search = || discover_bridges(env, dirs, usable);
     let mut fallback = CombinedFallback::new(&search);
     for path in requested {
+        if let Some(error) = network_refusal(path, origin) {
+            // Refused on its spelling, before the share is asked whether the
+            // file exists. Still asked for: kept in what a Save writes.
+            request.recorded.push(path.clone());
+            request.failures.push(BridgeFailure {
+                path: path.clone(),
+                error,
+            });
+            continue;
+        }
         if is_combined_library(path) {
             // The replacements take the old library's place in the order,
             // which is the priority between bridges, and in what a Save writes.
@@ -501,6 +512,9 @@ fn is_combined_library(path: &Path) -> bool {
 /// `combined`, sorted by name, whether `combined` itself is still there or
 /// not; a relative folder is tried where a relative bridge path is.
 fn family_libraries_beside(combined: &Path) -> Vec<PathBuf> {
+    if sys::trust::is_network_path(combined) {
+        return Vec::new();
+    }
     let parent = combined.parent().unwrap_or(Path::new(""));
     let dirs: Vec<PathBuf> = if parent.is_absolute() {
         vec![parent.to_path_buf()]
@@ -653,6 +667,20 @@ fn ensure_trusted_library(path: &Path) -> Result<()> {
     }
 }
 
+/// Why `path` is not looked at, when it names a place on another machine
+/// (`sys::trust::is_network_path`, which answers without touching it), else
+/// `None`. Asked before a requested or discovered path is consulted in any
+/// way: `is_file`, `read_dir` and `canonicalize` on a share wait for its
+/// server, and Windows offers that server the user's credentials.
+fn network_refusal(path: &Path, origin: &str) -> Option<String> {
+    sys::trust::is_network_path(path).then(|| {
+        format!(
+            "{origin} '{}' is on another machine: network paths are refused, unread",
+            path.display()
+        )
+    })
+}
+
 /// Resolve a *requested* bridge path (CLI `--bridge-path`, FFI param, or
 /// `render.bridge_path`). An absolute path is taken verbatim. A **relative**
 /// path is resolved against the host executable's directory only, so a bare
@@ -775,6 +803,11 @@ fn discover_bridges(
         let search = || find_bridges_in_dirs(dirs, usable);
         let mut fallback = CombinedFallback::new(&search);
         for path in std::env::split_paths(&value).filter(|path| !path.as_os_str().is_empty()) {
+            if let Some(error) = network_refusal(&path, &format!("${BRIDGE_FILE_ENV}")) {
+                log::warn!("{error}");
+                found.failures.push(BridgeFailure { path, error });
+                continue;
+            }
             if is_combined_library(&path) {
                 // As for a requested path: the family libraries beside it,
                 // else the folders' (never the old file again: a folder of
@@ -870,6 +903,12 @@ fn find_bridges_in_dirs(
 ) -> Result<BridgeRequest> {
     let mut refused: Vec<BridgeFailure> = Vec::new();
     for dir in dirs {
+        // A folder on another machine is not even listed (`ORENDER_BRIDGE_DIR`
+        // can name one): listing it is already a connection to that machine.
+        if let Some(error) = network_refusal(dir, "bridge folder") {
+            log::warn!("{error}");
+            continue;
+        }
         // A missing or unreadable directory is not an error here: the list is
         // speculative by nature (the system dir is absent on a portable install,
         // and vice versa). Only an empty *search* is worth reporting.
