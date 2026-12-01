@@ -81,6 +81,46 @@ pub fn check_input_fifo(meta: &std::fs::Metadata, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Close an input FIFO an earlier release left open to every account.
+///
+/// Until 0.7.x the engine made its FIFO `0666`, and widened one it found.
+/// Such a FIFO is this user's, so it passes [`check_input_fifo`], and would
+/// keep letting any account read or feed the input: the `0600` of
+/// [`create_fifo`] only reaches a FIFO made now. A FIFO of this user in
+/// exactly that mode is therefore narrowed to `0600`, on the descriptor
+/// that was opened. Returns whether it was.
+///
+/// Any other mode is somebody's choice and is kept: a FIFO shared on purpose
+/// with another account is shared through a group (`mkfifo -m 0620`, or
+/// `0660`), never as `0666`, which cannot be told from the old default. A
+/// FIFO of root is left to root.
+#[cfg(unix)]
+pub fn narrow_legacy_fifo(file: &File, path: &Path) -> Result<bool> {
+    use std::os::unix::fs::FileTypeExt;
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if !meta.file_type().is_fifo() || meta.uid() != me || meta.mode() & 0o777 != 0o666 {
+        return Ok(false);
+    }
+    // SAFETY: the descriptor is `file`'s, open for the call.
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+        anyhow::bail!(
+            "input pipe {} is open to every account (mode 0666, as earlier releases made \
+             it) and could not be made private: {}",
+            path.display(),
+            io::Error::last_os_error()
+        );
+    }
+    log::warn!(
+        "input pipe {} was open to every account (mode 0666, as earlier releases made it): \
+         now private to this user (0600). To share it with a player under another account, \
+         give it a group instead: chgrp <group> and chmod 0620",
+        path.display()
+    );
+    Ok(true)
+}
+
 /// Create a Windows named pipe server opened in overlapped mode.
 ///
 /// Returns the raw HANDLE as `isize`. The caller owns the handle and must
@@ -140,6 +180,13 @@ fn create_named_pipe_server(pipe_name: &str) -> Result<isize> {
 /// interactive users read and write: the player writing to the service's
 /// input runs on the desktop, under another account. Remote clients are
 /// refused separately (`PIPE_REJECT_REMOTE_CLIENTS`).
+///
+/// On a pipe, generic write carries `FILE_CREATE_PIPE_INSTANCE` (the same
+/// bit as `FILE_APPEND_DATA`), and it cannot be left out of the grant: a
+/// writer that opens the pipe as a file (`fopen`, as mpv's `--ao=pcm` does)
+/// asks for generic write, and is refused when one of its bits is missing.
+/// So the right to serve the service's pipe is withheld another way: its
+/// pipe has a single instance ([`pipe_max_instances`]).
 #[cfg(any(windows, test))]
 fn pipe_sddl(service: bool) -> &'static str {
     if service {
@@ -147,6 +194,17 @@ fn pipe_sddl(service: bool) -> &'static str {
     } else {
         "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)"
     }
+}
+
+/// How many instances the pipe may have, set by whoever creates it first.
+/// The service's has one, its own: while it exists nobody can add a server
+/// side to that name, whatever their access rights, and take the writers
+/// (or their audio) meant for the service. A desktop engine keeps the
+/// instances it always allowed: its DACL names nobody but its own account.
+#[cfg(any(windows, test))]
+fn pipe_max_instances(service: bool) -> u32 {
+    const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+    if service { 1 } else { PIPE_UNLIMITED_INSTANCES }
 }
 
 /// One inbound, overlapped instance of the named pipe `wide_name` (UTF-16,
@@ -168,12 +226,12 @@ fn create_pipe_instance(wide_name: &[u16]) -> Result<windows::Win32::Foundation:
     // A client on another machine (the pipe is reachable over SMB) is
     // refused by the kernel, whatever the DACL says.
     const PIPE_REJECT_REMOTE_CLIENTS_U32: u32 = 0x00000008;
-    const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+    let service = crate::windows::running_as_service();
 
     // Who may open the pipe (`pipe_sddl`): never everyone, as the NULL DACL
     // it had did — any account, and any machine through SMB, could feed the
     // decoders this engine runs.
-    let sddl: Vec<u16> = pipe_sddl(crate::windows::running_as_service())
+    let sddl: Vec<u16> = pipe_sddl(service)
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -210,7 +268,7 @@ fn create_pipe_instance(wide_name: &[u16]) -> Result<windows::Win32::Foundation:
             PCWSTR(wide_name.as_ptr()),
             FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_INBOUND_U32 | FILE_FLAG_OVERLAPPED_U32),
             NAMED_PIPE_MODE(PIPE_TYPE_BYTE_U32 | PIPE_WAIT_U32 | PIPE_REJECT_REMOTE_CLIENTS_U32),
-            PIPE_UNLIMITED_INSTANCES,
+            pipe_max_instances(service),
             65536,
             65536,
             0,
@@ -775,6 +833,7 @@ impl InputReader {
             let file = unsafe { File::from_raw_fd(raw_fd) };
             // Judged on what was opened, before anything is read from it.
             check_input_fifo(&file.metadata()?, input_path.as_ref())?;
+            narrow_legacy_fifo(&file, input_path.as_ref())?;
 
             let is_named_pipe = is_fifo(&input_path)?;
 
@@ -1202,6 +1261,57 @@ mod tests {
                 "interactive users: {sddl}"
             );
         }
+    }
+
+    /// Interactive users hold the right to create an instance of the
+    /// service's pipe (it comes with generic write): the instance count is
+    /// what refuses them.
+    #[test]
+    fn nobody_adds_an_instance_to_the_services_pipe() {
+        assert_eq!(pipe_max_instances(true), 1);
+        assert!(pipe_max_instances(false) > 1);
+    }
+
+    /// The FIFO an earlier release made (0666) is narrowed when it is
+    /// opened; one shared on purpose through a group is left as it is.
+    #[cfg(unix)]
+    #[test]
+    fn an_old_open_fifo_is_made_private_and_a_group_one_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("legacy");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        // Read and write: opening a FIFO for one of them waits for the other.
+        let open = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap()
+        };
+
+        let old = dir.join("old.pipe");
+        create_fifo(&old).unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(narrow_legacy_fifo(&open(&old), &old).unwrap());
+        assert_eq!(mode(&old), 0o600);
+        // Once narrowed, nothing more to do.
+        assert!(!narrow_legacy_fifo(&open(&old), &old).unwrap());
+
+        for shared in [0o620, 0o660] {
+            let fifo = dir.join(format!("shared-{shared:o}.pipe"));
+            create_fifo(&fifo).unwrap();
+            std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(shared)).unwrap();
+            assert!(!narrow_legacy_fifo(&open(&fifo), &fifo).unwrap());
+            assert_eq!(mode(&fifo), shared, "{shared:o}");
+        }
+
+        // Not a FIFO: not this function's, whatever its mode.
+        let file = dir.join("film.bin");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(!narrow_legacy_fifo(&std::fs::File::open(&file).unwrap(), &file).unwrap());
+        assert_eq!(mode(&file), 0o666);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]

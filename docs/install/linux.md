@@ -297,7 +297,9 @@ having to start it. The engine makes that pipe for its own user only (mode
 0600), and refuses one another account made at that path; a player running
 under another account needs the pipe made beforehand with the access it
 wants (`mkfifo -m 0620 /tmp/orender.pipe`, then `chgrp`), which is used as
-it is. The packages install it but do not turn it on. To run it
+it is. One exception: a pipe of the engine's own user in mode 0666 is what
+releases up to 0.7 made, and is narrowed to 0600 when the engine opens it;
+share a pipe through a group, not with every account. The packages install it but do not turn it on. To run it
 at every login, starting now:
 
 ```bash
