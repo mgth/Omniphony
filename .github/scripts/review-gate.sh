@@ -34,11 +34,13 @@
 #
 #   - success when it carries the `review-waived` label (set by hand when no
 #     review is wanted, such as a CI-only change) and the head is the commit
-#     the waiver was granted on, or covered by it (below). The gate records
-#     that commit in a comment of its own when the label is added
-#     ("<!-- review-gate waiver sha=... -->", the latest one counts); a push
-#     that changes the tree needs the label again (remove and re-add it) or
-#     a review. A waiver does not stop the gate resolving its findings;
+#     the waiver was granted on, or covered by it (below). The run of the
+#     `labeled` event records the commit the label was added on (the event's
+#     head) in a comment of its own ("<!-- review-gate waiver sha=... -->",
+#     the latest one counts). A label without a record (the record failed,
+#     or the label predates the gate) does not waive: re-add it. A push that
+#     changes the tree needs the label again or a review. A waiver does not
+#     stop the gate resolving its findings;
 #   - pending when the review is to be written: no marked review yet, or the
 #     head is not covered by the last one (below);
 #   - failure when the last marked review covers the head and a blocking
@@ -64,11 +66,11 @@
 # reviews' findings (and only those), so main can also require conversation
 # resolution for every other thread.
 #
-# Inputs (environment): GITHUB_REPOSITORY, GH_TOKEN, and either SHA (head
-# commits to publish for, space-separated, or `all`, which starts one run
-# per open head into main) or PR (one pull request, DRY_RUN only: prints its verdict, as the
+# Inputs (environment): GITHUB_REPOSITORY, GH_TOKEN, and either SHA (one
+# head commit to publish for, or `all`, which starts one run per open head
+# into main) or PR (one pull request, DRY_RUN only: prints its verdict, as the
 # local review queue reads it). WAIVER_EVENT is the number of a pull request
-# whose waiver label was just added (its head is recorded). Run from a checkout of main with full
+# whose waiver label was just added on SHA (recorded before evaluating). Run from a checkout of main with full
 # history. DRY_RUN=1 prints the changes instead of making them, and may
 # replay a pull request as it stood at AS_OF (an ISO time) with head
 # AS_HEAD, or read REVIEWS_FILE and COMMENTS_FILE (one JSON object per line,
@@ -224,6 +226,8 @@ waiver_sha() { # <number>
     | tail -n 1 | grep -oE "[0-9a-f]{40}" || true
 }
 
+# Records the commit a waiver label was added on. Fails when the comment
+# could not be posted: the waiver then does not hold.
 record_waiver() { # <number> <sha>
   log "#$1: recording the waiver on ${2:0:8}"
   act gh api -X POST "repos/$repo/issues/$1/comments" -f body="$waiver_marker$2 -->
@@ -236,15 +240,11 @@ evaluate() { # <number> <head> <waived>
   local n="$1" head="$2" verdict="" open commit wsha="" note=""
   v_findings='[]'
   if [ "$3" = true ]; then
-    if [ "${WAIVER_EVENT:-}" = "$n" ]; then
-      record_waiver "$n" "$head"   # the label was just added, on this head
-      wsha="$head"
-    elif ! wsha="$(waiver_sha "$n")"; then
+    if ! wsha="$(waiver_sha "$n")"; then
       wsha=""
       note="the waiver record could not be read; "
     elif [ -z "$wsha" ]; then
-      record_waiver "$n" "$head"   # labelled before the gate recorded waivers
-      wsha="$head"
+      note="the waiver label has no record (re-add it); "
     fi
     if [ -n "$wsha" ] && { [ "$wsha" = "$head" ] || covered "$wsha" "$head"; }; then
       v_state=success v_desc="Review waived by the $waiver label at ${wsha:0:8}"
@@ -308,7 +308,8 @@ publish_sha() { # <sha>
   local sha="$1" prs n head waived worst=success desc="" passed=()
   if ! prs="$(open_heads)"; then
     log "::error::could not list the open pull requests"
-    publish "$sha" error "Could not list the open pull requests; run the gate again"
+    publish "$sha" error "Could not list the open pull requests; run the gate again" \
+      || log "::error::could not publish the error status of ${sha:0:8} either"
     return 1
   fi
   while IFS=$'\t' read -r n head waived; do
@@ -324,7 +325,10 @@ publish_sha() { # <sha>
     log "${sha:0:8} is not the head of an open pull request into $base; nothing to publish"
     return 0
   fi
-  publish "$sha" "$worst" "$desc"
+  if ! publish "$sha" "$worst" "$desc"; then
+    log "::error::could not publish the status of ${sha:0:8}; nothing resolved"
+    return 1
+  fi
   set -- ${passed[@]+"${passed[@]}"}
   while [ "$#" -ge 2 ]; do
     resolve_findings "$1" "$2"
@@ -346,12 +350,17 @@ if [ -n "${SHA:-}" ]; then
     done
     exit "$failed"
   fi
-  failed=0
-  for sha in $SHA; do  # the run's own head, and the one a pull request left
-    [[ "$sha" =~ $sha_re ]] || { log "::error::SHA must be full commit ids or all"; exit 1; }
-    publish_sha "$sha" || failed=1
-  done
-  exit "$failed"
+  # One commit per publishing run: the run's concurrency group is that
+  # commit, so no other run writes it meanwhile.
+  [[ "$SHA" =~ $sha_re ]] || { log "::error::SHA must be one full commit id, or all"; exit 1; }
+  if [ -n "${WAIVER_EVENT:-}" ]; then
+    # The label was just added on this head (the event's, even if the pull
+    # request has moved since): record it before anything reads it.
+    record_waiver "$WAIVER_EVENT" "$SHA" \
+      || log "::error::#$WAIVER_EVENT: could not record the waiver; it does not hold until the label is added again"
+  fi
+  publish_sha "$SHA"
+  exit
 fi
 
 # PR mode: one pull request's verdict, never published (the queue reads it).

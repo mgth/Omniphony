@@ -94,7 +94,10 @@ jobs:
             gh workflow run review-gate.yml -R "$GITHUB_REPOSITORY" --ref main -f sha="$BEFORE"
           fi
 
+      # Runs even when re-checking the old head failed (that step stays red),
+      # so the new head gets its verdict.
       - name: Check the review
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || inputs.sha || 'all' }}

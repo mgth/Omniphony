@@ -110,8 +110,13 @@ gate_state() { # <sha>
 gate_cooldown_minutes=30
 dispatch_gate() { # <number> <sha>
   local last
-  last="$(gh run list -R "$repo" --workflow review-gate.yml --limit 100 --json displayTitle,createdAt \
-    --jq "[.[] | select(.displayTitle | contains(\"$2\")) | .createdAt] | max // empty")" || last=""
+  if ! last="$(gh run list -R "$repo" --workflow review-gate.yml --limit 100 --json displayTitle,createdAt \
+    --jq "[.[] | select(.displayTitle | contains(\"$2\")) | .createdAt] | max // empty")"; then
+    # Unknown history: do not dispatch (each completion would start another
+    # one); the scheduled tick tries again.
+    log "::warning::#$1: could not read the review gate's recent runs; not dispatching this tick"
+    return 0
+  fi
   if [ -n "$last" ] && [ $(( ($(date -u +%s) - $(date -u -d "$last" +%s)) / 60 )) -lt "$gate_cooldown_minutes" ]; then
     log "#$1: the review gate ran on ${2:0:8} less than ${gate_cooldown_minutes} min ago; not dispatching again"
     return 0
