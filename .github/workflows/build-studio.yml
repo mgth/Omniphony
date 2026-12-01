@@ -15,9 +15,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install LLVM for ASIO support
-        run: |
-          choco install llvm -y --no-progress
-          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: "17.0.6"
+          directory: ${{ runner.temp }}/llvm
 
       - name: Build Engine (omniphony-renderer)
         working-directory: omniphony-renderer
