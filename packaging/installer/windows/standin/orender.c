@@ -3,18 +3,27 @@
  * `check-bridges` reports a bridge when a *bridge*.dll sits in the per-user
  * engine folder, and fails without one. Started with `render`, as the
  * renderer service is, it runs as a Windows service until it is stopped, so
- * the tests can upgrade over a service that is running. */
+ * the tests can upgrade over a service that is running. With
+ * `--standin-start-delay <seconds>` on that command line it stays in
+ * START_PENDING that long first, announcing the real renderer's wait hint. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 
 static SERVICE_STATUS_HANDLE service_handle;
+
+/* orender's own hint while it starts (sys/src/windows.rs). */
+#define START_WAIT_HINT_MS 120000
+
+static DWORD start_delay_ms;
 
 static void report(DWORD state)
 {
     SERVICE_STATUS status = {0};
     status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     status.dwCurrentState = state;
+    status.dwWaitHint = state == SERVICE_START_PENDING ? START_WAIT_HINT_MS : 0;
     status.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP : 0;
     SetServiceStatus(service_handle, &status);
 }
@@ -36,6 +45,10 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     service_handle = RegisterServiceCtrlHandlerA("omniphony-renderer", on_control);
     if (!service_handle)
         return;
+    if (start_delay_ms) {
+        report(SERVICE_START_PENDING);
+        Sleep(start_delay_ms);
+    }
     report(SERVICE_RUNNING);
     WaitForSingleObject(stop_event, INFINITE);
     report(SERVICE_STOPPED);
@@ -45,6 +58,10 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "render")) {
         SERVICE_TABLE_ENTRYA table[] = {{"omniphony-renderer", service_main}, {NULL, NULL}};
+        int i;
+        for (i = 2; i + 1 < argc; i++)
+            if (!strcmp(argv[i], "--standin-start-delay"))
+                start_delay_ms = (DWORD)atoi(argv[i + 1]) * 1000;
         stop_event = CreateEventA(NULL, TRUE, FALSE, NULL);
         /* Fails at once when a console started it: not a service then. */
         if (StartServiceCtrlDispatcherA(table))

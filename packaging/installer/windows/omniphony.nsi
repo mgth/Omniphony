@@ -197,17 +197,24 @@ Var WasRunning     ; "1" when the service was stopped for an upgrade
 ; Start the service and wait until it runs: `sc start` returns as soon as the
 ; request is taken, while the service is still starting or already failing.
 ; OK is "1" once the service manager reports it running, "" when the start
-; was refused, when the service fell back to stopped, or after 30 s.
+; was refused, when the service fell back to stopped, or when it is still
+; starting after the time it asked for itself: the wait hint it gives the
+; service manager with START_PENDING (120 s for orender, which loads its
+; VBAP tables first) plus 10 s, never less than 30 s nor more than 5 min.
 !macro StartService OK
   StrCpy ${OK} ""
   nsExec::ExecToLog 'sc.exe start ${SERVICE_NAME}'
   Pop $R6
   ${If} $R6 == 0
     StrCpy $R3 0
+    ; $R5: how many half seconds to wait, raised to the service's own hint.
+    StrCpy $R5 60
     ${Do}
-      ; dwCurrentState, as in ServiceState: 4 is SERVICE_RUNNING, 1 is
-      ; SERVICE_STOPPED; 0 here when the service cannot be asked.
+      ; dwCurrentState, as in ServiceState: 4 is SERVICE_RUNNING, 2 is
+      ; SERVICE_START_PENDING, 1 is SERVICE_STOPPED; 0 here when the service
+      ; cannot be asked. dwWaitHint, in milliseconds, is the seventh field.
       StrCpy $R2 0
+      StrCpy $R4 0
       System::Call 'advapi32::OpenSCManagerW(p 0, p 0, i 0x0001) p .R0'
       ${If} $R0 P<> 0
         System::Call 'advapi32::OpenServiceW(p R0, w "${SERVICE_NAME}", i 0x0004) p .R1'
@@ -215,7 +222,7 @@ Var WasRunning     ; "1" when the service was stopped for an upgrade
           System::Call '*(i 0, i 0, i 0, i 0, i 0, i 0, i 0) p .R7'
           System::Call 'advapi32::QueryServiceStatus(p R1, p R7) i .R8'
           ${If} $R8 != 0
-            System::Call '*$R7(i, i .R2)'
+            System::Call '*$R7(i, i .R2, i, i, i, i, i .R4)'
           ${EndIf}
           System::Free $R7
           System::Call 'advapi32::CloseServiceHandle(p R1)'
@@ -226,8 +233,20 @@ Var WasRunning     ; "1" when the service was stopped for an upgrade
         StrCpy ${OK} "1"
         ${ExitDo}
       ${EndIf}
+      ${If} $R2 == 2
+      ${AndIf} $R4 > 0
+        ; The hint in half seconds, plus 10 s; 600 half seconds at most.
+        IntOp $R4 $R4 / 500
+        IntOp $R4 $R4 + 20
+        ${If} $R4 > 600
+          StrCpy $R4 600
+        ${EndIf}
+        ${If} $R4 > $R5
+          StrCpy $R5 $R4
+        ${EndIf}
+      ${EndIf}
       ${If} $R2 == 1
-      ${OrIf} $R3 >= 60
+      ${OrIf} $R3 >= $R5
         ${ExitDo}
       ${EndIf}
       Sleep 500

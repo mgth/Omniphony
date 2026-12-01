@@ -301,8 +301,9 @@ enabled, which the installer does not do.
   LocalSystem is removed. A per-machine upgrade moves a service it finds
   there whether or not `/SERVICE` is repeated, keeps its start type and its
   command line, and reads the account back before starting it again; it
-  waits for a service it stopped to be running again, and fails when it
-  is not. `%LOCALAPPDATA%` is the service profile's, so the
+  waits for a service it stopped to be running again, for as long as the
+  service's own start hint allows (120 s for the renderer), and fails
+  when it is not. `%LOCALAPPDATA%` is the service profile's, so the
   bridge must sit next to `orender.exe`. Whether every ASIO driver works
   from that account (some keep settings per user) has not been tried. Audio output from session 0 is untested in this
   repository (`scripts/install-jackd-service.bat` exists because session 0
