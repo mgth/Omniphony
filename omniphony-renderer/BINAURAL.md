@@ -242,7 +242,10 @@ are, for when you go back to `osc`.
   library — the directory of `$ORENDER_LIBRARY`, then the per-user engine
   directory Studio deploys `liborender` to (`~/.local/share/omniphony/lib`,
   `~/Library/Application Support/omniphony/lib`,
-  `%LOCALAPPDATA%\omniphony\lib`) — then every directory of `PATH`. A helper
+  `%LOCALAPPDATA%\omniphony\lib`) — then every directory of `PATH`. The
+  search passes over a file it cannot execute (no execute permission on
+  Linux and macOS), so a stray copy does not hide a working helper further
+  on; a `helper_path` that cannot run is reported, not replaced. A helper
   that is not found is reported, not fatal: audio plays untracked, and the
   search is retried every few seconds. The file found is started by its
   absolute path. `helper_path` chooses the executable the engine starts, so
@@ -257,10 +260,13 @@ are, for when you go back to `osc`.
   and `PATH` are not searched; a `helper_path` that is set is ignored, and
   the helper status and the log say so.
 - **Standby**: a renderer that stands by for a player (`--osc-yield`) stops
-  its helper as it releases the OSC port, without waiting, so the player's
-  own helper can take the tracker (the Sony port, the Nx connection); it
-  starts it again when it resumes. A player changing tracks keeps the
-  helper running across the change (5 s handoff).
+  its helper, and waits until it has exited, before it releases the OSC
+  port, so the player's own helper finds the tracker free (the Sony port,
+  the Nx connection); it starts the helper the options then select when it
+  resumes. A player changing tracks keeps the helper running across the
+  change (5 s handoff); a player that closes its last track while such a
+  renderer waits stops its helper before telling the renderer to resume,
+  with no handoff delay.
 - **Status**: the state snapshot's `binaural.tracking.helper` says what the
   helper is doing — `off`, `missing` (with where it was looked for),
   `starting`, `scanning`, `connecting`, `waiting`, `receiving`, `stale` or
@@ -268,7 +274,9 @@ are, for when you go back to `osc`.
   A helper that exits is restarted after 2 s, then up to 15 s apart while it
   keeps failing; meanwhile the message is the helper's own last error (a
   port already in use, say) with the retry delay, or its exit status when it
-  gave none. Changing `source`, `sony_port` or `helper_path` restarts it.
+  gave none. Changing `source`, `sony_port` or `helper_path` restarts it;
+  until the new helper reports, the status reads `off`, never the previous
+  helper's.
 
 ### OSC
 

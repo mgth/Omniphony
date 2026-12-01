@@ -17,15 +17,24 @@
 //! costs one parked thread (the supervisor's, started when the first engine
 //! is built) and nothing is spawned until a helper source is selected while
 //! the output is binaural. The per-frame check ([`EngineLink::sync`]) is one
-//! lock-free load of the live params and a comparison; a change costs the
-//! render thread an atomic increment and an unpark, and the supervisor
-//! thread does the rest (re-reading the options, locking, spawning).
+//! lock-free load of the live params and the comparison of one integer, the
+//! helper options' revision (`HeadTracking::helper_revision`, bumped by the
+//! live params' writers whenever the source, the Sony port, the helper path
+//! or the output mode changes); a change costs the render thread an unpark,
+//! and the supervisor thread does the rest (re-reading the options,
+//! locking, spawning). The supervisor records the revision it applied and
+//! checks it again after every start or stop, so an edit made while it was
+//! busy is never hidden, even one that returned to an earlier value.
 //!
 //! A host that yields the tracker to another process (the CLI renderer
 //! entering standby for a player) withdraws its request with
 //! [`EngineLink::standby`]: its helper stops at once, without the handoff
 //! linger, so the player's helper can take the device or port, and
-//! [`EngineLink::resume`] asks for it again.
+//! [`EngineLink::resume`] asks for it again, re-reading the options. An
+//! engine whose drop hands the OSC port back to such a standby renderer
+//! (`crate::Engine`'s drop) yields its helper the same way first, so the
+//! resumed renderer finds the device or port free instead of waiting out
+//! the linger meant for the next engine of a track change.
 //!
 //! Poses from the helper and from OSC go through the same recenter,
 //! calibration and smoothing ([`ingest_pose`], [`ingest_helper_pose`]).
@@ -39,12 +48,13 @@ pub mod protocol;
 pub mod resolve;
 pub mod supervisor;
 
-use renderer::binaural::{HeadPose, HeadTrackingSource};
+use renderer::binaural::HeadPose;
 use renderer::live_params::{LiveParams, OutputMode, RendererControl};
-use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
-pub use supervisor::{HelperSpec, Notifier, PosePublisher, Supervisor, SupervisorConfig};
+pub use supervisor::{
+    HelperSpec, Notifier, PosePublisher, Supervisor, SupervisorConfig, helper_args,
+};
 
 /// Feed one raw sensor orientation to the live head pose: the recenter,
 /// axis calibration and smoothing of `HeadTracking::ingest`. Shared by the
@@ -146,35 +156,6 @@ pub fn wanted_spec(live: &LiveParams) -> Option<HelperSpec> {
     HelperSpec::from_tracking(&live.binaural.tracking)
 }
 
-/// What the render thread compares from frame to frame: the options a
-/// helper depends on, `None` when none is wanted. Built without allocating;
-/// the explicit path is reduced to a hash (a collision, 2⁻⁶⁴, would only
-/// delay a restart to the next other change).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Wish {
-    source: HeadTrackingSource,
-    sony_port: u16,
-    helper_path: Option<u64>,
-}
-
-impl Wish {
-    fn of(live: &LiveParams) -> Option<Self> {
-        let tracking = &live.binaural.tracking;
-        if live.binaural.output_mode != OutputMode::Binaural || !tracking.source.uses_helper() {
-            return None;
-        }
-        Some(Self {
-            source: tracking.source,
-            sony_port: HelperSpec::port_for(tracking),
-            helper_path: tracking.helper_path.as_deref().map(|path| {
-                let mut hasher = std::hash::DefaultHasher::new();
-                path.hash(&mut hasher);
-                hasher.finish()
-            }),
-        })
-    }
-}
-
 /// One engine's tie to a supervisor.
 ///
 /// Everything that locks, allocates or starts a thread happens on the
@@ -182,16 +163,17 @@ impl Wish {
 /// engine with the helper its options call for and makes sure the
 /// supervisor thread runs; [`standby`](Self::standby) and
 /// [`resume`](Self::resume) yield and take back the tracker. The per-frame
-/// [`sync`](Self::sync) only compares the options with what it last
-/// notified and, on a change, bumps an atomic and unparks the supervisor
-/// thread ([`Notifier`]), which re-reads the options and does the rest.
+/// [`sync`](Self::sync) only compares the helper options' revision with the
+/// one it last saw and, on a change, unparks the supervisor thread
+/// ([`Notifier`]), which re-reads the options and does the rest.
 pub struct EngineLink {
     supervisor: &'static Supervisor,
     control: Arc<RendererControl>,
     id: u64,
     notifier: Notifier,
-    /// The options last seen by [`sync`](Self::sync) (or at attach).
-    sent: Option<Wish>,
+    /// The helper options' revision last seen by [`sync`](Self::sync) (or
+    /// at attach).
+    sent: u64,
 }
 
 impl EngineLink {
@@ -199,8 +181,7 @@ impl EngineLink {
     /// options call for now. Locks and may start the supervisor thread:
     /// not for the audio path.
     pub fn new(supervisor: &'static Supervisor, control: Arc<RendererControl>) -> Self {
-        let sent = Wish::of(&control.live.read());
-        let (id, notifier) = supervisor.attach_engine(Arc::clone(&control), None);
+        let (id, sent, notifier) = supervisor.attach_engine(Arc::clone(&control), None);
         Self {
             supervisor,
             control,
@@ -218,13 +199,14 @@ impl EngineLink {
 
     /// Follow the live params: have the supervisor run the helper the
     /// head-tracking options call for, or none. Called once per rendered
-    /// frame: a lock-free load of the live params and a comparison; on a
-    /// change, an atomic increment and an unpark. No lock, no allocation,
-    /// no thread start.
+    /// frame: a lock-free load of the live params and the comparison of
+    /// one integer, whatever the options hold (the helper path is
+    /// unbounded; it is compared on the writer's side); on a change, an
+    /// unpark. No lock, no allocation, no thread start.
     pub fn sync(&mut self) {
-        let wish = Wish::of(&self.control.live.read());
-        if wish != self.sent {
-            self.sent = wish;
+        let revision = self.control.live.read().binaural.tracking.helper_revision;
+        if revision != self.sent {
+            self.sent = revision;
             self.notifier.notify();
         }
     }
@@ -238,7 +220,8 @@ impl EngineLink {
     }
 
     /// Take the tracker back after [`standby`](Self::standby): the helper
-    /// the live options call for is requested again.
+    /// the live options call for now is requested again, whatever changed
+    /// during the standby.
     pub fn resume(&mut self) {
         self.supervisor.reacquire(self.id);
     }
@@ -253,7 +236,7 @@ impl Drop for EngineLink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use renderer::binaural::HelperState;
+    use renderer::binaural::{HeadTrackingSource, HelperState};
     use std::time::Duration;
 
     /// The render thread's `sync` never waits on the supervisor: with its

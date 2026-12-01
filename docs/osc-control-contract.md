@@ -366,7 +366,11 @@ is `off` (no helper runs), `missing` (the executable was not found;
 `message` says where it was looked for), or what the helper reports —
 `starting`, `scanning`, `connecting`, `waiting`, `receiving`, `stale`,
 `error` — and `device` (string), `battery` (percent) and `message` are
-`null` when unknown. The status is republished with the state when it
+`null` when unknown. The status is that of the helper the current options
+select: right after `source`, `sony_port` or `helper_path` changes, or the
+output leaves binaural, it reads `off` until the newly selected helper
+reports, even while the previous one still runs (a paused player stops it at
+its next rendered frame). The status is republished with the state when it
 changes, never per pose; helper poses reach `/state/head_pose` like OSC ones.
 
 ### Binaural (headphone) stage

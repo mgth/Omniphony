@@ -218,6 +218,82 @@ impl HeadTrackerStatus {
     }
 }
 
+/// Which tracker helper to run: the head-tracking options it depends on.
+/// What the engine's supervisor starts, and what a published status is
+/// about ([`HeadTrackerReport`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperSpec {
+    /// A helper source (never [`HeadTrackingSource::Osc`]).
+    pub source: HeadTrackingSource,
+    /// The Sony app's port; 0 for the other sources, so changing it does
+    /// not restart a helper that does not use it.
+    pub sony_port: u16,
+    pub helper_path: Option<String>,
+}
+
+impl HelperSpec {
+    /// The spec the options call for, `None` for the OSC source.
+    pub fn from_tracking(tracking: &HeadTracking) -> Option<Self> {
+        tracking.source.uses_helper().then(|| Self {
+            source: tracking.source,
+            sony_port: Self::port_for(tracking),
+            helper_path: tracking.helper_path.clone(),
+        })
+    }
+
+    /// Whether `tracking` calls for this very spec (no allocation).
+    pub fn matches(&self, tracking: &HeadTracking) -> bool {
+        self.source == tracking.source
+            && self.sony_port == Self::port_for(tracking)
+            && self.helper_path == tracking.helper_path
+    }
+
+    /// The port a helper for `tracking` is given: the Sony port for the
+    /// Sony source, 0 otherwise.
+    pub fn port_for(tracking: &HeadTracking) -> u16 {
+        if tracking.source == HeadTrackingSource::Sony {
+            tracking.sony_port
+        } else {
+            0
+        }
+    }
+}
+
+/// The helper's status as kept on `RendererControl`, with the helper it is
+/// about: a status outlives the options it was reported for (a paused player
+/// renders no frame, so the helper keeps running after an option change),
+/// and a client must not be shown one helper's status under another's
+/// options ([`shown_for`](Self::shown_for)).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HeadTrackerReport {
+    pub status: HeadTrackerStatus,
+    /// The helper `status` is about; `None` for one about no helper in
+    /// particular (`off`, the engine failing to start its thread).
+    pub about: Option<HelperSpec>,
+}
+
+impl HeadTrackerReport {
+    /// The status to show while the options are `tracking` with the binaural
+    /// output on (`binaural`): `off` unless they call for a helper and the
+    /// status is about that very helper (or about none in particular).
+    pub fn shown_for(&self, tracking: &HeadTracking, binaural: bool) -> Option<&HeadTrackerStatus> {
+        let wanted = binaural
+            && tracking.source.uses_helper()
+            && self
+                .about
+                .as_ref()
+                .is_none_or(|spec| spec.matches(tracking));
+        wanted.then_some(&self.status)
+    }
+}
+
+impl std::ops::Deref for HeadTrackerReport {
+    type Target = HeadTrackerStatus;
+    fn deref(&self) -> &HeadTrackerStatus {
+        &self.status
+    }
+}
+
 /// Head-tracking configuration *and* live recenter/smoothing state. Written by
 /// the OSC listener thread; the smoothed result is mirrored into
 /// `BinauralLiveParams::head_pose`, which the render thread reads.
@@ -252,6 +328,16 @@ pub struct HeadTracking {
     pub axes: HeadPose,
     /// Poses captured so far by an in-progress calibration.
     pub calibration: Calibration,
+    /// Bumped by every published write of the live params that changes an
+    /// option the tracker helper depends on (the source, the Sony port, the
+    /// helper path, the output mode): see
+    /// `live_params::note_helper_option_writes`. Writers never set it; the
+    /// live cell does, from the value the write started from, so it only
+    /// ever grows. The render thread compares this one integer per frame
+    /// instead of the options themselves (the path is unbounded), and the
+    /// engine's supervisor records the revision it applied, so a later edit
+    /// that returns to an earlier value is still a change.
+    pub helper_revision: u64,
 }
 
 /// The three poses of an axis calibration, captured in order: looking
@@ -317,6 +403,7 @@ impl Default for HeadTracking {
             last_packet: None,
             axes: HeadPose::identity(),
             calibration: Calibration::default(),
+            helper_revision: 0,
         }
     }
 }

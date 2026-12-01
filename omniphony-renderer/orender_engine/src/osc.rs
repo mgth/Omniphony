@@ -1180,6 +1180,22 @@ impl OscSender {
     }
 }
 
+impl OscSender {
+    /// Whether dropping this server now would send a resume to a standby
+    /// renderer of another process: it holds the RX port as this process's
+    /// current listener (not superseded by a same-process successor, a
+    /// track change) and a displaced standby left its resume port. What the
+    /// engine checks to yield its head tracker before the drop.
+    pub(crate) fn resumes_external_standby_on_drop(&self) -> bool {
+        let still_port_owner = LOCAL_RX_RELEASE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &self.listener_stop));
+        still_port_owner && RESUME_TARGET.lock().unwrap().is_some()
+    }
+}
+
 impl Drop for OscSender {
     fn drop(&mut self) {
         // What the render path queued goes out before the goodbye below.

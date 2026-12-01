@@ -1959,9 +1959,11 @@ pub struct RendererControl {
     pub binaural_brir_status: ArcSwap<crate::binaural::BrirStatus>,
 
     /// What the head-tracker helper last reported (or the engine's own
-    /// `off` / `missing`). Written by the engine's tracker supervisor on the
-    /// helper's status lines — never per pose — and read by the snapshot.
-    pub head_tracker_status: ArcSwap<crate::binaural::HeadTrackerStatus>,
+    /// `off` / `missing`), with the helper it is about. Written by the
+    /// engine's tracker supervisor on the helper's status lines — never per
+    /// pose — and read by the snapshot, which shows it only under the
+    /// options of that helper.
+    pub head_tracker_status: ArcSwap<crate::binaural::HeadTrackerReport>,
 
     /// What the output correction stage last prepared: per output, the
     /// filter file, its length, or why it plays unfiltered. Written by the
@@ -2173,6 +2175,26 @@ fn debug_assert_bumped_after_publish() {
     );
 }
 
+/// The live cell's publish hook ([`LiveCell::with_publish_hook`]): bump
+/// `binaural.tracking.helper_revision` when a write changes an option the
+/// tracker helper depends on — the source, the Sony port, the helper path or
+/// the output mode — and keep it otherwise, whatever the writer left there.
+///
+/// Runs on the writer's thread. The comparison is the control side's: the
+/// render thread then compares one integer per frame, never the path. The
+/// render thread's own rare writes (a clipping frame folding into the master
+/// gain) run it too, after the clone of the whole params a write costs
+/// anyway; the path comparison is no more than that clone.
+pub fn note_helper_option_writes(base: &LiveParams, draft: &mut LiveParams) {
+    let (old, new) = (&base.binaural, &draft.binaural);
+    let changed = old.output_mode != new.output_mode
+        || old.tracking.source != new.tracking.source
+        || old.tracking.sony_port != new.tracking.sony_port
+        || old.tracking.helper_path != new.tracking.helper_path;
+    draft.binaural.tracking.helper_revision =
+        base.binaural.tracking.helper_revision + u64::from(changed);
+}
+
 impl RendererControl {
     /// Create a new `RendererControl` and wrap it in an `Arc`.
     ///
@@ -2188,7 +2210,7 @@ impl RendererControl {
     ) -> Arc<Self> {
         Arc::new(Self {
             measurement: crate::measurement::MeasurementControl::default(),
-            live: LiveCell::new(live),
+            live: LiveCell::with_publish_hook(live, note_helper_option_writes),
             topology: ArcSwap::new(Arc::new(initial_topology)),
             editable_layout: Mutex::new(editable_layout),
             backend_rebuild_params: RwLock::new(backend_rebuild_params),
@@ -2198,7 +2220,7 @@ impl RendererControl {
             binaural_hrir_status: ArcSwap::from_pointee(crate::binaural::HrirStatus::default()),
             binaural_brir_status: ArcSwap::from_pointee(crate::binaural::BrirStatus::default()),
             head_tracker_status: ArcSwap::from_pointee(
-                crate::binaural::HeadTrackerStatus::default(),
+                crate::binaural::HeadTrackerReport::default(),
             ),
             output_correction_status: ArcSwap::from_pointee(
                 crate::output_correction::OutputCorrectionStatus::default(),
@@ -2742,18 +2764,38 @@ impl RendererControl {
         self.bump_live_state();
     }
 
-    /// The head-tracker helper's last status (see the field).
-    pub fn head_tracker_status(&self) -> Arc<crate::binaural::HeadTrackerStatus> {
+    /// The head-tracker helper's last status and the helper it is about
+    /// (see the field). Derefs to the status.
+    pub fn head_tracker_status(&self) -> Arc<crate::binaural::HeadTrackerReport> {
         self.head_tracker_status.load_full()
     }
 
-    /// Record the head-tracker helper's status and get it broadcast — only
-    /// when it differs, so a helper repeating itself costs nothing.
+    /// Record a head-tracker status about no helper in particular (`off`,
+    /// the engine's own failures); see
+    /// [`set_head_tracker_status_about`](Self::set_head_tracker_status_about).
     pub fn set_head_tracker_status(&self, status: crate::binaural::HeadTrackerStatus) {
-        if **self.head_tracker_status.load() == status {
-            return;
+        self.set_head_tracker_status_about(status, None);
+    }
+
+    /// Record the status of the helper `about` names and get it broadcast —
+    /// only when it differs, so a helper repeating itself costs nothing (the
+    /// spec is cloned only then).
+    pub fn set_head_tracker_status_about(
+        &self,
+        status: crate::binaural::HeadTrackerStatus,
+        about: Option<&crate::binaural::HelperSpec>,
+    ) {
+        {
+            let current = self.head_tracker_status.load();
+            if current.status == status && current.about.as_ref() == about {
+                return;
+            }
         }
-        self.head_tracker_status.store(Arc::new(status));
+        self.head_tracker_status
+            .store(Arc::new(crate::binaural::HeadTrackerReport {
+                status,
+                about: about.cloned(),
+            }));
         self.bump_live_state();
     }
 
@@ -3235,5 +3277,37 @@ impl RendererControl {
 
     pub fn bridge_supported_drc_modes(&self) -> Vec<String> {
         self.bridge_supported_drc_modes.lock().clone()
+    }
+}
+
+#[cfg(test)]
+mod helper_revision_tests {
+    use crate::binaural::HeadTrackingSource;
+
+    /// Every published change of an option the tracker helper depends on
+    /// bumps the revision — a return to an earlier value included — and
+    /// nothing else does, whatever a writer puts in the field.
+    #[test]
+    fn the_helper_revision_counts_helper_option_writes() {
+        let control = crate::test_support::fixture_control();
+        let revision = || control.live.read().binaural.tracking.helper_revision;
+        let start = revision();
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Sony;
+        assert_eq!(revision(), start + 1);
+        control.live.write().binaural.tracking.sony_port = 4251;
+        control.live.write().binaural.tracking.helper_path = Some("/x/omniphony-tracker".into());
+        control.live.write().binaural.output_mode = super::OutputMode::Binaural;
+        let after = revision();
+        assert!(after >= start + 3, "{after}");
+        control.live.write().binaural.tracking.sony_port = 4243;
+        assert_eq!(revision(), after + 1, "back to an earlier port is a change");
+        // Other options, and the field itself, move nothing.
+        control.live.write().binaural.tracking.smoothing = 0.5;
+        control.live.write().binaural.tracking.helper_revision = 0;
+        control.live.write().master_gain = 0.5;
+        assert_eq!(revision(), after + 1);
+        // Nor does a read-only guard.
+        drop(control.live.write());
+        assert_eq!(revision(), after + 1);
     }
 }

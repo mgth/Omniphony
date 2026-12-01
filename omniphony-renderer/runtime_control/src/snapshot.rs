@@ -134,22 +134,23 @@ pub fn build_renderer_state_json(
     // headphone render pans onto (`RendererControl::brir_layout`). Read
     // by the caller before it takes the live params' lock.
     brir_layout_error: Option<String>,
-    // The head-tracker helper's last status
+    // The head-tracker helper's last status and the helper it is about
     // (`RendererControl::head_tracker_status`).
-    head_tracker: &renderer::binaural::HeadTrackerStatus,
+    head_tracker: &renderer::binaural::HeadTrackerReport,
 ) -> String {
-    // The helper's status only while the live params call for a helper (a
-    // helper source, binaural output): switched to the OSC source or to the
-    // speakers, the helper is `off` from the option change on, though the
-    // engine only stops it at its next rendered frame — none while paused.
+    // The helper's status only while the live params call for that very
+    // helper (its source, port and path, binaural output): switched to the
+    // OSC source, to another helper or to the speakers, the old helper is
+    // `off` from the option change on, though the engine only stops it at
+    // its next rendered frame — none while paused — and the new one has
+    // said nothing yet.
     let helper_off = renderer::binaural::HeadTrackerStatus::default();
-    let head_tracker = if live.binaural.tracking.source.uses_helper()
-        && live.binaural.output_mode == renderer::live_params::OutputMode::Binaural
-    {
-        head_tracker
-    } else {
-        &helper_off
-    };
+    let head_tracker = head_tracker
+        .shown_for(
+            &live.binaural.tracking,
+            live.binaural.output_mode == renderer::live_params::OutputMode::Binaural,
+        )
+        .unwrap_or(&helper_off);
     let effective_backend = active_topology.backend.backend_id();
     let effective_evaluation_mode = active_topology.backend.evaluation_mode().as_str();
     // The spread addresses write the "vbap" param bag, not the live fields, so

@@ -45,11 +45,10 @@
 //! can open the device or port.
 
 use super::protocol::{self, HelperLine};
-use renderer::binaural::{HeadTrackerStatus, HeadTracking, HeadTrackingSource, HelperState};
+use renderer::binaural::{HeadTrackerStatus, HeadTrackingSource, HelperState};
 use renderer::live_params::RendererControl;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -57,54 +56,20 @@ use std::time::{Duration, Instant};
 /// throttled by the callee. Called after every helper pose.
 pub type PosePublisher = Arc<dyn Fn(&RendererControl) + Send + Sync>;
 
-/// Which helper to run: the head-tracking options it depends on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HelperSpec {
-    /// A helper source (never [`HeadTrackingSource::Osc`]).
-    pub source: HeadTrackingSource,
-    /// The Sony app's port; 0 for the other sources, so changing it does
-    /// not restart a helper that does not use it.
-    pub sony_port: u16,
-    pub helper_path: Option<String>,
-}
+/// Which helper to run (defined beside the status it is published with).
+pub use renderer::binaural::HelperSpec;
 
-impl HelperSpec {
-    /// The spec the options call for, `None` for the OSC source.
-    pub fn from_tracking(tracking: &HeadTracking) -> Option<Self> {
-        tracking.source.uses_helper().then(|| Self {
-            source: tracking.source,
-            sony_port: Self::port_for(tracking),
-            helper_path: tracking.helper_path.clone(),
-        })
+/// The helper's command-line arguments for `spec`.
+pub fn helper_args(spec: &HelperSpec) -> Vec<String> {
+    let mut args: Vec<String> = ["run", "--source", spec.source.as_str(), "--output", "stdio"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if spec.source == HeadTrackingSource::Sony {
+        args.push("--sony-port".into());
+        args.push(spec.sony_port.to_string());
     }
-
-    /// Whether `tracking` calls for this very spec (no allocation).
-    pub fn matches(&self, tracking: &HeadTracking) -> bool {
-        self.source == tracking.source
-            && self.sony_port == Self::port_for(tracking)
-            && self.helper_path == tracking.helper_path
-    }
-
-    pub(super) fn port_for(tracking: &HeadTracking) -> u16 {
-        if tracking.source == HeadTrackingSource::Sony {
-            tracking.sony_port
-        } else {
-            0
-        }
-    }
-
-    /// The helper's command-line arguments.
-    pub fn args(&self) -> Vec<String> {
-        let mut args: Vec<String> = ["run", "--source", self.source.as_str(), "--output", "stdio"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        if self.source == HeadTrackingSource::Sony {
-            args.push("--sony-port".into());
-            args.push(self.sony_port.to_string());
-        }
-        args
-    }
+    args
 }
 
 /// Timing of a [`Supervisor`].
@@ -140,11 +105,15 @@ struct Sink {
     control: Arc<RendererControl>,
     spec: Option<HelperSpec>,
     publisher: Option<PosePublisher>,
-    /// Bumped by the engine's render thread when its head-tracking options
-    /// moved ([`Notifier`]); while it differs from `seen`, the supervisor
-    /// thread re-derives `spec` from the engine's live params.
-    notified: Arc<AtomicU64>,
-    seen: u64,
+    /// The engine's wishes are its own live params' (an engine attached
+    /// with [`Supervisor::attach_engine`]); `applied` is then the helper
+    /// options' revision (`HeadTracking::helper_revision`) `spec` was last
+    /// derived from. At every pass the supervisor thread compares it with
+    /// the live one and re-derives `spec` when they differ — after a start
+    /// or a stop too, so an edit made meanwhile is never lost, even one that
+    /// returned to the value the render thread last noticed. `None` for an
+    /// engine whose requests come through [`Supervisor::request`].
+    applied: Option<u64>,
     /// The engine yielded the tracker ([`Supervisor::release`]): it wants
     /// no helper, whatever its options say, until
     /// [`Supervisor::reacquire`].
@@ -157,14 +126,14 @@ impl Sink {
         control: Arc<RendererControl>,
         spec: Option<HelperSpec>,
         publisher: Option<PosePublisher>,
+        applied: Option<u64>,
     ) -> Self {
         Self {
             id,
             control,
             spec,
             publisher,
-            notified: Arc::new(AtomicU64::new(0)),
-            seen: 0,
+            applied,
             released: false,
         }
     }
@@ -188,10 +157,12 @@ pub(super) struct State {
     /// itself whatever is asked for (off, its thread failing): an engine
     /// that becomes active asking for another helper is not handed it.
     status_spec: Option<HelperSpec>,
-    /// Diagnostics (and tests): helpers started and reaped, the running pid.
+    /// Diagnostics (and tests): helpers started and reaped, the running
+    /// helper's pid and spec.
     spawned: u64,
     reaped: u64,
     pid: Option<u32>,
+    running_spec: Option<HelperSpec>,
     /// Pose lines read from the current helpers, ingested or not.
     poses_read: u64,
     /// A helper process is being started or runs: set by the supervisor
@@ -225,19 +196,18 @@ impl Shared {
 }
 
 /// Lets an engine's render thread tell the supervisor its head-tracking
-/// options changed, without blocking or allocating: one atomic increment
-/// and an [`unpark`](std::thread::Thread::unpark). The supervisor thread
-/// then re-reads that engine's live params and does the rest.
+/// options changed, without blocking or allocating: an
+/// [`unpark`](std::thread::Thread::unpark). The supervisor thread then
+/// compares every engine's options revision with the one it applied and
+/// does the rest.
 #[derive(Clone)]
 pub struct Notifier {
-    notified: Arc<AtomicU64>,
     shared: Arc<Shared>,
 }
 
 impl Notifier {
     /// Have the supervisor follow the engine's current options.
     pub fn notify(&self) {
-        self.notified.fetch_add(1, Ordering::Release);
         self.shared.wake();
     }
 }
@@ -263,11 +233,13 @@ fn store_status(state: &mut State, status: HeadTrackerStatus, shown: bool) {
         }
     }
     if let Some(sink) = state.sinks.last() {
-        sink.control.set_head_tracker_status(if shown {
-            status.clone()
+        if shown {
+            sink.control
+                .set_head_tracker_status_about(status.clone(), state.status_spec.as_ref());
         } else {
-            HeadTrackerStatus::default()
-        });
+            sink.control
+                .set_head_tracker_status(HeadTrackerStatus::default());
+        }
     }
     state.status = status;
 }
@@ -312,12 +284,15 @@ fn publish_for_locked_shown(
     store_status(state, status, shown);
 }
 
-/// The status to show on an engine that becomes active asking for `spec`:
-/// the last one, unless it is about another helper.
-fn status_for(state: &State, spec: Option<&HelperSpec>) -> HeadTrackerStatus {
+/// Show on `control`, an engine that becomes active asking for `spec`, the
+/// last status — with the helper it is about — unless it is about another
+/// helper.
+fn show_inherited(control: &RendererControl, state: &State, spec: Option<&HelperSpec>) {
     match &state.status_spec {
-        Some(about) if Some(about) != spec => HeadTrackerStatus::default(),
-        _ => state.status.clone(),
+        Some(about) if Some(about) != spec => {
+            control.set_head_tracker_status(HeadTrackerStatus::default())
+        }
+        about => control.set_head_tracker_status_about(state.status.clone(), about.as_ref()),
     }
 }
 
@@ -326,31 +301,41 @@ fn status_for(state: &State, spec: Option<&HelperSpec>) -> HeadTrackerStatus {
 /// no longer its own: it shows what it inherits for `spec` at once.
 fn set_request_locked(state: &mut State, id: u64, spec: Option<HelperSpec>) {
     if let Some(sink) = state.sinks.last().filter(|s| s.id == id && s.spec != spec) {
-        sink.control
-            .set_head_tracker_status(status_for(state, spec.as_ref()));
+        show_inherited(&sink.control, state, spec.as_ref());
     }
     if let Some(sink) = state.sinks.iter_mut().find(|s| s.id == id) {
         sink.spec = spec;
     }
 }
 
-/// Follow the engines whose render thread noticed an option change
-/// ([`Notifier`]): their spec is re-derived from their live params here, on
-/// the supervisor thread, never on the audio path. The live params' read is
-/// a lock-free load, safe under the supervisor's lock.
+/// Follow the engines whose helper options moved since their spec was last
+/// derived (their revision differs from the one applied, see
+/// [`Sink::applied`]): the spec is re-derived from their live params here,
+/// on the supervisor thread, never on the audio path. Called at every pass,
+/// so whatever the render thread noticed — or did not, between two frames —
+/// the request ends up following the options the supervisor last read. The
+/// revision and the options come from one load of the live params, a
+/// lock-free one, safe under the supervisor's lock.
 fn refresh_requests(state: &mut State) {
     for i in 0..state.sinks.len() {
         let sink = &mut state.sinks[i];
-        let notified = sink.notified.load(Ordering::Acquire);
-        if notified == sink.seen {
+        let Some(applied) = sink.applied else {
             continue;
-        }
-        sink.seen = notified;
-        let spec = if sink.released {
-            None
-        } else {
-            super::wanted_spec(&sink.control.live.read())
         };
+        let (revision, spec) = {
+            let live = sink.control.live.read();
+            let revision = live.binaural.tracking.helper_revision;
+            if revision == applied {
+                continue;
+            }
+            let spec = if sink.released {
+                None
+            } else {
+                super::wanted_spec(&live)
+            };
+            (revision, spec)
+        };
+        sink.applied = Some(revision);
         if sink.spec != spec {
             let id = sink.id;
             set_request_locked(state, id, spec);
@@ -388,26 +373,33 @@ impl Supervisor {
         publisher: Option<PosePublisher>,
         spec: Option<HelperSpec>,
     ) -> u64 {
-        self.attach_sink(control, publisher, spec, false).0
+        self.attach_sink(control, publisher, spec, None)
     }
 
     /// Attach an engine whose wishes its own live params tell (what
-    /// [`super::wanted_spec`] makes of them, now and at each
-    /// [`Notifier::notify`]); it becomes the active one. Called from the
-    /// control side (engine construction): it locks, allocates and starts
-    /// the supervisor thread if need be, so that the notifier it returns —
-    /// what the render thread uses — never has to.
+    /// [`super::wanted_spec`] makes of them, now and whenever their helper
+    /// options' revision moves); it becomes the active one. Returns its id,
+    /// the revision its spec was derived from, and the notifier its render
+    /// thread wakes the supervisor with. Called from the control side
+    /// (engine construction): it locks, allocates and starts the supervisor
+    /// thread if need be, so that the notifier never has to.
     pub fn attach_engine(
         &self,
         control: Arc<RendererControl>,
         publisher: Option<PosePublisher>,
-    ) -> (u64, Notifier) {
-        let spec = super::wanted_spec(&control.live.read());
-        let (id, notified) = self.attach_sink(control, publisher, spec, true);
+    ) -> (u64, u64, Notifier) {
+        let (spec, revision) = {
+            let live = control.live.read();
+            (
+                super::wanted_spec(&live),
+                live.binaural.tracking.helper_revision,
+            )
+        };
+        let id = self.attach_sink(control, publisher, spec, Some(revision));
         (
             id,
+            revision,
             Notifier {
-                notified,
                 shared: Arc::clone(&self.shared),
             },
         )
@@ -418,9 +410,9 @@ impl Supervisor {
         control: Arc<RendererControl>,
         publisher: Option<PosePublisher>,
         spec: Option<HelperSpec>,
-        always_start_thread: bool,
-    ) -> (u64, Arc<AtomicU64>) {
-        let (id, notified, start_thread) = {
+        applied: Option<u64>,
+    ) -> u64 {
+        let (id, start_thread) = {
             let mut state = self.shared.lock();
             state.next_id += 1;
             let id = state.next_id;
@@ -430,18 +422,20 @@ impl Supervisor {
                     .control
                     .set_head_tracker_status(HeadTrackerStatus::default());
             }
-            control.set_head_tracker_status(status_for(&state, spec.as_ref()));
-            let wanted = always_start_thread || spec.is_some();
-            let sink = Sink::new(id, control, spec, publisher);
-            let notified = Arc::clone(&sink.notified);
-            state.sinks.push(sink);
+            show_inherited(&control, &state, spec.as_ref());
+            // An engine following its live params needs the thread to
+            // notice their changes, helper or not.
+            let wanted = applied.is_some() || spec.is_some();
+            state
+                .sinks
+                .push(Sink::new(id, control, spec, publisher, applied));
             self.shared.wake();
-            (id, notified, Self::claim_thread(&mut state, wanted))
+            (id, Self::claim_thread(&mut state, wanted))
         };
         if start_thread {
             self.start_thread();
         }
-        (id, notified)
+        id
     }
 
     /// The helper engine `id` wants (`None`: none).
@@ -493,7 +487,9 @@ impl Supervisor {
     }
 
     /// Engine `id` takes the tracker back after [`release`](Self::release):
-    /// it wants the helper its live params call for again. Control side.
+    /// it wants the helper its live params call for now, re-derived whatever
+    /// was noticed during the standby (the revision applied is the one read
+    /// here). Control side.
     pub fn reacquire(&self, id: u64) {
         let start_thread = {
             let mut state = self.shared.lock();
@@ -504,7 +500,13 @@ impl Supervisor {
                 return;
             }
             sink.released = false;
-            let spec = super::wanted_spec(&sink.control.live.read());
+            let spec = {
+                let live = sink.control.live.read();
+                if sink.applied.is_some() {
+                    sink.applied = Some(live.binaural.tracking.helper_revision);
+                }
+                super::wanted_spec(&live)
+            };
             let wanted = spec.is_some();
             set_request_locked(&mut state, id, spec);
             self.shared.wake();
@@ -539,9 +541,7 @@ impl Supervisor {
         let was_active = state.sinks.last().is_some_and(|s| s.id == id);
         state.sinks.retain(|s| s.id != id);
         if was_active && let Some(active) = state.sinks.last() {
-            active
-                .control
-                .set_head_tracker_status(status_for(&state, active.spec.as_ref()));
+            show_inherited(&active.control, &state, active.spec.as_ref());
         }
         self.shared.wake();
     }
@@ -563,6 +563,11 @@ impl Supervisor {
     /// The running helper's process id.
     pub fn helper_pid(&self) -> Option<u32> {
         self.shared.lock().pid
+    }
+
+    /// The spec the running helper was started for (diagnostics and tests).
+    pub fn helper_spec(&self) -> Option<HelperSpec> {
+        self.shared.lock().running_spec.clone()
     }
 
     /// `(started, reaped)` helper processes so far.
@@ -799,7 +804,7 @@ fn start(
     // An absolute path (see `resolve`): exactly the file found is started.
     let mut command = Command::new(&path);
     command
-        .args(spec.args())
+        .args(helper_args(spec))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -825,6 +830,7 @@ fn start(
         let mut state = shared.lock();
         state.spawned += 1;
         state.pid = Some(child.id());
+        state.running_spec = Some(spec.clone());
         publish_for_locked(
             &mut state,
             spec,
@@ -855,7 +861,7 @@ fn start(
     log::info!(
         "head tracker: started {} {}",
         path.display(),
-        spec.args().join(" ")
+        helper_args(spec).join(" ")
     );
     Ok(helper)
 }
@@ -881,6 +887,7 @@ fn stop(shared: &Arc<Shared>, mut helper: Running, config: &SupervisorConfig) ->
         let mut state = shared.lock();
         state.reaped += 1;
         state.pid = None;
+        state.running_spec = None;
         state.helper_up = false;
     }
     let exit = match status {
@@ -981,7 +988,7 @@ fn read_stdout(shared: Arc<Shared>, generation: u64, spec: HelperSpec, stdout: i
                             // helper's last one only after a refused pose
                             // cleared it (below): no clone in steady state.
                             let cleared = state.status_spec.as_ref() == Some(&spec)
-                                && **sink.control.head_tracker_status.load() != state.status;
+                                && sink.control.head_tracker_status.load().status != state.status;
                             (Arc::clone(&sink.control), sink.publisher.clone(), cleared)
                         })
                 };
@@ -1060,7 +1067,8 @@ fn restore_status(
         .last()
         .filter(|sink| Arc::ptr_eq(&sink.control, control) && sink.spec.as_ref() == Some(spec))
     {
-        sink.control.set_head_tracker_status(state.status.clone());
+        sink.control
+            .set_head_tracker_status_about(state.status.clone(), state.status_spec.as_ref());
     }
 }
 
@@ -1105,6 +1113,7 @@ fn log_stderr(stderr: impl Read) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use renderer::binaural::HeadTracking;
 
     #[test]
     fn the_command_line_names_the_source_and_the_sony_port_only_for_sony() {
@@ -1114,14 +1123,17 @@ mod tests {
             ..HeadTracking::default()
         };
         let nx = HelperSpec::from_tracking(&tracking).unwrap();
-        assert_eq!(nx.args(), ["run", "--source", "nx", "--output", "stdio"]);
+        assert_eq!(
+            helper_args(&nx),
+            ["run", "--source", "nx", "--output", "stdio"]
+        );
         // The port is not the Nx helper's business: no restart for it.
         tracking.sony_port = 6000;
         assert!(nx.matches(&tracking));
         tracking.source = HeadTrackingSource::Sony;
         let sony = HelperSpec::from_tracking(&tracking).unwrap();
         assert_eq!(
-            sony.args(),
+            helper_args(&sony),
             [
                 "run",
                 "--source",
@@ -1352,7 +1364,7 @@ mod tests {
             assert!(turned(&control), "{what}: not back");
             assert_eq!(published.swap(1, Relaxed), 2);
             assert_eq!(
-                *control.head_tracker_status(),
+                control.head_tracker_status().status,
                 HeadTrackerStatus {
                     state: HelperState::Receiving,
                     device: Some("Fake Sony".into()),

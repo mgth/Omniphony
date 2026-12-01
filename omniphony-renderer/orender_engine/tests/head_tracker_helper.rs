@@ -16,9 +16,17 @@
 //!   stdin's EOF, so only a kill stops it.
 //! - `--source sony --sony-port 3`: exits at once, saying nothing.
 //!
+//! A few tests run a whole `Engine` (the reference bridge on the demo
+//! stream, as in `common`) with its OSC server, on the process-wide
+//! supervisor: what a host does around the helper — the standby of the CLI
+//! renderer, a player's last engine handing the port back — is checked
+//! against the real order of events.
+//!
 //! The binary also counts the heap allocations of chosen calls on the
 //! calling thread (a counting global allocator), to show the render
 //! thread's `EngineLink::sync` makes none.
+
+mod common;
 
 use orender_engine::head_tracker::{EngineLink, HelperSpec, Supervisor, SupervisorConfig};
 use renderer::binaural::{
@@ -206,6 +214,26 @@ fn run_tests(args: &[String]) {
             "a_switch_to_speakers_with_no_render_silences_the_helper_at_once",
             a_switch_to_speakers_with_no_render_silences_the_helper_at_once,
         ),
+        (
+            "an_edit_during_a_helper_stop_is_never_hidden",
+            an_edit_during_a_helper_stop_is_never_hidden,
+        ),
+        (
+            "resume_follows_the_options_edited_during_standby",
+            resume_follows_the_options_edited_during_standby,
+        ),
+        (
+            "a_status_is_shown_only_under_its_own_helper_options",
+            a_status_is_shown_only_under_its_own_helper_options,
+        ),
+        (
+            "engine_standby_reaps_the_helper_before_releasing_the_osc_port",
+            engine_standby_reaps_the_helper_before_releasing_the_osc_port,
+        ),
+        (
+            "a_hand_back_to_an_external_standby_reaps_the_helper_first",
+            a_hand_back_to_an_external_standby_reaps_the_helper_first,
+        ),
     ];
     if args.iter().any(|a| a == "--list") {
         for (name, _) in tests {
@@ -355,7 +383,7 @@ fn poses_and_status_reach_the_engine() {
         control.head_tracker_status()
     );
     assert_eq!(
-        *control.head_tracker_status(),
+        control.head_tracker_status().status,
         HeadTrackerStatus {
             state: HelperState::Receiving,
             device: Some("Fake NX".into()),
@@ -827,4 +855,292 @@ fn the_live_options_silence_the_helper_with_no_render(
     supervisor.shutdown();
     let (spawned, reaped_count) = supervisor.helper_counts();
     assert_eq!(spawned, reaped_count);
+}
+
+/// The port of the running helper (`None`: none runs).
+fn running_port(supervisor: &Supervisor) -> Option<u16> {
+    supervisor.helper_spec().map(|spec| spec.sony_port)
+}
+
+/// The render thread notices a port, the supervisor reads a later one while
+/// it stops the previous helper, and the port returns to what the render
+/// thread noticed before its next frame: the helper still ends up on the
+/// port selected last. A deaf-to-EOF helper holds the supervisor in its
+/// stop for the grace period, the window the edits land in.
+fn an_edit_during_a_helper_stop_is_never_hidden() {
+    let control = tracked_control(HeadTrackingSource::Sony, 2);
+    let supervisor: &'static Supervisor = Box::leak(Box::new(Supervisor::new(quick_config())));
+    let mut link = EngineLink::new(supervisor, Arc::clone(&control));
+    assert!(wait_until(WAIT, || state_of(&control) == HelperState::Waiting));
+    let deaf = supervisor.helper_pid().expect("running");
+
+    let set_port = |port: u16| control.live.write().binaural.tracking.sony_port = port;
+    // A frame notices 4250: the supervisor starts stopping the deaf helper.
+    set_port(4250);
+    link.sync();
+    std::thread::sleep(Duration::from_millis(50));
+    // While it stops: a frame notices 4251, then 4252 is selected and the
+    // port goes back to 4251 before any frame.
+    set_port(4251);
+    link.sync();
+    set_port(4252);
+    std::thread::sleep(Duration::from_millis(400));
+    set_port(4251);
+    for _ in 0..10 {
+        link.sync();
+    }
+    assert!(
+        wait_until(WAIT, || running_port(supervisor) == Some(4251)
+            && state_of(&control) == HelperState::Receiving),
+        "running {:?} with 4251 selected",
+        running_port(supervisor)
+    );
+    let pid = supervisor.helper_pid().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(running_port(supervisor), Some(4251), "settled elsewhere");
+    assert_eq!(supervisor.helper_pid(), Some(pid), "restarted again");
+    assert!(reaped(deaf), "{deaf} not reaped");
+    drop(link);
+    supervisor.shutdown();
+    let (spawned, reaped_count) = supervisor.helper_counts();
+    assert_eq!(spawned, reaped_count);
+}
+
+/// Options edited during a standby — noticed by frames or not, back to the
+/// value the helper ran with or not — are what `resume` starts: it reads
+/// them afresh.
+fn resume_follows_the_options_edited_during_standby() {
+    let supervisor: &'static Supervisor = Box::leak(Box::new(Supervisor::new(SupervisorConfig {
+        linger: Duration::from_secs(30),
+        ..quick_config()
+    })));
+    let control = tracked_control(HeadTrackingSource::Sony, 4250);
+    let mut link = EngineLink::new(supervisor, Arc::clone(&control));
+    assert!(wait_until(WAIT, || running_port(supervisor) == Some(4250)));
+    let before = supervisor.helper_pid().unwrap();
+    let set_port = |port: u16| control.live.write().binaural.tracking.sony_port = port;
+
+    // Standby; a frame notices 4251, then 4250 again with no frame.
+    link.standby();
+    set_port(4251);
+    link.sync();
+    set_port(4250);
+    link.resume();
+    assert!(wait_until(WAIT, || running_port(supervisor) == Some(4250)));
+    assert_ne!(supervisor.helper_pid(), Some(before), "a new helper");
+
+    // Standby; 4252 with no frame at all.
+    link.standby();
+    set_port(4252);
+    link.resume();
+    assert!(wait_until(WAIT, || running_port(supervisor) == Some(4252)));
+
+    // And frames go on following edits after the resume.
+    set_port(4250);
+    link.sync();
+    assert!(wait_until(WAIT, || running_port(supervisor) == Some(4250)));
+    drop(link);
+    supervisor.shutdown();
+    let (spawned, reaped_count) = supervisor.helper_counts();
+    assert_eq!(spawned, reaped_count);
+}
+
+/// A paused player whose Sony helper waits for its first packet is switched
+/// to the Nx (or to another port or path): with no frame, the Sony helper
+/// still runs and its status is still the last one published, yet the
+/// snapshot shows `off` — the status is about another helper — until the
+/// options come back to it.
+fn a_status_is_shown_only_under_its_own_helper_options() {
+    let control = tracked_control(HeadTrackingSource::Sony, 2);
+    let supervisor: &'static Supervisor = Box::leak(Box::new(Supervisor::new(quick_config())));
+    let link = EngineLink::new(supervisor, Arc::clone(&control));
+    assert!(wait_until(WAIT, || state_of(&control) == HelperState::Waiting));
+    let helper = |json: &serde_json::Value| json["binaural"]["tracking"]["helper"].clone();
+    assert_eq!(helper(&snapshot(&control))["state"], "waiting");
+
+    type Change<'a> = (&'a str, &'a dyn Fn(&mut renderer::live_params::LiveParams));
+    let changes: [Change; 3] = [
+        ("the Nx source", &|live| {
+            live.binaural.tracking.source = HeadTrackingSource::Nx
+        }),
+        ("another Sony port", &|live| {
+            live.binaural.tracking.sony_port = 4251
+        }),
+        ("another helper path", &|live| {
+            live.binaural.tracking.helper_path = Some(format!("{}-other", this_exe()))
+        }),
+    ];
+    for (what, change) in changes {
+        change(&mut control.live.write());
+        // No frame: the request, the helper and its stored status stay.
+        assert_eq!(state_of(&control), HelperState::Waiting, "{what}");
+        let shown = helper(&snapshot(&control));
+        assert_eq!(shown["state"], "off", "{what}: {shown}");
+        assert_eq!(shown["message"], serde_json::Value::Null, "{what}: {shown}");
+        // Back to the helper's options: its status shows again.
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.source = HeadTrackingSource::Sony;
+            live.binaural.tracking.sony_port = 2;
+            live.binaural.tracking.helper_path = Some(this_exe());
+        }
+        assert_eq!(helper(&snapshot(&control))["state"], "waiting", "{what}");
+    }
+    drop(link);
+    supervisor.shutdown();
+}
+
+/// A free UDP port on every interface (the OSC listener's bind).
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind(("0.0.0.0", 0))
+        .and_then(|s| s.local_addr())
+        .expect("a free port")
+        .port()
+}
+
+/// A whole engine (reference bridge, demo stream) whose live options call
+/// for the fake Sony helper on `sony_port`, with its OSC server on
+/// `osc_port`, rendering until the process-wide supervisor runs that
+/// helper. Returns the engine, its control and the helper's pid.
+fn tracking_engine(
+    sony_port: u16,
+    osc_port: u16,
+) -> (orender_engine::Engine, Arc<RendererControl>, u32) {
+    let (mut engine, data) = common::real_engine();
+    engine
+        .enable_osc(orender_engine::OscOptions {
+            host: "127.0.0.1".into(),
+            port_out: free_udp_port(),
+            port_in: osc_port,
+            metering: false,
+        })
+        .expect("OSC server");
+    let control = engine.renderer_control();
+    {
+        let mut live = control.live.write();
+        live.binaural.output_mode = OutputMode::Binaural;
+        let tracking = &mut live.binaural.tracking;
+        tracking.source = HeadTrackingSource::Sony;
+        tracking.sony_port = sony_port;
+        tracking.helper_path = Some(this_exe());
+    }
+    let supervisor = orender_engine::head_tracker::global();
+    let mut offset = 0;
+    let deadline = Instant::now() + WAIT;
+    while running_port(supervisor) != Some(sony_port)
+        || state_of(&control) != HelperState::Receiving
+    {
+        assert!(Instant::now() < deadline, "the engine's helper never ran");
+        let end = (offset + common::PACKET).min(data.len());
+        let chunks = engine.process_raw(&data[offset..end]).expect("render");
+        engine.recycle(chunks);
+        offset = if end == data.len() { 0 } else { end };
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pid = supervisor.helper_pid().expect("running");
+    (engine, control, pid)
+}
+
+/// The CLI renderer stands by for a player, which polls for the OSC port
+/// and then starts its own helper: by the time the port can be bound, the
+/// renderer's helper is gone and reaped, so the player's finds the Sony
+/// port free.
+fn engine_standby_reaps_the_helper_before_releasing_the_osc_port() {
+    let osc_port = free_udp_port();
+    let (mut engine, _control, pid) = tracking_engine(4250, osc_port);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let player = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                if std::net::UdpSocket::bind(("0.0.0.0", osc_port)).is_ok() {
+                    // The first moment the port is free.
+                    return Some(
+                        reaped(pid)
+                            && orender_engine::head_tracker::global()
+                                .helper_pid()
+                                .is_none(),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            None
+        })
+    };
+    engine.osc_enter_standby();
+    std::thread::sleep(Duration::from_millis(200));
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let first_bind = player.join().unwrap();
+    assert_eq!(
+        first_bind,
+        Some(true),
+        "the OSC port was free while the helper still ran (or never freed)"
+    );
+    drop(engine);
+}
+
+/// A player's last engine goes while a standby renderer of another process
+/// waits for its port back: the resume it is sent arrives once the helper
+/// is gone and reaped, not a handoff linger later. The standby renderer is
+/// played here by a socket answering the yield request.
+fn a_hand_back_to_an_external_standby_reaps_the_helper_first() {
+    use rosc::{OscMessage, OscPacket, OscType};
+    let osc_port = free_udp_port();
+    let holder = std::net::UdpSocket::bind(("0.0.0.0", osc_port)).expect("hold the OSC port");
+    let resume = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    resume
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let resume_port = resume.local_addr().unwrap().port();
+    // The standby side: answer the yield with the resume port, then let go.
+    let standby = std::thread::spawn(move || {
+        holder
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut buf = [0u8; 1024];
+        loop {
+            let (len, from) = holder.recv_from(&mut buf).expect("a yield request");
+            let Ok((_, OscPacket::Message(msg))) = rosc::decoder::decode_udp(&buf[..len]) else {
+                continue;
+            };
+            if msg.addr == omniphony_osc_contract::CONTROL_YIELD_PORT {
+                let reply = OscPacket::Message(OscMessage {
+                    addr: omniphony_osc_contract::YIELD_RESUME_PORT.to_string(),
+                    args: vec![OscType::Int(i32::from(resume_port))],
+                });
+                holder
+                    .send_to(&rosc::encoder::encode(&reply).unwrap(), from)
+                    .unwrap();
+                return;
+            }
+        }
+    });
+    let (engine, _control, pid) = tracking_engine(4250, osc_port);
+    standby.join().unwrap();
+
+    let started = Instant::now();
+    let waiter = std::thread::spawn(move || {
+        let mut buf = [0u8; 1024];
+        loop {
+            let (len, _) = resume.recv_from(&mut buf).expect("a resume");
+            if let Ok((_, OscPacket::Message(msg))) = rosc::decoder::decode_udp(&buf[..len])
+                && msg.addr == omniphony_osc_contract::CONTROL_RESUME
+            {
+                return reaped(pid)
+                    && orender_engine::head_tracker::global()
+                        .helper_pid()
+                        .is_none();
+            }
+        }
+    });
+    drop(engine);
+    assert!(
+        waiter.join().unwrap(),
+        "the resume went out while the helper still ran"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the drop waited out the linger: {:?}",
+        started.elapsed()
+    );
 }

@@ -12,6 +12,12 @@
 //!    where a player finds it by default.
 //! 4. Every directory of `PATH` (a packaged install's `/usr/bin`).
 //!
+//! The search (steps 2 to 4) passes over a file the process cannot execute
+//! (on Unix, one with no execute permission bit): a stray copy without the
+//! bit beside the host does not shadow a working helper further on. An
+//! explicit `helper_path` is taken as it is, and a file there that cannot
+//! run is reported when it fails to start.
+//!
 //! **Service mode** ([`restrict_to_install_dir`]): a Windows service runs
 //! with more privileges than the users who can reach its loopback control
 //! port or edit its shared configuration, so it must not start an
@@ -126,7 +132,11 @@ pub fn resolve_in(
 ) -> Result<Resolved, String> {
     let candidates = candidates(explicit, exe_dir, env, restricted);
     let ignored = restricted.then(|| explicit_path(explicit)).flatten();
-    match first_file(&candidates) {
+    // Only a search with somewhere else to look skips what cannot run: an
+    // explicit path, or the one place service mode allows, is the helper,
+    // and its failure to start says why.
+    let searching = !restricted && explicit_path(explicit).is_none();
+    match first_file(&candidates, searching) {
         Some(path) => Ok(Resolved {
             // The exact file checked: `Command` would search `PATH` for a
             // bare relative name instead of taking the one found here.
@@ -137,8 +147,29 @@ pub fn resolve_in(
     }
 }
 
-fn first_file(candidates: &[PathBuf]) -> Option<PathBuf> {
-    candidates.iter().find(|path| path.is_file()).cloned()
+fn first_file(candidates: &[PathBuf], executable_only: bool) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|path| path.is_file() && (!executable_only || may_execute(path)))
+        .cloned()
+}
+
+/// Whether the file at `path` can be executed, as far as its permissions
+/// tell: on Unix, any execute bit (owner, group or others — the search is
+/// a best effort, and a file only someone else may run fails at its start,
+/// reported); elsewhere every file is a candidate (`.exe` by its name).
+fn may_execute(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
 }
 
 fn ignored_message(path: &str) -> String {
@@ -338,6 +369,40 @@ mod tests {
             out.push(part.as_os_str());
         }
         out
+    }
+
+    /// A file without the execute bit found first does not shadow a helper
+    /// further on in the search; named explicitly, it is still the one.
+    #[cfg(unix)]
+    #[test]
+    fn the_search_skips_files_that_cannot_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("orender-tracker-resolve-not-executable");
+        let _ = std::fs::remove_dir_all(&root);
+        let (exe_dir, bin) = (root.join("exe"), root.join("bin"));
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let stray = exe_dir.join(helper_file_name());
+        std::fs::write(&stray, b"").unwrap();
+        std::fs::set_permissions(&stray, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let working = bin.join(helper_file_name());
+        std::fs::write(&working, b"").unwrap();
+        std::fs::set_permissions(&working, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = env_of(&[("PATH", bin.clone().into_os_string())]);
+
+        let found = resolve_in(None, Some(exe_dir.clone()), &env, false).unwrap();
+        assert_eq!(found.path, working);
+        // Nothing runnable anywhere: not found.
+        std::fs::set_permissions(&working, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(resolve_in(None, Some(exe_dir.clone()), &env, false).is_err());
+        // Named explicitly, it is taken (and fails at its start, reported).
+        let explicit = resolve_in(stray.to_str(), Some(exe_dir), &env, false).unwrap();
+        assert_eq!(explicit.path, stray);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -299,6 +299,20 @@ impl Drop for Engine {
         // so plain field-order drop would stop the threads last, leaving a
         // teardown window where a worker could read state mid-free. Explicit so
         // it can't regress if the field order changes.
+        //
+        // An OSC server that hands the port back to a standby renderer of
+        // another process (this was a player's last engine) wakes it as it
+        // goes: the head tracker is yielded first, the helper stopped and
+        // reaped now rather than after the linger meant for a same-process
+        // track change, so the resumed renderer's own helper finds the
+        // device or port free.
+        if self
+            .osc
+            .as_ref()
+            .is_some_and(OscSender::resumes_external_standby_on_drop)
+        {
+            self.head_tracker.standby();
+        }
         drop(self.osc.take());
         // Join the decode thread the same way, so the bridge it shares is
         // released here, by the engine's own thread, and not by that one.
@@ -527,15 +541,16 @@ impl Engine {
 
     /// Release the OSC port and stop listening: the standby of a host that
     /// yields the port to a player's embedded engine (`--osc-yield`). The
-    /// head tracker is yielded too: this engine withdraws its helper request
-    /// and the helper is stopped before this returns (no handoff linger), so
-    /// the player's own helper can take the device or port. The OSC part is
-    /// a no-op without an OSC server.
+    /// head tracker is yielded too, and first: this engine withdraws its
+    /// helper request and the helper is stopped and reaped (no handoff
+    /// linger) before the OSC port is released, so the player — which waits
+    /// for that port — finds the tracker's device or port free as well once
+    /// it has it. The OSC part is a no-op without an OSC server.
     pub fn osc_enter_standby(&mut self) {
+        self.head_tracker.standby();
         if let Some(osc) = self.osc.as_mut() {
             osc.enter_standby();
         }
-        self.head_tracker.standby();
     }
 
     /// Take the OSC port back after a standby. Whether the server listens
@@ -1574,8 +1589,8 @@ impl Engine {
         let sample_count = frame.sample_count as usize;
         let sample_pos_at_start = self.decoded_samples;
         // Have the supervisor start, restart or stop the head-tracker helper
-        // as the live options say: a lock-free load and a comparison, plus
-        // an atomic bump and an unpark on a change; no lock or allocation.
+        // as the live options say: a lock-free load and the comparison of
+        // one revision, plus an unpark on a change; no lock or allocation.
         self.head_tracker.sync();
 
         // A mid-stream format change (the initial TrueHD layout settling, or a
