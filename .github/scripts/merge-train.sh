@@ -12,7 +12,8 @@
 #
 # The queue is the open pull requests into main with auto-merge enabled,
 # oldest enablement first. A pull request boards only when the latest CI run
-# on its head passed: one that is red or still running has no chance yet and
+# on its head passed and its review-gate status (review-gate.sh) is green:
+# one that is red, still running or still under review has no chance yet and
 # keeps its place. The pull request on board carries the `merge-train` label.
 # Each tick, run on every push to main, every finished CI run, every
 # auto-merge enablement and on a schedule as a backstop, does at most one of:
@@ -21,6 +22,9 @@
 #   - on board, CI held for approval: approve it;
 #   - on board, CI running: wait;
 #   - on board, CI green: wait for auto-merge, which GitHub does itself;
+#   - on board, CI green but the review gate no longer green (the update
+#     changed the reviewed change): take it off the train, auto-merge left
+#     on, until a new review turns the gate green again;
 #   - on board, CI red, conflicting, or stuck: put it off the train,
 #     disable its auto-merge and say why in a comment; re-enabling auto-merge
 #     puts it back in the queue;
@@ -86,6 +90,59 @@ ci_state() {
             else "failure" end'
 }
 
+# The review-gate status on a commit (review-gate.sh): success, pending,
+# failure, error, or none when no run has looked at that commit yet. Fails
+# (no output) when the status cannot be read, which callers must not take
+# for "none".
+gate_state() { # <sha>
+  # Every page of the commit's statuses (newest first): the combined-status
+  # endpoint pages its contexts, and the gate can sit past the first page.
+  local states
+  states="$(gh api "repos/$repo/commits/$1/statuses?per_page=100" --paginate \
+    --jq '.[] | select(.context == "review-gate") | .state')" || return 1
+  if [ -n "$states" ]; then
+    head -n 1 <<<"$states"
+  else
+    echo none
+  fi
+}
+
+# Starts a review-gate run for a head the train pushed: a push with the
+# workflow's token starts no pull_request_target event. Only review-gate.yml
+# writes the status, one run per commit at a time; its completion triggers a
+# tick.
+#
+# At most one dispatch per head every gate_cooldown_minutes: a gate that keeps
+# exiting before it publishes would otherwise wake the train (workflow_run)
+# and be dispatched again, forever. Runs carry their head in their name.
+gate_cooldown_minutes=30
+dispatch_gate() { # <number> <sha>
+  local found since count last
+  # Every run created in the cooldown window, not the latest N: many heads
+  # can have newer runs than this one. A listing that hits its limit may
+  # hide a match, so a full listing without one counts as unknown.
+  since="$(date -u -d "-${gate_cooldown_minutes} min" +%Y-%m-%dT%H:%M:%SZ)"
+  if ! found="$(gh run list -R "$repo" --workflow review-gate.yml --created ">=$since" --limit 1000 \
+    --json displayTitle,createdAt \
+    --jq "\"\(length) \([.[] | select(.displayTitle | contains(\"$2\")) | .createdAt] | max // \"\")\"")"; then
+    found=""
+  fi
+  read -r count last <<<"$found"
+  if [ -z "$count" ] || { [ -z "$last" ] && [ "$count" -ge 1000 ]; }; then
+    # Unknown history: do not dispatch (each completion would start another
+    # one); the scheduled tick tries again.
+    log "::warning::#$1: could not read all of the review gate's recent runs; not dispatching this tick"
+    return 0
+  fi
+  if [ -n "$last" ] && [ $(( ($(date -u +%s) - $(date -u -d "$last" +%s)) / 60 )) -lt "$gate_cooldown_minutes" ]; then
+    log "#$1: the review gate ran on ${2:0:8} less than ${gate_cooldown_minutes} min ago; not dispatching again"
+    return 0
+  fi
+  log "#$1: asking the review gate to look at ${2:0:8}"
+  act gh workflow run review-gate.yml -R "$repo" --ref "$base" -f sha="$2" \
+    || log "::warning::#$1: could not start the review gate"
+}
+
 behind_by() { gh api "repos/$repo/compare/$base...$1" --jq .behind_by; }
 
 ensure_label() {
@@ -94,15 +151,30 @@ ensure_label() {
     --force >/dev/null
 }
 
+# Removes the train's label. Fails (and says so) when the edit fails: the
+# pull request then still rides, and the caller keeps the train occupied
+# for this tick rather than boarding a second one (tend_on_board runs in an
+# `if`, where set -e does not stop it).
+unboard() { # <number>
+  act gh pr edit "$1" -R "$repo" --remove-label "$label" >/dev/null && return 0
+  log "::error::#$1: could not remove the $label label; the train stays occupied this tick"
+  return 1
+}
+
 # Takes a pull request off the train: label off, auto-merge off, and a
-# comment saying why and how to get back on.
+# comment saying why and how to get back on. Fails, changing nothing else,
+# when the label cannot be removed.
 eject() { # <number> <reason>
   log "#$1 off the train: $2"
-  act gh pr edit "$1" -R "$repo" --remove-label "$label" >/dev/null || true
+  unboard "$1" || return 1
   act gh pr merge "$1" -R "$repo" --disable-auto || true
+  # The comment only explains: once the label is off, the ejection holds
+  # even if it fails.
   act gh pr comment "$1" -R "$repo" --body "Merge train: $2
 
-Auto-merge has been disabled. Re-enable it to put this pull request back in the queue." >/dev/null
+Auto-merge has been disabled. Re-enable it to put this pull request back in the queue." >/dev/null \
+    || log "::warning::#$1: could not comment on the ejection"
+  return 0
 }
 
 # Id of the pull_request CI run held for approval on a commit, if any.
@@ -144,7 +216,8 @@ update_branch() { # <number> <head sha>
     return 0
   fi
   if ! gh api -X PUT "repos/$repo/pulls/$1/update-branch" -f "expected_head_sha=$2" >/dev/null; then
-    eject "$1" "merging \`$base\` into this branch failed (most likely a conflict). Merge \`$base\` and resolve it by hand."
+    # A failed eject leaves the pull request on board (1: try again next tick).
+    eject "$1" "merging \`$base\` into this branch failed (most likely a conflict). Merge \`$base\` and resolve it by hand." || return 1
     return 2
   fi
   # The update is asynchronous: the run to approve is on the new head.
@@ -176,11 +249,11 @@ tend_on_board() { # <prs json> <number>
 
   if [ "$(pr_field "$prs" "$n" '.autoMergeRequest != null')" != true ]; then
     log "#$n: auto-merge was disabled; taking it off the train"
-    act gh pr edit "$n" -R "$repo" --remove-label "$label" >/dev/null
+    unboard "$n" || return 0
     return 1
   fi
   if [ "$(pr_field "$prs" "$n" .mergeable)" = CONFLICTING ]; then
-    eject "$n" "this branch conflicts with \`$base\`."
+    eject "$n" "this branch conflicts with \`$base\`." || return 0
     return 1
   fi
   if [ "$(behind_by "$head")" -gt 0 ]; then
@@ -205,13 +278,32 @@ tend_on_board() { # <prs json> <number>
       approve_ci "$n" "$head" || true
       return 0 ;;
     failure)
-      eject "$n" "CI failed on ${head:0:8}, this branch brought up to date with \`$base\`."
+      eject "$n" "CI failed on ${head:0:8}, this branch brought up to date with \`$base\`." || return 0
       return 1 ;;
     success)
+      # The stall deadline comes first: a gate that never publishes must not
+      # hold the train either.
       if [ "$(minutes_on_board "$n")" -ge "$stall_minutes" ]; then
-        eject "$n" "the pull request has not merged after ${stall_minutes} minutes on the train, CI having passed on ${head:0:8} (a required check or review is missing?)."
+        eject "$n" "the pull request has not merged after ${stall_minutes} minutes on the train, CI having passed on ${head:0:8} (a required check or review is missing?)." || return 0
         return 1
       fi
+      local gate
+      if ! gate="$(gate_state "$head")"; then
+        log "::error::#$n: could not read the review-gate status of ${head:0:8}; waiting"
+        return 0
+      fi
+      case "$gate" in
+        none)
+          log "#$n: CI passed on ${head:0:8}; the review gate has not looked at it yet"
+          dispatch_gate "$n" "$head"
+          return 0 ;;
+        success) ;;
+        *)
+          log "#$n off the train: the review gate is $gate on ${head:0:8}"
+          unboard "$n" || return 0
+          act gh pr comment "$n" -R "$repo" --body "Merge train: CI passed on ${head:0:8}, but the review gate is $gate on it (see its status). Auto-merge stays on: the pull request boards again once the gate turns green." >/dev/null
+          return 1 ;;
+      esac
       log "#$n: CI passed on ${head:0:8}; waiting for auto-merge"
       return 0 ;;
   esac
@@ -231,6 +323,16 @@ board_next() { # <prs json>
     if [ "$(ci_state "$head")" != success ]; then
       continue  # no chance yet: keeps its place
     fi
+    local gate
+    if ! gate="$(gate_state "$head")"; then
+      log "::error::#$n: could not read the review-gate status of ${head:0:8}; skipped this tick"
+      continue
+    fi
+    case "$gate" in
+      success) ;;
+      none) dispatch_gate "$n" "$head"; continue ;;
+      *) continue ;;  # under review: keeps its place
+    esac
     log "#$n boards the train"
     ensure_label
     act gh pr edit "$n" -R "$repo" --add-label "$label" >/dev/null
@@ -246,7 +348,7 @@ board_next() { # <prs json>
     fi
     return 0
   done
-  log "no candidate: nothing with auto-merge enabled and a green CI"
+  log "no candidate: nothing with auto-merge enabled, a green CI and a green review gate"
   return 1
 }
 

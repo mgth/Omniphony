@@ -1,0 +1,26 @@
+name: Review events
+
+# Does nothing but finish: its completion starts review-gate.yml (workflow_run),
+# which runs as it is on main with a write token. Review events have no
+# base-branch trigger of their own, and a pull_request_review run uses the
+# pull request's definitions, so this file must not do anything that matters:
+# a pull request that changes or removes it can only fail to start the gate,
+# which leaves its status where it was (fail closed).
+#
+# On a pull request from a first-time contributor's fork, GitHub may hold this
+# run for approval; until then, dispatch `Review gate` with the head commit.
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+
+permissions: {}
+
+jobs:
+  relay:
+    name: Relay the review event
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - run: echo "Review event on a pull request; review-gate.yml checks its head."

@@ -1,0 +1,171 @@
+name: Review gate
+# The commit in the run name lets the merge train see a recent run for a head.
+run-name: Review gate ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || inputs.sha || 'sweep' }}
+
+# A pull request into main merges only once the automated review has seen the
+# change that lands and left no P0-P2 finding open. The rules are in
+# .github/scripts/review-gate.sh; this file only says when it runs.
+#
+# The verdict is the commit status `review-gate` on the pull request's head,
+# not this job's check, which is named differently so that a branch rule on
+# `review-gate` can only match the status.
+#
+# Only this file as it is on main may publish that status: every trigger
+# below runs main's definition (pull_request_target, workflow_run,
+# workflow_dispatch), never one a pull request can change, and the script is
+# checked out from main. The pull request's commits are only fetched as git
+# objects to compare trees; none of its code runs. These triggers also get a
+# write token for pull requests from forks.
+#
+# Review events (pull_request_review and pull_request_review_comment) have no
+# base-branch variant: review-events.yml, which does nothing, runs on them,
+# and its completion starts this workflow (workflow_run). A pull request can
+# remove that relay, so the local review queue also dispatches this workflow
+# after posting a review, and a schedule sweeps every open head. The merge
+# train dispatches this workflow for the heads it pushes, which start no
+# event.
+#
+# A dispatch can name another branch, whose copy of this file a pull request
+# could have changed: a dispatch only runs on main, which holds in main's copy.
+# Any workflow with a write token can still set a commit status, so the
+# status cannot be bound to this file alone; that takes a GitHub App whose
+# key only main's runs can reach (an environment limited to main).
+on:
+  # No branch filter: a pull request retargeted away from main, or closed,
+  # must still re-evaluate the head it leaves (the script only counts pull
+  # requests into main).
+  pull_request_target:
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, edited, closed]
+  workflow_run:
+    workflows: [Review events]
+    types: [completed]
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Head commit to check (full id), or `all` for every open pull request into main
+        required: true
+        default: all
+
+permissions:
+  contents: read
+  actions: write        # `sha: all` starts one run per head
+  statuses: write       # the review-gate status on the head
+  pull-requests: write  # resolve the reviewer's settled finding threads
+  issues: write         # record the head a waiver or review request label was added on
+
+jobs:
+  # Outside the per-commit queue below: GitHub keeps only the newest waiting
+  # run of a concurrency group, so a sweep arriving for the same commit
+  # could otherwise drop the one run that knows the label was just added.
+  #
+  # It records the head a `review-waived` label (a waiver) or a
+  # `review-requested` label (a maintainer's go-ahead for the local reviewer
+  # to build a fork's head) was added on.
+  record-label:
+    name: Record the label's head
+    if: >-
+      github.event_name == 'pull_request_target' && github.event.action == 'labeled'
+      && (github.event.label.name == 'review-waived' || github.event.label.name == 'review-requested')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: main
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Record the head the label was added on
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RECORD_LABEL: ${{ github.event.label.name }}
+          # The label change sets the pull request's updated_at: the record
+          # carries it, so it can only count for this addition of the label.
+          LABELED_AT: ${{ github.event.pull_request.updated_at }}
+          # The target then: only a grant made against main counts for main.
+          RECORD_BASE: ${{ github.event.pull_request.base.ref }}
+          RECORD_PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ ! -x .github/scripts/review-gate.sh ]; then
+            echo "::notice::review-gate.sh is not on main yet; nothing to record"
+            exit 0
+          fi
+          .github/scripts/review-gate.sh
+
+      # The pull request may have moved (a merge of main, say) while this job
+      # waited: its new head was then judged before the record existed.
+      # Evaluate the current head again now that it does; that run decides
+      # whether the waiver covers it.
+      - name: Re-check the current head if the pull request moved
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          now="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)"
+          if [ "$now" != "$SHA" ]; then
+            gh workflow run review-gate.yml -R "$GITHUB_REPOSITORY" --ref main -f sha="$now"
+          fi
+
+  # A push moves the pull request off its old head: that commit may still be
+  # another pull request's head, whose status it shared. Dispatched from its
+  # own job, outside the new head's concurrency group (where a later event
+  # could replace this run while it waits), into a run serialised on the
+  # old head.
+  recheck-left-head:
+    name: Re-check the head the pull request left
+    if: github.event_name == 'pull_request_target' && github.event.action == 'synchronize'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch the review gate for the old head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            gh workflow run review-gate.yml -R "$GITHUB_REPOSITORY" --ref main -f sha="$BEFORE"
+          fi
+
+  evaluate:
+    name: Check the review
+    needs: record-label
+    # A dispatch must be of main; the other triggers already run a protected
+    # branch's copy (pull_request_target: the base, here main or release).
+    # Runs after the label record, whether that job ran, was skipped or failed.
+    if: >-
+      !cancelled()
+      && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
+    # One writer per commit: a status belongs to a commit, and two pull
+    # requests can share a head. Runs queue rather than overlap, so a run that
+    # read an older review never publishes after one that read a newer one;
+    # GitHub keeps only the newest waiting run, which reads the review when it
+    # starts.
+    concurrency:
+      group: review-gate-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || inputs.sha || 'sweep' }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # main, with full history: the script and its rules come from here, and
+      # the gate compares trees of the pull request's commits, fetched as
+      # objects. Never check out the pull request.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || inputs.sha || 'all' }}
+        run: |
+          if [ ! -x .github/scripts/review-gate.sh ]; then
+            echo "::notice::review-gate.sh is not on main yet; nothing to check"
+            exit 0
+          fi
+          .github/scripts/review-gate.sh
