@@ -115,8 +115,10 @@ impl LoadedBridge {
 /// cache: each library keeps its root module in its header, so opening one
 /// file twice still yields one module, and two files yield two.
 pub fn load_bridge_library(path: &Path) -> Result<BridgeLibRef> {
-    ensure_trusted_library(path)?;
-    let header = lib_header_from_path(path)
+    // What is opened is the file that was judged, by the path it was judged
+    // on (`ensure_trusted_library`).
+    let trusted = ensure_trusted_library(path)?;
+    let header = lib_header_from_path(&trusted)
         .with_context(|| format!("Failed to load bridge plugin from {}", path.display()))?;
     check_bridge_api_version(path, header)?;
     header
@@ -645,8 +647,8 @@ impl LoadedBridges {
 /// The version and layout check a bridge passes before it loads, read from
 /// its header alone: what makes a discovered candidate usable.
 fn check_bridge_header(path: &Path) -> Result<()> {
-    ensure_trusted_library(path)?;
-    let header = lib_header_from_path(path)
+    let trusted = ensure_trusted_library(path)?;
+    let header = lib_header_from_path(&trusted)
         .with_context(|| format!("Failed to load bridge plugin from {}", path.display()))?;
     check_bridge_api_version(path, header)?;
     header
@@ -655,12 +657,14 @@ fn check_bridge_header(path: &Path) -> Result<()> {
 }
 
 /// Refuse, before it is opened, a library another account could have put
-/// there (`sys::trust::untrusted_library_reason`): opening a library runs its
-/// code, before any of the checks below.
-fn ensure_trusted_library(path: &Path) -> Result<()> {
-    match sys::trust::untrusted_library_reason(path) {
-        Ok(None) => Ok(()),
-        Ok(Some(reason)) => bail!("refusing to load bridge {}: {reason}", path.display()),
+/// there (`sys::trust::trusted_library`): opening a library runs its code,
+/// before any of the checks below. Returns the path to open: the one the
+/// check resolved and found closed to other accounts from the root down, so
+/// that nothing they do between the check and the load changes the file.
+fn ensure_trusted_library(path: &Path) -> Result<PathBuf> {
+    match sys::trust::trusted_library(path) {
+        Ok(Ok(trusted)) => Ok(trusted),
+        Ok(Err(reason)) => bail!("refusing to load bridge {}: {reason}", path.display()),
         Err(e) => {
             Err(e).with_context(|| format!("Failed to load bridge plugin from {}", path.display()))
         }
@@ -823,7 +827,10 @@ fn discover_bridges(
                     }
                     Err(failure) => found.failures.push(failure),
                 }
-            } else if path.is_file() {
+            } else if let Some(path) = resolve_requested(&path) {
+                // As a requested path: a relative entry names a file next
+                // to the host executable, never one in the working
+                // directory, which changes with the folder a film is in.
                 if !found.files.contains(&path) {
                     found.files.push(path);
                 }
@@ -850,9 +857,24 @@ fn discovery_dirs(
     env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Vec<PathBuf> {
     let mut dirs = Vec::with_capacity(4);
-    dirs.extend(exe_dir);
+    dirs.extend(exe_dir.clone());
     if let Some(dir) = env("ORENDER_BRIDGE_DIR").filter(|dir| !dir.is_empty()) {
-        dirs.push(PathBuf::from(dir));
+        let dir = PathBuf::from(dir);
+        if dir.is_absolute() {
+            dirs.push(dir);
+        } else if let Some(exe_dir) = &exe_dir {
+            // Against the host executable's folder, as a relative bridge
+            // path is, and never against the working directory: the same
+            // launcher must find the same bridges whatever folder it was
+            // started from.
+            dirs.push(exe_dir.join(dir));
+        } else {
+            log::warn!(
+                "ORENDER_BRIDGE_DIR names the relative folder '{}', and the host \
+                 executable's folder is unknown; ignored",
+                dir.display()
+            );
+        }
     }
     dirs.extend(user_engine_dir(env));
     if let Some(dir) = SYSTEM_BRIDGE_DIR.or(SYSTEM_BRIDGE_DIR_DEFAULT) {
@@ -1156,6 +1178,54 @@ mod tests {
         let got = resolve_bridge(Some(Path::new(&name)), None);
         fs::remove_file(&planted).ok();
         assert!(got.is_err(), "resolved in the working directory: {got:?}");
+    }
+
+    /// The same for the two variables of auto-discovery: a relative
+    /// `ORENDER_BRIDGE_FILE` entry and a relative `ORENDER_BRIDGE_DIR` name
+    /// places next to the host executable, whatever the working directory.
+    #[test]
+    fn relative_discovery_variables_never_resolve_in_the_working_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let name = format!("orender_{}_cwdenv_bridge.so", std::process::id());
+        let folder = format!("orender_{}_cwdenv_dir", std::process::id());
+        fs::write(cwd.join(&name), b"x").unwrap();
+        fs::create_dir_all(cwd.join(&folder)).unwrap();
+        fs::write(cwd.join(&folder).join("planted_bridge.so"), b"x").unwrap();
+
+        let file_env = |key: &str| (key == BRIDGE_FILE_ENV).then(|| OsString::from(&name));
+        let by_file = discover_bridges(&file_env, &[], &usable);
+
+        let dir_env = |key: &str| (key == "ORENDER_BRIDGE_DIR").then(|| OsString::from(&folder));
+        let exe_dir = current_exe_dir().expect("the test binary's folder");
+        let dirs = discovery_dirs(Some(exe_dir.clone()), &dir_env);
+        // Only what the variable added: the other folders may hold real
+        // bridges on the machine running the test.
+        let without = discovery_dirs(Some(exe_dir.clone()), &|_| None);
+        let added: Vec<PathBuf> = dirs
+            .iter()
+            .filter(|dir| !without.contains(dir))
+            .cloned()
+            .collect();
+        let by_dir = find_bridges_in_dirs(&added, &usable);
+        let unknown_exe = discovery_dirs(None, &dir_env);
+
+        fs::remove_file(cwd.join(&name)).ok();
+        fs::remove_dir_all(cwd.join(&folder)).ok();
+
+        assert!(
+            by_file.is_err(),
+            "file resolved in the working directory: {by_file:?}"
+        );
+        assert_eq!(added, [exe_dir.join(&folder)]);
+        assert!(dirs.iter().all(|dir| dir.is_absolute()), "{dirs:?}");
+        assert!(
+            by_dir.is_err(),
+            "folder resolved in the working directory: {by_dir:?}"
+        );
+        assert!(
+            unknown_exe.iter().all(|dir| dir.is_absolute()),
+            "{unknown_exe:?}"
+        );
     }
 
     /// A library any user could have written is refused before it is opened

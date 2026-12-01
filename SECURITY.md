@@ -34,11 +34,15 @@ What the project protects, so a report can say which promise it breaks:
   written, and a relative name resolved in the working directory
   (`omniphony-renderer/BRIDGE_API.md`), but it cannot tell a malicious bridge
   from a good one: only install bridges you trust. On Linux and macOS a
-  bridge and its folder are expected to be writable by their owner only
-  (the user or root; `0755`, or `0644` for the file): group write access is
-  refused unless the group is known to be the owner's alone, which it never
-  is on a machine whose accounts come from a directory (LDAP, sssd).
-  `chmod g-w` on the file and its folder settles it.
+  bridge and every folder on its path, from the root down, are expected to
+  belong to the user or to root and to be writable by their owner only
+  (`0755`, or `0644` for the file); a folder with the sticky bit (`/tmp`)
+  may be on the path. Group write access is refused unless the group is
+  known to be the owner's alone, which it never is on a machine whose
+  accounts come from a directory (LDAP, sssd) or whose account sources
+  cannot be read. `chmod g-w` on what the refusal names settles it. The
+  engine loads the file by the path it checked, with symbolic links
+  resolved.
 - **Lua render backends** run in a sandbox: no file, OS or module access, no
   bytecode, with memory and instruction limits.
 - **The Windows service** runs under its own virtual account

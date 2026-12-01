@@ -83,14 +83,17 @@ Bridge lookup order:
 3. else auto-discovery:
    1. `$ORENDER_BRIDGE_FILE`, a path list: the files it names that exist
       (Studio sets it, see below). Names of no file are logged and skipped;
-      when none exists, the folders are searched;
+      when none exists, the folders are searched. A relative entry names a
+      file next to the host executable, as a relative `bridge_path` does,
+      never one in the working directory;
    2. else every `*_bridge.so`, `*_bridge.dll` or `*_bridge.dylib`
       (in name order) of the first of these folders that holds a usable one
       (one whose header passes the version and layout check; the others are
       reported and do not stop the search). Folders are not merged:
       1. the folder of the host executable (`orender`, or the player that loads
          liborender, e.g. mpv-omniphony);
-      2. `$ORENDER_BRIDGE_DIR`;
+      2. `$ORENDER_BRIDGE_DIR` (a relative folder is taken from the host
+         executable's folder too);
       3. the per-user engine folder, where Studio deploys liborender and
          mpv-omniphony's loader looks for it: `$XDG_DATA_HOME/omniphony/lib`
          (default `~/.local/share/omniphony/lib`) on Linux,
