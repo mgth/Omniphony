@@ -24,14 +24,20 @@
 #   - its findings are its top-level inline comments starting with [P0]-[P3];
 #     [P0]-[P2] block, [P3] never does. Other comments (a contributor's
 #     "[P1] ..." discussion, a "[P4]") are not the gate's;
-#   - in a finding's thread, the latest trusted reply starting with
+#   - in a finding's thread (replies linked to it, ordered by time then id),
+#     the latest trusted reply starting with
 #     "Verified fixed on <40-hex sha>:" or "Still open on <40-hex sha>:"
 #     decides it; no decision leaves it open.
 #
 # One pull request's verdict:
 #
 #   - success when it carries the `review-waived` label (set by hand when no
-#     review is wanted, such as a CI-only change; the reviews are not read);
+#     review is wanted, such as a CI-only change) and the head is the commit
+#     the waiver was granted on, or covered by it (below). The gate records
+#     that commit in a comment of its own when the label is added
+#     ("<!-- review-gate waiver sha=... -->", the latest one counts); a push
+#     that changes the tree needs the label again (remove and re-add it) or
+#     a review. A waiver does not stop the gate resolving its findings;
 #   - pending when the review is to be written: no marked review yet, or the
 #     head is not covered by the last one (below);
 #   - failure when the last marked review covers the head and a blocking
@@ -48,16 +54,20 @@
 # A status belongs to a commit, not to a pull request: when several open
 # pull requests into main share a head, the status is the worst of their
 # verdicts, so one pull request's waiver or clean review never passes
-# another. Runs are serialised per commit (review-gate.yml).
+# another. Runs are serialised per commit (review-gate.yml), which also
+# re-evaluates the commit a pull request leaves (push, close, retarget) and
+# sweeps every open head on a schedule. A failure to list the pull requests
+# publishes `error` on the commit, so no earlier success outlives it.
 #
 # When a pull request passes, the gate resolves the threads of its marked
 # reviews' findings (and only those), so main can also require conversation
 # resolution for every other thread.
 #
-# Inputs (environment): GITHUB_REPOSITORY, GH_TOKEN, and either SHA (a head
-# commit to publish for, or `all`, which starts one run per open head into
-# main) or PR (one pull request, DRY_RUN only: prints its verdict, as the
-# local review queue reads it). Run from a checkout of main with full
+# Inputs (environment): GITHUB_REPOSITORY, GH_TOKEN, and either SHA (head
+# commits to publish for, space-separated, or `all`, which starts one run
+# per open head into main) or PR (one pull request, DRY_RUN only: prints its verdict, as the
+# local review queue reads it). WAIVER_EVENT is the number of a pull request
+# whose waiver label was just added (its head is recorded). Run from a checkout of main with full
 # history. DRY_RUN=1 prints the changes instead of making them, and may
 # replay a pull request as it stood at AS_OF (an ISO time) with head
 # AS_HEAD, or read REVIEWS_FILE and COMMENTS_FILE (one JSON object per line,
@@ -148,7 +158,7 @@ judge_reviews() {
         | select(.in_reply_to_id != null and trusted)
         | (decision) as $d
         | select($d != null)
-        | {thread: .in_reply_to_id, at: .created_at, fixed: ($d == "Verified fixed on")} ] as $decisions
+        | {thread: .in_reply_to_id, at: .created_at, id, fixed: ($d == "Verified fixed on")} ] as $decisions
     | { reviewed: ($marked | length > 0),
         verdict: ($marked | last | .verdict),
         commit: ($marked | last | .sha),
@@ -156,8 +166,8 @@ judge_reviews() {
         open: [ $findings[]
                 | select(.blocking)
                 | . as $f
-                | ([ $decisions[] | select(.thread == $f.id and .at > $f.at) ]
-                   | sort_by(.at) | last | .fixed // false) as $fixed
+                | ([ $decisions[] | select(.thread == $f.id) ]
+                   | sort_by([.at, .id]) | last | .fixed // false) as $fixed
                 | select($fixed | not)
                 | {id, url, title} ] }'
 }
@@ -201,14 +211,54 @@ publish() { # <sha> <state> <description>
     -f description="${3:0:140}" -f target_url="$run_url" >/dev/null
 }
 
+waiver_marker="<!-- review-gate waiver sha="
+
+# The commit the latest waiver record names (empty when there is none).
+# Only the workflow's own comments count.
+waiver_sha() { # <number>
+  local bodies
+  bodies="$(gh api "repos/$repo/issues/$1/comments" --paginate \
+    --jq ".[] | select(.user.login == \"github-actions[bot]\") | .body")" || return 1
+  { grep -oE "^<!-- review-gate waiver sha=[0-9a-f]{40} -->" <<<"$bodies" || true; } \
+    | tail -n 1 | grep -oE "[0-9a-f]{40}" || true
+}
+
+record_waiver() { # <number> <sha>
+  log "#$1: recording the waiver on ${2:0:8}"
+  act gh api -X POST "repos/$repo/issues/$1/comments" -f body="$waiver_marker$2 -->
+Review gate: the \`$waiver\` label covers \`$2\`. A later push that changes the change needs a review, or the label again (remove and re-add it)." >/dev/null
+}
+
 # One pull request's verdict into v_state, v_desc and v_findings (node ids
-# to resolve on success). <labels> is a JSON array of label names.
-evaluate() { # <number> <head> <labels>
-  local n="$1" head="$2" verdict="" open commit
+# to resolve on success). <waived> is true when it carries the waiver label.
+evaluate() { # <number> <head> <waived>
+  local n="$1" head="$2" verdict="" open commit wsha="" note=""
   v_findings='[]'
-  if jq -e --arg w "$waiver" 'index($w) != null' <<<"$3" >/dev/null; then
-    v_state=success v_desc="Review waived by the $waiver label"
-  elif ! fetch_reviews "$n" || ! verdict="$(judge_reviews)"; then
+  if [ "$3" = true ]; then
+    if [ "${WAIVER_EVENT:-}" = "$n" ]; then
+      record_waiver "$n" "$head"   # the label was just added, on this head
+      wsha="$head"
+    elif ! wsha="$(waiver_sha "$n")"; then
+      wsha=""
+      note="the waiver record could not be read; "
+    elif [ -z "$wsha" ]; then
+      record_waiver "$n" "$head"   # labelled before the gate recorded waivers
+      wsha="$head"
+    fi
+    if [ -n "$wsha" ] && { [ "$wsha" = "$head" ] || covered "$wsha" "$head"; }; then
+      v_state=success v_desc="Review waived by the $waiver label at ${wsha:0:8}"
+      # Best effort: the threads of earlier findings still get resolved.
+      if fetch_reviews "$n" && verdict="$(judge_reviews)"; then
+        v_findings="$(jq -c .findings <<<"$verdict")"
+      fi
+      log "#$n ${head:0:8}: $v_state: $v_desc"
+      printf '### #%s at `%s`: %s\n\n%s\n\n' "$n" "${head:0:8}" "$v_state" "$v_desc" >>"$summary"
+      return
+    fi
+    [ -n "$note" ] || note="the waiver covers ${wsha:0:8} only; "
+    verdict=""
+  fi
+  if ! fetch_reviews "$n" || ! verdict="$(judge_reviews)"; then
     v_state=error v_desc="Could not read the reviews; run the gate again"
     verdict=""
   else
@@ -231,6 +281,7 @@ evaluate() { # <number> <head> <labels>
     fi
     v_findings="$(jq -c .findings <<<"$verdict")"
   fi
+  v_desc="$note$v_desc"
 
   log "#$n ${head:0:8}: $v_state: $v_desc"
   {
@@ -244,20 +295,24 @@ evaluate() { # <number> <head> <labels>
 
 rank() { case "$1" in error) echo 4 ;; failure) echo 3 ;; pending) echo 2 ;; *) echo 1 ;; esac; }
 
-# Open pull requests into main as "number<TAB>head<TAB>labels-json" lines.
+# Open pull requests into main as "number<TAB>head<TAB>waived" lines.
 open_heads() {
   gh api "repos/$repo/pulls?state=open&base=$base&per_page=100" --paginate \
-    --jq '.[] | [.number, .head.sha, ([.labels[].name] | tojson)] | @tsv'
+    --jq ".[] | [.number, .head.sha, ([.labels[].name] | index(\"$waiver\") != null)] | @tsv"
 }
 
 # Publishes the status of one commit: the worst verdict of the open pull
 # requests into main whose head it is.
 publish_sha() { # <sha>
-  local sha="$1" prs n head labels worst=success desc="" passed=()
-  prs="$(open_heads)" || { log "::error::could not list the open pull requests"; return 1; }
-  while IFS=$'\t' read -r n head labels; do
+  local sha="$1" prs n head waived worst=success desc="" passed=()
+  if ! prs="$(open_heads)"; then
+    log "::error::could not list the open pull requests"
+    publish "$sha" error "Could not list the open pull requests; run the gate again"
+    return 1
+  fi
+  while IFS=$'\t' read -r n head waived; do
     [ "$head" = "$sha" ] || continue
-    evaluate "$n" "$sha" "$labels"
+    evaluate "$n" "$sha" "$waived"
     if [ "$(rank "$v_state")" -gt "$(rank "$worst")" ]; then
       worst="$v_state"
     fi
@@ -290,9 +345,12 @@ if [ -n "${SHA:-}" ]; then
     done
     exit "$failed"
   fi
-  [[ "$SHA" =~ $sha_re ]] || { log "::error::SHA must be a full commit id or all"; exit 1; }
-  publish_sha "$SHA"
-  exit
+  failed=0
+  for sha in $SHA; do  # the run's own head, and the one a pull request left
+    [[ "$sha" =~ $sha_re ]] || { log "::error::SHA must be full commit ids or all"; exit 1; }
+    publish_sha "$sha" || failed=1
+  done
+  exit "$failed"
 fi
 
 # PR mode: one pull request's verdict, never published (the queue reads it).
@@ -301,7 +359,7 @@ n="${PR:?set SHA, or PR with DRY_RUN=1}"
 pr="$(gh api "repos/$repo/pulls/$n")" || { log "::error::#$n: could not read the pull request"; exit 1; }
 head="$(jq -r .head.sha <<<"$pr")"
 head="$(git rev-parse "${AS_HEAD:-$head}" 2>/dev/null || echo "${AS_HEAD:-$head}")"
-evaluate "$n" "$head" "$(jq -c '[.labels[].name]' <<<"$pr")"
+evaluate "$n" "$head" "$(jq --arg w "$waiver" '[.labels[].name] | index($w) != null' <<<"$pr")"
 if [ "$v_state" = success ]; then
   resolve_findings "$n" "$v_findings"
 fi

@@ -103,7 +103,19 @@ gate_state() { # <sha>
 # workflow's token starts no pull_request_target event. Only review-gate.yml
 # writes the status, one run per commit at a time; its completion triggers a
 # tick.
+#
+# At most one dispatch per head every gate_cooldown_minutes: a gate that keeps
+# exiting before it publishes would otherwise wake the train (workflow_run)
+# and be dispatched again, forever. Runs carry their head in their name.
+gate_cooldown_minutes=30
 dispatch_gate() { # <number> <sha>
+  local last
+  last="$(gh run list -R "$repo" --workflow review-gate.yml --limit 100 --json displayTitle,createdAt \
+    --jq "[.[] | select(.displayTitle | contains(\"$2\")) | .createdAt] | max // empty")" || last=""
+  if [ -n "$last" ] && [ $(( ($(date -u +%s) - $(date -u -d "$last" +%s)) / 60 )) -lt "$gate_cooldown_minutes" ]; then
+    log "#$1: the review gate ran on ${2:0:8} less than ${gate_cooldown_minutes} min ago; not dispatching again"
+    return 0
+  fi
   log "#$1: asking the review gate to look at ${2:0:8}"
   act gh workflow run review-gate.yml -R "$repo" --ref "$base" -f sha="$2" \
     || log "::warning::#$1: could not start the review gate"
