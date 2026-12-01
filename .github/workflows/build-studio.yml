@@ -22,6 +22,8 @@ jobs:
 
       - name: Build Engine (omniphony-renderer)
         working-directory: omniphony-renderer
+        env:
+          RUSTFLAGS: ""
         run: cargo build --release
 
       - name: Build Studio Release
