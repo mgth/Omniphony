@@ -88,8 +88,8 @@ pub struct RunArgs {
     #[arg(long, default_value = "/gamerotationvector")]
     pub osc_address: String,
 
-    /// osc: cap the OSC send rate (Hz).
-    #[arg(long, default_value_t = 60.0)]
+    /// osc: cap the OSC send rate (Hz, any positive rate, e.g. 0.5).
+    #[arg(long, default_value_t = 60.0, value_parser = parse_max_hz)]
     pub max_hz: f64,
 
     /// osc: exponential smoothing in [0, 1): 0 = instant, higher = smoother/laggier.
@@ -197,6 +197,20 @@ pub struct ProbeArgs {
 #[cfg(feature = "nx")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HexBytes(pub Vec<u8>);
+
+/// Parse an OSC send-rate cap: a positive, finite rate whose interval
+/// (`1 / rate` seconds) is a representable duration.
+pub fn parse_max_hz(s: &str) -> Result<f64, String> {
+    let hz: f64 = s
+        .parse()
+        .map_err(|e| format!("{s:?} is not a number: {e}"))?;
+    if !(hz.is_finite() && hz > 0.0) {
+        return Err(format!("the rate must be a positive number of Hz, not {s}"));
+    }
+    std::time::Duration::try_from_secs_f64(1.0 / hz)
+        .map_err(|_| format!("{s} Hz is too low a rate (its interval is not representable)"))?;
+    Ok(hz)
+}
 
 /// Parse a hex byte string. Separators are whitespace, `,` and `:`; each
 /// group may carry a `0x`/`0X` prefix and holds an even number of hex digits

@@ -140,7 +140,7 @@ impl Output {
                 socket,
                 target,
                 address: settings.address.clone(),
-                min_interval: Duration::from_secs_f64(1.0 / settings.max_hz.max(1.0)),
+                min_interval: min_interval(settings.max_hz)?,
                 smoothing: settings.smoothing.clamp(0.0, 0.99),
                 recenter,
                 yaw_offset: 0.0,
@@ -192,6 +192,17 @@ impl Output {
             Sink::Osc(osc) => osc.send(Orientation::from_xyzw(xyzw)),
         }
     }
+}
+
+/// Shortest gap between two OSC sends for a rate cap of `max_hz` (positive and
+/// finite; the CLI parser already refuses anything else).
+fn min_interval(max_hz: f64) -> Result<Duration> {
+    anyhow::ensure!(
+        max_hz.is_finite() && max_hz > 0.0,
+        "the OSC rate cap must be a positive number of Hz, not {max_hz}"
+    );
+    Duration::try_from_secs_f64(1.0 / max_hz)
+        .with_context(|| format!("an OSC rate cap of {max_hz} Hz has no representable interval"))
 }
 
 fn write_stdout(line: &str, shutdown: &Shutdown) {
@@ -377,6 +388,25 @@ mod tests {
         };
         assert_eq!(m.addr, "/test");
         assert_eq!(m.args.len(), 4);
+    }
+
+    #[test]
+    fn a_fractional_rate_cap_keeps_its_interval() {
+        assert_eq!(min_interval(0.5).unwrap(), Duration::from_secs(2));
+        assert_eq!(
+            min_interval(60.0).unwrap(),
+            Duration::from_secs_f64(1.0 / 60.0)
+        );
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-300] {
+            assert!(min_interval(bad).is_err(), "{bad} must be refused");
+        }
+        assert_eq!(crate::cli::parse_max_hz("0.5"), Ok(0.5));
+        for bad in ["0", "-2", "nan", "inf", "1e-300", "fast"] {
+            assert!(
+                crate::cli::parse_max_hz(bad).is_err(),
+                "{bad} must be refused"
+            );
+        }
     }
 
     #[test]

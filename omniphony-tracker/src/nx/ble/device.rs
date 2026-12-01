@@ -348,8 +348,13 @@ pub async fn wait_for_connection(target: &Peripheral) -> Result<(), NxError> {
     let mut last_rearm = Instant::now();
     let mut last_hint = Instant::now();
     loop {
-        if target.is_connected().await.unwrap_or(false) {
-            return Ok(());
+        match target.is_connected().await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            // The device (or its adapter) is gone: a replacement adapter only
+            // turns up through a new discovery, so hand back to the caller.
+            Err(e) if is_definitive(&e) => return Err(e.into()),
+            Err(e) => debug!(%e, "connection state unreadable — still waiting"),
         }
         tokio::time::sleep(POLL).await;
         let now = Instant::now();
@@ -365,7 +370,7 @@ pub async fn wait_for_connection(target: &Peripheral) -> Result<(), NxError> {
             last_rearm = Instant::now();
         }
         if now.duration_since(last_hint) >= HINT_EVERY {
-            info!(address = %device_address(&target), "waiting for the tracker — short-press its button to wake it");
+            info!(address = %device_address(target), "waiting for the tracker — short-press its button to wake it");
             last_hint = now;
         }
     }

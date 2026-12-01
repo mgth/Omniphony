@@ -98,14 +98,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
             Err(e) => {
                 warn!("scan failed: {e} — retrying");
                 out.set_state(State::Scanning, Some(e.to_string()));
-                // The adapter may be gone (unplugged, hci0 replaced by
-                // hci1): then take the first one there is now. None at all
-                // is fatal; the engine restarts the helper with a backoff
-                // (a new Manager per retry would leak a D-Bus socket each).
-                if let Err(gone) = btleplug::api::Central::adapter_info(&adapter).await {
-                    warn!("the Bluetooth adapter is gone ({gone}): looking for another");
-                    adapter = ble::first_adapter().await?;
-                }
+                replace_if_gone(&mut adapter).await?;
                 pause(RETRY_DELAY, shutdown).await;
                 continue;
             }
@@ -141,8 +134,11 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                 }
             };
             if let Err(e) = connected {
-                warn!("connection failed: {e} — retrying");
+                warn!("connection failed: {e} — scanning again");
                 out.set_state(State::Connecting, Some(e.to_string()));
+                // A device that vanished with its adapter is found again,
+                // on the replacement, by the next scan.
+                replace_if_gone(&mut adapter).await?;
                 pause(RETRY_DELAY, shutdown).await;
                 continue;
             }
@@ -201,6 +197,17 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
     Ok(())
 }
 
+/// If the adapter is gone (unplugged, hci0 replaced by hci1), take the first
+/// one there is now. None at all is fatal; the engine restarts the helper with
+/// a backoff (a new Manager per retry would leak a D-Bus socket each).
+async fn replace_if_gone(adapter: &mut btleplug::platform::Adapter) -> Result<()> {
+    if let Err(gone) = btleplug::api::Central::adapter_info(adapter).await {
+        warn!("the Bluetooth adapter is gone ({gone}): looking for another");
+        *adapter = ble::first_adapter().await?;
+    }
+    Ok(())
+}
+
 /// Forward frames until shutdown, the stream ends, or the link drops. When the
 /// tracker dozes the link usually stays up while `a015` falls silent; holding
 /// that connection (rather than reconnecting, which is the churn that wedges
@@ -228,7 +235,7 @@ async fn follow_stream<S>(
                         info!("tracker woke — streaming resumed");
                     }
                     last_frame = Some(Instant::now());
-                    out.set_state(State::Receiving, None);
+                    receiving(out, battery.warning());
                     out.pose(o.xyzw());
                 }
                 Err(e) => debug!("undecodable frame: {e}"),
@@ -303,15 +310,7 @@ impl Battery {
         let status = task.await.unwrap_or(BatteryStatus::Unreadable);
         *self = Battery::Known(status);
         ble::log_battery(status);
-        let warning = match status {
-            BatteryStatus::Invalid(_) | BatteryStatus::Unreadable => {
-                Some("battery gauge not answering — flat batteries are the usual cause")
-            }
-            BatteryStatus::Ok(pct) if pct <= ble::LOW_BATTERY_PCT => {
-                Some("battery low — replace the batteries soon")
-            }
-            _ => None,
-        };
+        let warning = self.warning();
         out.update(|s| {
             s.battery = match status {
                 BatteryStatus::Ok(pct) => Some(pct),
@@ -323,11 +322,38 @@ impl Battery {
         });
     }
 
+    /// The status message the battery calls for, once read.
+    fn warning(&self) -> Option<&'static str> {
+        battery_warning(self.known()?)
+    }
+
     fn known(&self) -> Option<BatteryStatus> {
         match self {
             Battery::Known(status) => Some(*status),
             Battery::Reading(_) => None,
         }
+    }
+}
+
+/// A pose arrived. Entering `receiving` drops a doze or connect message but
+/// keeps the battery warning; staying in it changes nothing, so a warning
+/// published mid-stream survives every following pose.
+fn receiving(out: &mut Output, battery_warning: Option<&str>) {
+    if out.status().state != State::Receiving {
+        out.set_state(State::Receiving, battery_warning.map(Into::into));
+    }
+}
+
+/// The status message a battery reading calls for, if any.
+fn battery_warning(status: BatteryStatus) -> Option<&'static str> {
+    match status {
+        BatteryStatus::Invalid(_) | BatteryStatus::Unreadable => {
+            Some("battery gauge not answering — flat batteries are the usual cause")
+        }
+        BatteryStatus::Ok(pct) if pct <= ble::LOW_BATTERY_PCT => {
+            Some("battery low — replace the batteries soon")
+        }
+        _ => None,
     }
 }
 
@@ -366,5 +392,43 @@ mod tests {
         assert!(hint(BatteryStatus::Ok(10)).contains("low"));
         assert!(hint(BatteryStatus::Ok(90)).contains("Short-press"));
         assert!(never_started_hint(None).contains("Short-press"));
+    }
+
+    #[test]
+    fn a_battery_warning_outlives_the_poses_that_follow_it() {
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let settings = crate::output::OscSettings {
+            target: sink.local_addr().unwrap().to_string(),
+            address: "/test".into(),
+            max_hz: 60.0,
+            smoothing: 0.0,
+            recenter_on_start: false,
+        };
+        let mut out = Output::osc(
+            &settings,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Shutdown::new(),
+        )
+        .unwrap();
+        let low = battery_warning(BatteryStatus::Ok(8));
+        assert!(low.is_some());
+        assert_eq!(battery_warning(BatteryStatus::Ok(90)), None);
+
+        // Streaming, then the battery read lands with a warning.
+        receiving(&mut out, None);
+        out.update(|s| s.message = low.map(Into::into));
+        for _ in 0..3 {
+            receiving(&mut out, low);
+            assert_eq!(out.status().message.as_deref(), low);
+        }
+        // A doze message is dropped on wake; the battery warning comes back.
+        out.set_state(State::Stale, Some(DOZE_HINT.into()));
+        receiving(&mut out, low);
+        assert_eq!(out.status().state, State::Receiving);
+        assert_eq!(out.status().message.as_deref(), low);
+        // With a healthy battery, waking clears the doze message.
+        out.set_state(State::Stale, Some(DOZE_HINT.into()));
+        receiving(&mut out, None);
+        assert_eq!(out.status().message, None);
     }
 }
