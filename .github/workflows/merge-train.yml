@@ -29,7 +29,8 @@ permissions:
   contents: write       # merge main into the pull request on board
   pull-requests: write  # label, comment, disable auto-merge
   issues: write         # create the label
-  actions: write        # approve the CI run GitHub holds for the train's update
+  actions: write        # approve the CI run GitHub holds for the train's update; start the review gate
+  statuses: read        # read the review-gate status
 
 jobs:
   tick:

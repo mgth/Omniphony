@@ -30,15 +30,19 @@ not follow it does not count, and the pull request waits.
    - **P3**: style, documentation, naming. Never blocking.
 
 3. **On a re-review** (the head moved), answer every finding still open, in
-   its own thread, starting with exactly one of:
+   its own thread, starting with exactly one of (`<sha>` is the full
+   40-character head SHA, followed by a colon):
    - `Verified fixed on <sha>:` then how you verified it;
    - `Still open on <sha>:` then what remains.
 
-   Then post the new review with its marker for the new head.
+   The latest such reply in a thread decides it, so a later `Still open on`
+   reopens a finding. Then post the new review with its marker for the new
+   head.
 
 4. If the head differs from your last reviewed commit only by merges of
-   `main`, post nothing: the gate carries the review forward when the change
-   is byte for byte the same.
+   `main`, post nothing: the gate carries the review forward when the head's
+   tree is exactly the conflict-free merge of the reviewed commit with that
+   `main`.
 
 5. Never resolve threads (the gate resolves its findings' threads once it
    passes), never merge, never push. Write in English.
@@ -46,8 +50,8 @@ not follow it does not count, and the pull request waits.
 ### For pull request authors
 
 - Answer a finding in its thread with `Fixed in <sha>: ...` (or explain why
-  not). Never start a reply with `Verified fixed on` or put a
-  `<!-- review-gate` line in a review: those are the reviewer's, and the gate
-  counts them.
+  not). Never start a reply with `Verified fixed on` or `Still open on`, or
+  put a `<!-- review-gate` line in a review: those are the reviewer's, and
+  the gate counts them.
 - A change that needs no review (CI configuration only, for instance) can
   carry the `review-waived` label, set by a maintainer.

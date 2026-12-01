@@ -91,19 +91,21 @@ ci_state() {
 }
 
 # The review-gate status on a commit (review-gate.sh): success, pending,
-# failure, error, or none when no run has looked at that commit yet.
+# failure, error, or none when no run has looked at that commit yet. Fails
+# (no output) when the status cannot be read, which callers must not take
+# for "none".
 gate_state() { # <sha>
   gh api "repos/$repo/commits/$1/status" \
     --jq '[.statuses[] | select(.context == "review-gate")] | first | .state // "none"'
 }
 
-# Starts a review-gate run for a pull request. Its own pull_request run is
-# held for approval when the train pushed the head, and only review-gate.yml
-# writes the status, one run per pull request at a time. Its completion
-# triggers a tick.
-dispatch_gate() { # <number>
-  log "#$1: asking the review gate to look at its head"
-  act gh workflow run review-gate.yml -R "$repo" --ref "$base" -f pr="$1" \
+# Starts a review-gate run for a head the train pushed: a push with the
+# workflow's token starts no pull_request_target event. Only review-gate.yml
+# writes the status, one run per commit at a time; its completion triggers a
+# tick.
+dispatch_gate() { # <number> <sha>
+  log "#$1: asking the review gate to look at ${2:0:8}"
+  act gh workflow run review-gate.yml -R "$repo" --ref "$base" -f sha="$2" \
     || log "::warning::#$1: could not start the review gate"
 }
 
@@ -229,15 +231,27 @@ tend_on_board() { # <prs json> <number>
       eject "$n" "CI failed on ${head:0:8}, this branch brought up to date with \`$base\`."
       return 1 ;;
     success)
-      case "$(gate_state "$head")" in
+      # The stall deadline comes first: a gate that never publishes must not
+      # hold the train either.
+      if [ "$(minutes_on_board "$n")" -ge "$stall_minutes" ]; then
+        eject "$n" "the pull request has not merged after ${stall_minutes} minutes on the train, CI having passed on ${head:0:8} (a required check or review is missing?)."
+        return 1
+      fi
+      local gate
+      if ! gate="$(gate_state "$head")"; then
+        log "::error::#$n: could not read the review-gate status of ${head:0:8}; waiting"
+        return 0
+      fi
+      case "$gate" in
         none)
           log "#$n: CI passed on ${head:0:8}; the review gate has not looked at it yet"
-          dispatch_gate "$n"
+          dispatch_gate "$n" "$head"
           return 0 ;;
-        pending|failure|error)
-          log "#$n off the train: the review gate is not green on ${head:0:8}"
+        success) ;;
+        *)
+          log "#$n off the train: the review gate is $gate on ${head:0:8}"
           act gh pr edit "$n" -R "$repo" --remove-label "$label" >/dev/null
-          act gh pr comment "$n" -R "$repo" --body "Merge train: CI passed on ${head:0:8}, but the review gate is not green on it (see its status). Auto-merge stays on: the pull request boards again once the gate turns green." >/dev/null
+          act gh pr comment "$n" -R "$repo" --body "Merge train: CI passed on ${head:0:8}, but the review gate is $gate on it (see its status). Auto-merge stays on: the pull request boards again once the gate turns green." >/dev/null
           return 1 ;;
       esac
       if [ "$(minutes_on_board "$n")" -ge "$stall_minutes" ]; then
@@ -263,9 +277,14 @@ board_next() { # <prs json>
     if [ "$(ci_state "$head")" != success ]; then
       continue  # no chance yet: keeps its place
     fi
-    case "$(gate_state "$head")" in
+    local gate
+    if ! gate="$(gate_state "$head")"; then
+      log "::error::#$n: could not read the review-gate status of ${head:0:8}; skipped this tick"
+      continue
+    fi
+    case "$gate" in
       success) ;;
-      none) dispatch_gate "$n"; continue ;;
+      none) dispatch_gate "$n" "$head"; continue ;;
       *) continue ;;  # under review: keeps its place
     esac
     log "#$n boards the train"

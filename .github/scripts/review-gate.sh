@@ -6,6 +6,12 @@
 # on the pull request's head, which main requires. No job is named after it,
 # so the status is the only `review-gate` a branch rule can match.
 #
+# Who may publish: only runs of review-gate.yml as it is on main
+# (pull_request_target, workflow_run, workflow_dispatch), never a definition
+# a pull request can change. This script only reads the pull request through
+# the API and fetches its commits as objects to compare trees: no code of the
+# pull request is ever run.
+#
 # The review follows the contract in AGENTS.md ("Review guidelines"); the
 # gate reads that contract and nothing else, so it never guesses who wrote
 # what (the reviewer and the author post from the same account):
@@ -16,42 +22,44 @@
 #     Any other review (the author's replies, a maintainer's remark) is not
 #     a review event;
 #   - its findings are its top-level inline comments starting with [P0]-[P3];
-#     [P0]-[P2] block, [P3] never does. Findings of other comments (a
-#     contributor's "[P1] ..." discussion) are not the gate's;
-#   - a finding is settled by a later trusted reply in its thread starting
-#     with "Verified fixed on"; "Still open on" or no reply keeps it open.
+#     [P0]-[P2] block, [P3] never does. Other comments (a contributor's
+#     "[P1] ..." discussion, a "[P4]") are not the gate's;
+#   - in a finding's thread, the latest trusted reply starting with
+#     "Verified fixed on <40-hex sha>:" or "Still open on <40-hex sha>:"
+#     decides it; no decision leaves it open.
 #
-# `pending` means the review is to be written: no marked review yet, or the
-# change moved since the last one (a re-review is due, whatever it found).
-# `failure` means the review covers the head and still blocks. The gate
-# passes when:
+# One pull request's verdict:
 #
-#   1. the pull request carries the `review-waived` label (set by hand when
-#      no review is wanted, such as a CI-only change); or
-#   2. the latest marked review says `verdict=clean`, no blocking finding of
-#      any marked review is open, and the head is the commit the marker names
-#      or differs from it only by merges of main that leave the change byte
-#      for byte as it was (below).
+#   - success when it carries the `review-waived` label (set by hand when no
+#     review is wanted, such as a CI-only change; the reviews are not read);
+#   - pending when the review is to be written: no marked review yet, or the
+#     head is not covered by the last one (below);
+#   - failure when the last marked review covers the head and a blocking
+#     finding is open or its verdict is `blocking`;
+#   - success when it covers the head and nothing blocks;
+#   - error when the reviews could not be read.
 #
-# Carrying a review to a later head requires: the reviewed commit is an
-# ancestor of the head; every commit in between that is not on main is a
-# merge; and the pull request's diff against its merge base with main, with
-# no context lines and the hunk positions dropped, is identical, whitespace
-# included. The merge train's "merge main" commits pass; a conflict
-# resolution that touches the change, a rebase or any new commit fails
-# closed and waits for a re-review.
+# The last review covers the head when the head is the commit it names, or
+# when the head's tree is exactly what merging that commit with the main
+# commit the head contains gives, without conflict. So the merge train's
+# "merge main" commits keep the review; any other change, a moved edit, a
+# changed binary or a hand-resolved conflict asks for a re-review.
 #
-# When the gate passes, it resolves the threads of the marked reviews'
-# findings (and only those), so main can also require conversation
-# resolution for every other thread. A read of the reviews that fails
-# publishes `error`.
+# A status belongs to a commit, not to a pull request: when several open
+# pull requests into main share a head, the status is the worst of their
+# verdicts, so one pull request's waiver or clean review never passes
+# another. Runs are serialised per commit (review-gate.yml).
 #
-# Inputs (environment): GITHUB_REPOSITORY, GH_TOKEN, PR (a number, or `all`,
-# which starts one review-gate run per open pull request into main, so that
-# every status is written by the per-pull-request run and its concurrency
-# group). Run from a checkout of main with full history. DRY_RUN=1 prints the
-# verdict and the changes instead of making them, evaluates `all` in place,
-# and may replay a pull request as it stood at AS_OF (an ISO time) with head
+# When a pull request passes, the gate resolves the threads of its marked
+# reviews' findings (and only those), so main can also require conversation
+# resolution for every other thread.
+#
+# Inputs (environment): GITHUB_REPOSITORY, GH_TOKEN, and either SHA (a head
+# commit to publish for, or `all`, which starts one run per open head into
+# main) or PR (one pull request, DRY_RUN only: prints its verdict, as the
+# local review queue reads it). Run from a checkout of main with full
+# history. DRY_RUN=1 prints the changes instead of making them, and may
+# replay a pull request as it stood at AS_OF (an ISO time) with head
 # AS_HEAD, or read REVIEWS_FILE and COMMENTS_FILE (one JSON object per line,
 # as the API pages them) instead of the API:
 #   PR=903 GITHUB_REPOSITORY=mgth/Omniphony DRY_RUN=1 .github/scripts/review-gate.sh
@@ -59,13 +67,13 @@
 set -euo pipefail
 
 repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must name the repository}"
-target="${PR:?PR must be a pull request number or all}"
 base="main"
 context="review-gate"
 waiver="review-waived"
 dry="${DRY_RUN:-0}"
 summary="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
 run_url="${GITHUB_SERVER_URL:-https://github.com}/$repo/actions/runs/${GITHUB_RUN_ID:-0}"
+sha_re='^[0-9a-f]{40}$'
 
 tmp="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/review-gate.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
@@ -80,32 +88,22 @@ act() {
   fi
 }
 
-# Makes a commit available locally; it may be off every branch (force push).
+# Makes a commit available locally; it may be off every branch (force push)
+# or in a fork (GitHub serves a pull request's commits from the base too).
 have_commit() { # <sha>
   git cat-file -e "$1^{commit}" 2>/dev/null \
     || git fetch -q --no-tags origin "$1" 2>/dev/null
 }
 
-# Digest of what a commit brings on top of main: the diff against the merge
-# base without context, hunk positions dropped, whitespace kept.
-change_digest() { # <sha>
-  local mb
-  mb="$(git merge-base "origin/$base" "$1")" || return 1
-  git diff -U0 --no-color --no-ext-diff "$mb" "$1" \
-    | sed -e '/^index /d' -e '/^@@ /d' \
-    | sha256sum | cut -d' ' -f1
-}
-
-# Whether the head carries the change reviewed at <commit>: only merges of
-# main in between, and the same change byte for byte.
-same_change() { # <reviewed> <head>
-  local own a b
+# Whether the head carries the change reviewed at <reviewed>: its tree is
+# exactly the conflict-free merge of <reviewed> with the main commit the
+# head contains.
+covered() { # <reviewed> <head>
+  local mb merged
   have_commit "$1" && have_commit "$2" || return 1
-  git merge-base --is-ancestor "$1" "$2" || return 1
-  own="$(git rev-list --no-merges "$1..$2" --not "origin/$base")" || return 1
-  [ -z "$own" ] || return 1
-  a="$(change_digest "$1")" && b="$(change_digest "$2")" || return 1
-  [ "$a" = "$b" ]
+  mb="$(git merge-base "origin/$base" "$2")" || return 1
+  merged="$(git merge-tree --write-tree --no-messages "$1" "$mb" 2>/dev/null)" || return 1
+  [ "$merged" = "$(git rev-parse "$2^{tree}")" ]
 }
 
 # Reads the reviews and review comments of a pull request into $tmp. Fails
@@ -121,15 +119,16 @@ fetch_reviews() { # <number>
 
 # The verdict on what fetch_reviews read, as JSON: {reviewed, verdict,
 # commit (the sha the latest marker names), open: [{id, url, title}],
-# findings: [ids of every finding of a marked review]}.
+# findings: [GraphQL node ids of every finding of a marked review]}.
 judge_reviews() {
   # AS_OF (a dry run only) replays the reviews as they stood at that time.
   jq -n --arg asof "${AS_OF:-9999}" \
     --slurpfile reviews "$tmp/reviews" --slurpfile comments "$tmp/comments" '
     def trusted: (.author_association // "") | IN("OWNER", "MEMBER", "COLLABORATOR");
-    def tag: (.body | capture("^\\s*\\[P(?<p>[0-9])\\]") | .p | tonumber) // null;
+    def tag: (.body | capture("^\\s*\\[P(?<p>[0-3])\\]") | .p | tonumber) // null;
     def marker: (.body // "")
       | capture("^\\s*<!-- review-gate v1 sha=(?<sha>[0-9a-f]{40}) verdict=(?<verdict>clean|blocking) -->");
+    def decision: (.body | capture("^\\s*(?<d>Verified fixed on|Still open on) [0-9a-f]{40}:") | .d) // null;
     ($comments | map(select(.created_at <= $asof))) as $comments
     | [ $reviews[]
         | select((.submitted_at // "") <= $asof
@@ -143,38 +142,45 @@ judge_reviews() {
         | select(.in_reply_to_id == null and (.pull_request_review_id as $i | $ids | index($i)))
         | (tag) as $p
         | select($p != null)
-        | {id, at: .created_at, url: .html_url, blocking: ($p <= 2),
+        | {id, node_id, at: .created_at, url: .html_url, blocking: ($p <= 2),
            title: (.body | split("\n")[0] | .[0:120])} ] as $findings
     | [ $comments[]
-        | select(.in_reply_to_id != null and trusted and (.body | test("^\\s*Verified fixed on"))) ] as $verified
+        | select(.in_reply_to_id != null and trusted)
+        | (decision) as $d
+        | select($d != null)
+        | {thread: .in_reply_to_id, at: .created_at, fixed: ($d == "Verified fixed on")} ] as $decisions
     | { reviewed: ($marked | length > 0),
         verdict: ($marked | last | .verdict),
         commit: ($marked | last | .sha),
-        findings: ($findings | map(.id)),
+        findings: ($findings | map(.node_id)),
         open: [ $findings[]
                 | select(.blocking)
                 | . as $f
-                | select(any($verified[]; .in_reply_to_id == $f.id and .created_at > $f.at) | not)
+                | ([ $decisions[] | select(.thread == $f.id and .at > $f.at) ]
+                   | sort_by(.at) | last | .fixed // false) as $fixed
+                | select($fixed | not)
                 | {id, url, title} ] }'
 }
 
-# Resolves the open threads whose first comment is one of the given findings.
-resolve_findings() { # <number> <json array of comment ids>
+# Resolves the open threads whose first comment is one of the given findings
+# (GraphQL node ids: REST ids can exceed GraphQL's 32-bit databaseId).
+resolve_findings() { # <number> <json array of node ids>
   local threads id root
+  [ "$(jq 'length' <<<"$2")" != 0 ] || return 0
   threads="$(gh api graphql --paginate -F owner="${repo%/*}" -F name="${repo#*/}" -F n="$1" -f query='
     query($owner: String!, $name: String!, $n: Int!, $endCursor: String) {
       repository(owner: $owner, name: $name) { pullRequest(number: $n) {
         reviewThreads(first: 100, after: $endCursor) {
           pageInfo { hasNextPage endCursor }
-          nodes { id isResolved comments(first: 1) { nodes { databaseId } } } } } } }' \
+          nodes { id isResolved comments(first: 1) { nodes { id } } } } } } }' \
     --jq '.data.repository.pullRequest.reviewThreads.nodes[]
-          | select(.isResolved | not) | [.id, .comments.nodes[0].databaseId] | @tsv')" || {
+          | select(.isResolved | not) | [.id, .comments.nodes[0].id] | @tsv')" || {
     log "::warning::#$1: could not list the review threads; nothing resolved"
     return 0
   }
   while IFS=$'\t' read -r id root; do
     [ -n "$id" ] || continue
-    if jq -e --argjson r "$root" 'index($r) != null' <<<"$2" >/dev/null; then
+    if jq -e --arg r "$root" 'index($r) != null' <<<"$2" >/dev/null; then
       log "#$1: resolving the thread of finding $root"
       act gh api graphql -F id="$id" -f query='
         mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }' \
@@ -183,82 +189,119 @@ resolve_findings() { # <number> <json array of comment ids>
   done <<<"$threads"
 }
 
-# Sets the status on the head, unless it already says the same.
+# Sets the status on a commit, unless it already says the same.
 publish() { # <sha> <state> <description>
   local now
   now="$(gh api "repos/$repo/commits/$1/statuses" \
     --jq "[.[] | select(.context == \"$context\")] | first | \"\(.state) \(.description)\"" 2>/dev/null || true)"
-  if [ "$now" = "$2 $3" ]; then
+  if [ "$now" = "$2 ${3:0:140}" ]; then
     return 0
   fi
   act gh api -X POST "repos/$repo/statuses/$1" -f state="$2" -f context="$context" \
     -f description="${3:0:140}" -f target_url="$run_url" >/dev/null
 }
 
-check() { # <number>
-  local n="$1" pr head verdict open commit state desc
-  pr="$(gh pr view "$n" -R "$repo" --json headRefOid,baseRefName,state,labels)" || return 1
-  head="$(jq -r .headRefOid <<<"$pr")"
-  [ "$dry" = 1 ] && head="$(git rev-parse "${AS_HEAD:-$head}" 2>/dev/null || echo "${AS_HEAD:-$head}")"
-  # A dry run may replay a merged pull request, to try the rules on history.
-  if [ "$(jq -r '.baseRefName' <<<"$pr")" != "$base" ] \
-     || { [ "$dry" != 1 ] && [ "$(jq -r .state <<<"$pr")" != OPEN ]; }; then
-    log "#$n: not an open pull request into $base; nothing to check"
-    return 0
-  fi
-
-  if ! fetch_reviews "$n" || ! verdict="$(judge_reviews)"; then
-    log "::error::#$n: could not read the reviews"
-    publish "$head" error "Could not read the reviews; run the gate again"
-    return 1
-  fi
-  open="$(jq -r '.open | length' <<<"$verdict")"
-  commit="$(jq -r '.commit // empty' <<<"$verdict")"
-
-  if jq -e --arg w "$waiver" 'any(.labels[]; .name == $w)' <<<"$pr" >/dev/null; then
-    state=success desc="Review waived by the $waiver label"
-  elif [ "$(jq -r .reviewed <<<"$verdict")" != true ]; then
-    state=pending desc="Waiting for a review that follows the AGENTS.md contract"
-  elif [ "$commit" != "$head" ] && ! same_change "$commit" "$head"; then
-    # A new push (a fix, most often) makes the last review stale, whatever it
-    # found: the pull request waits for the re-review, which answers it.
-    state=pending desc="The change moved since the review of ${commit:0:8}; waiting for a re-review"
-  elif [ "$open" != 0 ]; then
-    state=failure desc="$open review finding(s) open, last review on ${commit:0:8}"
-  elif [ "$(jq -r .verdict <<<"$verdict")" != clean ]; then
-    state=failure desc="The review of ${commit:0:8} says blocking"
-  elif [ "$commit" = "$head" ]; then
-    state=success desc="Reviewed at the head, no finding open"
+# One pull request's verdict into v_state, v_desc and v_findings (node ids
+# to resolve on success). <labels> is a JSON array of label names.
+evaluate() { # <number> <head> <labels>
+  local n="$1" head="$2" verdict="" open commit
+  v_findings='[]'
+  if jq -e --arg w "$waiver" 'index($w) != null' <<<"$3" >/dev/null; then
+    v_state=success v_desc="Review waived by the $waiver label"
+  elif ! fetch_reviews "$n" || ! verdict="$(judge_reviews)"; then
+    v_state=error v_desc="Could not read the reviews; run the gate again"
+    verdict=""
   else
-    state=success desc="Reviewed at ${commit:0:8}; the head only merges $base"
+    open="$(jq -r '.open | length' <<<"$verdict")"
+    commit="$(jq -r '.commit // empty' <<<"$verdict")"
+    if [ "$(jq -r .reviewed <<<"$verdict")" != true ]; then
+      v_state=pending v_desc="Waiting for a review that follows the AGENTS.md contract"
+    elif [ "$commit" != "$head" ] && ! covered "$commit" "$head"; then
+      # A new push (a fix, most often) makes the last review stale, whatever
+      # it found: the pull request waits for the re-review, which answers it.
+      v_state=pending v_desc="The change moved since the review of ${commit:0:8}; waiting for a re-review"
+    elif [ "$open" != 0 ]; then
+      v_state=failure v_desc="$open review finding(s) open, last review on ${commit:0:8}"
+    elif [ "$(jq -r .verdict <<<"$verdict")" != clean ]; then
+      v_state=failure v_desc="The review of ${commit:0:8} says blocking"
+    elif [ "$commit" = "$head" ]; then
+      v_state=success v_desc="Reviewed at the head, no finding open"
+    else
+      v_state=success v_desc="Reviewed at ${commit:0:8}; the head only merges $base"
+    fi
+    v_findings="$(jq -c .findings <<<"$verdict")"
   fi
 
-  log "#$n ${head:0:8}: $state: $desc"
+  log "#$n ${head:0:8}: $v_state: $v_desc"
   {
-    echo "### #$n at \`${head:0:8}\`: $state"
+    echo "### #$n at \`${head:0:8}\`: $v_state"
     echo
-    echo "$desc"
-    jq -r '.open[] | "- [\(.title)](\(.url))"' <<<"$verdict"
+    echo "$v_desc"
+    [ -z "$verdict" ] || jq -r '.open[] | "- [\(.title)](\(.url))"' <<<"$verdict"
     echo
   } >>"$summary"
-
-  publish "$head" "$state" "$desc"
-  if [ "$state" = success ]; then
-    resolve_findings "$n" "$(jq -c .findings <<<"$verdict")"
-  fi
 }
 
-if [ "$target" != all ]; then
-  check "$target"
+rank() { case "$1" in error) echo 4 ;; failure) echo 3 ;; pending) echo 2 ;; *) echo 1 ;; esac; }
+
+# Open pull requests into main as "number<TAB>head<TAB>labels-json" lines.
+open_heads() {
+  gh api "repos/$repo/pulls?state=open&base=$base&per_page=100" --paginate \
+    --jq '.[] | [.number, .head.sha, ([.labels[].name] | tojson)] | @tsv'
+}
+
+# Publishes the status of one commit: the worst verdict of the open pull
+# requests into main whose head it is.
+publish_sha() { # <sha>
+  local sha="$1" prs n head labels worst=success desc="" passed=()
+  prs="$(open_heads)" || { log "::error::could not list the open pull requests"; return 1; }
+  while IFS=$'\t' read -r n head labels; do
+    [ "$head" = "$sha" ] || continue
+    evaluate "$n" "$sha" "$labels"
+    if [ "$(rank "$v_state")" -gt "$(rank "$worst")" ]; then
+      worst="$v_state"
+    fi
+    desc="${desc:+$desc; }#$n: $v_desc"
+    [ "$v_state" != success ] || passed+=("$n" "$v_findings")
+  done <<<"$prs"
+  if [ -z "$desc" ]; then
+    log "${sha:0:8} is not the head of an open pull request into $base; nothing to publish"
+    return 0
+  fi
+  publish "$sha" "$worst" "$desc"
+  set -- ${passed[@]+"${passed[@]}"}
+  while [ "$#" -ge 2 ]; do
+    resolve_findings "$1" "$2"
+    shift 2
+  done
+}
+
+if [ -n "${SHA:-}" ]; then
+  if [ "$SHA" = all ]; then
+    heads="$(open_heads)" || { log "::error::could not list the open pull requests"; exit 1; }
+    failed=0
+    for sha in $(cut -f2 <<<"$heads" | sort -u); do
+      if [ "$dry" = 1 ]; then
+        publish_sha "$sha" || failed=1
+      else
+        # One writer per commit: its own run, in its concurrency group.
+        gh workflow run review-gate.yml -R "$repo" --ref "$base" -f sha="$sha" || failed=1
+      fi
+    done
+    exit "$failed"
+  fi
+  [[ "$SHA" =~ $sha_re ]] || { log "::error::SHA must be a full commit id or all"; exit 1; }
+  publish_sha "$SHA"
   exit
 fi
-failed=0
-for n in $(gh pr list -R "$repo" --base "$base" --state open --limit 200 --json number --jq '.[].number'); do
-  if [ "$dry" = 1 ]; then
-    check "$n" || failed=1
-  else
-    # One writer per pull request: its own run, in its concurrency group.
-    gh workflow run review-gate.yml -R "$repo" --ref "$base" -f pr="$n" || failed=1
-  fi
-done
-exit "$failed"
+
+# PR mode: one pull request's verdict, never published (the queue reads it).
+[ "$dry" = 1 ] || { log "::error::PR mode is for dry runs; publish with SHA"; exit 1; }
+n="${PR:?set SHA, or PR with DRY_RUN=1}"
+pr="$(gh api "repos/$repo/pulls/$n")" || { log "::error::#$n: could not read the pull request"; exit 1; }
+head="$(jq -r .head.sha <<<"$pr")"
+head="$(git rev-parse "${AS_HEAD:-$head}" 2>/dev/null || echo "${AS_HEAD:-$head}")"
+evaluate "$n" "$head" "$(jq -c '[.labels[].name]' <<<"$pr")"
+if [ "$v_state" = success ]; then
+  resolve_findings "$n" "$v_findings"
+fi

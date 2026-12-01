@@ -6,50 +6,57 @@ name: Review gate
 #
 # The verdict is the commit status `review-gate` on the pull request's head,
 # not this job's check, which is named differently so that a branch rule on
-# `review-gate` can only match the status. The merge train dispatches this
-# workflow for the heads it creates (their own pull_request runs are held for
-# approval), so every status is written by a run of this file, one pull
-# request at a time. The script and its rules are always taken from main,
-# never from the pull request being judged.
+# `review-gate` can only match the status.
+#
+# Only this file as it is on main may publish that status: every trigger
+# below runs main's definition (pull_request_target, workflow_run,
+# workflow_dispatch), never one a pull request can change, and the script is
+# checked out from main. The pull request's commits are only fetched as git
+# objects to compare trees; none of its code runs. These triggers also get a
+# write token for pull requests from forks.
+#
+# Review events (pull_request_review and pull_request_review_comment) have no
+# base-branch variant: review-events.yml, which does nothing, runs on them,
+# and its completion starts this workflow (workflow_run). The merge train
+# dispatches this workflow for the heads it pushes, which start no event.
 on:
-  pull_request:
+  pull_request_target:
     branches: [main]
-    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
-  pull_request_review:
-    types: [submitted, edited, dismissed]
-  pull_request_review_comment:
-    types: [created, edited, deleted]
+    # `edited` covers a pull request retargeted to main.
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, edited]
+  workflow_run:
+    workflows: [Review events]
+    types: [completed]
   workflow_dispatch:
     inputs:
-      pr:
-        description: Pull request number, or `all` for every open one into main
+      sha:
+        description: Head commit to check (full id), or `all` for every open pull request into main
         required: true
         default: all
 
-# One writer per pull request: runs queue rather than overlap, so a run that
-# read an older review can never publish after one that read a newer one.
-# GitHub keeps only the newest waiting run, and each run reads the review
-# when it starts.
+# One writer per commit: a status belongs to a commit, and two pull requests
+# can share a head. Runs queue rather than overlap, so a run that read an
+# older review never publishes after one that read a newer one; GitHub keeps
+# only the newest waiting run, which reads the review when it starts.
 concurrency:
-  group: review-gate-${{ github.event.pull_request.number || inputs.pr }}
+  group: review-gate-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || inputs.sha }}
   cancel-in-progress: false
 
 permissions:
   contents: read
-  actions: write        # `pr: all` starts one run per pull request
+  actions: write        # `sha: all` starts one run per head
   statuses: write       # the review-gate status on the head
   pull-requests: write  # resolve the reviewer's settled finding threads
 
 jobs:
   evaluate:
     name: Check the review
-    # pull_request_review cannot filter on the base branch.
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      # Full history of main: the gate compares the pull request's change at
-      # the reviewed commit and at the head. Commits it lacks are fetched.
+      # main, with full history: the script and its rules come from here, and
+      # the gate compares trees of the pull request's commits, fetched as
+      # objects. Never check out the pull request.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: main
@@ -59,7 +66,7 @@ jobs:
       - name: Check the review
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number || inputs.pr }}
+          SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || inputs.sha }}
         run: |
           if [ ! -x .github/scripts/review-gate.sh ]; then
             echo "::notice::review-gate.sh is not on main yet; nothing to check"
