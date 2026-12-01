@@ -96,8 +96,11 @@ run_url="${GITHUB_SERVER_URL:-https://github.com}/$repo/actions/runs/${GITHUB_RU
 sha_re='^[0-9a-f]{40}$'
 # The realtime render and output path, as the listened check defines it: P2
 # findings there block. Without that file every P2 blocks (fail closed).
-hot_re="$(sed -n "s/^HOT='\(.*\)'$/\1/p" .github/scripts/listened-check.sh 2>/dev/null)"
-cold_re="$(sed -n "s/^COLD='\(.*\)'$/\1/p" .github/scripts/listened-check.sh 2>/dev/null)"
+# Read from origin/main, the gate's own revision, never the working tree
+# (the local queue runs the gate in a checkout of the pull request).
+policy="$(git show "origin/main:.github/scripts/listened-check.sh" 2>/dev/null || true)"
+hot_re="$(sed -n "s/^HOT='\(.*\)'$/\1/p" <<<"$policy")"
+cold_re="$(sed -n "s/^COLD='\(.*\)'$/\1/p" <<<"$policy")"
 [ -n "$hot_re" ] || hot_re='.'
 [ -n "$cold_re" ] || cold_re='^$'
 
@@ -195,8 +198,12 @@ judge_reviews() {
         | (decision) as $d
         | select($d != null)
         | {thread: .in_reply_to_id, at: .created_at, id, fixed: ($d != "Still open on")} ] as $decisions
+    | ($marked | last | .at // "") as $last_at
     | { reviewed: ($marked | length > 0),
         verdict: ($marked | last | .verdict),
+        # A settling decision posted after the last review: with no blocking
+        # finding left open, it accounts for the blocking verdict of that review.
+        settled_since: any($decisions[]; .fixed and .at > $last_at),
         scope: ($marked | last | .scope),
         commit: ($marked | last | .sha),
         findings: ($findings | map(.node_id)),
@@ -347,10 +354,12 @@ evaluate() { # <number> <head> <waived>
       # The digest names which findings are open, so a change of thread
       # with the same count still refreshes the status and its link.
       v_state=failure v_desc="$open review finding(s) open, last review on ${commit:0:8} [$(jq -r '[.open[].id] | sort | map(tostring) | join(",")' <<<"$verdict" | sha256sum | cut -c1-8)]"
-    elif [ "$(jq -r .verdict <<<"$verdict")" = clean ] && [ "$(jq -r .scope <<<"$verdict")" != full ]; then
+    elif { [ "$(jq -r .verdict <<<"$verdict")" = clean ] || [ "$(jq -r .settled_since <<<"$verdict")" = true ]; } \
+         && [ "$(jq -r .scope <<<"$verdict")" != full ]; then
       # Nothing blocks after a delta review: the final, full review is due.
       v_state=pending v_desc="Nothing blocking after the delta review of ${commit:0:8}; waiting for the final full review"
-    elif [ "$(jq -r .verdict <<<"$verdict")" != clean ]; then
+    elif [ "$(jq -r .verdict <<<"$verdict")" != clean ] && [ "$(jq -r .settled_since <<<"$verdict")" != true ]; then
+      # A blocking verdict that no later decision accounts for.
       v_state=failure v_desc="The review of ${commit:0:8} says blocking"
     elif [ "$commit" = "$head" ]; then
       v_state=success v_desc="Reviewed at the head, no finding open"

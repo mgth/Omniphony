@@ -7,7 +7,8 @@ Every review posted on a pull request into `main` follows this contract. The
 reads it and nothing else, so the format is not optional: a review that does
 not follow it does not count, and the pull request waits.
 
-1. **One review per head commit.** The first line of the review body is
+1. **One review per head commit**, except the final review (rule 4), which
+   may follow a clean delta review of the same commit. The first line of the review body is
    exactly this, and nothing else (an HTML comment, invisible on GitHub):
 
    ```
@@ -67,8 +68,10 @@ not follow it does not count, and the pull request waits.
      severe.
    - Once a delta review leaves nothing blocking, the **final review**
      covers the whole change again (`scope=full`). The gate only passes on a
-     full review. Its P2 and P3 findings are follow-ups: the review queue
-     opens an issue for each, and the gate resolves their threads.
+     full review. Its non-blocking findings (P3, and P2 outside the
+     realtime path) are follow-ups: the review queue opens an issue for
+     each, and the gate resolves their threads. A P2 on the realtime path
+     still blocks there.
    - After **three blocking reviews in a row**, the review queue stops
      re-reviewing that pull request and asks the maintainer to decide:
      accept the remaining risk (rule 6), split the pull request, or waive it.
@@ -99,7 +102,7 @@ not follow it does not count, and the pull request waits.
   not built into the pull request under review.
 - Before pushing a fix, look for the same class of bug elsewhere in the
   change, and run the gate on the pull request's real reviews
-  (`PR=<n> DRY_RUN=1 .github/scripts/review-gate.sh`).
+  (`PR=<n> GITHUB_REPOSITORY=mgth/Omniphony DRY_RUN=1 .github/scripts/review-gate.sh`).
 - A risk is accepted only by a maintainer, by adding it to "Accepted risks"
   in a reviewed change; an author never adds one to settle their own finding.
 - A change that needs no review (CI configuration only, for instance) can
