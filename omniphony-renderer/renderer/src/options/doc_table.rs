@@ -140,9 +140,6 @@ fn flags_cell(flags: OptionFlags) -> String {
     if flags.contains(OptionFlags::BRIDGE_GRID) {
         names.push("bridge grid");
     }
-    if flags.contains(OptionFlags::LOCAL_ONLY) {
-        names.push("local only");
-    }
     if names.is_empty() {
         "—".into()
     } else {

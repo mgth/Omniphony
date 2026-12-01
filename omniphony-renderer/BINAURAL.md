@@ -218,7 +218,6 @@ render:
     head_tracking:
       source: nx          # osc | nx | sony
       # sony_port: 4243   # sony only
-      # helper_path: /opt/omniphony/omniphony-tracker
 ```
 
 For `nx` and `sony` the engine itself starts the helper
@@ -236,29 +235,33 @@ are, for when you go back to `osc`.
   below): no OSC address to set, nothing else to start.
 - **`sony` needs the Sony Head Tracker app itself running** (it exists for
   Windows and macOS only); the helper listens to what it sends.
-- **Finding the helper**: `helper_path` when set (and then only there);
-  otherwise `omniphony-tracker` (`omniphony-tracker.exe` on Windows) next to
-  the running executable (`orender`, or the player), then next to the engine
+- **Finding the helper**: there is no setting for it — the helper is an
+  executable the engine starts, and neither the machine-wide config file nor
+  the control port may choose it. The engine looks for `omniphony-tracker`
+  (`omniphony-tracker.exe` on Windows) next to the running executable (`orender`, or the player), then next to the engine
   library — the directory of `$ORENDER_LIBRARY`, then the per-user engine
   directory Studio deploys `liborender` to (`~/.local/share/omniphony/lib`,
   `~/Library/Application Support/omniphony/lib`,
   `%LOCALAPPDATA%\omniphony\lib`) — then every directory of `PATH`. The
   search passes over a file it cannot execute (no execute permission on
   Linux and macOS), so a stray copy does not hide a working helper further
-  on; a `helper_path` that cannot run is reported, not replaced. A helper
-  that is not found is reported, not fatal: audio plays untracked, and the
-  search is retried every few seconds. The file found is started by its
-  absolute path. `helper_path` chooses the executable the engine starts, so
-  only the config file, the command line and a client on the engine's own
-  machine may set it: a control write from another machine is refused
-  (`not_allowed`). `source` and `sony_port` stay open to a remote Studio.
+  on. A helper that is not found is reported, not fatal: audio plays
+  untracked, and the search is retried every few seconds, so a helper
+  installed meanwhile is picked up. The file found is started by its
+  absolute path.
+- **Developer override**: `ORENDER_TRACKER_HELPER=/full/path/to/omniphony-tracker`
+  in the environment of the process that runs the engine (`orender`, or the
+  player) makes that file the only candidate — a build-tree helper, say. Only
+  the user who launches the engine controls it; a path that is not a file,
+  or cannot run, is reported by name, never replaced by another helper. An
+  empty value is the same as unset.
 - **Windows service**: `orender` running as a service may hold more
   privileges than the users who can reach its control port or edit its
   shared configuration, so it only ever starts the helper installed next to
   its own executable (`omniphony-tracker.exe` in the install's `studio`
-  folder). `helper_path`, `$ORENDER_LIBRARY`, the per-user engine directory
-  and `PATH` are not searched; a `helper_path` that is set is ignored, and
-  the helper status and the log say so.
+  folder). `$ORENDER_TRACKER_HELPER`, `$ORENDER_LIBRARY`, the per-user
+  engine directory and `PATH` are not searched; an `$ORENDER_TRACKER_HELPER`
+  that is set is ignored, and the helper status and the log say so.
 - **Standby**: a renderer that stands by for a player (`--osc-yield`) stops
   its helper, and waits until it has exited, before it releases the OSC
   port, so the player's own helper finds the tracker free (the Sony port,
@@ -274,7 +277,7 @@ are, for when you go back to `osc`.
   A helper that exits is restarted after 2 s, then up to 15 s apart while it
   keeps failing; meanwhile the message is the helper's own last error (a
   port already in use, say) with the retry delay, or its exit status when it
-  gave none. Changing `source`, `sony_port` or `helper_path` restarts it;
+  gave none. Changing `source` or `sony_port` restarts it;
   until the new helper reports, the status reads `off`, never the previous
   helper's.
 

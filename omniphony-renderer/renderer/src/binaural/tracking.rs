@@ -228,7 +228,6 @@ pub struct HelperSpec {
     /// The Sony app's port; 0 for the other sources, so changing it does
     /// not restart a helper that does not use it.
     pub sony_port: u16,
-    pub helper_path: Option<String>,
 }
 
 impl HelperSpec {
@@ -237,15 +236,12 @@ impl HelperSpec {
         tracking.source.uses_helper().then(|| Self {
             source: tracking.source,
             sony_port: Self::port_for(tracking),
-            helper_path: tracking.helper_path.clone(),
         })
     }
 
     /// Whether `tracking` calls for this very spec (no allocation).
     pub fn matches(&self, tracking: &HeadTracking) -> bool {
-        self.source == tracking.source
-            && self.sony_port == Self::port_for(tracking)
-            && self.helper_path == tracking.helper_path
+        self.source == tracking.source && self.sony_port == Self::port_for(tracking)
     }
 
     /// The port a helper for `tracking` is given: the Sony port for the
@@ -301,9 +297,6 @@ impl std::ops::Deref for HeadTrackerReport {
 pub struct HeadTracking {
     /// Where poses come from (see [`HeadTrackingSource`]).
     pub source: HeadTrackingSource,
-    /// Explicit path of the `omniphony-tracker` helper; `None` searches for
-    /// it (next to the executable, next to the engine library, `PATH`).
-    pub helper_path: Option<String>,
     /// UDP port of the Sony Head Tracker app (the `sony` source).
     pub sony_port: u16,
     /// OSC address carrying the orientation. `None`/empty → tracking disabled.
@@ -330,11 +323,11 @@ pub struct HeadTracking {
     pub calibration: Calibration,
     /// Bumped by every published write of the live params that changes an
     /// option the tracker helper depends on (the source, the Sony port, the
-    /// helper path, the output mode): see
+    /// output mode): see
     /// `live_params::note_helper_option_writes`. Writers never set it; the
     /// live cell does, from the value the write started from, so it only
     /// ever grows. The render thread compares this one integer per frame
-    /// instead of the options themselves (the path is unbounded), and the
+    /// instead of the options themselves, and the
     /// engine's supervisor records the revision it applied, so a later edit
     /// that returns to an earlier value is still a change.
     pub helper_revision: u64,
@@ -392,7 +385,6 @@ impl Default for HeadTracking {
     fn default() -> Self {
         Self {
             source: HeadTrackingSource::Osc,
-            helper_path: None,
             sony_port: DEFAULT_SONY_PORT,
             address: None,
             format: HeadTrackingFormat::Auto,

@@ -395,17 +395,6 @@ pub fn control_head_tracking_source(state: &SharedState, source: TrackingSource)
     );
 }
 
-/// The tracker helper's executable; empty lets the engine search for it.
-pub fn control_head_tracking_helper_path(state: &SharedState, value: String) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_HEAD_TRACKING_HELPER_PATH.to_string(),
-            value: value.trim().to_string(),
-        },
-    );
-}
-
 /// The Sony Head Tracker app's UDP port, as typed. Anything but a port in
 /// 1..=65535 is not sent; returns whether it was.
 pub fn control_head_tracking_sony_port(state: &SharedState, typed: &str) -> bool {
@@ -524,29 +513,17 @@ mod tests {
     }
 
     /// The source goes as its code; the port only when it is one, as an
-    /// int; the path trimmed, empty meaning "search".
+    /// int.
     #[test]
     fn the_tracker_helper_settings_send_what_the_engine_takes() {
         let (state, rx) = state_with(serde_json::json!({}));
         control_head_tracking_source(&state, TrackingSource::Nx);
-        control_head_tracking_helper_path(&state, "  /opt/omniphony-tracker ".into());
-        control_head_tracking_helper_path(&state, "  ".into());
         assert_eq!(
             sent(&rx),
-            vec![
-                (
-                    osc_contract::CONTROL_HEAD_TRACKING_SOURCE.to_owned(),
-                    "nx".to_owned()
-                ),
-                (
-                    osc_contract::CONTROL_HEAD_TRACKING_HELPER_PATH.to_owned(),
-                    "/opt/omniphony-tracker".to_owned()
-                ),
-                (
-                    osc_contract::CONTROL_HEAD_TRACKING_HELPER_PATH.to_owned(),
-                    String::new()
-                ),
-            ]
+            vec![(
+                osc_contract::CONTROL_HEAD_TRACKING_SOURCE.to_owned(),
+                "nx".to_owned()
+            )]
         );
 
         for bad in ["", "0", "65536", "-1", "port"] {

@@ -252,7 +252,6 @@ mod tests {
             let mut live = control.live.write();
             live.binaural.output_mode = OutputMode::Binaural;
             live.binaural.tracking.source = HeadTrackingSource::Osc;
-            live.binaural.tracking.helper_path = Some("/no/such/dir/omniphony-tracker".into());
         }
         let mut link = EngineLink::new(supervisor, Arc::clone(&control));
 

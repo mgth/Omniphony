@@ -405,7 +405,6 @@ pub fn build_renderer_state_json(
                 // Where poses come from (`osc`, `nx`, `sony`); the OSC
                 // address and format below are kept whatever it is.
                 "source": live.binaural.tracking.source.as_str(),
-                "helperPath": live.binaural.tracking.helper_path,
                 "sonyPort": live.binaural.tracking.sony_port,
                 // The tracker helper the engine runs for a hardware source:
                 // `off` when none runs, `missing` when it was not found.

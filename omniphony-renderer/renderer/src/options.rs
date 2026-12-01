@@ -340,14 +340,6 @@ impl OptionFlags {
     /// command-line flag are refused ([`GRID_FOLLOWS_THE_BRIDGE`]), and a
     /// save does not write it.
     pub const BRIDGE_GRID: Self = Self(1 << 3);
-    /// Writable only by a client on this machine, by the config file and by
-    /// the command line: a control write from another machine is refused
-    /// ([`ONLY_FROM_THIS_MACHINE`]), whichever address carries it. The OSC
-    /// socket listens on the network (a phone's head tracking, a remote
-    /// Studio), and some values name what the engine runs or loads — the
-    /// head-tracker helper's path chooses the executable it starts. The
-    /// schema carries the flag (`local_only`), so a client can say so.
-    pub const LOCAL_ONLY: Self = Self(1 << 4);
 
     pub const fn or(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -476,16 +468,6 @@ pub fn refused_by_grid_source(
 ) -> bool {
     spec.flags.contains(OptionFlags::BRIDGE_GRID)
         && source == crate::evaluation_grid::EvaluationGridSource::Bridge
-}
-
-/// Why a control write of a [`OptionFlags::LOCAL_ONLY`] option from another
-/// machine is refused.
-pub const ONLY_FROM_THIS_MACHINE: &str = "only a client on this machine may change it";
-
-/// Whether a control write of `spec` is refused because of where it comes
-/// from: `local_caller` is whether the sender is on this machine.
-pub fn refused_to_remote(spec: &OptionSpec, local_caller: bool) -> bool {
-    spec.flags.contains(OptionFlags::LOCAL_ONLY) && !local_caller
 }
 
 /// What a row may consult besides the live params: the backends the host
@@ -2955,41 +2937,6 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
         },
     },
     OptionSpec {
-        key: "head_tracking_helper_path",
-        kind: OptionKind::Str,
-        default: OptionDefault::Str(""),
-        // It names the executable the engine starts: not for a sender on
-        // another machine to choose.
-        flags: OptionFlags::LOCAL_ONLY,
-        group: Some(&HEAD_TRACKING),
-        i18n_key: "binaural.trackHelperPathLabel",
-        help_i18n_key: Some("help.binaural.trackHelperPath"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_HELPER_PATH),
-        // Empty searches for the helper.
-        set: |live, raw, _env| {
-            let path = raw_str(raw)?.trim();
-            live.binaural.tracking.helper_path = (!path.is_empty()).then(|| path.to_string());
-            Some(path.to_string())
-        },
-        get_json: |live| {
-            live.binaural
-                .tracking
-                .helper_path
-                .as_deref()
-                .unwrap_or("")
-                .into()
-        },
-        config_store: |render, live, _env| {
-            head_tracking_cfg_mut(render).helper_path = live.binaural.tracking.helper_path.clone();
-        },
-        config_seed: |live, render, _env| {
-            if let Some(path) = head_tracking_cfg(render).and_then(|h| h.helper_path.as_deref()) {
-                let path = path.trim();
-                live.binaural.tracking.helper_path = (!path.is_empty()).then(|| path.to_string());
-            }
-        },
-    },
-    OptionSpec {
         key: "head_tracking_sony_port",
         kind: SONY_PORT_KIND,
         default: OptionDefault::Int(crate::binaural::DEFAULT_SONY_PORT as i64),
@@ -3550,9 +3497,6 @@ fn schema_entry(
     }
     if option_flags.contains(OptionFlags::EMBEDDED_ONLY) {
         flags.push("embedded_only");
-    }
-    if option_flags.contains(OptionFlags::LOCAL_ONLY) {
-        flags.push("local_only");
     }
     let mut obj = serde_json::json!({
         "key": key,

@@ -353,8 +353,6 @@ fn apply_options(
     let mut host_items = Vec::new();
     // What is refused, pair by pair: the others still apply.
     let mut refused = Vec::new();
-    // How many of those are refused because of who sent them.
-    let mut refused_sender = 0;
     // Where the grid comes from once this message is applied: a grid value
     // written while it follows the bridge is refused, unless the same
     // message forces the grid.
@@ -371,20 +369,6 @@ fn apply_options(
         .next_back()
         .unwrap_or_else(|| ctx.renderer.live.read().evaluation.source);
     for (pair, value) in pairs.iter().zip(&values) {
-        // Who sent it comes first, whatever the value. Every client write
-        // of an option lands here — its own address, `/control/option` and
-        // `/control/options` alike — so this is the one place to refuse it.
-        if let OptionTarget::Core(spec) = pair.target
-            && renderer::options::refused_to_remote(spec, ctx.local_caller)
-        {
-            refused_sender += 1;
-            refused.push(format!(
-                "{}: {}",
-                pair.key,
-                renderer::options::ONLY_FROM_THIS_MACHINE
-            ));
-            continue;
-        }
         let Some(raw) = value.raw() else {
             refused.push(format!("{}: rejected value", pair.key));
             continue;
@@ -415,20 +399,12 @@ fn apply_options(
             OptionTarget::Host => host_items.push((pair.key, raw)),
         }
     }
-    // The reason for the sender, and whether every refusal in it is about
-    // who sent the message (answered `not_allowed`).
     let refused_reason = |refused: Vec<String>| {
-        let sender_only = refused_sender > 0 && refused_sender == refused.len();
-        (
-            (!refused.is_empty()).then(|| format!("option {}", refused.join(", "))),
-            sender_only,
-        )
+        (!refused.is_empty()).then(|| format!("option {}", refused.join(", ")))
     };
     if core_items.is_empty() && host_items.is_empty() {
-        let (rejected, rejected_sender) = refused_reason(refused);
         return ControlEffects {
-            rejected,
-            rejected_sender,
+            rejected: refused_reason(refused),
             ..ControlEffects::default()
         };
     }
@@ -467,12 +443,11 @@ fn apply_options(
         ctx.renderer.mark_dirty();
     }
     let changed = core.as_ref().is_some_and(|core| core.changed) || host_changed;
-    let (rejected, rejected_sender) = refused_reason(refused);
+    let rejected = refused_reason(refused);
     if !changed {
         if !accepted {
             return ControlEffects {
                 rejected,
-                rejected_sender,
                 ..ControlEffects::default()
             };
         }
@@ -480,13 +455,11 @@ fn apply_options(
         // reach the client that typed it.
         return ControlEffects {
             rejected,
-            rejected_sender,
             ..ControlEffects::transient(Notify::Snapshot)
         };
     }
     let mut effects = ControlEffects::dirty(Notify::Snapshot);
     effects.rejected = rejected;
-    effects.rejected_sender = rejected_sender;
     effects.log_message = Some(format!("OSC option {}", applied.join(", ")));
     // The grid's source switched and nothing else changed: a grid request,
     // which rebuilds nothing when a table on that grid is at hand.
@@ -1522,155 +1495,6 @@ mod tests {
             assert!(!again.mark_dirty, "{addr}");
             assert!(!again.publish_only, "{addr}");
             assert!(again.persist.is_empty(), "{addr}");
-        }
-    }
-
-    fn helper_path(ctx: &RuntimeControlContext) -> Option<String> {
-        ctx.renderer
-            .live
-            .read()
-            .binaural
-            .tracking
-            .helper_path
-            .clone()
-    }
-
-    /// Each way a client writes an option, with the helper path set to `path`.
-    fn helper_path_writes(path: &str) -> Vec<OscMessage> {
-        vec![
-            msg(
-                osc_contract::CONTROL_HEAD_TRACKING_HELPER_PATH,
-                vec![s(path)],
-            ),
-            msg(
-                osc_contract::CONTROL_OPTION,
-                vec![s("head_tracking_helper_path"), s(path)],
-            ),
-            msg(
-                osc_contract::CONTROL_OPTIONS,
-                vec![s("head_tracking_helper_path"), s(path)],
-            ),
-        ]
-    }
-
-    /// The helper path chooses the executable the engine starts: a sender on
-    /// another machine may not write it, whichever address it uses, and is
-    /// told why (`not_allowed`); the value in force does not move.
-    #[test]
-    fn a_local_only_option_is_refused_to_another_machine_on_every_address() {
-        let remote = ctx();
-        assert!(!remote.local_caller, "unknown senders count as remote");
-        for write in helper_path_writes("/remote/evil") {
-            let effects = apply_live_control(&write, &remote, None).expect("handled");
-            let reason = effects.rejected.expect("refused");
-            assert!(
-                reason.contains("head_tracking_helper_path")
-                    && reason.contains(renderer::options::ONLY_FROM_THIS_MACHINE),
-                "{}: {reason}",
-                write.addr
-            );
-            assert!(effects.rejected_sender, "{}: not_allowed", write.addr);
-            assert!(
-                !effects.mark_dirty && !effects.publish_only,
-                "{}",
-                write.addr
-            );
-            assert_eq!(helper_path(&remote), None, "{}", write.addr);
-        }
-        // Applying the group carries no value to slip one through.
-        let apply = apply_live_control(
-            &msg(
-                osc_contract::CONTROL_OPTIONS_APPLY,
-                vec![s("head_tracking")],
-            ),
-            &remote,
-            None,
-        )
-        .expect("handled");
-        assert!(apply.rejected.is_none());
-        assert_eq!(helper_path(&remote), None);
-    }
-
-    /// In a grouped write from another machine, the local-only pair is
-    /// refused with its reason and the others still apply — the source and
-    /// the Sony port included: a remote Studio choosing the tracker is the
-    /// feature, the executable that serves it is not its to choose.
-    #[test]
-    fn a_grouped_remote_write_applies_all_but_the_local_only_pair() {
-        let remote = ctx();
-        let effects = apply_live_control(
-            &msg(
-                osc_contract::CONTROL_OPTIONS,
-                vec![
-                    s("head_tracking_source"),
-                    s("sony"),
-                    s("head_tracking_helper_path"),
-                    s("/remote/evil"),
-                    s("head_tracking_sony_port"),
-                    OscType::Int(5000),
-                ],
-            ),
-            &remote,
-            None,
-        )
-        .expect("handled");
-        let reason = effects.rejected.expect("one pair refused");
-        assert_eq!(
-            reason,
-            format!(
-                "option head_tracking_helper_path: {}",
-                renderer::options::ONLY_FROM_THIS_MACHINE
-            )
-        );
-        assert!(effects.mark_dirty, "the rest applies");
-        let live = remote.renderer.live.read();
-        assert_eq!(
-            live.binaural.tracking.source,
-            renderer::binaural::HeadTrackingSource::Sony
-        );
-        assert_eq!(live.binaural.tracking.sony_port, 5000);
-        assert_eq!(live.binaural.tracking.helper_path, None);
-    }
-
-    /// A mix of refusals is reported as such: not only about the sender.
-    #[test]
-    fn a_remote_write_with_a_bad_value_too_is_not_only_not_allowed() {
-        let remote = ctx();
-        let effects = apply_live_control(
-            &msg(
-                osc_contract::CONTROL_OPTIONS,
-                vec![
-                    s("head_tracking_helper_path"),
-                    s("/remote/evil"),
-                    s("head_tracking_source"),
-                    s("bogus"),
-                ],
-            ),
-            &remote,
-            None,
-        )
-        .expect("handled");
-        assert!(effects.rejected.is_some());
-        assert!(!effects.rejected_sender);
-    }
-
-    /// A client on this machine writes it on every address.
-    #[test]
-    fn a_local_client_writes_a_local_only_option_on_every_address() {
-        for (i, write) in helper_path_writes("/opt/omniphony/omniphony-tracker")
-            .into_iter()
-            .enumerate()
-        {
-            let local = ctx().with_local_caller(true);
-            let effects = apply_live_control(&write, &local, None).expect("handled");
-            assert!(effects.rejected.is_none(), "{i}: {:?}", effects.rejected);
-            assert!(effects.mark_dirty, "{i}");
-            assert_eq!(
-                helper_path(&local).as_deref(),
-                Some("/opt/omniphony/omniphony-tracker"),
-                "{}",
-                write.addr
-            );
         }
     }
 }

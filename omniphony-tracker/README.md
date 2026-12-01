@@ -18,6 +18,15 @@ cargo build --release                        # both sources
 cargo build --release --no-default-features  # sony only: no btleplug, tokio or D-Bus
 ```
 
+The engine looks for the helper only where it is installed: next to the
+running executable, next to the engine library, in the per-user engine
+directory, then on `PATH` (see `omniphony-renderer/BINAURAL.md`). There is
+no config or control setting for its path. To run a build of your own, set
+`ORENDER_TRACKER_HELPER` to its full path in the environment of the process
+that runs the engine (`orender`, or the player), e.g.
+`ORENDER_TRACKER_HELPER=$PWD/target/release/omniphony-tracker orender …`.
+A Windows service ignores it.
+
 On Linux the `nx` feature (on by default) needs the D-Bus development files
 (`libdbus-1-dev` + `pkg-config` on Debian/Ubuntu, `dbus` on Arch).
 

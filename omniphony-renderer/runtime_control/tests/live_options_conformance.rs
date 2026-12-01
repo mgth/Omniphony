@@ -389,10 +389,6 @@ mod registry {
                 RawOptionValue::Str("/rotation"),
             ),
             ("head_tracking_format", RawOptionValue::Str("quat")),
-            (
-                "head_tracking_helper_path",
-                RawOptionValue::Str("/opt/omniphony/omniphony-tracker"),
-            ),
             ("head_tracking_smoothing", RawOptionValue::Number(0.5)),
             ("head_tracking_invert", RawOptionValue::Bool(true)),
             ("binaural_ear_gains", RawOptionValue::Numbers(&[0.8, 1.2])),

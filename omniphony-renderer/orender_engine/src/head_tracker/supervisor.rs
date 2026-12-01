@@ -795,9 +795,8 @@ fn start(
     spec: &HelperSpec,
     generation: u64,
 ) -> Result<Running, HeadTrackerStatus> {
-    let super::resolve::Resolved { path, note } =
-        super::resolve::resolve(spec.helper_path.as_deref())
-            .map_err(|message| HeadTrackerStatus::engine(HelperState::Missing, Some(message)))?;
+    let super::resolve::Resolved { path, note } = super::resolve::resolve()
+        .map_err(|message| HeadTrackerStatus::engine(HelperState::Missing, Some(message)))?;
     if let Some(note) = &note {
         log::warn!("head tracker: {note}");
     }
@@ -1145,8 +1144,6 @@ mod tests {
             ]
         );
         assert!(!nx.matches(&tracking));
-        tracking.helper_path = Some("/x".into());
-        assert!(!sony.matches(&tracking));
         tracking.source = HeadTrackingSource::Osc;
         assert_eq!(HelperSpec::from_tracking(&tracking), None);
     }
@@ -1163,7 +1160,6 @@ mod tests {
             } else {
                 0
             },
-            helper_path: Some("/fake/omniphony-tracker".into()),
         }
     }
 
@@ -1185,7 +1181,6 @@ mod tests {
         if spec.source == HeadTrackingSource::Sony {
             live.binaural.tracking.sony_port = spec.sony_port;
         }
-        live.binaural.tracking.helper_path = spec.helper_path.clone();
     }
 
     /// An engine whose live options call for the helper `wants` names: its

@@ -171,11 +171,7 @@ pub(crate) fn handle_control_message(
     gaintable_cache: &Arc<GaintableCache>,
 ) -> ControlOutcome {
     let addr = msg.addr.as_str();
-    // Whether the sender is on this machine: a `LOCAL_ONLY` option is not
-    // for a client elsewhere to write (the OSC/UDP socket listens on the
-    // network).
-    let runtime_ctx =
-        RuntimeControlContext::new(Arc::clone(control)).with_local_caller(src.is_loopback());
+    let runtime_ctx = RuntimeControlContext::new(Arc::clone(control));
 
     // Pure live-state writes (declared live options, monitoring cadences,
     // generator/phantom params, placement): validated and applied by the core;
@@ -393,7 +389,6 @@ fn apply_control_effects(
         trigger_layout_recompute(control, socket, clients, gaintable_cache);
     }
     match effects.rejected {
-        Some(reason) if effects.rejected_sender => ControlOutcome::NotAllowed(reason),
         Some(reason) => ControlOutcome::Invalid(reason),
         None => ControlOutcome::Handled,
     }
@@ -839,126 +834,6 @@ mod lifecycle_tests {
             outcome(osc_contract::CONTROL_GAIN, &remote),
             ControlOutcome::Invalid(_)
         ));
-    }
-}
-
-/// A `LOCAL_ONLY` option (the head-tracker helper's path, which chooses the
-/// executable the engine starts) through the real dispatcher: the sender's
-/// address decides, on every address that writes an option.
-#[cfg(test)]
-mod local_only_option_tests {
-    use super::*;
-    use renderer::test_support::fixture_control;
-
-    fn send(
-        control: &Arc<RendererControl>,
-        from: &Peer,
-        addr: &str,
-        args: Vec<OscType>,
-    ) -> ControlOutcome {
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
-        handle_control_message(
-            &OscMessage {
-                addr: addr.to_string(),
-                args,
-            },
-            from,
-            control,
-            None,
-            &mut RealtimeSeqState::default(),
-            &socket,
-            &Arc::new(OscClientRegistry::new(std::time::Duration::from_secs(60))),
-            &Arc::new(GaintableCache::new()),
-        )
-    }
-
-    fn helper_path(control: &RendererControl) -> Option<String> {
-        control.live.read().binaural.tracking.helper_path.clone()
-    }
-
-    fn s(v: &str) -> OscType {
-        OscType::String(v.into())
-    }
-
-    /// Its own address, `/control/option` and `/control/options`.
-    fn writes(path: &str) -> [(&'static str, Vec<OscType>); 3] {
-        [
-            (
-                osc_contract::CONTROL_HEAD_TRACKING_HELPER_PATH,
-                vec![s(path)],
-            ),
-            (
-                osc_contract::CONTROL_OPTION,
-                vec![s("head_tracking_helper_path"), s(path)],
-            ),
-            (
-                osc_contract::CONTROL_OPTIONS,
-                vec![s("head_tracking_helper_path"), s(path)],
-            ),
-        ]
-    }
-
-    #[test]
-    fn another_machine_may_not_choose_the_tracker_helper() {
-        let control = fixture_control();
-        let remote = Peer::Udp("192.0.2.10:9000".parse().unwrap());
-        for (addr, args) in writes("/remote/evil") {
-            let outcome = send(&control, &remote, addr, args);
-            assert!(
-                matches!(&outcome, ControlOutcome::NotAllowed(reason)
-                    if reason.contains(renderer::options::ONLY_FROM_THIS_MACHINE)),
-                "{addr}: {outcome:?}"
-            );
-            assert_eq!(helper_path(&control), None, "{addr}");
-        }
-        // Grouped with an option anyone may write: that one applies.
-        let outcome = send(
-            &control,
-            &remote,
-            osc_contract::CONTROL_OPTIONS,
-            vec![
-                s("head_tracking_helper_path"),
-                s("/remote/evil"),
-                s("head_tracking_source"),
-                s("nx"),
-            ],
-        );
-        assert!(
-            matches!(outcome, ControlOutcome::NotAllowed(_)),
-            "{outcome:?}"
-        );
-        assert_eq!(helper_path(&control), None);
-        assert_eq!(
-            control.live.read().binaural.tracking.source,
-            renderer::binaural::HeadTrackingSource::Nx
-        );
-        // Applying the group carries no value.
-        let outcome = send(
-            &control,
-            &remote,
-            osc_contract::CONTROL_OPTIONS_APPLY,
-            vec![s("head_tracking")],
-        );
-        assert_eq!(outcome, ControlOutcome::Handled);
-        assert_eq!(helper_path(&control), None);
-    }
-
-    #[test]
-    fn a_client_on_this_machine_chooses_it() {
-        for from in [
-            Peer::Udp("127.0.0.1:9000".parse().unwrap()),
-            Peer::Udp("[::1]:9000".parse().unwrap()),
-        ] {
-            for (addr, args) in writes("/opt/omniphony/omniphony-tracker") {
-                let control = fixture_control();
-                assert_eq!(send(&control, &from, addr, args), ControlOutcome::Handled);
-                assert_eq!(
-                    helper_path(&control).as_deref(),
-                    Some("/opt/omniphony/omniphony-tracker"),
-                    "{addr} from {from}"
-                );
-            }
-        }
     }
 }
 

@@ -61,7 +61,7 @@ pub mod stream;
 /// a change to arguments only is for the author to remember.
 ///
 /// An engine that predates this advertises none, which a client reads as 0.
-pub const CONTRACT_REVISION: u32 = 12;
+pub const CONTRACT_REVISION: u32 = 13;
 
 /// Versioned local TCP measurement requests; one JSON string. See docs/measurement-protocol.md.
 pub const CONTROL_MEASUREMENT: &str = "/omniphony/control/measurement";
@@ -180,8 +180,6 @@ pub const CONTROL_HEAD_TRACKING_SMOOTHING: &str = "/omniphony/control/head/track
 /// `s`: `osc` | `nx` | `sony` — where poses come from; the two hardware
 /// sources run the `omniphony-tracker` helper, which the engine launches.
 pub const CONTROL_HEAD_TRACKING_SOURCE: &str = "/omniphony/control/head/tracking/source";
-/// `s`: explicit path of the `omniphony-tracker` helper (`""` = search).
-pub const CONTROL_HEAD_TRACKING_HELPER_PATH: &str = "/omniphony/control/head/tracking/helper_path";
 /// `i`: UDP port of the Sony Head Tracker app (`sony` source).
 pub const CONTROL_HEAD_TRACKING_SONY_PORT: &str = "/omniphony/control/head/tracking/sony_port";
 pub const CONTROL_INPUT_APPLY: &str = "/omniphony/control/input/apply";
@@ -498,9 +496,7 @@ pub const CONTROL_ERROR_UNDECODABLE: &str = "undecodable";
 /// Revision 3: a process-lifecycle control (`quit`, `yield_port`, `resume`)
 /// from another machine. The OSC/UDP socket listens on the network (head
 /// tracking from a phone, a remote Studio), but only a client on this
-/// machine may stop the engine or take its port. Likewise a write of a
-/// `local_only` option (schema flag) from another machine, on any address
-/// that sets options.
+/// machine may stop the engine or take its port.
 pub const CONTROL_ERROR_NOT_ALLOWED: &str = "not_allowed";
 
 // ── State: engine → clients ─────────────────────────────────────────────────
@@ -858,7 +854,6 @@ pub const ALL_CONTROL: &[&str] = &[
     CONTROL_HEAD_TRACKING_INVERT,
     CONTROL_HEAD_TRACKING_SMOOTHING,
     CONTROL_HEAD_TRACKING_SOURCE,
-    CONTROL_HEAD_TRACKING_HELPER_PATH,
     CONTROL_HEAD_TRACKING_SONY_PORT,
     CONTROL_LATENCY_TARGET,
     CONTROL_OUTPUT_MODE,
@@ -1150,7 +1145,7 @@ mod tests {
     /// `(revision, fingerprint)`. Change both together, and only together with
     /// a bump: a new fingerprint under the old revision tells clients nothing
     /// changed when it did.
-    const PINNED_ADDRESS_SET: (u32, u64) = (12, 0xd517d842ccbbf146);
+    const PINNED_ADDRESS_SET: (u32, u64) = (13, 0x74d8cb323f62e07c);
 
     /// FNV-1a over the sorted catalogue, so the fingerprint follows the set
     /// and not the order the lists happen to be written in.

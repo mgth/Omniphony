@@ -3,7 +3,9 @@
 //! This test binary is its own fake helper: started as `<self> run --source
 //! … --output stdio [--sony-port N]` it plays one, otherwise it runs the
 //! tests (hence `harness = false`). No real hardware, no real helper, no
-//! script interpreter.
+//! script interpreter. The engine finds it as a developer would point it at
+//! a helper: `main` links this binary under the helper's name and sets
+//! `$ORENDER_TRACKER_HELPER` to that link, once, before any thread starts.
 //!
 //! Fake helper behaviours, picked by the arguments:
 //!
@@ -28,6 +30,7 @@
 
 mod common;
 
+use orender_engine::head_tracker::resolve::HELPER_ENV;
 use orender_engine::head_tracker::{EngineLink, HelperSpec, Supervisor, SupervisorConfig};
 use renderer::binaural::{
     HeadPose, HeadTrackerStatus, HeadTrackingFormat, HeadTrackingSource, HelperState,
@@ -93,7 +96,32 @@ fn main() {
         fake_helper(&args[2..]);
         return;
     }
+    install_fake_helper();
+    // SAFETY: the first thing the test process does, before any thread
+    // (no supervisor, engine or test has started yet); nothing reads the
+    // environment concurrently.
+    unsafe { std::env::set_var(HELPER_ENV, fake_helper_file()) };
     run_tests(&args[1..]);
+}
+
+/// Where the engine finds this binary as its helper (`$ORENDER_TRACKER_HELPER`).
+fn fake_helper_file() -> std::path::PathBuf {
+    std::env::current_exe()
+        .expect("test binary path")
+        .with_file_name("head-tracker-fake-helper")
+        .join(orender_engine::head_tracker::resolve::helper_file_name())
+}
+
+/// Put this binary at [`fake_helper_file`] (a hard link, or a copy where
+/// links are not possible).
+fn install_fake_helper() {
+    let path = fake_helper_file();
+    std::fs::create_dir_all(path.parent().unwrap()).expect("fake helper dir");
+    let _ = std::fs::remove_file(&path);
+    let exe = std::env::current_exe().expect("test binary path");
+    if std::fs::hard_link(&exe, &path).is_err() {
+        std::fs::copy(&exe, &path).expect("fake helper copy");
+    }
 }
 
 // ── The fake helper ─────────────────────────────────────────────────────────
@@ -278,13 +306,6 @@ fn quick_config() -> SupervisorConfig {
     }
 }
 
-fn this_exe() -> String {
-    std::env::current_exe()
-        .expect("test binary path")
-        .to_string_lossy()
-        .into_owned()
-}
-
 /// A control tracking `source` through this binary as the helper, with the
 /// user's own OSC address and format set (they must survive untouched).
 fn tracked_control(source: HeadTrackingSource, sony_port: u16) -> Arc<RendererControl> {
@@ -298,7 +319,6 @@ fn tracked_control(source: HeadTrackingSource, sony_port: u16) -> Arc<RendererCo
         tracking.smoothing = 0.0;
         tracking.source = source;
         tracking.sony_port = sony_port;
-        tracking.helper_path = Some(this_exe());
     }
     control
 }
@@ -496,23 +516,21 @@ fn a_helper_deaf_to_eof_is_killed_and_reaped_at_shutdown() {
     assert!(reaped(pid), "helper {pid} not reaped");
 }
 
+/// `$ORENDER_TRACKER_HELPER` names a file that is not there: the status
+/// says so, naming the path and the variable; once the file is there, the
+/// next retry runs it, with no option touched.
 fn a_missing_helper_is_a_status_not_a_crash() {
     let control = tracked_control(HeadTrackingSource::Nx, 4243);
-    let missing = std::env::current_exe()
-        .unwrap()
-        .with_file_name("no-such-dir")
-        .join("omniphony-tracker");
-    control.live.write().binaural.tracking.helper_path =
-        Some(missing.to_string_lossy().into_owned());
+    let missing = fake_helper_file();
+    std::fs::remove_file(&missing).expect("fake helper removed");
     let supervisor = Supervisor::new(quick_config());
-    let id = supervisor.attach(Arc::clone(&control), None, spec_of(&control));
+    let _id = supervisor.attach(Arc::clone(&control), None, spec_of(&control));
     assert!(wait_until(WAIT, || state_of(&control) == HelperState::Missing));
     let status = control.head_tracker_status();
     assert!(
-        status
-            .message
-            .as_deref()
-            .is_some_and(|m| m.contains("no-such-dir")),
+        status.message.as_deref().is_some_and(|m| {
+            m.contains(missing.to_string_lossy().as_ref()) && m.contains(HELPER_ENV)
+        }),
         "{status:?}"
     );
     // Retried, still missing, never spawned, never panicked.
@@ -524,9 +542,8 @@ fn a_missing_helper_is_a_status_not_a_crash() {
         "missing"
     );
 
-    // Pointing it at a real helper recovers at once.
-    control.live.write().binaural.tracking.helper_path = Some(this_exe());
-    supervisor.request(id, spec_of(&control));
+    // Installed while the engine runs: found at the next retry.
+    install_fake_helper();
     assert!(wait_until(WAIT, || state_of(&control) == HelperState::Receiving));
     supervisor.shutdown();
     let (spawned, reaped_count) = supervisor.helper_counts();
@@ -626,10 +643,6 @@ fn sync_neither_allocates_nor_blocks() {
     assert!(wait_until(WAIT, || {
         control.head_tracker_status().device.as_deref() == Some("Fake NX")
     }));
-    frame("another helper path", &|live| {
-        live.binaural.tracking.helper_path = Some(format!("{}-missing", this_exe()))
-    });
-    assert!(wait_until(WAIT, || state_of(&control) == HelperState::Missing));
     frame("speakers", &|live| {
         live.binaural.output_mode = OutputMode::SpeakerArray
     });
@@ -946,7 +959,7 @@ fn resume_follows_the_options_edited_during_standby() {
 }
 
 /// A paused player whose Sony helper waits for its first packet is switched
-/// to the Nx (or to another port or path): with no frame, the Sony helper
+/// to the Nx (or to another port): with no frame, the Sony helper
 /// still runs and its status is still the last one published, yet the
 /// snapshot shows `off` — the status is about another helper — until the
 /// options come back to it.
@@ -959,15 +972,12 @@ fn a_status_is_shown_only_under_its_own_helper_options() {
     assert_eq!(helper(&snapshot(&control))["state"], "waiting");
 
     type Change<'a> = (&'a str, &'a dyn Fn(&mut renderer::live_params::LiveParams));
-    let changes: [Change; 3] = [
+    let changes: [Change; 2] = [
         ("the Nx source", &|live| {
             live.binaural.tracking.source = HeadTrackingSource::Nx
         }),
         ("another Sony port", &|live| {
             live.binaural.tracking.sony_port = 4251
-        }),
-        ("another helper path", &|live| {
-            live.binaural.tracking.helper_path = Some(format!("{}-other", this_exe()))
         }),
     ];
     for (what, change) in changes {
@@ -982,7 +992,6 @@ fn a_status_is_shown_only_under_its_own_helper_options() {
             let mut live = control.live.write();
             live.binaural.tracking.source = HeadTrackingSource::Sony;
             live.binaural.tracking.sony_port = 2;
-            live.binaural.tracking.helper_path = Some(this_exe());
         }
         assert_eq!(helper(&snapshot(&control))["state"], "waiting", "{what}");
     }
@@ -1022,7 +1031,6 @@ fn tracking_engine(
         let tracking = &mut live.binaural.tracking;
         tracking.source = HeadTrackingSource::Sony;
         tracking.sony_port = sony_port;
-        tracking.helper_path = Some(this_exe());
     }
     let supervisor = orender_engine::head_tracker::global();
     let mut offset = 0;

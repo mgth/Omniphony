@@ -468,12 +468,6 @@ pub fn sony_port(binaural: Option<&Value>) -> u16 {
         .unwrap_or(DEFAULT_SONY_PORT)
 }
 
-/// The explicit helper path (`tracking.helperPath`); empty when the engine
-/// searches for it.
-pub fn helper_path(binaural: Option<&Value>) -> &str {
-    tracking_text(binaural, "helperPath").unwrap_or("")
-}
-
 fn tracking_text<'a>(binaural: Option<&'a Value>, key: &str) -> Option<&'a str> {
     text(binaural.and_then(|b| b.get("tracking")), key)
 }
@@ -914,7 +908,7 @@ mod tests {
     }
 
     /// An engine from before the helper sources publishes neither the source
-    /// nor the helper: OSC, helper off, the default port, no path.
+    /// nor the helper: OSC, helper off, the default port.
     #[test]
     fn an_engine_without_the_helper_reads_as_osc() {
         let old = json!({ "tracking": { "address": "/x", "format": "auto" } });
@@ -927,7 +921,6 @@ mod tests {
                 (None, None, None)
             );
             assert_eq!(sony_port(doc), DEFAULT_SONY_PORT);
-            assert_eq!(helper_path(doc), "");
         }
         let newer = json!({ "tracking": { "source": "future" } });
         assert_eq!(
@@ -939,7 +932,7 @@ mod tests {
     #[test]
     fn the_helper_status_is_read_as_published() {
         let d = json!({ "tracking": {
-            "source": "sony", "sonyPort": 5000, "helperPath": "/opt/t",
+            "source": "sony", "sonyPort": 5000,
             "helper": {
                 "state": "receiving", "device": "WH-1000XM5",
                 "battery": 79.6, "message": null,
@@ -948,7 +941,6 @@ mod tests {
         let doc = Some(&d);
         assert_eq!(TrackingSource::from_state(doc), TrackingSource::Sony);
         assert_eq!(sony_port(doc), 5000);
-        assert_eq!(helper_path(doc), "/opt/t");
         let status = HelperStatus::from_state(doc);
         assert_eq!(status.state, HelperState::Receiving);
         assert_eq!(status.device.as_deref(), Some("WH-1000XM5"));

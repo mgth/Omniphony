@@ -147,10 +147,7 @@ carries what a client needs to notice either. The contract crate's
   process-lifecycle control, `quit`, `yield_port` or `resume`, from another
   machine: the OSC/UDP socket listens on the network for head tracking and
   remote clients, but only a client on this machine may stop the engine or
-  take its port; likewise a write of a `local_only` option, such as
-  `head_tracking_helper_path`, from another machine, on its own address,
-  `/control/option` or `/control/options` — in a grouped write only that
-  pair is dropped and the rest applies). `message` is for a person. A control
+  take its port). `message` is for a person. A control
   taken and found to change nothing is not answered.
 - **Sync** (revision 2) — `/omniphony/sync [args…]` is answered with
   `/omniphony/sync/ack [args…]` (the same arguments) once every packet the
@@ -355,11 +352,10 @@ See `omniphony-renderer/BINAURAL.md`.
 | `/control/head/tracking/smoothing` | f `[0,0.999]` | Pose smoothing (higher = smoother/laggier). Registry option `head_tracking_smoothing` (group `head_tracking`). |
 | `/control/head/tracking/invert` | int bool | Mirror the applied rotation. Registry option `head_tracking_invert` (group `head_tracking`). |
 | `/control/head/tracking/source` | s | `osc` \| `nx` \| `sony`: where poses come from. `nx` and `sony` run the `omniphony-tracker` helper while the output is binaural; a change (re)starts or stops it. Registry option `head_tracking_source` (group `head_tracking`). |
-| `/control/head/tracking/helper_path` | s | Explicit path of the `omniphony-tracker` helper (`""`: search next to the executable, next to the engine library, then `PATH`). Ignored by `orender` running as a Windows service, which only starts the helper installed next to its own executable (the helper status says so). A change restarts a running helper. Only a client on this machine may set it (it chooses the executable the engine starts; `not_allowed` from elsewhere). Registry option `head_tracking_helper_path` (group `head_tracking`, flag `local_only`). |
 | `/control/head/tracking/sony_port` | i `[1,65535]` | UDP port of the Sony Head Tracker app (`sony` source; default 4243). A change restarts the `sony` helper. Registry option `head_tracking_sony_port` (group `head_tracking`). |
 
 `/state/renderer` carries the input under `binaural.tracking`: `source`,
-`helperPath` (`null` when searched), `sonyPort`, `address`, `format`,
+`sonyPort`, `address`, `format`,
 `smoothing`, `invert`, `calibrationStep`, `axesCalibrated`, and `helper`, the
 helper's status: `{"state", "device", "battery", "message"}`, where `state`
 is `off` (no helper runs), `missing` (the executable was not found;
@@ -367,7 +363,7 @@ is `off` (no helper runs), `missing` (the executable was not found;
 `starting`, `scanning`, `connecting`, `waiting`, `receiving`, `stale`,
 `error` — and `device` (string), `battery` (percent) and `message` are
 `null` when unknown. The status is that of the helper the current options
-select: right after `source`, `sony_port` or `helper_path` changes, or the
+select: right after `source` or `sony_port` changes, or the
 output leaves binaural, it reads `off` until the newly selected helper
 reports, even while the previous one still runs (a paused player stops it at
 its next rendered frame). The status is republished with the state when it
@@ -534,7 +530,6 @@ dedicated address, under `/omniphony`):
 | `head_tracking_osc_address` | string | `""` | `head_tracking` (live, none) | — | `/control/head/tracking/address` |
 | `head_tracking_format` | `auto` \| `quat` \| `rotvec` \| `euler` | `"auto"` | `head_tracking` (live, none) | — | `/control/head/tracking/format` |
 | `head_tracking_source` | `osc` \| `nx` \| `sony` | `"osc"` | `head_tracking` (live, none) | — | `/control/head/tracking/source` |
-| `head_tracking_helper_path` | string | `""` | `head_tracking` (live, none) | local only | `/control/head/tracking/helper_path` |
 | `head_tracking_sony_port` | int [1, 65535] | `4243` | `head_tracking` (live, none) | — | `/control/head/tracking/sony_port` |
 | `binaural_ear_gains` | 2 floats [0, 4], step 0.01 | `[1, 1]` | — | — | — |
 | `master_gain` | float [0, 1000], step 0.01 | `1` | — | — | `/control/gain` |
@@ -899,6 +894,20 @@ Contract revision 12 adds `/omniphony/control/head/tracking/source`,
 addresses and publishes none of the keys, which a client reads as the `osc`
 source with no helper.
 
+Contract revision 13 removes `/omniphony/control/head/tracking/helper_path`,
+its registry option `head_tracking_helper_path` and the `/state/renderer` key
+`binaural.tracking.helperPath`. The helper is an executable the engine
+starts: a path in the machine-wide configuration, or written over the
+control port, would let one account choose what another account's player
+runs. The engine now finds `omniphony-tracker` only where it is installed
+(next to the executable, next to the engine library, the per-user engine
+directory, then `PATH`); a developer points it at another build with the
+environment variable `ORENDER_TRACKER_HELPER` (the helper's full path),
+which only the user who launches the engine controls, and which `orender`
+running as a Windows service ignores. An engine answers the old address
+like any address it does not know (`unknown_address`); a `helper_path` key
+left in `config.yaml` is kept as written and not read.
+
 ## Address index
 
 Every address the contract catalogues, generated from `ALL_CONTROL`,
@@ -911,7 +920,7 @@ not catalogued: `/omniphony/control/object/{id}/mute`,
 `/omniphony/control/render_evaluation/polar/…` (see above), plus the
 per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id}`.
 
-<details><summary>Control (162)</summary>
+<details><summary>Control (161)</summary>
 
 - `/omniphony/control/audio/output_backend`
 - `/omniphony/control/audio/output_device`
@@ -978,7 +987,6 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/control/head/recenter`
 - `/omniphony/control/head/tracking/address`
 - `/omniphony/control/head/tracking/format`
-- `/omniphony/control/head/tracking/helper_path`
 - `/omniphony/control/head/tracking/invert`
 - `/omniphony/control/head/tracking/smoothing`
 - `/omniphony/control/head/tracking/sony_port`

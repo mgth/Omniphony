@@ -2177,20 +2177,18 @@ fn debug_assert_bumped_after_publish() {
 
 /// The live cell's publish hook ([`LiveCell::with_publish_hook`]): bump
 /// `binaural.tracking.helper_revision` when a write changes an option the
-/// tracker helper depends on — the source, the Sony port, the helper path or
-/// the output mode — and keep it otherwise, whatever the writer left there.
+/// tracker helper depends on — the source, the Sony port or the output
+/// mode — and keep it otherwise, whatever the writer left there.
 ///
 /// Runs on the writer's thread. The comparison is the control side's: the
-/// render thread then compares one integer per frame, never the path. The
-/// render thread's own rare writes (a clipping frame folding into the master
-/// gain) run it too, after the clone of the whole params a write costs
-/// anyway; the path comparison is no more than that clone.
+/// render thread then compares one integer per frame. The render thread's
+/// own rare writes (a clipping frame folding into the master gain) run it
+/// too, after the clone of the whole params a write costs anyway.
 pub fn note_helper_option_writes(base: &LiveParams, draft: &mut LiveParams) {
     let (old, new) = (&base.binaural, &draft.binaural);
     let changed = old.output_mode != new.output_mode
         || old.tracking.source != new.tracking.source
-        || old.tracking.sony_port != new.tracking.sony_port
-        || old.tracking.helper_path != new.tracking.helper_path;
+        || old.tracking.sony_port != new.tracking.sony_port;
     draft.binaural.tracking.helper_revision =
         base.binaural.tracking.helper_revision + u64::from(changed);
 }
@@ -3295,10 +3293,9 @@ mod helper_revision_tests {
         control.live.write().binaural.tracking.source = HeadTrackingSource::Sony;
         assert_eq!(revision(), start + 1);
         control.live.write().binaural.tracking.sony_port = 4251;
-        control.live.write().binaural.tracking.helper_path = Some("/x/omniphony-tracker".into());
         control.live.write().binaural.output_mode = super::OutputMode::Binaural;
         let after = revision();
-        assert!(after >= start + 3, "{after}");
+        assert!(after >= start + 2, "{after}");
         control.live.write().binaural.tracking.sony_port = 4243;
         assert_eq!(revision(), after + 1, "back to an earlier port is a change");
         // Other options, and the field itself, move nothing.

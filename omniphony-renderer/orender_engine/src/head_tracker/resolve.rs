@@ -1,8 +1,15 @@
 //! Where the `omniphony-tracker` helper executable is looked for.
 //!
-//! 1. `render.binaural.head_tracking.helper_path`, when set. It is then the
-//!    only candidate: a wrong explicit path is reported, never silently
-//!    replaced by another helper found elsewhere.
+//! There is no setting for it: the helper is an executable the engine
+//! starts, and the configuration file is shared by every user of the
+//! machine while the control port is open to every local account, so
+//! neither may choose it. The helper is found where it is installed:
+//!
+//! 1. `$ORENDER_TRACKER_HELPER`, when set and not empty: a developer
+//!    override, the full path of the helper to run. Only the user who
+//!    launches the engine (or the player embedding it) controls it. It is
+//!    then the only candidate: a wrong path is reported by name, never
+//!    silently replaced by another helper found elsewhere.
 //! 2. Next to the current executable (`orender`, or the player embedding the
 //!    engine): the "one folder" install and the build tree.
 //! 3. Next to the engine library, as far as that is known without asking
@@ -14,23 +21,22 @@
 //!
 //! The search (steps 2 to 4) passes over a file the process cannot execute
 //! (on Unix, one with no execute permission bit): a stray copy without the
-//! bit beside the host does not shadow a working helper further on. An
-//! explicit `helper_path` is taken as it is, and a file there that cannot
-//! run is reported when it fails to start.
+//! bit beside the host does not shadow a working helper further on. The
+//! `$ORENDER_TRACKER_HELPER` file is taken as it is, and a file there that
+//! cannot run is reported when it fails to start.
 //!
 //! **Service mode** ([`restrict_to_install_dir`]): a Windows service runs
 //! with more privileges than the users who can reach its loopback control
 //! port or edit its shared configuration, so it must not start an
 //! executable they choose. Only step 2 is then tried — the service binary's
 //! own directory, under the administrator-protected installation folder —
-//! and `helper_path`, `$ORENDER_LIBRARY`, the per-user engine directory and
-//! `PATH` are ignored; a `helper_path` that is set is reported as ignored.
-//! The switch is read here, at every start, so it covers the live options
-//! and the saved configuration alike.
+//! and `$ORENDER_TRACKER_HELPER`, `$ORENDER_LIBRARY`, the per-user engine
+//! directory and `PATH` are ignored; an `$ORENDER_TRACKER_HELPER` that is
+//! set is reported as ignored. The switch is read here, at every start.
 //!
 //! The file found is launched by its absolute path: a relative candidate
-//! (a relative `helper_path`, a relative `PATH` entry) names the file this
-//! search checked, not whatever `PATH` would find under that name.
+//! (a relative `$ORENDER_TRACKER_HELPER`, a relative `PATH` entry) names the
+//! file this search checked, not whatever `PATH` would find under that name.
 //!
 //! Resolved on the supervisor's thread at each start, never on the audio
 //! path, so a helper installed while the engine runs is found at the next
@@ -40,12 +46,15 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// The developer override: the full path of the helper to run.
+pub const HELPER_ENV: &str = "ORENDER_TRACKER_HELPER";
+
 /// Set once by a host that runs with more privileges than its clients.
 static RESTRICTED_TO_INSTALL_DIR: AtomicBool = AtomicBool::new(false);
 
 /// From now on, run only the helper installed next to the current
-/// executable, whatever the options say (see the module docs). Set by the
-/// Windows service entry point before anything renders; never cleared.
+/// executable, whatever the environment says (see the module docs). Set by
+/// the Windows service entry point before anything renders; never cleared.
 pub fn restrict_to_install_dir() {
     RESTRICTED_TO_INSTALL_DIR.store(true, Ordering::SeqCst);
 }
@@ -60,16 +69,15 @@ pub fn helper_file_name() -> String {
     format!("omniphony-tracker{}", std::env::consts::EXE_SUFFIX)
 }
 
-/// The explicit path the options name, if any (blank means search).
-fn explicit_path(explicit: Option<&str>) -> Option<&str> {
-    explicit.map(str::trim).filter(|p| !p.is_empty())
+/// The `$ORENDER_TRACKER_HELPER` override, if set and not empty.
+fn override_path(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    env(HELPER_ENV).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 /// The places [`resolve`] tries, in order. `exe_dir`, `env` and
 /// `restricted` ([`restrict_to_install_dir`]) are passed in so the order is
 /// testable without touching the process.
 pub fn candidates(
-    explicit: Option<&str>,
     exe_dir: Option<PathBuf>,
     env: &dyn Fn(&str) -> Option<OsString>,
     restricted: bool,
@@ -78,8 +86,8 @@ pub fn candidates(
     if restricted {
         return exe_dir.map(|dir| dir.join(&name)).into_iter().collect();
     }
-    if let Some(path) = explicit_path(explicit) {
-        return vec![PathBuf::from(path)];
+    if let Some(path) = override_path(env) {
+        return vec![path];
     }
     let mut dirs: Vec<PathBuf> = Vec::new();
     dirs.extend(exe_dir);
@@ -105,18 +113,24 @@ pub fn candidates(
 pub struct Resolved {
     /// Absolute path of the file found.
     pub path: PathBuf,
-    /// Something the user should know although the helper was found: a
-    /// `helper_path` ignored in service mode.
+    /// Something the user should know although the helper was found: an
+    /// `$ORENDER_TRACKER_HELPER` ignored in service mode.
     pub note: Option<String>,
 }
 
 /// The helper to run, or the message saying where it was looked for.
-pub fn resolve(explicit: Option<&str>) -> Result<Resolved, String> {
+pub fn resolve() -> Result<Resolved, String> {
+    // This crate's unit tests never run a helper this machine happens to
+    // have installed: they look nowhere, so the helper is missing. The
+    // integration tests point the engine at their fake helper through
+    // `$ORENDER_TRACKER_HELPER`.
+    if cfg!(test) {
+        return resolve_in(None, &|_| None, false);
+    }
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
     resolve_in(
-        explicit,
         exe_dir,
         &|key| std::env::var_os(key),
         restricted_to_install_dir(),
@@ -125,17 +139,17 @@ pub fn resolve(explicit: Option<&str>) -> Result<Resolved, String> {
 
 /// [`resolve`] with the process's state passed in (see [`candidates`]).
 pub fn resolve_in(
-    explicit: Option<&str>,
     exe_dir: Option<PathBuf>,
     env: &dyn Fn(&str) -> Option<OsString>,
     restricted: bool,
 ) -> Result<Resolved, String> {
-    let candidates = candidates(explicit, exe_dir, env, restricted);
-    let ignored = restricted.then(|| explicit_path(explicit)).flatten();
-    // Only a search with somewhere else to look skips what cannot run: an
-    // explicit path, or the one place service mode allows, is the helper,
-    // and its failure to start says why.
-    let searching = !restricted && explicit_path(explicit).is_none();
+    let candidates = candidates(exe_dir, env, restricted);
+    let overridden = override_path(env);
+    let ignored = restricted.then_some(overridden.as_deref()).flatten();
+    // Only a search with somewhere else to look skips what cannot run: the
+    // override, or the one place service mode allows, is the helper, and
+    // its failure to start says why.
+    let searching = !restricted && overridden.is_none();
     match first_file(&candidates, searching) {
         Some(path) => Ok(Resolved {
             // The exact file checked: `Command` would search `PATH` for a
@@ -143,7 +157,11 @@ pub fn resolve_in(
             path: std::path::absolute(&path).unwrap_or(path),
             note: ignored.map(ignored_message),
         }),
-        None => Err(not_found_message(explicit, &candidates, restricted)),
+        None => Err(not_found_message(
+            overridden.as_deref(),
+            &candidates,
+            restricted,
+        )),
     }
 }
 
@@ -172,11 +190,18 @@ fn may_execute(path: &Path) -> bool {
     }
 }
 
-fn ignored_message(path: &str) -> String {
-    format!("helper_path '{path}' is ignored in service mode; only the installed helper runs")
+fn ignored_message(path: &Path) -> String {
+    format!(
+        "{HELPER_ENV}='{}' is ignored in service mode; only the installed helper runs",
+        path.display()
+    )
 }
 
-fn not_found_message(explicit: Option<&str>, candidates: &[PathBuf], restricted: bool) -> String {
+fn not_found_message(
+    overridden: Option<&Path>,
+    candidates: &[PathBuf],
+    restricted: bool,
+) -> String {
     if restricted {
         let looked = candidates
             .first()
@@ -186,14 +211,17 @@ fn not_found_message(explicit: Option<&str>, candidates: &[PathBuf], restricted:
              reinstall it there",
             helper_file_name()
         );
-        if let Some(path) = explicit_path(explicit) {
+        if let Some(path) = overridden {
             message.push_str("; ");
             message.push_str(&ignored_message(path));
         }
         return message;
     }
-    match explicit_path(explicit) {
-        Some(path) => format!("the tracker helper '{path}' (helper_path) is not a file"),
+    match overridden {
+        Some(path) => format!(
+            "the tracker helper '{}' ({HELPER_ENV}) is not a file",
+            path.display()
+        ),
         None => {
             // The search can be long (PATH); name the first few places.
             const SHOWN: usize = 4;
@@ -206,7 +234,7 @@ fn not_found_message(explicit: Option<&str>, candidates: &[PathBuf], restricted:
                 shown.push("PATH".into());
             }
             format!(
-                "{} not found (looked in: {}); install it or set helper_path",
+                "{} not found (looked in: {}); install it next to the player or the engine",
                 helper_file_name(),
                 shown.join(", ")
             )
@@ -227,12 +255,19 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_path_is_the_only_candidate() {
-        let env = env_of(&[("PATH", OsString::from("/usr/bin"))]);
-        let found = candidates(Some(" /opt/x/tracker "), Some("/exe".into()), &env, false);
+    fn the_override_is_the_only_candidate() {
+        let env = env_of(&[
+            ("PATH", OsString::from("/usr/bin")),
+            (HELPER_ENV, OsString::from("/opt/x/tracker")),
+        ]);
+        let found = candidates(Some("/exe".into()), &env, false);
         assert_eq!(found, vec![PathBuf::from("/opt/x/tracker")]);
         // Empty means search.
-        assert!(candidates(Some("  "), Some("/exe".into()), &env, false).len() > 1);
+        let env = env_of(&[
+            ("PATH", OsString::from("/usr/bin")),
+            (HELPER_ENV, OsString::new()),
+        ]);
+        assert!(candidates(Some("/exe".into()), &env, false).len() > 1);
     }
 
     #[test]
@@ -252,7 +287,7 @@ mod tests {
             pairs.push((key, root.join("data").into_os_string()));
         }
         let env = env_of(&pairs);
-        let found = candidates(None, Some(root.join("exe")), &env, false);
+        let found = candidates(Some(root.join("exe")), &env, false);
         let name = helper_file_name();
         let engine_dir = crate::bridge_loader::user_engine_dir(&env).unwrap();
         assert_eq!(
@@ -267,8 +302,8 @@ mod tests {
         );
     }
 
-    /// Service mode: whatever the options and the environment name, only the
-    /// helper next to the service executable is a candidate.
+    /// Service mode: whatever the environment names, only the helper next to
+    /// the service executable is a candidate.
     #[test]
     fn service_mode_only_looks_next_to_the_executable() {
         let root = std::env::temp_dir().join("orender-tracker-resolve-service");
@@ -282,21 +317,22 @@ mod tests {
         for key in ["LOCALAPPDATA", "HOME", "XDG_DATA_HOME"] {
             pairs.push((key, root.join("data").into_os_string()));
         }
-        let env = env_of(&pairs);
         let exe = root.join("install");
         let only = vec![exe.join(helper_file_name())];
-        assert_eq!(candidates(None, Some(exe.clone()), &env, true), only);
+        assert_eq!(candidates(Some(exe.clone()), &env_of(&pairs), true), only);
+        pairs.push((HELPER_ENV, OsString::from("/home/user/evil")));
+        let env = env_of(&pairs);
         assert_eq!(
-            candidates(Some("/home/user/evil"), Some(exe.clone()), &env, true),
+            candidates(Some(exe.clone()), &env, true),
             only,
-            "helper_path is ignored"
+            "the override is ignored"
         );
-        assert!(candidates(Some("/home/user/evil"), None, &env, true).is_empty());
+        assert!(candidates(None, &env, true).is_empty());
     }
 
-    /// The ignored `helper_path` is said, found or not.
+    /// The ignored override is said, found or not.
     #[test]
-    fn service_mode_reports_an_ignored_helper_path() {
+    fn service_mode_reports_an_ignored_override() {
         let dir = std::env::current_exe()
             .unwrap()
             .parent()
@@ -305,8 +341,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let installed = dir.join(helper_file_name());
         std::fs::write(&installed, b"").unwrap();
-        let env = env_of(&[]);
-        let found = resolve_in(Some("/elsewhere/tracker"), Some(dir.clone()), &env, true).unwrap();
+        let env = env_of(&[(HELPER_ENV, OsString::from("/elsewhere/tracker"))]);
+        let found = resolve_in(Some(dir.clone()), &env, true).unwrap();
         assert_eq!(found.path, installed);
         assert!(
             found
@@ -316,21 +352,21 @@ mod tests {
             "{found:?}"
         );
         assert_eq!(
-            resolve_in(None, Some(dir.clone()), &env, true)
+            resolve_in(Some(dir.clone()), &env_of(&[]), true)
                 .unwrap()
                 .note,
             None
         );
         std::fs::remove_dir_all(&dir).unwrap();
 
-        let missing = resolve_in(Some("/elsewhere/tracker"), Some(dir), &env, true).unwrap_err();
+        let missing = resolve_in(Some(dir), &env, true).unwrap_err();
         assert!(
             missing.contains("service") && missing.contains("/elsewhere/tracker"),
             "{missing}"
         );
     }
 
-    /// A relative explicit path names the file in the working directory,
+    /// A relative override names the file in the working directory,
     /// launched by its absolute path rather than searched for in `PATH`.
     #[test]
     fn the_file_found_is_returned_absolute() {
@@ -345,8 +381,8 @@ mod tests {
         std::fs::write(&file, b"").unwrap();
         // Relative to the working directory, without touching it.
         let relative = pathdiff(&file, &cwd);
-        let found =
-            resolve_in(Some(relative.to_str().unwrap()), None, &env_of(&[]), false).unwrap();
+        let env = env_of(&[(HELPER_ENV, relative.into_os_string())]);
+        let found = resolve_in(None, &env, false).unwrap();
         assert!(found.path.is_absolute(), "{found:?}");
         assert_eq!(
             found.path.canonicalize().unwrap(),
@@ -372,7 +408,7 @@ mod tests {
     }
 
     /// A file without the execute bit found first does not shadow a helper
-    /// further on in the search; named explicitly, it is still the one.
+    /// further on in the search; named by the override, it is still the one.
     #[cfg(unix)]
     #[test]
     fn the_search_skips_files_that_cannot_run() {
@@ -394,13 +430,18 @@ mod tests {
         std::fs::set_permissions(&working, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = env_of(&[("PATH", bin.clone().into_os_string())]);
 
-        let found = resolve_in(None, Some(exe_dir.clone()), &env, false).unwrap();
+        let found = resolve_in(Some(exe_dir.clone()), &env, false).unwrap();
         assert_eq!(found.path, working);
         // Nothing runnable anywhere: not found.
         std::fs::set_permissions(&working, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(resolve_in(None, Some(exe_dir.clone()), &env, false).is_err());
-        // Named explicitly, it is taken (and fails at its start, reported).
-        let explicit = resolve_in(stray.to_str(), Some(exe_dir), &env, false).unwrap();
+        assert!(resolve_in(Some(exe_dir.clone()), &env, false).is_err());
+        // Named by the override, it is taken (and fails at its start,
+        // reported).
+        let env = env_of(&[
+            ("PATH", bin.clone().into_os_string()),
+            (HELPER_ENV, stray.clone().into_os_string()),
+        ]);
+        let explicit = resolve_in(Some(exe_dir), &env, false).unwrap();
         assert_eq!(explicit.path, stray);
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -409,24 +450,27 @@ mod tests {
     fn duplicates_keep_their_first_place() {
         let dir = PathBuf::from("/same");
         let env = env_of(&[("PATH", dir.clone().into_os_string())]);
-        let found = candidates(None, Some(dir.clone()), &env, false);
+        let found = candidates(Some(dir.clone()), &env, false);
         assert_eq!(found, vec![dir.join(helper_file_name())]);
     }
 
     #[test]
     fn a_missing_helper_names_where_it_was_looked_for() {
-        let explicit = not_found_message(Some("/nope/tracker"), &[], false);
-        assert!(explicit.contains("/nope/tracker"), "{explicit}");
+        let explicit = not_found_message(Some(Path::new("/nope/tracker")), &[], false);
+        assert!(
+            explicit.contains("/nope/tracker") && explicit.contains(HELPER_ENV),
+            "{explicit}"
+        );
         let searched = not_found_message(None, &[PathBuf::from("/a/omniphony-tracker")], false);
         assert!(searched.contains("/a/omniphony-tracker"), "{searched}");
+        let env = env_of(&[(
+            HELPER_ENV,
+            OsString::from("/definitely/not/here/omniphony-tracker"),
+        )]);
+        let missing = resolve_in(Some("/exe".into()), &env, false).unwrap_err();
         assert!(
-            resolve_in(
-                Some("/definitely/not/here/omniphony-tracker"),
-                None,
-                &env_of(&[]),
-                false
-            )
-            .is_err()
+            missing.contains("/definitely/not/here/omniphony-tracker"),
+            "{missing}"
         );
     }
 }

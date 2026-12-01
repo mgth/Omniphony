@@ -15,7 +15,7 @@ use crate::host::commands::binaural as cmd;
 use crate::i18n::{t, tf};
 use crate::model::binaural::{
     DEFAULT_SONY_PORT, HRIR_SOURCES, HelperState, HelperStatus, OutputMode, TrackingSource,
-    helper_path, hrir_source_offered, last_hrir_file, sony_port,
+    hrir_source_offered, last_hrir_file, sony_port,
 };
 use crate::ui::group::Group;
 use crate::ui::{theme, widgets};
@@ -982,30 +982,6 @@ impl StudioSpike {
             &mut invert,
         ) {
             cmd::control_head_tracking_invert(&self.host, i32::from(invert));
-        }
-
-        // Rarely needed: the engine finds the helper by itself. Last, so it
-        // moves nothing when it comes and goes with the source.
-        if source.uses_helper() {
-            let path = helper_path(doc).to_owned();
-            let edited = widgets::label_row_help(
-                ui,
-                t("binaural.trackHelperPathLabel"),
-                "help.binaural.trackHelperPath",
-                |ui| {
-                    self.tracker_helper_edit.show(
-                        ui,
-                        "tracker-helper-path",
-                        &path,
-                        t("binaural.trackHelperPathHint"),
-                        170.0,
-                        true,
-                    )
-                },
-            );
-            if let Some(path) = edited {
-                cmd::control_head_tracking_helper_path(&self.host, path);
-            }
         }
 
         // The live pose, as the tracker reports it.
