@@ -36,6 +36,7 @@ pub mod diffuse_field;
 pub mod head_pose;
 pub mod hrir;
 pub mod itd;
+pub mod itd_delay;
 pub mod measured;
 pub mod prtf;
 pub mod reflections;
@@ -49,7 +50,7 @@ pub use brir_stage::{BrirStage, BrirStatus, BrirSummary};
 pub use head_pose::HeadPose;
 pub use tracking::{CalibrationStep, HeadTracking, HeadTrackingFormat};
 
-use crate::delay_line::DelayLine;
+use itd_delay::ItdDelay;
 
 /// Gain of a direct (non-spatialized) bus into each ear: constant power, the
 /// binaural stage's standing policy for the LFE (issue #156). Shared by the
@@ -284,8 +285,22 @@ const EAR_RUN: usize = 128;
 
 /// Per-input-channel binaural DSP state, lazily created on first use.
 struct ChannelDsp {
-    delay_l: DelayLine,
-    delay_r: DelayLine,
+    delay_l: ItdDelay,
+    delay_r: ItdDelay,
+    /// The direct (non-spatialized) feed's own delay of
+    /// [`itd_delay::LOOKAHEAD`] samples, so it stays aligned with the
+    /// spatialized channels, which the ITD lines delay that much.
+    direct_ring: [f32; itd_delay::LOOKAHEAD],
+    direct_pos: usize,
+    /// Samples still in `direct_ring` that the output has not had yet: the
+    /// whole ring after a direct block. When the channel leaves direct
+    /// routing they are played out on schedule by the spatialized path,
+    /// so the ring holds nothing to replay if it comes back.
+    direct_pending: usize,
+    /// The spatialized path has run on this state since it last entered
+    /// direct routing: its ITD, convolver and reflection histories may hold
+    /// a tail, which the direct path does not advance.
+    spatial_live: bool,
     conv_l: EarConvolver,
     conv_r: EarConvolver,
     /// Early-reflection bank. Allocated with the state (the ring is the big
@@ -321,8 +336,12 @@ impl ChannelDsp {
     fn new(sample_rate: u32) -> Self {
         let max_delay = (ITD_MAX_S * sample_rate as f32).ceil() as usize;
         Self {
-            delay_l: DelayLine::new(max_delay),
-            delay_r: DelayLine::new(max_delay),
+            delay_l: ItdDelay::new(max_delay),
+            delay_r: ItdDelay::new(max_delay),
+            direct_ring: [0.0; itd_delay::LOOKAHEAD],
+            direct_pos: 0,
+            direct_pending: 0,
+            spatial_live: false,
             conv_l: EarConvolver::new(),
             conv_r: EarConvolver::new(),
             refl: ReflectionBank::new(sample_rate),
@@ -338,6 +357,16 @@ impl ChannelDsp {
     /// windows, reflection ring, air filter), keeping its kernels: nothing
     /// is left to drain.
     fn clear_history(&mut self) {
+        self.direct_ring = [0.0; itd_delay::LOOKAHEAD];
+        self.direct_pos = 0;
+        self.direct_pending = 0;
+        self.clear_spatial_history();
+    }
+
+    /// Zero the spatialized path's histories (ITD lines, convolver windows,
+    /// reflection ring, air filter) in place, keeping its kernels.
+    fn clear_spatial_history(&mut self) {
+        self.spatial_live = false;
         self.delay_l.clear();
         self.delay_r.clear();
         self.conv_l.clear_history();
@@ -1025,20 +1054,43 @@ impl BinauralRenderer {
             // The extra source is never "direct": it is an object by definition,
             // and placing it is the entire point.
             if !in_extra_slot && chan_direct.get(c).copied().unwrap_or(false) {
-                if let Some(Some(dsp)) = self.channels.get_mut(c) {
-                    // Nothing of the spatialized state is drained on this
-                    // path; a channel switching back to it starts its
-                    // histories over.
-                    dsp.flush = 0;
-                    dsp.refl_live = false;
+                // Delayed by the ITD lines' lookahead, like every spatialized
+                // channel, so a bed's LFE lands with the rest of it (and the
+                // output latency the renderer reports holds for it too).
+                // Preallocated up to PREALLOC_CHANNELS, like the path below.
+                let rate = self.sample_rate;
+                let dsp = self.channels[c].get_or_insert_with(|| ChannelDsp::new(rate));
+                // Nothing of the spatialized state is drained on this path:
+                // entering it drops that path's tail, once, so a channel
+                // switching back starts its histories over instead of
+                // replaying what they held. Only the lookahead ring has to
+                // empty once the feed stops — including what an earlier
+                // direct block left in it that the spatialized path has not
+                // played out yet: the drain counter restarts from that, not
+                // from zero, or a muted channel would skip the rest and
+                // replay it on unmute.
+                if dsp.spatial_live {
+                    dsp.clear_spatial_history();
+                    dsp.flush = dsp.direct_pending as u32;
                 }
+                dsp.flush = if silent {
+                    dsp.flush.saturating_sub(span as u32)
+                } else {
+                    itd_delay::LOOKAHEAD as u32
+                };
                 for s in 0..span {
                     let g = gain.start + gain.step * s as f32;
                     let v = src_pcm[s * src_stride + src_offset] * g * DIRECT_EAR_GAIN;
+                    let delayed = std::mem::replace(&mut dsp.direct_ring[dsp.direct_pos], v);
+                    dsp.direct_pos += 1;
+                    if dsp.direct_pos == itd_delay::LOOKAHEAD {
+                        dsp.direct_pos = 0;
+                    }
                     let o = s * 2;
-                    out[o] += v;
-                    out[o + 1] += v;
+                    out[o] += delayed;
+                    out[o + 1] += delayed;
                 }
+                dsp.direct_pending = itd_delay::LOOKAHEAD;
                 continue;
             }
             let pos = match extra_here {
@@ -1102,6 +1154,23 @@ impl BinauralRenderer {
                 // first use (an allocation on this thread, once per slot).
                 self.channels[c].get_or_insert_with(|| ChannelDsp::new(rate))
             };
+            // The channel was routed direct until now: what its lookahead
+            // ring still holds comes out at the times it was due, oldest
+            // first, and leaves the ring silent.
+            dsp.spatial_live = true;
+            if dsp.direct_pending > 0 {
+                let n = dsp.direct_pending.min(span);
+                for s in 0..n {
+                    let v = std::mem::take(&mut dsp.direct_ring[dsp.direct_pos]);
+                    dsp.direct_pos += 1;
+                    if dsp.direct_pos == itd_delay::LOOKAHEAD {
+                        dsp.direct_pos = 0;
+                    }
+                    out[s * 2] += v;
+                    out[s * 2 + 1] += v;
+                }
+                dsp.direct_pending -= n;
+            }
             if dsp.last_dir != Some(dir) {
                 dsp.last_dir = Some(dir);
                 self.hrir.set.at_key(dir.1, &mut self.hrir_scratch);
@@ -1192,13 +1261,17 @@ impl BinauralRenderer {
                     .max(MIN_DISTANCE_M);
                 let images = reflections::first_order_images(src_m, room_m);
                 let c_sound = itd::SPEED_OF_SOUND;
+                let itd_lookahead_s = itd_delay::LOOKAHEAD as f32 / self.sample_rate as f32;
                 for (i, img) in images.iter().enumerate() {
                     let d_img = (img[0] * img[0] + img[1] * img[1] + img[2] * img[2])
                         .sqrt()
                         .max(MIN_DISTANCE_M);
                     // Relative to the direct path so the direct sound keeps
                     // zero added latency (A/V sync unchanged).
-                    let rel_delay_s = (d_img - d_src).max(0.0) / c_sound;
+                    // Plus the direct path's interpolator lookahead (see
+                    // `itd_delay`), so the reflections keep their place
+                    // behind the direct sound.
+                    let rel_delay_s = (d_img - d_src).max(0.0) / c_sound + itd_lookahead_s;
                     // Head-relative direction → broadband ILD pan (no HRIR
                     // conv per reflection: one tap + one multiply per ear)
                     // and the image's own ITD, added to each ear's tap delay:
@@ -1844,6 +1917,159 @@ mod tests {
         );
     }
 
+    /// The direct feed (the LFE) is delayed by the ITD lines' lookahead like
+    /// every spatialized channel: a bed's LFE impulse and the same impulse
+    /// straight ahead (zero ITD) start on the same sample, the one the
+    /// reported latency names — also when the frame is shorter than the
+    /// lookahead. Before, the direct feed came out that many samples early.
+    #[test]
+    fn the_direct_feed_lands_with_the_spatialized_channels() {
+        let n = 64;
+        let latency = itd_delay::LOOKAHEAD;
+        // Channel 0 straight ahead, channel 1 direct; an impulse on both.
+        let mut input = vec![0.0f32; n * 2];
+        input[0] = 1.0;
+        input[1] = 1.0;
+        let pos = [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        let direct = [false, true];
+        let render = |gains: [f32; 2], block: usize| -> Vec<f32> {
+            let gains = gains.map(ChannelGain::flat);
+            let mut r = BinauralRenderer::new(48_000);
+            let mut out = vec![0.0f32; n * 2];
+            for start in (0..n).step_by(block) {
+                let len = block.min(n - start);
+                r.render_frame(
+                    &input[start * 2..(start + len) * 2],
+                    2,
+                    len,
+                    &dry_params(),
+                    &pos,
+                    &gains,
+                    &direct,
+                    None,
+                    &mut out[start * 2..(start + len) * 2],
+                );
+            }
+            out
+        };
+        let onset = |out: &[f32]| out.iter().position(|v| v.abs() > 1e-6).map(|i| i / 2);
+        for block in [n, 3] {
+            let spatial = render([1.0, 0.0], block);
+            let lfe = render([0.0, 1.0], block);
+            assert_eq!(onset(&spatial), Some(latency), "spatial, block {block}");
+            assert_eq!(onset(&lfe), Some(latency), "direct, block {block}");
+            // The direct feed is the impulse itself, one sample, both ears.
+            let i = latency * 2;
+            assert_eq!(lfe[i], DIRECT_EAR_GAIN);
+            assert_eq!(lfe[i + 1], DIRECT_EAR_GAIN);
+            let rest: f32 = lfe.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
+            assert!(rest.abs() < 1e-6, "direct, block {block}: {rest}");
+        }
+    }
+
+    /// A channel that leaves direct routing plays out what its lookahead
+    /// ring holds on schedule, and does not replay it when it comes back:
+    /// direct with an impulse on the last sample, spatialized on silence,
+    /// direct on silence. Before, the ring froze while spatialized and the
+    /// impulse came out again in the third block. And back: the spatialized
+    /// tail is dropped when the channel goes direct, not replayed when it
+    /// returns.
+    #[test]
+    fn leaving_direct_routing_drains_the_lookahead() {
+        let n = 64;
+        let latency = itd_delay::LOOKAHEAD;
+        let mut r = BinauralRenderer::new(48_000);
+        let pos = [[0.0, 1.0, 0.0]];
+        let gains = [ChannelGain::flat(1.0)];
+        let mut block = |input: &[f32], direct: bool| -> Vec<f32> {
+            let mut out = vec![0.0f32; n * 2];
+            r.render_frame(
+                input,
+                1,
+                n,
+                &dry_params(),
+                &pos,
+                &gains,
+                &[direct],
+                None,
+                &mut out,
+            );
+            out
+        };
+        let mut impulse = vec![0.0f32; n];
+        impulse[n - 1] = 1.0;
+        let silence = vec![0.0f32; n];
+        let first = block(&impulse, true);
+        let second = block(&silence, false);
+        let third = block(&silence, true);
+        assert!(first.iter().all(|&v| v == 0.0), "first: {first:?}");
+        // Due `latency` samples after the last frame of the first block.
+        let at = (latency - 1) * 2;
+        assert_eq!(second[at], DIRECT_EAR_GAIN);
+        assert_eq!(second[at + 1], DIRECT_EAR_GAIN);
+        let rest: f32 = second.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
+        assert!(rest.abs() < 1e-6, "second: {rest}");
+        assert!(third.iter().all(|&v| v == 0.0), "replayed: {third:?}");
+
+        // The reverse: spatialized with an impulse on the last sample, direct
+        // on silence, spatialized on silence. The spatial tail is dropped at
+        // the switch, not frozen and replayed when the channel comes back.
+        let first = block(&impulse, false);
+        let second = block(&silence, true);
+        let third = block(&silence, false);
+        assert!(first.iter().all(|&v| v == 0.0), "first: {first:?}");
+        assert!(second.iter().all(|&v| v == 0.0), "second: {second:?}");
+        assert!(third.iter().all(|&v| v == 0.0), "replayed: {third:?}");
+    }
+
+    /// A muted channel that switches back to direct routing before its
+    /// lookahead ring has drained still plays the rest out on schedule:
+    /// direct with an impulse on the last sample, one muted spatialized
+    /// sample, then muted direct, then direct at unity on silence. Before,
+    /// entering direct routing reset the drain counter, the muted channel
+    /// was skipped with the impulse still in the ring, and it came out on
+    /// unmute — 64 samples late.
+    #[test]
+    fn switching_back_mid_drain_keeps_the_direct_schedule() {
+        let n = 64;
+        let latency = itd_delay::LOOKAHEAD;
+        for spatial_len in 1..latency {
+            let mut r = BinauralRenderer::new(48_000);
+            let pos = [[0.0, 1.0, 0.0]];
+            let mut out = Vec::new();
+            let mut block = |input: &[f32], direct: bool, gain: f32| {
+                let mut o = vec![0.0f32; input.len() * 2];
+                r.render_frame(
+                    input,
+                    1,
+                    input.len(),
+                    &dry_params(),
+                    &pos,
+                    &[ChannelGain::flat(gain)],
+                    &[direct],
+                    None,
+                    &mut o,
+                );
+                out.extend_from_slice(&o);
+            };
+            let mut impulse = vec![0.0f32; n];
+            impulse[n - 1] = 1.0;
+            block(&impulse, true, 1.0);
+            block(&vec![0.0; spatial_len], false, 0.0);
+            block(&[0.0], true, 0.0);
+            block(&vec![0.0; n], true, 0.0);
+            block(&vec![0.0; n], true, 1.0);
+            let at = (n - 1 + latency) * 2;
+            assert_eq!(out[at], DIRECT_EAR_GAIN, "after {spatial_len} spatial");
+            assert_eq!(out[at + 1], DIRECT_EAR_GAIN, "after {spatial_len} spatial");
+            let rest: f32 = out.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
+            assert!(
+                rest.abs() < 1e-6,
+                "after {spatial_len} spatial: replayed {rest}"
+            );
+        }
+    }
+
     /// A source outside the room must not get a reflection on top of its
     /// direct sound: the first samples of the render carry the direct HRIR
     /// only, exactly as for the same source with reflections off, and the
@@ -1950,10 +2176,13 @@ mod tests {
             .position(|(w, d)| (w[0] - d[0]).abs() > 1e-6 || (w[1] - d[1]).abs() > 1e-6)
             .expect("no reflections at all");
         // 0.7 m of extra path = 98 samples, minus the smoothing of the
-        // tap gain ramping up over the first block.
+        // tap gain ramping up over the first block, behind the direct
+        // sound's ITD interpolator lookahead.
+        let la = itd_delay::LOOKAHEAD;
         assert!(
-            (80..=100).contains(&first_diff),
-            "nearest reflection lands at sample {first_diff}, expected ≈ 98 (0.7 m)"
+            (80 + la..=100 + la).contains(&first_diff),
+            "nearest reflection lands at sample {first_diff}, expected ≈ {} (0.7 m)",
+            98 + la
         );
     }
 
@@ -2730,5 +2959,119 @@ mod tests {
         assert_eq!(render(EAR_RUN), one_at_a_time, "blocks of exactly one run");
         assert_eq!(render(EAR_RUN + 1), one_at_a_time, "a run and one sample");
         assert_eq!(render(40), one_at_a_time, "live-sized blocks");
+    }
+
+    /// Per-band energy (dB) of `h` in third-octave-ish bands centred on
+    /// `centres`, read off a zero-padded FFT.
+    fn band_db(h: &[f32], centres: &[f32]) -> Vec<f32> {
+        use realfft::RealFftPlanner;
+        let n = 4096;
+        let mut buf = vec![0.0f32; n];
+        buf[..h.len()].copy_from_slice(h);
+        let fft = RealFftPlanner::<f32>::new().plan_fft_forward(n);
+        let mut spec = fft.make_output_vec();
+        fft.process(&mut buf, &mut spec).unwrap();
+        let bin = 48_000.0 / n as f32;
+        centres
+            .iter()
+            .map(|&fc| {
+                let (lo, hi) = (fc / 2f32.powf(1.0 / 6.0), fc * 2f32.powf(1.0 / 6.0));
+                let e: f32 = spec
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| (lo..hi).contains(&(*k as f32 * bin)))
+                    .map(|(_, c)| c.norm_sqr())
+                    .sum();
+                10.0 * e.max(1e-30).log10()
+            })
+            .collect()
+    }
+
+    /// Issue #891: the shadowed ear must keep the treble of its HRIR. The
+    /// ITD is a fraction of a sample almost everywhere off the median plane,
+    /// and the delay line read that fraction by linear interpolation — a
+    /// low-pass on the far ear alone, −1 dB at 8 kHz and −3.5 to −4.6 dB
+    /// over 10–20 kHz, by an amount that followed the direction, for every
+    /// HRTF set. Per ear, the rendered response must match the kernel it
+    /// was convolved with, band by band, all round the listener (the
+    /// 7.1.4 directions and a full turn in 5° steps, off the lattice too).
+    #[test]
+    fn both_ears_keep_the_spectrum_of_their_hrir() {
+        let centres = [1_000.0f32, 2_000.0, 4_000.0, 8_000.0, 12_500.0, 16_000.0];
+        let mut dirs: Vec<(f32, f32)> = vec![
+            (0.0, 0.0),
+            (-30.0, 0.0),
+            (30.0, 0.0),
+            (-90.0, 0.0),
+            (90.0, 0.0),
+            (-135.0, 0.0),
+            (135.0, 0.0),
+            (-45.0, 45.0),
+            (45.0, 45.0),
+            (-135.0, 45.0),
+            (135.0, 45.0),
+        ];
+        dirs.extend((0..72).map(|k| (k as f32 * 5.0 + 2.5, 0.0)));
+        for source in [HrirSource::SafKemar, HrirSource::Synthetic] {
+            let mut r = BinauralRenderer::new(48_000);
+            r.set_synchronous_builds(true);
+            r.ensure_source(&source, itd::DEFAULT_HEAD_RADIUS_M, false);
+            let n = 512;
+            for &(az, el) in &dirs {
+                let (x, y, z) = omniphony_geometry::f32::from_spherical(az, el, 1.0);
+                let pos = [x as f64, y as f64, z as f64];
+                r.clear_history();
+                let silent = vec![0.0f32; n];
+                let mut sink = vec![0.0f32; n * 2];
+                r.render_frame(
+                    &silent,
+                    1,
+                    n,
+                    &dry_params(),
+                    &[pos],
+                    &[ChannelGain::flat(1.0)],
+                    &[],
+                    None,
+                    &mut sink,
+                );
+                let mut input = vec![0.0f32; n];
+                input[0] = 1.0;
+                let mut out = vec![0.0f32; n * 2];
+                r.render_frame(
+                    &input,
+                    1,
+                    n,
+                    &dry_params(),
+                    &[pos],
+                    &[ChannelGain::flat(1.0)],
+                    &[],
+                    None,
+                    &mut out,
+                );
+                let mut kernel = HrirPair {
+                    left: [0.0; HRIR_LEN],
+                    right: [0.0; HRIR_LEN],
+                };
+                let key = r.hrir.set.quantize_direction(
+                    az,
+                    el,
+                    crate::live_params::HrirUpdateLattice::default().subdiv(),
+                );
+                r.hrir.set.at_key(key, &mut kernel);
+                let len = r.hrir.set.len();
+                for (ear, k) in [(0usize, &kernel.left[..len]), (1, &kernel.right[..len])] {
+                    let rendered: Vec<f32> = (0..n).map(|s| out[2 * s + ear]).collect();
+                    let got = band_db(&rendered, &centres);
+                    let want = band_db(k, &centres);
+                    for ((fc, g), w) in centres.iter().zip(&got).zip(&want) {
+                        assert!(
+                            (g - w).abs() < 0.3,
+                            "{} at ({az}, {el}), ear {ear}, {fc} Hz: rendered {g:.2} dB, HRIR {w:.2} dB",
+                            source.as_str()
+                        );
+                    }
+                }
+            }
+        }
     }
 }
