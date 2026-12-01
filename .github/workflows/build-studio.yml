@@ -1,0 +1,40 @@
+name: Build Omniphony Studio CJK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install LLVM for ASIO support
+        run: |
+          choco install llvm -y --no-progress
+          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+
+      - name: Build Engine (omniphony-renderer)
+        working-directory: omniphony-renderer
+        run: cargo build --release
+
+      - name: Build Studio Release
+        working-directory: omniphony-studio-egui
+        run: cargo build --release
+
+      - name: Upload Compiled Suite
+        uses: actions/upload-artifact@v4
+        with:
+          name: omniphony-suite-cjk
+          if-no-files-found: error
+          path: |
+            omniphony-renderer/target/release/*.exe
+            omniphony-renderer/target/release/*.dll
+            omniphony-studio-egui/target/release/*.exe
+            !**/target/release/*.d
+            !**/target/release/*.pdb
