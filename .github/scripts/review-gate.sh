@@ -233,21 +233,27 @@ publish() { # <sha> <state> <description>
 # counts for the latest addition of the label (`labeled` events): within
 # label_skew seconds of it, never before. A grant whose record failed has
 # no record, and an older grant's record, even one written late, does not
-# stand in for it. Among records of that grant, the latest run wins.
+# stand in for it. Among records of that grant, the latest run wins. When
+# the label was added more than once within label_skew seconds of the
+# latest addition, a record cannot be told apart from an earlier grant's:
+# none counts (fail closed; add the label again later).
 label_skew=10
 label_sha() { # <kind> <label> <number>
-  local comments added cut
+  local comments added latest cut near
   comments="$(gh api "repos/$repo/issues/$3/comments" --paginate \
     --jq ".[] | select(.user.login == \"github-actions[bot]\") | .body | split(\"\\n\")[0]")" || return 1
   added="$(gh api "repos/$repo/issues/$3/events?per_page=100" --paginate \
     --jq ".[] | select(.event == \"labeled\" and .label.name == \"$2\") | .created_at")" || return 1
-  added="$(sort <<<"$added" | tail -n 1)"
-  [ -n "$added" ] || return 0
-  cut="$(date -u -d "$added - $label_skew seconds" +%Y-%m-%dT%H:%M:%SZ)"
+  latest="$(sort <<<"$added" | tail -n 1)"
+  [ -n "$latest" ] || return 0
+  # ISO 8601 UTC times compare as strings.
+  cut="$(date -u -d "$latest - $((2 * label_skew)) seconds" +%Y-%m-%dT%H:%M:%SZ)"
+  near="$(awk -v c="$cut" '$0 >= c' <<<"$added" | wc -l)"
+  [ "$near" -le 1 ] || return 0
+  cut="$(date -u -d "$latest - $label_skew seconds" +%Y-%m-%dT%H:%M:%SZ)"
   { grep -E "^<!-- review-gate $1 sha=[0-9a-f]{40} run=[0-9]+ at=[0-9TZ:-]+ -->$" <<<"$comments" || true; } \
     | sed -E 's/.*sha=([0-9a-f]{40}) run=([0-9]+) at=([0-9TZ:-]+).*/\2 \3 \1/' \
     | while read -r run at sha; do
-        # ISO 8601 UTC times compare as strings.
         [[ "$at" < "$cut" ]] || echo "$run $sha"
       done | sort -n | tail -n 1 | cut -d' ' -f2
 }
@@ -309,7 +315,9 @@ evaluate() { # <number> <head> <waived>
       # it found: the pull request waits for the re-review, which answers it.
       v_state=pending v_desc="The change moved since the review of ${commit:0:8}; waiting for a re-review"
     elif [ "$open" != 0 ]; then
-      v_state=failure v_desc="$open review finding(s) open, last review on ${commit:0:8}"
+      # The digest names which findings are open, so a change of thread
+      # with the same count still refreshes the status and its link.
+      v_state=failure v_desc="$open review finding(s) open, last review on ${commit:0:8} [$(jq -r '[.open[].id] | sort | map(tostring) | join(",")' <<<"$verdict" | sha256sum | cut -c1-8)]"
     elif [ "$(jq -r .verdict <<<"$verdict")" != clean ]; then
       v_state=failure v_desc="The review of ${commit:0:8} says blocking"
     elif [ "$commit" = "$head" ]; then

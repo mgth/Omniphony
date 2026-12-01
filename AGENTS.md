@@ -63,6 +63,8 @@ not follow it does not count, and the pull request waits.
 - A change that needs no review (CI configuration only, for instance) can
   carry the `review-waived` label, set by a maintainer. It covers the commit
   it was added on; after a push that changes the change, add it again.
+  A label (`review-waived` or `review-requested`) added twice within 20
+  seconds counts for neither addition; add it once more after that.
 - A pull request from a fork is not reviewed automatically: the automated
   reviewer builds and runs the code it reviews. A maintainer who has read
   the change adds the `review-requested` label. The review gate workflow
