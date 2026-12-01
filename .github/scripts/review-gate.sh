@@ -188,7 +188,7 @@ judge_reviews() {
            # Findings the queue could not place on a line (a binary-only
            # change) are listed in the body; their blockers have no thread
            # to settle, so they stay open until a new review.
-           body_blocking: ([ ($r.body // "")
+           body_blocking: ([ ($r.body // "") | gsub("\r"; "")
              | (split("\nFindings outside any commentable line:\n")[1] // "")
              | split("\n")[]
              | capture("^- `(?<path>.*):[^:`]*` \\[P(?<p>[0-3])\\]")
