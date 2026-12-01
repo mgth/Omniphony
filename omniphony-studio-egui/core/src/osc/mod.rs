@@ -371,8 +371,8 @@ pub fn spawn_listener(
 
 #[allow(clippy::too_many_arguments)]
 fn listener_loop(
-    socket: UdpSocket,
-    port: u16,
+    mut socket: UdpSocket,
+    mut port: u16,
     live: SharedLive,
     waker: Waker,
     stats: Arc<OscStats>,
@@ -569,6 +569,10 @@ fn listener_loop(
                     // Another renderer: its own stream, if it serves one.
                     link.close();
                     backoff.reset();
+                    // And its own reach: a renderer on another machine
+                    // cannot answer a socket bound to loopback.
+                    port = rebind_for_target(&mut socket, target, port, read_timeout);
+                    stats.listen_port.store(u64::from(port), Ordering::Relaxed);
                     register_with(&mut link, &backoff, &socket, target, port, metering);
                 }
                 Control::SetMetering { enabled } => {
@@ -708,6 +712,52 @@ fn listen_address(target: Option<SocketAddr>) -> std::net::IpAddr {
         Some(target) if target.ip().is_loopback() => std::net::Ipv4Addr::LOCALHOST.into(),
         _ => std::net::Ipv4Addr::UNSPECIFIED.into(),
     }
+}
+
+/// Move the listener to the address its new target calls for
+/// ([`listen_address`]), on the same port: opened for a renderer on this
+/// machine it is bound to loopback, where a renderer elsewhere can send it
+/// nothing, and back on a local renderer it must stop hearing the network.
+/// Returns the port it listens on, the one registered with the renderer.
+///
+/// The two addresses cannot hold one port together, so the old socket is
+/// closed before the new one is bound; a spare socket stands in between, and
+/// stays if neither address can be bound again, on a port of its own, which
+/// is then the one returned. What waited in the old socket is lost with it:
+/// it came from the renderer being left.
+fn rebind_for_target(
+    socket: &mut UdpSocket,
+    target: SocketAddr,
+    port: u16,
+    read_timeout: Duration,
+) -> u16 {
+    let wanted = listen_address(Some(target));
+    let current = match socket.local_addr() {
+        Ok(addr) if addr.ip() != wanted => addr.ip(),
+        _ => return port,
+    };
+    let spare = match UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)) {
+        Ok(spare) => spare,
+        Err(e) => {
+            log::warn!("[osc] could not move the listener to {wanted}: {e}");
+            return port;
+        }
+    };
+    drop(std::mem::replace(socket, spare));
+    match UdpSocket::bind((wanted, port)).or_else(|e| {
+        log::warn!("[osc] could not listen on {wanted}:{port} ({e}); staying on {current}");
+        UdpSocket::bind((current, port))
+    }) {
+        Ok(rebound) => *socket = rebound,
+        Err(e) => log::warn!("[osc] port {port} was lost ({e}); listening on another one"),
+    }
+    ensure_send_buffer(socket);
+    if let Err(e) = socket.set_read_timeout(Some(read_timeout)) {
+        log::debug!("[osc] set_read_timeout({read_timeout:?}): {e}");
+    }
+    let port = socket.local_addr().map_or(port, |addr| addr.port());
+    log::info!("[osc] listening on {wanted}:{port} for {target}");
+    port
 }
 
 fn accepts_sender(target: Option<SocketAddr>, sender: SocketAddr) -> bool {
@@ -1238,6 +1288,115 @@ mod connection_tests {
             let rebound = UdpSocket::bind(("0.0.0.0", port)).unwrap();
             drop(rebound);
         }
+    }
+
+    /// Local, then a renderer on another machine, then local again, in one
+    /// session: the socket follows, on the same port. Bound to loopback for
+    /// good, it never heard the remote renderer's telemetry.
+    #[test]
+    fn the_listener_follows_its_target_between_local_and_remote() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let local: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        let remote: SocketAddr = "192.0.2.7:9000".parse().unwrap();
+        let mut socket = UdpSocket::bind((listen_address(Some(local)), 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let bound = |socket: &UdpSocket| socket.local_addr().unwrap();
+
+        // Same kind of target: the socket is left alone.
+        assert_eq!(
+            rebind_for_target(&mut socket, local, port, READ_TIMEOUT),
+            port
+        );
+        assert_eq!(
+            bound(&socket),
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)
+        );
+
+        assert_eq!(
+            rebind_for_target(&mut socket, remote, port, READ_TIMEOUT),
+            port
+        );
+        assert_eq!(
+            bound(&socket),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)
+        );
+        assert_eq!(socket.read_timeout().unwrap(), Some(READ_TIMEOUT));
+
+        assert_eq!(
+            rebind_for_target(&mut socket, local, port, READ_TIMEOUT),
+            port
+        );
+        assert_eq!(
+            bound(&socket),
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)
+        );
+    }
+
+    /// The same through the running listener: a Reconnect to a remote target
+    /// opens the port to every interface, one back to a local renderer
+    /// closes it again and registers there. Seen from outside through
+    /// `127.0.0.2`, which a socket on `0.0.0.0` holds and one on `127.0.0.1`
+    /// does not.
+    #[cfg(not(target_os = "macos"))] // only 127.0.0.1 is configured there
+    #[test]
+    fn a_reconnect_reopens_the_socket_for_the_new_target() {
+        let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        renderer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let local = renderer.local_addr().unwrap();
+        let live = Arc::new(Mutex::new(Live::new(
+            crate::model::app_state::AppState::new(Vec::new()),
+        )));
+        let stats = OscStats::new();
+        let (port, tx, mut worker) = spawn_listener(
+            live,
+            Arc::new(|| {}),
+            stats.clone(),
+            ListenerConfig {
+                listen_port: 0,
+                register: Some(local),
+                metering: false,
+                playout_sync: true,
+            },
+        )
+        .unwrap();
+        let hears_the_network = || UdpSocket::bind(("127.0.0.2", port)).is_err();
+        let settles = |open: bool| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while hears_the_network() != open {
+                assert!(Instant::now() < deadline, "the listener never moved");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        assert!(!hears_the_network(), "a local renderer: loopback only");
+
+        tx.send(Control::Reconnect {
+            request: 1,
+            target: "192.0.2.7:9000".parse().unwrap(),
+        })
+        .unwrap();
+        settles(true);
+
+        // Drain what the first registration sent, then come back.
+        let mut buffer = [0; 2048];
+        renderer
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        while renderer.recv_from(&mut buffer).is_ok() {}
+        renderer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        tx.send(Control::Reconnect {
+            request: 2,
+            target: local,
+        })
+        .unwrap();
+        settles(false);
+        let (_, from) = renderer.recv_from(&mut buffer).expect("registered again");
+        assert_eq!(from.port(), port, "from the same port as before");
+        assert_eq!(stats.listen_port.load(Ordering::Relaxed), u64::from(port));
+        worker.shutdown();
     }
 
     #[test]
