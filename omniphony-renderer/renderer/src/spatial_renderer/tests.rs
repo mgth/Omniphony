@@ -1370,11 +1370,12 @@ fn render_binaural_object(
 }
 
 /// With the sphere reading on (#773), the direct path hears an object where
-/// the reading puts it: the room's front-left corner sounds exactly like an
-/// object the cube reading has at −30° on the front wall, and no longer like
+/// the reading puts it: the room's front-left corner sounds exactly like the
+/// speaker the cube reading has at −30° on the front wall, and no longer like
 /// the cube's own corner at −45°. The distance cues are part of "exactly":
-/// reflections and reverb are on, and the reading keeps the distance to the
-/// room's surface.
+/// reflections and reverb are on, and the corner is on the room's surface
+/// like the wall speaker. They used to measure the read point with the cube
+/// norm, which put the corner at 0.87 of the wall speaker's distance (#892).
 #[test]
 fn binaural_sphere_reading_hears_a_room_corner_where_its_speaker_stands() {
     let with_cues = |sphere: bool| {
@@ -1382,23 +1383,108 @@ fn binaural_sphere_reading_hears_a_room_corner_where_its_speaker_stands() {
             binaural.sphere_coordinates = sphere;
             binaural.reflections.enabled = true;
             binaural.reverb.enabled = true;
-            binaural.unit_scale_m = 4.0;
+            binaural.air_absorption = true;
+            binaural.unit_scale_m = 8.0;
         }
     };
     let corner = [-1.0, 1.0, 0.0];
     let read = omniphony_geometry::f64::sphere_reading(corner);
-    let (azimuth, elevation, _) = omniphony_geometry::f64::to_spherical(read[0], read[1], read[2]);
+    let (azimuth, elevation, radius) =
+        omniphony_geometry::f64::to_spherical(read[0], read[1], read[2]);
     assert!((azimuth + 30.0).abs() < 1e-9 && elevation.abs() < 1e-9);
+    assert!(
+        (radius - 1.0).abs() < 1e-9,
+        "the corner is heard at {radius}"
+    );
+    let wall_speaker = [-(30.0f64.to_radians().tan()), 1.0, 0.0];
 
     let sphere = render_binaural_object(corner, with_cues(true));
-    let cube_at_the_angle = render_binaural_object(read, with_cues(false));
+    let cube_wall_speaker = render_binaural_object(wall_speaker, with_cues(false));
+    let cube_at_the_read_point = render_binaural_object(read, with_cues(false));
     let cube = render_binaural_object(corner, with_cues(false));
     assert!(sphere.iter().any(|x| x.abs() > 1e-6), "silent render");
-    assert_eq!(
-        sphere, cube_at_the_angle,
-        "the reading is the cube reading of the position it returns"
+    let gap = sphere
+        .iter()
+        .zip(&cube_wall_speaker)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        gap < 1e-5,
+        "the corner is not heard as the wall speaker at -30 deg: max sample gap {gap}"
+    );
+    assert_ne!(
+        sphere, cube_at_the_read_point,
+        "the cues measured the read point with the cube norm"
     );
     assert_ne!(sphere, cube, "the option changed nothing");
+}
+
+/// The sphere reading's distance metric covers only what the reading
+/// returns: a bed routed straight to its speaker keeps the cube's distance
+/// cue, while an object in the same frame is heard on the sphere. With the
+/// metric switched for the whole frame, the left bed (at (-1, 1, 0) in the
+/// 7.1.4) moved from distance 1 to √2 by turning the reading on (#892).
+#[test]
+fn binaural_sphere_reading_keeps_a_direct_beds_distance() {
+    let pcm: Vec<f32> = (0..2 * 480)
+        .map(|i| ((i * 7919) % 211) as f32 / 211.0 - 0.5)
+        .collect();
+    let render = |sphere: bool, object: [f64; 3]| {
+        let mut r = renderer_for_layout(SpeakerLayout::preset("7.1.4").unwrap());
+        r.configure_channel_routing(&[ChannelRoute::Direct(bridge_api::RChannelLabel::L)]);
+        {
+            let mut live = r.control.live.write();
+            live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+            live.binaural.sphere_coordinates = sphere;
+            live.binaural.reflections.enabled = true;
+            live.binaural.reverb.enabled = true;
+            live.binaural.air_absorption = true;
+            live.binaural.unit_scale_m = 8.0;
+        }
+        let events = [
+            SpatialChannelEvent {
+                channel_idx: 0,
+                is_bed: true,
+                gain_db: Some(0.0),
+                ramp_length: Some(0),
+                size: None,
+                position: None,
+                sample_pos: Some(0),
+            },
+            SpatialChannelEvent {
+                channel_idx: 1,
+                is_bed: false,
+                gain_db: Some(0.0),
+                ramp_length: Some(0),
+                size: Some([0.0; 3]),
+                position: Some(object),
+                sample_pos: Some(0),
+            },
+        ];
+        let mut out = Vec::new();
+        for block in 0..6 {
+            let ev: &[SpatialChannelEvent] = if block == 0 { &events } else { &[] };
+            out.extend(
+                r.render_frame(&pcm, 2, ev, Vec::new(), false)
+                    .unwrap()
+                    .samples,
+            );
+        }
+        out
+    };
+    // The corner object is heard where the −30° front-wall speaker stands,
+    // and the bed where it always was: the whole frame matches the cube
+    // render with the object on that wall.
+    let wall_speaker = [-(30.0f64.to_radians().tan()), 1.0, 0.0];
+    let sphere = render(true, [-1.0, 1.0, 0.0]);
+    let cube = render(false, wall_speaker);
+    assert!(sphere.iter().any(|x| x.abs() > 1e-6), "silent render");
+    let gap = sphere
+        .iter()
+        .zip(&cube)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(gap < 1e-5, "max sample gap {gap}");
 }
 
 /// The sphere reading is the direct path's alone: the virtual room pans
@@ -1634,15 +1720,25 @@ fn binaural_lfe_bed_feeds_both_ears_equally_and_dry() {
         .samples;
 
     assert_eq!(out.len(), n * 2);
+    // Delayed by the HRTF stage's lookahead, like the spatialized channels
+    // it plays with — the latency `output_latency_samples` reports.
+    let at = r.output_latency_samples() * 2;
+    assert_eq!(at, crate::binaural::itd_delay::LOOKAHEAD * 2);
     let expected = 0.8 * std::f32::consts::FRAC_1_SQRT_2;
     assert!(
-        (out[0] - expected).abs() < 1e-6,
+        (out[at] - expected).abs() < 1e-6,
         "constant-power direct feed expected {expected}, got {}",
-        out[0]
+        out[at]
     );
-    assert_eq!(out[0], out[1], "both ears must carry the identical feed");
+    assert_eq!(
+        out[at],
+        out[at + 1],
+        "both ears must carry the identical feed"
+    );
     assert!(
-        out[2..].iter().all(|&x| x == 0.0),
+        out.iter()
+            .enumerate()
+            .all(|(i, &x)| i == at || i == at + 1 || x == 0.0),
         "direct feed must not ring (no HRIR/ITD tail)"
     );
 }

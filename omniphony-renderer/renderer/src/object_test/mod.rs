@@ -13,7 +13,7 @@ pub mod signal;
 
 pub use clip::ObjectTestClip;
 
-use crate::live_params::{ObjectTest, ObjectTestRotation};
+use crate::live_params::{ObjectTest, ObjectTestRotation, OrbitFrame};
 use signal::SignalGen;
 
 /// Cap on a single uninterrupted test, in seconds. Same reasoning as the
@@ -39,7 +39,8 @@ pub struct ObjectTestBlock<'a> {
     pub peak_dbfs: f32,
     pub rms_dbfs: f32,
     /// Where the source is for this block: the placed position with the orbit
-    /// applied and the room clamp enforced.
+    /// applied in the output's frame ([`OrbitFrame`]): inside the room for
+    /// the speakers, as drawn on the direct headphone path.
     pub position: [f32; 3],
 }
 
@@ -124,10 +125,28 @@ impl ObjectTestSource {
     ///
     /// `clip` is what [`crate::live_params::ObjectTestSignal::Clip`] plays and
     /// is ignored by every other signal.
+    ///
+    /// The orbit is drawn in room coordinates and kept inside the room
+    /// ([`OrbitFrame::Room`]), what the speakers pan; the direct headphone
+    /// path asks [`Self::next_block_in`] for its own frame.
     pub fn next_block<'a>(
         &'a mut self,
         test: Option<ObjectTest>,
         rotation: ObjectTestRotation,
+        clip: Option<&ObjectTestClip>,
+        sample_rate: u32,
+        frames: usize,
+    ) -> Option<ObjectTestBlock<'a>> {
+        self.next_block_in(test, rotation, OrbitFrame::Room, clip, sample_rate, frames)
+    }
+
+    /// [`Self::next_block`] with the orbit drawn in `frame`
+    /// ([`ObjectTestRotation::position_in`]).
+    pub fn next_block_in<'a>(
+        &'a mut self,
+        test: Option<ObjectTest>,
+        rotation: ObjectTestRotation,
+        frame: OrbitFrame,
         clip: Option<&ObjectTestClip>,
         sample_rate: u32,
         frames: usize,
@@ -222,9 +241,10 @@ impl ObjectTestSource {
             // drifted on while nothing was moving.
             0.0
         };
-        let position = rotation.position_at(
+        let position = rotation.position_in(
             test.position,
             (self.rotation_phase + delta_turns * 0.5) as f32,
+            frame,
         );
         // Wrapped every block: an unwrapped f64 accumulating for hours would
         // start losing angular resolution to its own magnitude.
@@ -806,5 +826,142 @@ mod tests {
             .is_none(),
             "the test outlived its {MAX_SECONDS} s cap"
         );
+    }
+
+    /// Track an injected horizontal orbit block by block through the frame the
+    /// direct headphone path hears it in (#892): `(min, max)` of the heard
+    /// radius round the heard centre, and the largest bearing step. Every
+    /// step must turn the same way.
+    fn track_heard_orbit(radius: f32, base: [f32; 3], frame: OrbitFrame) -> (f32, f32, f32) {
+        let rot = ObjectTestRotation {
+            axis: crate::live_params::RotationAxis::Z,
+            radius,
+            period_s: 2.0,
+        };
+        let heard = |p: [f32; 3]| match frame {
+            OrbitFrame::Sphere => omniphony_geometry::f32::sphere_reading(p),
+            OrbitFrame::Room | OrbitFrame::Cube => p,
+        };
+        let centre = heard(base);
+        let mut src = ObjectTestSource::default();
+        let (mut lo, mut hi, mut step) = (f32::INFINITY, 0.0f32, 0.0f32);
+        let mut last: Option<f32> = None;
+        let mut turning = 0.0f32;
+        // Two turns of 256-sample blocks at 48 kHz.
+        for _ in 0..(2 * 2 * 48_000 / 256) {
+            let p = src
+                .next_block_in(Some(test_at(base, 0.5)), rot, frame, None, 48_000, 256)
+                .expect("running")
+                .position;
+            let h = heard(p);
+            let d = [h[0] - centre[0], h[1] - centre[1], h[2] - centre[2]];
+            let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            lo = lo.min(r);
+            hi = hi.max(r);
+            let bearing = d[0].atan2(d[1]);
+            if let Some(previous) = last {
+                let delta = (bearing - previous + std::f32::consts::PI)
+                    .rem_euclid(std::f32::consts::TAU)
+                    - std::f32::consts::PI;
+                if turning == 0.0 {
+                    turning = delta.signum();
+                }
+                assert!(
+                    delta * turning > 0.0,
+                    "the bearing turned back by {delta} rad at {p:?} ({frame:?}, r = {radius})"
+                );
+                step = step.max(delta.abs());
+            }
+            last = Some(bearing);
+        }
+        (lo, hi, step)
+    }
+
+    /// Sphere reading on: an orbit is heard as the circle asked for, at its
+    /// radius all the way round. It used to be drawn in room coordinates and
+    /// read through the sphere mapping, which counts the diagonals as inside
+    /// the room: a radius-1 orbit was heard between 0.82 and 1.13 (#892).
+    #[test]
+    fn a_sphere_orbit_is_heard_as_a_circle() {
+        for (radius, base) in [
+            (1.0, [0.0, 0.0, 0.0]),
+            (1.3, [0.0, 0.0, 0.0]),
+            (0.5, [0.0, 0.0, 0.3]),
+            (0.4, [0.3, 0.2, 0.0]),
+        ] {
+            let (lo, hi, step) = track_heard_orbit(radius, base, OrbitFrame::Sphere);
+            assert!(
+                (lo - radius).abs() < 1e-4 && (hi - radius).abs() < 1e-4,
+                "radius {radius} round {base:?} heard between {lo} and {hi}"
+            );
+            // 375 blocks a turn: an even sweep steps ~0.017 rad.
+            assert!(step < 0.03, "a bearing step of {step} rad");
+        }
+    }
+
+    /// Sphere reading on: the distance cues hear a listener-centred orbit at
+    /// its radius all the way round, as the Studio draws it. The heard point
+    /// was right, but the cues measured it with the cube norm, so a unit
+    /// orbit's reverb and absorption saw 0.71 at a 45° bearing (#892).
+    #[test]
+    fn a_sphere_orbit_reaches_the_distance_cues_at_its_radius() {
+        use crate::binaural::CueDistance;
+        for radius in [1.0f32, 1.3, 0.6] {
+            let rot = ObjectTestRotation {
+                axis: crate::live_params::RotationAxis::Z,
+                radius,
+                period_s: 2.0,
+            };
+            let mut src = ObjectTestSource::default();
+            let (mut lo, mut hi, mut cube_lo) = (f32::INFINITY, 0.0f32, f32::INFINITY);
+            for _ in 0..(2 * 48_000 / 256) {
+                let p = src
+                    .next_block_in(
+                        Some(test_at([0.0; 3], 0.5)),
+                        rot,
+                        OrbitFrame::Sphere,
+                        None,
+                        48_000,
+                        256,
+                    )
+                    .expect("running")
+                    .position;
+                let heard = omniphony_geometry::f32::sphere_reading(p).map(f64::from);
+                let d = CueDistance::Sphere.of(heard);
+                lo = lo.min(d);
+                hi = hi.max(d);
+                cube_lo = cube_lo.min(CueDistance::Cube.of(heard));
+            }
+            assert!(
+                (lo - radius).abs() < 1e-4 && (hi - radius).abs() < 1e-4,
+                "radius {radius}: cue distance between {lo} and {hi}"
+            );
+            assert!(
+                cube_lo < 0.75 * radius,
+                "the cube norm would have measured it at {cube_lo}"
+            );
+        }
+    }
+
+    /// Sphere reading off, on the direct path: a radius past the room stays a
+    /// circle. The room clamp made a radius-1.3 orbit a rounded square on the
+    /// walls, between 1.0 and 1.3 from the centre (#892).
+    #[test]
+    fn a_direct_cube_orbit_past_the_walls_stays_a_circle() {
+        let (lo, hi, step) = track_heard_orbit(1.3, [0.0; 3], OrbitFrame::Cube);
+        assert!(
+            (lo - 1.3).abs() < 1e-4 && (hi - 1.3).abs() < 1e-4,
+            "{lo}..{hi}"
+        );
+        assert!(step < 0.03, "a bearing step of {step} rad");
+    }
+
+    /// The speakers keep the orbit inside the room, as they always did: the
+    /// same radius-1.3 orbit runs along the walls.
+    #[test]
+    fn a_room_orbit_past_the_walls_follows_them() {
+        let (lo, hi, _) = track_heard_orbit(1.3, [0.0; 3], OrbitFrame::Room);
+        assert!((lo - 1.0).abs() < 1e-4, "{lo}");
+        assert!(hi > 1.29 && hi <= 1.0f32.hypot(1.0) + 1e-4, "{hi}");
     }
 }
