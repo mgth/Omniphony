@@ -201,9 +201,11 @@ judge_reviews() {
     | ($marked | last | .at // "") as $last_at
     | { reviewed: ($marked | length > 0),
         verdict: ($marked | last | .verdict),
-        # A settling decision posted after the last review: with no blocking
-        # finding left open, it accounts for the blocking verdict of that review.
-        settled_since: any($decisions[]; .fixed and .at > $last_at),
+        # A settling decision on a blocking finding, posted with or after the
+        # last review: with no blocking finding left open, it accounts for the
+        # blocking verdict of that review. Decisions in other threads do not.
+        settled_since: ([ $findings[] | select(.blocking) | .id ] as $blockers
+          | any($decisions[]; .fixed and .at >= $last_at and (.thread as $t | $blockers | index($t)))),
         scope: ($marked | last | .scope),
         commit: ($marked | last | .sha),
         findings: ($findings | map(.node_id)),

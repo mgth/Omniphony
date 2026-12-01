@@ -72,6 +72,8 @@ not follow it does not count, and the pull request waits.
      realtime path) are follow-ups: the review queue opens an issue for
      each, and the gate resolves their threads. A P2 on the realtime path
      still blocks there.
+   - When a maintainer's decision settles the last blocker of a delta
+     review, the final full review is still due before the gate passes.
    - After **three blocking reviews in a row**, the review queue stops
      re-reviewing that pull request and asks the maintainer to decide:
      accept the remaining risk (rule 6), split the pull request, or waive it.
