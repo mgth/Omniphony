@@ -700,6 +700,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "futures",
+ "libc",
  "rosc",
  "serde",
  "serde_json",
@@ -708,6 +709,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys",
 ]
 
 [[package]]

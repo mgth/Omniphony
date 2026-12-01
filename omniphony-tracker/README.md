@@ -25,7 +25,8 @@ no config or control setting for its path. To run a build of your own, set
 `ORENDER_TRACKER_HELPER` to its full path in the environment of the process
 that runs the engine (`orender`, or the player), e.g.
 `ORENDER_TRACKER_HELPER=$PWD/target/release/omniphony-tracker orender …`.
-A Windows service ignores it.
+A Windows service ignores it, and starts only the helper installed next to
+its own executable under Program Files.
 
 On Linux the `nx` feature (on by default) needs the D-Bus development files
 (`libdbus-1-dev` + `pkg-config` on Debian/Ubuntu, `dbus` on Arch).

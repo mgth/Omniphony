@@ -76,8 +76,10 @@ impl Shutdown {
                         }
                     }
                 }
-                debug!("stdin closed — shutting down");
+                // Arm the deadline first: a log line can block on a full
+                // stderr pipe.
                 me.request();
+                debug!("stdin closed — shutting down");
             });
         if let Err(e) = spawned {
             warn!("cannot watch stdin: {e}");
@@ -87,16 +89,39 @@ impl Shutdown {
 
 /// Exit the process after `grace` unless `main` returns first. A requested
 /// shutdown is a success, so the code is 0 either way.
+///
+/// The deadline writes nothing and calls no exit handler: a log line, or
+/// `std::process::exit`'s flush of stdout, can block on a full pipe and
+/// keep the device or port held — the very thing the deadline is for.
 fn arm_exit_timer(grace: Duration) {
     let spawned = std::thread::Builder::new()
         .name("shutdown-deadline".into())
         .spawn(move || {
             std::thread::sleep(grace);
-            warn!("shutdown did not complete within {grace:?} — exiting now");
-            std::process::exit(0);
+            exit_now();
         });
     if let Err(e) = spawned {
         // Without the timer we can still exit through the normal path.
         warn!("cannot arm the shutdown deadline: {e}");
+    }
+}
+
+/// Terminate the process at once with code 0: no destructors, no exit
+/// handlers, no stdio flush.
+fn exit_now() -> ! {
+    #[cfg(unix)]
+    // SAFETY: `_exit` only ends the process; it touches no Rust state.
+    unsafe {
+        libc::_exit(0)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: terminating the current process with a pseudo-handle.
+        unsafe {
+            TerminateProcess(GetCurrentProcess(), 0);
+        }
+        // TerminateProcess on the current process does not return.
+        std::process::abort()
     }
 }
