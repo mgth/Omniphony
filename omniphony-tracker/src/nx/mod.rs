@@ -74,7 +74,7 @@ async fn pause(d: Duration, shutdown: &Shutdown) {
 async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdown) -> Result<()> {
     // One adapter (one D-Bus session) reused for every reconnect: creating a new
     // Manager per attempt leaks a socket each time until the process hits EMFILE.
-    let adapter = ble::first_adapter().await?;
+    let mut adapter = ble::first_adapter().await?;
 
     while !shutdown.requested() {
         out.set_state(State::Scanning, None);
@@ -98,6 +98,14 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
             Err(e) => {
                 warn!("scan failed: {e} — retrying");
                 out.set_state(State::Scanning, Some(e.to_string()));
+                // The adapter may be gone (unplugged, hci0 replaced by
+                // hci1): then take the first one there is now. None at all
+                // is fatal; the engine restarts the helper with a backoff
+                // (a new Manager per retry would leak a D-Bus socket each).
+                if let Err(gone) = btleplug::api::Central::adapter_info(&adapter).await {
+                    warn!("the Bluetooth adapter is gone ({gone}): looking for another");
+                    adapter = ble::first_adapter().await?;
+                }
                 pause(RETRY_DELAY, shutdown).await;
                 continue;
             }

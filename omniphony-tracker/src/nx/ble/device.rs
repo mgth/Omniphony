@@ -334,12 +334,19 @@ pub async fn start_on(
 /// for reply` after BlueZ's D-Bus timeout); both are pure log noise. The first
 /// connect also covers the normal fast path. We re-arm occasionally in case
 /// BlueZ drops the pending connection, and remind the user periodically.
+///
+/// A connect error that waiting cannot cure ([`is_definitive`]: pairing
+/// rejected, permission denied, the device or adapter gone) is returned, so
+/// the caller reports it instead of showing a sleeping tracker.
 pub async fn wait_for_connection(target: &Peripheral) -> Result<(), NxError> {
     const POLL: Duration = Duration::from_secs(2);
     const REARM_EVERY: Duration = Duration::from_secs(60);
     const HINT_EVERY: Duration = Duration::from_secs(120);
 
     if let Err(e) = target.connect().await {
+        if is_definitive(&e) {
+            return Err(e.into());
+        }
         debug!(%e, "connect pending — waiting for the tracker to wake");
     }
     let mut last_rearm = Instant::now();
@@ -354,6 +361,9 @@ pub async fn wait_for_connection(target: &Peripheral) -> Result<(), NxError> {
             // Re-arm in case the pending connect was dropped; "In Progress" (one
             // is still pending) is expected and harmless here.
             if let Err(e) = target.connect().await {
+                if is_definitive(&e) {
+                    return Err(e.into());
+                }
                 debug!(%e, "re-arm connect");
             }
             last_rearm = Instant::now();
@@ -361,6 +371,35 @@ pub async fn wait_for_connection(target: &Peripheral) -> Result<(), NxError> {
         if now.duration_since(last_hint) >= HINT_EVERY {
             info!(address = %device_address(&target), "waiting for the tracker — short-press its button to wake it");
             last_hint = now;
+        }
+    }
+}
+
+/// BlueZ / D-Bus error names of a connect that waiting will not cure.
+const DEFINITIVE_CONNECT_ERRORS: [&str; 8] = [
+    "org.bluez.Error.AuthenticationRejected",
+    "org.bluez.Error.AuthenticationFailed",
+    "org.bluez.Error.AuthenticationCanceled",
+    "org.bluez.Error.NotPermitted",
+    "org.bluez.Error.NotSupported",
+    "org.bluez.Error.DoesNotExist",
+    "org.freedesktop.DBus.Error.UnknownObject",
+    "org.freedesktop.DBus.Error.AccessDenied",
+];
+
+/// Whether a connect error is a definitive failure rather than a pending
+/// connection to a tracker that is asleep (`In Progress`, a D-Bus reply
+/// timeout, "not connected" — all cured by waiting).
+pub fn is_definitive(error: &btleplug::Error) -> bool {
+    use btleplug::Error as E;
+    match error {
+        E::PermissionDenied | E::DeviceNotFound | E::NotSupported(_) => true,
+        E::TimedOut(_) | E::NotConnected => false,
+        other => {
+            let text = other.to_string();
+            DEFINITIVE_CONNECT_ERRORS
+                .iter()
+                .any(|name| text.contains(name))
         }
     }
 }
@@ -434,5 +473,40 @@ mod tests {
             "invalid (255% reported)"
         );
         assert_eq!(BatteryStatus::Unreadable.to_string(), "unreadable");
+    }
+}
+
+#[cfg(test)]
+mod definitive_tests {
+    use super::is_definitive;
+    use btleplug::Error as E;
+    use std::time::Duration;
+
+    fn other(text: &str) -> E {
+        E::Other(text.to_string().into())
+    }
+
+    #[test]
+    fn rejected_pairing_and_gone_devices_are_definitive() {
+        assert!(is_definitive(&E::PermissionDenied));
+        assert!(is_definitive(&E::DeviceNotFound));
+        assert!(is_definitive(&other(
+            "org.bluez.Error.AuthenticationRejected: Authentication Rejected"
+        )));
+        assert!(is_definitive(&other(
+            "org.freedesktop.DBus.Error.UnknownObject: Method \"Connect\" doesn't exist"
+        )));
+    }
+
+    #[test]
+    fn a_pending_connection_is_not() {
+        assert!(!is_definitive(&E::TimedOut(Duration::from_secs(25))));
+        assert!(!is_definitive(&E::NotConnected));
+        assert!(!is_definitive(&other(
+            "org.bluez.Error.InProgress: In Progress"
+        )));
+        assert!(!is_definitive(&other(
+            "org.freedesktop.DBus.Error.NoReply: Did not receive a reply"
+        )));
     }
 }
