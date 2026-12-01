@@ -223,20 +223,28 @@ publish() { # <sha> <state> <description>
 # "review-request" for `review-requested` (a maintainer's go-ahead to review
 # a fork's head on their machine, read by the local review queue).
 #
-# The commit the record of the latest label event of <kind> names (empty
-# when there is none). Only the workflow's own comments count, and records
-# are ordered by the run of the `labeled` event that wrote them (run ids
-# follow event order, and a re-run keeps its id), not by when they were
-# posted.
-label_sha() { # <kind> <number>
-  local bodies
-  bodies="$(gh api "repos/$repo/issues/$2/comments" --paginate \
-    --jq ".[] | select(.user.login == \"github-actions[bot]\") | .body")" || return 1
-  { grep -oE "^<!-- review-gate $1 sha=[0-9a-f]{40} run=[0-9]+ -->" <<<"$bodies" || true; } \
-    | sed -E 's/.*sha=([0-9a-f]{40}) run=([0-9]+).*/\2 \1/' | sort -n | tail -n 1 | cut -d' ' -f2
+# The commit the record of the current grant of <label> names (empty when
+# there is none). Only the workflow's own comments count. Records are
+# ordered by the run of the `labeled` event that wrote them (run ids follow
+# event order, and a re-run keeps its id), not by when they were posted, and
+# the latest one only counts when it was written after the latest addition
+# of the label: a grant whose record failed has no record, and an older
+# grant's record does not stand in for it.
+label_sha() { # <kind> <label> <number>
+  local comments added
+  comments="$(gh api "repos/$repo/issues/$3/comments" --paginate \
+    --jq ".[] | select(.user.login == \"github-actions[bot]\") | [.created_at, (.body | split(\"\\n\")[0])] | @tsv")" || return 1
+  added="$(gh api "repos/$repo/issues/$3/events?per_page=100" --paginate \
+    --jq ".[] | select(.event == \"labeled\" and .label.name == \"$2\") | .created_at")" || return 1
+  added="$(sort <<<"$added" | tail -n 1)"
+  { grep -E $'\t'"<!-- review-gate $1 sha=[0-9a-f]{40} run=[0-9]+ -->$" <<<"$comments" || true; } \
+    | sed -E 's/^([^\t]*)\t.*sha=([0-9a-f]{40}) run=([0-9]+).*/\3 \1 \2/' | sort -n | tail -n 1 \
+    | { read -r _ at sha || exit 0
+        # ISO 8601 UTC times compare as strings.
+        if [ -z "$added" ] || [[ ! "$at" < "$added" ]]; then echo "$sha"; fi; }
 }
 
-waiver_sha() { label_sha waiver "$1"; }
+waiver_sha() { label_sha waiver "$waiver" "$1"; }
 
 # Records the commit a label was added on, with the run of that label event.
 # Fails when the comment could not be posted: the label then does not count.
@@ -326,7 +334,7 @@ open_heads() {
 # Publishes the status of one commit: the worst verdict of the open pull
 # requests into main whose head it is.
 publish_sha() { # <sha>
-  local sha="$1" prs n head waived worst=success desc="" passed=()
+  local sha="$1" prs n head waived worst=success desc="" lines="" passed=()
   if ! prs="$(open_heads)"; then
     log "::error::could not list the open pull requests"
     publish "$sha" error "Could not list the open pull requests; run the gate again" \
@@ -339,9 +347,13 @@ publish_sha() { # <sha>
     if [ "$(rank "$v_state")" -gt "$(rank "$worst")" ]; then
       worst="$v_state"
     fi
-    desc="${desc:+$desc; }#$n: $v_desc"
+    lines+="$(rank "$v_state")"$'\t'"$n"$'\t'"#$n: $v_desc"$'\n'
     [ "$v_state" != success ] || passed+=("$n" "$v_findings")
   done <<<"$prs"
+  # Worst verdicts first (then by number): the description is cut at 140
+  # characters, so the pull requests that decide the state come first, and
+  # a change of blocker changes the description, hence the status.
+  desc="$(sed '/^$/d' <<<"$lines" | sort -t$'\t' -k1,1nr -k2,2n | cut -f3 | awk 'NR > 1 { printf "; " } { printf "%s", $0 }')"
   if [ -z "$desc" ]; then
     log "${sha:0:8} is not the head of an open pull request into $base; nothing to publish"
     return 0
