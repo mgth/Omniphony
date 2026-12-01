@@ -140,7 +140,7 @@ pub async fn scan(duration: Duration) -> Result<Vec<ScannedDevice>, NxError> {
     let adapter = first_adapter().await?;
     adapter.start_scan(ScanFilter::default()).await?;
     tokio::time::sleep(duration).await;
-    let _ = adapter.stop_scan().await;
+    stop_scan(&adapter).await;
 
     let mut out = Vec::new();
     for p in adapter.peripherals().await? {
@@ -198,27 +198,42 @@ pub async fn connect_raw_on(
 
 /// Scan until the tracker matching `opts` is seen (or the scan window elapses),
 /// then stop scanning and return its handle (NOT connected).
+///
+/// Discovery is stopped on every return path once it has started, errors
+/// included: BlueZ rejects a second discovery request from a client that
+/// already owns one, so a retry on the same adapter after a failed
+/// enumeration would otherwise stay stuck on "busy".
 pub async fn scan_for_match(
     adapter: &Adapter,
     opts: &ConnectOptions,
 ) -> Result<Peripheral, NxError> {
     adapter.start_scan(ScanFilter::default()).await?;
-    let deadline = Instant::now() + Duration::from_secs(opts.scan_secs.max(1));
-    let target = loop {
-        if let Some(p) = find_match(adapter, opts).await? {
-            break p;
+    let result = async {
+        let deadline = Instant::now() + Duration::from_secs(opts.scan_secs.max(1));
+        loop {
+            if let Some(p) = find_match(adapter, opts).await? {
+                return Ok(p);
+            }
+            if Instant::now() >= deadline {
+                return Err(match &opts.address {
+                    Some(a) => NxError::NotFoundAddress(a.clone()),
+                    None => NxError::NotFound(opts.name_contains.clone()),
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
-        if Instant::now() >= deadline {
-            let _ = adapter.stop_scan().await;
-            return Err(match &opts.address {
-                Some(a) => NxError::NotFoundAddress(a.clone()),
-                None => NxError::NotFound(opts.name_contains.clone()),
-            });
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    };
-    let _ = adapter.stop_scan().await;
-    Ok(target)
+    }
+    .await;
+    stop_scan(adapter).await;
+    result
+}
+
+/// Stop discovery, logging (not propagating) a failure: callers stop on every
+/// path, including error paths whose own error is the one worth reporting.
+pub async fn stop_scan(adapter: &Adapter) {
+    if let Err(e) = adapter.stop_scan().await {
+        debug!(%e, "stop_scan failed");
+    }
 }
 
 /// Write type a characteristic supports (`WithResponse` when it advertises

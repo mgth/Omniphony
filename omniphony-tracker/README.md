@@ -19,8 +19,10 @@ cargo build --release --no-default-features  # sony only: no btleplug, tokio or 
 ```
 
 The engine looks for the helper only where it is installed: next to the
-running executable, next to the engine library, in the per-user engine
-directory, then on `PATH` (see `omniphony-renderer/BINAURAL.md`). There is
+running executable, next to the engine library (the directory it was
+loaded from, so a standalone `liborender` archive loaded by its absolute
+path finds the helper beside it, then the directory of `$ORENDER_LIBRARY`),
+in the per-user engine directory, then on `PATH` (see `omniphony-renderer/BINAURAL.md`). There is
 no config or control setting for its path. To run a build of your own, set
 `ORENDER_TRACKER_HELPER` to its full path in the environment of the process
 that runs the engine (`orender`, or the player), e.g.
