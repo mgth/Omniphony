@@ -11,13 +11,14 @@ not follow it does not count, and the pull request waits.
    exactly this, and nothing else (an HTML comment, invisible on GitHub):
 
    ```
-   <!-- review-gate v1 sha=<full 40-character head SHA> verdict=<clean|blocking> -->
+   <!-- review-gate v1 sha=<full 40-character head SHA> verdict=<clean|blocking> scope=<full|delta> -->
    ```
 
-   `sha` is the commit you reviewed. `blocking` means at least one P0-P2
-   finding is open after this review, yours or an earlier one. Then, in
-   prose: what you checked, how (tests run, with counts), and the limits of
-   the review (what was not run or not covered).
+   `sha` is the commit you reviewed, `scope` what you reviewed (rule 4).
+   `blocking` means at least one blocking finding (rule 2) is open after
+   this review, yours or an earlier one. Then, in prose: what you checked,
+   how (tests run, with counts), and the limits of the review (what was not
+   run or not covered).
 
 2. **Each new finding is one top-level inline comment** on the line it is
    about, submitted with the review. First line, in column one:
@@ -28,7 +29,18 @@ not follow it does not count, and the pull request waits.
    - **P1**: wrong behaviour on a reachable path; a realtime-path regression
      (allocation, lock or unbounded work per sample or per frame).
    - **P2**: an edge-case bug, or changed behaviour without a test.
-   - **P3**: style, documentation, naming. Never blocking.
+   - **P3**: style, documentation, naming.
+
+   **Blocking**: P0 and P1 always; P2 only on the realtime render and output
+   path (the files `.github/scripts/listened-check.sh` calls HOT, outside its
+   COLD exclusions); P3 never. Non-blocking findings are follow-ups: they
+   stay visible, become issues after the final review (rule 4), and do not
+   hold the merge.
+
+   **Severity bar**: a scenario that needs two or more independent failures,
+   races or unusual maintainer actions to happen together is at most P2,
+   unless it is a security issue. Report what a user or the maintainer can
+   reach, not every interleaving of events.
 
 3. **On a re-review** (the head moved), answer every finding still open, in
    its own thread, starting the reply, in column one, with exactly one of
@@ -44,20 +56,50 @@ not follow it does not count, and the pull request waits.
    reopens a finding. Then post the new review with its marker for the new
    head.
 
-4. If the head differs from your last reviewed commit only by merges of
+4. **Rounds.** The first review of a pull request, and the last one, cover
+   the whole change (`scope=full`); the rounds in between cover the delta
+   (`scope=delta`).
+   - A **delta review** reads `git diff <last reviewed sha>..HEAD` and the
+     code it touches, answers the open findings, and reports new findings
+     only in that delta or regressions it causes. A defect it notices
+     elsewhere that the pull request did not introduce is a P3 follow-up,
+     unless it is P0. At most five new findings per review: the most
+     severe.
+   - Once a delta review leaves nothing blocking, the **final review**
+     covers the whole change again (`scope=full`). The gate only passes on a
+     full review. Its P2 and P3 findings are follow-ups: the review queue
+     opens an issue for each, and the gate resolves their threads.
+   - After **three blocking reviews in a row**, the review queue stops
+     re-reviewing that pull request and asks the maintainer to decide:
+     accept the remaining risk (rule 6), split the pull request, or waive it.
+
+5. If the head differs from your last reviewed commit only by merges of
    `main`, post nothing: the gate carries the review forward when the head's
    tree is exactly the conflict-free merge of the reviewed commit with that
    `main`.
 
-5. Never resolve threads (the gate resolves its findings' threads once it
+6. **Maintainer decisions.** A maintainer may settle a finding by replying,
+   in its thread and in column one, `Accepted risk by maintainer:` and the
+   reason. It counts like `Accepted risk on`. Lasting risks belong under
+   "Accepted risks" below.
+
+7. Never resolve threads (the gate resolves its findings' threads once it
    passes), never merge, never push. Write in English.
 
 ### For pull request authors
 
 - Answer a finding in its thread with `Fixed in <sha>: ...` (or explain why
-  not). Never start a reply with `Verified fixed on`, `Still open on` or
-  `Accepted risk on`, or put a `<!-- review-gate` line in a review: those
-  are the reviewer's, and the gate counts them.
+  not). Never start a reply with `Verified fixed on`, `Still open on`,
+  `Accepted risk on` or `Accepted risk by maintainer:`, or put a
+  `<!-- review-gate` line in a review: those are the reviewer's or the
+  maintainer's, and the gate counts them.
+- Fix what a finding reports, not more: a finding that would need a new
+  mechanism (a new label, record, mode or workflow) is answered with
+  `Deferred: needs its own pull request` and raised with the maintainer,
+  not built into the pull request under review.
+- Before pushing a fix, look for the same class of bug elsewhere in the
+  change, and run the gate on the pull request's real reviews
+  (`PR=<n> DRY_RUN=1 .github/scripts/review-gate.sh`).
 - A risk is accepted only by a maintainer, by adding it to "Accepted risks"
   in a reviewed change; an author never adds one to settle their own finding.
 - A change that needs no review (CI configuration only, for instance) can
