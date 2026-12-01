@@ -11,6 +11,8 @@
 //!
 //! - [`protocol`]: the helper's stdout lines (`P x y z w`, `S {json}`).
 //! - [`resolve`]: where the helper executable is looked for.
+//! - [`protection`]: whether a service may trust the helper installed next
+//!   to it (its permissions).
 //! - [`supervisor`]: spawning, reading, restarting and reaping the helper.
 //!
 //! The OSC source (`render.binaural.head_tracking.source: osc`, the default)
@@ -44,6 +46,7 @@
 //! two sources never fight over the head — also between an option change
 //! and the next rendered frame, which stops the helper.
 
+pub mod protection;
 pub mod protocol;
 pub mod resolve;
 pub mod supervisor;

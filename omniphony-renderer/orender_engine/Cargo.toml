@@ -45,6 +45,14 @@ realfft.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+# The service-mode helper check reads file permissions (owner and DACL).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+] }
+
 [features]
 # Personalised HRTF loading (SOFA files) in the binaural stage.
 sofa = ["renderer/sofa"]

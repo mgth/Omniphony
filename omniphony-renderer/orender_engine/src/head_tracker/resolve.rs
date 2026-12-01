@@ -29,15 +29,19 @@
 //! with more privileges than the users who can reach its loopback control
 //! port or edit its shared configuration, so it must not start an
 //! executable they choose. Only step 2 is then tried — the service binary's
-//! own directory, under the administrator-protected installation folder —
+//! own directory, the installation folder —
 //! and `$ORENDER_TRACKER_HELPER`, `$ORENDER_LIBRARY`, the per-user engine
 //! directory and `PATH` are ignored; an `$ORENDER_TRACKER_HELPER` that is
-//! set is reported as ignored. That directory must lie under a Program
-//! Files folder (`%ProgramFiles%`, `%ProgramFiles(x86)%`,
-//! `%ProgramW6432%`): a service registered from anywhere else (a custom or
-//! per-user folder, which ordinary users may be able to write to) starts
-//! no helper at all, and says so in its status. The switch is read here,
-//! at every start.
+//! set is reported as ignored. Where that directory is proves nothing, so
+//! before the helper found there is accepted its permissions are read
+//! ([`super::protection`]): the helper file, its folder and every folder
+//! above it must be owned by, and only modifiable by, the machine's
+//! administrators (SYSTEM, Administrators, TrustedInstaller). An install
+//! that ordinary users can add files to, replace or rename, or whose
+//! permissions cannot be read, starts no helper at all, and the status
+//! names the file or folder and why. The helper is then launched by the
+//! canonical path that was checked. The switch is read here, at every
+//! start.
 //!
 //! The file found is launched by its absolute path: a relative candidate
 //! (a relative `$ORENDER_TRACKER_HELPER`, a relative `PATH` entry) names the
@@ -148,13 +152,18 @@ pub fn resolve_in(
     env: &dyn Fn(&str) -> Option<OsString>,
     restricted: bool,
 ) -> Result<Resolved, String> {
-    if restricted
-        && !exe_dir
-            .as_deref()
-            .is_some_and(|dir| in_protected_dir(dir, env))
-    {
-        return Err(unprotected_message(exe_dir.as_deref()));
-    }
+    resolve_checked(exe_dir, env, restricted, &super::protection::check_install)
+}
+
+/// [`resolve_in`] with the service-mode check passed in: `protected` takes
+/// the helper found and returns the path to launch (the canonical one it
+/// checked), or why the service may not trust it.
+pub fn resolve_checked(
+    exe_dir: Option<PathBuf>,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    restricted: bool,
+    protected: &dyn Fn(&Path) -> Result<PathBuf, String>,
+) -> Result<Resolved, String> {
     let candidates = candidates(exe_dir, env, restricted);
     let overridden = override_path(env);
     let ignored = restricted.then_some(overridden.as_deref()).flatten();
@@ -163,6 +172,13 @@ pub fn resolve_in(
     // its failure to start says why.
     let searching = !restricted && overridden.is_none();
     match first_file(&candidates, searching) {
+        Some(path) if restricted => match protected(&path) {
+            Ok(path) => Ok(Resolved {
+                path,
+                note: ignored.map(ignored_message),
+            }),
+            Err(reason) => Err(unprotected_message(&reason, ignored)),
+        },
         Some(path) => Ok(Resolved {
             // The exact file checked: `Command` would search `PATH` for a
             // bare relative name instead of taking the one found here.
@@ -213,30 +229,16 @@ fn may_execute(path: &Path) -> bool {
     }
 }
 
-/// The administrator-protected installation roots a service's helper may
-/// come from: the Program Files folders, as the environment names them.
-const PROTECTED_ROOTS: [&str; 3] = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"];
-
-/// Whether `dir` lies under one of the [`PROTECTED_ROOTS`] (compared
-/// without regard to case, as Windows paths are).
-fn in_protected_dir(dir: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> bool {
-    let fold = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
-    let dir = fold(dir);
-    PROTECTED_ROOTS
-        .iter()
-        .filter_map(|key| env(key).filter(|v| !v.is_empty()))
-        .any(|root| dir.starts_with(fold(Path::new(&root))))
-}
-
-fn unprotected_message(exe_dir: Option<&Path>) -> String {
-    let dir = exe_dir.map_or_else(
-        || "an unknown folder".into(),
-        |d| format!("'{}'", d.display()),
+fn unprotected_message(reason: &str, ignored: Option<&Path>) -> String {
+    let mut message = format!(
+        "head tracking hardware is not available to this service: a service only \
+         starts a tracker helper that only administrators can modify, and {reason}"
     );
-    format!(
-        "head tracking hardware is not available to a service run from {dir}: \
-         a service only starts the tracker helper installed under Program Files"
-    )
+    if let Some(path) = ignored {
+        message.push_str("; ");
+        message.push_str(&ignored_message(path));
+    }
+    message
 }
 
 fn ignored_message(path: &Path) -> String {
@@ -379,15 +381,16 @@ mod tests {
         assert!(candidates(None, &env, true).is_empty());
     }
 
-    /// A service run from outside Program Files starts no helper, even one
-    /// installed next to it.
+    /// The installed helper is trusted only once the service-mode check
+    /// accepts it, and launched by the path that check returns; a refusal
+    /// is the status, naming why. Outside service mode nothing is checked.
     #[test]
-    fn service_mode_needs_a_protected_install_dir() {
+    fn service_mode_launches_only_a_helper_the_check_accepts() {
         let dir = std::env::current_exe()
             .unwrap()
             .parent()
             .unwrap()
-            .join("orender-tracker-resolve-service-unprotected");
+            .join("orender-tracker-resolve-service-checked");
         std::fs::create_dir_all(&dir).unwrap();
         let installed = dir.join(helper_file_name());
         std::fs::write(&installed, b"").unwrap();
@@ -396,19 +399,44 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let elsewhere = env_of(&[("ProgramFiles", OsString::from("/program-files"))]);
-        let refused = resolve_in(Some(dir.clone()), &elsewhere, true).unwrap_err();
-        assert!(refused.contains("Program Files"), "{refused}");
-        assert!(resolve_in(Some(dir.clone()), &env_of(&[]), true).is_err());
-        assert!(resolve_in(None, &elsewhere, true).is_err());
-        // Case does not matter; outside service mode nothing is required.
-        let upper = OsString::from(dir.parent().unwrap().to_string_lossy().to_uppercase());
-        assert!(resolve_in(Some(dir.clone()), &env_of(&[("ProgramW6432", upper)]), true).is_ok());
-        assert!(resolve_in(Some(dir.clone()), &elsewhere, false).is_ok());
+        let env = env_of(&[]);
+        let checked = std::cell::RefCell::new(Vec::new());
+        let refuse = |path: &Path| {
+            checked.borrow_mut().push(path.to_path_buf());
+            Err(format!(
+                "'{}' lets Users (S-1-5-32-545) add files",
+                path.display()
+            ))
+        };
+        let refused = resolve_checked(Some(dir.clone()), &env, true, &refuse).unwrap_err();
+        assert!(
+            refused.contains("only administrators can modify")
+                && refused.contains("Users (S-1-5-32-545) add files"),
+            "{refused}"
+        );
+        assert_eq!(*checked.borrow(), vec![installed.clone()]);
+
+        // Accepted: the path the check returns is the one launched.
+        let launched = PathBuf::from("/checked/canonical/omniphony-tracker");
+        let accept = |_: &Path| Ok(launched.clone());
+        let found = resolve_checked(Some(dir.clone()), &env, true, &accept).unwrap();
+        assert_eq!(found.path, launched);
+
+        // Outside service mode the check is never consulted.
+        checked.borrow_mut().clear();
+        let found = resolve_checked(Some(dir.clone()), &env, false, &refuse).unwrap();
+        assert_eq!(found.path, installed);
+        assert!(checked.borrow().is_empty());
+
+        // No helper installed: not found, and nothing to check.
         std::fs::remove_dir_all(&dir).unwrap();
+        let missing = resolve_checked(Some(dir), &env, true, &refuse).unwrap_err();
+        assert!(missing.contains("not found"), "{missing}");
+        assert!(checked.borrow().is_empty());
+        assert!(resolve_checked(None, &env, true, &refuse).is_err());
     }
 
-    /// The ignored override is said, found or not.
+    /// The ignored override is said, found or not, accepted or refused.
     #[test]
     fn service_mode_reports_an_ignored_override() {
         let dir = std::env::current_exe()
@@ -419,12 +447,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let installed = dir.join(helper_file_name());
         std::fs::write(&installed, b"").unwrap();
-        let root = dir.parent().unwrap().as_os_str().to_owned();
-        let env = env_of(&[
-            (HELPER_ENV, OsString::from("/elsewhere/tracker")),
-            ("ProgramFiles", root.clone()),
-        ]);
-        let found = resolve_in(Some(dir.clone()), &env, true).unwrap();
+        let env = env_of(&[(HELPER_ENV, OsString::from("/elsewhere/tracker"))]);
+        let accept = |path: &Path| Ok(path.to_path_buf());
+        let found = resolve_checked(Some(dir.clone()), &env, true, &accept).unwrap();
         assert_eq!(found.path, installed);
         assert!(
             found
@@ -434,14 +459,34 @@ mod tests {
             "{found:?}"
         );
         assert_eq!(
-            resolve_in(Some(dir.clone()), &env_of(&[("ProgramFiles", root)]), true)
+            resolve_checked(Some(dir.clone()), &env_of(&[]), true, &accept)
                 .unwrap()
                 .note,
             None
         );
+        let refuse = |_: &Path| Err("'x' is owned by S-1-5-21-1".to_string());
+        let refused = resolve_checked(Some(dir.clone()), &env, true, &refuse).unwrap_err();
+        assert!(
+            refused.contains("owned by") && refused.contains("/elsewhere/tracker"),
+            "{refused}"
+        );
+        // The platform check: off Windows it accepts the canonical path; on
+        // Windows it reads the build folder's permissions, which only an
+        // elevated run creates administrator-owned.
+        let platform = resolve_in(Some(dir.clone()), &env_of(&[]), true);
+        #[cfg(not(windows))]
+        assert_eq!(platform.unwrap().path, installed.canonicalize().unwrap());
+        #[cfg(windows)]
+        match platform {
+            Ok(found) => assert_eq!(found.path, installed.canonicalize().unwrap()),
+            Err(refused) => assert!(
+                refused.contains("only administrators can modify"),
+                "{refused}"
+            ),
+        }
         std::fs::remove_dir_all(&dir).unwrap();
 
-        let missing = resolve_in(Some(dir), &env, true).unwrap_err();
+        let missing = resolve_checked(Some(dir), &env, true, &accept).unwrap_err();
         assert!(
             missing.contains("service") && missing.contains("/elsewhere/tracker"),
             "{missing}"
