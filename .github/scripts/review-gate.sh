@@ -21,7 +21,10 @@
 #   - a finding is settled by a later trusted reply in its thread starting
 #     with "Verified fixed on"; "Still open on" or no reply keeps it open.
 #
-# The gate passes when:
+# `pending` means the review is to be written: no marked review yet, or the
+# change moved since the last one (a re-review is due, whatever it found).
+# `failure` means the review covers the head and still blocks. The gate
+# passes when:
 #
 #   1. the pull request carries the `review-waived` label (set by hand when
 #      no review is wanted, such as a CI-only change); or
@@ -216,16 +219,18 @@ check() { # <number>
     state=success desc="Review waived by the $waiver label"
   elif [ "$(jq -r .reviewed <<<"$verdict")" != true ]; then
     state=pending desc="Waiting for a review that follows the AGENTS.md contract"
+  elif [ "$commit" != "$head" ] && ! same_change "$commit" "$head"; then
+    # A new push (a fix, most often) makes the last review stale, whatever it
+    # found: the pull request waits for the re-review, which answers it.
+    state=pending desc="The change moved since the review of ${commit:0:8}; waiting for a re-review"
   elif [ "$open" != 0 ]; then
     state=failure desc="$open review finding(s) open, last review on ${commit:0:8}"
   elif [ "$(jq -r .verdict <<<"$verdict")" != clean ]; then
     state=failure desc="The review of ${commit:0:8} says blocking"
   elif [ "$commit" = "$head" ]; then
     state=success desc="Reviewed at the head, no finding open"
-  elif same_change "$commit" "$head"; then
-    state=success desc="Reviewed at ${commit:0:8}; the head only merges $base"
   else
-    state=pending desc="The change moved since the review of ${commit:0:8}; waiting for a re-review"
+    state=success desc="Reviewed at ${commit:0:8}; the head only merges $base"
   fi
 
   log "#$n ${head:0:8}: $state: $desc"
