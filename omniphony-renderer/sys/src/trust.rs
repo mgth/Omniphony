@@ -46,7 +46,11 @@ pub fn untrusted_library_reason(path: &Path) -> io::Result<Option<String>> {
             return Ok(Some("writable by every user".into()));
         }
         if let Some(gid) = shared_group_write(&meta) {
-            return Ok(Some(format!("writable by the members of group {gid}")));
+            return Ok(Some(format!(
+                "writable by group {gid}, which is not known to be its owner's alone \
+                 (chmod g-w {})",
+                canonical.display()
+            )));
         }
         if let Some(dir) = canonical.parent() {
             let dir_meta = std::fs::metadata(dir)?;
@@ -60,8 +64,9 @@ pub fn untrusted_library_reason(path: &Path) -> io::Result<Option<String>> {
                 }
                 if let Some(gid) = shared_group_write(&dir_meta) {
                     return Ok(Some(format!(
-                        "in {}, a folder the members of group {gid} may write",
-                        dir.display()
+                        "in {dir}, a folder group {gid} may write, which is not known to be \
+                         its owner's alone (chmod g-w {dir})",
+                        dir = dir.display()
                     )));
                 }
             }
@@ -103,7 +108,14 @@ pub fn shared_group_write(meta: &std::fs::Metadata) -> Option<u32> {
         let (Some(user), Some((group, members))) = (user_name(uid), group_entry(gid)) else {
             return false;
         };
-        // Unreadable: nothing shows the group private.
+        // Every account must be in `/etc/passwd` for it to show who has the
+        // group as primary: with a directory behind (LDAP, sssd, NIS) it
+        // does not, and nothing then shows the group private.
+        let nsswitch = std::fs::read_to_string("/etc/nsswitch.conf").ok();
+        if !accounts_are_all_local(nsswitch.as_deref()) {
+            return false;
+        }
+        // Unreadable: nothing shows the group private either.
         let Ok(passwd) = std::fs::read_to_string("/etc/passwd") else {
             return false;
         };
@@ -123,8 +135,8 @@ pub fn shared_group_write(meta: &std::fs::Metadata) -> Option<u32> {
 ///   primary group, which the group's entry does not show.
 ///
 /// Accounts that only a network directory knows (LDAP, sssd) are not in
-/// `/etc/passwd`; the name rule is what stands against a group shared that
-/// way.
+/// `/etc/passwd`: this answer only stands where [`accounts_are_all_local`]
+/// does.
 #[cfg(unix)]
 fn group_is_private(user: &str, gid: u32, group: &str, members: &[String], passwd: &str) -> bool {
     if group != user || members.iter().any(|member| member != user) {
@@ -137,6 +149,43 @@ fn group_is_private(user: &str, gid: u32, group: &str, members: &[String], passw
         let primary = fields.nth(2).and_then(|g| g.trim().parse::<u32>().ok());
         primary == Some(gid) && name != user && !name.starts_with('#') && !name.is_empty()
     })
+}
+
+/// Whether every account of this machine is listed in `/etc/passwd`, from
+/// the text of `/etc/nsswitch.conf` (`None` when there is no such file):
+/// its `passwd` line names nothing but local sources. `sss`, `ldap`, `nis`,
+/// `winbind`, `compat` or anything unknown is a directory whose accounts
+/// that file does not show, and the answer is then no. So is it when the
+/// line is missing, and without the file anywhere but on Linux (where the C
+/// library then reads the local files only): macOS keeps its accounts in a
+/// directory service of its own.
+///
+/// `systemd` is local too: its accounts (homed, dynamic users) each come
+/// with a group of their own.
+#[cfg(unix)]
+fn accounts_are_all_local(nsswitch: Option<&str>) -> bool {
+    let Some(text) = nsswitch else {
+        return cfg!(target_os = "linux");
+    };
+    let sources = text.lines().find_map(|line| {
+        let line = line.split('#').next().unwrap_or("").trim();
+        line.strip_prefix("passwd:")
+    });
+    let Some(sources) = sources else {
+        return false;
+    };
+    let mut any = false;
+    for source in sources.split_whitespace() {
+        // `[NOTFOUND=return]` and the like are actions, not sources.
+        if source.starts_with('[') || source.ends_with(']') {
+            continue;
+        }
+        if !matches!(source, "files" | "systemd" | "mymachines" | "myhostname") {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 /// The login name of `uid`, through the system's own lookup.
@@ -312,6 +361,33 @@ mod tests {
         ));
     }
 
+    /// With a directory behind the accounts, `/etc/passwd` does not show who
+    /// shares a primary group: nothing is taken for private then.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_of_accounts_means_no_group_is_known_private() {
+        for local in [
+            "passwd: files systemd\ngroup: files sss\n",
+            "# comment\npasswd:     files\n",
+            "passwd: files [NOTFOUND=return] systemd # trailing\n",
+            "passwd: files mymachines systemd\n",
+        ] {
+            assert!(accounts_are_all_local(Some(local)), "{local}");
+        }
+        for directory in [
+            "passwd: files sss systemd\n",
+            "passwd: files ldap\n",
+            "passwd: compat\n",
+            "passwd: files winbind\n",
+            "passwd:\n",
+            "group: files\n",
+            "",
+        ] {
+            assert!(!accounts_are_all_local(Some(directory)), "{directory:?}");
+        }
+        assert_eq!(accounts_are_all_local(None), cfg!(target_os = "linux"));
+    }
+
     /// Group write access counts as another account's, unless the group is
     /// shown to be root's or the owner's alone.
     #[cfg(unix)]
@@ -339,8 +415,10 @@ mod tests {
                 user_name(me)
                     .zip(group_entry(my_group))
                     .is_some_and(|(user, (group, members))| {
+                        let nsswitch = std::fs::read_to_string("/etc/nsswitch.conf").ok();
                         let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-                        group_is_private(&user, my_group, &group, &members, &passwd)
+                        accounts_are_all_local(nsswitch.as_deref())
+                            && group_is_private(&user, my_group, &group, &members, &passwd)
                     });
             assert_eq!(shared_group_write(&meta).is_none(), private);
         }

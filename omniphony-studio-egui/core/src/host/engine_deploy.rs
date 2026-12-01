@@ -97,6 +97,17 @@ fn deploy_one(src: &Path, dest: &Path) -> std::io::Result<()> {
     }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
+        // The engine loads its bridges from this folder, and refuses one in
+        // a folder a group or every user may write (a umask of 002 makes it
+        // so): it is Studio's own folder, kept to its owner.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(parent)?.permissions().mode();
+            if mode & 0o022 != 0 {
+                fs::set_permissions(parent, fs::Permissions::from_mode(mode & !0o022))?;
+            }
+        }
     }
     // Temp file + rename: atomic on the same filesystem, so a consumer either
     // sees the old library or the new one, never a torn write.
