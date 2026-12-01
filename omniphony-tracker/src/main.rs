@@ -151,7 +151,7 @@ fn diagnostics(command: cli::Command) -> Result<()> {
                 use btleplug::api::Peripheral as _;
                 let p = ble::connect_raw(&args.connect_options()).await?;
                 let battery = ble::read_battery(&p).await;
-                println!("{} battery: {battery}", p.address());
+                println!("{} battery: {battery}", ble::device_address(&p));
                 let _ = p.disconnect().await;
             }
             cli::Command::Gatt(args) => gatt::dump(&args.connect_options()).await?,

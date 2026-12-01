@@ -44,11 +44,12 @@ build() {
     cargo build --release -p omniphony-renderer -p orender_ffi
 
     # The head-tracker helper: a workspace of its own, default features
-    # (the Bluetooth source included). Not in the v0.7.0 tarball: bump
-    # pkgver to the first release that has omniphony-tracker/ before building
-    # this template.
-    cd "$srcdir/$_src/omniphony-tracker"
-    cargo build --release --locked
+    # (the Bluetooth source included). Releases before it shipped (v0.7.0)
+    # have no omniphony-tracker/, so it is built only when present.
+    if [ -f "$srcdir/$_src/omniphony-tracker/Cargo.toml" ]; then
+        cd "$srcdir/$_src/omniphony-tracker"
+        cargo build --release --locked
+    fi
 }
 
 package() {
@@ -58,9 +59,11 @@ package() {
     install -Dm755 target/release/orender "$pkgdir/usr/bin/orender"
 
     # The head-tracker helper, next to orender and on PATH for the player's
-    # engine.
-    install -Dm755 "$srcdir/$_src/omniphony-tracker/target/release/omniphony-tracker" \
-        "$pkgdir/usr/bin/omniphony-tracker"
+    # engine (when the source has it, see build()).
+    if [ -f "$srcdir/$_src/omniphony-tracker/Cargo.toml" ]; then
+        install -Dm755 "$srcdir/$_src/omniphony-tracker/target/release/omniphony-tracker" \
+            "$pkgdir/usr/bin/omniphony-tracker"
+    fi
 
     # Versioned shared object + SemVer symlinks. The release cdylib already
     # carries DT_SONAME = liborender.so.0 (see orender_ffi/build.rs).

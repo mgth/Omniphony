@@ -864,6 +864,7 @@ jobs:
           cargo test --locked --no-fail-fast --no-default-features
           cargo test --locked --no-fail-fast
 
+  lint:
     # Static gates that need no test run: action pinning, cargo-deny and the
     # clippy ratchet for the renderer workspace.
     #

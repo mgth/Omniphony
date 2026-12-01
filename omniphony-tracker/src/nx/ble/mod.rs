@@ -9,7 +9,7 @@ mod stream;
 
 pub use device::{
     BatteryStatus, ConnectOptions, LOW_BATTERY_PCT, ScannedDevice, Tracker, connect_raw,
-    disconnect, first_adapter, is_connected, read_battery, scan, scan_for_match, start_on,
-    wait_for_connection,
+    device_address, disconnect, first_adapter, is_connected, read_battery, scan, scan_for_match,
+    start_on, wait_for_connection,
 };
 pub use stream::{Frame, frames};

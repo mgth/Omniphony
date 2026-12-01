@@ -28,7 +28,7 @@ pub async fn dump(opts: &ConnectOptions) -> Result<(), NxError> {
     println!(
         "Connected: {} ({})\n",
         name.as_deref().unwrap_or("(unknown)"),
-        p.address()
+        super::device::device_address(&p)
     );
 
     let mut services: Vec<_> = p.services().into_iter().collect();

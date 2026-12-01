@@ -31,7 +31,7 @@ omniphony-tracker run --source nx|sony --output stdio|osc [options]
 |--------|---------|---------|
 | `--source nx\|sony` | (required) | which tracker to read |
 | `--output stdio\|osc` | `stdio` | line protocol on stdout, or OSC over UDP |
-| `--nx-address MAC` | discover by name | nx: force the device by MAC address |
+| `--nx-address ADDR` | discover by name | nx: force the device by MAC address (on macOS: the peripheral UUID `scan` shows) |
 | `--nx-name TEXT` | `nx tracker` | nx: substring of the advertised name (case-insensitive) |
 | `--nx-scan-secs N` | `10` | nx: length of each scan before retrying |
 | `--nx-rate HZ` | `50` | nx: notification rate requested from the tracker (useful 20–100) |

@@ -102,7 +102,8 @@ pub struct RunArgs {
 /// the other source.
 #[derive(Args)]
 pub struct NxRunArgs {
-    /// nx: force the device by MAC address instead of discovering it by name.
+    /// nx: force the device by address instead of discovering it by name: the
+    /// MAC address, or on macOS the peripheral UUID that `scan` shows.
     #[arg(long = "nx-address", alias = "address")]
     pub address: Option<String>,
 
@@ -131,7 +132,8 @@ pub struct ScanArgs {
 #[cfg(feature = "nx")]
 #[derive(Args)]
 pub struct NxDeviceArgs {
-    /// Force the device by MAC address instead of discovering it by name.
+    /// Force the device by address instead of discovering it by name: the MAC
+    /// address, or on macOS the peripheral UUID that `scan` shows.
     #[arg(long)]
     pub address: Option<String>,
 

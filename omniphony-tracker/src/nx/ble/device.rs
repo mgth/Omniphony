@@ -14,6 +14,21 @@ use crate::nx::error::NxError;
 /// Default advertised-name substring used to recognise the tracker.
 pub const DEFAULT_NAME: &str = "nx tracker";
 
+/// The identifier `scan` shows and `--nx-address` matches: the MAC address
+/// where the platform exposes it, CoreBluetooth's peripheral UUID on macOS
+/// (there `address()` is all zeros for every device, so it can neither tell
+/// two trackers apart nor match a real MAC).
+pub fn device_address(p: &Peripheral) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        p.id().to_string()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        p.address().to_string()
+    }
+}
+
 /// One entry of a BLE scan.
 #[derive(Clone, Debug)]
 pub struct ScannedDevice {
@@ -138,7 +153,7 @@ pub async fn scan(duration: Duration) -> Result<Vec<ScannedDevice>, NxError> {
             .map(|n| n.to_lowercase().contains(DEFAULT_NAME))
             .unwrap_or(false);
         out.push(ScannedDevice {
-            address: p.address().to_string(),
+            address: device_address(&p),
             name,
             rssi,
             is_nx,
@@ -167,7 +182,7 @@ pub async fn connect_raw_on(
 ) -> Result<Peripheral, NxError> {
     let target = scan_for_match(adapter, opts).await?;
     let name = target.properties().await?.and_then(|p| p.local_name);
-    let address = target.address().to_string();
+    let address = device_address(&target);
     // The device may already be connected (e.g. a previous run that was killed
     // before it could disconnect, or a wake-from-sleep). Re-issuing connect in
     // that state yields a BlueZ "In Progress" error, so only connect if needed.
@@ -240,7 +255,7 @@ pub async fn start_on(
     name: Option<String>,
     opts: &ConnectOptions,
 ) -> Result<Tracker, NxError> {
-    let address = target.address().to_string();
+    let address = device_address(&target);
     target.discover_services().await?;
 
     let notify_char = find_char(&target, uuids::CHAR_NOTIFY)
@@ -329,7 +344,7 @@ pub async fn wait_for_connection(target: &Peripheral) -> Result<(), NxError> {
             last_rearm = Instant::now();
         }
         if now.duration_since(last_hint) >= HINT_EVERY {
-            info!(address = %target.address(), "waiting for the tracker — short-press its button to wake it");
+            info!(address = %device_address(&target), "waiting for the tracker — short-press its button to wake it");
             last_hint = now;
         }
     }
@@ -358,7 +373,7 @@ async fn find_match(
     let wanted_name = opts.name_contains.to_lowercase();
     for p in adapter.peripherals().await? {
         if let Some(addr) = &opts.address {
-            if p.address().to_string().eq_ignore_ascii_case(addr) {
+            if device_address(&p).eq_ignore_ascii_case(addr) {
                 return Ok(Some(p));
             }
             continue;

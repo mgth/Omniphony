@@ -106,7 +106,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                 None
             }
         };
-        let address = target.address().to_string();
+        let address = ble::device_address(&target);
         out.update(|s| {
             s.state = State::Connecting;
             s.device = Some(name.clone().unwrap_or_else(|| address.clone()));
