@@ -526,11 +526,6 @@ pub struct RenderBackendState {
     pub frozen_room_ratio: bool,
     #[serde(rename = "frozenSpeakers", alias = "frozen_speakers")]
     pub frozen_speakers: bool,
-    #[serde(
-        rename = "restoreBackendAvailable",
-        alias = "restore_backend_available"
-    )]
-    pub restore_backend_available: bool,
     pub hybrid: HybridState,
     /// Selectable backends with their declared param schema: `[{ id, label,
     /// params: [...] }]`. Passed through verbatim so the UI can populate the

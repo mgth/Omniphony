@@ -1,4 +1,4 @@
-//! Reception-timed latency and rate traces, shared by the plot and tuning wizard.
+//! The latency panel's reception-timed latency and rate plot.
 use crate::app::StudioSpike;
 use crate::ui::theme;
 use egui::{Color32, Pos2, RichText, Stroke, Ui, vec2};
