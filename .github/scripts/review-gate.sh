@@ -70,7 +70,8 @@
 # head commit to publish for, or `all`, which starts one run per open head
 # into main) or PR (one pull request, DRY_RUN only: prints its verdict, as the
 # local review queue reads it). RECORD_LABEL=<label> RECORD_PR=<number> with
-# SHA only records that the label was just added to that pull request on SHA. Run from a checkout of main with full
+# SHA and LABELED_AT (the event's time) only records that the label was just
+# added to that pull request on SHA. Run from a checkout of main with full
 # history. DRY_RUN=1 prints the changes instead of making them, and may
 # replay a pull request as it stood at AS_OF (an ISO time) with head
 # AS_HEAD, or read REVIEWS_FILE and COMMENTS_FILE (one JSON object per line,
@@ -131,7 +132,9 @@ fetch_reviews() { # <number>
 }
 
 # The verdict on what fetch_reviews read, as JSON: {reviewed, verdict,
-# commit (the sha the latest marker names), open: [{id, url, title}],
+# commit (the sha the latest marker names), open: [{id, url, title}] (the
+# blocking ones), undecided: [{id, url, title, blocking}] (every finding
+# without a settling decision, P3 included: the re-review answers them all),
 # findings: [GraphQL node ids of every finding of a marked review]}.
 judge_reviews() {
   # AS_OF (a dry run only) replays the reviews as they stood at that time.
@@ -170,13 +173,13 @@ judge_reviews() {
         verdict: ($marked | last | .verdict),
         commit: ($marked | last | .sha),
         findings: ($findings | map(.node_id)),
-        open: [ $findings[]
-                | select(.blocking)
+        undecided: [ $findings[]
                 | . as $f
                 | ([ $decisions[] | select(.thread == $f.id) ]
                    | sort_by([.at, .id]) | last | .fixed // false) as $fixed
                 | select($fixed | not)
-                | {id, url, title} ] }'
+                | {id, url, title, blocking} ] }
+    | .open = [ .undecided[] | select(.blocking) | {id, url, title} ]'
 }
 
 # Resolves the open threads whose first comment is one of the given findings
@@ -224,24 +227,29 @@ publish() { # <sha> <state> <description>
 # a fork's head on their machine, read by the local review queue).
 #
 # The commit the record of the current grant of <label> names (empty when
-# there is none). Only the workflow's own comments count. Records are
-# ordered by the run of the `labeled` event that wrote them (run ids follow
-# event order, and a re-run keeps its id), not by when they were posted, and
-# the latest one only counts when it was written after the latest addition
-# of the label: a grant whose record failed has no record, and an older
-# grant's record does not stand in for it.
+# there is none). Only the workflow's own comments count. A record carries
+# the time of the label event that wrote it (`at`, the event payload's
+# pull request `updated_at`, which the label change sets), and it only
+# counts for the latest addition of the label (`labeled` events): within
+# label_skew seconds of it, never before. A grant whose record failed has
+# no record, and an older grant's record, even one written late, does not
+# stand in for it. Among records of that grant, the latest run wins.
+label_skew=10
 label_sha() { # <kind> <label> <number>
-  local comments added
+  local comments added cut
   comments="$(gh api "repos/$repo/issues/$3/comments" --paginate \
-    --jq ".[] | select(.user.login == \"github-actions[bot]\") | [.created_at, (.body | split(\"\\n\")[0])] | @tsv")" || return 1
+    --jq ".[] | select(.user.login == \"github-actions[bot]\") | .body | split(\"\\n\")[0]")" || return 1
   added="$(gh api "repos/$repo/issues/$3/events?per_page=100" --paginate \
     --jq ".[] | select(.event == \"labeled\" and .label.name == \"$2\") | .created_at")" || return 1
   added="$(sort <<<"$added" | tail -n 1)"
-  { grep -E $'\t'"<!-- review-gate $1 sha=[0-9a-f]{40} run=[0-9]+ -->$" <<<"$comments" || true; } \
-    | sed -E 's/^([^\t]*)\t.*sha=([0-9a-f]{40}) run=([0-9]+).*/\3 \1 \2/' | sort -n | tail -n 1 \
-    | { read -r _ at sha || exit 0
+  [ -n "$added" ] || return 0
+  cut="$(date -u -d "$added - $label_skew seconds" +%Y-%m-%dT%H:%M:%SZ)"
+  { grep -E "^<!-- review-gate $1 sha=[0-9a-f]{40} run=[0-9]+ at=[0-9TZ:-]+ -->$" <<<"$comments" || true; } \
+    | sed -E 's/.*sha=([0-9a-f]{40}) run=([0-9]+) at=([0-9TZ:-]+).*/\2 \3 \1/' \
+    | while read -r run at sha; do
         # ISO 8601 UTC times compare as strings.
-        if [ -z "$added" ] || [[ ! "$at" < "$added" ]]; then echo "$sha"; fi; }
+        [[ "$at" < "$cut" ]] || echo "$run $sha"
+      done | sort -n | tail -n 1 | cut -d' ' -f2
 }
 
 waiver_sha() { label_sha waiver "$waiver" "$1"; }
@@ -259,7 +267,7 @@ record_label() { # <label> <number> <sha>
   esac
   log "#$2: recording the $1 label on ${3:0:8}"
   act gh api -X POST "repos/$repo/issues/$2/comments" \
-    -f body="<!-- review-gate $kind sha=$3 run=${GITHUB_RUN_ID:-0} -->
+    -f body="<!-- review-gate $kind sha=$3 run=${GITHUB_RUN_ID:-0} at=${LABELED_AT:?} -->
 Review gate: $text" >/dev/null
 }
 
@@ -318,7 +326,9 @@ evaluate() { # <number> <head> <waived>
     echo "### #$n at \`${head:0:8}\`: $v_state"
     echo
     echo "$v_desc"
-    [ -z "$verdict" ] || jq -r '.open[] | "- [\(.title)](\(.url))"' <<<"$verdict"
+    # Every undecided finding, P3 included: the local review queue reads
+    # these links to ask the re-review to answer each one.
+    [ -z "$verdict" ] || jq -r '.undecided[] | "- [\(.title)](\(.url))\(if .blocking then "" else " (not blocking)" end)"' <<<"$verdict"
     echo
   } >>"$summary"
 }
@@ -354,6 +364,11 @@ publish_sha() { # <sha>
   # characters, so the pull requests that decide the state come first, and
   # a change of blocker changes the description, hence the status.
   desc="$(sed '/^$/d' <<<"$lines" | sort -t$'\t' -k1,1nr -k2,2n | cut -f3 | awk 'NR > 1 { printf "; " } { printf "%s", $0 }')"
+  # A digest of the whole list ends the 140 characters, so a change past the
+  # visible part (another blocker) still changes the status and its link.
+  if [ "${#desc}" -gt 140 ]; then
+    desc="${desc:0:128} [$(printf '%s' "$desc" | sha256sum | cut -c1-8)]"
+  fi
   if [ -z "$desc" ]; then
     log "${sha:0:8} is not the head of an open pull request into $base; nothing to publish"
     return 0

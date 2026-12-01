@@ -288,10 +288,6 @@ tend_on_board() { # <prs json> <number>
           act gh pr comment "$n" -R "$repo" --body "Merge train: CI passed on ${head:0:8}, but the review gate is $gate on it (see its status). Auto-merge stays on: the pull request boards again once the gate turns green." >/dev/null
           return 1 ;;
       esac
-      if [ "$(minutes_on_board "$n")" -ge "$stall_minutes" ]; then
-        eject "$n" "the pull request has not merged after ${stall_minutes} minutes on the train, CI having passed on ${head:0:8} (a required check or review is missing?)."
-        return 1
-      fi
       log "#$n: CI passed on ${head:0:8}; waiting for auto-merge"
       return 0 ;;
   esac
