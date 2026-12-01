@@ -26,6 +26,18 @@ reflections and the reverb send are expressed relative to it, so their ratio
 to the direct sound falls with distance the way it does in a room, and the
 air absorption dulls far sources.
 
+The ITD is a fraction of a sample almost everywhere off the median plane.
+The per-ear delay reads that fraction through a 12-tap Kaiser-windowed sinc
+(flat within 0.1 dB to 18 kHz at 48 kHz), not by linear interpolation, which
+low-passed the shadowed ear by 1 dB at 8 kHz and up to 6 dB at 16 kHz,
+varying with direction (#891). The interpolator looks 5 samples ahead, so the
+HRTF paths are 5 samples (~0.1 ms at 48 kHz) behind their input; the
+reflections keep their place behind the direct sound, the direct
+(`spatialize: false`) feed is delayed by the same 5 samples, and the delay is
+reported to the host with the rest of the output latency. The kernels are
+tabulated at 1/256 sample and blended between neighbours, so the output is
+continuous in the delay.
+
 Measured cost: ~0.09 ms per 40-sample block for a 16-channel Atmos stream
 (~11 % of the realtime budget), reflections included.
 
@@ -383,13 +395,24 @@ How it renders:
 - **Scale**: `unit_scale_m` sets how far "1 ADM unit" is in metres. At the
   default 1.0 the far wall of the mix is one metre from your nose — try 3–4
   for a room-sized stage. The reflection room grows on its own to contain
-  the scene: each half-extent is floored at `unit_scale_m + 0.35 m` (6.7 m
-  on every axis at a scale of 3, capped at 20 m), so the dimensions you set
-  are a minimum — a room smaller than the scene it holds has no physical
-  reading. Past the 20 m cap the image-source model pulls a source that
-  sits outside the room back inside before mirroring it, which keeps the
-  geometry valid but puts the reflections where the wall is, not where the
-  object is.
+  the scene, with 0.35 m between the scene and every side wall and the
+  ceiling: it is scaled *uniformly*, keeping its proportions, until the
+  scene fits or its longest side reaches 20 m, and only then are the sides
+  still too short raised one by one (the default 4 × 5 × 2.7 m holds the
+  scene as it is at a scale of 1 and becomes 6.7 × 8.4 × 4.55 m at a scale
+  of 3). Flooring each side on its own made a cube of most rooms, and a
+  cube puts the side walls', floor's and ceiling's echoes on one delay. The
+  dimensions you set are a minimum — a room smaller than the scene it holds
+  has no physical reading. The listener is centred across the room, with
+  their ears 1.2 m above the floor whatever the scale (lower in a room
+  under 2.7 m high, never at mid-height): the room grows upwards, the floor
+  bounce stays an early reflection, and the floor and ceiling echoes of a
+  source at ear height do not coincide. The floor is not lowered for the
+  bottom half of the scene, so a source more than about 1.15 m below the
+  ears is lifted to the floor. Past the 20 m cap the image-source
+  model pulls a source that sits outside the room back inside before
+  mirroring it, which keeps the geometry valid but puts the reflections
+  where the wall is, not where the object is.
 - **ITD fit**: `head_radius_m` defaults to a KEMAR-ish 8.75 cm. If
   localisation feels smeared, measure ear-to-ear width and set half of it.
 - **HRTF**: the embedded measured KEMAR (`saf`) is the best generic default —

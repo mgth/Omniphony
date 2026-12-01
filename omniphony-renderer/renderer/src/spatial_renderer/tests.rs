@@ -1370,11 +1370,12 @@ fn render_binaural_object(
 }
 
 /// With the sphere reading on (#773), the direct path hears an object where
-/// the reading puts it: the room's front-left corner sounds exactly like an
-/// object the cube reading has at −30° on the front wall, and no longer like
+/// the reading puts it: the room's front-left corner sounds exactly like the
+/// speaker the cube reading has at −30° on the front wall, and no longer like
 /// the cube's own corner at −45°. The distance cues are part of "exactly":
-/// reflections and reverb are on, and the reading keeps the distance to the
-/// room's surface.
+/// reflections and reverb are on, and the corner is on the room's surface
+/// like the wall speaker. They used to measure the read point with the cube
+/// norm, which put the corner at 0.87 of the wall speaker's distance (#892).
 #[test]
 fn binaural_sphere_reading_hears_a_room_corner_where_its_speaker_stands() {
     let with_cues = |sphere: bool| {
@@ -1382,23 +1383,108 @@ fn binaural_sphere_reading_hears_a_room_corner_where_its_speaker_stands() {
             binaural.sphere_coordinates = sphere;
             binaural.reflections.enabled = true;
             binaural.reverb.enabled = true;
-            binaural.unit_scale_m = 4.0;
+            binaural.air_absorption = true;
+            binaural.unit_scale_m = 8.0;
         }
     };
     let corner = [-1.0, 1.0, 0.0];
     let read = omniphony_geometry::f64::sphere_reading(corner);
-    let (azimuth, elevation, _) = omniphony_geometry::f64::to_spherical(read[0], read[1], read[2]);
+    let (azimuth, elevation, radius) =
+        omniphony_geometry::f64::to_spherical(read[0], read[1], read[2]);
     assert!((azimuth + 30.0).abs() < 1e-9 && elevation.abs() < 1e-9);
+    assert!(
+        (radius - 1.0).abs() < 1e-9,
+        "the corner is heard at {radius}"
+    );
+    let wall_speaker = [-(30.0f64.to_radians().tan()), 1.0, 0.0];
 
     let sphere = render_binaural_object(corner, with_cues(true));
-    let cube_at_the_angle = render_binaural_object(read, with_cues(false));
+    let cube_wall_speaker = render_binaural_object(wall_speaker, with_cues(false));
+    let cube_at_the_read_point = render_binaural_object(read, with_cues(false));
     let cube = render_binaural_object(corner, with_cues(false));
     assert!(sphere.iter().any(|x| x.abs() > 1e-6), "silent render");
-    assert_eq!(
-        sphere, cube_at_the_angle,
-        "the reading is the cube reading of the position it returns"
+    let gap = sphere
+        .iter()
+        .zip(&cube_wall_speaker)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        gap < 1e-5,
+        "the corner is not heard as the wall speaker at -30 deg: max sample gap {gap}"
+    );
+    assert_ne!(
+        sphere, cube_at_the_read_point,
+        "the cues measured the read point with the cube norm"
     );
     assert_ne!(sphere, cube, "the option changed nothing");
+}
+
+/// The sphere reading's distance metric covers only what the reading
+/// returns: a bed routed straight to its speaker keeps the cube's distance
+/// cue, while an object in the same frame is heard on the sphere. With the
+/// metric switched for the whole frame, the left bed (at (-1, 1, 0) in the
+/// 7.1.4) moved from distance 1 to √2 by turning the reading on (#892).
+#[test]
+fn binaural_sphere_reading_keeps_a_direct_beds_distance() {
+    let pcm: Vec<f32> = (0..2 * 480)
+        .map(|i| ((i * 7919) % 211) as f32 / 211.0 - 0.5)
+        .collect();
+    let render = |sphere: bool, object: [f64; 3]| {
+        let mut r = renderer_for_layout(SpeakerLayout::preset("7.1.4").unwrap());
+        r.configure_channel_routing(&[ChannelRoute::Direct(bridge_api::RChannelLabel::L)]);
+        {
+            let mut live = r.control.live.write();
+            live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+            live.binaural.sphere_coordinates = sphere;
+            live.binaural.reflections.enabled = true;
+            live.binaural.reverb.enabled = true;
+            live.binaural.air_absorption = true;
+            live.binaural.unit_scale_m = 8.0;
+        }
+        let events = [
+            SpatialChannelEvent {
+                channel_idx: 0,
+                is_bed: true,
+                gain_db: Some(0.0),
+                ramp_length: Some(0),
+                size: None,
+                position: None,
+                sample_pos: Some(0),
+            },
+            SpatialChannelEvent {
+                channel_idx: 1,
+                is_bed: false,
+                gain_db: Some(0.0),
+                ramp_length: Some(0),
+                size: Some([0.0; 3]),
+                position: Some(object),
+                sample_pos: Some(0),
+            },
+        ];
+        let mut out = Vec::new();
+        for block in 0..6 {
+            let ev: &[SpatialChannelEvent] = if block == 0 { &events } else { &[] };
+            out.extend(
+                r.render_frame(&pcm, 2, ev, Vec::new(), false)
+                    .unwrap()
+                    .samples,
+            );
+        }
+        out
+    };
+    // The corner object is heard where the −30° front-wall speaker stands,
+    // and the bed where it always was: the whole frame matches the cube
+    // render with the object on that wall.
+    let wall_speaker = [-(30.0f64.to_radians().tan()), 1.0, 0.0];
+    let sphere = render(true, [-1.0, 1.0, 0.0]);
+    let cube = render(false, wall_speaker);
+    assert!(sphere.iter().any(|x| x.abs() > 1e-6), "silent render");
+    let gap = sphere
+        .iter()
+        .zip(&cube)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(gap < 1e-5, "max sample gap {gap}");
 }
 
 /// The sphere reading is the direct path's alone: the virtual room pans
@@ -1634,15 +1720,25 @@ fn binaural_lfe_bed_feeds_both_ears_equally_and_dry() {
         .samples;
 
     assert_eq!(out.len(), n * 2);
+    // Delayed by the HRTF stage's lookahead, like the spatialized channels
+    // it plays with — the latency `output_latency_samples` reports.
+    let at = r.output_latency_samples() * 2;
+    assert_eq!(at, crate::binaural::itd_delay::LOOKAHEAD * 2);
     let expected = 0.8 * std::f32::consts::FRAC_1_SQRT_2;
     assert!(
-        (out[0] - expected).abs() < 1e-6,
+        (out[at] - expected).abs() < 1e-6,
         "constant-power direct feed expected {expected}, got {}",
-        out[0]
+        out[at]
     );
-    assert_eq!(out[0], out[1], "both ears must carry the identical feed");
+    assert_eq!(
+        out[at],
+        out[at + 1],
+        "both ears must carry the identical feed"
+    );
     assert!(
-        out[2..].iter().all(|&x| x == 0.0),
+        out.iter()
+            .enumerate()
+            .all(|(i, &x)| i == at || i == at + 1 || x == 0.0),
         "direct feed must not ring (no HRIR/ITD tail)"
     );
 }
@@ -4673,6 +4769,376 @@ fn a_bass_managed_sweep_plays_through_the_subwoofer_like_programme_audio() {
     for (spk, e) in managed.iter().enumerate() {
         if spk != FL && spk != LFE_SPK {
             assert!(e.1 < 1e-3 * managed[FL].1, "speaker {spk}: {e:?}");
+        }
+    }
+}
+
+// ── Events dated on their own sample (`schedule.rs`) ────────────────────────
+
+/// One object event on channel 0, dated `offset` samples past the first sample
+/// of the block it comes with.
+fn dated_move(position: [f64; 3], ramp_length: u32, offset: u64) -> SpatialChannelEvent {
+    SpatialChannelEvent {
+        channel_idx: 0,
+        is_bed: false,
+        gain_db: Some(0.0),
+        ramp_length: Some(ramp_length),
+        size: Some([0.0, 0.0, 0.0]),
+        position: Some(position),
+        sample_pos: Some(offset),
+    }
+}
+
+/// A 7.1.4 renderer in `ramp_mode`, on headphones when `binaural`.
+fn dated_events_renderer(ramp_mode: RampMode, binaural: bool) -> SpatialRenderer {
+    let r =
+        SpatialRenderer::new(test_support::spec(SpeakerLayout::preset("7.1.4").unwrap())).unwrap();
+    {
+        let mut live = r.control.live.write();
+        live.options.ramp_mode = ramp_mode;
+        if binaural {
+            live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        }
+    }
+    r
+}
+
+const DATED_A: [f64; 3] = [-0.8, 0.6, 0.0];
+const DATED_B: [f64; 3] = [0.8, -0.6, 0.4];
+const DATED_C: [f64; 3] = [0.1, 0.9, 0.7];
+
+/// An object event dated inside its block starts the object's ramp on its own
+/// sample, not on the block's first: by the end of the block the ramp has run
+/// the samples from there on. And a move that interrupts a ramp starts from
+/// where that ramp had got to on the sample before. The same in the
+/// per-sample ramp, the per-block one and the headphone path.
+#[test]
+fn a_mid_block_event_starts_its_ramp_on_its_own_sample() {
+    const BLOCK: usize = 64;
+    const OFFSET: usize = 23;
+    const RAMP: u32 = 200;
+    let pcm = vec![0.25f32; BLOCK];
+    for (what, mode, binaural) in [
+        ("sample", RampMode::Sample, false),
+        ("frame", RampMode::Frame, false),
+        ("headphones", RampMode::Sample, true),
+    ] {
+        let mut r = dated_events_renderer(mode, binaural);
+        r.render_frame(&pcm, 1, &[dated_move(DATED_A, 0, 0)], Vec::new(), false)
+            .unwrap();
+        r.render_frame(
+            &pcm,
+            1,
+            &[dated_move(DATED_B, RAMP, OFFSET as u64)],
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        let ramp = &r.channel_states[0].ramp;
+        assert_eq!(ramp.target_position, DATED_B, "{what}: no move");
+        assert_eq!(ramp.start_position, DATED_A, "{what}");
+        assert_eq!(
+            ramp.remaining_ramp_units,
+            Some(u64::from(RAMP) - (BLOCK - OFFSET) as u64),
+            "{what}: the ramp must start on sample {OFFSET} of the block"
+        );
+
+        // The next block: a move on sample 40 cuts that ramp where it is on
+        // sample 39, `BLOCK - OFFSET + 39` samples in.
+        r.render_frame(&pcm, 1, &[dated_move(DATED_C, RAMP, 40)], Vec::new(), false)
+            .unwrap();
+        let ramp = &r.channel_states[0].ramp;
+        let run = (BLOCK - OFFSET + 39) as f64 / f64::from(RAMP);
+        assert_eq!(
+            ramp.start_position,
+            crate::ramp_strategy::interpolate_position(DATED_A, DATED_B, run),
+            "{what}: the second move must start where the first had got to"
+        );
+        assert_eq!(ramp.target_position, DATED_C, "{what}");
+        assert_eq!(
+            ramp.remaining_ramp_units,
+            Some(u64::from(RAMP) - (BLOCK - 40) as u64),
+            "{what}"
+        );
+    }
+}
+
+/// What a dated event renders is what the same event renders when it arrives
+/// with a block that starts on its sample: bit for bit, through a move inside
+/// the block and a jump carried two blocks on. Per-sample lookups, and the
+/// gain slew settled first, so cutting the timeline into other blocks changes
+/// nothing else.
+#[test]
+fn an_event_dated_on_a_sample_renders_as_one_arriving_on_a_block_starting_there() {
+    const SETTLE: usize = 24 * 64; // past the gain slew's fade-in
+    const END: usize = SETTLE + 4 * 64;
+    // Absolute sample → the input there, whatever the blocks.
+    let input = |range: std::ops::Range<usize>| -> Vec<f32> {
+        range
+            .map(|i| {
+                let x = (i as u32).wrapping_mul(2_654_435_761) ^ 0x9E37_79B9;
+                ((x >> 8) & 0xffff) as f32 / 65535.0 * 0.5 - 0.25
+            })
+            .collect()
+    };
+    // The move on sample SETTLE + 17, the jump on SETTLE + 64 + 94.
+    let moved = SETTLE + 17;
+    let jumped = SETTLE + 64 + 94;
+    let render = |cuts: &[usize], events: &dyn Fn(usize) -> Vec<SpatialChannelEvent>| {
+        let mut r = dated_events_renderer(RampMode::Sample, false);
+        r.control.live.write().options.sample_ramp_stride = 1;
+        let mut out = Vec::new();
+        let mut start = 0;
+        for &end in cuts.iter().chain(std::iter::once(&END)) {
+            let frame = r
+                .render_frame(&input(start..end), 1, &events(start), Vec::new(), false)
+                .unwrap();
+            out.extend_from_slice(&frame.samples);
+            start = end;
+        }
+        out
+    };
+    let blocks: Vec<usize> = (1..END / 64).map(|b| b * 64).collect();
+    let dated = render(&blocks, &|start| match start {
+        0 => vec![dated_move(DATED_A, 0, 0)],
+        s if s == SETTLE => vec![
+            dated_move(DATED_B, 50, (moved - s) as u64),
+            dated_move(DATED_C, 0, (jumped - s) as u64),
+        ],
+        _ => Vec::new(),
+    });
+    let mut cuts: Vec<usize> = (1..SETTLE / 64).map(|b| b * 64).collect();
+    cuts.extend([SETTLE, moved, jumped, END - 64]);
+    let on_blocks = render(&cuts, &|start| match start {
+        0 => vec![dated_move(DATED_A, 0, 0)],
+        s if s == moved => vec![dated_move(DATED_B, 50, 0)],
+        s if s == jumped => vec![dated_move(DATED_C, 0, 0)],
+        _ => Vec::new(),
+    });
+    assert_eq!(dated.len(), on_blocks.len());
+    let first_difference = dated
+        .iter()
+        .zip(&on_blocks)
+        .position(|(a, b)| a.to_bits() != b.to_bits());
+    assert_eq!(
+        first_difference.map(|i| i / 12),
+        None,
+        "first sample that differs"
+    );
+    // And the move is heard: the object is not where it started.
+    let at = |out: &[f32], i: usize| out[i * 12..][..12].to_vec();
+    assert_ne!(at(&dated, moved - 1), at(&dated, END - 1));
+}
+
+/// An event dated past its block waits for the block holding its sample, its
+/// gain with it: an object a stream un-mutes and moves at once is not heard
+/// before it moves.
+#[test]
+fn an_event_dated_past_its_block_waits_for_its_block_gain_and_all() {
+    const BLOCK: usize = 64;
+    let pcm = vec![0.25f32; BLOCK];
+    let mut r = dated_events_renderer(RampMode::Sample, false);
+    let muted = SpatialChannelEvent {
+        gain_db: Some(GAIN_DB_NEG_INF),
+        ..dated_move(DATED_A, 0, 0)
+    };
+    r.render_frame(&pcm, 1, &[muted], Vec::new(), false)
+        .unwrap();
+    // Un-muted and moved on sample 36 of the next block.
+    let arrival = r
+        .render_frame(
+            &pcm,
+            1,
+            &[dated_move(DATED_B, 0, (BLOCK + 36) as u64)],
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+    assert!(
+        arrival.samples.iter().all(|&s| s == 0.0),
+        "heard on the block the event arrived with"
+    );
+    let state = &r.channel_states[0];
+    assert_eq!(state.ramp.target_position, DATED_A, "moved a block early");
+    assert_eq!(state.gain_db, GAIN_DB_NEG_INF, "un-muted a block early");
+
+    let due = r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
+    let state = &r.channel_states[0];
+    assert_eq!(state.ramp.target_position, DATED_B);
+    assert_eq!(state.gain_db, 0.0);
+    assert!(due.samples.iter().any(|&s| s != 0.0), "never un-muted");
+    assert!(r.channel_states[0].schedule.is_empty());
+}
+
+/// An offset of a second or more is a broken clock, not a schedule: the event
+/// is applied when it arrives, as every event used to be, rather than holding
+/// the object back for good.
+#[test]
+fn an_event_dated_a_second_past_its_block_is_applied_at_once() {
+    const BLOCK: usize = 64;
+    let pcm = vec![0.25f32; BLOCK];
+    let ramp_after = |offset: u64| {
+        let mut r = dated_events_renderer(RampMode::Sample, false);
+        r.render_frame(&pcm, 1, &[dated_move(DATED_A, 0, 0)], Vec::new(), false)
+            .unwrap();
+        r.render_frame(
+            &pcm,
+            1,
+            &[dated_move(DATED_B, 500, offset)],
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        assert!(r.channel_states[0].schedule.is_empty());
+        let ramp = &r.channel_states[0].ramp;
+        (ramp.target_position, ramp.remaining_ramp_units)
+    };
+    assert_eq!(ramp_after(48_000), ramp_after(0));
+    assert_eq!(ramp_after(u64::MAX), ramp_after(0));
+    assert_eq!(ramp_after(0), (DATED_B, Some(500 - BLOCK as u64)));
+}
+
+/// A dated move is not heard before its sample, whatever the stride of the
+/// per-sample ramp's gain lookups: a jump that lands inside a segment the
+/// stride is interpolating ends that segment on the sample before it, and
+/// does not pull its earlier samples toward where it lands. Per-sample lookups
+/// leave every sample before the jump bit for bit as without it; with a
+/// stride, the samples before it are no further from the per-sample gains
+/// than the jump-free render's are (the segment ends earlier, which only
+/// brings them closer), a small fraction of what the jump moves.
+#[test]
+fn a_dated_move_is_not_heard_before_its_sample() {
+    const BLOCK: usize = 64;
+    const BLOCKS: usize = 30;
+    const MOVING: usize = 24; // past the gain slew's fade-in
+    let input = vec![0.25f32; BLOCK];
+    // The jump lands inside a moving block, between two lookups at every
+    // stride but 1.
+    let jump_at = MOVING * BLOCK + BLOCK + 21;
+    let render = |stride: usize, with_jump: bool| -> Vec<f32> {
+        let mut r = dated_events_renderer(RampMode::Sample, false);
+        r.control.live.write().options.sample_ramp_stride = stride;
+        let mut out = Vec::new();
+        for block in 0..BLOCKS {
+            let events = match block {
+                0 => vec![dated_move(DATED_A, 0, 0)],
+                // A ramp across six blocks; the jump is dated past the block
+                // it comes with.
+                b if b == MOVING => {
+                    let mut events = vec![dated_move(DATED_B, (6 * BLOCK) as u32, 0)];
+                    if with_jump {
+                        events.push(dated_move(DATED_C, 0, (jump_at - MOVING * BLOCK) as u64));
+                    }
+                    events
+                }
+                _ => Vec::new(),
+            };
+            out.extend(
+                r.render_frame(&input, 1, &events, Vec::new(), false)
+                    .unwrap()
+                    .samples,
+            );
+        }
+        out
+    };
+    let largest_difference = |a: &[f32], b: &[f32], samples: std::ops::Range<usize>| {
+        a[samples.start * 12..samples.end * 12]
+            .iter()
+            .zip(&b[samples.start * 12..samples.end * 12])
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+
+    let exact = render(1, true);
+    let exact_without = render(1, false);
+    let first_difference = exact
+        .iter()
+        .zip(&exact_without)
+        .position(|(a, b)| a.to_bits() != b.to_bits())
+        .map(|i| i / 12);
+    assert_eq!(
+        first_difference,
+        Some(jump_at),
+        "per-sample lookups: the jump must first be heard on its own sample"
+    );
+    let jump = largest_difference(&exact, &exact_without, jump_at..jump_at + 8);
+
+    for stride in [8, crate::live_params::MAX_SAMPLE_RAMP_STRIDE] {
+        let before_jump = 0..jump_at;
+        let jumped = largest_difference(&render(stride, true), &exact, before_jump.clone());
+        let ramped = largest_difference(&render(stride, false), &exact_without, before_jump);
+        assert!(
+            jumped <= ramped + 1e-6,
+            "stride {stride}: before the jump the mix is {jumped} off the per-sample gains, \
+             against {ramped} without the jump"
+        );
+        assert!(
+            jumped < jump / 10.0,
+            "stride {stride}: the jump ({jump}) is heard before its sample ({jumped})"
+        );
+    }
+}
+
+/// An event restating the target a ramp is already heading to, with the time
+/// it has left (what the IAMF bridge sends for every object when another one
+/// moves), leaves the ramp running as it was: neither its origin nor its
+/// progress is reset, so the object keeps going instead of jumping back
+/// toward where the ramp started. Whether the restatement is dated inside a
+/// block, carried from the block before, or lands on a block's first sample,
+/// and at every stride.
+#[test]
+fn restating_a_running_ramps_target_keeps_its_trajectory() {
+    const BLOCK: usize = 64;
+    const START: usize = 24 * BLOCK; // past the gain slew's fade-in
+    const RAMP: usize = 3000;
+    const BLOCKS: usize = (START + RAMP) / BLOCK + 4;
+    let input = vec![0.25f32; BLOCK];
+    // (sample the restatement is dated on, block it arrives with)
+    let cases = [
+        (START + 1000, (START + 1000) / BLOCK),
+        (START + 1000, (START + 1000) / BLOCK - 1),
+        (START + 16 * BLOCK, START / BLOCK + 16),
+    ];
+    for stride in [1, 8] {
+        let render = |restated: Option<(usize, usize)>| -> Vec<f32> {
+            let mut r = dated_events_renderer(RampMode::Sample, false);
+            r.control.live.write().options.sample_ramp_stride = stride;
+            let mut out = Vec::new();
+            for block in 0..BLOCKS {
+                let mut events = Vec::new();
+                if block == 0 {
+                    events.push(dated_move(DATED_A, 0, 0));
+                }
+                if block == START / BLOCK {
+                    events.push(dated_move(DATED_B, RAMP as u32, 0));
+                }
+                if let Some((at, arrives)) = restated
+                    && block == arrives
+                {
+                    let left = (START + RAMP - at) as u32;
+                    events.push(dated_move(DATED_B, left, (at - block * BLOCK) as u64));
+                }
+                out.extend(
+                    r.render_frame(&input, 1, &events, Vec::new(), false)
+                        .unwrap()
+                        .samples,
+                );
+            }
+            out
+        };
+        let uninterrupted = render(None);
+        for case in cases {
+            let restated = render(Some(case));
+            let first_difference = restated
+                .iter()
+                .zip(&uninterrupted)
+                .position(|(a, b)| a.to_bits() != b.to_bits())
+                .map(|i| i / 12);
+            assert_eq!(
+                first_difference, None,
+                "stride {stride}, restated on sample {} arriving with block {}: the ramp was disturbed",
+                case.0, case.1
+            );
         }
     }
 }

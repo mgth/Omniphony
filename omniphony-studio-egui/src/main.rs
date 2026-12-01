@@ -139,6 +139,10 @@ const CJK_FONT_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/droid/DroidSansFallbackFull.ttf",
     "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    // MS Gothic lacks many simplified Chinese glyphs. Prefer Chinese faces
+    // when installed, retaining the Japanese face for Windows without them.
+    "C:\\Windows\\Fonts\\msyh.ttc",
+    "C:\\Windows\\Fonts\\simsun.ttc",
     "C:\\Windows\\Fonts\\msgothic.ttc",
 ];
 

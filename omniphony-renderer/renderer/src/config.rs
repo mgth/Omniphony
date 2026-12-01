@@ -211,14 +211,16 @@ pub struct RenderConfig {
     pub continuous: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bed_conform: Option<bool>,
-    /// How channel-based (non-object) content is rendered: `host` (let mpv/the
-    /// sink handle it) or `spatial` (render through the parametrable virtual bed
-    /// — the default). The legacy `direct`/`virtual` values load as `spatial`.
-    /// Absent = `spatial`.
+    /// Legacy global `channel_render_mode` key (`host`/`spatial`, with the
+    /// older `direct`/`virtual` aliases). Read only so an old file still
+    /// loads; nothing seeds the live mode from it (the engine starts in
+    /// `spatial`; only an embedding host or the CLI switches to `host`), and
+    /// it is never written back, so the first Save drops it. Any value,
+    /// unknown ones included, is accepted and discarded.
     #[serde(
         default,
-        deserialize_with = "kept_enum::channel_render_mode",
-        skip_serializing_if = "Option::is_none"
+        deserialize_with = "deserialize_legacy_channel_render_mode",
+        skip_serializing
     )]
     pub channel_render_mode: Option<crate::live_params::ChannelRenderMode>,
     /// Legacy flat parameter map of "the active object generator", read for
@@ -599,6 +601,18 @@ pub enum InputBackendConfig {
 /// implemented and the value has been removed.
 const RETIRED_ASIO_INPUT_BACKEND: &str = "asio";
 
+/// The legacy `render.channel_render_mode` key: any value loads, an unknown
+/// one as absent, and none is kept for the next save (see the field).
+fn deserialize_legacy_channel_render_mode<'de, D>(
+    deserializer: D,
+) -> Result<Option<crate::live_params::ChannelRenderMode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_yaml_ng::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_yaml_ng::from_value(value).ok()))
+}
+
 /// `live_input.backend`, tolerant of the retired `asio` value: a config saved
 /// with it still loads, with the key dropped (the platform default applies)
 /// and a warning, instead of the whole file failing to parse. Any other
@@ -803,7 +817,6 @@ mod kept_enum {
     }
 
     reader!("render.", None, input_mode: InputModeConfig);
-    reader!("render.", None, channel_render_mode: crate::live_params::ChannelRenderMode);
     reader!("render.", None, size_to_spread_mode: crate::render_backend::SizeToSpreadMode);
     // The retired `asio` is read (and dropped) by the field's own reader, so
     // it is not kept.
@@ -855,10 +868,6 @@ macro_rules! live_input_enum_key {
 impl KeepsUnknownValues for RenderConfig {
     const ENUM_KEYS: &'static [EnumKey<Self>] = &[
         render_enum_key!(input_mode: InputModeConfig = InputModeConfig::Bridge),
-        render_enum_key!(
-            channel_render_mode: crate::live_params::ChannelRenderMode =
-                crate::config_fields::channel_render_mode::DEFAULT
-        ),
         render_enum_key!(
             size_to_spread_mode: crate::render_backend::SizeToSpreadMode =
                 crate::render_backend::SizeToSpreadMode::default()
@@ -1815,6 +1824,22 @@ mod tests {
     }
 
     #[test]
+    fn legacy_channel_render_mode_loads_and_is_never_written_back() {
+        for value in ["host", "spatial", "direct", "hologram"] {
+            let yaml = format!("render:\n  channel_render_mode: {value}\n  master_gain: -3.5\n");
+            let cfg: Config = serde_yaml_ng::from_str(&yaml)
+                .unwrap_or_else(|e| panic!("legacy {value:?} must parse: {e}"));
+            let render = cfg.render.as_ref().unwrap();
+            assert_eq!(render.master_gain, Some(-3.5), "{value}: neighbour lost");
+            let out = serde_yaml_ng::to_string(&cfg).expect("serialize");
+            assert!(
+                !out.contains("channel_render_mode"),
+                "{value}: legacy key written back:\n{out}"
+            );
+        }
+    }
+
+    #[test]
     fn retired_asio_live_input_backend_still_loads_as_the_default() {
         let yaml = "\
 render:
@@ -1868,7 +1893,6 @@ render:
 render:
   input_mode: carrier_pigeon
   bridge_path: /opt/bridge.so
-  channel_render_mode: hologram
   surround_placement: ceiling
   output_channel_mapping: by_mood
   crossover_type: brickwall
@@ -1905,7 +1929,6 @@ render:
     /// Every enum-typed key with its value in [`VALUES_FROM_A_NEWER_BUILD`].
     pub(super) const UNKNOWN_VALUES: &[(&[&str], &str)] = &[
         (&["input_mode"], "carrier_pigeon"),
-        (&["channel_render_mode"], "hologram"),
         (&["surround_placement"], "ceiling"),
         (&["output_channel_mapping"], "by_mood"),
         (&["crossover_type"], "brickwall"),
@@ -1926,7 +1949,6 @@ render:
         let render = cfg.render.as_ref().unwrap();
         // Every enum field is at its default...
         assert_eq!(render.input_mode, None);
-        assert_eq!(render.channel_render_mode, None);
         assert_eq!(render.options.surround_placement, None);
         assert_eq!(render.options.output_channel_mapping, None);
         assert_eq!(render.options.crossover_type, None);

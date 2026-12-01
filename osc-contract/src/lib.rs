@@ -61,7 +61,7 @@ pub mod stream;
 /// a change to arguments only is for the author to remember.
 ///
 /// An engine that predates this advertises none, which a client reads as 0.
-pub const CONTRACT_REVISION: u32 = 10;
+pub const CONTRACT_REVISION: u32 = 11;
 
 /// Versioned local TCP measurement requests; one JSON string. See docs/measurement-protocol.md.
 pub const CONTROL_MEASUREMENT: &str = "/omniphony/control/measurement";
@@ -405,7 +405,6 @@ pub const CONTROL_OBJECT_TEST_CLIP: &str = "/omniphony/control/object_test/clip"
 /// running forever. Transient: never persisted, cleared on a fresh start.
 pub const CONTROL_SPEAKER_TEST_IDLE_FEED: &str = "/omniphony/control/speaker_test/idle_feed";
 pub const CONTROL_RENDER_BACKEND: &str = "/omniphony/control/render_backend";
-pub const CONTROL_RENDER_BACKEND_RESTORE: &str = "/omniphony/control/render_backend/restore";
 /// One decoder bridge (a string; empty for auto-discovery): the same as
 /// [`CONTROL_RENDER_BRIDGE_PATHS`] with one path.
 pub const CONTROL_RENDER_BRIDGE_PATH: &str = "/omniphony/control/render/bridge_path";
@@ -789,7 +788,6 @@ pub const ALL_CONTROL: &[&str] = &[
     CONTROL_SPEAKER_TEST,
     CONTROL_SPEAKER_TEST_IDLE_FEED,
     CONTROL_RENDER_BACKEND,
-    CONTROL_RENDER_BACKEND_RESTORE,
     CONTROL_RENDER_BRIDGE_PATH,
     CONTROL_RENDER_BRIDGE_PATHS,
     CONTROL_OBJECT_TEST,
@@ -1140,7 +1138,7 @@ mod tests {
     /// `(revision, fingerprint)`. Change both together, and only together with
     /// a bump: a new fingerprint under the old revision tells clients nothing
     /// changed when it did.
-    const PINNED_ADDRESS_SET: (u32, u64) = (10, 0xacf1dc3deedb5625);
+    const PINNED_ADDRESS_SET: (u32, u64) = (11, 0x2a4694371ab3752c);
 
     /// FNV-1a over the sorted catalogue, so the fingerprint follows the set
     /// and not the order the lists happen to be written in.
