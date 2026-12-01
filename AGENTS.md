@@ -69,8 +69,9 @@ not follow it does not count, and the pull request waits.
   reviewer builds and runs the code it reviews. A maintainer who has read
   the change adds the `review-requested` label. The review gate workflow
   records the head the label was added on; the reviewer only builds and
-  reviews that recorded head, never a later push, and removes the label
-  after the review (one review per label; a new push needs it again).
+  reviews that recorded head, never a later push, once per addition of the
+  label. The label stays; to ask for another review (after a push), add it
+  again.
 
 ### Accepted risks
 

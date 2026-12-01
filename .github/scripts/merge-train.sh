@@ -151,11 +151,22 @@ ensure_label() {
     --force >/dev/null
 }
 
+# Removes the train's label. Fails (and says so) when the edit fails: the
+# pull request then still rides, and the caller keeps the train occupied
+# for this tick rather than boarding a second one (tend_on_board runs in an
+# `if`, where set -e does not stop it).
+unboard() { # <number>
+  act gh pr edit "$1" -R "$repo" --remove-label "$label" >/dev/null && return 0
+  log "::error::#$1: could not remove the $label label; the train stays occupied this tick"
+  return 1
+}
+
 # Takes a pull request off the train: label off, auto-merge off, and a
-# comment saying why and how to get back on.
+# comment saying why and how to get back on. Fails, changing nothing else,
+# when the label cannot be removed.
 eject() { # <number> <reason>
   log "#$1 off the train: $2"
-  act gh pr edit "$1" -R "$repo" --remove-label "$label" >/dev/null || true
+  unboard "$1" || return 1
   act gh pr merge "$1" -R "$repo" --disable-auto || true
   act gh pr comment "$1" -R "$repo" --body "Merge train: $2
 
@@ -201,7 +212,8 @@ update_branch() { # <number> <head sha>
     return 0
   fi
   if ! gh api -X PUT "repos/$repo/pulls/$1/update-branch" -f "expected_head_sha=$2" >/dev/null; then
-    eject "$1" "merging \`$base\` into this branch failed (most likely a conflict). Merge \`$base\` and resolve it by hand."
+    # A failed eject leaves the pull request on board (1: try again next tick).
+    eject "$1" "merging \`$base\` into this branch failed (most likely a conflict). Merge \`$base\` and resolve it by hand." || return 1
     return 2
   fi
   # The update is asynchronous: the run to approve is on the new head.
@@ -233,11 +245,11 @@ tend_on_board() { # <prs json> <number>
 
   if [ "$(pr_field "$prs" "$n" '.autoMergeRequest != null')" != true ]; then
     log "#$n: auto-merge was disabled; taking it off the train"
-    act gh pr edit "$n" -R "$repo" --remove-label "$label" >/dev/null
+    unboard "$n" || return 0
     return 1
   fi
   if [ "$(pr_field "$prs" "$n" .mergeable)" = CONFLICTING ]; then
-    eject "$n" "this branch conflicts with \`$base\`."
+    eject "$n" "this branch conflicts with \`$base\`." || return 0
     return 1
   fi
   if [ "$(behind_by "$head")" -gt 0 ]; then
@@ -262,13 +274,13 @@ tend_on_board() { # <prs json> <number>
       approve_ci "$n" "$head" || true
       return 0 ;;
     failure)
-      eject "$n" "CI failed on ${head:0:8}, this branch brought up to date with \`$base\`."
+      eject "$n" "CI failed on ${head:0:8}, this branch brought up to date with \`$base\`." || return 0
       return 1 ;;
     success)
       # The stall deadline comes first: a gate that never publishes must not
       # hold the train either.
       if [ "$(minutes_on_board "$n")" -ge "$stall_minutes" ]; then
-        eject "$n" "the pull request has not merged after ${stall_minutes} minutes on the train, CI having passed on ${head:0:8} (a required check or review is missing?)."
+        eject "$n" "the pull request has not merged after ${stall_minutes} minutes on the train, CI having passed on ${head:0:8} (a required check or review is missing?)." || return 0
         return 1
       fi
       local gate
@@ -284,7 +296,7 @@ tend_on_board() { # <prs json> <number>
         success) ;;
         *)
           log "#$n off the train: the review gate is $gate on ${head:0:8}"
-          act gh pr edit "$n" -R "$repo" --remove-label "$label" >/dev/null
+          unboard "$n" || return 0
           act gh pr comment "$n" -R "$repo" --body "Merge train: CI passed on ${head:0:8}, but the review gate is $gate on it (see its status). Auto-merge stays on: the pull request boards again once the gate turns green." >/dev/null
           return 1 ;;
       esac

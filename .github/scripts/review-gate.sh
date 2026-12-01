@@ -74,7 +74,8 @@
 # added to that pull request on SHA. Run from a checkout of main with full
 # history. DRY_RUN=1 prints the changes instead of making them, and may
 # replay a pull request as it stood at AS_OF (an ISO time) with head
-# AS_HEAD, or read REVIEWS_FILE and COMMENTS_FILE (one JSON object per line,
+# AS_HEAD (reviews only: a waived pull request is refused, its waiver
+# history is not rebuilt), or read REVIEWS_FILE and COMMENTS_FILE (one JSON object per line,
 # as the API pages them) instead of the API:
 #   PR=903 GITHUB_REPOSITORY=mgth/Omniphony DRY_RUN=1 .github/scripts/review-gate.sh
 #   PR=901 AS_OF=2026-11-30T18:20:00Z AS_HEAD=f9477007 DRY_RUN=1 ...
@@ -430,7 +431,14 @@ n="${PR:?set SHA, or PR with DRY_RUN=1}"
 pr="$(gh api "repos/$repo/pulls/$n")" || { log "::error::#$n: could not read the pull request"; exit 1; }
 head="$(jq -r .head.sha <<<"$pr")"
 head="$(git rev-parse "${AS_HEAD:-$head}" 2>/dev/null || echo "${AS_HEAD:-$head}")"
-evaluate "$n" "$head" "$(jq --arg w "$waiver" '[.labels[].name] | index($w) != null' <<<"$pr")"
+waived="$(jq --arg w "$waiver" '[.labels[].name] | index($w) != null' <<<"$pr")"
+if [ -n "${AS_OF:-}" ] && [ "$waived" = true ]; then
+  # A replay reads today's labels and waiver records; it does not rebuild
+  # them as they stood at AS_OF, so its verdict would be wrong.
+  log "::error::#$n: AS_OF replays do not reconstruct waivers, and this pull request carries the $waiver label"
+  exit 1
+fi
+evaluate "$n" "$head" "$waived"
 if [ "$v_state" = success ]; then
   resolve_findings "$n" "$v_findings"
 fi
