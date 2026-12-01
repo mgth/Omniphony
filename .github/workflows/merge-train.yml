@@ -11,7 +11,7 @@ on:
   push:
     branches: [main]
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Review gate]
     types: [completed]
   pull_request_target:
     types: [auto_merge_enabled, auto_merge_disabled, closed]
@@ -32,33 +32,7 @@ permissions:
   actions: write        # approve the CI run GitHub holds for the train's update
 
 jobs:
-  review-gate:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      statuses: write
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          ref: main
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Check the review of every open pull request
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: all
-        run: .github/scripts/review-gate.sh
-
   tick:
-    # Sets the review-gate status first, so the train reads it fresh: the
-    # head its last update created has no review-gate run of its own (GitHub
-    # holds it, and the train approves only CI). A gate failure does not stop
-    # the train, which then reads the statuses as they are.
-    needs: review-gate
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

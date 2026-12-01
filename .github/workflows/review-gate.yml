@@ -5,10 +5,12 @@ name: Review gate
 # .github/scripts/review-gate.sh; this file only says when it runs.
 #
 # The verdict is the commit status `review-gate` on the pull request's head,
-# not this job's check: a status can be set from any run, so the merge train
-# (merge-train.yml) also sets it on the heads it creates, whose own
-# pull_request runs GitHub holds for approval. The script and its rules are
-# always taken from main, never from the pull request being judged.
+# not this job's check, which is named differently so that a branch rule on
+# `review-gate` can only match the status. The merge train dispatches this
+# workflow for the heads it creates (their own pull_request runs are held for
+# approval), so every status is written by a run of this file, one pull
+# request at a time. The script and its rules are always taken from main,
+# never from the pull request being judged.
 on:
   pull_request:
     branches: [main]
@@ -24,18 +26,23 @@ on:
         required: true
         default: all
 
-# Every run reads the whole review again, so only the latest one matters.
+# One writer per pull request: runs queue rather than overlap, so a run that
+# read an older review can never publish after one that read a newer one.
+# GitHub keeps only the newest waiting run, and each run reads the review
+# when it starts.
 concurrency:
   group: review-gate-${{ github.event.pull_request.number || inputs.pr }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
+  actions: write        # `pr: all` starts one run per pull request
   statuses: write       # the review-gate status on the head
   pull-requests: write  # resolve the reviewer's settled finding threads
 
 jobs:
-  review-gate:
+  evaluate:
+    name: Check the review
     # pull_request_review cannot filter on the base branch.
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-24.04

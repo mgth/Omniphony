@@ -90,11 +90,21 @@ ci_state() {
             else "failure" end'
 }
 
-# The review-gate status on a commit: success, pending, failure or none.
-# merge-train.yml sets it for every open pull request just before the tick.
+# The review-gate status on a commit (review-gate.sh): success, pending,
+# failure, error, or none when no run has looked at that commit yet.
 gate_state() { # <sha>
   gh api "repos/$repo/commits/$1/status" \
     --jq '[.statuses[] | select(.context == "review-gate")] | first | .state // "none"'
+}
+
+# Starts a review-gate run for a pull request. Its own pull_request run is
+# held for approval when the train pushed the head, and only review-gate.yml
+# writes the status, one run per pull request at a time. Its completion
+# triggers a tick.
+dispatch_gate() { # <number>
+  log "#$1: asking the review gate to look at its head"
+  act gh workflow run review-gate.yml -R "$repo" --ref "$base" -f pr="$1" \
+    || log "::warning::#$1: could not start the review gate"
 }
 
 behind_by() { gh api "repos/$repo/compare/$base...$1" --jq .behind_by; }
@@ -222,6 +232,7 @@ tend_on_board() { # <prs json> <number>
       case "$(gate_state "$head")" in
         none)
           log "#$n: CI passed on ${head:0:8}; the review gate has not looked at it yet"
+          dispatch_gate "$n"
           return 0 ;;
         pending|failure|error)
           log "#$n off the train: the review gate is not green on ${head:0:8}"
@@ -249,9 +260,14 @@ board_next() { # <prs json>
       eject "$n" "this branch conflicts with \`$base\`."
       continue
     fi
-    if [ "$(ci_state "$head")" != success ] || [ "$(gate_state "$head")" != success ]; then
+    if [ "$(ci_state "$head")" != success ]; then
       continue  # no chance yet: keeps its place
     fi
+    case "$(gate_state "$head")" in
+      success) ;;
+      none) dispatch_gate "$n"; continue ;;
+      *) continue ;;  # under review: keeps its place
+    esac
     log "#$n boards the train"
     ensure_label
     act gh pr edit "$n" -R "$repo" --add-label "$label" >/dev/null
