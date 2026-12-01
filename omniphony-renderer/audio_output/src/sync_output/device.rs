@@ -487,7 +487,7 @@ mod imp {
     }
 
     /// The host's output devices by name, one device alive at a time
-    /// ([`names_one_at_a_time`]: ASIO loads one driver at a time).
+    /// ([`super::names_one_at_a_time`]: ASIO loads one driver at a time).
     fn device_names(host: &cpal::Host) -> Option<Vec<String>> {
         host.output_devices()
             .map(|devices| super::names_one_at_a_time(devices, |d| d.name().ok()))
