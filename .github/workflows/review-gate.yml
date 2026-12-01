@@ -95,6 +95,21 @@ jobs:
           fi
           .github/scripts/review-gate.sh
 
+      # The pull request may have moved (a merge of main, say) while this job
+      # waited: its new head was then judged before the record existed.
+      # Evaluate the current head again now that it does; that run decides
+      # whether the waiver covers it.
+      - name: Re-check the current head if the pull request moved
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          now="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)"
+          if [ "$now" != "$SHA" ]; then
+            gh workflow run review-gate.yml -R "$GITHUB_REPOSITORY" --ref main -f sha="$now"
+          fi
+
   # A push moves the pull request off its old head: that commit may still be
   # another pull request's head, whose status it shared. Dispatched from its
   # own job, outside the new head's concurrency group (where a later event
