@@ -85,6 +85,8 @@ jobs:
           # The label change sets the pull request's updated_at: the record
           # carries it, so it can only count for this addition of the label.
           LABELED_AT: ${{ github.event.pull_request.updated_at }}
+          # The target then: only a grant made against main counts for main.
+          RECORD_BASE: ${{ github.event.pull_request.base.ref }}
           RECORD_PR: ${{ github.event.pull_request.number }}
         run: |
           if [ ! -x .github/scripts/review-gate.sh ]; then

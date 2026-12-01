@@ -71,8 +71,9 @@
 # head commit to publish for, or `all`, which starts one run per open head
 # into main) or PR (one pull request, DRY_RUN only: prints its verdict, as the
 # local review queue reads it). RECORD_LABEL=<label> RECORD_PR=<number> with
-# SHA and LABELED_AT (the event's time) only records that the label was just
-# added to that pull request on SHA. Run from a checkout of main with full
+# SHA, LABELED_AT (the event's time) and RECORD_BASE (the pull request's
+# target then) only records that the label was just added to that pull
+# request on SHA; only records with base main count. Run from a checkout of main with full
 # history. DRY_RUN=1 prints the changes instead of making them, and may read
 # REVIEWS_FILE and COMMENTS_FILE (one JSON object per line, as the API pages
 # them) instead of the API, for tests on fixtures. There is no replay of a
@@ -116,12 +117,16 @@ have_commit() { # <sha>
 covered() { # <reviewed> <head>
   local mb rmb merged
   have_commit "$1" && have_commit "$2" || return 1
-  mb="$(git merge-base "origin/$base" "$2")" || return 1
+  # One best common ancestor each, or no coverage: with several (criss-
+  # cross merges), the tree computed from one of them need not be what the
+  # merge into main gives.
+  mb="$(git merge-base --all "origin/$base" "$2")" || return 1
+  rmb="$(git merge-base --all "origin/$base" "$1")" || return 1
+  [ "$(wc -l <<<"$mb")" = 1 ] && [ "$(wc -l <<<"$rmb")" = 1 ] || return 1
   # The head must not sit on an older main than the reviewed commit did: a
   # force-push onto an earlier base can rebuild the same tree while the
   # change against today's main grows (a feature main reverted since
   # comes back on merge).
-  rmb="$(git merge-base "origin/$base" "$1")" || return 1
   git merge-base --is-ancestor "$rmb" "$mb" || return 1
   merged="$(git merge-tree --write-tree --no-messages "$1" "$mb" 2>/dev/null)" || return 1
   [ "$merged" = "$(git rev-parse "$2^{tree}")" ]
@@ -255,7 +260,9 @@ label_sha() { # <kind> <label> <number>
   near="$(awk -v c="$cut" '$0 >= c' <<<"$added" | wc -l)"
   [ "$near" -le 1 ] || return 0
   cut="$(date -u -d "$latest - $label_skew seconds" +%Y-%m-%dT%H:%M:%SZ)"
-  { grep -E "^<!-- review-gate $1 sha=[0-9a-f]{40} run=[0-9]+ at=[0-9TZ:-]+ -->$" <<<"$comments" || true; } \
+  # Only a grant made while the pull request targeted main counts: a
+  # waiver against another base covered a different change.
+  { grep -E "^<!-- review-gate $1 sha=[0-9a-f]{40} run=[0-9]+ at=[0-9TZ:-]+ base=$base -->$" <<<"$comments" || true; } \
     | sed -E 's/.*sha=([0-9a-f]{40}) run=([0-9]+) at=([0-9TZ:-]+).*/\2 \3 \1/' \
     | while read -r run at sha; do
         [[ "$at" < "$cut" ]] || echo "$run $sha"
@@ -277,7 +284,7 @@ record_label() { # <label> <number> <sha>
   esac
   log "#$2: recording the $1 label on ${3:0:8}"
   act gh api -X POST "repos/$repo/issues/$2/comments" \
-    -f body="<!-- review-gate $kind sha=$3 run=${GITHUB_RUN_ID:-0} at=${LABELED_AT:?} -->
+    -f body="<!-- review-gate $kind sha=$3 run=${GITHUB_RUN_ID:-0} at=${LABELED_AT:?} base=${RECORD_BASE:?} -->
 Review gate: $text" >/dev/null
 }
 
