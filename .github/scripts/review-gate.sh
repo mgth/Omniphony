@@ -209,8 +209,8 @@ resolve_findings() { # <number> <json array of node ids>
 # Sets the status on a commit, unless it already says the same.
 publish() { # <sha> <state> <description>
   local now
-  now="$(gh api "repos/$repo/commits/$1/statuses" \
-    --jq "[.[] | select(.context == \"$context\")] | first | \"\(.state) \(.description)\"" 2>/dev/null || true)"
+  now="$(gh api "repos/$repo/commits/$1/statuses?per_page=100" --paginate \
+    --jq ".[] | select(.context == \"$context\") | \"\(.state) \(.description)\"" 2>/dev/null | head -n 1 || true)"
   if [ "$now" = "$2 ${3:0:140}" ]; then
     return 0
   fi

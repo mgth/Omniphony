@@ -95,8 +95,16 @@ ci_state() {
 # (no output) when the status cannot be read, which callers must not take
 # for "none".
 gate_state() { # <sha>
-  gh api "repos/$repo/commits/$1/status" \
-    --jq '[.statuses[] | select(.context == "review-gate")] | first | .state // "none"'
+  # Every page of the commit's statuses (newest first): the combined-status
+  # endpoint pages its contexts, and the gate can sit past the first page.
+  local states
+  states="$(gh api "repos/$repo/commits/$1/statuses?per_page=100" --paginate \
+    --jq '.[] | select(.context == "review-gate") | .state')" || return 1
+  if [ -n "$states" ]; then
+    head -n 1 <<<"$states"
+  else
+    echo none
+  fi
 }
 
 # Starts a review-gate run for a head the train pushed: a push with the
