@@ -2922,7 +2922,7 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
         help_i18n_key: Some("help.binaural.trackSource"),
         legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_SOURCE),
         set: |live, raw, _env| {
-            let source = crate::binaural::HeadTrackingSource::from_str(raw_str(raw)?)?;
+            let source = crate::binaural::HeadTrackingSource::parse(raw_str(raw)?)?;
             live.binaural.tracking.source = source;
             Some(source.as_str().to_string())
         },
@@ -2937,14 +2937,14 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
             } else if ht
                 .source
                 .as_deref()
-                .is_none_or(|s| crate::binaural::HeadTrackingSource::from_str(s).is_some())
+                .is_none_or(|s| crate::binaural::HeadTrackingSource::parse(s).is_some())
             {
                 ht.source = None;
             }
         },
         config_seed: |live, render, _env| {
             if let Some(raw) = head_tracking_cfg(render).and_then(|h| h.source.as_deref()) {
-                match crate::binaural::HeadTrackingSource::from_str(raw) {
+                match crate::binaural::HeadTrackingSource::parse(raw) {
                     Some(source) => live.binaural.tracking.source = source,
                     None => log::warn!(
                         "render.binaural.head_tracking.source: unknown value '{raw}', \

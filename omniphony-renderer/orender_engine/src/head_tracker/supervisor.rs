@@ -1314,7 +1314,8 @@ mod tests {
             change(&mut live);
             live.binaural.head_pose = renderer::binaural::HeadPose::identity();
         };
-        let changes: [(&str, &dyn Fn(&mut renderer::live_params::LiveParams)); 4] = [
+        type Change<'a> = (&'a str, &'a dyn Fn(&mut renderer::live_params::LiveParams));
+        let changes: [Change; 4] = [
             ("the OSC source", &|live| {
                 live.binaural.tracking.source = HeadTrackingSource::Osc
             }),

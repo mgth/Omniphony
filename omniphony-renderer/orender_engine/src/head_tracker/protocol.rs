@@ -57,7 +57,7 @@ fn parse_pose(rest: &str) -> Option<HeadPose> {
 
 fn parse_status(rest: &str) -> Option<HeadTrackerStatus> {
     let json: serde_json::Value = serde_json::from_str(rest.trim()).ok()?;
-    let state = HelperState::from_str(json.get("state")?.as_str()?)?;
+    let state = HelperState::parse(json.get("state")?.as_str()?)?;
     // `off` and `missing` are the engine's own words, never the helper's.
     if matches!(state, HelperState::Off | HelperState::Missing) {
         return None;

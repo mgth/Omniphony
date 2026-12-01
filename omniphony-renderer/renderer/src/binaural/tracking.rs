@@ -120,7 +120,7 @@ pub const DEFAULT_SONY_PORT: u16 = 4243;
 impl HeadTrackingSource {
     pub const ALL: [&'static str; 3] = ["osc", "nx", "sony"];
 
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "osc" => Some(Self::Osc),
             "nx" => Some(Self::Nx),
@@ -163,7 +163,7 @@ pub enum HelperState {
 }
 
 impl HelperState {
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "off" => Self::Off,
             "missing" => Self::Missing,
@@ -526,10 +526,10 @@ mod tests {
         t.source = HeadTrackingSource::Osc;
         assert!(!t.in_use());
         for name in HeadTrackingSource::ALL {
-            let source = HeadTrackingSource::from_str(name).unwrap();
+            let source = HeadTrackingSource::parse(name).unwrap();
             assert_eq!(source.as_str(), name);
         }
-        assert_eq!(HeadTrackingSource::from_str("bogus"), None);
+        assert_eq!(HeadTrackingSource::parse("bogus"), None);
     }
 
     #[test]
