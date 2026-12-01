@@ -51,7 +51,7 @@ impl Overlay {
     }
 
     /// A title key and a body key that do not share a prefix
-    /// (`input.clockInfoTitle` / `input.clockInfoBody`).
+    /// (`distance.modelInfoTitle` / `distance.modelInfoBody`).
     pub fn keys(title_key: &str, body_key: &str) -> Self {
         Self {
             title: t(title_key).to_owned(),

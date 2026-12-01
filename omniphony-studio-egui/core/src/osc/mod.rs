@@ -736,7 +736,7 @@ fn apply_connection_reset(model: &mut Live, request: u64) {
 
 fn reset_connection_model(model: &mut Live) {
     // Keep local choices and logs. Every measurement, test run and fetched
-    // schema belongs to the old producer, including auto-tune's revert data.
+    // schema belongs to the old producer.
     model.app.reset_runtime_state();
     let app = std::mem::replace(
         &mut model.app,

@@ -72,6 +72,12 @@ pub struct RoomRatio {
     /// source read it, the room's own geometry does not.
     #[serde(skip)]
     pub sphere: bool,
+    /// Whether this is the direct headphone path's frame, which reads a
+    /// direction and a distance straight off a position, past the room's
+    /// walls too: a position is drawn where it is, not clamped into the room
+    /// (the object test's orbit, #892). Like `sphere`, never on the wire.
+    #[serde(skip)]
+    pub direct: bool,
 }
 
 fn default_room_scale_m() -> f64 {
@@ -89,6 +95,7 @@ impl Default for RoomRatio {
             center_blend: 0.5,
             scale_m: 1.0,
             sphere: false,
+            direct: false,
         }
     }
 }
@@ -208,6 +215,33 @@ impl BrirGeometry {
 }
 
 impl RoomRatio {
+    /// The object test's orbit point `offset` away from its placed `base`
+    /// (the circle's radius times its plane's unit vectors), in this frame:
+    /// a mirror of the renderer's `ObjectTestRotation::position_in` (#892).
+    /// On the speakers and the headphone paths that pan on loudspeakers the
+    /// circle is in room coordinates, clamped into the room per axis; on the
+    /// direct headphone path it is not clamped, and when that path reads
+    /// the listener's sphere the circle is drawn round `base` as heard and
+    /// stored as the reading's inverse.
+    pub fn orbit_point(&self, base: [f64; 3], offset: [f64; 3]) -> [f64; 3] {
+        use omniphony_geometry::f64 as g;
+        let centre = if self.direct && self.sphere {
+            g::sphere_reading(base)
+        } else {
+            base
+        };
+        let point = [
+            centre[0] + offset[0],
+            centre[1] + offset[1],
+            centre[2] + offset[2],
+        ];
+        match (self.direct, self.sphere) {
+            (true, true) => g::inverse_sphere_reading(point),
+            (true, false) => point,
+            (false, _) => point.map(|value| value.clamp(-1.0, 1.0)),
+        }
+    }
+
     /// The unit cube: no warp at all, every half-axis one unit, `scale_m`
     /// metres to the unit. What the direct binaural path renders in (the
     /// renderer's `RoomRatios::UNIT`, scaled by its `unit_scale_m`).
@@ -221,6 +255,7 @@ impl RoomRatio {
             center_blend: 0.0,
             scale_m,
             sphere: false,
+            direct: false,
         }
     }
 }
@@ -491,11 +526,6 @@ pub struct RenderBackendState {
     pub frozen_room_ratio: bool,
     #[serde(rename = "frozenSpeakers", alias = "frozen_speakers")]
     pub frozen_speakers: bool,
-    #[serde(
-        rename = "restoreBackendAvailable",
-        alias = "restore_backend_available"
-    )]
-    pub restore_backend_available: bool,
     pub hybrid: HybridState,
     /// Selectable backends with their declared param schema: `[{ id, label,
     /// params: [...] }]`. Passed through verbatim so the UI can populate the
@@ -1011,6 +1041,7 @@ impl AppState {
         match self.render_path() {
             RenderPath::Direct => RoomRatio {
                 sphere: self.reads_on_sphere(),
+                direct: true,
                 ..RoomRatio::unit(self.binaural_unit_scale_m())
             },
             // A renderer that publishes no measured room pans in the live
@@ -1229,6 +1260,7 @@ impl AppState {
                 center_blend: 0.5,
                 scale_m: 1.0,
                 sphere: false,
+                direct: false,
             },
             ..Default::default()
         }
@@ -1773,4 +1805,44 @@ pub struct RenderBridge {
     pub families: Vec<String>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod orbit_tests {
+    use super::RoomRatio;
+
+    /// The object test's orbit preview mirrors the renderer's frames (#892):
+    /// a radius-1.3 circle is clamped onto the walls on the speakers, left a
+    /// circle on the direct path, and heard as a circle on the sphere.
+    #[test]
+    fn the_orbit_preview_follows_the_outputs_frame() {
+        let room = RoomRatio::unit(1.0);
+        let direct = RoomRatio {
+            direct: true,
+            ..room.clone()
+        };
+        let sphere = RoomRatio {
+            sphere: true,
+            ..direct.clone()
+        };
+        let length = |p: [f64; 3]| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        let mut clamped_min = f64::INFINITY;
+        for step in 0..360 {
+            let (s, c) = (step as f64).to_radians().sin_cos();
+            let offset = [1.3 * c, 1.3 * s, 0.0];
+            let walls = room.orbit_point([0.0; 3], offset);
+            clamped_min = clamped_min.min(length(walls));
+            assert!(walls.iter().all(|v| v.abs() <= 1.0));
+            assert!((length(direct.orbit_point([0.0; 3], offset)) - 1.3).abs() < 1e-9);
+            let heard =
+                omniphony_geometry::f64::sphere_reading(sphere.orbit_point([0.0; 3], offset));
+            for axis in 0..3 {
+                assert!(
+                    (heard[axis] - offset[axis]).abs() < 1e-9,
+                    "{offset:?} heard at {heard:?}"
+                );
+            }
+        }
+        assert!((clamped_min - 1.0).abs() < 1e-9);
+    }
 }

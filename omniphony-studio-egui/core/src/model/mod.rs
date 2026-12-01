@@ -3,6 +3,7 @@
 //! host until the two hosts share one crate.
 
 pub mod app_state;
+pub mod backends;
 pub mod binaural;
 pub mod layouts;
 pub mod perceived;
