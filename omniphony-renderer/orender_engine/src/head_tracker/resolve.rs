@@ -166,13 +166,46 @@ pub fn resolve() -> Result<Resolved, String> {
 
 /// The directory of the module (shared library, or executable when the
 /// engine is linked in) this code was loaded from, as the dynamic loader
-/// reports it. `None` when the loader cannot say, or names it by a relative
-/// path (glibc reports the main program by its `argv[0]`): the executable's
-/// own directory comes from [`std::env::current_exe`] instead.
+/// reports it. The loader may report the path the module was opened by,
+/// relative (`dlopen("./bundle/liborender.so")`, or glibc's `argv[0]` for
+/// the main program): on Linux the file mapped at this code's address is
+/// read from `/proc/self/maps` instead, which is absolute; elsewhere a
+/// relative answer is dropped (`None`), the working directory having
+/// possibly changed since the load.
 pub fn engine_module_dir() -> Option<PathBuf> {
-    module_path()
-        .filter(|path| path.is_absolute())
-        .and_then(|path| path.parent().map(Path::to_path_buf))
+    let path = module_path()?;
+    let path = if path.is_absolute() {
+        path
+    } else {
+        mapped_module_path()?
+    };
+    path.parent().map(Path::to_path_buf)
+}
+
+/// The absolute path of the file mapped at this function's address, from
+/// `/proc/self/maps` (`start-end perms offset dev inode path`).
+#[cfg(target_os = "linux")]
+fn mapped_module_path() -> Option<PathBuf> {
+    let addr = mapped_module_path as fn() -> Option<PathBuf> as usize;
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    maps.lines().find_map(|line| {
+        let mut fields = line.splitn(6, ' ');
+        let (start, end) = fields.next()?.split_once('-')?;
+        let (start, end) = (
+            usize::from_str_radix(start, 16).ok()?,
+            usize::from_str_radix(end, 16).ok()?,
+        );
+        if !(start..end).contains(&addr) {
+            return None;
+        }
+        let path = PathBuf::from(fields.nth(4)?.trim_start());
+        path.is_absolute().then_some(path)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mapped_module_path() -> Option<PathBuf> {
+    None
 }
 
 /// The file the module containing this function was loaded from.
@@ -734,6 +767,20 @@ mod tests {
         assert_eq!(found.path, helper);
         assert!(resolve_in(Some(exe_dir), None, &env, false).is_err());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The file mapped at this code's address, the fallback for a module
+    /// the loader names by a relative path, is the test executable,
+    /// absolute.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_mapped_module_is_this_executable() {
+        let mapped = mapped_module_path().expect("this code is mapped from a file");
+        assert!(mapped.is_absolute(), "{}", mapped.display());
+        assert_eq!(
+            mapped.canonicalize().unwrap(),
+            std::env::current_exe().unwrap().canonicalize().unwrap()
+        );
     }
 
     /// The loader names the module holding this code (here the test
