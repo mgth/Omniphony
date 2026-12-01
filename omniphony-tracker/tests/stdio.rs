@@ -110,6 +110,60 @@ fn exits_on_stdin_eof() {
     assert!(status.success(), "{status:?}");
 }
 
+/// The reader of stdout goes away while stdin stays open and the source is
+/// idle (no sample, so no write would notice): the helper exits and frees its
+/// port.
+#[cfg(target_os = "linux")]
+#[test]
+fn exits_when_stdout_closes_while_idle() {
+    let mut child = Command::new(BIN)
+        .args([
+            "run",
+            "--output",
+            "stdio",
+            "--source",
+            "sony",
+            "--sony-port",
+            "0",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn helper");
+    let _stdin = child.stdin.take();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut port = None;
+    for _ in 0..2 {
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        if line.contains("\"waiting\"") {
+            let json: serde_json::Value = serde_json::from_str(&line[2..]).unwrap();
+            let message = json["message"].as_str().unwrap();
+            port = message
+                .rsplit(':')
+                .next()
+                .and_then(|p| p.parse::<u16>().ok());
+        }
+    }
+    let port = port.expect("waiting status with its port");
+    drop(stdout);
+
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("helper did not exit when its stdout reader went away");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status:?}");
+    UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).expect("the port is free again");
+}
+
 #[test]
 fn streams_poses_and_status_then_goes_stale() {
     let mut helper = Helper::spawn(0);

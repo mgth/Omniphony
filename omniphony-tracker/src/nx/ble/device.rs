@@ -169,7 +169,14 @@ impl Adapters {
 
     /// Move to the next adapter there is now (wrapping round; the same one when
     /// it is the only one). None at all is an error.
+    ///
+    /// On macOS CoreBluetooth has a single adapter, and btleplug builds a new
+    /// one (with its own CoreBluetooth thread, never stopped) on every
+    /// `adapters()` call, so the current one is kept as it is.
     pub async fn advance(&mut self) -> Result<(), NxError> {
+        if cfg!(target_os = "macos") {
+            return Ok(());
+        }
         let adapters = self.manager.adapters().await?;
         if adapters.is_empty() {
             return Err(NxError::NoAdapter);

@@ -87,6 +87,65 @@ impl Shutdown {
     }
 }
 
+impl Shutdown {
+    /// Background thread: request shutdown as soon as the reader of stdout
+    /// (a pipe or socket) is gone, not only at the next write — an idle
+    /// source may never write again, and would keep its device or port.
+    ///
+    /// Unix only, through `poll`, which reports the closed peer as an error or
+    /// hang-up on the write end. On Windows an anonymous pipe has no such
+    /// signal; there the engine closing stdin (it closes both when it lets the
+    /// helper go) remains the way out.
+    #[cfg(unix)]
+    pub fn watch_stdout_closed(&self) {
+        // SAFETY: `fstat` fills a zeroed, owned `stat` for fd 1.
+        let kind = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(libc::STDOUT_FILENO, &mut st) != 0 {
+                return;
+            }
+            st.st_mode & libc::S_IFMT
+        };
+        if kind != libc::S_IFIFO && kind != libc::S_IFSOCK {
+            return; // a terminal or a file has no reader to lose
+        }
+        let me = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("stdout-closed".into())
+            .spawn(move || {
+                loop {
+                    let mut fd = libc::pollfd {
+                        fd: libc::STDOUT_FILENO,
+                        events: 0,
+                        revents: 0,
+                    };
+                    // SAFETY: one valid pollfd; no events requested, so only
+                    // POLLERR / POLLHUP / POLLNVAL can wake it.
+                    let n = unsafe { libc::poll(&mut fd, 1, -1) };
+                    if n < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        return;
+                    }
+                    if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                        break;
+                    }
+                }
+                // Arm the deadline first: a log line can block on stderr.
+                me.request();
+                debug!("stdout closed — shutting down");
+            });
+        if let Err(e) = spawned {
+            warn!("cannot watch stdout: {e}");
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn watch_stdout_closed(&self) {}
+}
+
 /// Exit the process after `grace` unless `main` returns first. A requested
 /// shutdown is a success, so the code is 0 either way.
 ///

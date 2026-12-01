@@ -57,6 +57,8 @@ fn run(args: RunArgs) -> ExitCode {
         OutputKind::Stdio => {
             // The engine holds the write end of our stdin: EOF means it is gone.
             shutdown.watch_stdin_eof();
+            // And it reads our stdout: a reader gone means nobody listens.
+            shutdown.watch_stdout_closed();
             Output::stdio(shutdown.clone())
         }
         OutputKind::Osc => {

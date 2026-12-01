@@ -175,11 +175,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                 // open stream: the tracker may stream before acknowledging
                 // the start, and a slow gauge must not hold back the poses.
                 let mut start = Some(tokio::spawn(ble::send_start(&tracker, opts.rate_hz)));
-                let peripheral = tracker.peripheral.clone();
-                let mut battery =
-                    Battery::Reading(tokio::spawn(
-                        async move { ble::read_battery(&peripheral).await },
-                    ));
+                let mut battery = Battery::start(tracker.peripheral.clone());
                 follow_stream(
                     &mut stream,
                     &tracker,
@@ -190,9 +186,6 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                 )
                 .await;
                 if let Some(task) = start {
-                    task.abort();
-                }
-                if let Battery::Reading(task) = battery {
                     task.abort();
                 }
             }
@@ -310,49 +303,101 @@ async fn follow_stream<S>(
     }
 }
 
-/// The battery reading of one connection: in flight beside the stream, then
-/// known.
-enum Battery {
-    Reading(tokio::task::JoinHandle<BatteryStatus>),
-    Known(BatteryStatus),
+/// The battery gauge of one connection, read beside the stream (never
+/// before it: a slow gauge must not hold back the poses) at connect and then
+/// every [`BATTERY_REFRESH`], since a connection can last a whole listening
+/// session while the batteries run down. An unfinished read is aborted when
+/// the connection ends.
+struct Battery {
+    peripheral: btleplug::platform::Peripheral,
+    task: Option<tokio::task::JoinHandle<BatteryStatus>>,
+    known: Option<BatteryStatus>,
+    last_read: Instant,
 }
 
 impl Battery {
-    /// Once the read has finished: log it and publish the level (and a
-    /// warning about it, if any). Costs a flag check until then.
-    async fn collect(&mut self, out: &mut Output) {
-        let Battery::Reading(task) = self else {
-            return;
+    fn start(peripheral: btleplug::platform::Peripheral) -> Self {
+        let mut battery = Self {
+            peripheral,
+            task: None,
+            known: None,
+            last_read: Instant::now(),
         };
-        if !task.is_finished() {
-            return;
-        }
-        let status = task.await.unwrap_or(BatteryStatus::Unreadable);
-        *self = Battery::Known(status);
-        ble::log_battery(status);
-        let warning = self.warning();
-        out.update(|s| {
-            s.battery = match status {
-                BatteryStatus::Ok(pct) => Some(pct),
-                _ => None,
-            };
-            if let Some(warning) = warning {
-                s.message = Some(warning.to_string());
+        battery.spawn_read();
+        battery
+    }
+
+    fn spawn_read(&mut self) {
+        let peripheral = self.peripheral.clone();
+        self.task = Some(tokio::spawn(
+            async move { ble::read_battery(&peripheral).await },
+        ));
+    }
+
+    /// Publish a finished read, or start the next one when it is due. Costs
+    /// a flag check (or a clock read) otherwise.
+    async fn collect(&mut self, out: &mut Output) {
+        match &self.task {
+            Some(task) if task.is_finished() => {
+                let task = self.task.take().expect("matched Some");
+                let status = task.await.unwrap_or(BatteryStatus::Unreadable);
+                self.last_read = Instant::now();
+                publish_battery(&mut self.known, status, out);
             }
-        });
+            Some(_) => {}
+            None if self.last_read.elapsed() >= BATTERY_REFRESH => self.spawn_read(),
+            None => {}
+        }
     }
 
     /// The status message the battery calls for, once read.
     fn warning(&self) -> Option<&'static str> {
-        battery_warning(self.known()?)
+        battery_warning(self.known?)
     }
 
     fn known(&self) -> Option<BatteryStatus> {
-        match self {
-            Battery::Known(status) => Some(*status),
-            Battery::Reading(_) => None,
+        self.known
+    }
+}
+
+impl Drop for Battery {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
         }
     }
+}
+
+/// How often a connected tracker's battery is read again.
+const BATTERY_REFRESH: Duration = Duration::from_secs(60);
+
+/// Take a battery reading into `known` and the status: the level, and the
+/// warning it calls for. A warning that no longer applies is cleared (only
+/// when it is still the message shown). A refresh that fails after a good
+/// reading keeps that reading: one failed GATT read on a live link is not a
+/// flat battery.
+fn publish_battery(known: &mut Option<BatteryStatus>, status: BatteryStatus, out: &mut Output) {
+    if matches!(*known, Some(BatteryStatus::Ok(_))) && status == BatteryStatus::Unreadable {
+        debug!("battery refresh failed — keeping the last reading");
+        return;
+    }
+    let before = known.and_then(battery_warning);
+    if *known != Some(status) {
+        ble::log_battery(status);
+    }
+    *known = Some(status);
+    let warning = battery_warning(status);
+    out.update(|s| {
+        s.battery = match status {
+            BatteryStatus::Ok(pct) => Some(pct),
+            _ => None,
+        };
+        match warning {
+            Some(warning) => s.message = Some(warning.to_string()),
+            None if before.is_some() && s.message.as_deref() == before => s.message = None,
+            None => {}
+        }
+    });
 }
 
 /// A pose arrived. Entering `receiving` drops a doze or connect message but
@@ -412,6 +457,55 @@ mod tests {
         assert!(hint(BatteryStatus::Ok(10)).contains("low"));
         assert!(hint(BatteryStatus::Ok(90)).contains("Short-press"));
         assert!(never_started_hint(None).contains("Short-press"));
+    }
+
+    fn test_output() -> (Output, std::net::UdpSocket) {
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let settings = crate::output::OscSettings {
+            target: sink.local_addr().unwrap().to_string(),
+            address: "/test".into(),
+            max_hz: 60.0,
+            smoothing: 0.0,
+            recenter_on_start: false,
+        };
+        let out = Output::osc(
+            &settings,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Shutdown::new(),
+        )
+        .unwrap();
+        (out, sink)
+    }
+
+    #[test]
+    fn a_battery_refresh_updates_the_level_and_its_warning() {
+        let (mut out, _sink) = test_output();
+        let mut known = None;
+        receiving(&mut out, None);
+
+        publish_battery(&mut known, BatteryStatus::Ok(21), &mut out);
+        assert_eq!(out.status().battery, Some(21));
+        assert_eq!(out.status().message, None);
+
+        // The gauge drops below the threshold while the link stays up.
+        publish_battery(&mut known, BatteryStatus::Ok(20), &mut out);
+        let low = battery_warning(BatteryStatus::Ok(20));
+        assert_eq!(out.status().battery, Some(20));
+        assert_eq!(out.status().message.as_deref(), low);
+
+        // One failed refresh keeps the last good reading and its warning.
+        publish_battery(&mut known, BatteryStatus::Unreadable, &mut out);
+        assert_eq!(known, Some(BatteryStatus::Ok(20)));
+        assert_eq!(out.status().battery, Some(20));
+        assert_eq!(out.status().message.as_deref(), low);
+
+        // Fresh batteries clear the warning it published, not another message.
+        publish_battery(&mut known, BatteryStatus::Ok(90), &mut out);
+        assert_eq!(out.status().battery, Some(90));
+        assert_eq!(out.status().message, None);
+        out.update(|s| s.message = Some("something else".into()));
+        publish_battery(&mut known, BatteryStatus::Ok(89), &mut out);
+        assert_eq!(out.status().message.as_deref(), Some("something else"));
     }
 
     #[test]
