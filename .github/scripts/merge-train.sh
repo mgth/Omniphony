@@ -12,7 +12,8 @@
 #
 # The queue is the open pull requests into main with auto-merge enabled,
 # oldest enablement first. A pull request boards only when the latest CI run
-# on its head passed: one that is red or still running has no chance yet and
+# on its head passed and its review-gate status (review-gate.sh) is green:
+# one that is red, still running or still under review has no chance yet and
 # keeps its place. The pull request on board carries the `merge-train` label.
 # Each tick, run on every push to main, every finished CI run, every
 # auto-merge enablement and on a schedule as a backstop, does at most one of:
@@ -21,6 +22,9 @@
 #   - on board, CI held for approval: approve it;
 #   - on board, CI running: wait;
 #   - on board, CI green: wait for auto-merge, which GitHub does itself;
+#   - on board, CI green but the review gate no longer green (the update
+#     changed the reviewed change): take it off the train, auto-merge left
+#     on, until a new review turns the gate green again;
 #   - on board, CI red, conflicting, or stuck: put it off the train,
 #     disable its auto-merge and say why in a comment; re-enabling auto-merge
 #     puts it back in the queue;
@@ -84,6 +88,13 @@ ci_state() {
             elif .status != "completed" then "pending"
             elif .conclusion == "success" then "success"
             else "failure" end'
+}
+
+# The review-gate status on a commit: success, pending, failure or none.
+# merge-train.yml sets it for every open pull request just before the tick.
+gate_state() { # <sha>
+  gh api "repos/$repo/commits/$1/status" \
+    --jq '[.statuses[] | select(.context == "review-gate")] | first | .state // "none"'
 }
 
 behind_by() { gh api "repos/$repo/compare/$base...$1" --jq .behind_by; }
@@ -208,6 +219,16 @@ tend_on_board() { # <prs json> <number>
       eject "$n" "CI failed on ${head:0:8}, this branch brought up to date with \`$base\`."
       return 1 ;;
     success)
+      case "$(gate_state "$head")" in
+        none)
+          log "#$n: CI passed on ${head:0:8}; the review gate has not looked at it yet"
+          return 0 ;;
+        pending|failure|error)
+          log "#$n off the train: the review gate is not green on ${head:0:8}"
+          act gh pr edit "$n" -R "$repo" --remove-label "$label" >/dev/null
+          act gh pr comment "$n" -R "$repo" --body "Merge train: CI passed on ${head:0:8}, but the review gate is not green on it (see its status). Auto-merge stays on: the pull request boards again once the gate turns green." >/dev/null
+          return 1 ;;
+      esac
       if [ "$(minutes_on_board "$n")" -ge "$stall_minutes" ]; then
         eject "$n" "the pull request has not merged after ${stall_minutes} minutes on the train, CI having passed on ${head:0:8} (a required check or review is missing?)."
         return 1
@@ -228,7 +249,7 @@ board_next() { # <prs json>
       eject "$n" "this branch conflicts with \`$base\`."
       continue
     fi
-    if [ "$(ci_state "$head")" != success ]; then
+    if [ "$(ci_state "$head")" != success ] || [ "$(gate_state "$head")" != success ]; then
       continue  # no chance yet: keeps its place
     fi
     log "#$n boards the train"
@@ -246,7 +267,7 @@ board_next() { # <prs json>
     fi
     return 0
   done
-  log "no candidate: nothing with auto-merge enabled and a green CI"
+  log "no candidate: nothing with auto-merge enabled, a green CI and a green review gate"
   return 1
 }
 

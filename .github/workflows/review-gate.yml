@@ -1,0 +1,61 @@
+name: Review gate
+
+# A pull request into main merges only once the automated review has seen the
+# change that lands and left no P0-P2 finding open. The rules are in
+# .github/scripts/review-gate.sh; this file only says when it runs.
+#
+# The verdict is the commit status `review-gate` on the pull request's head,
+# not this job's check: a status can be set from any run, so the merge train
+# (merge-train.yml) also sets it on the heads it creates, whose own
+# pull_request runs GitHub holds for approval. The script and its rules are
+# always taken from main, never from the pull request being judged.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number, or `all` for every open one into main
+        required: true
+        default: all
+
+# Every run reads the whole review again, so only the latest one matters.
+concurrency:
+  group: review-gate-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  statuses: write       # the review-gate status on the head
+  pull-requests: write  # resolve the reviewer's settled finding threads
+
+jobs:
+  review-gate:
+    # pull_request_review cannot filter on the base branch.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Full history of main: the gate compares the pull request's change at
+      # the reviewed commit and at the head. Commits it lacks are fetched.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+        run: |
+          if [ ! -x .github/scripts/review-gate.sh ]; then
+            echo "::notice::review-gate.sh is not on main yet; nothing to check"
+            exit 0
+          fi
+          .github/scripts/review-gate.sh
