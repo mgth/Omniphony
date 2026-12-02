@@ -83,17 +83,14 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
 
     while !shutdown.requested() {
         out.set_state(State::Scanning, None);
-        let found = match adapters.start_discovery().await {
-            Err(e) => Err(e),
-            Ok(()) => tokio::select! {
-                r = ble::scan_for_match(adapters.current(), opts) => r,
-                _ = wait_shutdown(shutdown) => {
-                    // The dropped scan never reached its own stop: release the
-                    // discovery session so BlueZ does not keep it for this client.
-                    ble::stop_scan(adapters.current()).await;
-                    return Ok(());
-                }
-            },
+        let found = tokio::select! {
+            r = ble::scan_for_match(adapters.current(), opts) => r,
+            _ = wait_shutdown(shutdown) => {
+                // The dropped scan never reached its own stop: release the
+                // discovery session so BlueZ does not keep it for this client.
+                ble::stop_scan(adapters.current()).await;
+                return Ok(());
+            }
         };
         let target = match found {
             Ok(t) => t,

@@ -148,25 +148,15 @@ pub struct Adapters {
     current: Adapter,
     /// The current adapter's name, to find its place in a fresh listing.
     key: String,
-    /// Whether discovery runs on `current` for good ([`DISCOVERY_STAYS_ON`]).
-    discovering: bool,
     /// How many adapters the last listing had.
     count: usize,
 }
 
-/// CoreBluetooth (macOS) and WinRT (Windows) give one adapter, and btleplug
-/// 0.11.8 builds a new one on every `adapters()` call, which is never released:
-/// a CoreBluetooth thread on macOS, a radio `StateChanged` handler on Windows.
-/// There the adapter is listed once and kept. (WinRT also names every adapter
-/// "WinRT", so they could not be told apart anyway.)
+/// Where the one adapter listed at start is kept, never listed again: every
+/// CoreBluetooth (macOS) `adapters()` call builds another adapter with its own
+/// thread, and WinRT (Windows) names every adapter "WinRT", so they cannot be
+/// told apart to rotate through them.
 const SINGLE_ADAPTER: bool = cfg!(any(target_os = "macos", windows));
-
-/// btleplug 0.11.8's WinRT backend adds a `Received` handler to the adapter's
-/// advertisement watcher on every `start_scan` and never removes it, so each
-/// discovery window would leave one more. On Windows discovery is started once
-/// ([`Adapters::start_discovery`]) and left running; [`scan_for_match`] then
-/// only looks.
-const DISCOVERY_STAYS_ON: bool = cfg!(windows);
 
 impl Adapters {
     /// Open the session and start on its first adapter.
@@ -179,20 +169,8 @@ impl Adapters {
             manager,
             current,
             key,
-            discovering: false,
             count,
         })
-    }
-
-    /// Where discovery stays on ([`DISCOVERY_STAYS_ON`]), start it on the
-    /// current adapter the first time. Elsewhere [`scan_for_match`] runs each
-    /// discovery window itself.
-    pub async fn start_discovery(&mut self) -> Result<(), NxError> {
-        if DISCOVERY_STAYS_ON && !self.discovering {
-            self.current.start_scan(ScanFilter::default()).await?;
-            self.discovering = true;
-        }
-        Ok(())
     }
 
     /// The adapters there are now, by name; one whose name is unreadable
@@ -245,7 +223,6 @@ impl Adapters {
         }
         self.key = key;
         self.current = adapter;
-        self.discovering = false;
         Ok(())
     }
 
@@ -264,7 +241,6 @@ impl Adapters {
         let (key, adapter) = listed.into_iter().next().ok_or(NxError::NoAdapter)?;
         self.key = key;
         self.current = adapter;
-        self.discovering = false;
         Ok(true)
     }
 }
@@ -314,10 +290,6 @@ pub async fn connect_raw_on(
     adapter: &Adapter,
     opts: &ConnectOptions,
 ) -> Result<Peripheral, NxError> {
-    if DISCOVERY_STAYS_ON {
-        // One-shot use: this adapter's discovery is started once, here.
-        adapter.start_scan(ScanFilter::default()).await?;
-    }
     let target = scan_for_match(adapter, opts).await?;
     let name = target.properties().await?.and_then(|p| p.local_name);
     let address = device_address(&target);
@@ -335,21 +307,26 @@ pub async fn connect_raw_on(
 }
 
 /// Scan until the tracker matching `opts` is seen (or the scan window elapses),
-/// then stop scanning and return its handle (NOT connected). On Windows
-/// discovery is the caller's and stays on ([`DISCOVERY_STAYS_ON`]): this only
-/// looks for the tracker.
+/// then stop scanning and return its handle (NOT connected).
 ///
-/// Elsewhere discovery is stopped on every return path once it has started,
-/// errors included: BlueZ rejects a second discovery request from a client that
+/// Every window starts discovery afresh, so one the system aborted (WinRT can
+/// stop a running watcher) is recovered by the next window, and nothing scans
+/// while the tracker is connected. Discovery is stopped on every return path
+/// once it has started, errors included: BlueZ rejects a second discovery request from a client that
 /// already owns one, so a retry on the same adapter after a failed
 /// enumeration would otherwise stay stuck on "busy".
 pub async fn scan_for_match(
     adapter: &Adapter,
     opts: &ConnectOptions,
 ) -> Result<Peripheral, NxError> {
-    if !DISCOVERY_STAYS_ON {
-        adapter.start_scan(ScanFilter::default()).await?;
+    // WinRT keeps every device ever seen: start each window without the
+    // previous ones' (nothing is connected while scanning).
+    if cfg!(windows)
+        && let Err(e) = adapter.clear_peripherals().await
+    {
+        debug!(%e, "clearing the discovery cache failed");
     }
+    adapter.start_scan(ScanFilter::default()).await?;
     let result = async {
         let deadline = Instant::now() + Duration::from_secs(opts.scan_secs.max(1));
         loop {
@@ -366,9 +343,7 @@ pub async fn scan_for_match(
         }
     }
     .await;
-    if !DISCOVERY_STAYS_ON {
-        stop_scan(adapter).await;
-    }
+    stop_scan(adapter).await;
     result
 }
 
