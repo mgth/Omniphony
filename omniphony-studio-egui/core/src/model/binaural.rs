@@ -345,6 +345,12 @@ impl TrackingSource {
         self != TrackingSource::Osc
     }
 
+    /// Whether the connected engine takes this source: one from before the
+    /// helper sources publishes no source at all, and only knows OSC.
+    pub fn offered_by(self, binaural: Option<&Value>) -> bool {
+        self == TrackingSource::Osc || tracking_text(binaural, "source").is_some()
+    }
+
     /// The source the document reports. An engine from before the helper
     /// sources publishes none, and only knows OSC; a newer engine's source
     /// this build does not know reads as OSC too.
@@ -914,6 +920,9 @@ mod tests {
         let old = json!({ "tracking": { "address": "/x", "format": "auto" } });
         for doc in [None, Some(&old)] {
             assert_eq!(TrackingSource::from_state(doc), TrackingSource::Osc);
+            for source in TrackingSource::ALL {
+                assert_eq!(source.offered_by(doc), source == TrackingSource::Osc);
+            }
             let status = HelperStatus::from_state(doc);
             assert_eq!(status.state, HelperState::Off);
             assert_eq!(
@@ -927,6 +936,7 @@ mod tests {
             TrackingSource::from_state(Some(&newer)),
             TrackingSource::Osc
         );
+        assert!(TrackingSource::Nx.offered_by(Some(&newer)));
     }
 
     #[test]

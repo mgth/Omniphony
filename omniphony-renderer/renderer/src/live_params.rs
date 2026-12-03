@@ -2180,8 +2180,8 @@ fn debug_assert_bumped_after_publish() {
 /// tracker helper depends on — the source, the Sony port or the output
 /// mode — and keep it otherwise, whatever the writer left there. And forget
 /// the tracker's samples when a write changes the stream they come from
-/// (`HeadTracking::same_stream`), in the same publication, whichever path the
-/// option was written by.
+/// (`HeadTracking::same_stream`) or a helper source's output mode, in the
+/// same publication, whichever path the option was written by.
 ///
 /// Runs on the writer's thread. The comparison is the control side's: the
 /// render thread then compares one integer per frame. The render thread's
@@ -2192,9 +2192,12 @@ pub fn note_tracking_writes(base: &LiveParams, draft: &mut LiveParams) {
     let changed = old.output_mode != new.output_mode
         || old.tracking.source != new.tracking.source
         || old.tracking.sony_port != new.tracking.sony_port;
+    // A helper source's poses are refused while the output is not binaural,
+    // so the sample from before is not its latest.
+    let refused = old.output_mode != new.output_mode && new.tracking.source.uses_helper();
     draft.binaural.tracking.helper_revision =
         base.binaural.tracking.helper_revision + u64::from(changed);
-    if !base.binaural.tracking.same_stream(&draft.binaural.tracking) {
+    if refused || !base.binaural.tracking.same_stream(&draft.binaural.tracking) {
         draft.binaural.tracking.forget_samples();
     }
 }
@@ -3327,6 +3330,27 @@ mod helper_revision_tests {
             let live = control.live.read();
             assert_eq!(live.binaural.tracking.reference, reference, "change {i}");
         }
+        // An unrelated write shares the address with the copy it started from.
+        let address = || {
+            control
+                .live
+                .read()
+                .binaural
+                .tracking
+                .address
+                .clone()
+                .unwrap()
+        };
+        let before = address();
+        control.live.write().master_gain = 0.25;
+        assert!(std::sync::Arc::ptr_eq(&before, &address()));
+        // The speakers and back: a helper's poses are refused in between.
+        feed();
+        control.live.write().binaural.output_mode = super::OutputMode::Binaural;
+        assert_eq!(captured(), (false, 0));
+        feed();
+        control.live.write().binaural.output_mode = super::OutputMode::SpeakerArray;
+        assert_eq!(captured(), (false, 0));
         // Nx reads neither the port nor the OSC options.
         feed();
         write(&|t| {

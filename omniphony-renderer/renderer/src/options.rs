@@ -2846,7 +2846,7 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
         // ignores the address).
         set: |live, raw, _env| {
             let address = raw_str(raw)?.trim();
-            live.binaural.tracking.address = (!address.is_empty()).then(|| address.to_string());
+            live.binaural.tracking.address = (!address.is_empty()).then(|| address.into());
             Some(address.to_string())
         },
         get_json: |live| {
@@ -2858,11 +2858,17 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
                 .into()
         },
         config_store: |render, live, _env| {
-            head_tracking_cfg_mut(render).osc_address = live.binaural.tracking.address.clone();
+            head_tracking_cfg_mut(render).osc_address = live
+                .binaural
+                .tracking
+                .address
+                .as_deref()
+                .map(str::to_string);
         },
         config_seed: |live, render, _env| {
             if let Some(address) = head_tracking_cfg(render).and_then(|h| h.osc_address.as_ref()) {
-                live.binaural.tracking.address = (!address.is_empty()).then(|| address.clone());
+                live.binaural.tracking.address =
+                    (!address.is_empty()).then(|| address.as_str().into());
             }
         },
     },

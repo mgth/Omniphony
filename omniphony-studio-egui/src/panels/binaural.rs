@@ -914,11 +914,13 @@ impl StudioSpike {
                         .truncate()
                         .show_ui(ui, |ui| {
                             for option in TrackingSource::ALL {
-                                ui.selectable_value(
-                                    &mut chosen_source,
-                                    option,
-                                    t(option.i18n_key()),
-                                );
+                                ui.add_enabled_ui(option.offered_by(doc), |ui| {
+                                    ui.selectable_value(
+                                        &mut chosen_source,
+                                        option,
+                                        t(option.i18n_key()),
+                                    );
+                                });
                             }
                         })
                 });

@@ -2080,9 +2080,9 @@ fn head_calibrate(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
         _ => None,
     });
     let Some(step) = step else {
-        effects.log_message =
-            Some("OSC: head/calibrate expects front | left | up | reset".to_string());
-        return Some(effects);
+        return Some(ControlEffects::rejected(
+            "head/calibrate expects front | left | up | reset",
+        ));
     };
     let mut live = ctx.renderer.live.write();
     match live.binaural.tracking.calibrate(step) {
@@ -2107,7 +2107,7 @@ fn head_calibrate(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
         Err(reason) => {
             // Nothing changed, but the step's state is published.
             effects.publish_only = true;
-            effects.log_message = Some(format!("OSC: head/calibrate {step:?} refused: {reason}"));
+            effects.rejected = Some(format!("head/calibrate {step:?} refused: {reason}"));
         }
     }
     Some(effects)
@@ -2123,9 +2123,9 @@ fn head_recenter(_msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
         && live.binaural.tracking.in_use()
     {
         // Nothing of the tracker's to take as forward yet.
-        effects.publish_only = true;
-        effects.log_message = Some(format!("OSC: head/recenter refused: {reason}"));
-        return Some(effects);
+        return Some(ControlEffects::rejected(format!(
+            "head/recenter refused: {reason}"
+        )));
     }
     live.binaural.head_pose = renderer::binaural::HeadPose::identity();
     if captured.is_err() {
@@ -2300,11 +2300,12 @@ mod head_capture_tests {
         let before = reference();
         for effects in [recenter(), front()] {
             assert!(effects.persist.is_empty());
-            assert!(effects.log_message.unwrap().contains("refused"));
+            assert!(effects.rejected.unwrap().contains("refused"));
             assert_eq!(reference(), before);
         }
         feed();
-        assert_eq!(recenter().persist.len(), 1);
+        let captured = recenter();
+        assert_eq!((captured.persist.len(), captured.rejected), (1, None));
         assert_ne!(reference(), before);
         assert_eq!(front().persist.len(), 1);
 

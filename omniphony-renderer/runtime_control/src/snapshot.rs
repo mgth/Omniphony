@@ -414,7 +414,7 @@ pub fn build_renderer_state_json(
                     "battery": head_tracker.battery,
                     "message": head_tracker.message,
                 },
-                "address": live.binaural.tracking.address,
+                "address": live.binaural.tracking.address.as_deref(),
                 "format": live.binaural.tracking.format.as_str(),
                 "smoothing": live.binaural.tracking.smoothing,
                 "invert": live.binaural.tracking.invert,

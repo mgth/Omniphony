@@ -5,6 +5,8 @@
 //! exponential smoothing — so they are unit-testable without any OSC plumbing.
 //! The transport glue (address match, locking) lives in the engine's OSC loop.
 
+use std::sync::Arc;
+
 use super::HeadPose;
 
 /// How to interpret the float payload of a head-tracking OSC message.
@@ -300,7 +302,9 @@ pub struct HeadTracking {
     /// UDP port of the Sony Head Tracker app (the `sony` source).
     pub sony_port: u16,
     /// OSC address carrying the orientation. `None`/empty → tracking disabled.
-    pub address: Option<String>,
+    /// Shared, so that a copy of the params (the render thread's own rare
+    /// writes make one) neither copies nor compares the text.
+    pub address: Option<Arc<str>>,
     /// Value format of the payload.
     pub format: HeadTrackingFormat,
     /// Exponential smoothing in [0, 1): 0 = instant, higher = smoother/laggier.
@@ -416,6 +420,16 @@ pub const SMOOTHING_REFERENCE_HZ: f32 = 30.0;
 /// its first packets, not teleport to the target in one.
 const MAX_STEP_S: f32 = 0.25;
 
+/// Whether two addresses are the same: at once for one carried from a copy of
+/// the params to the next, by their text only where one was written.
+fn same_address(a: &Option<Arc<str>>, b: &Option<Arc<str>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Why a capture is refused before the first sample.
 const NO_SAMPLE: &str = "the head tracker has not sent a pose yet";
 
@@ -452,7 +466,7 @@ impl HeadTracking {
         self.source == other.source
             && match self.source {
                 HeadTrackingSource::Osc => {
-                    self.address == other.address && self.format == other.format
+                    same_address(&self.address, &other.address) && self.format == other.format
                 }
                 HeadTrackingSource::Sony => self.sony_port == other.sony_port,
                 HeadTrackingSource::Nx => true,
