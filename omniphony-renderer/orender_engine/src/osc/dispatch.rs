@@ -19,6 +19,7 @@ use runtime_control::osc::{
     parse_bool_arg, parse_f32_arg, parse_nonnegative_u32_arg, parse_positive_u32_arg,
 };
 use runtime_control::osc_contract;
+use runtime_control::remote_policy::Role;
 
 use super::client_registry::OscClientRegistry;
 use super::export::{broadcast_live_state, export_current_layout, save_live_config};
@@ -172,13 +173,14 @@ pub(crate) fn handle_control_message(
 ) -> ControlOutcome {
     let addr = msg.addr.as_str();
 
-    // The port has no authentication. A client on another machine (the port
-    // opened with `render.osc_bind`) never reaches the controls that touch
-    // files, native code or the process — quit, yield and resume included
-    // (#680): `runtime_control::remote_policy`. Asked before any handler.
-    if !src.is_loopback()
-        && let Some(reason) =
-            runtime_control::remote_policy::remote_refusal(msg, control, host.map(|h| h.as_ref()))
+    // What the sender's role may not send (`runtime_control::remote_policy`):
+    // a client on another machine never reaches the controls that touch
+    // files by path or native code, and an unauthenticated one (the port
+    // opened with `render.osc_bind`) none that save or reach the process
+    // either — quit, yield and resume included (#680). Asked before any
+    // handler.
+    if let Some(reason) =
+        runtime_control::remote_policy::refusal(msg, src.role(), control, host.map(|h| h.as_ref()))
     {
         return ControlOutcome::NotAllowed(reason);
     }
@@ -479,7 +481,7 @@ fn handle_backend_file_get(
             .unwrap_or_default(),
     };
     let config_dir = backend_file_config_dir(control);
-    let allow_absolute = src.is_loopback();
+    let allow_absolute = src.role() == Role::Local;
     let Some(path) =
         backend_files::resolve(config_dir.as_deref(), &backend_id, &handle, allow_absolute)
     else {
@@ -580,7 +582,7 @@ fn handle_backend_file_put(
         return;
     }
     let config_dir = backend_file_config_dir(control);
-    let allow_absolute = src.is_loopback();
+    let allow_absolute = src.role() == Role::Local;
     let Some(path) =
         backend_files::resolve(config_dir.as_deref(), &backend_id, &name, allow_absolute)
     else {

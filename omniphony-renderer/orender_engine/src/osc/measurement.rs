@@ -5,6 +5,7 @@ use renderer::measurement::{Configuration, Route, Signal};
 use renderer::output_correction::{FilterSamples, FilterSource};
 use runtime_control::HostControlHandler;
 use runtime_control::osc_contract::measurement::*;
+use runtime_control::remote_policy::Role;
 use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 
@@ -369,7 +370,7 @@ impl Service {
             )
         } else if request_id == 0 {
             error("invalid_request", "request_id must be positive")
-        } else if !owner.is_stream() || !owner.is_loopback() {
+        } else if !owner.is_stream() || owner.role() != Role::Local {
             error(
                 "transport_required",
                 "measurement requires the local TCP control connection",

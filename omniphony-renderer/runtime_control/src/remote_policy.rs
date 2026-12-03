@@ -9,9 +9,11 @@
 //! it had uploaded through `binaural/hrtf_upload`, then `restart`: the engine
 //! loaded it, running the sender's code.
 //!
-//! [`remote_refusal`] says whether, and why, a control from another machine
-//! is refused. The engine's dispatcher asks it before any handler runs, for
-//! every sender that is not on this machine; the answer goes back as
+//! [`refusal`] says whether, and why, a control is refused for the [`Role`]
+//! of its sender: a client on this machine is [`Role::Local`] and gets
+//! everything, an unauthenticated one on another machine is
+//! [`Role::Operator`]. The engine's dispatcher asks it before any handler
+//! runs; the answer goes back as
 //! `/omniphony/state/control_error … not_allowed`. `OSC_PROTOCOL.md`
 //! (*Listening address*) lists what it refuses, and the tests below keep the
 //! two in step.
@@ -26,7 +28,7 @@ use crate::HostControlHandler;
 use crate::osc::{parse_param_value, parse_string_arg};
 use crate::osc_contract as c;
 
-/// Controls a remote sender never gets, whatever their arguments: they name
+/// Controls an operator never gets, whatever their arguments: they name
 /// files or native libraries, write files, or stop, restart or reload the
 /// engine (a restart is what loads a new bridge).
 pub const LOCAL_ONLY_ADDRESSES: &[&str] = &[
@@ -60,18 +62,94 @@ pub const LOCAL_ONLY_ADDRESSES: &[&str] = &[
 /// its output to (created and truncated), and the backend that writes it.
 pub const LOCAL_ONLY_OPTIONS: &[&str] = &["output_file", "output_backend"];
 
-/// Why a control from a sender on another machine is refused, or `None` when
-/// it may run. `host` is the engine host's control handler: its own
-/// addresses are asked of it ([`HostControlHandler::remote_refusal`]).
-pub fn remote_refusal(
+/// Who a control comes from, least trusted first (`docs/remote-control.md`).
+/// The engine's transports say which: [`refusal`] only reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Role {
+    /// Watches: registration, state, telemetry. No control at all.
+    Viewer,
+    /// The live controls: gains, positions, the live options, head tracking.
+    /// What an unauthenticated sender on another machine is.
+    Operator,
+    /// An authenticated client on another machine: the operator's controls,
+    /// and the ones that save, switch profile, upload into the engine's own
+    /// stores, or stop and restart it. Never a path on the engine's machine,
+    /// never native code.
+    Admin,
+    /// A client on the engine's machine: everything.
+    Local,
+}
+
+impl Role {
+    /// The name a client is told (`/omniphony/auth` reply, the pairing file).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Viewer => "viewer",
+            Role::Operator => "operator",
+            Role::Admin => "admin",
+            Role::Local => "local",
+        }
+    }
+
+    /// A role a client on another machine can be paired with.
+    pub fn parse_remote(name: &str) -> Option<Role> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "viewer" => Some(Role::Viewer),
+            "operator" => Some(Role::Operator),
+            "admin" => Some(Role::Admin),
+            _ => None,
+        }
+    }
+}
+
+/// Controls no client on another machine gets, whatever its role: the native
+/// libraries the engine loads and the pipe it reads are configuration, set on
+/// the machine itself.
+pub const NEVER_REMOTE_ADDRESSES: &[&str] = &[
+    c::CONTROL_RENDER_BRIDGE_PATH,
+    c::CONTROL_RENDER_BRIDGE_PATHS,
+    c::CONTROL_RENDER_INPUT_PIPE,
+];
+
+/// Why a control from a client of this `role` is refused, or `None` when it
+/// may run. `host` is the engine host's control handler: its own addresses
+/// are asked of it ([`HostControlHandler::remote_refusal`]).
+pub fn refusal(
+    msg: &OscMessage,
+    role: Role,
+    control: &RendererControl,
+    host: Option<&dyn HostControlHandler>,
+) -> Option<String> {
+    let addr = msg.addr.as_str();
+    match role {
+        Role::Local => None,
+        Role::Viewer => Some(format!(
+            "{addr}: refused, this client is paired as a viewer and sends no control"
+        )),
+        Role::Operator => {
+            if LOCAL_ONLY_ADDRESSES.contains(&addr) {
+                return Some(refused(addr));
+            }
+            names_a_path(msg, control, host)
+        }
+        Role::Admin => {
+            if NEVER_REMOTE_ADDRESSES.contains(&addr) {
+                return Some(refused(addr));
+            }
+            names_a_path(msg, control, host)
+        }
+    }
+}
+
+/// Why `msg` is refused for naming a file by its path on the engine's
+/// machine, or the file the engine writes: what no client on another machine
+/// may do, an administrator included.
+fn names_a_path(
     msg: &OscMessage,
     control: &RendererControl,
     host: Option<&dyn HostControlHandler>,
 ) -> Option<String> {
     let addr = msg.addr.as_str();
-    if LOCAL_ONLY_ADDRESSES.contains(&addr) {
-        return Some(refused(addr));
-    }
     for (key, args) in crate::live_control::written_options(msg, host) {
         if option_write_is_local_only(key, args.first()) {
             return Some(refused(&format!("option {key}")));
@@ -212,7 +290,91 @@ mod tests {
     }
 
     fn refusal(addr: &str, args: Vec<OscType>) -> Option<String> {
-        remote_refusal(&msg(addr, args), &fixture_control(), None)
+        super::refusal(&msg(addr, args), Role::Operator, &fixture_control(), None)
+    }
+
+    fn refusal_for(role: Role, addr: &str, args: Vec<OscType>) -> Option<String> {
+        super::refusal(&msg(addr, args), role, &fixture_control(), None)
+    }
+
+    #[test]
+    fn a_local_client_is_refused_nothing() {
+        for addr in LOCAL_ONLY_ADDRESSES {
+            assert!(
+                refusal_for(Role::Local, addr, vec![s("/abs/path")]).is_none(),
+                "{addr}"
+            );
+        }
+        assert!(
+            refusal_for(
+                Role::Local,
+                c::CONTROL_OBJECT_TEST_CLIP,
+                vec![s("/abs/clip.wav")]
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_viewer_sends_no_control() {
+        for addr in LOCAL_ONLY_ADDRESSES {
+            assert!(
+                refusal_for(Role::Viewer, addr, Vec::new()).is_some(),
+                "{addr}"
+            );
+        }
+        assert!(
+            refusal_for(
+                Role::Viewer,
+                c::CONTROL_REALTIME_MASTER_GAIN,
+                vec![OscType::Float(0.5)]
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn an_admin_gets_what_saves_and_restarts_but_never_native_code_or_a_path() {
+        for addr in LOCAL_ONLY_ADDRESSES {
+            let refused = refusal_for(Role::Admin, addr, vec![s("x")]).is_some();
+            assert_eq!(refused, NEVER_REMOTE_ADDRESSES.contains(addr), "{addr}");
+        }
+        assert!(
+            refusal_for(
+                Role::Admin,
+                c::CONTROL_OBJECT_TEST_CLIP,
+                vec![s("/abs/clip.wav")]
+            )
+            .is_some()
+        );
+        assert!(
+            refusal_for(
+                Role::Admin,
+                c::CONTROL_OPTION,
+                vec![s("hrir_source"), s("sofa:/abs/h.sofa")]
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn what_no_remote_client_gets_is_part_of_what_an_operator_is_refused() {
+        for addr in NEVER_REMOTE_ADDRESSES {
+            assert!(LOCAL_ONLY_ADDRESSES.contains(addr), "{addr}");
+        }
+    }
+
+    #[test]
+    fn roles_are_ordered_and_named() {
+        assert!(
+            Role::Viewer < Role::Operator
+                && Role::Operator < Role::Admin
+                && Role::Admin < Role::Local
+        );
+        for role in [Role::Viewer, Role::Operator, Role::Admin] {
+            assert_eq!(Role::parse_remote(role.as_str()), Some(role));
+        }
+        assert_eq!(Role::parse_remote("local"), None);
     }
 
     #[test]
@@ -288,7 +450,12 @@ mod tests {
     fn file_parameters_are_refused_and_the_others_are_not() {
         let control = fixture_control();
         let backend_param = |args: Vec<OscType>| {
-            remote_refusal(&msg(c::CONTROL_BACKEND_PARAM, args), &control, None)
+            super::refusal(
+                &msg(c::CONTROL_BACKEND_PARAM, args),
+                Role::Operator,
+                &control,
+                None,
+            )
         };
         // A parameter no plugin declares, given text: refused.
         assert!(backend_param(vec![s("nobody"), s("path"), s("/tmp/x.lua")]).is_some());
@@ -318,7 +485,12 @@ mod tests {
     fn the_output_file_and_backend_are_refused_through_the_generic_setters() {
         let control = fixture_control();
         let with_host = |addr: &str, args: Vec<OscType>| {
-            remote_refusal(&msg(addr, args), &control, Some(&OutputHost))
+            super::refusal(
+                &msg(addr, args),
+                Role::Operator,
+                &control,
+                Some(&OutputHost),
+            )
         };
         assert!(
             with_host(

@@ -21,6 +21,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 
 use runtime_control::osc_contract;
+use runtime_control::remote_policy::Role;
 use std::net::{Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -65,13 +66,16 @@ impl Peer {
         }
     }
 
-    /// Whether the client is on this machine: what gates absolute paths in
-    /// the backend-file controls. A stream client always is (the listener
-    /// binds loopback only).
-    pub(crate) fn is_loopback(&self) -> bool {
+    /// Who the client is to `runtime_control::remote_policy`: what gates
+    /// its controls, and absolute paths in the backend-file controls. A
+    /// datagram from this machine and a stream client (the listener binds
+    /// loopback only) are local; a datagram from another machine has no
+    /// identity, and is an operator.
+    pub(crate) fn role(&self) -> Role {
         match self {
-            Self::Udp(addr) => addr.ip().is_loopback(),
-            Self::Tcp(_) => true,
+            Self::Udp(addr) if addr.ip().is_loopback() => Role::Local,
+            Self::Udp(_) => Role::Operator,
+            Self::Tcp(_) => Role::Local,
         }
     }
 
