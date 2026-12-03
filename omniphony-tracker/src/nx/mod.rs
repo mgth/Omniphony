@@ -86,6 +86,11 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
     // prefers another match.
     let mut tried: Vec<btleplug::platform::PeripheralId> = Vec::new();
 
+    // The device whose link was brought up here and not seen released yet. A
+    // link found up otherwise is borrowed (another helper may stream over it)
+    // and is never disconnected here.
+    let mut opened: Option<btleplug::platform::PeripheralId> = None;
+
     while !shutdown.requested() {
         out.set_state(State::Scanning, None);
         let found = tokio::select! {
@@ -123,7 +128,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
         use btleplug::api::Peripheral as _;
         let id = target.id();
         tried.retain(|t| *t != id);
-        tried.push(id);
+        tried.push(id.clone());
         let name = match target.properties().await {
             Ok(p) => p.and_then(|p| p.local_name),
             Err(e) => {
@@ -177,14 +182,21 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                 pause(RETRY_DELAY, shutdown).await;
                 continue;
             }
+            opened = Some(id.clone());
         }
 
+        let ours = opened.as_ref() == Some(&id);
         let tracker = match ble::subscribe_on(target.clone(), name).await {
             Ok(t) => t,
             Err(e) => {
                 warn!("subscribing to the tracker failed: {e} — retrying");
                 out.set_state(State::Connecting, Some(e.to_string()));
-                let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await;
+                if ours
+                    && let Ok(Ok(())) =
+                        tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await
+                {
+                    opened = None;
+                }
                 // Another adapter may be allowed what this one is refused.
                 if !adapters.replace_if_gone().await? {
                     adapters.advance().await?;
@@ -229,11 +241,24 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
             Err(e) => warn!("could not subscribe to notifications: {e} — reconnecting"),
         }
         // Stream ended, link dropped, or shutdown: release the link so the
-        // next connect starts clean (and nothing is left held on exit).
-        match tokio::time::timeout(DISCONNECT_TIMEOUT, ble::disconnect(&tracker)).await {
-            Ok(Ok(())) => debug!("disconnected"),
-            Ok(Err(e)) => debug!("disconnect failed: {e}"),
-            Err(_) => debug!("disconnect timed out"),
+        // next connect starts clean (and nothing is left held on exit); of a
+        // borrowed one, only the subscription.
+        let release = async {
+            if ours {
+                ble::disconnect(&tracker).await
+            } else {
+                ble::unsubscribe(&tracker).await
+            }
+        };
+        match tokio::time::timeout(DISCONNECT_TIMEOUT, release).await {
+            Ok(Ok(())) => {
+                debug!(ours, "released");
+                if ours {
+                    opened = None;
+                }
+            }
+            Ok(Err(e)) => debug!(ours, "release failed: {e}"),
+            Err(_) => debug!(ours, "release timed out"),
         }
         if shutdown.requested() {
             break;

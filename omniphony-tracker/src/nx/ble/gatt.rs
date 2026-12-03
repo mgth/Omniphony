@@ -23,12 +23,18 @@ use crate::nx::error::NxError;
 
 /// Connect (no start command) and print the full GATT table.
 pub async fn dump(opts: &ConnectOptions) -> Result<(), NxError> {
-    let p = connect_raw(opts).await?.peripheral;
+    let connection = connect_raw(opts).await?;
+    let result = dump_on(&connection.peripheral).await;
+    connection.close().await;
+    result
+}
+
+async fn dump_on(p: &Peripheral) -> Result<(), NxError> {
     let name = p.properties().await?.and_then(|pr| pr.local_name);
     println!(
         "Connected: {} ({})\n",
         name.as_deref().unwrap_or("(unknown)"),
-        super::device::device_address(&p)
+        super::device::device_address(p)
     );
 
     let mut services: Vec<_> = p.services().into_iter().collect();
@@ -81,16 +87,22 @@ pub enum ProbeAction {
 /// for `secs`. A [`ProbeAction::Sweep`] reuses a single connection + stream so
 /// it does not reconnect between rates (reconnect churn wedges the BLE link).
 pub async fn probe(opts: &ConnectOptions, action: ProbeAction, secs: u64) -> Result<(), NxError> {
-    let p = connect_subscribed(opts).await?.peripheral;
-    let write_char = find_char(&p, uuids::CHAR_WRITE)
+    let connection = connect_subscribed(opts).await?;
+    let result = probe_on(&connection.peripheral, action, secs).await;
+    connection.close().await;
+    result
+}
+
+async fn probe_on(p: &Peripheral, action: ProbeAction, secs: u64) -> Result<(), NxError> {
+    let write_char = find_char(p, uuids::CHAR_WRITE)
         .ok_or(NxError::MissingCharacteristic("a011 (write/start)"))?;
     let notify_char =
-        find_char(&p, uuids::CHAR_NOTIFY).ok_or(NxError::MissingCharacteristic("a015 (notify)"))?;
+        find_char(p, uuids::CHAR_NOTIFY).ok_or(NxError::MissingCharacteristic("a015 (notify)"))?;
     let write_type = write_type_for(&write_char);
     let secs = secs.max(1);
 
     // One subscription and one notification stream across every step.
-    let s = stream::frames_on(&p, notify_char.uuid).await?;
+    let s = stream::frames_on(p, notify_char.uuid).await?;
     futures::pin_mut!(s);
 
     // (label, command bytes) to run in order.
@@ -179,14 +191,20 @@ async fn count_frames(p: &Peripheral, notify_uuid: Uuid, secs: u64) -> Result<u6
 /// whether a degraded stream recovers on its own — so a spontaneous recovery is
 /// not mistaken for the re-arm working (N=1 + post-hoc = Skinner's pigeon).
 pub async fn kick(opts: &ConnectOptions, secs: u64, rearm: bool) -> Result<(), NxError> {
-    let p = connect_subscribed(opts).await?.peripheral;
-    let write_char = find_char(&p, uuids::CHAR_WRITE)
+    let connection = connect_subscribed(opts).await?;
+    let result = kick_on(&connection.peripheral, secs, rearm).await;
+    connection.close().await;
+    result
+}
+
+async fn kick_on(p: &Peripheral, secs: u64, rearm: bool) -> Result<(), NxError> {
+    let write_char = find_char(p, uuids::CHAR_WRITE)
         .ok_or(NxError::MissingCharacteristic("a011 (write/start)"))?;
     let notify_char =
-        find_char(&p, uuids::CHAR_NOTIFY).ok_or(NxError::MissingCharacteristic("a015 (notify)"))?;
+        find_char(p, uuids::CHAR_NOTIFY).ok_or(NxError::MissingCharacteristic("a015 (notify)"))?;
     let secs = secs.max(1);
 
-    let before = count_frames(&p, notify_char.uuid, secs).await?;
+    let before = count_frames(p, notify_char.uuid, secs).await?;
     println!(
         "baseline:      {before:>4} frames / {secs}s  ({:.1} Hz)",
         before as f64 / secs as f64
@@ -205,7 +223,7 @@ pub async fn kick(opts: &ConnectOptions, secs: u64, rearm: bool) -> Result<(), N
     } else {
         println!("control: NO re-arm — measuring a second window to test self-recovery…");
     }
-    let after = count_frames(&p, notify_char.uuid, secs).await?;
+    let after = count_frames(p, notify_char.uuid, secs).await?;
     println!(
         "after:         {after:>4} frames / {secs}s  ({:.1} Hz)",
         after as f64 / secs as f64

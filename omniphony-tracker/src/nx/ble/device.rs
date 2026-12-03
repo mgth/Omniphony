@@ -730,6 +730,12 @@ pub async fn disconnect(tracker: &Tracker) -> Result<(), NxError> {
     Ok(())
 }
 
+/// Release this process's notification subscription, leaving the link up.
+pub async fn unsubscribe(tracker: &Tracker) -> Result<(), NxError> {
+    tracker.peripheral.unsubscribe(&tracker.notify_char).await?;
+    Ok(())
+}
+
 /// Whether the underlying BLE link is still up. Used to tell an idle/asleep but
 /// still-connected tracker (hold the link and wait — reconnect churn is what
 /// wedges this device) from a genuine disconnection (reconnect).
