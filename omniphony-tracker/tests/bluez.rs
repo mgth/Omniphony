@@ -349,6 +349,155 @@ fn a_stop_is_judged_on_what_follows_it() {
     assert!(text.contains("enable=0 not honoured"), "{text}");
 }
 
+/// A tracker that obeys a stop some time after acknowledging it has stopped.
+#[test]
+fn a_stop_obeyed_late_is_a_stop() {
+    let sim = Sim::new(&["hci0"]);
+    for (n, late_ms) in [(1, 300), (2, 650)] {
+        let address = sim.device("hci0", n, |d| {
+            d.connected = true;
+            d.streaming = true;
+            d.apply_delay = Duration::from_millis(late_ms);
+        });
+        let args = ["probe", "--stop", "--secs", "1", "--address", &address];
+        let text = assert_ok(&sim, &args);
+        assert!(
+            text.contains("0 in the 1s after — stream stopped"),
+            "{text}"
+        );
+        let delay: u64 = text
+            .split_once(" ms after its acknowledgement")
+            .and_then(|(head, _)| head.rsplit_once('(')?.1.parse().ok())
+            .unwrap_or_else(|| panic!("no delay in {text}"));
+        assert!(
+            (late_ms.saturating_sub(250)..late_ms + 300).contains(&delay),
+            "{delay} ms for {late_ms} ms\n{text}"
+        );
+    }
+}
+
+/// What was counted, read or listed over a link lost meanwhile says nothing
+/// about the tracker: every diagnostic fails, with no figure and no verdict.
+#[test]
+fn a_diagnostic_whose_link_is_lost_gives_no_result() {
+    let sim = Sim::new(&["hci0"]);
+    let cases: [(&[&str], &[&str]); 6] = [
+        (&["probe", "--rate", "50", "--secs", "2"], &[" Hz"]),
+        (&["probe", "--cmd", "3200000001", "--secs", "2"], &[" Hz"]),
+        (&["probe", "--sweep", "50,60,70", "--secs", "1"], &[]),
+        (
+            &["probe", "--stop", "--secs", "2"],
+            &["stopped", "honoured", "no verdict"],
+        ),
+        (
+            &["kick", "--no-rearm", "--secs", "1"],
+            &["after:", "stall", "no change", "=>"],
+        ),
+        (&["kick", "--secs", "1"], &["after:", "stall", "=>"]),
+    ];
+    for (n, (command, never)) in cases.iter().enumerate() {
+        let n = n as u8 + 1;
+        // Lost in the first window for most, in the second for `kick` and
+        // in the second step for the sweep.
+        let after = if command[0] == "kick" || command[1] == "--sweep" {
+            60
+        } else {
+            10
+        };
+        let address = sim.device("hci0", n, |d| {
+            d.connected = true;
+            d.streaming = true;
+            // Nothing wakes it again: the link stays down.
+            d.awake = false;
+            d.lose_link_after = Some(after);
+        });
+        let args = [command, &["--address", address.as_str()][..]].concat();
+        let started = Instant::now();
+        let (ok, text) = diagnostic(&sim, &args);
+        assert!(
+            !ok && text.contains("link to the tracker was lost"),
+            "{args:?}\n{text}"
+        );
+        for word in *never {
+            assert!(!text.contains(word), "{args:?} printed {word:?}\n{text}");
+        }
+        // Noticed when it happens, not at the end of the windows.
+        assert!(
+            started.elapsed() < 4 * SECOND,
+            "{args:?} {:?}",
+            started.elapsed()
+        );
+        if command[1] == "--sweep" {
+            assert!(
+                !text.contains("rate   60") && !text.contains("rate   70"),
+                "{text}"
+            );
+        }
+    }
+
+    // The battery and the GATT table: read over a link that goes meanwhile.
+    for (n, command) in [(7_u8, "battery"), (8, "gatt")] {
+        let address = sim.device("hci0", n, |d| {
+            d.connected = true;
+            d.awake = false;
+            d.battery_delay = SECOND;
+        });
+        let args = [command, "--address", &address];
+        let (ok, text) = std::thread::scope(|scope| {
+            let run = scope.spawn(|| diagnostic(&sim, &args));
+            wait(8 * SECOND, || {
+                sim.calls(&format!("ReadValue hci0/{n:02X}")) > 0
+            })
+            .expect("the battery is read");
+            sim.edit("hci0", n, |d| d.lose_link = true);
+            run.join().unwrap()
+        });
+        assert!(
+            !ok && text.contains("link to the tracker was lost"),
+            "{args:?}\n{text}"
+        );
+        assert!(!text.contains("battery:"), "{text}");
+    }
+}
+
+/// A rate that falls between the two windows of `kick` is reported as such.
+#[test]
+fn a_falling_rate_is_not_reported_as_no_change() {
+    let sim = Sim::new(&["hci0"]);
+    let slowing = |d: &mut Device| {
+        d.connected = true;
+        d.streaming = true;
+        d.slow_after = Some((50, Duration::from_millis(110)));
+    };
+    sim.device("hci0", 1, slowing);
+    let text = assert_ok(&sim, &["kick", "--no-rearm", "--secs", "1"]);
+    assert!(
+        text.contains("rate fell on its own") && !text.contains("no change"),
+        "{text}"
+    );
+
+    // A steady one still is no change.
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.connected = true;
+        d.streaming = true;
+    });
+    let text = assert_ok(&sim, &["kick", "--no-rearm", "--secs", "1"]);
+    assert!(text.contains("no change"), "{text}");
+}
+
+/// A sweep that names no rate is refused before any Bluetooth work.
+#[test]
+fn an_empty_sweep_is_refused_before_connecting() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    for spec in [",", "", " "] {
+        let (ok, text) = diagnostic(&sim, &["probe", "--sweep", spec]);
+        assert!(!ok, "{spec:?}\n{text}");
+        assert_eq!(sim.log(), "", "{spec:?} reached the adapter");
+    }
+}
+
 /// A link found up while its services are still being resolved: the battery
 /// is read once they are there, not reported absent.
 #[test]
@@ -361,6 +510,64 @@ fn a_borrowed_link_is_read_once_its_services_are_resolved() {
     let args = ["battery", "--address", "AA:BB:CC:DD:EE:01"];
     assert!(assert_ok(&sim, &args).contains("83%"));
     assert_eq!(sim.calls("Disconnect hci0/01"), 0, "{}", sim.log());
+}
+
+/// BlueZ lists the services as it finds them: the battery found after the
+/// orientation service is still read, since only the end of the resolution
+/// says a service is absent. Also on a link this run brings up, and for the
+/// stream (which needs the orientation service alone, but waits the same).
+#[test]
+fn a_service_found_late_is_not_reported_absent() {
+    let late = |d: &mut Device| d.battery_service_after = Some(Instant::now() + 2 * SECOND);
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.connected = true;
+        late(d);
+    });
+    let args = ["battery", "--address", "AA:BB:CC:DD:EE:01"];
+    assert!(assert_ok(&sim, &args).contains("83%"));
+    assert_eq!(sim.calls("Disconnect hci0/01"), 0, "{}", sim.log());
+
+    sim.device("hci0", 2, late);
+    let args = ["battery", "--address", "AA:BB:CC:DD:EE:02"];
+    assert!(assert_ok(&sim, &args).contains("83%"));
+    assert_eq!(sim.calls("Disconnect hci0/02"), 1, "{}", sim.log());
+
+    sim.device("hci0", 3, late);
+    let helper = Helper::start(&sim, &["--nx-address", "AA:BB:CC:DD:EE:03"]);
+    helper.first_pose(&sim, 8 * SECOND);
+    wait(3 * SECOND, || helper.statuses().contains("\"battery\":83"))
+        .unwrap_or_else(|| panic!("no battery level\n{}", helper.statuses()));
+    helper.stop();
+}
+
+/// Services that never resolve are a reported timeout, not a device read
+/// half-listed; a link lost meanwhile ends the wait at once. Neither drops a
+/// link found up.
+#[test]
+fn an_unfinished_resolution_is_an_error_not_a_partial_list() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.connected = true;
+        d.unresolved = true;
+    });
+    let args = ["battery", "--address", "AA:BB:CC:DD:EE:01"];
+    let started = Instant::now();
+    let (ok, text) = diagnostic(&sim, &args);
+    assert!(!ok && text.contains("not resolved within 10 s"), "{text}");
+    assert!(!text.contains("battery: absent"), "{text}");
+    assert!(started.elapsed() < 13 * SECOND, "{:?}", started.elapsed());
+    assert_eq!(sim.calls("Disconnect hci0/01"), 0, "{}", sim.log());
+
+    let lost = std::thread::scope(|scope| {
+        let run = scope.spawn(|| (Instant::now(), diagnostic(&sim, &args)));
+        std::thread::sleep(SECOND);
+        sim.edit("hci0", 1, |d| d.lose_link = true);
+        let (started, (ok, text)) = run.join().unwrap();
+        assert!(!ok, "{text}");
+        started.elapsed()
+    });
+    assert!(lost < 4 * SECOND, "the wait outlived the link: {lost:?}");
 }
 
 /// Another client connected between the check and the request: its link.

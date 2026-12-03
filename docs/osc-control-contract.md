@@ -911,16 +911,18 @@ left in `config.yaml` is kept as written and not read.
 ## Address index
 
 Every address the contract catalogues, generated from `ALL_CONTROL`,
-`ALL_STATE` and `ALL_SESSION` (sorted). The contract crate's
-`every_catalogued_address_is_indexed_in_the_contract_doc` test fails when one
-is missing here. Families with a dynamic tail are matched by prefix and are
+`ALL_STATE` and `ALL_SESSION` (sorted), each heading counting its list. The
+contract crate's `every_catalogued_address_is_indexed_in_the_contract_doc`
+test fails unless each list is exactly its catalogue; after a catalogue
+change, `UPDATE_OSC_CONTRACT_INDEX=1 cargo test` in `osc-contract/` rewrites
+the three lists. Families with a dynamic tail are matched by prefix and are
 not catalogued: `/omniphony/control/object/{id}/mute`,
 `/omniphony/control/distance_diffuse/…`, `/omniphony/control/hybrid/…`,
 `/omniphony/control/render_evaluation/cartesian/…` and
 `/omniphony/control/render_evaluation/polar/…` (see above), plus the
 per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id}`.
 
-<details><summary>Control (161)</summary>
+<details><summary>Control (146)</summary>
 
 - `/omniphony/control/audio/output_backend`
 - `/omniphony/control/audio/output_device`
@@ -1003,6 +1005,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/control/layout/radius_m`
 - `/omniphony/control/log_level`
 - `/omniphony/control/loudness`
+- `/omniphony/control/measurement`
 - `/omniphony/control/metering`
 - `/omniphony/control/metering/rate_hz`
 - `/omniphony/control/object_generator`
@@ -1010,7 +1013,6 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/control/object_test`
 - `/omniphony/control/object_test/clip`
 - `/omniphony/control/object_test/rotation`
-- `/omniphony/control/source_bounds`
 - `/omniphony/control/option`
 - `/omniphony/control/options`
 - `/omniphony/control/options/apply`
@@ -1038,7 +1040,6 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/control/realtime/master_gain`
 - `/omniphony/control/realtime/speaker_gain`
 - `/omniphony/control/reload_config`
-- `/omniphony/control/restart`
 - `/omniphony/control/render/bridge_path`
 - `/omniphony/control/render/bridge_paths`
 - `/omniphony/control/render/input_pipe`
@@ -1047,12 +1048,14 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/control/render_evaluation/position_interpolation`
 - `/omniphony/control/render_evaluation_mode`
 - `/omniphony/control/render_evaluation_mode/from_file`
+- `/omniphony/control/restart`
 - `/omniphony/control/resume`
 - `/omniphony/control/room_ratio`
 - `/omniphony/control/room_ratio_center_blend`
 - `/omniphony/control/room_ratio_lower`
 - `/omniphony/control/room_ratio_rear`
 - `/omniphony/control/save_config`
+- `/omniphony/control/source_bounds`
 - `/omniphony/control/speaker_test`
 - `/omniphony/control/speaker_test/idle_feed`
 - `/omniphony/control/spread/distance_curve`
@@ -1070,7 +1073,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 
 </details>
 
-<details><summary>State (77)</summary>
+<details><summary>State (73)</summary>
 
 - `/omniphony/state/audio`
 - `/omniphony/state/backend/file/content`
@@ -1092,6 +1095,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/state/frame_duration_ms`
 - `/omniphony/state/generation`
 - `/omniphony/state/head_pose`
+- `/omniphony/state/host_options`
 - `/omniphony/state/input`
 - `/omniphony/state/input_pipe`
 - `/omniphony/state/latency`
@@ -1100,18 +1104,17 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/state/layout`
 - `/omniphony/state/log_level`
 - `/omniphony/state/loudness`
+- `/omniphony/state/measurement`
 - `/omniphony/state/measurement/noise`
 - `/omniphony/state/monitoring`
 - `/omniphony/state/object_generators`
 - `/omniphony/state/object_test/clip`
 - `/omniphony/state/object_test/position`
 - `/omniphony/state/options_schema`
-- `/omniphony/state/host_options`
 - `/omniphony/state/osc/diag`
 - `/omniphony/state/osc/metering`
 - `/omniphony/state/overlay`
 - `/omniphony/state/phantom`
-- `/omniphony/state/source_bounds`
 - `/omniphony/state/profiles`
 - `/omniphony/state/realtime/master_gain`
 - `/omniphony/state/realtime/speaker_gain`
@@ -1139,6 +1142,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/state/resample_ratio`
 - `/omniphony/state/shutdown`
 - `/omniphony/state/snapshot_complete`
+- `/omniphony/state/source_bounds`
 - `/omniphony/state/speakers`
 - `/omniphony/state/speakers/recompute_error`
 - `/omniphony/state/speakers/recomputing`

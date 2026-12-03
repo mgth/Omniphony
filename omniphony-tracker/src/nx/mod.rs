@@ -15,7 +15,7 @@ use anyhow::Result;
 use futures::{StreamExt, pin_mut};
 use tracing::{debug, info, warn};
 
-use crate::output::{Output, STALE_AFTER, State};
+use crate::output::{Output, STALE_AFTER, State, resumes};
 use crate::shutdown::Shutdown;
 use ble::{BatteryStatus, ConnectOptions, Tracker};
 use error::NxError;
@@ -321,7 +321,14 @@ where
                     if idle_logged.take().is_some() {
                         info!("tracker woke — streaming resumed");
                     }
-                    last_frame = Some(Instant::now());
+                    // A pose that resumes a stream silent for the stale
+                    // delay is of another session: say so before it, even
+                    // if it came before the silence was noticed below.
+                    let now = Instant::now();
+                    if resumes(last_frame, now) && out.status().state != State::Stale {
+                        out.set_state(State::Stale, Some(DOZE_HINT.into()));
+                    }
+                    last_frame = Some(now);
                     receiving(out, battery.warning());
                     out.pose(o.xyzw());
                 }

@@ -22,6 +22,16 @@ pub enum NxError {
     #[error("the tracker did not connect within {0} s")]
     ConnectTimeout(u64),
 
+    #[error("the tracker's services were not resolved within {0} s")]
+    ServicesTimeout(u64),
+
+    #[cfg(target_os = "linux")]
+    #[error("reading the device's state from BlueZ failed: {0}")]
+    Bus(String),
+
+    #[error("the link to the tracker was lost meanwhile: no result")]
+    LinkLost,
+
     #[error("the Bluetooth adapter was removed")]
     AdapterGone,
 

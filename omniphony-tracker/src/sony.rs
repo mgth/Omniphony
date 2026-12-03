@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use tracing::{info, warn};
 
-use crate::output::{Output, STALE_AFTER, State};
+use crate::output::{Output, State, resumes};
 use crate::shutdown::Shutdown;
 
 pub const DEFAULT_PORT: u16 = 4243;
@@ -99,7 +99,7 @@ pub fn run(port: u16, out: &mut Output, shutdown: &Shutdown) -> Result<()> {
     out.set_state(State::Waiting, Some(format!("listening on {local}")));
 
     let mut buf = vec![0_u8; MAX_DATAGRAM + 1];
-    let mut last_sample: Option<Instant> = None;
+    let mut stream = Stream::default();
     let mut invalid: u64 = 0;
     let mut note_invalid = |why: &str| {
         invalid += 1;
@@ -111,15 +111,7 @@ pub fn run(port: u16, out: &mut Output, shutdown: &Shutdown) -> Result<()> {
     while !shutdown.requested() {
         match socket.recv_from(&mut buf) {
             Ok((len, _)) => match decode(&buf[..len]) {
-                Ok(sample) => {
-                    last_sample = Some(Instant::now());
-                    out.update(|s| {
-                        s.state = State::Receiving;
-                        s.device = sample.device;
-                        s.message = None;
-                    });
-                    out.pose(sample.xyzw);
-                }
+                Ok(sample) => stream.sample(sample, Instant::now(), out),
                 Err(why) => note_invalid(why),
             },
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
@@ -127,17 +119,58 @@ pub fn run(port: u16, out: &mut Output, shutdown: &Shutdown) -> Result<()> {
             Err(e) if e.raw_os_error() == Some(WSAEMSGSIZE) => note_invalid("datagram too large"),
             Err(e) => return Err(e).context("receiving Sony Head Tracker telemetry"),
         }
-        if let Some(t) = last_sample
-            && t.elapsed() >= STALE_AFTER
-            && out.status().state != State::Stale
-        {
-            out.set_state(
-                State::Stale,
-                Some("no sample for 2 s — is the Sony Head Tracker app running?".into()),
-            );
-        }
+        stream.tick(Instant::now(), out);
     }
     Ok(())
+}
+
+/// The valid samples as one stream: when the last came, to end the session
+/// its silence closes.
+#[derive(Default)]
+struct Stream {
+    last_sample: Option<Instant>,
+}
+
+impl Stream {
+    /// Publish a sample received at `now`. One that resumes a stream silent
+    /// for the stale delay is of another session: `stale` is reported first,
+    /// even if the clock was not looked at since ([`Stream::tick`]).
+    ///
+    /// The device's name is optional in each packet: the last one known is
+    /// kept while the stream lasts, so that a sender naming itself in some
+    /// packets only is one device with one status. Another known name is
+    /// another status.
+    fn sample(&mut self, sample: Sample, now: Instant, out: &mut Output) {
+        if resumes(self.last_sample, now) {
+            self.stale(out);
+        }
+        self.last_sample = Some(now);
+        out.update(|s| {
+            s.state = State::Receiving;
+            if sample.device.is_some() {
+                s.device = sample.device;
+            }
+            s.message = None;
+        });
+        out.pose(sample.xyzw);
+    }
+
+    /// Report the stream stale once it has been silent for the stale delay.
+    fn tick(&mut self, now: Instant, out: &mut Output) {
+        if resumes(self.last_sample, now) {
+            self.stale(out);
+        }
+    }
+
+    /// The stream is over: whatever sends next may be another device.
+    fn stale(&mut self, out: &mut Output) {
+        self.last_sample = None;
+        out.update(|s| {
+            s.state = State::Stale;
+            s.device = None;
+            s.message = Some("no sample for 2 s — is the Sony Head Tracker app running?".into());
+        });
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +300,47 @@ mod tests {
         // Dropping the socket really releases the port.
         drop(socket);
         let _reclaimed = bind(addr.port()).unwrap();
+    }
+
+    /// The stream's rules on a clock the test holds: the name kept while it
+    /// lasts, and a sample after the stale delay taken as another stream's
+    /// even when no tick came in between (its name is gone with the old one).
+    #[test]
+    fn a_sample_after_the_stale_delay_starts_another_stream() {
+        let settings = crate::output::OscSettings {
+            target: "127.0.0.1:9".into(),
+            address: "/pose".into(),
+            max_hz: 1000.0,
+            smoothing: 0.0,
+            recenter_on_start: false,
+        };
+        let mut out = Output::osc(&settings, Default::default()).unwrap();
+        let sample = |device: Option<&str>| Sample {
+            xyzw: [0.0, 0.0, 0.0, 1.0],
+            device: device.map(Into::into),
+        };
+        let mut stream = Stream::default();
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+
+        stream.sample(sample(Some("A")), t, &mut out);
+        stream.sample(sample(None), t + ms(1999), &mut out);
+        assert_eq!(out.status().state, State::Receiving);
+        assert_eq!(out.status().device.as_deref(), Some("A"), "one stream");
+        // 2 s after the last sample, with no tick since.
+        stream.sample(sample(None), t + ms(3999), &mut out);
+        assert_eq!(out.status().state, State::Receiving);
+        assert_eq!(out.status().device, None, "the name of the stream before");
+
+        stream.sample(sample(Some("B")), t + ms(4100), &mut out);
+        stream.tick(t + ms(6099), &mut out);
+        assert_eq!(out.status().state, State::Receiving);
+        stream.tick(t + ms(6100), &mut out);
+        assert_eq!(out.status().state, State::Stale);
+        assert_eq!(out.status().device, None);
+        // Stale once: a later tick has nothing to end.
+        stream.sample(sample(None), t + ms(9000), &mut out);
+        assert_eq!(out.status().state, State::Receiving);
     }
 
     #[test]

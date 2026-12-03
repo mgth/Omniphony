@@ -6,6 +6,32 @@
 
 use egui::{Id, Key, TextEdit, Ui};
 
+/// Tells when the context drafts were typed in (the renderer session and the
+/// profile shown) is no longer the current one: their owner then discards
+/// them, so that text typed for one profile is never committed to another
+/// whose field has the same place and identity.
+pub struct DraftScope<C> {
+    context: Option<C>,
+}
+
+impl<C> Default for DraftScope<C> {
+    fn default() -> Self {
+        Self { context: None }
+    }
+}
+
+impl<C> DraftScope<C> {
+    /// Whether the context was left since the last call, taking the current
+    /// one (`now`) if so. Asked once a frame, before the fields are drawn.
+    pub fn left(&mut self, is_current: impl FnOnce(&C) -> bool, now: impl FnOnce() -> C) -> bool {
+        if self.context.as_ref().is_some_and(is_current) {
+            return false;
+        }
+        self.context = Some(now());
+        true
+    }
+}
+
 #[derive(Default)]
 pub struct TextDraft {
     target: Option<Id>,
@@ -229,6 +255,60 @@ mod tests {
         output.textures_delta.clear();
         assert_eq!(frame(&ctx, &mut draft, 1, "second", false, vec![]), None);
         assert_eq!(draft.text, "second");
+    }
+
+    /// Two profiles show the same field (same place, same identity) with
+    /// their own value: what was typed under one is not committed to the
+    /// other, by Enter or by a blur, while an echo within a profile changes
+    /// nothing to the typing.
+    #[test]
+    fn a_draft_typed_under_one_profile_is_never_committed_to_another() {
+        for finish_by_blur in [false, true] {
+            let ctx = egui::Context::default();
+            let mut draft = TextDraft::default();
+            let mut scope = DraftScope::<&str>::default();
+            let mut profile = "A";
+            let mut step = |draft: &mut TextDraft,
+                            profile: &'static str,
+                            source: &str,
+                            focus: bool,
+                            events: Vec<egui::Event>| {
+                if scope.left(|typed_in| *typed_in == profile, || profile) {
+                    draft.discard();
+                }
+                frame(&ctx, draft, 1, source, focus, events)
+            };
+            step(&mut draft, profile, "4243", true, vec![]);
+            let typed = vec![egui::Event::Text("5".into())];
+            assert_eq!(step(&mut draft, profile, "4243", false, typed), None);
+            assert_eq!(draft.text, "42435");
+            // An echo of the engine's value: the typing stays.
+            assert_eq!(step(&mut draft, profile, "4243", false, vec![]), None);
+            assert_eq!(draft.text, "42435");
+
+            profile = "B";
+            let finish = if finish_by_blur {
+                vec![key(Key::Tab)]
+            } else {
+                vec![key(Key::Enter)]
+            };
+            assert_eq!(
+                step(&mut draft, profile, "8701", false, finish),
+                None,
+                "A's draft reached B (blur: {finish_by_blur})"
+            );
+            assert_eq!(draft.text, "8701");
+            assert_eq!(step(&mut draft, profile, "8701", false, vec![]), None);
+
+            // Typed under B, it is B's.
+            step(&mut draft, profile, "8701", true, vec![]);
+            let typed = vec![egui::Event::Text("9".into())];
+            step(&mut draft, profile, "8701", false, typed);
+            assert_eq!(
+                step(&mut draft, profile, "8701", false, vec![key(Key::Enter)]).as_deref(),
+                Some("87019")
+            );
+        }
     }
 
     #[test]

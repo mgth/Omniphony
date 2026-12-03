@@ -76,7 +76,13 @@ omniphony-tracker kick [--no-rearm]     # try to revive a stalled stream
 ```
 
 `battery`, `gatt`, `probe` and `kick` take `--address`, `--name` and
-`--scan-secs`.
+`--scan-secs`. They work beside a running helper, on the link it holds, and
+leave that link up. A diagnostic whose link is lost while it reads or counts
+fails without a figure or a verdict; so does one whose tracker's services are
+not resolved within 10 s. `probe --stop` follows the stream until it falls
+quiet, so a stop obeyed some time after its acknowledgement is reported as a
+stop, with the delay; `kick` reports a rate that rose or fell between its two
+windows, and `no change` only within its margin. A sweep names 1 to 64 rates.
 
 ## stdio protocol (`--output stdio`)
 
@@ -102,11 +108,12 @@ stdout.
   | `connecting` | nx: bringing up the link (waits while the tracker sleeps) |
   | `waiting` | nx connected / sony socket open, no sample yet (sony: `message` is `listening on 127.0.0.1:<port>`) |
   | `receiving` | valid samples arriving |
-  | `stale` | no valid sample for 2 s; no pose is invented meanwhile |
+  | `stale` | no valid sample for 2 s; no pose is invented meanwhile. Always printed before the pose that resumes after such a silence: poses on either side of a `stale` are two streams, which the engine never combines in a recenter or a calibration |
   | `error` | fatal error, `message` explains; the process then exits non-zero |
 
   `device` (string or null) is the tracker's name or address (nx) or the
-  `device` field of the feed (sony). `battery` (number or null) is the nx
+  `device` field of the feed (sony): the last one given while the stream
+  lasts (packets may omit it), null again once it is `stale`. `battery` (number or null) is the nx
   battery percentage when the gauge answers sanely. `message` (string or
   null) is a human hint.
 

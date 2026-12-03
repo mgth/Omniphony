@@ -1117,28 +1117,106 @@ mod tests {
         );
     }
 
-    /// `docs/osc-control-contract.md` indexes every catalogued address, so an
-    /// address added here without documentation fails instead of drifting.
+    /// The index sections of `docs/osc-control-contract.md`: title, catalogue.
+    const INDEX: [(&str, &[&str]); 3] = [
+        ("Control", ALL_CONTROL),
+        ("State", ALL_STATE),
+        ("Session and streams", ALL_SESSION),
+    ];
+
+    /// One section of the index as the document holds it: the catalogue
+    /// sorted, under a heading that counts it.
+    fn index_section(title: &str, catalogue: &[&str]) -> String {
+        let mut addresses = catalogue.to_vec();
+        addresses.sort_unstable();
+        let mut section = format!(
+            "<details><summary>{title} ({})</summary>\n\n",
+            addresses.len()
+        );
+        for address in addresses {
+            section.push_str(&format!("- `{address}`\n"));
+        }
+        section.push_str("\n</details>\n");
+        section
+    }
+
+    /// Where the section titled `title` lies in `doc`.
+    fn index_span(doc: &str, title: &str) -> std::ops::Range<usize> {
+        let open = format!("<details><summary>{title} (");
+        let start = doc
+            .find(&open)
+            .unwrap_or_else(|| panic!("no index section {title:?} in the contract doc"));
+        assert_eq!(doc.matches(&open).count(), 1, "two sections {title:?}");
+        let close = "</details>\n";
+        let end = doc[start..]
+            .find(close)
+            .unwrap_or_else(|| panic!("section {title:?} is not closed"));
+        start..start + end + close.len()
+    }
+
+    /// The address index of `docs/osc-control-contract.md` is the catalogue,
+    /// no more and no less: each section lists exactly its sorted catalogue
+    /// and its heading counts it, so the index can be read as exhaustive. It
+    /// is generated, never edited: `UPDATE_OSC_CONTRACT_INDEX=1 cargo test`
+    /// in this crate rewrites it after a catalogue change.
     #[test]
     fn every_catalogued_address_is_indexed_in_the_contract_doc() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../docs/osc-control-contract.md"
         );
-        let doc = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("guard is stale: cannot read {path}: {e}"));
-        let missing: Vec<&str> = ALL_CONTROL
-            .iter()
-            .chain(ALL_STATE)
-            .chain(ALL_SESSION)
-            .copied()
-            .filter(|a| !doc.contains(&format!("`{a}`")))
-            .collect();
+        // As the repository holds it: a Windows checkout may end lines CRLF.
+        let mut doc = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("guard is stale: cannot read {path}: {e}"))
+            .replace("\r\n", "\n");
+        // Never in CI, where a rewritten index would pass unseen.
+        let update = std::env::var_os("UPDATE_OSC_CONTRACT_INDEX").is_some()
+            && std::env::var_os("CI").is_none();
+        let mut stale = Vec::new();
+        for (title, catalogue) in INDEX {
+            let span = index_span(&doc, title);
+            let generated = index_section(title, catalogue);
+            if doc[span.clone()] != generated {
+                stale.push(title);
+                doc.replace_range(span, &generated);
+            }
+        }
+        if update && !stale.is_empty() {
+            std::fs::write(path, &doc).unwrap_or_else(|e| panic!("cannot write {path}: {e}"));
+            return;
+        }
         assert!(
-            missing.is_empty(),
-            "addresses missing from the docs/osc-control-contract.md index:\n  {}",
-            missing.join("\n  ")
+            stale.is_empty(),
+            "the address index of docs/osc-control-contract.md does not match the catalogue \
+             (sections: {stale:?}): an address or a count is missing, extra or out of order. \
+             Regenerate it with UPDATE_OSC_CONTRACT_INDEX=1 cargo test"
         );
+    }
+
+    /// The index check sees what a hand edit gets wrong: a count that is off,
+    /// an address missing though named elsewhere in the document, one that
+    /// is not catalogued, a wrong order.
+    #[test]
+    fn the_index_check_catches_every_way_a_section_drifts() {
+        let good = index_section("Control", &["/b", "/a"]);
+        assert_eq!(
+            good,
+            "<details><summary>Control (2)</summary>\n\n- `/a`\n- `/b`\n\n</details>\n"
+        );
+        let doc = format!("The address `/c` is described here.\n\n{good}\nAfter.\n");
+        let span = index_span(&doc, "Control");
+        assert_eq!(&doc[span], good);
+        for drifted in [
+            good.replace("(2)", "(3)"),
+            good.replace("- `/b`\n", ""),
+            good.replace("- `/b`\n", "- `/b`\n- `/c`\n"),
+            good.replace("- `/a`\n- `/b`\n", "- `/b`\n- `/a`\n"),
+        ] {
+            assert_ne!(drifted, good);
+            assert_ne!(drifted, index_section("Control", &["/a", "/b"]));
+        }
+        // A catalogue that grew: the section made from it differs.
+        assert_ne!(index_section("Control", &["/a", "/b", "/c"]), good);
     }
 
     /// The address set [`CONTRACT_REVISION`] was last bumped for, as

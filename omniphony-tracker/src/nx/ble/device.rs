@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use btleplug::api::{
     Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, PeripheralProperties,
-    ScanFilter, WriteType,
+    RetrievePeripheralsOptions, ScanFilter, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use tracing::{debug, info, warn};
@@ -325,19 +325,109 @@ async fn scan_adapter(
     duration: Duration,
 ) -> Result<Vec<ScannedDevice>, NxError> {
     adapter.start_scan(ScanFilter::default()).await?;
-    tokio::time::sleep(duration).await;
+    let (held, ()) = tokio::join!(
+        held_by_system(adapter, None, duration),
+        tokio::time::sleep(duration)
+    );
     // Before the discovery stops: BlueZ then forgets what only it had seen,
     // and every signal strength.
-    let seen = sightings(adapter).await;
+    let seen = sightings(adapter, &held).await;
     stop_scan(adapter).await;
     seen
 }
 
-/// The devices heard in the running discovery, or connected; not those BlueZ
-/// only remembers (elsewhere the list holds none).
-async fn sightings(adapter: &Adapter) -> Result<Vec<ScannedDevice>, NxError> {
+/// How long the system is given to list the trackers it holds connected.
+const RETRIEVE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// The Nx trackers the system holds connected (for another process, such as
+/// the engine's helper), and the device `address` names if the system knows
+/// it. WinRT and CoreBluetooth list (`peripherals()`) only what this
+/// process's own discovery heard, and a connected tracker has stopped
+/// advertising: without these it is never found while in use. Empty under
+/// BlueZ, whose list has every device it knows. A failure is logged and the
+/// search goes on with what the discovery hears.
+async fn held_by_system(
+    adapter: &Adapter,
+    address: Option<&str>,
+    limit: Duration,
+) -> Vec<Peripheral> {
+    if !cfg!(any(windows, target_os = "macos")) {
+        return Vec::new();
+    }
+    let options = RetrievePeripheralsOptions {
+        identifiers: address.and_then(peripheral_id).map(|id| vec![id]),
+        services: Some(vec![uuids::SERVICE]),
+    };
+    let limit = limit.min(RETRIEVE_TIMEOUT);
+    match tokio::time::timeout(limit, adapter.retrieve_peripherals(options)).await {
+        Ok(Ok(held)) => held,
+        Ok(Err(e)) => {
+            info!(%e, "the system did not list its connected trackers: one in use elsewhere may be missed");
+            Vec::new()
+        }
+        Err(_) => {
+            info!(
+                "the system took too long to list its connected trackers: one in use elsewhere may be missed"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// `listed` without those of `held` (by `id`).
+fn without<T, Id: PartialEq>(listed: Vec<T>, held: &[T], id: impl Fn(&T) -> Id) -> Vec<T> {
+    let held: Vec<Id> = held.iter().map(&id).collect();
+    listed
+        .into_iter()
+        .filter(|l| !held.contains(&id(l)))
+        .collect()
+}
+
+/// The identifier of the device `address` names (as [`device_address`] shows
+/// it), where one can be made without having heard the device.
+fn peripheral_id(address: &str) -> Option<PeripheralId> {
+    #[cfg(windows)]
+    {
+        let address: btleplug::api::BDAddr = address.parse().ok()?;
+        Some(address.into())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let id: uuid::Uuid = address.parse().ok()?;
+        Some(id.into())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = address;
+        None
+    }
+}
+
+/// Whether a tracker the system holds connected ([`held_by_system`]: it has
+/// the Nx service) is one looked for by name. Its service says more than its
+/// name, which the system may not give for a device this process never
+/// heard: any is a match for the default name; another name must be shown.
+fn held_matches(props: Option<&PeripheralProperties>, wanted: &str) -> bool {
+    wanted == DEFAULT_NAME || props.is_some_and(|props| name_matches(props, wanted))
+}
+
+/// The devices heard in the running discovery, or connected (`held`: those
+/// the discovery cannot hear, see [`held_by_system`]); not those BlueZ only
+/// remembers (elsewhere the list holds none).
+async fn sightings(adapter: &Adapter, held: &[Peripheral]) -> Result<Vec<ScannedDevice>, NxError> {
     let mut out = Vec::new();
-    for p in adapter.peripherals().await? {
+    // Those held first, and once: the backends also add them to their list,
+    // where nothing says any more that they are connected Nx trackers.
+    let listed = without(adapter.peripherals().await?, held, |p| p.id());
+    for p in held {
+        out.push(ScannedDevice {
+            address: device_address(p),
+            name: properties(p).await.and_then(|props| props.local_name),
+            rssi: None,
+            is_nx: true,
+        });
+    }
+    for p in listed {
         let (is_nx, name, rssi) = match properties(&p).await {
             Some(props) => (
                 name_matches(&props, DEFAULT_NAME),
@@ -486,26 +576,106 @@ fn is_in_progress(error: &btleplug::Error) -> bool {
     format!("{error} {error:?}").contains("org.bluez.Error.InProgress")
 }
 
-/// How long a connected device has to show its services, and how often they
-/// are read meanwhile.
+/// How long a connected device has to have its services resolved, and how
+/// often that is asked meanwhile.
 const SERVICES_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(target_os = "linux")]
 const SERVICES_POLL: Duration = Duration::from_millis(200);
 
-/// Read the device's services once they are all there: a link found up (or
-/// just made) may be reported before its services are resolved, and a
-/// characteristic not listed yet is not an absent one. They are taken as
-/// complete when two readings in a row list the same, or at the timeout.
+/// Read the device's services once they are all there: BlueZ reports a link
+/// (found up, or just made) before it has resolved the services, lists them
+/// as it finds them, and a characteristic not listed yet is not an absent
+/// one. Only its `ServicesResolved` says the list is complete: an error if
+/// it does not come within [`SERVICES_TIMEOUT`], or the link is lost first.
+/// The callers make the wait interruptible. Elsewhere the backend's own
+/// discovery returns once it is complete.
 async fn discover(target: &Peripheral) -> Result<(), NxError> {
-    let deadline = Instant::now() + SERVICES_TIMEOUT;
-    let mut before = 0;
-    loop {
-        target.discover_services().await?;
-        let listed = target.characteristics().len();
-        if (listed > 0 && listed == before) || Instant::now() >= deadline {
-            return Ok(());
+    #[cfg(target_os = "linux")]
+    resolved::wait(target).await?;
+    match tokio::time::timeout(SERVICES_TIMEOUT, target.discover_services()).await {
+        Ok(listed) => Ok(listed?),
+        Err(_) => Err(NxError::ServicesTimeout(SERVICES_TIMEOUT.as_secs())),
+    }
+}
+
+/// BlueZ's `ServicesResolved`, which btleplug does not expose.
+#[cfg(target_os = "linux")]
+mod resolved {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use btleplug::api::Peripheral as _;
+    use btleplug::platform::Peripheral;
+    use dbus::arg::{PropMap, prop_cast};
+    use dbus::blocking::SyncConnection;
+    use dbus::blocking::stdintf::org_freedesktop_dbus::Properties as _;
+
+    use super::{NxError, SERVICES_POLL, SERVICES_TIMEOUT};
+
+    /// How long BlueZ has to answer one read of the device's properties.
+    const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// What the wait does next, from the device's `Connected` and
+    /// `ServicesResolved` and whether the time is up.
+    pub(super) fn verdict(
+        connected: bool,
+        resolved: bool,
+        timed_out: bool,
+    ) -> Option<Result<(), NxError>> {
+        if connected && resolved {
+            Some(Ok(()))
+        } else if !connected {
+            Some(Err(NxError::Bt(btleplug::Error::NotConnected)))
+        } else if timed_out {
+            Some(Err(NxError::ServicesTimeout(SERVICES_TIMEOUT.as_secs())))
+        } else {
+            None
         }
-        before = listed;
-        tokio::time::sleep(SERVICES_POLL).await;
+    }
+
+    fn blocking<T: Send + 'static>(
+        work: impl FnOnce() -> Result<T, dbus::Error> + Send + 'static,
+    ) -> impl Future<Output = Result<T, NxError>> {
+        let task = tokio::task::spawn_blocking(work);
+        async move {
+            match task.await {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(e)) => Err(NxError::Bus(e.to_string())),
+                Err(e) => Err(NxError::Bus(e.to_string())),
+            }
+        }
+    }
+
+    /// Wait until BlueZ has resolved the services of `target`, a connected
+    /// device. One bus connection for the wait, closed with it.
+    pub(super) async fn wait(target: &Peripheral) -> Result<(), NxError> {
+        let path = format!("/org/bluez/{}", target.id());
+        let bus = Arc::new(blocking(SyncConnection::new_system).await?);
+        let deadline = Instant::now() + SERVICES_TIMEOUT;
+        loop {
+            let (bus, path) = (Arc::clone(&bus), path.clone());
+            let read = blocking(move || {
+                bus.with_proxy("org.bluez", path, REPLY_TIMEOUT)
+                    .get_all("org.bluez.Device1")
+            })
+            .await;
+            let timed_out = Instant::now() >= deadline;
+            match read {
+                Ok(props) => {
+                    let props: PropMap = props;
+                    let flag = |name| prop_cast::<bool>(&props, name).copied().unwrap_or(false);
+                    let (connected, resolved) = (flag("Connected"), flag("ServicesResolved"));
+                    if let Some(done) = verdict(connected, resolved, timed_out) {
+                        return done;
+                    }
+                }
+                // One read BlueZ was slow to answer is not the device's
+                // state: asked again until the time is up.
+                Err(e) if timed_out => return Err(e),
+                Err(e) => tracing::debug!(%e, "device state unreadable, asking again"),
+            }
+            tokio::time::sleep(SERVICES_POLL).await;
+        }
     }
 }
 
@@ -586,9 +756,15 @@ pub async fn scan_for_match(
     adapter.start_scan(ScanFilter::default()).await?;
     let result = async {
         let started = Instant::now();
-        let deadline = started + Duration::from_secs(opts.scan_secs.max(1));
+        let window = Duration::from_secs(opts.scan_secs.max(1));
+        let deadline = started + window;
+        // Beside the discovery, not before it: the system may take seconds
+        // to answer, and a tracker that advertises is found meanwhile.
+        let retrieval = held_by_system(adapter, opts.address.as_deref(), window);
+        tokio::pin!(retrieval);
+        let mut held: Option<Vec<Peripheral>> = None;
         loop {
-            let matches = find_matches(adapter, opts).await?;
+            let matches = find_matches(adapter, opts, held.as_deref().unwrap_or_default()).await?;
             let now = Instant::now();
             let expired = now >= deadline;
             let candidates: Vec<_> = matches.iter().map(|(p, live)| (p.id(), *live)).collect();
@@ -602,7 +778,11 @@ pub async fn scan_for_match(
                     None => NxError::NotFound(opts.name_contains.clone()),
                 });
             }
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            let pause = tokio::time::sleep(Duration::from_millis(300));
+            tokio::select! {
+                found = &mut retrieval, if held.is_none() => held = Some(found),
+                _ = pause => {}
+            }
         }
     }
     .await;
@@ -858,6 +1038,16 @@ pub fn is_definitive(error: &btleplug::Error) -> bool {
     }
 }
 
+/// An error once the link is down: what a diagnostic read or counted over a
+/// link lost meanwhile says nothing about the tracker ([`NxError::LinkLost`]).
+pub async fn link_up(peripheral: &Peripheral) -> Result<(), NxError> {
+    match peripheral.is_connected().await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(NxError::LinkLost),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Drop the BLE link so the next connect starts from a clean state. Used after
 /// the notification stream genuinely ends so a stale link is released before
 /// reconnecting, and on shutdown.
@@ -901,22 +1091,32 @@ async fn properties(p: &Peripheral) -> Option<PeripheralProperties> {
     }
 }
 
-/// The peripherals known to the adapter that match `opts`, and whether each
-/// is live: heard in this window (BlueZ lists cached devices too, but those
-/// have no RSSI) or connected. The one asked for by address counts as live.
+/// The peripherals known to the adapter, and those the system holds
+/// connected (`held`, see [`held_by_system`]), that match `opts`, and whether
+/// each is live: heard in this window (BlueZ lists cached devices too, but
+/// those have no RSSI) or connected. The one asked for by address counts as
+/// live.
 async fn find_matches(
     adapter: &Adapter,
     opts: &ConnectOptions,
+    held: &[Peripheral],
 ) -> Result<Vec<(Peripheral, bool)>, NxError> {
     let wanted_name = opts.name_contains.to_lowercase();
+    let listed = adapter.peripherals().await?;
+    if let Some(addr) = &opts.address {
+        let named = |p: &&Peripheral| device_address(p).eq_ignore_ascii_case(addr);
+        let found = listed.iter().chain(held).find(named);
+        return Ok(found.map(|p| (p.clone(), true)).into_iter().collect());
+    }
     let mut found = Vec::new();
-    for p in adapter.peripherals().await? {
-        if let Some(addr) = &opts.address {
-            if device_address(&p).eq_ignore_ascii_case(addr) {
-                return Ok(vec![(p, true)]);
-            }
-            continue;
+    for p in held {
+        if held_matches(properties(p).await.as_ref(), &wanted_name) {
+            found.push((p.clone(), true));
         }
+    }
+    // Judged above, as held: the backends also add them to their list, where
+    // they would be judged by a name and a signal they may not have.
+    for p in without(listed, held, |p| p.id()) {
         if let Some(props) = properties(&p).await
             && name_matches(&props, &wanted_name)
         {
@@ -966,6 +1166,36 @@ mod tests {
                 "{local:?} {advertised:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_tracker_held_connected_matches_by_its_service_or_its_name() {
+        let named = |name: &str| PeripheralProperties {
+            local_name: Some(name.into()),
+            ..Default::default()
+        };
+        // Whatever the system says of its name, for the default search.
+        assert!(held_matches(None, DEFAULT_NAME));
+        assert!(held_matches(
+            Some(&named("Studio headphones")),
+            DEFAULT_NAME
+        ));
+        assert!(held_matches(Some(&Default::default()), DEFAULT_NAME));
+        // Held ones are judged once, as held, though the backend lists them
+        // too.
+        assert_eq!(without(vec![1, 2, 3], &[2, 4], |n| *n), [1, 3]);
+        assert_eq!(without(vec![1, 2], &[], |n| *n), [1, 2]);
+        // Another name was asked for: only one shown to be it.
+        assert!(held_matches(Some(&named("Nx Tracker 2")), "tracker 2"));
+        assert!(!held_matches(Some(&named("Nx Tracker 1")), "tracker 2"));
+        assert!(!held_matches(None, "tracker 2"));
+    }
+
+    #[test]
+    fn an_address_names_an_identifier_only_where_one_can_be_made() {
+        let made = peripheral_id("AA:BB:CC:DD:EE:01").is_some();
+        assert_eq!(made, cfg!(windows));
+        assert_eq!(peripheral_id("not an address"), None);
     }
 
     #[test]

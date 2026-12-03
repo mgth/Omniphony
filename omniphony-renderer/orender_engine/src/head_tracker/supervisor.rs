@@ -213,6 +213,12 @@ impl Notifier {
     }
 }
 
+/// Poses this far apart are of two sessions whatever the helper says: the
+/// delay after which it reports its stream `stale` (2 s), and a margin for
+/// what its lines take to be read, so that this clock never cuts a stream
+/// the helper's own counts as one.
+const SESSION_GAP: Duration = Duration::from_millis(2250);
+
 /// A new session number, higher than every one before in this process (an
 /// engine may be attached to several supervisors in turn). A session is one
 /// helper process following one device: samples of two are never combined.
@@ -992,16 +998,28 @@ fn read_stdout(
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::with_capacity(128);
-    // The last device named, and whether poses came since the session started.
+    // The device named in this session, and when its last pose came (none
+    // yet: `None`).
     let mut device: Option<String> = None;
-    let mut posed = false;
+    let mut posed: Option<Instant> = None;
     while let Ok(true) = read_line_bounded(&mut reader, &mut line, MAX_LINE_BYTES) {
         let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
         match protocol::parse_line(text) {
             HelperLine::Pose(raw) => {
-                posed = true;
+                // A stream that resumes after the helper's own stale delay
+                // is another session, whether or not the helper said so
+                // (ours does, before the pose).
+                let now = Instant::now();
+                if posed.is_some_and(|last| now.duration_since(last) >= SESSION_GAP) {
+                    match start_session(&shared, generation) {
+                        Some(next) => session = next,
+                        None => return,
+                    }
+                    device = None;
+                }
+                posed = Some(now);
                 let target = {
                     let mut state = shared.lock();
                     if state.generation != generation {
@@ -1040,20 +1058,25 @@ fn read_stdout(
                 // helper again, and then shows its latest status.
             }
             HelperLine::Status(status) => {
-                // Another device, or the link to this one was lost (two
-                // trackers may share a name): another session. A status
-                // that names no device (Sony's name is optional) is not
-                // about another one, nor is the first name learnt.
-                let named = status.device.is_some() && status.device != device;
-                let other = named && device.is_some();
-                let ended = status.state != HelperState::Receiving || other;
-                if ended && std::mem::take(&mut posed) {
+                // Another device, or the stream of this one was interrupted
+                // (two trackers may share a name): another session, which
+                // remembers no name of the one before. A status that names
+                // no device (Sony's name is optional) is not about another
+                // one, nor is the first name a session learns.
+                let receiving = status.state == HelperState::Receiving;
+                let other = receiving
+                    && device.is_some()
+                    && status.device.is_some()
+                    && status.device != device;
+                if (!receiving || other) && posed.take().is_some() {
                     match start_session(&shared, generation) {
                         Some(next) => session = next,
                         None => return,
                     }
                 }
-                if named {
+                if !receiving {
+                    device = None;
+                } else if status.device.is_some() {
                     device.clone_from(&status.device);
                 }
                 let mut state = shared.lock();
@@ -1420,5 +1443,163 @@ mod tests {
         assert!(read_line_bounded(&mut reader, &mut line, 20).unwrap());
         assert_eq!(line, b"last");
         assert!(!read_line_bounded(&mut reader, &mut line, 20).unwrap());
+    }
+
+    /// What a running helper prints, a piece at a time.
+    struct Fed(std::sync::mpsc::Receiver<Vec<u8>>, Vec<u8>);
+
+    impl Read for Fed {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.1.is_empty() {
+                match self.0.recv() {
+                    Ok(piece) => self.1 = piece,
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = buf.len().min(self.1.len());
+            buf[..n].copy_from_slice(&self.1[..n]);
+            self.1.drain(..n);
+            Ok(n)
+        }
+    }
+
+    /// A Sony engine on a helper that prints what the returned sender is
+    /// given, and what waits for a condition.
+    fn fed_engine() -> (
+        Supervisor,
+        Arc<RendererControl>,
+        std::sync::mpsc::Sender<Vec<u8>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let supervisor = frozen_supervisor();
+        let sony = spec(HeadTrackingSource::Sony);
+        let (control, _, publisher) = engine(&sony);
+        supervisor.attach(Arc::clone(&control), Some(publisher), Some(sony.clone()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = Arc::clone(&supervisor.shared);
+        let generation = shared.lock().generation;
+        let reader = std::thread::spawn(move || {
+            read_stdout(
+                shared,
+                generation,
+                next_session(),
+                sony,
+                Fed(rx, Vec::new()),
+            )
+        });
+        (supervisor, control, tx, reader)
+    }
+
+    fn until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn receiving(device: &str) -> Vec<u8> {
+        format!(
+            "S {{\"state\":\"receiving\",\"device\":{device},\"battery\":null,\"message\":null}}\n"
+        )
+        .into_bytes()
+    }
+
+    const POSE: &[u8] = b"P 0 0 0.38268343 0.9238795\n";
+    const STALE: &[u8] =
+        b"S {\"state\":\"stale\",\"device\":null,\"battery\":null,\"message\":null}\n";
+
+    /// Capture Front on the pose just read: once it is taken in (the count
+    /// of poses read moves before that).
+    fn capture_front(control: &RendererControl) {
+        until("the pose taken in", || {
+            control.live.read().binaural.tracking.last_raw.is_some()
+        });
+        let step = renderer::binaural::CalibrationStep::Front;
+        let mut live = control.live.write();
+        assert_eq!(live.binaural.tracking.calibrate(step), Ok(false));
+    }
+
+    fn calibration_step(control: &RendererControl) -> usize {
+        control.live.read().binaural.tracking.calibration.step() as usize
+    }
+
+    /// The name a session remembers is its own: after an interruption, the
+    /// first name the resumed stream gives is not compared with the one of
+    /// the stream before, whatever the order of named and unnamed statuses.
+    #[test]
+    fn the_first_name_of_a_resumed_stream_keeps_its_captures() {
+        for resumed_unnamed in [true, false] {
+            let (supervisor, control, tx, reader) = fed_engine();
+            let device = || control.head_tracker_status().device.clone();
+            tx.send(receiving("\"A\"")).unwrap();
+            tx.send(POSE.to_vec()).unwrap();
+            until("the pose of A", || supervisor.helper_poses_read() == 1);
+            capture_front(&control);
+            tx.send(STALE.to_vec()).unwrap();
+            until("the stale status", || {
+                control.head_tracker_status().state == HelperState::Stale
+            });
+            assert_eq!(calibration_step(&control), 0, "the interruption ends it");
+
+            if resumed_unnamed {
+                tx.send(receiving("null")).unwrap();
+            }
+            tx.send(POSE.to_vec()).unwrap();
+            until("the resumed pose", || supervisor.helper_poses_read() == 2);
+            capture_front(&control);
+            tx.send(receiving("\"B\"")).unwrap();
+            tx.send(POSE.to_vec()).unwrap();
+            until("the name B", || device().as_deref() == Some("B"));
+            until("its pose", || supervisor.helper_poses_read() == 3);
+            assert_eq!(
+                calibration_step(&control),
+                1,
+                "B is the first name of this session (unnamed first: {resumed_unnamed})"
+            );
+            // Another known name within the session is another device.
+            tx.send(receiving("\"C\"")).unwrap();
+            until("the name C", || device().as_deref() == Some("C"));
+            assert_eq!(calibration_step(&control), 0);
+            drop(tx);
+            reader.join().unwrap();
+        }
+    }
+
+    /// Poses that resume after the stale delay are another session even when
+    /// the helper reports no interruption.
+    #[test]
+    fn a_stream_resumed_after_a_silent_gap_is_another_session() {
+        let (supervisor, control, tx, reader) = fed_engine();
+        tx.send(receiving("\"A\"")).unwrap();
+        tx.send(POSE.to_vec()).unwrap();
+        until("the first pose", || supervisor.helper_poses_read() == 1);
+        capture_front(&control);
+        std::thread::sleep(SESSION_GAP / 2);
+        tx.send(POSE.to_vec()).unwrap();
+        until("the second pose", || supervisor.helper_poses_read() == 2);
+        assert_eq!(
+            calibration_step(&control),
+            1,
+            "a short gap is the same stream"
+        );
+        std::thread::sleep(SESSION_GAP + Duration::from_millis(20));
+        tx.send(POSE.to_vec()).unwrap();
+        until("the resumed pose", || supervisor.helper_poses_read() == 3);
+        assert_eq!(
+            calibration_step(&control),
+            0,
+            "Front was of the stream before"
+        );
+        // The resumed pose itself is of the new session: it can be captured,
+        // and the name given next is that session's first.
+        capture_front(&control);
+        tx.send(receiving("\"B\"")).unwrap();
+        until("the name B", || {
+            control.head_tracker_status().device.as_deref() == Some("B")
+        });
+        assert_eq!(calibration_step(&control), 1);
+        drop(tx);
+        reader.join().unwrap();
     }
 }

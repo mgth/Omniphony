@@ -121,7 +121,7 @@ pub struct NxRunArgs {
     pub name: String,
 
     /// nx: how long each scan looks for the device before retrying (seconds).
-    #[arg(long = "nx-scan-secs", alias = "scan-secs", default_value_t = 10)]
+    #[arg(long = "nx-scan-secs", alias = "scan-secs", default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=MAX_SECS))]
     pub scan_secs: u64,
 
     /// nx: notification rate to request from the tracker (Hz). Useful range
@@ -134,7 +134,7 @@ pub struct NxRunArgs {
 #[derive(Args)]
 pub struct ScanArgs {
     /// Scan duration in seconds.
-    #[arg(long, default_value_t = 5)]
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=MAX_SECS))]
     pub secs: u64,
 }
 
@@ -151,7 +151,7 @@ pub struct NxDeviceArgs {
     pub name: String,
 
     /// How long to look for the device before giving up (seconds).
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=MAX_SECS))]
     pub scan_secs: u64,
 }
 
@@ -193,9 +193,13 @@ pub struct ProbeArgs {
     pub sweep: Option<String>,
 
     /// Seconds to measure the a015 rate after each write.
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u64).range(1..=MAX_SECS))]
     pub secs: u64,
 }
+
+/// Longest scan or measurement window (seconds): an hour, and no duration
+/// that overflows the clock.
+pub const MAX_SECS: u64 = 3600;
 
 /// A raw command for `probe --cmd`, validated at parse time so a typo never
 /// reaches the device.
@@ -259,7 +263,7 @@ pub struct KickArgs {
     pub device: NxDeviceArgs,
 
     /// Seconds to measure before and after the re-arm.
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(1..=MAX_SECS))]
     pub secs: u64,
 
     /// Control mode: skip the re-arm and just measure a second window, to check
@@ -381,6 +385,31 @@ mod tests {
             panic!("expected probe")
         };
         assert_eq!(args.cmd, Some(HexBytes(vec![0x32, 1])));
+    }
+
+    /// Every duration is a positive number of seconds, bounded: none can
+    /// overflow the clock (a panic would leave the link up).
+    #[cfg(feature = "nx")]
+    #[test]
+    fn durations_are_bounded_at_parse_time() {
+        let commands: [&[&str]; 6] = [
+            &["scan", "--secs"],
+            &["probe", "--rate", "50", "--secs"],
+            &["kick", "--secs"],
+            &["battery", "--scan-secs"],
+            &["probe", "--stop", "--scan-secs"],
+            &["run", "--source", "nx", "--nx-scan-secs"],
+        ];
+        for command in commands {
+            let parse = |secs: &str| {
+                let args = ["omniphony-tracker"].iter().chain(command).copied();
+                Cli::try_parse_from(args.chain([secs])).is_ok()
+            };
+            assert!(parse("1") && parse("3600"), "{command:?}");
+            for bad in ["0", "3601", "18446744073709551615", "-1"] {
+                assert!(!parse(bad), "{command:?} {bad}");
+            }
+        }
     }
 
     #[test]

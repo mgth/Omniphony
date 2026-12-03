@@ -22,6 +22,14 @@ use crate::shutdown::Shutdown;
 /// No valid sample for this long = `stale`.
 pub const STALE_AFTER: Duration = Duration::from_secs(2);
 
+/// Whether a sample at `now` resumes a stream that was silent for
+/// [`STALE_AFTER`] or more since its `last` one: the poses on either side are
+/// of two sessions, and the reader is told so (`stale`) before the new one,
+/// even when the sample comes before the clock was next looked at.
+pub fn resumes(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|last| now.duration_since(last) >= STALE_AFTER)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 // `scanning` / `connecting` are only reached by the `nx` source.
@@ -147,6 +155,8 @@ impl Output {
         })
     }
 
+    // Only the `nx` source reads it back.
+    #[cfg_attr(not(feature = "nx"), allow(dead_code))]
     pub fn status(&self) -> &Status {
         &self.status
     }
@@ -316,6 +326,18 @@ fn validate_osc_address(address: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sample_resumes_a_stream_from_the_stale_delay_on() {
+        let t = Instant::now();
+        assert!(!resumes(None, t), "the first sample resumes nothing");
+        assert!(!resumes(
+            Some(t),
+            t + STALE_AFTER - Duration::from_millis(1)
+        ));
+        assert!(resumes(Some(t), t + STALE_AFTER));
+        assert!(resumes(Some(t), t + STALE_AFTER * 3));
+    }
 
     #[test]
     fn pose_line_is_four_plain_decimals_in_xyzw_order() {

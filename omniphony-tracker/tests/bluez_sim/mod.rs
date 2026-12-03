@@ -68,6 +68,11 @@ pub struct Device {
     pub refuse_connect: Option<Refusal>,
     /// Its services show only from then on (still being resolved before).
     pub services_after: Option<Instant>,
+    /// The battery service shows, and the resolution ends, only from then
+    /// on: BlueZ lists the services as it finds them.
+    pub battery_service_after: Option<Instant>,
+    /// The services are never resolved.
+    pub unresolved: bool,
     /// Another client connects it just before the next `Connect` is handled.
     pub raced: bool,
     /// Refuse this many `StartNotify` calls (`u32::MAX`: all).
@@ -86,8 +91,15 @@ pub struct Device {
     pub connected: bool,
     /// Set: the link is lost (out of range).
     pub lose_link: bool,
+    /// The link is lost once this many frames were sent.
+    pub lose_link_after: Option<u64>,
+    /// From this many frames sent on, the pose period is this one.
+    pub slow_after: Option<(u64, Duration)>,
+    pub frames_sent: u64,
     pub streaming: bool,
     notifying: HashSet<String>,
+    /// The end of the resolution was signalled on this link.
+    announced: bool,
     pending: Option<Pending>,
     last_frame: Option<Instant>,
     /// A command to apply: when, and whether it starts the stream.
@@ -95,12 +107,27 @@ pub struct Device {
 }
 
 impl Device {
-    fn resolved(&self) -> bool {
+    /// Whether some services show.
+    fn listed(&self) -> bool {
         self.services_after.is_none_or(|at| Instant::now() >= at)
+    }
+
+    /// Whether all do.
+    fn resolved(&self) -> bool {
+        let all = self
+            .battery_service_after
+            .is_none_or(|at| Instant::now() >= at);
+        self.listed() && all && !self.unresolved
+    }
+
+    /// Whether the service at this node shows.
+    fn shows(&self, service: &str) -> bool {
+        self.listed() && (service != "service0020" || self.resolved())
     }
 
     fn drop_link(&mut self) {
         self.connected = false;
+        self.announced = false;
         self.streaming = false;
         self.notifying.clear();
     }
@@ -339,10 +366,15 @@ fn tick(conn: &Connection, state: &mut State) {
                     device.connected = true;
                     let mut changed = PropMap::new();
                     put(&mut changed, "Connected", true);
-                    put(&mut changed, "ServicesResolved", true);
                     emit(conn, &path, "org.bluez.Device1", changed);
                     let _ = conn.send(pending.done);
                 }
+            }
+            if device.connected && !device.announced && device.resolved() {
+                device.announced = true;
+                let mut changed = PropMap::new();
+                put(&mut changed, "ServicesResolved", true);
+                emit(conn, &path, "org.bluez.Device1", changed);
             }
             if std::mem::take(&mut device.lose_link) && device.connected {
                 device.drop_link();
@@ -351,9 +383,21 @@ fn tick(conn: &Connection, state: &mut State) {
             if let Some((_, start)) = device.command.take_if(|(due, _)| now >= *due) {
                 device.streaming = start && device.connected;
             }
+            if device
+                .lose_link_after
+                .is_some_and(|n| device.frames_sent >= n)
+            {
+                device.lose_link_after = None;
+                device.lose_link = true;
+            }
+            let period = match device.slow_after {
+                Some((n, slow)) if device.frames_sent >= n => slow,
+                _ => FRAME,
+            };
             let streams = device.connected && device.streaming && !device.notifying.is_empty();
-            if streams && device.last_frame.is_none_or(|t| now >= t + FRAME) {
+            if streams && device.last_frame.is_none_or(|t| now >= t + period) {
                 device.last_frame = Some(now);
+                device.frames_sent += 1;
                 // Q1.14 identity (w = 0x4000): x, y, z, w or w first, both
                 // are unit quaternions.
                 let mut changed = PropMap::new();
@@ -540,7 +584,11 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
     let id = format!("{a}/{}", &device.address[15..]);
     if member == "Introspect" {
         let mut nodes: Vec<&str> = match rest.len() {
-            1 if device.connected && device.resolved() => CHARS.iter().map(|c| c.0).collect(),
+            1 if device.connected => CHARS
+                .iter()
+                .map(|c| c.0)
+                .filter(|service| device.shows(service))
+                .collect(),
             2 => CHARS
                 .iter()
                 .filter(|c| c.0 == rest[1])
@@ -642,6 +690,7 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
             return None;
         }
         "ReadValue" => {
+            state.log.push(format!("ReadValue {id}"));
             let due = Instant::now() + device.battery_delay;
             let reply = msg.method_return().append1(vec![device.battery]);
             state.delayed.push((due, reply));

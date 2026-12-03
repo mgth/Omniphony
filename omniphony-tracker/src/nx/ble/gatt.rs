@@ -85,7 +85,9 @@ async fn dump_on(p: &Peripheral) -> Result<(), NxError> {
         }
         print("").await?;
     }
-    Ok(())
+    // A read that failed is shown as no value: not the tracker's doing if
+    // the link went meanwhile.
+    super::device::link_up(p).await
 }
 
 /// What [`probe`] writes to `a011`.
@@ -152,72 +154,126 @@ async fn probe_on(p: &Peripheral, action: ProbeAction, secs: u64) -> Result<(), 
         // drop what was queued before, and count what arrives while the write
         // awaits its acknowledgement (the tracker may stream before it).
         while let Some(Some(_)) = s.next().now_or_never() {}
-        let write = p.write(&write_char, cmd, write_type);
-        tokio::pin!(write);
-        let mut written = false;
-        let sleep = tokio::time::sleep(Duration::from_secs(secs));
-        tokio::pin!(sleep);
         let start = Instant::now();
-        let mut count: u64 = 0;
-        let mut last_len = 0usize;
-        loop {
-            tokio::select! {
-                _ = &mut sleep => break,
-                r = &mut write, if !written => {
-                    r?;
-                    written = true;
-                }
-                frame = s.next() => match frame {
-                    Some(f) => {
-                        count += 1;
-                        last_len = f.bytes.len();
+        let mut written = false;
+        let window = async {
+            let write = p.write(&write_char, cmd, write_type);
+            let sleep = tokio::time::sleep(Duration::from_secs(secs));
+            tokio::pin!(write, sleep);
+            loop {
+                tokio::select! {
+                    _ = &mut sleep => break,
+                    r = &mut write, if !written => {
+                        r?;
+                        written = true;
                     }
-                    None => break,
-                },
+                }
             }
-        }
-        let hz = count as f64 / start.elapsed().as_secs_f64().max(1e-9);
-        if !written {
-            print(format!(
-                "{label}: the write was still unacknowledged after {secs}s"
-            ))
-            .await?;
-            write.await?;
-        }
+            if !written {
+                print(format!(
+                    "{label}: the write was still unacknowledged after {secs}s"
+                ))
+                .await?;
+                write.await?;
+            }
+            Ok::<_, NxError>(())
+        };
+        // A lost link ends the measurement, and the steps left of a sweep.
+        let (counted, done) = count(p, s.as_mut(), window, None).await?;
+        done.expect("no quiet limit")?;
+        let hz = counted.frames as f64 / start.elapsed().as_secs_f64().max(1e-9);
         print(format!(
-            "{label:>12} -> {hz:>6.1} Hz  ({count} frames, {last_len} B)"
+            "{label:>12} -> {hz:>6.1} Hz  ({} frames, {} B)",
+            counted.frames, counted.last_len
         ))
         .await?;
     }
     Ok(())
 }
 
-/// How long after a stop's acknowledgement a notification may still be one
-/// sent before it.
-const STOP_SETTLE: Duration = Duration::from_millis(200);
+/// How long without a notification says the stream has stopped (25 periods
+/// at 50 Hz).
+const QUIET: Duration = Duration::from_millis(500);
 
-/// Count the frames of `s` until `until` completes, and say what it gave.
-async fn count_until<T>(
+/// How often a measurement asks whether the link is still up.
+const LINK_CHECK: Duration = Duration::from_millis(250);
+
+/// The frames of one measurement.
+#[derive(Default)]
+struct Counted {
+    frames: u64,
+    /// Size of the last one.
+    last_len: usize,
+    last_at: Option<Instant>,
+}
+
+/// Count the frames of `s` until `until` completes, and say what it gave; or,
+/// with `quiet`, until none came for that long (`None`).
+///
+/// A measurement over a link that was lost, or a stream that ended, measures
+/// the loss and not the tracker: it is an error ([`NxError::LinkLost`]), and
+/// the link is asked about while the measurement runs, so that a long window
+/// ends with it.
+async fn count<T>(
+    p: &Peripheral,
     mut s: Pin<&mut impl Stream<Item = Frame>>,
     until: impl Future<Output = T>,
-) -> (u64, T) {
+    quiet: Option<Duration>,
+) -> Result<(Counted, Option<T>), NxError> {
+    let link_up = || super::device::link_up(p);
     tokio::pin!(until);
-    let mut count = 0;
-    let mut ended = false;
+    let silence = tokio::time::sleep(quiet.unwrap_or_default());
+    tokio::pin!(silence);
+    let mut check = tokio::time::interval(LINK_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut counted = Counted::default();
     loop {
+        // Frames first: what is already queued when a timer is also due (a
+        // link check took a while) was sent before it, and counts.
         tokio::select! {
-            out = &mut until => return (count, out),
-            frame = s.next(), if !ended => match frame {
-                Some(_) => count += 1,
-                None => ended = true,
+            biased;
+            frame = s.next() => match frame {
+                Some(frame) => {
+                    counted.frames += 1;
+                    counted.last_len = frame.bytes.len();
+                    counted.last_at = Some(Instant::now());
+                    if let Some(quiet) = quiet {
+                        silence.as_mut().reset(tokio::time::Instant::now() + quiet);
+                    }
+                }
+                None => return Err(NxError::LinkLost),
             },
+            out = &mut until => {
+                link_up().await?;
+                return Ok((counted, Some(out)));
+            }
+            _ = &mut silence, if quiet.is_some() => {
+                link_up().await?;
+                return Ok((counted, None));
+            }
+            _ = check.tick() => link_up().await?,
         }
     }
 }
 
-/// Whether a stop command ends the stream: the frames of a window before it
-/// and of one after its acknowledgement, those in between apart (the tracker
-/// streams until the command takes effect).
+/// What a stop command did to the stream, from the frames counted in the
+/// window before it (`before`), from its write to the stream falling quiet
+/// (`during`; `quiet` false when it never did) and in the silence observed
+/// after (`after`).
+fn stop_verdict(before: u64, during: u64, quiet: bool, after: u64) -> &'static str {
+    if !quiet || after > 0 {
+        "enable=0 not honoured"
+    } else if before + during == 0 {
+        "nothing was streaming, no verdict"
+    } else {
+        "stream stopped"
+    }
+}
+
+/// Whether a stop command ends the stream. The tracker may obey some time
+/// after acknowledging it, so the stream is followed from the write until it
+/// falls quiet, then watched: the command failed only if the stream goes on
+/// through the whole observation, or comes back.
 async fn probe_stop(
     p: &Peripheral,
     write_char: &Characteristic,
@@ -225,33 +281,45 @@ async fn probe_stop(
     secs: u64,
 ) -> Result<(), NxError> {
     let window = Duration::from_secs(secs);
+    let sleep = tokio::time::sleep;
     while let Some(Some(_)) = s.next().now_or_never() {}
-    let (before, ()) = count_until(s.as_mut(), tokio::time::sleep(window)).await;
-    let stop = async {
-        p.write(
-            write_char,
-            &[0x32, 0, 0, 0, 0x00],
-            write_type_for(write_char),
-        )
-        .await?;
-        tokio::time::sleep(STOP_SETTLE).await;
-        Ok::<_, NxError>(())
-    };
-    let (during, written) = count_until(s.as_mut(), stop).await;
-    written?;
-    let (after, ()) = count_until(s.as_mut(), tokio::time::sleep(window)).await;
-    let verdict = if !p.is_connected().await? {
-        "the link was lost, no verdict"
-    } else if after > 0 {
-        "enable=0 not honoured"
-    } else if before + during == 0 {
-        "nothing was streaming, no verdict"
+    let (before, _) = count(p, s.as_mut(), sleep(window), None).await?;
+    let write = p.write(
+        write_char,
+        &[0x32, 0, 0, 0, 0x00],
+        write_type_for(write_char),
+    );
+    let (until_ack, written) = count(p, s.as_mut(), write, None).await?;
+    written.expect("no quiet limit")?;
+    let acknowledged = Instant::now();
+    let (trailing, never_quiet) = count(p, s.as_mut(), sleep(window + QUIET), Some(QUIET)).await?;
+    let quiet = never_quiet.is_none();
+    let (during, after) = if quiet {
+        // The silence that ended the count is part of the window after.
+        let rest = window.saturating_sub(QUIET);
+        let (after, _) = count(p, s.as_mut(), sleep(rest), None).await?;
+        (until_ack.frames + trailing.frames, after.frames)
     } else {
-        "stream stopped"
+        (until_ack.frames, trailing.frames)
+    };
+    let late = trailing
+        .last_at
+        .filter(|_| quiet)
+        .map(|last| {
+            let ms = last.saturating_duration_since(acknowledged).as_millis();
+            format!(" ({ms} ms after its acknowledgement)")
+        })
+        .unwrap_or_default();
+    let verdict = stop_verdict(before.frames, during, quiet, after);
+    let before = before.frames;
+    let since = if quiet {
+        format!("{during} until it took effect{late}, {after} in the {secs}s after")
+    } else {
+        let watched = (window + QUIET).as_secs_f32();
+        format!("{during} until its acknowledgement, {after} in the {watched}s after")
     };
     print(format!(
-        "stop (enable=0): {before} notifications in the {secs}s before, {during} until it took \
-         effect, {after} in the {secs}s after — {verdict}"
+        "stop (enable=0): {before} notifications in the {secs}s before, {since} — {verdict}"
     ))
     .await
 }
@@ -260,16 +328,31 @@ async fn probe_stop(
 async fn count_frames(p: &Peripheral, notify_uuid: Uuid, secs: u64) -> Result<u64, NxError> {
     let s = stream::frames_on(p, notify_uuid).await?;
     futures::pin_mut!(s);
-    let sleep = tokio::time::sleep(Duration::from_secs(secs.max(1)));
-    tokio::pin!(sleep);
-    let mut n: u64 = 0;
-    loop {
-        tokio::select! {
-            _ = &mut sleep => break,
-            f = s.next() => match f { Some(_) => n += 1, None => break },
-        }
+    let window = tokio::time::sleep(Duration::from_secs(secs.max(1)));
+    Ok(count(p, s, window, None).await?.0.frames)
+}
+
+/// How the second window of [`kick`] compares with the first.
+#[derive(Debug, PartialEq, Eq)]
+enum Trend {
+    Rose,
+    Fell,
+    /// Within what two windows of one steady stream differ by.
+    Steady,
+}
+
+/// Compare two frame counts over equal windows. The same margin both ways (a
+/// third of the lower count, and five frames): a degradation is a finding as
+/// much as a recovery.
+fn trend(before: u64, after: u64) -> Trend {
+    let beyond = |low: u64, high: u64| high >= low + low / 3 + 5;
+    if beyond(before, after) {
+        Trend::Rose
+    } else if beyond(after, before) {
+        Trend::Fell
+    } else {
+        Trend::Steady
     }
-    Ok(n)
 }
 
 /// Experimental: measure the `a015` rate, optionally re-arm notifications (CCCD
@@ -328,32 +411,38 @@ async fn kick_on(p: &Peripheral, secs: u64, rearm: bool) -> Result<(), NxError> 
     // internal — only the device's short button-press has been seen to clear it.
     let r_before = before as f64 / secs as f64;
     let r_after = after as f64 / secs as f64;
-    let rose = after >= before + before / 3 + 5;
-    if rose && rearm {
-        print(format!(
+    print(match (trend(before, after), rearm) {
+        (Trend::Rose, true) => format!(
             "=> rate rose after re-arm: {r_before:.1} -> {r_after:.1} Hz — but N=1: run \
              `kick --no-rearm` on a degraded stream to rule out spontaneous self-recovery \
              before crediting the re-arm."
-        ))
-        .await?;
-    } else if rose {
-        print(format!(
+        ),
+        (Trend::Rose, false) => format!(
             "=> control: rate rose to {r_after:.1} Hz WITHOUT any re-arm — self-recovery; \
              the re-arm is not what fixes it."
-        ))
-        .await?;
-    } else if after == 0 && !rearm {
-        print(
-            "=> control: no frames in the second window; this run neither requested a stream \
-             nor re-armed one (`probe --rate 50` requests one).",
-        )
-        .await?;
-    } else if after == 0 {
-        print("=> full stall (0 Hz) — no GATT path revived it; short-press the device button.")
-            .await?;
-    } else {
-        print(format!("=> no change ({r_after:.1} Hz).")).await?;
-    }
+        ),
+        (_, false) if before == 0 && after == 0 => "=> control: no frames in the second \
+             window; this run neither requested a stream nor re-armed one (`probe --rate 50` \
+             requests one)."
+            .into(),
+        (_, true) if after == 0 => "=> full stall (0 Hz) — no GATT path revived it; \
+             short-press the device button."
+            .into(),
+        (_, false) if after == 0 => format!(
+            "=> control: the stream stalled on its own ({r_before:.1} -> 0 Hz) — \
+             short-press the device button."
+        ),
+        (Trend::Fell, true) => format!(
+            "=> rate fell after re-arm: {r_before:.1} -> {r_after:.1} Hz — the re-arm did \
+             not help (N=1: `kick --no-rearm` tells whether the stream degrades on its own)."
+        ),
+        (Trend::Fell, false) => format!(
+            "=> control: rate fell on its own: {r_before:.1} -> {r_after:.1} Hz — the \
+             stream is degrading."
+        ),
+        (Trend::Steady, _) => format!("=> no change ({r_before:.1} -> {r_after:.1} Hz)."),
+    })
+    .await?;
     Ok(())
 }
 
@@ -454,5 +543,43 @@ fn render_value(v: &[u8]) -> String {
         format!("{hex}  ({})", v[0])
     } else {
         hex
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rate_change_is_reported_in_both_directions() {
+        // 49 Hz then 9 Hz over 1 s and over 3 s, and back.
+        assert_eq!(trend(49, 9), Trend::Fell);
+        assert_eq!(trend(147, 27), Trend::Fell);
+        assert_eq!(trend(9, 49), Trend::Rose);
+        assert_eq!(trend(50, 0), Trend::Fell);
+        assert_eq!(trend(0, 50), Trend::Rose);
+        // Two windows of one steady stream.
+        for (before, after) in [(50, 50), (150, 141), (141, 150), (0, 0), (3, 0), (0, 4)] {
+            assert_eq!(trend(before, after), Trend::Steady, "{before} {after}");
+        }
+        // The margin is the same both ways.
+        for (low, high) in [(30, 44), (30, 45), (100, 137), (100, 138)] {
+            let rose = trend(low, high) == Trend::Rose;
+            assert_eq!(trend(high, low) == Trend::Fell, rose, "{low} {high}");
+        }
+    }
+
+    #[test]
+    fn a_stop_failed_only_if_the_stream_went_on_or_came_back() {
+        assert_eq!(stop_verdict(50, 3, true, 0), "stream stopped");
+        // Obeyed late: many frames between the write and the silence.
+        assert_eq!(stop_verdict(50, 40, true, 0), "stream stopped");
+        assert_eq!(stop_verdict(0, 2, true, 0), "stream stopped");
+        assert_eq!(stop_verdict(50, 3, false, 75), "enable=0 not honoured");
+        assert_eq!(stop_verdict(50, 3, true, 4), "enable=0 not honoured");
+        assert_eq!(
+            stop_verdict(0, 0, true, 0),
+            "nothing was streaming, no verdict"
+        );
     }
 }

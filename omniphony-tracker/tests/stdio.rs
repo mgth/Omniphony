@@ -212,6 +212,87 @@ fn streams_poses_and_status_then_goes_stale() {
     let _reclaimed = UdpSocket::bind(target).unwrap();
 }
 
+/// One sender whose packets name the device only now and then is one device
+/// with one status: the name is kept while the stream lasts.
+#[test]
+fn a_name_given_in_some_packets_only_is_kept_for_the_stream() {
+    let helper = Helper::spawn(0);
+    let port = helper.wait_listening();
+    let source = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let target = (Ipv4Addr::LOCALHOST, port);
+    let named = |device: &str| {
+        format!(r#"{{"version":2,"device":"{device}","quaternion":[1,0,0,0]}}"#).into_bytes()
+    };
+    let unnamed = br#"{"version":2,"quaternion":[1,0,0,0]}"#.to_vec();
+    let nulled = br#"{"version":2,"device":null,"quaternion":[1,0,0,0]}"#.to_vec();
+    let numbered = br#"{"version":2,"device":7,"quaternion":[1,0,0,0]}"#.to_vec();
+
+    // Unnamed first: the name learnt next is a status, not an interruption.
+    source.send_to(&unnamed, target).unwrap();
+    let first = helper.next_status();
+    assert_eq!(first["state"], "receiving");
+    assert!(first["device"].is_null());
+    assert_eq!(helper.next_line(), "P 0 0 0 1");
+    source.send_to(&named("WH-1000XM5"), target).unwrap();
+    assert_eq!(helper.next_status()["device"], "WH-1000XM5");
+    assert_eq!(helper.next_line(), "P 0 0 0 1");
+
+    // Every way a packet can go without the name: poses only.
+    for _ in 0..3 {
+        for packet in [&unnamed, &named("WH-1000XM5"), &nulled, &numbered] {
+            source.send_to(packet, target).unwrap();
+            assert_eq!(helper.next_line(), "P 0 0 0 1");
+        }
+    }
+
+    // Another known name is another status.
+    source.send_to(&named("WF-1000XM5"), target).unwrap();
+    let other = helper.next_status();
+    assert_eq!(other["state"], "receiving");
+    assert_eq!(other["device"], "WF-1000XM5");
+    assert_eq!(helper.next_line(), "P 0 0 0 1");
+
+    // The name ends with the stream: what sends next may be another device.
+    let stale = helper.next_status();
+    assert_eq!(stale["state"], "stale");
+    assert!(stale["device"].is_null());
+    source.send_to(&unnamed, target).unwrap();
+    let back = helper.next_status();
+    assert_eq!(back["state"], "receiving");
+    assert!(back["device"].is_null());
+}
+
+/// A pose that comes once the stream has been silent for the stale delay is
+/// never printed as the next of the same stream: `stale` comes first, also
+/// when the packet is received before the silence was noticed.
+#[test]
+fn a_pose_resuming_after_the_stale_delay_follows_a_stale_status() {
+    let helper = Helper::spawn(0);
+    let port = helper.wait_listening();
+    let source = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let target = (Ipv4Addr::LOCALHOST, port);
+    let front = br#"{"version":2,"device":"WH-1000XM5","quaternion":[1,0,0,0]}"#;
+    let turned = br#"{"version":2,"device":"WH-1000XM5","quaternion":[2,0,0,2]}"#;
+    // Several delays around the receive timeout's phase: the packet lands
+    // before the helper's next look at the clock in some of them.
+    for extra_ms in [2, 10, 30, 60, 95] {
+        source.send_to(front, target).unwrap();
+        loop {
+            let line = helper.next_line();
+            if line == "P 0 0 0 1" {
+                break;
+            }
+            assert_eq!(&line[..2], "S ", "{line}");
+        }
+        std::thread::sleep(Duration::from_millis(2000 + extra_ms));
+        source.send_to(turned, target).unwrap();
+        let stale = helper.next_status();
+        assert_eq!(stale["state"], "stale", "after 2 s + {extra_ms} ms");
+        assert_eq!(helper.next_status()["state"], "receiving");
+        assert_eq!(helper.next_line(), "P 0 0 0.70710677 0.70710677");
+    }
+}
+
 #[test]
 fn occupied_port_is_a_fatal_error_status() {
     let owner = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
