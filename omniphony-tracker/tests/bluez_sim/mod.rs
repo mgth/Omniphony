@@ -66,6 +66,8 @@ pub struct Device {
     /// Listed, but its object is gone when read.
     pub ghost: bool,
     pub refuse_connect: Option<Refusal>,
+    /// Another client connects it just before the next `Connect` is handled.
+    pub raced: bool,
     /// Refuse this many `StartNotify` calls (`u32::MAX`: all).
     pub refuse_notify: u32,
     /// How long subscribing takes.
@@ -389,6 +391,7 @@ const IN_PROGRESS: Refusal = (
     "org.bluez.Error.InProgress",
     "Operation already in progress",
 );
+const ALREADY_CONNECTED: Refusal = ("org.bluez.Error.AlreadyConnected", "Already Connected");
 const FAILED: Refusal = ("org.bluez.Error.Failed", "Operation failed");
 const NOT_CONNECTED: Refusal = ("org.bluez.Error.NotConnected", "Not Connected");
 
@@ -549,6 +552,10 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
         match member.as_str() {
             "Connect" => {
                 state.log.push(format!("Connect {id}"));
+                if std::mem::take(&mut device.raced) {
+                    device.connected = true;
+                    return error(msg, ALREADY_CONNECTED);
+                }
                 if device.connected {
                     return Some(msg.method_return());
                 }

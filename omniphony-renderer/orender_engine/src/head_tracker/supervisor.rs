@@ -992,7 +992,7 @@ fn read_stdout(
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::with_capacity(128);
-    // The device followed, and whether poses came since the session started.
+    // The last device named, and whether poses came since the session started.
     let mut device: Option<String> = None;
     let mut posed = false;
     while let Ok(true) = read_line_bounded(&mut reader, &mut line, MAX_LINE_BYTES) {
@@ -1041,15 +1041,18 @@ fn read_stdout(
             }
             HelperLine::Status(status) => {
                 // Another device, or the link to this one was lost (two
-                // trackers may share a name): another session.
-                let ended = status.state != HelperState::Receiving || status.device != device;
+                // trackers may share a name): another session. A status
+                // that names no device (Sony's name is optional) is not
+                // about another one.
+                let other = status.device.is_some() && status.device != device;
+                let ended = status.state != HelperState::Receiving || other;
                 if ended && std::mem::take(&mut posed) {
                     match start_session(&shared, generation) {
                         Some(next) => session = next,
                         None => return,
                     }
                 }
-                if status.device != device {
+                if other {
                     device.clone_from(&status.device);
                 }
                 let mut state = shared.lock();

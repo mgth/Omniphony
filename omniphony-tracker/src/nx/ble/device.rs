@@ -456,14 +456,29 @@ pub async fn interruptible<T>(
 /// Issue one `connect()`. `ours` is set when the link, if one comes up, is
 /// this request's doing (also while it is in flight, for a caller that
 /// abandons it): not when another client's was already in progress. A
-/// request of ours that outlived its reply stays ours.
+/// request of ours that outlived its reply stays ours. A link that came up
+/// just before the request is a success, and whoever's it was.
 async fn request_connection(target: &Peripheral, ours: &mut bool) -> Result<(), btleplug::Error> {
     let before = std::mem::replace(ours, true);
     let result = target.connect().await;
-    if result.as_ref().is_err_and(is_in_progress) {
-        *ours = before;
+    match result {
+        Err(e) if is_already_connected(&e) => {
+            *ours = before;
+            Ok(())
+        }
+        Err(e) => {
+            if is_in_progress(&e) {
+                *ours = before;
+            }
+            Err(e)
+        }
+        Ok(()) => Ok(()),
     }
-    result
+}
+
+/// BlueZ's answer once the device is connected.
+fn is_already_connected(error: &btleplug::Error) -> bool {
+    format!("{error} {error:?}").contains(ALREADY_CONNECTED)
 }
 
 /// BlueZ's answer while a connection to the device is already being made.
@@ -735,7 +750,7 @@ pub async fn wait_for_connection(target: &Peripheral, ours: &mut bool) -> Result
     const HINT_EVERY: Duration = Duration::from_secs(120);
 
     if let Err(e) = request_connection(target, ours).await {
-        if is_definitive(&e) {
+        if attempt_over(&e) {
             return Err(e.into());
         }
         debug!(%e, "connect pending — waiting for the tracker to wake");
@@ -757,7 +772,7 @@ pub async fn wait_for_connection(target: &Peripheral, ours: &mut bool) -> Result
             // Re-arm in case the pending connect was dropped; "In Progress" (one
             // is still pending) is expected and harmless here.
             if let Err(e) = request_connection(target, ours).await {
-                if is_definitive(&e) {
+                if attempt_over(&e) {
                     return Err(e.into());
                 }
                 debug!(%e, "re-arm connect");
@@ -782,10 +797,16 @@ const DEFINITIVE_CONNECT_ERRORS: [&str; 2] = [
 const BLUEZ_ERROR: &str = "org.bluez.Error.";
 
 /// …except these, about a link being made or already up.
-const BLUEZ_NOT_OVER: [&str; 2] = [
-    "org.bluez.Error.InProgress",
-    "org.bluez.Error.AlreadyConnected",
-];
+const BLUEZ_NOT_OVER: [&str; 2] = ["org.bluez.Error.InProgress", ALREADY_CONNECTED];
+const ALREADY_CONNECTED: &str = "org.bluez.Error.AlreadyConnected";
+
+/// Whether the attempt `connect()` made is over with this error. On Windows
+/// any error is: WinRT keeps nothing pending once the call returned (an
+/// unreachable device is reported as `NotConnected`), and btleplug drops the
+/// handle it would be noticed connected by.
+fn attempt_over(error: &btleplug::Error) -> bool {
+    cfg!(windows) || is_definitive(error)
+}
 
 /// What CoreBluetooth answers once it has discarded the peripheral (Bluetooth
 /// turned off, say): the handle never connects again, only a new discovery
@@ -1060,6 +1081,16 @@ mod definitive_tests {
                 "In Progress"
             ))
         )));
+    }
+
+    /// WinRT reports an unreachable device so; elsewhere a link may still
+    /// come up.
+    #[test]
+    fn an_unreachable_device_ends_the_attempt_on_windows() {
+        for error in [E::NotConnected, E::TimedOut(Duration::from_secs(25))] {
+            assert_eq!(super::attempt_over(&error), cfg!(windows), "{error}");
+        }
+        assert!(super::attempt_over(&E::DeviceNotFound));
     }
 
     #[test]

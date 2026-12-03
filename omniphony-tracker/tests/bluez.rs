@@ -349,6 +349,23 @@ fn a_stop_is_judged_on_what_follows_it() {
     assert!(text.contains("enable=0 not honoured"), "{text}");
 }
 
+/// Another client connected between the check and the request: its link.
+#[test]
+fn a_link_another_client_wins_the_race_for_is_left_up() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| d.raced = true);
+    let args = ["battery", "--address", "AA:BB:CC:DD:EE:01"];
+    assert!(assert_ok(&sim, &args).contains("83%"));
+    assert_eq!(sim.calls("Disconnect hci0/01"), 0, "{}", sim.log());
+    assert!(sim.connected("hci0", 1));
+
+    sim.device("hci0", 2, |d| d.raced = true);
+    let helper = Helper::start(&sim, &["--nx-address", "AA:BB:CC:DD:EE:02"]);
+    helper.first_pose(&sim, 8 * SECOND);
+    helper.stop();
+    assert_eq!(sim.calls("Disconnect hci0/02"), 0, "{}", sim.log());
+}
+
 #[test]
 fn diagnostics_drop_the_link_they_opened() {
     let sim = Sim::new(&["hci0"]);
