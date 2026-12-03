@@ -236,7 +236,11 @@ fn print_scan(devices: &[nx::ble::ScannedDevice]) -> std::io::Result<()> {
     }
     writeln!(out, "{:<20} {:>5}  {:<28}", "ADDRESS", "RSSI", "NAME")?;
     for d in devices {
-        let rssi = d.rssi.map(|r| r.to_string()).unwrap_or_else(|| "?".into());
+        // One without a signal strength is listed because it is connected.
+        let rssi = d
+            .rssi
+            .map(|r| r.to_string())
+            .unwrap_or_else(|| "link".into());
         let name = d.name.clone().unwrap_or_else(|| "(unknown)".into());
         let marker = if d.is_nx { "  <-- Nx tracker" } else { "" };
         writeln!(

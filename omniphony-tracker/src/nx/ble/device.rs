@@ -333,7 +333,8 @@ async fn scan_adapter(
     seen
 }
 
-/// Every device the adapter knows now.
+/// The devices heard in the running discovery, or connected; not those BlueZ
+/// only remembers (elsewhere the list holds none).
 async fn sightings(adapter: &Adapter) -> Result<Vec<ScannedDevice>, NxError> {
     let mut out = Vec::new();
     for p in adapter.peripherals().await? {
@@ -345,6 +346,10 @@ async fn sightings(adapter: &Adapter) -> Result<Vec<ScannedDevice>, NxError> {
             ),
             None => (false, None, None),
         };
+        let heard = rssi.is_some() || cfg!(any(windows, target_os = "macos"));
+        if !heard && !p.is_connected().await.unwrap_or(false) {
+            continue;
+        }
         out.push(ScannedDevice {
             address: device_address(&p),
             name,
@@ -714,7 +719,8 @@ pub fn log_battery(battery: BatteryStatus) {
 /// BlueZ drops the pending connection, and remind the user periodically.
 ///
 /// A connect error that waiting cannot cure ([`is_definitive`]: pairing
-/// rejected, permission denied, the device or adapter gone) is returned, so
+/// rejected, permission denied, the attempt failed, the device or adapter gone)
+/// is returned, so
 /// the caller reports it instead of showing a sleeping tracker.
 ///
 /// Waits for as long as it takes, the right thing for a sleeping tracker on
@@ -765,16 +771,20 @@ pub async fn wait_for_connection(target: &Peripheral, ours: &mut bool) -> Result
     }
 }
 
-/// BlueZ / D-Bus error names of a connect that waiting will not cure.
-const DEFINITIVE_CONNECT_ERRORS: [&str; 8] = [
-    "org.bluez.Error.AuthenticationRejected",
-    "org.bluez.Error.AuthenticationFailed",
-    "org.bluez.Error.AuthenticationCanceled",
-    "org.bluez.Error.NotPermitted",
-    "org.bluez.Error.NotSupported",
-    "org.bluez.Error.DoesNotExist",
+/// D-Bus error names of a connect that waiting will not cure.
+const DEFINITIVE_CONNECT_ERRORS: [&str; 2] = [
     "org.freedesktop.DBus.Error.UnknownObject",
     "org.freedesktop.DBus.Error.AccessDenied",
+];
+
+/// What BlueZ's own errors are named: it answered, so the attempt is over,
+/// refused or failed (`Failed`, `le-connection-abort-by-local`)…
+const BLUEZ_ERROR: &str = "org.bluez.Error.";
+
+/// …except these, about a link being made or already up.
+const BLUEZ_NOT_OVER: [&str; 2] = [
+    "org.bluez.Error.InProgress",
+    "org.bluez.Error.AlreadyConnected",
 ];
 
 /// What CoreBluetooth answers once it has discarded the peripheral (Bluetooth
@@ -797,9 +807,9 @@ pub fn is_definitive(error: &btleplug::Error) -> bool {
         // error: <message> (<name>)"), so both are searched.
         other => {
             let text = format!("{other} {other:?}");
-            DEFINITIVE_CONNECT_ERRORS
-                .iter()
-                .any(|name| text.contains(name))
+            let named = |names: &[&str]| names.iter().any(|name| text.contains(name));
+            named(&DEFINITIVE_CONNECT_ERRORS)
+                || (text.contains(BLUEZ_ERROR) && !named(&BLUEZ_NOT_OVER))
         }
     }
 }
@@ -1019,6 +1029,9 @@ mod definitive_tests {
             "org.bluez.Error.AuthenticationRejected: Authentication Rejected"
         )));
         assert!(is_definitive(&other(
+            "org.bluez.Error.Failed: le-connection-abort-by-local"
+        )));
+        assert!(is_definitive(&other(
             "org.freedesktop.DBus.Error.UnknownObject: Method \"Connect\" doesn't exist"
         )));
     }
@@ -1055,6 +1068,9 @@ mod definitive_tests {
         assert!(!is_definitive(&E::NotConnected));
         assert!(!is_definitive(&other(
             "org.bluez.Error.InProgress: In Progress"
+        )));
+        assert!(!is_definitive(&other(
+            "org.bluez.Error.AlreadyConnected: Already Connected"
         )));
         assert!(!is_definitive(&other(
             "org.freedesktop.DBus.Error.NoReply: Did not receive a reply"

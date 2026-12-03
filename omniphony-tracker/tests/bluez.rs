@@ -10,7 +10,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bluez_sim::{AUTH_REJECTED, Device, Sim};
+use bluez_sim::{ABORTED, AUTH_REJECTED, Device, Sim};
 
 const BIN: &str = env!("CARGO_BIN_EXE_omniphony-tracker");
 const SECOND: Duration = Duration::from_secs(1);
@@ -562,6 +562,40 @@ fn diagnostics_try_every_adapter() {
         assert_ok(&sim, args);
         assert!(!sim.connected("hci0", 1) && !sim.connected("hci1", 1));
     }
+}
+
+/// BlueZ gave the attempt up: the next one does not wait for a pending
+/// connection there is none of.
+#[test]
+fn an_aborted_connection_is_retried_at_once() {
+    for by_address in [false, true] {
+        let sim = Sim::new(&["hci0"]);
+        sim.device("hci0", 1, |d| d.refuse_connect = Some(ABORTED));
+        let address = ["--nx-address", "AA:BB:CC:DD:EE:01"];
+        let args: &[&str] = if by_address { &address } else { &[] };
+        let helper = Helper::start(&sim, args);
+        wait(10 * SECOND, || sim.calls("Connect hci0/01") > 0).expect("an attempt");
+        sim.edit("hci0", 1, |d| d.refuse_connect = None);
+        helper.first_pose(&sim, 8 * SECOND);
+        helper.stop();
+    }
+}
+
+/// A tracker BlueZ only remembers is not listed; a connected one is, heard
+/// or not.
+#[test]
+fn a_scan_leaves_out_what_is_only_cached() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    sim.device("hci0", 2, |d| d.awake = false);
+    sim.device("hci0", 3, |d| {
+        d.awake = false;
+        d.connected = true;
+    });
+    let text = assert_ok(&sim, &["scan", "--secs", "1"]);
+    assert!(text.contains("AA:BB:CC:DD:EE:01"), "{text}");
+    assert!(!text.contains("AA:BB:CC:DD:EE:02"), "{text}");
+    assert!(text.contains("AA:BB:CC:DD:EE:03"), "{text}");
 }
 
 #[test]

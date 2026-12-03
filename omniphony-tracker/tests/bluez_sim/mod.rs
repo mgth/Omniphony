@@ -49,6 +49,7 @@ pub const AUTH_REJECTED: Refusal = (
     "org.bluez.Error.AuthenticationRejected",
     "Authentication Rejected",
 );
+pub const ABORTED: Refusal = ("org.bluez.Error.Failed", "le-connection-abort-by-local");
 pub const NOT_AUTHORIZED: Refusal = ("org.bluez.Error.NotAuthorized", "Not Authorized");
 
 #[derive(Default)]
