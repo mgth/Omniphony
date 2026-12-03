@@ -45,9 +45,9 @@ const NOT_FOUND_HINT: &str =
 const DOZE_HINT: &str =
     "stream stopped — tracker dozing; move it or short-press its button to wake it";
 
-/// With several adapters, how long a connection may stay pending on one before
-/// the next is tried (one adapter: no limit, the tracker may just be asleep,
-/// until another is plugged in).
+/// How long a connection may stay pending before discovery resumes, for
+/// another tracker or on another adapter. No limit for a tracker asked for by
+/// address while there is one adapter: it may just be asleep.
 const PENDING_CONNECT_LIMIT: Duration = Duration::from_secs(20);
 
 /// Run the source until shutdown. `Err` only for fatal errors (no adapter, no
@@ -82,10 +82,14 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
     // EMFILE.
     let mut adapters = ble::Adapters::open().await?;
 
+    // Devices tried since one last streamed, the oldest first: the next scan
+    // prefers another match.
+    let mut tried: Vec<btleplug::platform::PeripheralId> = Vec::new();
+
     while !shutdown.requested() {
         out.set_state(State::Scanning, None);
         let found = tokio::select! {
-            r = ble::scan_for_match(adapters.current(), opts) => r,
+            r = ble::scan_for_match(adapters.current(), opts, &tried) => r,
             _ = wait_shutdown(shutdown) => {
                 // The dropped scan never reached its own stop: release the
                 // discovery session so BlueZ does not keep it for this client.
@@ -117,6 +121,9 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
         };
 
         use btleplug::api::Peripheral as _;
+        let id = target.id();
+        tried.retain(|t| *t != id);
+        tried.push(id);
         let name = match target.properties().await {
             Ok(p) => p.and_then(|p| p.local_name),
             Err(e) => {
@@ -138,9 +145,9 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
             info!(?name, %address, "connecting to tracker (will wait if it is asleep)");
             let connected = tokio::select! {
                 r = ble::wait_for_connection(&target) => r,
-                _ = adapters.handoff_due(PENDING_CONNECT_LIMIT) => {
+                _ = adapters.handoff_due(PENDING_CONNECT_LIMIT, opts.address.is_none()) => {
                     // Drop the pending connect: completed here later, it
-                    // would hide the tracker from the other adapter.
+                    // would hide the tracker from the next scan.
                     let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await;
                     Err(NxError::ConnectTimeout(PENDING_CONNECT_LIMIT.as_secs()))
                 }
@@ -152,14 +159,18 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                 }
             };
             if let Err(e) = connected {
-                warn!("connection failed: {e} — scanning again");
+                if let NxError::ConnectTimeout(_) = e {
+                    info!("{e} — scanning again, also for another tracker");
+                } else {
+                    warn!("connection failed: {e} — scanning again");
+                }
                 out.set_state(State::Connecting, Some(e.to_string()));
                 // A device that vanished with its adapter is found again,
                 // on the replacement, by the next scan. Otherwise the error
                 // is definitive for this controller (a stale pairing,
                 // permission refused), or the pending connect outlived its
-                // limit with another adapter to try: either way the next
-                // scan is on the next adapter, which may reach it.
+                // limit: either way the next scan is on the next adapter (if
+                // any), which may reach it, and prefers another tracker.
                 if !adapters.replace_if_gone().await? {
                     adapters.advance().await?;
                 }
@@ -174,6 +185,10 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                 warn!("subscribing to the tracker failed: {e} — retrying");
                 out.set_state(State::Connecting, Some(e.to_string()));
                 let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await;
+                // Another adapter may be allowed what this one is refused.
+                if !adapters.replace_if_gone().await? {
+                    adapters.advance().await?;
+                }
                 pause(RETRY_DELAY, shutdown).await;
                 continue;
             }
@@ -189,6 +204,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
             s.message = None;
         });
 
+        let mut streamed = false;
         match ble::frames(&tracker).await {
             Ok(stream) => {
                 pin_mut!(stream);
@@ -197,7 +213,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                 // the start, and a slow gauge must not hold back the poses.
                 let mut start = Some(tokio::spawn(ble::send_start(&tracker, opts.rate_hz)));
                 let mut battery = Battery::start(tracker.peripheral.clone());
-                follow_stream(
+                streamed = follow_stream(
                     &mut stream,
                     &tracker,
                     &mut start,
@@ -222,6 +238,12 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
         if shutdown.requested() {
             break;
         }
+        if streamed {
+            tried.clear();
+        } else if !adapters.replace_if_gone().await? {
+            // Connected, but useless here (start command refused, say).
+            adapters.advance().await?;
+        }
         pause(RETRY_DELAY, shutdown).await;
     }
     Ok(())
@@ -231,7 +253,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
 /// tracker dozes the link usually stays up while `a015` falls silent; holding
 /// that connection (rather than reconnecting, which is the churn that wedges
 /// this device) lets it resume on the same link when the user moves it or
-/// short-presses its button.
+/// short-presses its button. Returns whether any pose came.
 async fn follow_stream<S>(
     stream: &mut S,
     tracker: &Tracker,
@@ -239,7 +261,8 @@ async fn follow_stream<S>(
     battery: &mut Battery,
     out: &mut Output,
     shutdown: &Shutdown,
-) where
+) -> bool
+where
     S: futures::Stream<Item = ble::Frame> + Unpin,
 {
     let connected_at = Instant::now();
@@ -262,7 +285,7 @@ async fn follow_stream<S>(
             },
             Ok(None) => {
                 warn!("notification stream ended — reconnecting");
-                return;
+                return last_frame.is_some();
             }
             Err(_) => {}
         }
@@ -277,7 +300,7 @@ async fn follow_stream<S>(
                     State::Connecting,
                     Some(format!("start command failed: {e}")),
                 );
-                return;
+                return last_frame.is_some();
             }
         }
         battery.collect(out).await;
@@ -300,7 +323,7 @@ async fn follow_stream<S>(
         // is just dozing — keep the connection and wait for it to wake.
         if !ble::is_connected(tracker).await {
             info!("link dropped while idle — reconnecting");
-            return;
+            return last_frame.is_some();
         }
         if idle_logged.is_none_or(|t| now.duration_since(t) >= IDLE_REMINDER) {
             // Two very different states with opposite remedies: a stream that
@@ -322,6 +345,7 @@ async fn follow_stream<S>(
             idle_logged = Some(now);
         }
     }
+    last_frame.is_some()
 }
 
 /// The battery gauge of one connection, read beside the stream (never

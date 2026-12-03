@@ -52,6 +52,10 @@ pub fn decode(bytes: &[u8]) -> Result<Sample, &'static str> {
     if bytes.len() > MAX_DATAGRAM {
         return Err("datagram too large");
     }
+    // Serde would take an array for the struct, field by field.
+    if bytes.trim_ascii_start().first() != Some(&b'{') {
+        return Err("invalid telemetry JSON (expected an object)");
+    }
     let wire: Wire = serde_json::from_slice(bytes).map_err(|_| "invalid telemetry JSON")?;
     if wire.version != 2 {
         return Err("unsupported telemetry version (expected 2)");
@@ -198,6 +202,8 @@ mod tests {
             b"not JSON".as_slice(),
             b"\xff",
             b"[]",
+            b"[2,[0,0,1,0]]",
+            b" [2,[0,0,1,0],null]",
             b"{}",
             br#"{"version":1,"quaternion":[1,0,0,0]}"#,
             br#"{"version":true,"quaternion":[1,0,0,0]}"#,

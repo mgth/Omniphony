@@ -6,7 +6,7 @@ use btleplug::api::{
     Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, PeripheralProperties,
     ScanFilter, WriteType,
 };
-use btleplug::platform::{Adapter, Manager, Peripheral};
+use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use tracing::{debug, info, warn};
 
 use super::uuids;
@@ -123,18 +123,6 @@ pub async fn read_battery(peripheral: &Peripheral) -> BatteryStatus {
     }
 }
 
-/// Open the BlueZ session and return its first adapter.
-///
-/// Each call creates a fresh `Manager` (a new D-Bus connection); callers that
-/// reconnect in a loop MUST create one adapter up front and reuse it via the
-/// `*_on` variants, otherwise a socket leaks per attempt until the process hits
-/// `EMFILE` ("Too many open files") and can no longer open any BLE socket.
-pub async fn first_adapter() -> Result<Adapter, NxError> {
-    let manager = Manager::new().await?;
-    let adapters = manager.adapters().await?;
-    adapters.into_iter().next().ok_or(NxError::NoAdapter)
-}
-
 /// Every Bluetooth adapter of one `Manager` (one D-Bus session, kept for the
 /// whole reconnect loop), with the one currently scanned.
 ///
@@ -191,19 +179,22 @@ impl Adapters {
         &self.current
     }
 
-    /// Resolve once a connection pending on the current adapter should be
-    /// handed to another one: `limit` after the call if there are several
-    /// adapters, and as soon as another one turns up after that. The adapters
-    /// are listed again while waiting, since a controller can be plugged in
-    /// during a connection pending for as long as the tracker sleeps.
-    ///
-    /// Never resolves where there is a single adapter ([`SINGLE_ADAPTER`]).
-    pub async fn handoff_due(&mut self, limit: Duration) {
+    /// Resolve once a connection pending for `limit` should be given up for a
+    /// new discovery: at `limit` when the tracker is looked for by name
+    /// (`by_name`: another one may have turned up, on this adapter or on
+    /// another), else when there is another adapter to look for that very
+    /// device on. The adapters are listed again while waiting, since one can
+    /// be plugged in during a connection pending for as long as the tracker
+    /// sleeps.
+    pub async fn handoff_due(&mut self, limit: Duration, by_name: bool) {
         const RELIST_EVERY: Duration = Duration::from_secs(5);
+        tokio::time::sleep(limit).await;
+        if by_name {
+            return;
+        }
         if SINGLE_ADAPTER {
             return std::future::pending().await;
         }
-        tokio::time::sleep(limit).await;
         loop {
             match Self::listed(&self.manager).await {
                 Ok(listed) => self.count = listed.len(),
@@ -266,12 +257,60 @@ impl Adapters {
     }
 }
 
-/// Scan for `duration` and return everything seen, Nx-trackers first.
+/// Every adapter there is, for a one-shot diagnostic (loops use [`Adapters`]).
+async fn all_adapters() -> Result<Vec<(String, Adapter)>, NxError> {
+    let listed = Adapters::listed(&Manager::new().await?).await?;
+    if listed.is_empty() {
+        return Err(NxError::NoAdapter);
+    }
+    Ok(listed)
+}
+
+/// Scan for `duration` on every adapter at once and return everything seen,
+/// Nx-trackers first. An adapter that cannot scan is reported and skipped;
+/// it is an error when none can.
 pub async fn scan(duration: Duration) -> Result<Vec<ScannedDevice>, NxError> {
-    let adapter = first_adapter().await?;
+    let adapters = all_adapters().await?;
+    let scans = adapters
+        .iter()
+        .map(|(_, adapter)| scan_adapter(adapter, duration));
+    let mut out = Vec::new();
+    let mut scanned = false;
+    let mut failed = None;
+    for ((key, _), result) in adapters.iter().zip(futures::future::join_all(scans).await) {
+        match result {
+            Ok(devices) => {
+                scanned = true;
+                out.extend(devices);
+            }
+            Err(e) => {
+                warn!(adapter = %key, "scan failed: {e}");
+                failed = Some(e);
+            }
+        }
+    }
+    match failed {
+        Some(e) if !scanned => Err(e),
+        _ => Ok(merge_scans(out)),
+    }
+}
+
+/// One entry per address (the strongest sighting, an Nx if any sighting says
+/// so): Nx trackers first, then strongest signal first.
+fn merge_scans(mut devices: Vec<ScannedDevice>) -> Vec<ScannedDevice> {
+    devices.sort_by(|a, b| b.is_nx.cmp(&a.is_nx).then(b.rssi.cmp(&a.rssi)));
+    let mut seen = std::collections::HashSet::new();
+    devices.retain(|d| seen.insert(d.address.clone()));
+    devices
+}
+
+async fn scan_adapter(
+    adapter: &Adapter,
+    duration: Duration,
+) -> Result<Vec<ScannedDevice>, NxError> {
     adapter.start_scan(ScanFilter::default()).await?;
     tokio::time::sleep(duration).await;
-    stop_scan(&adapter).await;
+    stop_scan(adapter).await;
 
     let mut out = Vec::new();
     for p in adapter.peripherals().await? {
@@ -290,17 +329,29 @@ pub async fn scan(duration: Duration) -> Result<Vec<ScannedDevice>, NxError> {
             is_nx,
         });
     }
-    // Nx trackers first, then strongest signal first.
-    out.sort_by(|a, b| b.is_nx.cmp(&a.is_nx).then(b.rssi.cmp(&a.rssi)));
     Ok(out)
 }
 
-/// Locate the tracker and bring up a connection with services discovered,
-/// WITHOUT subscribing or writing any command. Creates a one-shot adapter; loops
-/// should use [`connect_raw_on`] with a shared adapter to avoid leaking sockets.
+/// Locate the tracker, on whichever adapter reaches it, and bring up a
+/// connection with services discovered, WITHOUT subscribing or writing any
+/// command. Opens its own D-Bus session: for one-shot diagnostics, not loops.
 pub async fn connect_raw(opts: &ConnectOptions) -> Result<Peripheral, NxError> {
-    let adapter = first_adapter().await?;
-    connect_raw_on(&adapter, opts).await
+    let mut error: Option<NxError> = None;
+    for (key, adapter) in all_adapters().await? {
+        match connect_raw_on(&adapter, opts).await {
+            Ok(p) => return Ok(p),
+            Err(e) => {
+                info!(adapter = %key, "no connection through this adapter: {e}");
+                // A failure to reach the device says more than its absence
+                // from another adapter.
+                let absent = matches!(e, NxError::NotFound(_) | NxError::NotFoundAddress(_));
+                if error.is_none() || !absent {
+                    error = Some(e);
+                }
+            }
+        }
+    }
+    Err(error.unwrap_or(NxError::NoAdapter))
 }
 
 /// As [`connect_raw`], but reusing a caller-owned [`Adapter`] so a reconnect
@@ -311,7 +362,7 @@ pub async fn connect_raw_on(
     adapter: &Adapter,
     opts: &ConnectOptions,
 ) -> Result<Peripheral, NxError> {
-    let target = scan_for_match(adapter, opts).await?;
+    let target = scan_for_match(adapter, opts, &[]).await?;
     let name = target.properties().await?.and_then(|p| p.local_name);
     let address = device_address(&target);
     // The device may already be connected (e.g. a previous run that was killed
@@ -336,9 +387,16 @@ pub async fn connect_raw_on(
 /// once it has started, errors included: BlueZ rejects a second discovery request from a client that
 /// already owns one, so a retry on the same adapter after a failed
 /// enumeration would otherwise stay stuck on "busy".
+///
+/// When looking by name, another match is preferred to the devices in
+/// `tried` (which did not answer, or not usefully): one of those is returned
+/// only once it has been seen in this window and others have had
+/// [`OTHERS_FIRST`] to show up, or at the window's end. The least recently
+/// tried comes first. A device asked for by address is returned as is.
 pub async fn scan_for_match(
     adapter: &Adapter,
     opts: &ConnectOptions,
+    tried: &[PeripheralId],
 ) -> Result<Peripheral, NxError> {
     // WinRT and CoreBluetooth keep every device ever seen: start each window
     // without the previous ones' (nothing is connected while scanning).
@@ -349,12 +407,23 @@ pub async fn scan_for_match(
     }
     adapter.start_scan(ScanFilter::default()).await?;
     let result = async {
-        let deadline = Instant::now() + Duration::from_secs(opts.scan_secs.max(1));
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(opts.scan_secs.max(1));
         loop {
-            if let Some(p) = find_match(adapter, opts).await? {
-                return Ok(p);
+            let matches = find_matches(adapter, opts).await?;
+            let now = Instant::now();
+            let expired = now >= deadline;
+            // Cached by BlueZ or not, a device heard in this window has an
+            // RSSI; the other backends only list those heard.
+            let candidates: Vec<_> = matches
+                .iter()
+                .map(|(p, rssi)| (p.id(), rssi.is_some()))
+                .collect();
+            let settled = now.duration_since(started) >= OTHERS_FIRST;
+            if let Some(i) = choose(&candidates, tried, settled, expired) {
+                return Ok(matches[i].0.clone());
             }
-            if Instant::now() >= deadline {
+            if expired {
                 return Err(match &opts.address {
                     Some(a) => NxError::NotFoundAddress(a.clone()),
                     None => NxError::NotFound(opts.name_contains.clone()),
@@ -366,6 +435,35 @@ pub async fn scan_for_match(
     .await;
     stop_scan(adapter).await;
     result
+}
+
+/// How long a window leaves other trackers to show up before one already
+/// tried is taken again.
+const OTHERS_FIRST: Duration = Duration::from_secs(3);
+
+/// Which of the `candidates` (id, heard in this window) to connect to (see
+/// [`scan_for_match`]).
+fn choose<Id: PartialEq>(
+    candidates: &[(Id, bool)],
+    tried: &[Id],
+    settled: bool,
+    expired: bool,
+) -> Option<usize> {
+    let rank = |id: &Id| tried.iter().position(|t| t == id);
+    let new = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, (id, _))| rank(id).is_none())
+        .min_by_key(|(_, (_, heard))| !*heard);
+    if let Some((i, _)) = new {
+        return Some(i);
+    }
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, heard))| expired || (settled && *heard))
+        .min_by_key(|(_, (id, heard))| (!*heard, rank(id)))
+        .map(|(i, _)| i)
 }
 
 /// Stop discovery, logging (not propagating) a failure: callers stop on every
@@ -597,26 +695,27 @@ fn name_matches(props: &PeripheralProperties, wanted: &str) -> bool {
         .any(|name| name.to_lowercase().contains(wanted))
 }
 
-/// Return the first peripheral matching `opts`, if currently known to the adapter.
-async fn find_match(
+/// The peripherals known to the adapter that match `opts`, with their RSSI.
+async fn find_matches(
     adapter: &Adapter,
     opts: &ConnectOptions,
-) -> Result<Option<Peripheral>, NxError> {
+) -> Result<Vec<(Peripheral, Option<i16>)>, NxError> {
     let wanted_name = opts.name_contains.to_lowercase();
+    let mut found = Vec::new();
     for p in adapter.peripherals().await? {
         if let Some(addr) = &opts.address {
             if device_address(&p).eq_ignore_ascii_case(addr) {
-                return Ok(Some(p));
+                return Ok(vec![(p, None)]);
             }
             continue;
         }
         if let Some(props) = p.properties().await?
             && name_matches(&props, &wanted_name)
         {
-            return Ok(Some(p));
+            found.push((p, props.rssi));
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -658,6 +757,55 @@ mod tests {
                 "{local:?} {advertised:?}"
             );
         }
+    }
+
+    #[test]
+    fn another_tracker_comes_before_those_already_tried() {
+        // (candidates (id, heard), tried, settled, expired) -> index
+        type Case = (
+            &'static [(u8, bool)],
+            &'static [u8],
+            bool,
+            bool,
+            Option<usize>,
+        );
+        let cases: [Case; 8] = [
+            // Of two new ones, the one heard now.
+            (&[(1, false), (2, true)], &[], false, false, Some(1)),
+            (&[(1, false)], &[], false, false, Some(0)),
+            (&[(1, true), (2, false)], &[1], true, false, Some(1)),
+            // Only the tried one: not at once, not while unheard.
+            (&[(1, true)], &[1], false, false, None),
+            (&[(1, false)], &[1], true, false, None),
+            (&[(1, true)], &[1], true, false, Some(0)),
+            // At the end of the window, the least recently tried.
+            (&[(1, false), (2, false)], &[2, 1], true, true, Some(1)),
+            (&[], &[1], true, true, None),
+        ];
+        for (candidates, tried, settled, expired, expected) in cases {
+            assert_eq!(
+                choose(candidates, tried, settled, expired),
+                expected,
+                "{candidates:?} {tried:?} {settled} {expired}"
+            );
+        }
+    }
+
+    #[test]
+    fn scans_of_several_adapters_merge_by_address() {
+        let seen = |address: &str, rssi, is_nx| ScannedDevice {
+            address: address.into(),
+            name: None,
+            rssi: Some(rssi),
+            is_nx,
+        };
+        let merged = merge_scans(vec![
+            seen("A", -40, false),
+            seen("B", -80, true),
+            seen("B", -60, true),
+        ]);
+        let got: Vec<_> = merged.iter().map(|d| (&*d.address, d.rssi)).collect();
+        assert_eq!(got, [("B", Some(-60)), ("A", Some(-40))]);
     }
 
     #[test]
