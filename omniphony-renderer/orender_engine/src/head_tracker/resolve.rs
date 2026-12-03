@@ -50,9 +50,11 @@
 //! canonical path that was checked. The switch is read here, at every
 //! start.
 //!
-//! The file found is launched by its absolute path: a relative candidate
-//! (a relative `$ORENDER_TRACKER_HELPER`, a relative `PATH` entry) names the
-//! file this search checked, not whatever `PATH` would find under that name.
+//! The search only looks in absolute directories: a bare library name in
+//! `$ORENDER_LIBRARY`, one the loader searches for, or a relative `PATH`
+//! entry, never makes it look in the working directory. The file found is
+//! launched by its absolute path: a relative `$ORENDER_TRACKER_HELPER` names
+//! the file checked, not whatever `PATH` would find under that name.
 //!
 //! Resolved on the supervisor's thread at each start, never on the audio
 //! path, so a helper installed while the engine runs is found at the next
@@ -115,10 +117,13 @@ pub fn candidates(
     }
     dirs.extend(crate::bridge_loader::user_engine_dir(env));
     if let Some(path) = env("PATH") {
-        dirs.extend(std::env::split_paths(&path).filter(|d| !d.as_os_str().is_empty()));
+        dirs.extend(std::env::split_paths(&path));
     }
     let mut out: Vec<PathBuf> = Vec::with_capacity(dirs.len());
-    for dir in dirs {
+    // Never the working directory, which anyone's files may be in: a library
+    // named for the loader to find (`liborender.so.0`) has an empty parent,
+    // and a relative path may name another folder than when it was set.
+    for dir in dirs.into_iter().filter(|dir| dir.is_absolute()) {
         let candidate = dir.join(&name);
         if !out.contains(&candidate) {
             out.push(candidate);
@@ -509,10 +514,10 @@ mod tests {
         assert_eq!(found, vec![PathBuf::from("/opt/x/tracker")]);
         // Empty means search.
         let env = env_of(&[
-            ("PATH", OsString::from("/usr/bin")),
+            ("PATH", std::env::temp_dir().into_os_string()),
             (HELPER_ENV, OsString::new()),
         ]);
-        assert!(candidates(Some("/exe".into()), None, &env, false).len() > 1);
+        assert!(candidates(Some(std::env::temp_dir().join("exe")), None, &env, false).len() > 1);
     }
 
     #[test]
@@ -551,6 +556,30 @@ mod tests {
                 root.join("bin2").join(&name),
             ]
         );
+    }
+
+    /// A bare or relative library name, or a relative directory, adds no
+    /// candidate: none is relative to the working directory.
+    #[test]
+    fn the_search_never_looks_in_the_working_directory() {
+        let path = std::env::temp_dir().join("bin");
+        let dirs = [PathBuf::new(), ".".into(), "rel".into(), path.clone()];
+        let path_var = std::env::join_paths(dirs).unwrap();
+        for library in ["liborender.so.0", "./liborender.so", "lib/liborender.so"] {
+            let mut pairs = vec![
+                ("ORENDER_LIBRARY", OsString::from(library)),
+                ("PATH", path_var.clone()),
+            ];
+            for key in ["LOCALAPPDATA", "HOME", "XDG_DATA_HOME"] {
+                pairs.push((key, OsString::from("data")));
+            }
+            let env = env_of(&pairs);
+            assert_eq!(
+                candidates(None, Some("module".into()), &env, false),
+                vec![path.join(helper_file_name())],
+                "{library}"
+            );
+        }
     }
 
     /// Service mode: whatever the environment names, only the helper next to
@@ -788,7 +817,7 @@ mod tests {
 
     #[test]
     fn duplicates_keep_their_first_place() {
-        let dir = PathBuf::from("/same");
+        let dir = std::env::temp_dir().join("same");
         let env = env_of(&[("PATH", dir.clone().into_os_string())]);
         // The engine linked into the executable: its module is the executable.
         let found = candidates(Some(dir.clone()), Some(dir.clone()), &env, false);

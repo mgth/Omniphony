@@ -16,6 +16,8 @@
 //! - `--source sony --sony-port 1`: reports an error and exits at once.
 //! - `--source sony --sony-port 2`: reports `waiting` and ignores its
 //!   stdin's EOF, so only a kill stops it.
+//! - `--source sony --sony-port 4`: a pose from a device `A`, half a second
+//!   later `receiving` from a device `B` with no pose, then silence.
 //! - `--source sony --sony-port 3`: exits at once, saying nothing.
 //!
 //! A few tests run a whole `Engine` (the reference bridge on the demo
@@ -156,12 +158,23 @@ fn fake_helper(args: &[String]) {
         }
         _ => {}
     }
+    let two_devices = (source.as_str(), port) == ("sony", 4);
     // Exit when the engine closes our stdin.
     std::thread::spawn(|| {
         let mut sink = Vec::new();
         let _ = std::io::stdin().read_to_end(&mut sink);
         std::process::exit(0);
     });
+    if two_devices {
+        for (device, pose) in [("A", "P 0 0 0.70710677 0.70710677"), ("B", "")] {
+            say(&format!(
+                r#"S {{"state":"receiving","device":"{device}","battery":null,"message":null}}"#
+            ));
+            say(pose);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        std::thread::sleep(Duration::from_secs(60));
+    }
     let device = if source == "nx" {
         "Fake NX"
     } else {
@@ -209,6 +222,10 @@ fn run_tests(args: &[String]) {
         (
             "an_exiting_helper_is_restarted",
             an_exiting_helper_is_restarted,
+        ),
+        (
+            "a_capture_never_uses_a_sample_of_an_ended_session",
+            a_capture_never_uses_a_sample_of_an_ended_session,
         ),
         (
             "a_silent_exit_reports_the_exit_status",
@@ -575,6 +592,53 @@ fn an_exiting_helper_is_restarted() {
     supervisor.shutdown();
     let (spawned, reaped_count) = supervisor.helper_counts();
     assert_eq!(spawned, reaped_count, "every restarted helper is reaped");
+}
+
+/// Under unchanged options, a helper that stopped or a device that gave way
+/// to another leaves no sample to recenter on and no calibration under way.
+fn a_capture_never_uses_a_sample_of_an_ended_session() {
+    let sampled = |control: &RendererControl| {
+        let live = control.live.read();
+        live.binaural.tracking.last_raw.is_some()
+    };
+    let front = |control: &RendererControl| {
+        let mut live = control.live.write();
+        let step = renderer::binaural::CalibrationStep::Front;
+        live.binaural.tracking.calibrate(step)
+    };
+    let forgotten = |control: &RendererControl| {
+        let mut live = control.live.write();
+        let tracking = &mut live.binaural.tracking;
+        tracking.calibration.step() == 0 && tracking.recenter().is_err()
+    };
+
+    // Another device on the same port.
+    let control = tracked_control(HeadTrackingSource::Sony, 4);
+    let supervisor: &'static Supervisor = Box::leak(Box::new(Supervisor::new(quick_config())));
+    let link = EngineLink::new(supervisor, Arc::clone(&control));
+    assert!(wait_until(WAIT, || sampled(&control)));
+    assert_eq!(front(&control), Ok(false));
+    assert!(wait_until(WAIT, || {
+        control.head_tracker_status().device.as_deref() == Some("B")
+    }));
+    assert!(forgotten(&control));
+    drop(link);
+
+    // The speakers and back: the helper is another process.
+    let control = tracked_control(HeadTrackingSource::Sony, 4250);
+    let mut link = EngineLink::new(supervisor, Arc::clone(&control));
+    assert!(wait_until(WAIT, || sampled(&control)));
+    assert_eq!(front(&control), Ok(false));
+    control.live.write().binaural.output_mode = OutputMode::SpeakerArray;
+    link.sync();
+    assert!(wait_until(WAIT, || supervisor.helper_pid().is_none()));
+    assert!(forgotten(&control));
+    control.live.write().binaural.output_mode = OutputMode::Binaural;
+    link.sync();
+    assert!(wait_until(WAIT, || sampled(&control)));
+    assert_eq!(front(&control), Ok(false));
+    drop(link);
+    supervisor.shutdown();
 }
 
 /// A helper that exits with no explanation: the exit status is reported.

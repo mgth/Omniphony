@@ -333,6 +333,9 @@ pub struct HeadTracking {
     /// engine's supervisor records the revision it applied, so a later edit
     /// that returns to an earlier value is still a change.
     pub helper_revision: u64,
+    /// The oldest tracker-helper session whose poses are still taken
+    /// ([`end_helper_sessions`](Self::end_helper_sessions)).
+    pub helper_session: u64,
 }
 
 /// The three poses of an axis calibration, captured in order: looking
@@ -398,6 +401,7 @@ impl Default for HeadTracking {
             axes: HeadPose::identity(),
             calibration: Calibration::default(),
             helper_revision: 0,
+            helper_session: 0,
         }
     }
 }
@@ -463,6 +467,20 @@ impl HeadTracking {
         self.last_raw = None;
         self.last_packet = None;
         self.calibration = Calibration::default();
+    }
+
+    /// The helper sessions before `session` are over: their poses are refused
+    /// from now on, and what a helper source left here is forgotten. Sessions
+    /// are numbered in the order they start (one helper process following
+    /// one device), so a late call for an older one does nothing.
+    pub fn end_helper_sessions(&mut self, session: u64) {
+        if session <= self.helper_session {
+            return;
+        }
+        self.helper_session = session;
+        if self.source.uses_helper() {
+            self.forget_samples();
+        }
     }
 
     /// Convert a raw device orientation, relative to the recenter reference, into

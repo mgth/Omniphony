@@ -49,6 +49,7 @@ use renderer::binaural::{HeadTrackerStatus, HeadTrackingSource, HelperState};
 use renderer::live_params::RendererControl;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -210,6 +211,34 @@ impl Notifier {
     pub fn notify(&self) {
         self.shared.wake();
     }
+}
+
+/// A new session number, higher than every one before in this process (an
+/// engine may be attached to several supervisors in turn). A session is one
+/// helper process following one device: samples of two are never combined.
+fn next_session() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Start a new session: every attached engine forgets the samples of those
+/// before, and refuses their poses. `None`, and nothing done, if the helper
+/// started as `generation` is no longer the current one: a session taken by
+/// its late reader would end the next helper's. Called with the state
+/// unlocked (the live params' lock is never taken under it).
+fn start_session(shared: &Shared, generation: u64) -> Option<u64> {
+    let (session, controls) = {
+        let state = shared.lock();
+        if state.generation != generation {
+            return None;
+        }
+        let controls: Vec<_> = state.sinks.iter().map(|s| Arc::clone(&s.control)).collect();
+        (next_session(), controls)
+    };
+    for control in controls {
+        super::end_helper_sessions(&control, session);
+    }
+    Some(session)
 }
 
 /// Publish `status`, one about no helper in particular, to the active engine
@@ -820,12 +849,14 @@ fn start(
             HeadTrackerStatus::engine(HelperState::Starting, note),
         );
     }
+    // This thread alone moves the generation.
+    let session = start_session(shared, generation).unwrap_or_else(next_session);
     let reader = {
         let shared = Arc::clone(shared);
         let spec = spec.clone();
         std::thread::Builder::new()
             .name("head-tracker-read".into())
-            .spawn(move || read_stdout(shared, generation, spec, stdout))
+            .spawn(move || read_stdout(shared, generation, session, spec, stdout))
     };
     let logger = std::thread::Builder::new()
         .name("head-tracker-log".into())
@@ -849,9 +880,11 @@ fn start(
     Ok(helper)
 }
 
-/// Stop a helper: close its stdin, give it `stop_grace` to exit, kill it
+/// End its session, then stop a helper: close its stdin, give it `stop_grace` to exit, kill it
 /// otherwise, and reap it. Returns how it ended, for the log and status.
 fn stop(shared: &Arc<Shared>, mut helper: Running, config: &SupervisorConfig) -> String {
+    let generation = shared.lock().generation;
+    start_session(shared, generation);
     drop(helper.stdin.take());
     let deadline = Instant::now() + config.stop_grace;
     let status = loop {
@@ -947,15 +980,28 @@ fn read_line_bounded(
 /// still prints in between is dropped here, not delivered to the wrong
 /// engine. The supervisor's lock is never held across the live params' lock
 /// or the publisher (the OSC clients').
-fn read_stdout(shared: Arc<Shared>, generation: u64, spec: HelperSpec, stdout: impl Read) {
+///
+/// `session` numbers the poses: a new one starts with each device the helper
+/// follows, or link to it ([`start_session`]).
+fn read_stdout(
+    shared: Arc<Shared>,
+    generation: u64,
+    mut session: u64,
+    spec: HelperSpec,
+    stdout: impl Read,
+) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::with_capacity(128);
+    // The device followed, and whether poses came since the session started.
+    let mut device: Option<String> = None;
+    let mut posed = false;
     while let Ok(true) = read_line_bounded(&mut reader, &mut line, MAX_LINE_BYTES) {
         let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
         match protocol::parse_line(text) {
             HelperLine::Pose(raw) => {
+                posed = true;
                 let target = {
                     let mut state = shared.lock();
                     if state.generation != generation {
@@ -980,7 +1026,7 @@ fn read_stdout(shared: Arc<Shared>, generation: u64, spec: HelperSpec, stdout: i
                 let Some((control, publisher, cleared)) = target else {
                     continue;
                 };
-                if super::ingest_helper_pose(&control, &spec, raw) {
+                if super::ingest_helper_pose(&control, &spec, session, raw) {
                     if let Some(publish) = publisher {
                         publish(&control);
                     }
@@ -994,6 +1040,18 @@ fn read_stdout(shared: Arc<Shared>, generation: u64, spec: HelperSpec, stdout: i
                 // helper again, and then shows its latest status.
             }
             HelperLine::Status(status) => {
+                // Another device, or the link to this one was lost (two
+                // trackers may share a name): another session.
+                let ended = status.state != HelperState::Receiving || status.device != device;
+                if ended && std::mem::take(&mut posed) {
+                    match start_session(&shared, generation) {
+                        Some(next) => session = next,
+                        None => return,
+                    }
+                }
+                if status.device != device {
+                    device.clone_from(&status.device);
+                }
                 let mut state = shared.lock();
                 if state.generation != generation {
                     return;
@@ -1184,6 +1242,7 @@ mod tests {
         read_stdout(
             Arc::clone(&supervisor.shared),
             generation,
+            next_session(),
             spec.clone(),
             lines,
         );

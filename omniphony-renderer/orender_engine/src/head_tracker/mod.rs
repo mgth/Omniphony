@@ -92,7 +92,7 @@ pub fn ingest_osc_pose(ctrl: &RendererControl, addr: &str, values: &[f32]) -> bo
 /// only if the live params still call for that very helper — a helper
 /// source with these options ([`HelperSpec::matches`]) and the binaural
 /// output, the condition [`EngineLink::sync`] starts it on. Returns whether
-/// it was.
+/// was. A pose of a session that is over ([`end_helper_sessions`]) is refused.
 ///
 /// The live params, not the request [`EngineLink::sync`] last made, decide:
 /// that request only follows the options at the next rendered frame, and a
@@ -100,16 +100,41 @@ pub fn ingest_osc_pose(ctrl: &RendererControl, addr: &str, values: &[f32]) -> bo
 /// check and the commit are one write section, which an option change waits
 /// for, so no pose lands after the change. A refused pose takes no copy of
 /// the params (a write guard only read through publishes nothing).
-pub fn ingest_helper_pose(ctrl: &RendererControl, spec: &HelperSpec, raw: HeadPose) -> bool {
+pub fn ingest_helper_pose(
+    ctrl: &RendererControl,
+    spec: &HelperSpec,
+    session: u64,
+    raw: HeadPose,
+) -> bool {
     {
         let mut live = ctrl.live.write();
-        if !helper_wanted(&live, spec) {
+        if !helper_wanted(&live, spec) || session < live.binaural.tracking.helper_session {
             return false;
         }
         ingest_into(&mut live, raw);
     }
     note_packet(ctrl);
     true
+}
+
+/// Tell an engine that the helper sessions before `session` are over: no
+/// recenter or calibration step may use their samples, and none of their
+/// poses lands after this. Clients are told when that interrupts a
+/// calibration.
+pub fn end_helper_sessions(ctrl: &RendererControl, session: u64) {
+    let interrupted = {
+        let mut live = ctrl.live.write();
+        if session <= live.binaural.tracking.helper_session {
+            return;
+        }
+        let tracking = &mut live.binaural.tracking;
+        let before = tracking.calibration.step();
+        tracking.end_helper_sessions(session);
+        before != tracking.calibration.step()
+    };
+    if interrupted {
+        ctrl.bump_live_state();
+    }
 }
 
 /// Whether `live` calls for the helper `spec` names (allocation-free).
