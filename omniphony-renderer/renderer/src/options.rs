@@ -2914,33 +2914,41 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
         set: |live, raw, _env| {
             let source = crate::binaural::HeadTrackingSource::parse(raw_str(raw)?)?;
             live.binaural.tracking.source = source;
+            // A choice, the default included: it replaces whatever the
+            // config held.
+            live.binaural.tracking.unknown_source_kept = false;
             Some(source.as_str().to_string())
         },
         get_json: |live| live.binaural.tracking.source.as_str().into(),
         // Omitted at the default, except that a value this build does not
-        // know (a newer build's source) is kept while the default is live.
+        // know (a newer build's source) is kept for as long as no source was
+        // chosen: a save about something else must not lose it, while the
+        // default chosen explicitly replaces it like any other source.
         config_store: |render, live, _env| {
-            let source = live.binaural.tracking.source;
+            let tracking = &live.binaural.tracking;
             let ht = head_tracking_cfg_mut(render);
-            if source.uses_helper() {
-                ht.source = Some(source.as_str().to_string());
-            } else if ht
-                .source
-                .as_deref()
-                .is_none_or(|s| crate::binaural::HeadTrackingSource::parse(s).is_some())
+            if tracking.source.uses_helper() {
+                ht.source = Some(tracking.source.as_str().to_string());
+            } else if !tracking.unknown_source_kept
+                || ht
+                    .source
+                    .as_deref()
+                    .is_none_or(|s| crate::binaural::HeadTrackingSource::parse(s).is_some())
             {
                 ht.source = None;
             }
         },
         config_seed: |live, render, _env| {
-            if let Some(raw) = head_tracking_cfg(render).and_then(|h| h.source.as_deref()) {
-                match crate::binaural::HeadTrackingSource::parse(raw) {
-                    Some(source) => live.binaural.tracking.source = source,
-                    None => log::warn!(
-                        "render.binaural.head_tracking.source: unknown value '{raw}', \
-                         using osc (the value is kept in the file)"
-                    ),
-                }
+            let stored = head_tracking_cfg(render).and_then(|h| h.source.as_deref());
+            let known = stored.map(crate::binaural::HeadTrackingSource::parse);
+            live.binaural.tracking.unknown_source_kept = known == Some(None);
+            match (stored, known) {
+                (_, Some(Some(source))) => live.binaural.tracking.source = source,
+                (Some(raw), _) => log::warn!(
+                    "render.binaural.head_tracking.source: unknown value '{raw}', \
+                     using osc (the value is kept in the file until a source is chosen)"
+                ),
+                _ => {}
             }
         },
     },
@@ -3132,11 +3140,16 @@ pub fn apply_batch(
         let mut live = control.live.write();
         for (spec, raw) in items {
             let before = (spec.get_json)(&live);
+            let kept = live.binaural.tracking.unknown_source_kept;
             let Some(canonical) = (spec.set)(&mut live, raw, &env) else {
                 batch.results.push(None);
                 continue;
             };
-            let changed = (spec.get_json)(&live) != before;
+            // Also a change: the default chosen over a stored value this
+            // build does not know reads the same live, but a save now
+            // replaces that value, and so there is something to save.
+            let changed = (spec.get_json)(&live) != before
+                || live.binaural.tracking.unknown_source_kept != kept;
             if changed {
                 batch.changed = true;
                 batch.rebuild = batch.rebuild.max(rebuild_for(spec));
@@ -3984,5 +3997,61 @@ mod tests {
         let bin = render.binaural.as_ref().expect("binaural block");
         assert_eq!(bin.hrir_source.as_deref(), Some("brir"));
         assert!(bin.hrtf_sofa_path.is_none() && bin.brir_sofa_path.is_none());
+    }
+
+    /// A source this build does not know stays in the file through saves
+    /// about something else, and gives way to any source chosen, the default
+    /// included, by whatever sets the option (CLI, OSC, Studio).
+    #[test]
+    fn an_unknown_tracking_source_is_kept_until_a_source_is_chosen() {
+        let env = OptionEnv::detached();
+        let spec = find("head_tracking_source").expect("declared");
+        let stored =
+            |render: &RenderConfig| head_tracking_cfg(render).and_then(|h| h.source.clone());
+        let unknown = || {
+            let mut render = RenderConfig::default();
+            head_tracking_cfg_mut(&mut render).source = Some("future_tracker".to_owned());
+            let mut live = LiveParams::default();
+            (spec.config_seed)(&mut live, &render, &env);
+            assert_eq!(
+                live.binaural.tracking.source,
+                crate::binaural::HeadTrackingSource::Osc
+            );
+            (render, live)
+        };
+
+        // Saved with no source chosen: kept.
+        let (mut render, live) = unknown();
+        (spec.config_store)(&mut render, &live, &env);
+        assert_eq!(stored(&render).as_deref(), Some("future_tracker"));
+
+        // Each source chosen replaces it: the default by its absence.
+        for (chosen, saved) in [("osc", None), ("nx", Some("nx")), ("sony", Some("sony"))] {
+            let (mut render, mut live) = unknown();
+            assert!((spec.set)(&mut live, &RawOptionValue::Str(chosen), &env).is_some());
+            (spec.config_store)(&mut render, &live, &env);
+            assert_eq!(stored(&render).as_deref(), saved, "{chosen}");
+        }
+
+        // Chosen then back to the default: still a choice.
+        let (mut render, mut live) = unknown();
+        (spec.set)(&mut live, &RawOptionValue::Str("nx"), &env);
+        (spec.set)(&mut live, &RawOptionValue::Str("osc"), &env);
+        (spec.config_store)(&mut render, &live, &env);
+        assert_eq!(stored(&render), None);
+
+        // A refused value is no choice.
+        let (mut render, mut live) = unknown();
+        assert!((spec.set)(&mut live, &RawOptionValue::Str("nope"), &env).is_none());
+        (spec.config_store)(&mut render, &live, &env);
+        assert_eq!(stored(&render).as_deref(), Some("future_tracker"));
+
+        // Params seeded from another config (a profile switch) follow it.
+        let (_, mut live) = unknown();
+        let mut plain = RenderConfig::default();
+        (spec.config_seed)(&mut live, &plain, &env);
+        head_tracking_cfg_mut(&mut plain).source = Some("future_tracker".to_owned());
+        (spec.config_store)(&mut plain, &live, &env);
+        assert_eq!(stored(&plain), None, "the other profile's unknown value");
     }
 }

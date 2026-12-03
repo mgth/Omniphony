@@ -91,6 +91,14 @@ pub struct Device {
     pub connected: bool,
     /// Set: the link is lost (out of range).
     pub lose_link: bool,
+    /// Set: the link is lost and another client has it up again at once,
+    /// before anyone can see it down.
+    pub blip: bool,
+    /// The same, once this many frames were sent.
+    pub blip_after: Option<u64>,
+    /// Set: a link comes up and falls at once, as when a tracker waking up
+    /// is reached but not held. A pending `Connect` stays pending.
+    pub flicker: bool,
     /// The link is lost once this many frames were sent.
     pub lose_link_after: Option<u64>,
     /// From this many frames sent on, the pose period is this one.
@@ -376,9 +384,27 @@ fn tick(conn: &Connection, state: &mut State) {
                 put(&mut changed, "ServicesResolved", true);
                 emit(conn, &path, "org.bluez.Device1", changed);
             }
+            if std::mem::take(&mut device.flicker) && !device.connected {
+                let mut changed = PropMap::new();
+                put(&mut changed, "Connected", true);
+                emit(conn, &path, "org.bluez.Device1", changed);
+                emit_dropped(conn, &path);
+            }
             if std::mem::take(&mut device.lose_link) && device.connected {
                 device.drop_link();
                 emit_dropped(conn, &path);
+            }
+            if device.blip_after.is_some_and(|n| device.frames_sent >= n) {
+                device.blip_after = None;
+                device.blip = true;
+            }
+            if std::mem::take(&mut device.blip) && device.connected {
+                device.drop_link();
+                emit_dropped(conn, &path);
+                device.connected = true;
+                let mut changed = PropMap::new();
+                put(&mut changed, "Connected", true);
+                emit(conn, &path, "org.bluez.Device1", changed);
             }
             if let Some((_, start)) = device.command.take_if(|(due, _)| now >= *due) {
                 device.streaming = start && device.connected;

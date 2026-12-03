@@ -88,11 +88,21 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
 
     // The device whose link was brought up here and not seen released yet. A
     // link found up otherwise is borrowed (another helper may stream over it)
-    // and is never disconnected here.
-    let mut opened: Option<btleplug::platform::PeripheralId> = None;
+    // and is never disconnected here. With the watch that has followed that
+    // link since before it was made: kept for as long as the link is held,
+    // across a release that failed and the search after it, so that a link
+    // lost and retaken by another client meanwhile is not taken for it.
+    let mut opened: Option<(btleplug::platform::PeripheralId, ble::LinkWatch)> = None;
 
     while !shutdown.requested() {
-        out.set_state(State::Scanning, None);
+        // No tracker is followed while one is looked for: the name and the
+        // battery of the one before are not this search's.
+        out.update(|s| {
+            s.state = State::Scanning;
+            s.device = None;
+            s.battery = None;
+            s.message = None;
+        });
         let found = tokio::select! {
             r = ble::scan_for_match(adapters.current(), opts, &tried) => r,
             _ = wait_shutdown(shutdown) => {
@@ -144,6 +154,27 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
             s.message = None;
         });
 
+        // From before the link is looked at: a link lost later, even for a
+        // moment, is no longer the one found or made here.
+        let held = opened
+            .as_ref()
+            .and_then(|(held, watch)| (*held == id).then(|| watch.clone()));
+        let started = match held {
+            Some(watch) => Ok(watch),
+            None => ble::LinkWatch::start(adapters.current(), id.clone()).await,
+        };
+        let watch = match started {
+            Ok(watch) => watch,
+            Err(e) => {
+                warn!("cannot follow the adapter's events: {e} — retrying");
+                out.set_state(State::Connecting, Some(e.to_string()));
+                if !adapters.replace_if_gone().await? {
+                    adapters.advance().await?;
+                }
+                pause(RETRY_DELAY, shutdown).await;
+                continue;
+            }
+        };
         if target.is_connected().await.unwrap_or(false) {
             info!(?name, %address, "tracker already connected — reusing link");
         } else {
@@ -190,10 +221,11 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                 pause(RETRY_DELAY, shutdown).await;
                 continue;
             }
-            opened = requested.then(|| id.clone());
+            // Made here: what the watch saw fall before was not this link.
+            watch.made();
+            opened = requested.then(|| (id.clone(), watch.clone()));
         }
 
-        let ours = opened.as_ref() == Some(&id);
         let tracker =
             match ble::interruptible(shutdown, ble::subscribe_on(target.clone(), name)).await {
                 Ok(t) => t,
@@ -203,7 +235,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                         warn!("subscribing to the tracker failed: {e} — retrying");
                         out.set_state(State::Connecting, Some(e.to_string()));
                     }
-                    if ours
+                    if still_ours(&mut opened, &id, &watch)
                         && let Ok(Ok(())) =
                             tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await
                     {
@@ -245,6 +277,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                     streamed = follow_stream(
                         &mut stream,
                         &tracker,
+                        &watch,
                         &mut start,
                         &mut battery,
                         out,
@@ -262,8 +295,14 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
         // Stream ended, link dropped, or shutdown: release the link so the
         // next connect starts clean (and nothing is left held on exit); of a
         // borrowed one, only the subscription.
+        // A link that was lost took the subscription with it; one up again
+        // is whoever reconnected's, and nothing of it is released here.
+        let lost = watch.lost();
+        let ours = still_ours(&mut opened, &id, &watch);
         let release = async {
-            if ours {
+            if lost {
+                Ok(())
+            } else if ours {
                 ble::disconnect(&tracker).await
             } else {
                 ble::unsubscribe(&tracker).await
@@ -293,6 +332,22 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
     Ok(())
 }
 
+/// Whether the link to `id` is still the one this process brought up
+/// (`opened`): not once it was lost, whatever is up since.
+fn still_ours(
+    opened: &mut Option<(btleplug::platform::PeripheralId, ble::LinkWatch)>,
+    id: &btleplug::platform::PeripheralId,
+    watch: &ble::LinkWatch,
+) -> bool {
+    let of_id = |opened: &Option<(btleplug::platform::PeripheralId, ble::LinkWatch)>| {
+        opened.as_ref().is_some_and(|(held, _)| held == id)
+    };
+    if watch.lost() && of_id(opened) {
+        *opened = None;
+    }
+    of_id(opened)
+}
+
 /// Forward frames until shutdown, the stream ends, or the link drops. When the
 /// tracker dozes the link usually stays up while `a015` falls silent; holding
 /// that connection (rather than reconnecting, which is the churn that wedges
@@ -301,6 +356,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
 async fn follow_stream<S>(
     stream: &mut S,
     tracker: &Tracker,
+    watch: &ble::LinkWatch,
     start: &mut Option<tokio::task::JoinHandle<Result<(), NxError>>>,
     battery: &mut Battery,
     out: &mut Output,
@@ -339,6 +395,12 @@ where
                 return last_frame.is_some();
             }
             Err(_) => {}
+        }
+        // Lost, even if another client has it up again since: the
+        // subscription went with the link.
+        if watch.lost() {
+            info!("link dropped — reconnecting");
+            return last_frame.is_some();
         }
         if start.as_ref().is_some_and(|t| t.is_finished()) {
             let result = match start.take().expect("checked above").await {

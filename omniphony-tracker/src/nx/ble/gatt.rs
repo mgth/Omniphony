@@ -14,12 +14,12 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use btleplug::api::{CharPropFlags, Characteristic, Peripheral as _};
-use btleplug::platform::Peripheral;
 use futures::{FutureExt, Stream, StreamExt};
 use uuid::Uuid;
 
 use super::device::{
-    ConnectOptions, connect_raw, connect_subscribed, find_char, interruptible, write_type_for,
+    ConnectOptions, Connection, connect_raw, connect_subscribed, find_char, interruptible,
+    write_type_for,
 };
 use super::stream::Frame;
 use super::{stream, uuids};
@@ -39,12 +39,13 @@ async fn print(line: impl Into<String>) -> Result<(), NxError> {
 /// Connect (no start command) and print the full GATT table.
 pub async fn dump(opts: &ConnectOptions, stop: &Shutdown) -> Result<(), NxError> {
     let connection = connect_raw(opts, stop).await?;
-    let result = interruptible(stop, dump_on(&connection.peripheral)).await;
+    let result = interruptible(stop, dump_on(&connection)).await;
     connection.close().await;
     result
 }
 
-async fn dump_on(p: &Peripheral) -> Result<(), NxError> {
+async fn dump_on(c: &Connection) -> Result<(), NxError> {
+    let p = &c.peripheral;
     let name = p.properties().await?.and_then(|pr| pr.local_name);
     print(format!(
         "Connected: {} ({})\n",
@@ -87,7 +88,7 @@ async fn dump_on(p: &Peripheral) -> Result<(), NxError> {
     }
     // A read that failed is shown as no value: not the tracker's doing if
     // the link went meanwhile.
-    super::device::link_up(p).await
+    c.link_up().await
 }
 
 /// What [`probe`] writes to `a011`.
@@ -114,12 +115,13 @@ pub async fn probe(
     stop: &Shutdown,
 ) -> Result<(), NxError> {
     let connection = connect_subscribed(opts, stop).await?;
-    let result = interruptible(stop, probe_on(&connection.peripheral, action, secs)).await;
+    let result = interruptible(stop, probe_on(&connection, action, secs)).await;
     connection.close().await;
     result
 }
 
-async fn probe_on(p: &Peripheral, action: ProbeAction, secs: u64) -> Result<(), NxError> {
+async fn probe_on(c: &Connection, action: ProbeAction, secs: u64) -> Result<(), NxError> {
+    let p = &c.peripheral;
     let write_char = find_char(p, uuids::CHAR_WRITE)
         .ok_or(NxError::MissingCharacteristic("a011 (write/start)"))?;
     let notify_char =
@@ -132,7 +134,7 @@ async fn probe_on(p: &Peripheral, action: ProbeAction, secs: u64) -> Result<(), 
     futures::pin_mut!(s);
 
     if matches!(action, ProbeAction::Stop) {
-        return probe_stop(p, &write_char, s, secs).await;
+        return probe_stop(c, &write_char, s, secs).await;
     }
 
     // (label, command bytes) to run in order.
@@ -155,33 +157,42 @@ async fn probe_on(p: &Peripheral, action: ProbeAction, secs: u64) -> Result<(), 
         // awaits its acknowledgement (the tracker may stream before it).
         while let Some(Some(_)) = s.next().now_or_never() {}
         let start = Instant::now();
-        let mut written = false;
+        let write = p.write(&write_char, cmd, write_type);
+        tokio::pin!(write);
+        let mut acknowledged = None;
+        // The window is the time asked for, whatever the acknowledgement
+        // takes: frames and time are counted to its end and no further.
         let window = async {
-            let write = p.write(&write_char, cmd, write_type);
             let sleep = tokio::time::sleep(Duration::from_secs(secs));
-            tokio::pin!(write, sleep);
+            tokio::pin!(sleep);
             loop {
                 tokio::select! {
                     _ = &mut sleep => break,
-                    r = &mut write, if !written => {
-                        r?;
-                        written = true;
+                    r = &mut write, if acknowledged.is_none() => {
+                        let refused = r.is_err();
+                        acknowledged = Some(r);
+                        if refused {
+                            break;
+                        }
                     }
                 }
             }
-            if !written {
+        };
+        // A lost link ends the measurement, and the steps left of a sweep.
+        let (counted, _) = count(c, s.as_mut(), window, None).await?;
+        let hz = counted.frames as f64 / start.elapsed().as_secs_f64().max(1e-9);
+        match acknowledged {
+            Some(written) => written?,
+            None => {
                 print(format!(
                     "{label}: the write was still unacknowledged after {secs}s"
                 ))
                 .await?;
-                write.await?;
+                // Awaited before the next step, over a link still watched.
+                let (_, written) = count(c, s.as_mut(), &mut write, None).await?;
+                written.expect("no quiet limit")?;
             }
-            Ok::<_, NxError>(())
-        };
-        // A lost link ends the measurement, and the steps left of a sweep.
-        let (counted, done) = count(p, s.as_mut(), window, None).await?;
-        done.expect("no quiet limit")?;
-        let hz = counted.frames as f64 / start.elapsed().as_secs_f64().max(1e-9);
+        }
         print(format!(
             "{label:>12} -> {hz:>6.1} Hz  ({} frames, {} B)",
             counted.frames, counted.last_len
@@ -215,12 +226,12 @@ struct Counted {
 /// the link is asked about while the measurement runs, so that a long window
 /// ends with it.
 async fn count<T>(
-    p: &Peripheral,
+    c: &Connection,
     mut s: Pin<&mut impl Stream<Item = Frame>>,
     until: impl Future<Output = T>,
     quiet: Option<Duration>,
 ) -> Result<(Counted, Option<T>), NxError> {
-    let link_up = || super::device::link_up(p);
+    let link_up = || c.link_up();
     tokio::pin!(until);
     let silence = tokio::time::sleep(quiet.unwrap_or_default());
     tokio::pin!(silence);
@@ -275,29 +286,30 @@ fn stop_verdict(before: u64, during: u64, quiet: bool, after: u64) -> &'static s
 /// falls quiet, then watched: the command failed only if the stream goes on
 /// through the whole observation, or comes back.
 async fn probe_stop(
-    p: &Peripheral,
+    c: &Connection,
     write_char: &Characteristic,
     mut s: Pin<&mut impl Stream<Item = Frame>>,
     secs: u64,
 ) -> Result<(), NxError> {
+    let p = &c.peripheral;
     let window = Duration::from_secs(secs);
     let sleep = tokio::time::sleep;
     while let Some(Some(_)) = s.next().now_or_never() {}
-    let (before, _) = count(p, s.as_mut(), sleep(window), None).await?;
+    let (before, _) = count(c, s.as_mut(), sleep(window), None).await?;
     let write = p.write(
         write_char,
         &[0x32, 0, 0, 0, 0x00],
         write_type_for(write_char),
     );
-    let (until_ack, written) = count(p, s.as_mut(), write, None).await?;
+    let (until_ack, written) = count(c, s.as_mut(), write, None).await?;
     written.expect("no quiet limit")?;
     let acknowledged = Instant::now();
-    let (trailing, never_quiet) = count(p, s.as_mut(), sleep(window + QUIET), Some(QUIET)).await?;
+    let (trailing, never_quiet) = count(c, s.as_mut(), sleep(window + QUIET), Some(QUIET)).await?;
     let quiet = never_quiet.is_none();
     let (during, after) = if quiet {
         // The silence that ended the count is part of the window after.
         let rest = window.saturating_sub(QUIET);
-        let (after, _) = count(p, s.as_mut(), sleep(rest), None).await?;
+        let (after, _) = count(c, s.as_mut(), sleep(rest), None).await?;
         (until_ack.frames + trailing.frames, after.frames)
     } else {
         (until_ack.frames, trailing.frames)
@@ -325,11 +337,11 @@ async fn probe_stop(
 }
 
 /// Count `a015` frames over `secs` on an already-subscribed connection.
-async fn count_frames(p: &Peripheral, notify_uuid: Uuid, secs: u64) -> Result<u64, NxError> {
-    let s = stream::frames_on(p, notify_uuid).await?;
+async fn count_frames(c: &Connection, notify_uuid: Uuid, secs: u64) -> Result<u64, NxError> {
+    let s = stream::frames_on(&c.peripheral, notify_uuid).await?;
     futures::pin_mut!(s);
     let window = tokio::time::sleep(Duration::from_secs(secs.max(1)));
-    Ok(count(p, s, window, None).await?.0.frames)
+    Ok(count(c, s, window, None).await?.0.frames)
 }
 
 /// How the second window of [`kick`] compares with the first.
@@ -367,19 +379,20 @@ pub async fn kick(
     stop: &Shutdown,
 ) -> Result<(), NxError> {
     let connection = connect_subscribed(opts, stop).await?;
-    let result = interruptible(stop, kick_on(&connection.peripheral, secs, rearm)).await;
+    let result = interruptible(stop, kick_on(&connection, secs, rearm)).await;
     connection.close().await;
     result
 }
 
-async fn kick_on(p: &Peripheral, secs: u64, rearm: bool) -> Result<(), NxError> {
+async fn kick_on(c: &Connection, secs: u64, rearm: bool) -> Result<(), NxError> {
+    let p = &c.peripheral;
     let write_char = find_char(p, uuids::CHAR_WRITE)
         .ok_or(NxError::MissingCharacteristic("a011 (write/start)"))?;
     let notify_char =
         find_char(p, uuids::CHAR_NOTIFY).ok_or(NxError::MissingCharacteristic("a015 (notify)"))?;
     let secs = secs.max(1);
 
-    let before = count_frames(p, notify_char.uuid, secs).await?;
+    let before = count_frames(c, notify_char.uuid, secs).await?;
     print(format!(
         "baseline:      {before:>4} frames / {secs}s  ({:.1} Hz)",
         before as f64 / secs as f64
@@ -399,7 +412,7 @@ async fn kick_on(p: &Peripheral, secs: u64, rearm: bool) -> Result<(), NxError> 
     } else {
         print("control: NO re-arm — measuring a second window to test self-recovery…").await?;
     }
-    let after = count_frames(p, notify_char.uuid, secs).await?;
+    let after = count_frames(c, notify_char.uuid, secs).await?;
     print(format!(
         "after:         {after:>4} frames / {secs}s  ({:.1} Hz)",
         after as f64 / secs as f64

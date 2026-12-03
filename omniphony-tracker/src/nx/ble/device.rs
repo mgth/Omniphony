@@ -3,8 +3,8 @@
 use std::time::{Duration, Instant};
 
 use btleplug::api::{
-    Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, PeripheralProperties,
-    RetrievePeripheralsOptions, ScanFilter, WriteType,
+    Central, CentralEvent, CharPropFlags, Characteristic, Manager as _, Peripheral as _,
+    PeripheralProperties, RetrievePeripheralsOptions, ScanFilter, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use tracing::{debug, info, warn};
@@ -450,21 +450,99 @@ async fn sightings(adapter: &Adapter, held: &[Peripheral]) -> Result<Vec<Scanned
     Ok(out)
 }
 
+/// Whether the link to one device was lost since the watch began, even for
+/// a moment between two looks at its state: the adapter's disconnection
+/// events are followed. A link lost takes with it this process's
+/// subscription and its claim to the link (one that is up again is whoever
+/// reconnected's), and what was counted across the loss measures nothing.
+#[derive(Clone)]
+pub struct LinkWatch {
+    lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The adapter's events ended: nothing is known of the link any more.
+    blind: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _task: std::sync::Arc<Watcher>,
+}
+
+/// The task following the events, stopped with its last watch.
+struct Watcher(tokio::task::JoinHandle<()>);
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl LinkWatch {
+    /// Watch `id` from now on: started before the link is looked at or made.
+    pub async fn start(adapter: &Adapter, id: PeripheralId) -> Result<Self, NxError> {
+        use futures::StreamExt as _;
+        use std::sync::atomic::Ordering;
+        let mut events = adapter.events().await?;
+        let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let blind = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (flag, ended) = (std::sync::Arc::clone(&lost), std::sync::Arc::clone(&blind));
+        let task = tokio::spawn(async move {
+            while let Some(event) = events.next().await {
+                if matches!(&event, CentralEvent::DeviceDisconnected(gone) if *gone == id) {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+            // The adapter went, and its links with it.
+            ended.store(true, Ordering::Relaxed);
+        });
+        Ok(Self {
+            lost,
+            blind,
+            _task: std::sync::Arc::new(Watcher(task)),
+        })
+    }
+
+    pub fn lost(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.lost.load(Ordering::Relaxed) || self.blind.load(Ordering::Relaxed)
+    }
+
+    /// The link was just brought up by this process: what was lost before
+    /// (an attempt that came up and fell while the tracker woke, a status
+    /// change reported while the connect was still pending) was not this
+    /// link. Only a loss from now on counts.
+    pub fn made(&self) {
+        self.lost.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// A diagnostic's connection to the tracker.
 pub struct Connection {
     pub peripheral: Peripheral,
     /// The link was brought up here, not found up (another process, such as
     /// the engine's helper, may be using that one).
     opened: bool,
+    watch: LinkWatch,
 }
 
 impl Connection {
-    /// Drop the link if this connection brought it up.
+    /// Drop the link if this connection brought it up, and it is still that
+    /// link: one lost since and up again is another client's.
     pub async fn close(&self) {
         if self.opened
+            && !self.watch.lost()
             && let Err(e) = self.peripheral.disconnect().await
         {
             debug!(%e, "disconnect failed");
+        }
+    }
+
+    /// An error once the link was lost, even if it is up again: what a
+    /// diagnostic read or counted across the loss says nothing about the
+    /// tracker ([`NxError::LinkLost`]).
+    pub async fn link_up(&self) -> Result<(), NxError> {
+        if self.watch.lost() {
+            return Err(NxError::LinkLost);
+        }
+        match self.peripheral.is_connected().await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(NxError::LinkLost),
+            Err(e) => Err(e.into()),
         }
     }
 }
@@ -518,7 +596,7 @@ async fn connect_any(
                 }
             };
             tried.push(target.id());
-            match connect_to(target, subscribe, stop).await {
+            match connect_to(&adapter, target, subscribe, stop).await {
                 Ok(connection) => return Ok(connection),
                 Err(NxError::Interrupted) => return Err(NxError::Interrupted),
                 Err(e) => note(&key, e),
@@ -684,10 +762,12 @@ mod resolved {
 /// dropped if a later step fails or is interrupted, so that another adapter
 /// can find the device.
 async fn connect_to(
+    adapter: &Adapter,
     target: Peripheral,
     subscribe: bool,
     stop: &Shutdown,
 ) -> Result<Connection, NxError> {
+    let watch = LinkWatch::start(adapter, target.id()).await?;
     let name = properties(&target).await.and_then(|p| p.local_name);
     let address = device_address(&target);
     let mut opened = false;
@@ -701,6 +781,7 @@ async fn connect_to(
         } else {
             info!(?name, %address, "connecting to tracker");
             request_connection(&target, &mut opened).await?;
+            watch.made();
         }
         discover(&target).await?;
         if subscribe {
@@ -714,6 +795,7 @@ async fn connect_to(
     let connection = Connection {
         peripheral: target,
         opened,
+        watch,
     };
     match result {
         Ok(()) => Ok(connection),
@@ -1035,16 +1117,6 @@ pub fn is_definitive(error: &btleplug::Error) -> bool {
             named(&DEFINITIVE_CONNECT_ERRORS)
                 || (text.contains(BLUEZ_ERROR) && !named(&BLUEZ_NOT_OVER))
         }
-    }
-}
-
-/// An error once the link is down: what a diagnostic read or counted over a
-/// link lost meanwhile says nothing about the tracker ([`NxError::LinkLost`]).
-pub async fn link_up(peripheral: &Peripheral) -> Result<(), NxError> {
-    match peripheral.is_connected().await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(NxError::LinkLost),
-        Err(e) => Err(e.into()),
     }
 }
 

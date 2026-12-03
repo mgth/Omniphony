@@ -122,6 +122,11 @@ impl Output {
     /// current heading".
     pub fn osc(settings: &OscSettings, recenter: Arc<AtomicBool>) -> Result<Self> {
         validate_osc_address(&settings.address)?;
+        ensure!(
+            (0.0..1.0).contains(&settings.smoothing),
+            "the smoothing must be in [0, 1), not {}",
+            settings.smoothing
+        );
         let resolved = settings
             .target
             .to_socket_addrs()
@@ -144,7 +149,7 @@ impl Output {
                 target,
                 address: settings.address.clone(),
                 min_interval: min_interval(settings.max_hz)?,
-                smoothing: settings.smoothing.clamp(0.0, 0.99),
+                smoothing: settings.smoothing,
                 recenter,
                 yaw_offset: 0.0,
                 smoothed: None,

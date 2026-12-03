@@ -42,8 +42,19 @@ pub struct TextDraft {
     invalid: bool,
 }
 
+/// Forget what the text field `id` could undo or redo: egui keeps that
+/// history by widget identity, so text typed for another entity would come
+/// back into a field that now shows something else.
+pub fn forget_edit_history(ctx: &egui::Context, id: Id) {
+    if let Some(mut state) = TextEdit::load_state(ctx, id) {
+        state.clear_undoer();
+        state.store(ctx, id);
+    }
+}
+
 impl TextDraft {
-    /// A structural action invalidates the entity this text belonged to.
+    /// A structural action invalidates the entity this text belonged to:
+    /// its draft, and what Undo would bring back of it.
     pub fn discard(&mut self) {
         self.target = None;
         self.active = false;
@@ -78,6 +89,10 @@ impl TextDraft {
         self.last_frame = Some(frame);
         let id = ui.make_persistent_id(key);
         if self.target != Some(id) {
+            // Taken up anew (first shown, after a discard, or in place of
+            // another field this draft served): whatever history egui holds
+            // under this identity is of text this draft never showed.
+            forget_edit_history(ui.ctx(), id);
             self.target = Some(id);
             self.reset(source);
         } else if !self.active {
@@ -309,6 +324,90 @@ mod tests {
                 Some("87019")
             );
         }
+    }
+
+    /// Undo is no way around it: the field's edit history is of the profile
+    /// it was typed under, and goes with the draft.
+    #[test]
+    fn undo_never_brings_back_a_draft_of_another_profile() {
+        let ctx = egui::Context::default();
+        let mut draft = TextDraft::default();
+        let mut time = 0.0;
+        // Seconds apart, as typing is: egui keeps an undo point per pause.
+        let mut step = |draft: &mut TextDraft, source: &str, focus, events| {
+            time += 2.0;
+            let mut commit = None;
+            let input = egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                if focus {
+                    let id = ui.make_persistent_id(1usize);
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
+                commit = draft.show(ui, 1usize, source, "", 170.0, false);
+            });
+            output.textures_delta.clear();
+            commit
+        };
+        let undo = || egui::Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        step(&mut draft, "4243", true, vec![]);
+        step(&mut draft, "4243", false, vec![]);
+        step(
+            &mut draft,
+            "4243",
+            false,
+            vec![egui::Event::Text("5".into())],
+        );
+        step(&mut draft, "4243", false, vec![]);
+        assert_eq!(draft.text, "42435");
+        // Within the profile, Undo works on the typing.
+        step(&mut draft, "4243", false, vec![undo()]);
+        assert_eq!(draft.text, "4243");
+        step(
+            &mut draft,
+            "4243",
+            false,
+            vec![egui::Event::Text("5".into())],
+        );
+        step(&mut draft, "4243", false, vec![]);
+        assert_eq!(draft.text, "42435");
+
+        // Another profile shows 8701 in the same field.
+        draft.discard();
+        step(&mut draft, "8701", false, vec![]);
+        step(&mut draft, "8701", false, vec![undo()]);
+        assert_eq!(
+            draft.text, "8701",
+            "Undo brought back the other profile's text"
+        );
+        assert_eq!(step(&mut draft, "8701", false, vec![undo()]), None);
+        assert_eq!(step(&mut draft, "8701", false, vec![key(Key::Enter)]), None);
+        assert_eq!(draft.text, "8701");
+
+        // Nor does a draft made anew for the same field (a list of drafts
+        // rebuilt for another profile) inherit what was typed in it.
+        step(&mut draft, "8701", true, vec![]);
+        step(
+            &mut draft,
+            "8701",
+            false,
+            vec![egui::Event::Text("9".into())],
+        );
+        step(&mut draft, "8701", false, vec![]);
+        assert_eq!(draft.text, "87019");
+        let mut fresh = TextDraft::default();
+        step(&mut fresh, "1234", false, vec![]);
+        step(&mut fresh, "1234", false, vec![undo()]);
+        assert_eq!(fresh.text, "1234", "Undo brought back another draft's text");
     }
 
     #[test]

@@ -460,6 +460,156 @@ fn a_diagnostic_whose_link_is_lost_gives_no_result() {
     }
 }
 
+/// A link lost and brought up again by another client before the helper can
+/// see it down: the helper's subscription went with the old link, and the
+/// new one is not its own. It subscribes again, as a borrower, and leaves
+/// that link up on exit.
+#[test]
+fn a_link_lost_and_retaken_by_another_client_is_followed_as_a_borrower() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 8 * SECOND);
+    assert_eq!(sim.calls("StartNotify hci0/01"), 1);
+    let blip = Instant::now();
+    sim.edit("hci0", 1, |d| d.blip = true);
+    wait(10 * SECOND, || helper.poses_since(blip + SECOND / 2) > 0)
+        .unwrap_or_else(|| panic!("no pose again\n{}\n{}", sim.log(), helper.statuses()));
+    assert_eq!(sim.calls("StartNotify hci0/01"), 2, "{}", sim.log());
+    helper.stop();
+    assert_eq!(sim.calls("Disconnect hci0/01"), 0, "{}", sim.log());
+    assert!(
+        sim.connected("hci0", 1),
+        "the other client's link was dropped"
+    );
+}
+
+/// What fell before the helper's own link was made is not that link: a
+/// tracker reached and lost while it woke, then connected for good, is
+/// streamed from at once and released on exit like any link made here.
+#[test]
+fn a_link_that_fell_while_the_tracker_woke_is_not_the_one_made_after() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| d.awake = false);
+    let helper = Helper::start(&sim, &[]);
+    wait(10 * SECOND, || sim.connecting("hci0", 1)).expect("connection pending");
+    sim.edit("hci0", 1, |d| d.flicker = true);
+    std::thread::sleep(SECOND / 2);
+    sim.edit("hci0", 1, |d| d.awake = true);
+    helper.first_pose(&sim, 15 * SECOND);
+    // Long enough for a helper that took its link for lost to subscribe again.
+    std::thread::sleep(4 * SECOND);
+    assert_eq!(sim.calls("StartNotify hci0/01"), 1, "{}", sim.log());
+    helper.stop();
+    assert_eq!(sim.calls("Disconnect hci0/01"), 1, "{}", sim.log());
+    assert!(!sim.connected("hci0", 1), "its own link was left up");
+}
+
+/// The same loss during a diagnostic: no result, though the link looks up at
+/// every look, and the link (another client's now) is left up.
+#[test]
+fn a_diagnostic_across_a_momentary_loss_gives_no_result() {
+    let sim = Sim::new(&["hci0"]);
+    for (n, command) in [
+        (1_u8, &["probe", "--rate", "50", "--secs", "5"][..]),
+        (2, &["probe", "--stop", "--secs", "5"]),
+        (3, &["kick", "--no-rearm", "--secs", "5"]),
+    ] {
+        // Brought up by the diagnostic itself, then lost and retaken.
+        let address = sim.device("hci0", n, |d| {
+            d.streaming = true;
+            d.blip_after = Some(5);
+        });
+        let args = [command, &["--address", address.as_str()][..]].concat();
+        let (ok, text) = diagnostic(&sim, &args);
+        assert!(
+            !ok && text.contains("link to the tracker was lost"),
+            "{args:?}\n{text}"
+        );
+        assert!(
+            !text.contains(" Hz") && !text.contains("=>"),
+            "{args:?}\n{text}"
+        );
+        assert_eq!(
+            sim.calls(&format!("Disconnect hci0/{n:02X}")),
+            0,
+            "{}",
+            sim.log()
+        );
+        assert!(sim.connected("hci0", n));
+    }
+}
+
+/// The rate is what came in the window asked for, however long the write
+/// takes to be acknowledged.
+#[test]
+fn a_rate_is_measured_over_the_window_asked_for() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.connected = true;
+        d.streaming = true;
+        d.ack_delay = 5 * SECOND;
+    });
+    for command in [
+        &["probe", "--rate", "50", "--secs", "1"][..],
+        &["probe", "--cmd", "3200000001", "--secs", "1"],
+        &["probe", "--sweep", "50", "--secs", "1"],
+    ] {
+        // 50 Hz through the window and a little more, then next to nothing
+        // until the acknowledgement: a count that ran until then would read
+        // some 15 Hz.
+        sim.edit("hci0", 1, |d| {
+            d.frames_sent = 0;
+            d.slow_after = Some((70, SECOND));
+        });
+        let text = assert_ok(&sim, command);
+        let hz: f64 = text
+            .split_once(" Hz")
+            .and_then(|(head, _)| head.rsplit_once("-> ")?.1.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no rate in {text}"));
+        assert!((25.0..=55.0).contains(&hz), "{command:?}: {hz} Hz\n{text}");
+        assert!(text.contains("still unacknowledged after 1s"), "{text}");
+    }
+}
+
+/// While a tracker is looked for, the status names none: not the one that
+/// was followed before, nor its battery.
+#[test]
+fn a_search_shows_no_tracker_of_before() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let helper = Helper::start(&sim, &["--nx-scan-secs", "1"]);
+    helper.first_pose(&sim, 8 * SECOND);
+    wait(3 * SECOND, || helper.statuses().contains("\"battery\":83")).expect("battery read");
+    let before = helper.statuses().lines().count();
+    // Gone for good: asleep and out of range.
+    sim.edit("hci0", 1, |d| {
+        d.awake = false;
+        d.found_after = Some(3600 * SECOND);
+        d.lose_link = true;
+    });
+    wait(15 * SECOND, || {
+        helper.statuses().contains("tracker not found")
+    })
+    .unwrap_or_else(|| panic!("no search\n{}", helper.statuses()));
+    let statuses = helper.statuses();
+    for status in statuses.lines().skip(before) {
+        if status.contains("\"scanning\"") {
+            assert!(
+                status.contains("\"device\":null") && status.contains("\"battery\":null"),
+                "{status}"
+            );
+        }
+    }
+    assert!(
+        statuses
+            .lines()
+            .skip(before)
+            .any(|s| s.contains("\"scanning\""))
+    );
+    helper.stop();
+}
+
 /// A rate that falls between the two windows of `kick` is reported as such.
 #[test]
 fn a_falling_rate_is_not_reported_as_no_change() {
@@ -675,6 +825,44 @@ fn a_diagnostic_whose_reader_left_drops_the_link_it_opened() {
         let status = child.wait().unwrap();
         assert_eq!(status.code(), Some(1), "{args:?}");
         assert!(!sim.connected("hci0", 1), "{args:?}\n{}", sim.log());
+    }
+}
+
+/// A reader that leaves in the middle of a long window is noticed then, not
+/// at the next line printed: the link is released within moments.
+#[test]
+fn a_diagnostic_whose_reader_leaves_meanwhile_drops_its_link_at_once() {
+    let sim = Sim::new(&["hci0"]);
+    for (n, args) in [
+        (1_u8, &["probe", "--rate", "50", "--secs", "30"][..]),
+        (2, &["probe", "--stop", "--secs", "30"]),
+        (3, &["kick", "--no-rearm", "--secs", "30"]),
+        (4, &["scan", "--secs", "30"]),
+    ] {
+        let address = sim.device("hci0", n, |_| {});
+        let scan = args[0] == "scan";
+        let device = ["--address", address.as_str()];
+        let begun = if scan {
+            "StartDiscovery hci0".to_owned()
+        } else {
+            format!("StartNotify hci0/{n:02X}")
+        };
+        let before = sim.calls(&begun);
+        let mut child = Command::new(BIN)
+            .args(args)
+            .args(if scan { &[][..] } else { &device[..] })
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &sim.bus)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait(10 * SECOND, || sim.calls(&begun) > before).expect("the window begins");
+        std::thread::sleep(SECOND / 2);
+        drop(child.stdout.take());
+        wait(4 * SECOND, || child.try_wait().unwrap().is_some())
+            .unwrap_or_else(|| panic!("{args:?} outlived its reader\n{}", sim.log()));
+        assert!(!sim.connected("hci0", n), "{args:?}\n{}", sim.log());
+        let _ = child.kill();
     }
 }
 

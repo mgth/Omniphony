@@ -299,6 +299,10 @@ impl std::ops::Deref for HeadTrackerReport {
 pub struct HeadTracking {
     /// Where poses come from (see [`HeadTrackingSource`]).
     pub source: HeadTrackingSource,
+    /// The config names a source this build does not know (a newer build's),
+    /// read as the default, and no source was chosen since: a save keeps the
+    /// file's value. Choosing a source, the default included, ends that.
+    pub unknown_source_kept: bool,
     /// UDP port of the Sony Head Tracker app (the `sony` source).
     pub sony_port: u16,
     /// OSC address carrying the orientation. `None`/empty → tracking disabled.
@@ -394,6 +398,7 @@ impl Default for HeadTracking {
     fn default() -> Self {
         Self {
             source: HeadTrackingSource::Osc,
+            unknown_source_kept: false,
             sony_port: DEFAULT_SONY_PORT,
             address: None,
             format: HeadTrackingFormat::Auto,

@@ -98,7 +98,7 @@ pub struct RunArgs {
     pub max_hz: f64,
 
     /// osc: exponential smoothing in [0, 1): 0 = instant, higher = smoother/laggier.
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, value_parser = parse_smoothing)]
     pub smoothing: f32,
 
     /// osc: capture the startup orientation as "forward" immediately
@@ -219,6 +219,17 @@ pub fn parse_max_hz(s: &str) -> Result<f64, String> {
     std::time::Duration::try_from_secs_f64(1.0 / hz)
         .map_err(|_| format!("{s} Hz is too low a rate (its interval is not representable)"))?;
     Ok(hz)
+}
+
+/// Parse the OSC smoothing factor: a number in `[0, 1)`, used as given.
+pub fn parse_smoothing(s: &str) -> Result<f32, String> {
+    let smoothing: f32 = s
+        .parse()
+        .map_err(|e| format!("{s:?} is not a number: {e}"))?;
+    if !(0.0..1.0).contains(&smoothing) {
+        return Err(format!("the smoothing must be in [0, 1), not {s}"));
+    }
+    Ok(smoothing)
 }
 
 /// Parse a hex byte string. Separators are whitespace, `,` and `:`; each
@@ -410,6 +421,27 @@ mod tests {
                 assert!(!parse(bad), "{command:?} {bad}");
             }
         }
+    }
+
+    /// The whole documented range is used as given, and nothing outside it
+    /// (`NaN` included) is taken for a value inside.
+    #[test]
+    fn smoothing_is_a_number_in_the_documented_range() {
+        for (text, value) in [("0", 0.0), ("0.5", 0.5), ("0.99", 0.99), ("0.999", 0.999)] {
+            assert_eq!(parse_smoothing(text), Ok(value), "{text}");
+        }
+        for bad in ["1", "1.5", "-0.1", "NaN", "nan", "inf", "-inf", "", "x"] {
+            assert!(parse_smoothing(bad).is_err(), "{bad:?}");
+        }
+        let args = [
+            "omniphony-tracker",
+            "run",
+            "--source",
+            "sony",
+            "--smoothing",
+        ];
+        assert!(Cli::try_parse_from(args.iter().chain(&["0.999"])).is_ok());
+        assert!(Cli::try_parse_from(args.iter().chain(&["NaN"])).is_err());
     }
 
     #[test]

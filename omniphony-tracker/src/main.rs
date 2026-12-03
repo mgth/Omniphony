@@ -172,6 +172,10 @@ fn diagnostics(command: cli::Command) -> Result<()> {
     // Ctrl-C abandons the command, which drops the link it opened.
     let shutdown = Shutdown::new().with_exit_deadline(DIAGNOSTIC_GRACE);
     shutdown.install_signal_handler();
+    // A reader gone is noticed when it goes, not at the next line printed
+    // (the end of a measurement window, up to an hour away): the command is
+    // abandoned like on Ctrl-C, which drops the link it opened.
+    shutdown.watch_stdout_closed();
     let stop = &shutdown;
     rt.block_on(async move {
         match command {
@@ -187,7 +191,7 @@ fn diagnostics(command: cli::Command) -> Result<()> {
                 // battery refuses: not to be reported as that.
                 let read = async {
                     let battery = ble::read_battery(&p.peripheral).await;
-                    ble::link_up(&p.peripheral).await?;
+                    p.link_up().await?;
                     Ok(battery)
                 };
                 let battery = ble::interruptible(stop, read).await;

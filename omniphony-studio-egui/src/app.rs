@@ -163,6 +163,8 @@ pub struct StudioSpike {
     pub(crate) channel_coord_mode: crate::host::channels::CoordMode,
     /// The sample rate being typed, until it is applied or abandoned.
     pub(crate) sample_rate_edit: Option<String>,
+    /// Its edit history is of another session or profile.
+    pub(crate) sample_rate_history_stale: bool,
     /// Which gradient stop each custom-colormap editor has selected.
     pub(crate) object_stop_selected: Option<usize>,
     pub(crate) speaker_stop_selected: Option<usize>,
@@ -508,6 +510,7 @@ impl StudioSpike {
             // native build actually has: the repo's own build, then the
             // executable's own directory.
             sample_rate_edit: None,
+            sample_rate_history_stale: false,
             object_stop_selected: None,
             speaker_stop_selected: None,
             info_modal_open: None,
@@ -1055,8 +1058,9 @@ impl StudioSpike {
             draft.discard();
         }
         self.input_edits.discard();
-        // Shown again from the renderer's answer.
+        // Shown again from the renderer's answer, with nothing to undo.
         self.sample_rate_edit = None;
+        self.sample_rate_history_stale = true;
     }
 }
 
