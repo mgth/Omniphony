@@ -22,6 +22,7 @@ use rosc::{OscMessage, OscType};
 
 use renderer::backend_params::{ParamKind, ParamValue};
 use renderer::live_params::RendererControl;
+use renderer::managed_files::{Store, is_store_name};
 use renderer::plugin::{PHANTOM_EXTRACT_ID, PluginKind};
 
 use crate::HostControlHandler;
@@ -43,6 +44,11 @@ pub const LOCAL_ONLY_ADDRESSES: &[&str] = &[
     c::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK,
     c::CONTROL_BINAURAL_HRTF_UPLOAD_END,
     c::CONTROL_LAYOUT_EXPORT,
+    // Files written into the engine's stores, and their names.
+    c::CONTROL_FILE_UPLOAD_BEGIN,
+    c::CONTROL_FILE_UPLOAD_CHUNK,
+    c::CONTROL_FILE_UPLOAD_END,
+    c::CONTROL_FILE_LIST,
     // Config files written, deleted, renamed, or loaded in place of the
     // running one.
     c::CONTROL_PROFILE_SWITCH,
@@ -130,43 +136,48 @@ pub fn refusal(
             if LOCAL_ONLY_ADDRESSES.contains(&addr) {
                 return Some(refused(addr));
             }
-            names_a_path(msg, control, host)
+            names_a_path(msg, control, host, false)
         }
         Role::Admin => {
             if NEVER_REMOTE_ADDRESSES.contains(&addr) {
                 return Some(refused(addr));
             }
-            names_a_path(msg, control, host)
+            names_a_path(msg, control, host, true)
         }
     }
 }
 
 /// Why `msg` is refused for naming a file by its path on the engine's
 /// machine, or the file the engine writes: what no client on another machine
-/// may do, an administrator included.
+/// may do, an administrator included. With `store_names`, the administrator's
+/// part: a file of one of the engine's own stores, named there
+/// (`renderer::managed_files`, a backend's `backend-files` folder), is not a
+/// path and may be selected.
 fn names_a_path(
     msg: &OscMessage,
     control: &RendererControl,
     host: Option<&dyn HostControlHandler>,
+    store_names: bool,
 ) -> Option<String> {
     let addr = msg.addr.as_str();
     for (key, args) in crate::live_control::written_options(msg, host) {
-        if option_write_is_local_only(key, args.first()) {
+        if option_write_names_a_path(key, args.first(), store_names) {
             return Some(refused(&format!("option {key}")));
         }
     }
     if (addr == c::CONTROL_CONFIG_SPEAKERS || addr == c::CONTROL_CONFIG_LAYOUT)
-        && json_names_a_correction_filter(msg.args.first())
+        && json_names_a_correction_filter(msg.args.first(), store_names)
     {
         return Some(refused("a correction filter file"));
     }
-    if let Some(what) = plugin_param_names_a_file(msg, control) {
+    if let Some(what) = plugin_param_names_a_file(msg, control, store_names) {
         return Some(refused(&what));
     }
     // The object test's clip is a file the engine reads; clearing it stays
     // open.
     if addr == c::CONTROL_OBJECT_TEST_CLIP
-        && matches!(msg.args.first(), Some(OscType::String(path)) if !path.trim().is_empty())
+        && matches!(msg.args.first(), Some(OscType::String(path))
+            if !path.trim().is_empty() && !(store_names && is_store_name(Store::Clips, path)))
     {
         return Some(refused("an object test clip file"));
     }
@@ -186,6 +197,12 @@ pub fn refused(what: &str) -> String {
 /// that names a file (`sofa:<path>`, `brir:<path>`). The bare selectors
 /// (`sofa`, `brir`, which reopen the file a local client chose) stay open.
 pub fn option_write_is_local_only(key: &str, value: Option<&OscType>) -> bool {
+    option_write_names_a_path(key, value, false)
+}
+
+/// [`option_write_is_local_only`], for a client that may name a file of the
+/// HRTF store when `store_names` (`sofa:<name>`, `brir:<name>`).
+fn option_write_names_a_path(key: &str, value: Option<&OscType>, store_names: bool) -> bool {
     if LOCAL_ONLY_OPTIONS.contains(&key) {
         return true;
     }
@@ -193,11 +210,15 @@ pub fn option_write_is_local_only(key: &str, value: Option<&OscType>) -> bool {
         let Some(OscType::String(value)) = value else {
             return false;
         };
-        let value = value.trim().to_ascii_lowercase();
+        let value = value.trim();
         return ["sofa:", "brir:"].iter().any(|prefix| {
             value
-                .strip_prefix(prefix)
-                .is_some_and(|path| !path.trim().is_empty())
+                .get(..prefix.len())
+                .filter(|head| head.eq_ignore_ascii_case(prefix))
+                .map(|_| value[prefix.len()..].trim())
+                .is_some_and(|file| {
+                    !file.is_empty() && !(store_names && is_store_name(Store::Hrtf, file))
+                })
         });
     }
     false
@@ -207,22 +228,25 @@ pub fn option_write_is_local_only(key: &str, value: Option<&OscType>) -> bool {
 /// a correction filter file: a non-empty `correctionFilter` anywhere in it.
 /// Removing one (`null`, `""`) stays open. A patch that is not JSON names
 /// nothing (its handler drops it).
-fn json_names_a_correction_filter(arg: Option<&OscType>) -> bool {
-    fn walk(value: &serde_json::Value) -> bool {
+fn json_names_a_correction_filter(arg: Option<&OscType>, store_names: bool) -> bool {
+    fn walk(value: &serde_json::Value, store_names: bool) -> bool {
         match value {
             serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
                 (key == "correctionFilter"
-                    && value.as_str().is_some_and(|path| !path.trim().is_empty()))
-                    || walk(value)
+                    && value.as_str().is_some_and(|path| {
+                        !path.trim().is_empty()
+                            && !(store_names && is_store_name(Store::Filters, path))
+                    }))
+                    || walk(value, store_names)
             }),
-            serde_json::Value::Array(items) => items.iter().any(walk),
+            serde_json::Value::Array(items) => items.iter().any(|item| walk(item, store_names)),
             _ => false,
         }
     }
     let Some(OscType::String(text)) = arg else {
         return false;
     };
-    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| walk(&value))
+    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| walk(&value, store_names))
 }
 
 /// What a backend, generator or phantom-extraction parameter write names, when
@@ -230,7 +254,11 @@ fn json_names_a_correction_filter(arg: Option<&OscType>) -> bool {
 /// backend's script), or text for a parameter its plugin does not declare
 /// (stored as given, and read by whatever declares it later). Arguments as
 /// the handlers read them: `[target?, key, value]`.
-fn plugin_param_names_a_file(msg: &OscMessage, control: &RendererControl) -> Option<String> {
+fn plugin_param_names_a_file(
+    msg: &OscMessage,
+    control: &RendererControl,
+    store_names: bool,
+) -> Option<String> {
     let addr = msg.addr.as_str();
     let (kind, explicit_target) = match addr {
         a if a == c::CONTROL_BACKEND_PARAM => (PluginKind::Backend, true),
@@ -266,8 +294,19 @@ fn plugin_param_names_a_file(msg: &OscMessage, control: &RendererControl) -> Opt
     let spec = control
         .plugin_param_spec(kind, id, key)
         .or_else(|| control.plugin_param_spec(kind, id, &key.to_ascii_lowercase()));
+    // A `File` parameter's bare name is a file of the backend's own store
+    // (`renderer::backend_files`); a `Path` parameter is always a path.
+    let stored = |value: &ParamValue| {
+        store_names
+            && matches!(value, ParamValue::Text(name)
+                if renderer::managed_files::store_name(name).is_some())
+    };
     let names_a_file = match spec {
-        Some(spec) => matches!(spec.kind, ParamKind::Path | ParamKind::File { .. }),
+        Some(spec) => match spec.kind {
+            ParamKind::Path => true,
+            ParamKind::File { .. } => !stored(&value),
+            _ => false,
+        },
         None => matches!(value, ParamValue::Text(_)),
     };
     names_a_file.then(|| format!("parameter {id}.{key}"))
@@ -355,6 +394,59 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn an_admin_names_a_file_of_a_store_and_an_operator_does_not() {
+        let cases: Vec<(&str, Vec<OscType>)> = vec![
+            (
+                c::CONTROL_OPTION,
+                vec![s("hrir_source"), s("sofa:kemar.sofa")],
+            ),
+            (
+                c::CONTROL_OPTION,
+                vec![s("hrir_source"), s("BRIR:room.sofa")],
+            ),
+            (c::CONTROL_OBJECT_TEST_CLIP, vec![s("voice.wav")]),
+            (
+                c::CONTROL_CONFIG_SPEAKERS,
+                vec![s(r#"[{"correctionFilter":"left.wav"}]"#)],
+            ),
+        ];
+        for (addr, args) in cases {
+            assert!(
+                refusal_for(Role::Admin, addr, args.clone()).is_none(),
+                "{addr} {args:?}"
+            );
+            assert!(
+                refusal_for(Role::Operator, addr, args.clone()).is_some(),
+                "{addr} {args:?}"
+            );
+        }
+        // A name of another store's kind, or anything with a folder in it,
+        // is not a store name.
+        let paths: Vec<(&str, Vec<OscType>)> = vec![
+            (c::CONTROL_OPTION, vec![s("hrir_source"), s("sofa:lib.so")]),
+            (
+                c::CONTROL_OPTION,
+                vec![s("hrir_source"), s("sofa:../kemar.sofa")],
+            ),
+            (
+                c::CONTROL_OPTION,
+                vec![s("hrir_source"), s("sofa:C:kemar.sofa")],
+            ),
+            (c::CONTROL_OBJECT_TEST_CLIP, vec![s("clips/voice.wav")]),
+            (
+                c::CONTROL_CONFIG_SPEAKERS,
+                vec![s(r#"[{"correctionFilter":"/etc/left.wav"}]"#)],
+            ),
+        ];
+        for (addr, args) in paths {
+            assert!(
+                refusal_for(Role::Admin, addr, args.clone()).is_some(),
+                "{addr} {args:?}"
+            );
+        }
     }
 
     #[test]

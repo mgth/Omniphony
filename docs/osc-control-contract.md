@@ -255,6 +255,17 @@ rebuild the topology.
 | `/control/backend/file/list` | backend_id s | List the managed store's files; replies `/state/backend/file/list` `[backend_id, json array]`. |
 | `/control/backend/file/put` | backend_id s, key s, name s, content s, request_id s? | Write the file (≤ 60 000 bytes), set the param to its handle and rebuild the backend; replies `/state/backend/file/content` as the save ack. An absolute path is only honoured from a loopback client. |
 
+| `/control/file/upload/begin` | store s, name s, total_bytes int \| long | Start uploading a file into one of the engine's stores: `hrtf` (`.sofa`, HRTF and BRIR sets), `filters` (`.wav` correction filters), `clips` (`.wav` test clips). `name` is a bare file name. One upload at a time; a new `begin` drops the one in progress. |
+| `/control/file/upload/chunk` | index int, blob | One chunk, in order. |
+| `/control/file/upload/end` | chunk_count int | Finish: the file takes its name once whole and its header is what the store holds. Answered on `/state/file/upload` `[store, name, status, message]` (`stored` or `error`), then the store's `/state/file/list`. |
+| `/control/file/list` | store s | The store's files: `/state/file/list` `[store, json array of {name, bytes}]`. |
+
+A file of a store is selected by its bare name wherever a path is taken:
+`sofa:<name>` and `brir:<name>` (`hrtf`), a speaker's `correctionFilter`
+(`filters`), `/control/object_test/clip` (`clips`). From another machine these
+controls are for an `admin` (`docs/remote-control.md`), which may name a
+store's file and never a path.
+
 A client advertising `fileRequestIds` gets its optional `request_id` echoed as
 the last argument of the reply; older clients omit it and get the original
 payload shape.
@@ -858,6 +869,14 @@ removed. An engine now answers it like any address it does not know
 state still carries `restore_backend_available`, always `false`, because
 Studios before this revision require the field.
 
+Contract revision 12 adds the upload into the engine's stores,
+`/omniphony/control/file/upload/{begin,chunk,end}` and
+`/omniphony/control/file/list`, answered on `/omniphony/state/file/upload`
+and `/omniphony/state/file/list`. An engine before it answers them like any
+unknown address; a client then falls back to
+`/omniphony/control/binaural/hrtf_upload/*` for a SOFA file, and has no
+upload for a filter or a clip.
+
 ## Address index
 
 Every address the contract catalogues, generated from `ALL_CONTROL`,
@@ -929,6 +948,10 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/control/diag/enabled`
 - `/omniphony/control/diag/rate_hz`
 - `/omniphony/control/distance_model`
+- `/omniphony/control/file/list`
+- `/omniphony/control/file/upload/begin`
+- `/omniphony/control/file/upload/chunk`
+- `/omniphony/control/file/upload/end`
 - `/omniphony/control/distance_model_metric`
 - `/omniphony/control/gain`
 - `/omniphony/control/head/calibrate`
@@ -1037,6 +1060,8 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/state/decode_time_ms`
 - `/omniphony/state/diag_schema`
 - `/omniphony/state/diag_values`
+- `/omniphony/state/file/list`
+- `/omniphony/state/file/upload`
 - `/omniphony/state/frame_duration_ms`
 - `/omniphony/state/generation`
 - `/omniphony/state/head_pose`

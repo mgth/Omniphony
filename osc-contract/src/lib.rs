@@ -61,7 +61,7 @@ pub mod stream;
 /// a change to arguments only is for the author to remember.
 ///
 /// An engine that predates this advertises none, which a client reads as 0.
-pub const CONTRACT_REVISION: u32 = 11;
+pub const CONTRACT_REVISION: u32 = 12;
 
 /// Versioned local TCP measurement requests; one JSON string. See docs/measurement-protocol.md.
 pub const CONTROL_MEASUREMENT: &str = "/omniphony/control/measurement";
@@ -166,6 +166,15 @@ pub const CONTROL_DIAG_ENABLED: &str = "/omniphony/control/diag/enabled";
 pub const CONTROL_DIAG_RATE_HZ: &str = "/omniphony/control/diag/rate_hz";
 pub const CONTROL_DISTANCE_MODEL: &str = "/omniphony/control/distance_model";
 pub const CONTROL_DISTANCE_MODEL_METRIC: &str = "/omniphony/control/distance_model_metric";
+/// Upload of a file into one of the engine's stores (`hrtf`, `filters`,
+/// `clips`): `begin [store s, name s, total_bytes int|long]`, then
+/// `chunk [index int, blob]` in order, then `end [chunk_count int]`. One
+/// upload at a time; answered on [`STATE_FILE_UPLOAD`].
+pub const CONTROL_FILE_UPLOAD_BEGIN: &str = "/omniphony/control/file/upload/begin";
+pub const CONTROL_FILE_UPLOAD_CHUNK: &str = "/omniphony/control/file/upload/chunk";
+pub const CONTROL_FILE_UPLOAD_END: &str = "/omniphony/control/file/upload/end";
+/// `[store s]`: ask for the store's files, answered on [`STATE_FILE_LIST`].
+pub const CONTROL_FILE_LIST: &str = "/omniphony/control/file/list";
 pub const CONTROL_GAIN: &str = "/omniphony/control/gain";
 pub const CONTROL_HEAD_ORIENTATION: &str = "/omniphony/control/head/orientation";
 pub const CONTROL_HEAD_QUAT: &str = "/omniphony/control/head/quat";
@@ -524,6 +533,11 @@ pub const STATE_DEBUG_SPEAKER_GAINTABLE_UPTODATE: &str =
 pub const STATE_DECODE_TIME_MS: &str = "/omniphony/state/decode_time_ms";
 pub const STATE_DIAG_SCHEMA: &str = "/omniphony/state/diag_schema";
 pub const STATE_DIAG_VALUES: &str = "/omniphony/state/diag_values";
+/// `[store s, json s]`: the files of a store, `[{"name":…,"bytes":…}]`.
+pub const STATE_FILE_LIST: &str = "/omniphony/state/file/list";
+/// `[store s, name s, status s, message s]`: an upload's outcome, `status`
+/// `"stored"` or `"error"`.
+pub const STATE_FILE_UPLOAD: &str = "/omniphony/state/file/upload";
 pub const STATE_FRAME_DURATION_MS: &str = "/omniphony/state/frame_duration_ms";
 /// Where the control-plane state a client holds stands: args
 /// `[generation (int), full (int), part (int), parts (int)]`.
@@ -754,6 +768,10 @@ pub const ALL_CONTROL: &[&str] = &[
     CONTROL_DIAG_ENABLED,
     CONTROL_DIAG_RATE_HZ,
     CONTROL_DISTANCE_MODEL,
+    CONTROL_FILE_LIST,
+    CONTROL_FILE_UPLOAD_BEGIN,
+    CONTROL_FILE_UPLOAD_CHUNK,
+    CONTROL_FILE_UPLOAD_END,
     CONTROL_DISTANCE_MODEL_METRIC,
     CONTROL_GAIN,
     CONTROL_INPUT_APPLY,
@@ -876,6 +894,8 @@ pub const ALL_STATE: &[&str] = &[
     STATE_DECODE_TIME_MS,
     STATE_DIAG_SCHEMA,
     STATE_DIAG_VALUES,
+    STATE_FILE_LIST,
+    STATE_FILE_UPLOAD,
     STATE_FRAME_DURATION_MS,
     STATE_GENERATION,
     STATE_INPUT,
@@ -1138,7 +1158,7 @@ mod tests {
     /// `(revision, fingerprint)`. Change both together, and only together with
     /// a bump: a new fingerprint under the old revision tells clients nothing
     /// changed when it did.
-    const PINNED_ADDRESS_SET: (u32, u64) = (11, 0x2a4694371ab3752c);
+    const PINNED_ADDRESS_SET: (u32, u64) = (12, 0x516199215dd497d6);
 
     /// FNV-1a over the sorted catalogue, so the fingerprint follows the set
     /// and not the order the lists happen to be written in.

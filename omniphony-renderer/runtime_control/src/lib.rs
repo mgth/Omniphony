@@ -5,6 +5,7 @@
 pub mod command;
 pub mod command_table;
 pub mod context;
+pub mod file_upload;
 pub mod host_control;
 pub mod live_control;
 pub mod osc;

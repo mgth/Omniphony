@@ -56,6 +56,7 @@ code or the process, whatever `osc_bind` says. They are refused with
 - the output file and output backend (`audio/output_file`,
   `audio/output_backend`, the same keys through `option` and `options`,
   and `config/audio` setting either);
+- `file/upload/*` and `file/list` (the engine's stores);
 - `layout/export`, the `profile/*` controls, `save_config`,
   `reload_config`, `restart`, `quit`, `yield_port`, `resume`.
 

@@ -734,6 +734,19 @@ pub static SIMPLE_CONTROL_COMMANDS: &[Command<SimpleHandler>] = &[
         osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
         binaural_hrtf_upload_end,
     ),
+    Command::exact(
+        osc_contract::CONTROL_FILE_UPLOAD_BEGIN,
+        crate::file_upload::begin,
+    ),
+    Command::exact(
+        osc_contract::CONTROL_FILE_UPLOAD_CHUNK,
+        crate::file_upload::chunk,
+    ),
+    Command::exact(
+        osc_contract::CONTROL_FILE_UPLOAD_END,
+        crate::file_upload::end,
+    ),
+    Command::exact(osc_contract::CONTROL_FILE_LIST, crate::file_upload::list),
     Command::exact(osc_contract::CONTROL_HEAD_CALIBRATE, head_calibrate),
     Command::exact(osc_contract::CONTROL_HEAD_RECENTER, head_recenter),
     Command::exact(osc_contract::CONTROL_BACKEND_PARAM, backend_param),

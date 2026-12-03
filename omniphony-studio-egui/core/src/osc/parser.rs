@@ -609,6 +609,20 @@ pub enum OscEvent {
         backend: String,
         json: String,
     },
+    /// The files of one of the engine's stores (`hrtf`, `filters`, `clips`).
+    #[serde(rename = "state:file:list")]
+    StateFileList {
+        store: String,
+        json: String,
+    },
+    /// How an upload into a store ended: `status` is `stored` or `error`.
+    #[serde(rename = "state:file:upload")]
+    StateFileUpload {
+        store: String,
+        name: String,
+        status: String,
+        message: String,
+    },
     #[serde(rename = "state:backend:file:error")]
     StateBackendFileError {
         backend: String,
@@ -1088,6 +1102,18 @@ fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> 
         }
         (4, "config") if parts[3] == "save_error" => Some(OscEvent::StateConfigSaveError {
             message: raw_args.first().and_then(unwrap_string).unwrap_or_default(),
+        }),
+        // [store, json array of {name, bytes}]
+        (4, "file") if parts[3] == "list" => Some(OscEvent::StateFileList {
+            store: raw_args.first().and_then(unwrap_string)?,
+            json: raw_args.get(1).and_then(unwrap_string).unwrap_or_default(),
+        }),
+        // [store, name, status, message]
+        (4, "file") if parts[3] == "upload" => Some(OscEvent::StateFileUpload {
+            store: raw_args.first().and_then(unwrap_string)?,
+            name: raw_args.get(1).and_then(unwrap_string).unwrap_or_default(),
+            status: raw_args.get(2).and_then(unwrap_string).unwrap_or_default(),
+            message: raw_args.get(3).and_then(unwrap_string).unwrap_or_default(),
         }),
         (5, "backend") if parts[3] == "file" => match parts[4] {
             // [backend_id, key, name, content]

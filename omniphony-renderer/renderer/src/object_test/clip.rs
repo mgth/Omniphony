@@ -11,8 +11,6 @@
 //! the point of the feature is to hear a known signal, so a file that cannot be
 //! read exactly should not be guessed at.
 
-use std::path::Path;
-
 use crate::binaural::measured::ResampleKernel;
 
 /// Longest clip kept, in seconds. A test that outlives the safety cap cannot be
@@ -56,7 +54,9 @@ pub const CLIP_MAX_FILE_BYTES: u64 = 512 << 20;
 
 /// Read `path` and prepare it for playback at `target_rate`.
 pub fn load(path: &str, target_rate: u32) -> Result<ObjectTestClip, String> {
-    let bytes = crate::bounded_read::read(Path::new(path), CLIP_MAX_FILE_BYTES)
+    // A bare name is a file of the engine's own clip store.
+    let file = crate::managed_files::locate(crate::managed_files::Store::Clips, path);
+    let bytes = crate::bounded_read::read(&file, CLIP_MAX_FILE_BYTES)
         .map_err(|e| format!("{path}: {e}"))?;
     from_bytes(path, &bytes, target_rate)
 }

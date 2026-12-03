@@ -502,7 +502,9 @@ fn file_too_large(len: u64) -> String {
 /// when it is larger than [`HRTF_MAX_FILE_BYTES`], so that a room chosen as
 /// an HRTF set is never held in memory whole.
 pub fn read_hrtf_file(path: &str) -> Result<Vec<u8>, String> {
-    let len = std::fs::metadata(path)
+    // A bare name is a file of the engine's own HRTF store.
+    let file = crate::managed_files::locate(crate::managed_files::Store::Hrtf, path);
+    let len = std::fs::metadata(&file)
         .map_err(|e| format!("open SOFA '{path}': {e}"))?
         .len();
     if len > HRTF_MAX_FILE_BYTES {
@@ -510,7 +512,7 @@ pub fn read_hrtf_file(path: &str) -> Result<Vec<u8>, String> {
     }
     // The type asked of the open file and the read bounded: a device reads
     // 0 above and never ends.
-    crate::bounded_read::read(std::path::Path::new(path), HRTF_MAX_FILE_BYTES)
+    crate::bounded_read::read(&file, HRTF_MAX_FILE_BYTES)
         .map_err(|e| format!("open SOFA '{path}': {e}"))
 }
 
