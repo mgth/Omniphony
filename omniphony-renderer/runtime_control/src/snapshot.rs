@@ -543,8 +543,13 @@ fn build_renderer_capabilities_json(has_audio: bool, has_input: bool) -> String 
         domains.push("input");
         control_config.push("input");
     }
+    // What a client compares with its own file system, to know whether a
+    // path it holds means anything here (`crate::locality`).
+    let locality = crate::locality::probe()
+        .map(|(path, token)| json!({ "path": path, "token": token }));
     json!({
         "producer": "renderer",
+        "locality": locality,
         "variant": if has_audio { "standalone" } else { "embedded" },
         "host": if has_audio { "cli" } else { "mpv" },
         "domains": domains,

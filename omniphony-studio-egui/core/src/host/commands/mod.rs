@@ -11,6 +11,7 @@ pub mod binaural;
 pub mod bridges;
 pub mod diag;
 pub mod engine;
+pub mod engine_files;
 pub mod gain;
 pub mod input;
 pub mod layout_io;

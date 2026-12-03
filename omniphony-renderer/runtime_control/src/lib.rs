@@ -8,6 +8,7 @@ pub mod context;
 pub mod file_upload;
 pub mod host_control;
 pub mod live_control;
+pub mod locality;
 pub mod osc;
 /// The OSC address contract, shared with the Studio.
 ///

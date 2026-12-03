@@ -273,10 +273,28 @@ pub fn import_local(dir: &Path, src: &Path) -> Result<PathBuf, String> {
 /// caller is handing out the ability to send anything, which is the one thing
 /// the UI is not allowed to have.
 pub fn upload_to_renderer(state: &SharedState, dir: &Path, path: &Path) -> Result<u32, String> {
-    let tx = &state.osc_tx;
     if path.parent() != Some(dir) {
         return Err("upload source must be a cached file".into());
     }
+    // An engine with stores (contract revision 12): the file goes into its
+    // `hrtf` store, read from disk as it is sent, then is selected by name.
+    let engine_revision = state
+        .inner
+        .lock()
+        .unwrap()
+        .app
+        .producer_capabilities
+        .as_ref()
+        .and_then(|caps| caps.get("contractRevision"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if engine_revision >= 12 {
+        let (name, chunks) =
+            super::engine_files::upload(state, super::engine_files::STORE_HRTF, path)?;
+        super::binaural::control_hrir_source(state, format!("sofa:{name}"));
+        return Ok(chunks);
+    }
+    let tx = &state.osc_tx;
     let name = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())

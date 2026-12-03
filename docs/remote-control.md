@@ -101,7 +101,7 @@ The ones that take a path need a store-based form:
 | `hrir_source` = `sofa:<path>`, `brir:<path>` | absolute path | `sofa:<name>`, `brir:<name>` in `hrtf/`; the upload already puts files there. BRIR gets the same upload. |
 | `correctionFilter` in `config/speakers`, `config/layout` | path | name in a `filters/` store, with an upload control shaped like the HRTF one |
 | `object_test/clip` | path | name in a `clips/` store, same upload |
-| `output_file` | path, created and truncated | file name only, inside a `render.output_dir` set in `config.yaml`; refused when that directory is not set |
+| `output_file` | path, created and truncated | **0.8.0: local only, for every role.** Later: a file name only, inside a `render.output_dir` set in `config.yaml`, refused when that directory is not set |
 | `Path` / `File` plugin parameters | absolute path or store handle | store handle only for a non-local client (`allow_absolute` is already per caller) |
 | `render/bridge_path(s)`, `render/input_pipe` | path | **unchanged: local only, for every role.** Native code and the engine's input are configuration, not control |
 
@@ -114,6 +114,15 @@ remote Studio show what the engine has, in place of a file dialog.
 
 Absolute paths stay accepted from a loopback client and from `config.yaml`,
 so existing configs keep working.
+
+**Which one a client sends.** The address does not tell a client whether a
+path of its own means anything to the engine: through a tunnel an engine on
+another machine is at `127.0.0.1`. The engine therefore writes a random
+token to a file of its own and advertises both in its capabilities
+(`locality: {path, token}`); a client that reads that token at that path
+shares the engine's file system and sends paths, any other uploads. This
+only spares an upload: what a sender may ask stays decided by the engine,
+from the transport.
 
 Part A is useful on its own: it shrinks the list of things only a local
 client can do, and a remote Studio through a tunnel no longer needs the
@@ -208,9 +217,11 @@ mode is to be checked when this step is written.
 - The target becomes `host:port` plus, for another machine, a stored
   pairing (fingerprint and token in Studio's prefs, owner-only file).
   A "Pair with an engine" dialog takes the pairing string.
-- File pickers stay local to Studio. For a remote engine the chosen file is
-  uploaded to the matching store and referenced by name; for a local
-  engine the path is sent, as today.
+- File pickers stay local to Studio. For an engine that does not share its
+  file system the chosen file is uploaded to the matching store and
+  referenced by name (`core/src/host/commands/engine_files.rs`: HRTF and
+  BRIR sets, correction filters, test clips); otherwise the path is sent,
+  as today. The scriptable backend's files keep their own editor and store.
 - Controls the current role cannot send are disabled with the reason,
   rather than failing with `not_allowed`.
 - All of it lives in the core (`osc/`, `host/`), per

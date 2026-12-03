@@ -202,6 +202,10 @@ pub struct Live {
     pub engine_files: HashMap<String, Vec<EngineFile>>,
     /// How the last upload into a store ended.
     pub file_upload: Option<FileUploadOutcome>,
+    /// Whether the engine proved it is on this file system (its `locality`
+    /// capability): a path chosen here then means the same file to it. `None`
+    /// until its capabilities arrive, or when it gives no proof.
+    pub engine_shares_files: Option<bool>,
     pub backend_file_content: Option<BackendFile>,
     pub backend_file_error: Option<BackendFileError>,
 }
@@ -610,6 +614,7 @@ impl Live {
             backend_files: HashMap::new(),
             engine_files: HashMap::new(),
             file_upload: None,
+            engine_shares_files: None,
             backend_file_content: None,
             backend_file_pending: None,
             backend_file_error: None,
@@ -996,6 +1001,10 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
                 return Change::None;
             };
             let changed = live.app.producer_capabilities.as_ref() != Some(&caps);
+            if changed {
+                live.engine_shares_files =
+                    crate::host::commands::engine_files::capabilities_share_files(&caps);
+            }
             live.app.producer_capabilities = Some(caps);
             snapshot_if(changed)
         }
