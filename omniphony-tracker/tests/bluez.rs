@@ -5,6 +5,7 @@
 mod bluez_sim;
 
 use std::io::{BufRead as _, BufReader};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -426,6 +427,83 @@ fn a_helper_whose_readers_left_drops_the_link_it_opened() {
     drop((lines, child.stderr.take()));
     wait(5 * SECOND, || child.try_wait().unwrap().is_some()).expect("helper exits");
     assert!(!sim.connected("hci0", 1), "{}", sim.log());
+}
+
+/// A pipe already full, whose reader reads nothing: its two ends.
+fn full_pipe() -> (OwnedFd, OwnedFd) {
+    let mut ends = [0; 2];
+    // SAFETY: `ends` holds the two descriptors `pipe2` writes, owned here.
+    let (read, write) = unsafe {
+        assert_eq!(libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC), 0);
+        (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1]))
+    };
+    let block = [b' '; 512];
+    // SAFETY: plain calls on a descriptor owned here.
+    unsafe {
+        libc::fcntl(write.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+        for size in [block.len(), 1] {
+            while libc::write(write.as_raw_fd(), block.as_ptr().cast(), size) > 0 {}
+        }
+        libc::fcntl(write.as_raw_fd(), libc::F_SETFL, 0);
+    }
+    (read, write)
+}
+
+#[test]
+fn a_paused_reader_does_not_keep_the_link_up() {
+    for stderr_too in [false, true] {
+        let sim = Sim::new(&["hci0"]);
+        sim.device("hci0", 1, |_| {});
+        let (_out, stdout) = full_pipe();
+        let (_err, stderr) = full_pipe();
+        let mut child = Command::new(BIN)
+            .args(["run", "--source", "nx", "--output", "stdio"])
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &sim.bus)
+            .stdin(Stdio::piped())
+            .stdout(stdout)
+            .stderr(if stderr_too {
+                stderr.into()
+            } else {
+                Stdio::null()
+            })
+            .spawn()
+            .unwrap();
+        wait(5 * SECOND, || sim.edit("hci0", 1, |d| d.streaming)).expect("streams");
+        std::thread::sleep(SECOND);
+        drop(child.stdin.take());
+        wait(5 * SECOND, || child.try_wait().unwrap().is_some()).expect("helper exits");
+        assert!(!sim.connected("hci0", 1), "{}", sim.log());
+    }
+}
+
+#[test]
+fn an_interrupted_diagnostic_whose_reader_paused_drops_the_link_it_opened() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let (_out, stdout) = full_pipe();
+    let (_err, stderr) = full_pipe();
+    let mut child = Command::new(BIN)
+        .arg("gatt")
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &sim.bus)
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    wait(5 * SECOND, || sim.connected("hci0", 1)).expect("connects");
+    std::thread::sleep(SECOND);
+    // SAFETY: a signal to our own child.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    wait(5 * SECOND, || child.try_wait().unwrap().is_some()).expect("exits");
+    assert!(!sim.connected("hci0", 1), "{}", sim.log());
+}
+
+#[test]
+fn a_silent_kick_control_does_not_blame_the_tracker() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let text = assert_ok(&sim, &["kick", "--no-rearm", "--secs", "1"]);
+    assert!(text.contains("neither requested"), "{text}");
+    assert!(!text.contains("stall"), "{text}");
 }
 
 // ── Where diagnostics look ──────────────────────────────────────────────────

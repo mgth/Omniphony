@@ -5,6 +5,7 @@
 //! protocol described in `README.md`. `--output osc` is for standalone use.
 
 mod cli;
+mod lines;
 #[cfg(feature = "nx")]
 mod nx;
 mod output;
@@ -32,7 +33,7 @@ fn main() -> ExitCode {
     let cli = cli::Cli::parse();
     cli::init_logging(cli.verbose);
 
-    match cli.command {
+    let code = match cli.command {
         cli::Command::Run(args) => run(args),
         #[cfg(feature = "nx")]
         other => match diagnostics(other) {
@@ -42,7 +43,9 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-    }
+    };
+    cli::drain_logs();
+    code
 }
 
 /// How long a requested shutdown may take before the process exits regardless
@@ -61,7 +64,13 @@ fn run(args: RunArgs) -> ExitCode {
             shutdown.watch_stdin_eof();
             // And it reads our stdout: a reader gone means nobody listens.
             shutdown.watch_stdout_closed();
-            Output::stdio(shutdown.clone())
+            match Output::stdio(shutdown.clone()) {
+                Ok(out) => out,
+                Err(e) => {
+                    error!("{e:#}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
         OutputKind::Osc => {
             let recenter = Arc::new(AtomicBool::new(false));
@@ -73,7 +82,7 @@ fn run(args: RunArgs) -> ExitCode {
                 smoothing: args.smoothing,
                 recenter_on_start: args.recenter_on_start,
             };
-            match Output::osc(&settings, recenter, shutdown.clone()) {
+            match Output::osc(&settings, recenter) {
                 Ok(out) => {
                     tracing::info!(
                         "press Enter to recenter (forward = current heading); Ctrl-C to stop"

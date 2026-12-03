@@ -286,6 +286,12 @@ async fn kick_on(p: &Peripheral, secs: u64, rearm: bool) -> Result<(), NxError> 
              the re-arm is not what fixes it."
         ))
         .await?;
+    } else if after == 0 && !rearm {
+        print(
+            "=> control: no frames in the second window; this run neither requested a stream \
+             nor re-armed one (`probe --rate 50` requests one).",
+        )
+        .await?;
     } else if after == 0 {
         print("=> full stall (0 Hz) — no GATT path revived it; short-press the device button.")
             .await?;

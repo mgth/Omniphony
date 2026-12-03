@@ -560,7 +560,6 @@ mod tests {
         let out = Output::osc(
             &settings,
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            Shutdown::new(),
         )
         .unwrap();
         (out, sink)
@@ -610,7 +609,6 @@ mod tests {
         let mut out = Output::osc(
             &settings,
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            Shutdown::new(),
         )
         .unwrap();
         let low = battery_warning(BatteryStatus::Ok(8));

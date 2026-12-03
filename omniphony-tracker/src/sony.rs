@@ -274,7 +274,7 @@ mod tests {
         let owner = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = owner.local_addr().unwrap().port();
         let shutdown = Shutdown::new();
-        let mut out = Output::stdio(shutdown.clone());
+        let mut out = Output::stdio(shutdown.clone()).unwrap();
         let err = run(port, &mut out, &shutdown).unwrap_err();
         assert!(err.to_string().contains(&port.to_string()), "{err}");
     }

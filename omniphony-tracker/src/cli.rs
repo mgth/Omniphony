@@ -1,7 +1,12 @@
 //! Command-line surface (clap) and logging setup.
 
+use std::io::Write as _;
+use std::sync::LazyLock;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
+
+use crate::lines::Lines;
 
 #[derive(Parser)]
 #[command(
@@ -277,11 +282,45 @@ pub fn init_logging(verbose: u8) {
         .with_env_filter(filter)
         .with_target(false)
         .with_ansi(false)
-        .with_writer(std::io::stderr)
+        .with_writer(|| LogWriter)
         // Reported on stderr too, with a panic when it is closed (the reader
         // left): the link would not be released.
         .log_internal_errors(false)
         .init();
+}
+
+/// Log lines kept while stderr's reader pauses, and how long the last ones
+/// may take to be written at the end.
+const LOG_LINES: usize = 64;
+const LOG_DRAIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The log's lines; `None` inside when their thread cannot be started.
+static LOG: LazyLock<Option<Lines>> = LazyLock::new(|| {
+    let write = |line: &[u8]| std::io::stderr().write_all(line);
+    Lines::spawn("log", LOG_LINES, write, |_| {}).ok()
+});
+
+/// Hands the log's lines (one per `write`) to their thread.
+struct LogWriter;
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        if let Some(log) = &*LOG {
+            log.push(line.to_vec(), true);
+        }
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Let the last log lines be written, before the process exits.
+pub fn drain_logs() {
+    if let Some(log) = &*LOG {
+        log.drain(LOG_DRAIN);
+    }
 }
 
 #[cfg(test)]

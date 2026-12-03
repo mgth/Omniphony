@@ -15,6 +15,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use tracing::{info, warn};
 
+use crate::lines::Lines;
 use crate::pose::{Orientation, nlerp};
 use crate::shutdown::Shutdown;
 
@@ -81,11 +82,10 @@ pub struct Output {
     sink: Sink,
     status: Status,
     emitted: Option<Status>,
-    shutdown: Shutdown,
 }
 
 enum Sink {
-    Stdio,
+    Stdio(Lines),
     Osc(Box<OscSink>),
 }
 
@@ -102,22 +102,17 @@ struct OscSink {
 }
 
 impl Output {
-    pub fn stdio(shutdown: Shutdown) -> Self {
-        Self {
-            sink: Sink::Stdio,
+    pub fn stdio(shutdown: Shutdown) -> Result<Self> {
+        Ok(Self {
+            sink: Sink::Stdio(stdout_lines(shutdown)?),
             status: Status::default(),
             emitted: None,
-            shutdown,
-        }
+        })
     }
 
     /// `recenter` is raised (by the caller's stdin reader) to set "forward =
     /// current heading".
-    pub fn osc(
-        settings: &OscSettings,
-        recenter: Arc<AtomicBool>,
-        shutdown: Shutdown,
-    ) -> Result<Self> {
+    pub fn osc(settings: &OscSettings, recenter: Arc<AtomicBool>) -> Result<Self> {
         validate_osc_address(&settings.address)?;
         let target = settings
             .target
@@ -149,7 +144,6 @@ impl Output {
             })),
             status: Status::default(),
             emitted: None,
-            shutdown,
         })
     }
 
@@ -166,7 +160,7 @@ impl Output {
         }
         let status = self.status.clone();
         match &mut self.sink {
-            Sink::Stdio => write_stdout(&status_line(&status), &self.shutdown),
+            Sink::Stdio(lines) => lines.push((status_line(&status) + "\n").into(), false),
             Sink::Osc(osc) => {
                 if status.state != State::Receiving {
                     osc.smoothed = None;
@@ -188,7 +182,7 @@ impl Output {
     /// One valid sample, `(x, y, z, w)` in the sensor frame.
     pub fn pose(&mut self, xyzw: [f32; 4]) {
         match &mut self.sink {
-            Sink::Stdio => write_stdout(&pose_line(xyzw), &self.shutdown),
+            Sink::Stdio(lines) => lines.push((pose_line(xyzw) + "\n").into(), true),
             Sink::Osc(osc) => osc.send(Orientation::from_xyzw(xyzw)),
         }
     }
@@ -205,17 +199,31 @@ fn min_interval(max_hz: f64) -> Result<Duration> {
         .with_context(|| format!("an OSC rate cap of {max_hz} Hz has no representable interval"))
 }
 
-fn write_stdout(line: &str, shutdown: &Shutdown) {
-    let mut out = std::io::stdout().lock();
-    let result = out
-        .write_all(line.as_bytes())
-        .and_then(|()| out.write_all(b"\n"))
-        .and_then(|()| out.flush());
-    if let Err(e) = result {
+/// Lines kept for an engine that pauses reading, and how long the last ones
+/// may take to be written at the end.
+const STDOUT_LINES: usize = 32;
+const STDOUT_DRAIN: Duration = Duration::from_millis(250);
+
+fn stdout_lines(shutdown: Shutdown) -> Result<Lines> {
+    let write = |line: &[u8]| {
+        let mut out = std::io::stdout().lock();
+        out.write_all(line)?;
+        out.flush()
+    };
+    Lines::spawn("stdout", STDOUT_LINES, write, move |e| {
         // The reader is gone (engine exited): nothing left to serve.
         if !shutdown.requested() {
             warn!("stdout closed ({e}) — shutting down");
             shutdown.request();
+        }
+    })
+    .context("starting the output thread")
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        if let Sink::Stdio(lines) = &self.sink {
+            lines.drain(STDOUT_DRAIN);
         }
     }
 }
@@ -377,8 +385,7 @@ mod tests {
             smoothing: 0.0,
             recenter_on_start: false,
         };
-        let mut out =
-            Output::osc(&settings, Arc::new(AtomicBool::new(false)), Shutdown::new()).unwrap();
+        let mut out = Output::osc(&settings, Arc::new(AtomicBool::new(false))).unwrap();
         out.pose([0.0, 0.0, 0.0, 1.0]);
         let mut buf = [0_u8; 256];
         let (len, _) = receiver.recv_from(&mut buf).unwrap();
