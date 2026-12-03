@@ -17,13 +17,13 @@ use btleplug::platform::Peripheral;
 use futures::{FutureExt, StreamExt};
 use uuid::Uuid;
 
-use super::device::{ConnectOptions, connect_raw, find_char, write_type_for};
+use super::device::{ConnectOptions, connect_raw, connect_subscribed, find_char, write_type_for};
 use super::{stream, uuids};
 use crate::nx::error::NxError;
 
 /// Connect (no start command) and print the full GATT table.
 pub async fn dump(opts: &ConnectOptions) -> Result<(), NxError> {
-    let p = connect_raw(opts).await?;
+    let p = connect_raw(opts).await?.peripheral;
     let name = p.properties().await?.and_then(|pr| pr.local_name);
     println!(
         "Connected: {} ({})\n",
@@ -81,7 +81,7 @@ pub enum ProbeAction {
 /// for `secs`. A [`ProbeAction::Sweep`] reuses a single connection + stream so
 /// it does not reconnect between rates (reconnect churn wedges the BLE link).
 pub async fn probe(opts: &ConnectOptions, action: ProbeAction, secs: u64) -> Result<(), NxError> {
-    let p = connect_raw(opts).await?;
+    let p = connect_subscribed(opts).await?.peripheral;
     let write_char = find_char(&p, uuids::CHAR_WRITE)
         .ok_or(NxError::MissingCharacteristic("a011 (write/start)"))?;
     let notify_char =
@@ -89,8 +89,7 @@ pub async fn probe(opts: &ConnectOptions, action: ProbeAction, secs: u64) -> Res
     let write_type = write_type_for(&write_char);
     let secs = secs.max(1);
 
-    // Subscribe once and reuse one notification stream across every step.
-    p.subscribe(&notify_char).await?;
+    // One subscription and one notification stream across every step.
     let s = stream::frames_on(&p, notify_char.uuid).await?;
     futures::pin_mut!(s);
 
@@ -180,14 +179,13 @@ async fn count_frames(p: &Peripheral, notify_uuid: Uuid, secs: u64) -> Result<u6
 /// whether a degraded stream recovers on its own — so a spontaneous recovery is
 /// not mistaken for the re-arm working (N=1 + post-hoc = Skinner's pigeon).
 pub async fn kick(opts: &ConnectOptions, secs: u64, rearm: bool) -> Result<(), NxError> {
-    let p = connect_raw(opts).await?;
+    let p = connect_subscribed(opts).await?.peripheral;
     let write_char = find_char(&p, uuids::CHAR_WRITE)
         .ok_or(NxError::MissingCharacteristic("a011 (write/start)"))?;
     let notify_char =
         find_char(&p, uuids::CHAR_NOTIFY).ok_or(NxError::MissingCharacteristic("a015 (notify)"))?;
     let secs = secs.max(1);
 
-    p.subscribe(&notify_char).await?;
     let before = count_frames(&p, notify_char.uuid, secs).await?;
     println!(
         "baseline:      {before:>4} frames / {secs}s  ({:.1} Hz)",

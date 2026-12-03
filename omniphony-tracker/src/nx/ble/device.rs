@@ -332,14 +332,43 @@ async fn scan_adapter(
     Ok(out)
 }
 
+/// A diagnostic's connection to the tracker.
+pub struct Connection {
+    pub peripheral: Peripheral,
+    /// The link was brought up here, not found up (another process, such as
+    /// the engine's helper, may be using that one).
+    opened: bool,
+}
+
+impl Connection {
+    /// Drop the link if this connection brought it up.
+    pub async fn close(&self) {
+        if self.opened
+            && let Err(e) = self.peripheral.disconnect().await
+        {
+            debug!(%e, "disconnect failed");
+        }
+    }
+}
+
 /// Locate the tracker, on whichever adapter reaches it, and bring up a
 /// connection with services discovered, WITHOUT subscribing or writing any
 /// command. Opens its own D-Bus session: for one-shot diagnostics, not loops.
-pub async fn connect_raw(opts: &ConnectOptions) -> Result<Peripheral, NxError> {
+pub async fn connect_raw(opts: &ConnectOptions) -> Result<Connection, NxError> {
+    connect_any(opts, false).await
+}
+
+/// As [`connect_raw`], also subscribed to `a015`: an adapter refused the
+/// subscription is passed over like one that cannot connect.
+pub async fn connect_subscribed(opts: &ConnectOptions) -> Result<Connection, NxError> {
+    connect_any(opts, true).await
+}
+
+async fn connect_any(opts: &ConnectOptions, subscribe: bool) -> Result<Connection, NxError> {
     let mut error: Option<NxError> = None;
     for (key, adapter) in all_adapters().await? {
-        match connect_raw_on(&adapter, opts).await {
-            Ok(p) => return Ok(p),
+        match connect_on(&adapter, opts, subscribe).await {
+            Ok(connection) => return Ok(connection),
             Err(e) => {
                 info!(adapter = %key, "no connection through this adapter: {e}");
                 // A failure to reach the device says more than its absence
@@ -354,28 +383,50 @@ pub async fn connect_raw(opts: &ConnectOptions) -> Result<Peripheral, NxError> {
     Err(error.unwrap_or(NxError::NoAdapter))
 }
 
-/// As [`connect_raw`], but reusing a caller-owned [`Adapter`] so a reconnect
-/// loop opens exactly one D-Bus session for its whole lifetime. Single-shot:
-/// one `connect()` attempt (loops that wait for a sleeping tracker should use
-/// [`connect_waiting_on`]).
-pub async fn connect_raw_on(
+/// One attempt through `adapter`: a single `connect()` (loops that wait for a
+/// sleeping tracker use [`wait_for_connection`]). A link it brought up is
+/// dropped if a later step fails, so that another adapter can find the device.
+async fn connect_on(
     adapter: &Adapter,
     opts: &ConnectOptions,
-) -> Result<Peripheral, NxError> {
+    subscribe: bool,
+) -> Result<Connection, NxError> {
     let target = scan_for_match(adapter, opts, &[]).await?;
     let name = target.properties().await?.and_then(|p| p.local_name);
     let address = device_address(&target);
-    // The device may already be connected (e.g. a previous run that was killed
-    // before it could disconnect, or a wake-from-sleep). Re-issuing connect in
-    // that state yields a BlueZ "In Progress" error, so only connect if needed.
-    if target.is_connected().await.unwrap_or(false) {
-        info!(?name, %address, "tracker already connected — reusing link");
-    } else {
-        info!(?name, %address, "connecting to tracker");
-        target.connect().await?;
+    // The device may already be connected (the engine's helper streaming from
+    // it, a previous run that was killed before it could disconnect, or a
+    // wake-from-sleep). Re-issuing connect in that state yields a BlueZ "In
+    // Progress" error, so only connect if needed.
+    let opened = !target.is_connected().await.unwrap_or(false);
+    let connection = Connection {
+        peripheral: target,
+        opened,
+    };
+    let target = &connection.peripheral;
+    let result = async {
+        if opened {
+            info!(?name, %address, "connecting to tracker");
+            target.connect().await?;
+        } else {
+            info!(?name, %address, "tracker already connected — reusing link");
+        }
+        target.discover_services().await?;
+        if subscribe {
+            let notify = find_char(target, uuids::CHAR_NOTIFY)
+                .ok_or(NxError::MissingCharacteristic("a015 (notify)"))?;
+            target.subscribe(&notify).await?;
+        }
+        Ok(())
     }
-    target.discover_services().await?;
-    Ok(target)
+    .await;
+    match result {
+        Ok(()) => Ok(connection),
+        Err(e) => {
+            connection.close().await;
+            Err(e)
+        }
+    }
 }
 
 /// Scan until the tracker matching `opts` is seen (or the scan window elapses),
@@ -398,6 +449,7 @@ pub async fn scan_for_match(
     opts: &ConnectOptions,
     tried: &[PeripheralId],
 ) -> Result<Peripheral, NxError> {
+    let tried = if opts.address.is_some() { &[] } else { tried };
     // WinRT and CoreBluetooth keep every device ever seen: start each window
     // without the previous ones' (nothing is connected while scanning).
     if cfg!(any(windows, target_os = "macos"))

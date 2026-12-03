@@ -47,9 +47,10 @@ fn parse_pose(rest: &str) -> Option<HeadPose> {
         return None;
     }
     // A zero quaternion carries no orientation: drop it rather than let it
-    // snap the head to identity.
+    // snap the head to identity. One whose squared norm overflows would do the
+    // same when normalized.
     let norm2: f32 = values.iter().map(|v| v * v).sum();
-    if norm2 < 1e-6 {
+    if !norm2.is_finite() || norm2 < 1e-6 {
         return None;
     }
     HeadTrackingFormat::Quat.parse(&values)
@@ -110,6 +111,7 @@ mod tests {
             "P 0 0 0 NaN",
             "P 0 0 0 inf",
             "P 0 0 0 0",
+            "P 0 1e30 0 0",
             "p 0 0 0 1",
             "P0 0 0 1",
         ] {
