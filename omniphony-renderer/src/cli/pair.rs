@@ -1,0 +1,74 @@
+//! `orender pair`: let a client on another machine control the running
+//! engine, list the clients that may, or forget one
+//! (`docs/remote-control.md`, part B).
+//!
+//! The command asks the engine over the loopback control port, which only a
+//! program on this machine reaches: being able to run it is the proof of
+//! being at the engine. The code it prints is typed into (or scanned by) the
+//! new client, once, within its lifetime.
+
+use anyhow::{Result, anyhow};
+use orender_engine::pairing_client::{PairingRequest, ask, pairing_link};
+use renderer::config_fields;
+
+use super::command::{Cli, PairArgs};
+
+pub fn cmd_pair(args: &PairArgs, cli: &Cli) -> Result<()> {
+    let port = args.port.unwrap_or_else(|| {
+        cli.config
+            .clone()
+            .or_else(renderer::config::default_config_path)
+            .as_deref()
+            .map(renderer::config::Config::load_or_default)
+            .and_then(|config| config.render)
+            .and_then(|render| config_fields::osc_rx_port::get(&render))
+            .unwrap_or(config_fields::osc_rx_port::DEFAULT)
+    });
+    let request = if args.list {
+        PairingRequest::List
+    } else if let Some(name) = &args.revoke {
+        PairingRequest::Revoke { name: name.clone() }
+    } else {
+        PairingRequest::Begin {
+            name: args.name.clone().unwrap_or_default(),
+            role: args.role.clone(),
+        }
+    };
+    let answer = ask(port, &request).map_err(|reason| anyhow!(reason))?;
+
+    match request {
+        PairingRequest::Begin { name, role } => {
+            println!("pairing '{name}' as {role}");
+            if let Some(code) = &answer.code {
+                println!("code: {code}");
+            }
+            if let Some(seconds) = answer.expires_seconds {
+                println!("valid for: {} min, once", seconds / 60);
+            }
+            if let Some(port) = answer.port {
+                println!("port: {port}");
+            }
+            if let Some(fingerprint) = &answer.fingerprint {
+                println!("certificate SHA-256: {fingerprint}");
+            }
+            if let Some(link) = args
+                .host
+                .as_deref()
+                .and_then(|host| pairing_link(host, &answer))
+            {
+                println!("link: {link}");
+            }
+        }
+        PairingRequest::Revoke { name } => println!("revoked: {name}"),
+        PairingRequest::List => {}
+    }
+    if args.list || args.revoke.is_some() {
+        if answer.clients.is_empty() {
+            println!("no paired client");
+        }
+        for (name, role) in &answer.clients {
+            println!("client: {name} ({role})");
+        }
+    }
+    Ok(())
+}

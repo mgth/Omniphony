@@ -676,6 +676,7 @@ fn heard_us_publishes_the_listener_and_marks_each_block() {
             port_in: 0,
             metering: true,
             bind: std::net::Ipv4Addr::LOCALHOST,
+            remote_control: None,
         })
         .unwrap();
 
@@ -764,6 +765,7 @@ fn a_host_output_stage_rides_the_meter_bundle() {
             port_in: 0,
             metering: true,
             bind: std::net::Ipv4Addr::LOCALHOST,
+            remote_control: None,
         })
         .unwrap();
     let output_stage = [
@@ -818,6 +820,7 @@ fn diag_channels_are_not_built_without_a_client() {
             port_in: 0,
             metering: true,
             bind: std::net::Ipv4Addr::LOCALHOST,
+            remote_control: None,
         })
         .unwrap();
     engine.publish_diag(|| panic!("no diag client, no bundle"));
@@ -840,6 +843,7 @@ fn an_object_stream_is_rendered_counted_and_broadcast() {
             port_in: 0,
             metering: false,
             bind: std::net::Ipv4Addr::LOCALHOST,
+            remote_control: None,
         })
         .unwrap();
 

@@ -260,6 +260,24 @@ render_field! {
 }
 
 render_field! {
+    /// Port of the authenticated control listener for clients on other
+    /// machines (`render.remote_control_port`, `docs/remote-control.md`):
+    /// TLS, paired clients only. 0, the default, is no listener. A startup
+    /// setting, read from the config file and never written by a control.
+    pub remote_control_port: u16 = 0,
+    field = remote_control_port,
+    eq = u16::eq
+}
+
+render_field_str! {
+    /// Address the authenticated control listener binds
+    /// (`render.remote_control_bind`): every interface by default, since it
+    /// is for other machines and gives nothing before authentication.
+    pub remote_control_bind = "0.0.0.0",
+    field = remote_control_bind
+}
+
+render_field! {
     /// OSC registration listener port (`render.osc_rx_port`).
     pub osc_rx_port: u16 = 9000,
     field = osc_rx_port,

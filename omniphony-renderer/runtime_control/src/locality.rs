@@ -22,14 +22,18 @@ pub fn probe() -> Option<&'static (String, String)> {
     static PROBE: OnceLock<Option<(String, String)>> = OnceLock::new();
     PROBE
         .get_or_init(|| {
-            let path: PathBuf =
-                std::env::temp_dir().join(format!("omniphony-engine-{}.locality", std::process::id()));
+            let path: PathBuf = std::env::temp_dir()
+                .join(format!("omniphony-engine-{}.locality", std::process::id()));
             // Not a secret, only unlikely to be met by chance: the standard
             // library's per-process random keys.
             let token = format!(
                 "{:016x}{:016x}",
-                std::collections::hash_map::RandomState::new().build_hasher().finish(),
-                std::collections::hash_map::RandomState::new().build_hasher().finish()
+                std::collections::hash_map::RandomState::new()
+                    .build_hasher()
+                    .finish(),
+                std::collections::hash_map::RandomState::new()
+                    .build_hasher()
+                    .finish()
             );
             std::fs::write(&path, &token).ok()?;
             Some((path.to_string_lossy().into_owned(), token))

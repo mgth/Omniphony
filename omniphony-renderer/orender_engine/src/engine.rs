@@ -54,6 +54,9 @@ pub struct OscOptions {
     /// config opens it (`render.osc_bind`, see
     /// [`crate::osc_settings::parse_osc_bind`]).
     pub bind: std::net::Ipv4Addr,
+    /// Where the authenticated listener for clients on other machines
+    /// binds (`render.remote_control_port`); `None`, there is none.
+    pub remote_control: Option<std::net::SocketAddrV4>,
 }
 
 /// One block of rendered, interleaved multichannel `f32` PCM.
@@ -440,6 +443,7 @@ impl Engine {
             sender.attach_host_handler(host);
         }
         sender.set_rx_bind(opts.bind);
+        sender.set_remote_control(opts.remote_control);
         sender.start_listener(opts.port_in, true)?;
         // Meter cadence reads the RendererControl atomic each poll (source of
         // truth, OSC-adjustable, persisted).

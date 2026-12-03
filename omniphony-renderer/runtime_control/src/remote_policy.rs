@@ -117,6 +117,17 @@ pub const NEVER_REMOTE_ADDRESSES: &[&str] = &[
     c::CONTROL_RENDER_INPUT_PIPE,
 ];
 
+/// What a viewer sends: its own subscriptions to telemetry, which change
+/// nothing for anyone else.
+pub const VIEWER_ADDRESSES: &[&str] = &[
+    c::CONTROL_STATE_REFRESH,
+    c::CONTROL_METERING,
+    c::CONTROL_DIAG_ENABLED,
+    c::CONTROL_DEBUG_SPEAKER_GAINTABLE_SUBSCRIBE,
+    c::CONTROL_DEBUG_SPEAKER_GAINTABLE_UNSUBSCRIBE,
+    c::CONTROL_DEBUG_SPEAKER_GAINTABLE_NACK,
+];
+
 /// Why a control from a client of this `role` is refused, or `None` when it
 /// may run. `host` is the engine host's control handler: its own addresses
 /// are asked of it ([`HostControlHandler::remote_refusal`]).
@@ -129,9 +140,9 @@ pub fn refusal(
     let addr = msg.addr.as_str();
     match role {
         Role::Local => None,
-        Role::Viewer => Some(format!(
-            "{addr}: refused, this client is paired as a viewer and sends no control"
-        )),
+        Role::Viewer => (!VIEWER_ADDRESSES.contains(&addr)).then(|| {
+            format!("{addr}: refused, this client is paired as a viewer and changes nothing")
+        }),
         Role::Operator => {
             if LOCAL_ONLY_ADDRESSES.contains(&addr) {
                 return Some(refused(addr));
@@ -355,7 +366,17 @@ mod tests {
     }
 
     #[test]
-    fn a_viewer_sends_no_control() {
+    fn a_viewer_only_subscribes() {
+        for addr in VIEWER_ADDRESSES {
+            assert!(
+                refusal_for(Role::Viewer, addr, vec![OscType::Int(1)]).is_none(),
+                "{addr}"
+            );
+            assert!(
+                !LOCAL_ONLY_ADDRESSES.contains(addr) && c::is_known_control(addr),
+                "{addr}"
+            );
+        }
         for addr in LOCAL_ONLY_ADDRESSES {
             assert!(
                 refusal_for(Role::Viewer, addr, Vec::new()).is_some(),

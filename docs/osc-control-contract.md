@@ -877,6 +877,22 @@ unknown address; a client then falls back to
 `/omniphony/control/binaural/hrtf_upload/*` for a SOFA file, and has no
 upload for a filter or a clip.
 
+The same revision adds the authenticated listener's session addresses
+(`docs/remote-control.md`). On that listener (TLS, `render.remote_control_port`)
+the first packet of a connection is `/omniphony/auth [token s]`, or
+`/omniphony/pair [code s]` from a client not paired yet. The engine answers
+`/omniphony/pair/token [token s]` (after a pairing only), then
+`/omniphony/auth/ok [role s, name s]`; or `/omniphony/auth/refused [reason s]`
+(`not_recognised`, or `locked_out` after too many failed attempts from that
+address) and closes. After `auth/ok` the connection is a stream client like any
+other, held to its role (`viewer`, `operator` or `admin`). A client on the
+engine's own machine manages the pairings on the loopback transports:
+`/omniphony/pair/begin [name s, role s]`, `/omniphony/pair/list` and
+`/omniphony/pair/revoke [name s]`, each answered to its sender alone on
+`/omniphony/pair/reply [json s]` (`{ok, error?, code?, expiresSeconds?,
+fingerprint?, port?, clients?: [{name, role}]}`). From any other client they
+are answered `{ok: false}`.
+
 ## Address index
 
 Every address the contract catalogues, generated from `ALL_CONTROL`,
@@ -1120,8 +1136,11 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 
 </details>
 
-<details><summary>Session and streams (15)</summary>
+<details><summary>Session and streams (24)</summary>
 
+- `/omniphony/auth`
+- `/omniphony/auth/ok`
+- `/omniphony/auth/refused`
 - `/omniphony/bed/config`
 - `/omniphony/heartbeat`
 - `/omniphony/heartbeat/ack`
@@ -1129,6 +1148,12 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/log`
 - `/omniphony/meter/drc_gain`
 - `/omniphony/meter/master`
+- `/omniphony/pair`
+- `/omniphony/pair/begin`
+- `/omniphony/pair/list`
+- `/omniphony/pair/reply`
+- `/omniphony/pair/revoke`
+- `/omniphony/pair/token`
 - `/omniphony/playout/block`
 - `/omniphony/playout/heard`
 - `/omniphony/register`

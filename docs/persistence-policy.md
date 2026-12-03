@@ -51,6 +51,15 @@ stand:
   a profile operation) does not switch OSC off behind the user's back. It
   writes down what the engine already does, and never amends a file that
   exists.
+- **The authenticated listener's own files** (`docs/remote-control.md`):
+  `remote-identity.pem`, made once when the listener first starts, and
+  `remote-clients.json`, written by a pairing and by a revocation. They hold
+  credentials (the engine's key, hashes of the clients' tokens), not render
+  state: a pairing that waited for Save would leave a client with a token the
+  engine forgets at the next restart. Neither is `config.yaml`, and Save
+  never writes them. The listener itself (`render.remote_control_port`,
+  `render.remote_control_bind`) is set by hand in `config.yaml`: no control
+  writes those two keys.
 - **Transient state that is published but never saved** is still broadcast to
   every client (a mute shows on every Studio), it just never dirties the
   config.

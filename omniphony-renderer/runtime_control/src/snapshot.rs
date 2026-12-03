@@ -545,8 +545,8 @@ fn build_renderer_capabilities_json(has_audio: bool, has_input: bool) -> String 
     }
     // What a client compares with its own file system, to know whether a
     // path it holds means anything here (`crate::locality`).
-    let locality = crate::locality::probe()
-        .map(|(path, token)| json!({ "path": path, "token": token }));
+    let locality =
+        crate::locality::probe().map(|(path, token)| json!({ "path": path, "token": token }));
     json!({
         "producer": "renderer",
         "locality": locality,

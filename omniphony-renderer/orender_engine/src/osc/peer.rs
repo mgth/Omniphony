@@ -68,14 +68,15 @@ impl Peer {
 
     /// Who the client is to `runtime_control::remote_policy`: what gates
     /// its controls, and absolute paths in the backend-file controls. A
-    /// datagram from this machine and a stream client (the listener binds
-    /// loopback only) are local; a datagram from another machine has no
-    /// identity, and is an operator.
+    /// datagram from this machine and a client of the loopback stream
+    /// listener are local; a datagram from another machine has no identity,
+    /// and is an operator; a client of the authenticated listener is what it
+    /// was paired as.
     pub(crate) fn role(&self) -> Role {
         match self {
             Self::Udp(addr) if addr.ip().is_loopback() => Role::Local,
             Self::Udp(_) => Role::Operator,
-            Self::Tcp(_) => Role::Local,
+            Self::Tcp(peer) => peer.role,
         }
     }
 
@@ -161,6 +162,9 @@ pub(crate) struct StreamPeer {
     /// A handle on the connection, to shut it down from any thread (which
     /// also wakes the reader blocked on it).
     stream: TcpStream,
+    /// Who the client is: local on the loopback listener, the role it was
+    /// paired with on the authenticated one.
+    role: Role,
     queue: Mutex<Outbox>,
     ready: Condvar,
 }
@@ -178,10 +182,16 @@ impl StreamPeer {
     /// Wrap an accepted connection. `stream` is a clone kept for shutdown;
     /// the reader and the writer own their own.
     pub(crate) fn new(stream: TcpStream, addr: SocketAddr) -> Arc<Self> {
+        Self::with_role(stream, addr, Role::Local)
+    }
+
+    /// [`Self::new`] for a client of the authenticated listener, as `role`.
+    pub(crate) fn with_role(stream: TcpStream, addr: SocketAddr, role: Role) -> Arc<Self> {
         Arc::new(Self {
             id: NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed),
             addr,
             stream,
+            role,
             queue: Mutex::new(Outbox::default()),
             ready: Condvar::new(),
         })
@@ -237,7 +247,7 @@ impl StreamPeer {
 
     /// The writer thread's loop: write queued frames in order until the
     /// connection closes or a write fails.
-    pub(crate) fn run_writer(&self, mut out: TcpStream) {
+    pub(crate) fn run_writer(&self, mut out: impl Write) {
         loop {
             let (frame, dropped) = {
                 let mut queue = self.queue.lock().unwrap();

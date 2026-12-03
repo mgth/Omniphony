@@ -136,10 +136,8 @@ the same framing inside TLS 1.3, for other machines:
 
 ```yaml
 render:
-  remote_control:
-    enabled: false        # default
-    bind: 0.0.0.0
-    port: 9001
+  remote_control_port: 9001     # 0, the default: no listener
+  remote_control_bind: 0.0.0.0  # default
 ```
 
 Both are startup settings read from `config.yaml` only, like `osc_bind`:
@@ -147,7 +145,8 @@ no OSC control and no Studio widget writes them
 (`docs/persistence-policy.md`).
 
 **Engine identity.** On first enable the engine generates a key pair and a
-self-signed certificate, kept in the config directory, owner-only. There is
+self-signed certificate, kept in the config directory
+(`remote-identity.pem`, owner-only). There is
 no certificate authority: clients pin the certificate's SHA-256 fingerprint
 at pairing and refuse any other afterwards.
 
@@ -155,9 +154,13 @@ at pairing and refuse any other afterwards.
 trust already exists:
 
 ```
-$ orender pair --name "living-room laptop" --role admin
-Pairing code (valid 10 min, one use):
-  omniphony://192.168.1.20:9001/?fp=3f9a…c2&code=7Q4K-M2PX-9TRD
+$ orender pair --name "living-room laptop" --role admin --host 192.168.1.20
+pairing 'living-room laptop' as admin
+code: 7Q4K-M2PX-9TRD
+valid for: 10 min, once
+port: 9001
+certificate SHA-256: 3f9a…c2
+link: omniphony://192.168.1.20:9001/?fp=3f9a…c2&code=7Q4K-M2PX-9TRD
 ```
 
 `orender pair` talks to the running engine over loopback. On a headless
@@ -165,12 +168,14 @@ machine it is run over SSH, once per client; a local Studio can offer the
 same thing and show the string as a QR code for a phone. The client
 connects, checks the fingerprint, presents the code and receives a
 long-term 256-bit token. The engine stores only a hash of it, with the
-client's name and role, in `remote-clients.yaml` (owner-only, written by
+client's name and role, in `remote-clients.json` (owner-only, written by
 pairing and revocation, never by Save: it holds credentials, not render
 state, and is listed as such in the persistence policy's exceptions).
 
-`orender pair --list` and `orender pair --revoke <name>` manage clients.
-Failed codes and failed tokens are rate limited per source address.
+`orender pair --list` and `orender pair --revoke <name>` manage clients;
+revoking one also ends the connections it has open. Failed codes and failed
+tokens are rate limited per source address (five in a minute, then that
+address waits).
 
 **Session.** Each connection starts with one message,
 `/omniphony/auth token`, answered by the client's role or by a close.
@@ -263,7 +268,7 @@ Each is one PR and leaves the engine shippable.
    this point, so nothing new is exposed.
 4. **Studio uploads instead of sending paths** when its target is not
    loopback. Usable at once through a tunnel.
-5. **The TLS listener, pairing and `remote-clients.yaml`**, with
+5. **The TLS listener, pairing and `remote-clients.json`**, with
    `orender pair`. Roles enforced through step 2's policy.
 6. **Studio pairing dialog and role-aware UI.**
 7. **Restart through the service manager.**
@@ -285,7 +290,7 @@ engine fully usable. Steps 5 and 6 remove the need for the tunnel.
   can list engines, with pairing still required? It reveals the engine's
   presence, nothing more.
 - **Windows service account.** The virtual account must own the key, the
-  certificate and `remote-clients.yaml`; the installer already grants it
+  certificate and `remote-clients.json`; the installer already grants it
   the config directory. To check with the installer's tests.
 - **Token lifetime.** Tokens do not expire in this draft; revocation is
   manual. An optional expiry per client is cheap to add.

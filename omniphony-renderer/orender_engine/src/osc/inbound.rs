@@ -10,8 +10,9 @@
 //! connection are handled in the order they were sent, which is what makes
 //! `/omniphony/sync` a barrier.
 
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
@@ -20,7 +21,12 @@ use std::time::Duration;
 use super::RX_DATAGRAM_MAX;
 use super::client_registry::OscClientRegistry;
 use super::peer::{Peer, StreamPeer};
+use super::remote_auth::{self, RemoteAuth};
+use super::tls;
+use rosc::{OscMessage, OscPacket, OscType};
+use runtime_control::osc_contract;
 use runtime_control::osc_contract::stream::{MAX_PACKET as STREAM_PACKET_MAX, read_frame};
+use runtime_control::remote_policy::Role;
 
 /// Packets waiting for the listener thread. Datagrams beyond it are dropped,
 /// as the kernel would drop them; a stream reader waits instead, which slows
@@ -41,6 +47,7 @@ pub(crate) struct Inbound {
 pub(crate) struct Feeds {
     udp: Option<JoinHandle<()>>,
     tcp: Option<JoinHandle<()>>,
+    remote: Option<JoinHandle<()>>,
     /// The datagram socket, held here as well as by its receiver, so it is
     /// released after the stream listener whichever thread ends first.
     udp_socket: Arc<UdpSocket>,
@@ -55,6 +62,9 @@ impl Feeds {
         if let Some(handle) = self.tcp.take() {
             let _ = handle.join();
         }
+        if let Some(handle) = self.remote.take() {
+            let _ = handle.join();
+        }
         if let Some(handle) = self.udp.take() {
             let _ = handle.join();
         }
@@ -67,6 +77,7 @@ impl Feeds {
 pub(crate) fn spawn_feeds(
     udp: Arc<UdpSocket>,
     tcp: Option<TcpListener>,
+    remote: Option<RemoteListener>,
     clients: Arc<OscClientRegistry>,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<(Feeds, Receiver<Inbound>)> {
@@ -78,6 +89,17 @@ pub(crate) fn spawn_feeds(
         std::thread::Builder::new()
             .name("osc-udp-rx".into())
             .spawn(move || receive_datagrams(&udp, tx, stop))?
+    };
+    let remote = match remote {
+        Some(remote) => {
+            let (tx, clients, stop) = (tx.clone(), Arc::clone(&clients), Arc::clone(&stop));
+            Some(
+                std::thread::Builder::new()
+                    .name("osc-tls-accept".into())
+                    .spawn(move || accept_remote(remote, tx, clients, stop))?,
+            )
+        }
+        None => None,
     };
     let tcp = match tcp {
         Some(listener) => Some(
@@ -91,6 +113,7 @@ pub(crate) fn spawn_feeds(
         Feeds {
             udp: Some(udp),
             tcp,
+            remote,
             udp_socket,
         },
         rx,
@@ -200,7 +223,7 @@ fn start_stream(
 }
 
 fn read_stream(
-    mut stream: TcpStream,
+    mut stream: impl Read,
     peer: Arc<StreamPeer>,
     tx: SyncSender<Inbound>,
     clients: Arc<OscClientRegistry>,
@@ -228,4 +251,274 @@ fn read_stream(
     peer.close();
     clients.remove(&Peer::Tcp(Arc::clone(&peer)));
     log::info!("OSC stream client disconnected: tcp#{}", peer.id());
+}
+
+// ── The authenticated listener (docs/remote-control.md, part B) ───────────
+
+/// A connection has this long for each step of its TLS handshake, then to
+/// say who it is.
+const AUTH_PATIENCE: Duration = Duration::from_secs(10);
+/// The first packet of a connection: an address and a token or a code.
+const AUTH_PACKET_MAX: usize = 1024;
+/// Connections that have not said who they are yet. More are refused: an
+/// unknown machine must not hold threads.
+const MAX_UNAUTHENTICATED: usize = 16;
+
+/// What a client on the engine's machine needs to pair another one: the
+/// clients' registry, and what the new client must be told out of band.
+#[derive(Clone)]
+pub(crate) struct PairingDesk {
+    pub(crate) auth: Arc<RemoteAuth>,
+    /// SHA-256 of the engine's certificate, which the new client pins.
+    pub(crate) fingerprint: String,
+    pub(crate) port: u16,
+    /// The connections admitted so far, by client name: revoking a client
+    /// ends the ones it has open.
+    sessions: Sessions,
+}
+
+type Sessions = Arc<std::sync::Mutex<Vec<(String, Weak<StreamPeer>)>>>;
+
+impl PairingDesk {
+    /// Forget `name`, and end its connections. `Ok(false)`: no such client.
+    pub(crate) fn revoke(&self, name: &str) -> Result<bool, String> {
+        let name = name.trim();
+        let known = self.auth.revoke(name)?;
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|(owner, peer)| match peer.upgrade() {
+            Some(peer) if owner == name => {
+                peer.close();
+                false
+            }
+            Some(_) => true,
+            None => false,
+        });
+        Ok(known)
+    }
+}
+
+/// The authenticated listener, bound and ready to accept.
+pub(crate) struct RemoteListener {
+    listener: TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+    desk: PairingDesk,
+}
+
+impl RemoteListener {
+    /// Bind `addr` with the engine's identity, made in `config_dir` the first
+    /// time. An engine that cannot (no config directory, port taken) runs
+    /// without the listener, and says why.
+    pub(crate) fn open(addr: SocketAddrV4, config_dir: Option<&std::path::Path>) -> Option<Self> {
+        let opened = (|| {
+            let dir = config_dir.ok_or("the engine has no config directory")?;
+            let identity = remote_auth::load_or_create_identity(dir)?;
+            let tls = tls::server_config(&identity)?;
+            let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
+            let port = listener.local_addr().map_or(addr.port(), |a| a.port());
+            Ok::<_, String>(Self {
+                listener,
+                tls,
+                desk: PairingDesk {
+                    auth: Arc::new(RemoteAuth::open(dir)),
+                    fingerprint: identity.fingerprint,
+                    port,
+                    sessions: Sessions::default(),
+                },
+            })
+        })();
+        match opened {
+            Ok(remote) => {
+                log::info!(
+                    "remote control: authenticated listener on {}:{} (TLS, paired clients                      only; certificate SHA-256 {})",
+                    addr.ip(),
+                    remote.desk.port,
+                    remote.desk.fingerprint
+                );
+                Some(remote)
+            }
+            Err(error) => {
+                log::error!("remote control: no authenticated listener: {error}");
+                None
+            }
+        }
+    }
+
+    pub(crate) fn desk(&self) -> PairingDesk {
+        self.desk.clone()
+    }
+}
+
+fn accept_remote(
+    remote: RemoteListener,
+    tx: SyncSender<Inbound>,
+    clients: Arc<OscClientRegistry>,
+    stop: Arc<AtomicBool>,
+) {
+    if let Err(e) = remote.listener.set_nonblocking(true) {
+        log::warn!("remote control: listener unusable ({e})");
+        return;
+    }
+    let pending = Arc::new(AtomicUsize::new(0));
+    let open = Arc::clone(&remote.desk.sessions);
+    while !stop.load(Ordering::Relaxed) {
+        match remote.listener.accept() {
+            Ok((stream, addr)) => {
+                if pending.fetch_add(1, Ordering::SeqCst) >= MAX_UNAUTHENTICATED {
+                    pending.fetch_sub(1, Ordering::SeqCst);
+                    log::debug!(
+                        "remote control: {addr} refused, too many unauthenticated connections"
+                    );
+                    continue;
+                }
+                let (tls, auth) = (Arc::clone(&remote.tls), Arc::clone(&remote.desk.auth));
+                let (tx, clients) = (tx.clone(), Arc::clone(&clients));
+                let (pending_in, open) = (Arc::clone(&pending), Arc::clone(&open));
+                let spawned =
+                    std::thread::Builder::new()
+                        .name("osc-tls-rx".into())
+                        .spawn(move || {
+                            let admitted = admit(&stream, addr, &tls, &auth);
+                            pending_in.fetch_sub(1, Ordering::SeqCst);
+                            match admitted {
+                                Ok((reader, writer, role, name)) => serve_remote(
+                                    stream, addr, reader, writer, role, &name, tx, clients, &open,
+                                ),
+                                Err(reason) => {
+                                    log::info!("remote control: {addr} not admitted: {reason}");
+                                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                                }
+                            }
+                        });
+                if let Err(e) = spawned {
+                    pending.fetch_sub(1, Ordering::SeqCst);
+                    log::warn!("remote control: could not start a connection thread: {e}");
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(POLL),
+            Err(e) => {
+                log::debug!("remote control: accept error: {e}");
+                std::thread::sleep(POLL);
+            }
+        }
+    }
+    for (_, peer) in open.lock().unwrap().drain(..) {
+        if let Some(peer) = peer.upgrade() {
+            peer.close();
+        }
+    }
+}
+
+fn write_packet(out: &mut impl Write, addr: &str, args: Vec<OscType>) -> std::io::Result<()> {
+    let packet = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+        addr: addr.to_string(),
+        args,
+    }))
+    .map_err(std::io::Error::other)?;
+    out.write_all(&osc_contract::stream::frame(&packet)?)
+}
+
+/// The TLS handshake, then the one packet that says who the client is: its
+/// token, or a pairing code it exchanges for one. Everything here runs under
+/// [`AUTH_PATIENCE`]; a client that is not let in is told so in a word.
+fn admit(
+    stream: &TcpStream,
+    addr: SocketAddr,
+    tls: &Arc<rustls::ServerConfig>,
+    auth: &RemoteAuth,
+) -> Result<(tls::TlsReader, tls::TlsWriter, Role, String), String> {
+    stream.set_nonblocking(false).map_err(|e| e.to_string())?;
+    stream.set_nodelay(true).map_err(|e| e.to_string())?;
+    let (mut reader, mut writer) =
+        tls::accept(tls, stream, AUTH_PATIENCE).map_err(|e| format!("TLS handshake: {e}"))?;
+    let first = read_frame(&mut reader, AUTH_PACKET_MAX)
+        .map_err(|e| format!("first packet: {e}"))?
+        .ok_or("closed before saying who it is")?;
+    let message = match rosc::decoder::decode_udp(&first) {
+        Ok((_, OscPacket::Message(message))) => message,
+        _ => return Err("first packet is not an OSC message".into()),
+    };
+    let secret = match message.args.first() {
+        Some(OscType::String(secret)) => secret.as_str(),
+        _ => "",
+    };
+    let admitted = match message.addr.as_str() {
+        osc_contract::AUTH => auth.authenticate(secret, addr.ip()),
+        osc_contract::PAIR => auth.pair(secret, addr.ip()).map(|(token, role, name)| {
+            let _ = write_packet(
+                &mut writer,
+                osc_contract::PAIR_TOKEN,
+                vec![OscType::String(token)],
+            );
+            log::info!(
+                "remote control: paired '{name}' ({}) from {addr}",
+                role.as_str()
+            );
+            (role, name)
+        }),
+        other => return Err(format!("first packet is {other}, not an authentication")),
+    };
+    match admitted {
+        Ok((role, name)) => {
+            write_packet(
+                &mut writer,
+                osc_contract::AUTH_OK,
+                vec![
+                    OscType::String(role.as_str().to_string()),
+                    OscType::String(name.clone()),
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            // Authenticated: a quiet connection is no longer a failed one.
+            stream.set_read_timeout(None).map_err(|e| e.to_string())?;
+            stream.set_write_timeout(None).map_err(|e| e.to_string())?;
+            Ok((reader, writer, role, name))
+        }
+        Err(refusal) => {
+            let _ = write_packet(
+                &mut writer,
+                osc_contract::AUTH_REFUSED,
+                vec![OscType::String(refusal.as_str().to_string())],
+            );
+            Err(refusal.as_str().to_string())
+        }
+    }
+}
+
+/// An admitted client: from here on a stream client like any other, with
+/// the role it was paired as. Runs the reader on the calling thread.
+#[allow(clippy::too_many_arguments)]
+fn serve_remote(
+    stream: TcpStream,
+    addr: SocketAddr,
+    reader: tls::TlsReader,
+    writer: tls::TlsWriter,
+    role: Role,
+    name: &str,
+    tx: SyncSender<Inbound>,
+    clients: Arc<OscClientRegistry>,
+    open: &std::sync::Mutex<Vec<(String, Weak<StreamPeer>)>>,
+) {
+    let peer = StreamPeer::with_role(stream, addr, role);
+    {
+        let mut open = open.lock().unwrap();
+        open.retain(|(_, p)| p.strong_count() > 0);
+        open.push((name.to_string(), Arc::downgrade(&peer)));
+    }
+    let spawned = {
+        let peer = Arc::clone(&peer);
+        std::thread::Builder::new()
+            .name(format!("osc-tls-tx-{}", peer.id()))
+            .spawn(move || peer.run_writer(writer))
+    };
+    if let Err(e) = spawned {
+        log::warn!("remote control: could not start the writer of {addr}: {e}");
+        peer.close();
+        return;
+    }
+    log::info!(
+        "remote control: '{name}' connected as {} (tcp#{} {addr})",
+        role.as_str(),
+        peer.id()
+    );
+    read_stream(reader, peer, tx, clients);
 }

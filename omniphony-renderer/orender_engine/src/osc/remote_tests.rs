@@ -1,0 +1,392 @@
+//! The authenticated listener end to end (`docs/remote-control.md`, part B):
+//! a real engine listener, a real TLS client that pins the certificate, a
+//! pairing asked over loopback and the roles it hands out.
+
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use renderer::test_support::fixture_control;
+use rosc::{OscMessage, OscPacket, OscType};
+use runtime_control::osc_contract;
+use runtime_control::osc_contract::stream::{MAX_PACKET, frame, read_frame};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
+
+use super::OscSender;
+use super::test_support::{SERIAL, free_port, test_sender};
+
+/// One OSC stream connection, plain or inside TLS.
+struct Wire<S> {
+    stream: S,
+}
+
+impl<S: Read + Write> Wire<S> {
+    fn send(&mut self, addr: &str, args: Vec<OscType>) {
+        let bytes = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+            addr: addr.to_string(),
+            args,
+        }))
+        .unwrap();
+        self.stream.write_all(&frame(&bytes).unwrap()).unwrap();
+        self.stream.flush().unwrap();
+    }
+
+    /// Every message up to `last` (included); `None` if the connection ends
+    /// or stays silent first.
+    fn until(&mut self, last: &str) -> Option<Vec<OscMessage>> {
+        let mut messages = Vec::new();
+        loop {
+            let packet = read_frame(&mut self.stream, MAX_PACKET).ok()??;
+            let (_, packet) = rosc::decoder::decode_udp(&packet).expect("an OSC packet");
+            let mut found = false;
+            flatten(packet, &mut |msg| {
+                found |= msg.addr == last;
+                messages.push(msg);
+            });
+            if found {
+                return Some(messages);
+            }
+        }
+    }
+
+    /// The next message alone.
+    fn next(&mut self) -> Option<OscMessage> {
+        let packet = read_frame(&mut self.stream, MAX_PACKET).ok()??;
+        match rosc::decoder::decode_udp(&packet).ok()?.1 {
+            OscPacket::Message(msg) => Some(msg),
+            OscPacket::Bundle(_) => None,
+        }
+    }
+}
+
+fn flatten(packet: OscPacket, out: &mut impl FnMut(OscMessage)) {
+    match packet {
+        OscPacket::Message(msg) => out(msg),
+        OscPacket::Bundle(bundle) => bundle.content.into_iter().for_each(|p| flatten(p, out)),
+    }
+}
+
+fn text(msg: &OscMessage, index: usize) -> String {
+    match msg.args.get(index) {
+        Some(OscType::String(text)) => text.clone(),
+        other => panic!("{}: argument {index} is {other:?}", msg.addr),
+    }
+}
+
+fn s(text: &str) -> OscType {
+    OscType::String(text.to_string())
+}
+
+/// Trusts the one certificate whose SHA-256 is `fingerprint`, as a paired
+/// client does.
+#[derive(Debug)]
+struct Pinned {
+    fingerprint: String,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let digest = ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref());
+        let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        if hex == self.fingerprint {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General("not the pinned certificate".into()))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.3 only".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+type Tls = Wire<StreamOwned<ClientConnection, TcpStream>>;
+
+fn tls_connect(port: u16, fingerprint: &str) -> Tls {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Pinned {
+            fingerprint: fingerprint.to_string(),
+            provider,
+        }))
+        .with_no_client_auth();
+    let name = ServerName::from(std::net::IpAddr::from(Ipv4Addr::LOCALHOST));
+    let conn = ClientConnection::new(Arc::new(config), name).unwrap();
+    let socket = TcpStream::connect(("127.0.0.1", port)).expect("the authenticated listener");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    Wire {
+        stream: StreamOwned::new(conn, socket),
+    }
+}
+
+/// An engine with both listeners, and a connection to the loopback one.
+struct Bench {
+    _sender: OscSender,
+    local: Wire<TcpStream>,
+    control: Arc<renderer::live_params::RendererControl>,
+    dir: PathBuf,
+}
+
+impl Bench {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("remote-tests-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let control = fixture_control();
+        let mut sender = test_sender();
+        sender.attach_renderer_control(Arc::clone(&control));
+        sender.set_remote_control(Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
+        sender.set_remote_control_dir(dir.clone());
+        let mut port = 0;
+        for _ in 0..8 {
+            port = free_port();
+            sender.start_listener(port, false).unwrap();
+            if sender.is_listening() {
+                break;
+            }
+        }
+        assert!(sender.is_listening(), "no free port for the test listener");
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        Self {
+            _sender: sender,
+            local: Wire { stream },
+            control,
+            dir,
+        }
+    }
+
+    /// Ask the engine something about pairing, from its own machine.
+    fn ask(&mut self, addr: &str, args: Vec<OscType>) -> serde_json::Value {
+        self.local.send(addr, args);
+        let reply = self
+            .local
+            .until(osc_contract::PAIR_REPLY)
+            .expect("a pairing request is answered");
+        serde_json::from_str(&text(reply.last().unwrap(), 0)).unwrap()
+    }
+
+    /// Pair a new client: its connection, its token, the listener's port and
+    /// the certificate's fingerprint.
+    fn pair(&mut self, name: &str, role: &str) -> (Tls, String, u16, String) {
+        let reply = self.ask(osc_contract::PAIR_BEGIN, vec![s(name), s(role)]);
+        assert_eq!(reply["ok"], true, "{reply}");
+        let port = reply["port"].as_u64().unwrap() as u16;
+        let fingerprint = reply["fingerprint"].as_str().unwrap().to_string();
+        let mut client = tls_connect(port, &fingerprint);
+        client.send(osc_contract::PAIR, vec![s(reply["code"].as_str().unwrap())]);
+        let token = client.next().expect("the token");
+        assert_eq!(token.addr, osc_contract::PAIR_TOKEN);
+        let ok = client.next().expect("the admission");
+        assert_eq!(ok.addr, osc_contract::AUTH_OK);
+        assert_eq!((text(&ok, 0), text(&ok, 1)), (role.into(), name.into()));
+        (client, text(&token, 0), port, fingerprint)
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The refusals a client got for what it sent before a sync: `(address,
+/// code)`, in order.
+fn refusals(client: &mut Tls) -> Vec<(String, String)> {
+    client.send(osc_contract::SYNC, vec![OscType::Int(1)]);
+    client
+        .until(osc_contract::SYNC_ACK)
+        .expect("the sync is acked")
+        .iter()
+        .filter(|m| m.addr == osc_contract::STATE_CONTROL_ERROR)
+        .map(|m| (text(m, 0), text(m, 1)))
+        .collect()
+}
+
+#[test]
+fn a_paired_administrator_controls_the_engine_but_never_its_bridges() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("admin");
+    let (mut admin, token, port, fingerprint) = bench.pair("tablet", "admin");
+
+    admin.send(osc_contract::REGISTER, vec![]);
+    admin
+        .until(osc_contract::STATE_SNAPSHOT_COMPLETE)
+        .expect("the snapshot reaches an authenticated client");
+
+    admin.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.25)]);
+    admin.send(osc_contract::CONTROL_FILE_LIST, vec![s("hrtf")]);
+    admin.send(
+        osc_contract::CONTROL_RENDER_BRIDGE_PATH,
+        vec![s("/usr/lib/evil.so")],
+    );
+    // Pairing is asked from the engine's machine, whatever the role.
+    admin.send(osc_contract::PAIR_BEGIN, vec![s("friend"), s("admin")]);
+    let seen = {
+        admin.send(osc_contract::SYNC, vec![OscType::Int(1)]);
+        admin.until(osc_contract::SYNC_ACK).expect("acked")
+    };
+    let errors: Vec<_> = seen
+        .iter()
+        .filter(|m| m.addr == osc_contract::STATE_CONTROL_ERROR)
+        .map(|m| (text(m, 0), text(m, 1)))
+        .collect();
+    assert_eq!(
+        errors,
+        [(
+            osc_contract::CONTROL_RENDER_BRIDGE_PATH.to_string(),
+            osc_contract::CONTROL_ERROR_NOT_ALLOWED.to_string()
+        )],
+        "only the bridge path is refused to an administrator"
+    );
+    assert!(
+        seen.iter().any(|m| m.addr == osc_contract::STATE_FILE_LIST),
+        "an administrator lists the engine's stores"
+    );
+    let refused = seen
+        .iter()
+        .find(|m| m.addr == osc_contract::PAIR_REPLY)
+        .expect("the pairing request is answered");
+    let refused: serde_json::Value = serde_json::from_str(&text(refused, 0)).unwrap();
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(bench.control.live.read().master_gain, 0.25);
+
+    // The token admits the client again, on a new connection.
+    let mut again = tls_connect(port, &fingerprint);
+    again.send(osc_contract::AUTH, vec![s(&token)]);
+    let ok = again.next().expect("the admission");
+    assert_eq!(ok.addr, osc_contract::AUTH_OK);
+    assert_eq!(text(&ok, 0), "admin");
+
+    // Another token does not, and the connection ends there.
+    let mut stranger = tls_connect(port, &fingerprint);
+    stranger.send(osc_contract::AUTH, vec![s("not-a-token")]);
+    assert_eq!(
+        stranger.next().map(|m| m.addr),
+        Some(osc_contract::AUTH_REFUSED.to_string())
+    );
+    assert!(stranger.next().is_none(), "a refused connection is closed");
+
+    let reply = bench.ask(osc_contract::PAIR_LIST, vec![]);
+    assert_eq!(reply["clients"][0]["name"], "tablet", "{reply}");
+
+    // Revoking the client ends its connections and its token.
+    let reply = bench.ask(osc_contract::PAIR_REVOKE, vec![s("tablet")]);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(
+        admin.until(osc_contract::SYNC_ACK).is_none(),
+        "a revoked client is disconnected"
+    );
+    let mut late = tls_connect(port, &fingerprint);
+    late.send(osc_contract::AUTH, vec![s(&token)]);
+    assert_eq!(
+        late.next().map(|m| m.addr),
+        Some(osc_contract::AUTH_REFUSED.to_string())
+    );
+    drop(bench);
+}
+
+#[test]
+fn a_viewer_watches_and_an_operator_keeps_to_the_live_controls() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("roles");
+    let before = bench.control.live.read().master_gain;
+
+    let (mut viewer, ..) = bench.pair("wall display", "viewer");
+    viewer.send(osc_contract::REGISTER, vec![]);
+    viewer
+        .until(osc_contract::STATE_SNAPSHOT_COMPLETE)
+        .expect("a viewer gets the state");
+    viewer.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.1)]);
+    assert_eq!(
+        refusals(&mut viewer),
+        [(
+            osc_contract::CONTROL_GAIN.to_string(),
+            osc_contract::CONTROL_ERROR_NOT_ALLOWED.to_string()
+        )]
+    );
+    assert_eq!(bench.control.live.read().master_gain, before);
+
+    let (mut operator, ..) = bench.pair("phone", "operator");
+    operator.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.5)]);
+    operator.send(osc_contract::CONTROL_SAVE_CONFIG, vec![]);
+    assert_eq!(
+        refusals(&mut operator),
+        [(
+            osc_contract::CONTROL_SAVE_CONFIG.to_string(),
+            osc_contract::CONTROL_ERROR_NOT_ALLOWED.to_string()
+        )]
+    );
+    assert_eq!(bench.control.live.read().master_gain, 0.5);
+    drop(bench);
+}
+
+/// A client that pins another certificate does not talk to this engine, and
+/// one that says nothing is not kept.
+#[test]
+fn a_client_pinning_another_certificate_refuses_the_engine() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("pin");
+    let reply = bench.ask(osc_contract::PAIR_LIST, vec![]);
+    let port = reply["port"].as_u64().unwrap() as u16;
+    let mut client = tls_connect(port, &"0".repeat(64));
+    let bytes = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+        addr: osc_contract::PAIR.into(),
+        args: vec![s("AAAA-AAAA-AAAA")],
+    }))
+    .unwrap();
+    assert!(
+        client
+            .stream
+            .write_all(&frame(&bytes).unwrap())
+            .and_then(|()| client.stream.flush())
+            .is_err(),
+        "the handshake fails before anything is sent"
+    );
+    drop(bench);
+}

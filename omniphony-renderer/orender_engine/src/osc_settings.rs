@@ -15,7 +15,7 @@
 //! Studio launches it with `--osc`; and with OSC on, a CLI whose bridge is
 //! missing waits for Studio to set one instead of exiting with the error.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use crate::engine::OscOptions;
 use renderer::config::RenderConfig;
@@ -73,6 +73,28 @@ pub struct OscSettings {
     /// Pre-subscribe the monitoring target to meter bundles, so a headless or
     /// config-driven target receives them without registering first.
     pub metering: bool,
+    /// Where the authenticated listener for clients on other machines
+    /// binds, when the config asks for one (`render.remote_control_port`).
+    pub remote_control: Option<SocketAddrV4>,
+}
+
+/// The authenticated listener's address in `render_cfg`: a port other than 0
+/// and an IPv4 address to bind. A bind address that is not one disables the
+/// listener, with a warning, rather than opening it somewhere unintended.
+pub fn resolve_remote_control(render_cfg: Option<&RenderConfig>) -> Option<SocketAddrV4> {
+    let cfg = render_cfg?;
+    let port = config_fields::remote_control_port::get(cfg).filter(|port| *port != 0)?;
+    let bind = config_fields::remote_control_bind::get(cfg)
+        .unwrap_or_else(|| config_fields::remote_control_bind::DEFAULT.to_string());
+    match bind.trim().parse::<Ipv4Addr>() {
+        Ok(ip) => Some(SocketAddrV4::new(ip, port)),
+        Err(_) => {
+            log::warn!(
+                "remote control: remote_control_bind '{bind}' is not an IPv4 address;                  the authenticated listener is off"
+            );
+            None
+        }
+    }
 }
 
 impl OscSettings {
@@ -125,6 +147,7 @@ impl OscSettings {
                     .or_else(|| render_cfg.and_then(config_fields::osc_bind::get))
                     .unwrap_or_else(|| config_fields::osc_bind::DEFAULT.to_string()),
             ),
+            remote_control: resolve_remote_control(render_cfg),
         }
     }
 
@@ -136,6 +159,7 @@ impl OscSettings {
             port_in: self.port_in,
             metering: self.metering,
             bind: self.bind,
+            remote_control: self.remote_control,
         })
     }
 }

@@ -21,10 +21,14 @@ mod peer;
 mod playout;
 mod profiles;
 mod recompute;
+mod remote_auth;
+#[cfg(test)]
+mod remote_tests;
 mod state_emit;
 #[cfg(test)]
 mod stream_tests;
 mod telemetry;
+mod tls;
 mod transport;
 
 pub use self::telemetry::MeterTimings;
@@ -418,6 +422,12 @@ pub struct OscSender {
     /// Address the RX port is bound to (`render.osc_bind`): loopback unless
     /// the host opened it with [`OscSender::set_rx_bind`].
     rx_bind: Ipv4Addr,
+    /// Where the authenticated listener for clients on other machines binds
+    /// (`render.remote_control_port`), when the config asks for one.
+    remote_control: Option<std::net::SocketAddrV4>,
+    /// Where that listener keeps its identity and its clients, when not the
+    /// engine's config directory (the tests).
+    remote_control_dir: Option<std::path::PathBuf>,
     /// Stop flag + handle for the standby resume-listener thread (active only
     /// while this instance is standing by, waiting for `resume`).
     standby_stop: Arc<AtomicBool>,
@@ -576,6 +586,8 @@ impl OscSender {
             listener_thread: Mutex::new(None),
             rx_port: 0,
             rx_bind: Ipv4Addr::LOCALHOST,
+            remote_control: None,
+            remote_control_dir: None,
             standby_stop: Arc::new(AtomicBool::new(false)),
             standby_thread: Mutex::new(None),
             listener_bound: false,
@@ -601,6 +613,20 @@ impl OscSender {
     /// user asks for with `render.osc_bind`. Loopback until called.
     pub fn set_rx_bind(&mut self, bind: Ipv4Addr) {
         self.rx_bind = bind;
+    }
+
+    /// Where the next [`Self::start_listener`] opens the authenticated
+    /// listener for clients on other machines (`docs/remote-control.md`);
+    /// `None`, the default, opens none.
+    pub fn set_remote_control(&mut self, addr: Option<std::net::SocketAddrV4>) {
+        self.remote_control = addr;
+    }
+
+    /// Keep the authenticated listener's identity and clients in `dir`
+    /// rather than in the engine's config directory.
+    #[cfg(test)]
+    pub(crate) fn set_remote_control_dir(&mut self, dir: std::path::PathBuf) {
+        self.remote_control_dir = Some(dir);
     }
 
     /// Start the OSC registration listener on `rx_port`.
@@ -681,9 +707,20 @@ impl OscSender {
                 None
             }
         };
+        // The authenticated listener for clients on other machines, when the
+        // config asks for one (docs/remote-control.md).
+        let remote_listener = self.remote_control.and_then(|addr| {
+            let dir = self
+                .remote_control_dir
+                .clone()
+                .or_else(renderer::managed_files::config_dir);
+            inbound::RemoteListener::open(addr, dir.as_deref())
+        });
+        let pairing = remote_listener.as_ref().map(inbound::RemoteListener::desk);
         let (feeds, inbound) = inbound::spawn_feeds(
             Arc::new(rx_socket),
             tcp_listener,
+            remote_listener,
             Arc::clone(&clients),
             Arc::clone(&stop),
         )?;
@@ -992,6 +1029,26 @@ impl OscSender {
                                     }
                                 }
 
+                                // Pairing a client of another machine, asked
+                                // from this one (docs/remote-control.md).
+                                Ok((_, OscPacket::Message(msg)))
+                                    if matches!(
+                                        msg.addr.as_str(),
+                                        osc_contract::PAIR_BEGIN
+                                            | osc_contract::PAIR_LIST
+                                            | osc_contract::PAIR_REVOKE
+                                    ) =>
+                                {
+                                    let reply = pairing_reply(&msg, src.role(), pairing.as_ref());
+                                    let reply = OscMessage {
+                                        addr: osc_contract::PAIR_REPLY.to_string(),
+                                        args: vec![rosc::OscType::String(reply.to_string())],
+                                    };
+                                    if let Ok(bytes) = rosc::encoder::encode(&OscPacket::Message(reply)) {
+                                        let _ = src.send(&socket, &bytes);
+                                    }
+                                }
+
                                 // ── Live-parameter control messages ─────────────────────────────────
                                 Ok((_, OscPacket::Message(msg)))
                                     if msg.addr.starts_with("/omniphony/control/") =>
@@ -1023,7 +1080,10 @@ impl OscSender {
                                 // head-tracking feed on a user-configured address
                                 // (e.g. SensorsOSC `/android/rotationvector`).
                                 Ok((_, packet)) => {
-                                    if let Some(ref ctrl) = control {
+                                    // A viewer watches: its packets move nothing.
+                                    if let Some(ref ctrl) = control
+                                        && src.role() >= runtime_control::remote_policy::Role::Operator
+                                    {
                                         if apply_head_tracking_packet(&packet, ctrl) {
                                             maybe_broadcast_head_pose(ctrl, &socket, &clients);
                                         }
@@ -1386,6 +1446,66 @@ fn maybe_broadcast_head_pose(
 
 /// Scaffolding shared by the tests, here and in the submodules, that start a
 /// real listener or otherwise reach the process-wide port state.
+/// The answer to a pairing request (`/omniphony/pair/{begin,list,revoke}`):
+/// from a client on this machine only, and only while the authenticated
+/// listener runs.
+fn pairing_reply(
+    msg: &OscMessage,
+    role: runtime_control::remote_policy::Role,
+    desk: Option<&inbound::PairingDesk>,
+) -> serde_json::Value {
+    use serde_json::json;
+    let refuse = |error: &str| json!({ "ok": false, "error": error });
+    if role != runtime_control::remote_policy::Role::Local {
+        return refuse("pairing is asked from the engine's own machine");
+    }
+    let Some(desk) = desk else {
+        return refuse(
+            "the authenticated listener is off: set render.remote_control_port in config.yaml \
+             and restart the engine",
+        );
+    };
+    let text = |index: usize| match msg.args.get(index) {
+        Some(rosc::OscType::String(text)) => text.trim().to_string(),
+        _ => String::new(),
+    };
+    let clients = || -> Vec<serde_json::Value> {
+        desk.auth
+            .clients()
+            .into_iter()
+            .map(|(name, role)| json!({ "name": name, "role": role.as_str() }))
+            .collect()
+    };
+    match msg.addr.as_str() {
+        osc_contract::PAIR_BEGIN => {
+            let Some(role) = runtime_control::remote_policy::Role::parse_remote(&text(1)) else {
+                return refuse("role must be viewer, operator or admin");
+            };
+            match desk.auth.begin_pairing(&text(0), role) {
+                Ok(code) => json!({
+                    "ok": true,
+                    "code": code,
+                    "expiresSeconds": remote_auth::CODE_LIFETIME.as_secs(),
+                    "fingerprint": desk.fingerprint,
+                    "port": desk.port,
+                }),
+                Err(error) => refuse(&error),
+            }
+        }
+        osc_contract::PAIR_REVOKE => match desk.revoke(&text(0)) {
+            Ok(true) => json!({ "ok": true, "clients": clients() }),
+            Ok(false) => refuse("no such client"),
+            Err(error) => refuse(&error),
+        },
+        _ => json!({
+            "ok": true,
+            "clients": clients(),
+            "fingerprint": desk.fingerprint,
+            "port": desk.port,
+        }),
+    }
+}
+
 #[cfg(test)]
 mod test_support {
     use super::*;

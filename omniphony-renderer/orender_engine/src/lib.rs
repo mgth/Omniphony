@@ -24,6 +24,7 @@ pub mod object_gen;
 pub mod osc;
 pub mod osc_settings;
 pub mod overlay;
+pub mod pairing_client;
 pub mod phantom_extract;
 mod phantom_spectral;
 pub mod render;

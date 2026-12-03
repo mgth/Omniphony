@@ -36,8 +36,8 @@ A starting engine asks the one that holds the port to yield at that same
 address (at `127.0.0.1` for `0.0.0.0`), so the engines of one machine must
 share the setting: they do when they read the same `config.yaml`.
 
-There is no authentication: whoever reaches the port drives the engine. So a
-client on another machine never gets the controls that touch files, native
+That port has no authentication: whoever reaches it drives the engine. So a
+datagram client on another machine never gets the controls that touch files, native
 code or the process, whatever `osc_bind` says. They are refused with
 `/omniphony/state/control_error … not_allowed`:
 
@@ -66,6 +66,32 @@ it; the engine asks it before any handler runs.
 Everything else — gains, positions, the live options, head tracking,
 telemetry subscriptions — stays available to a remote client once the port
 is open.
+
+### Authenticated listener
+
+A client on another machine that must do more (save, switch profile, upload
+a file, restart) connects to the authenticated listener instead
+(`docs/remote-control.md`). It is off by default; `render.remote_control_port`
+(and `render.remote_control_bind`, `0.0.0.0` by default) in `config.yaml`
+opens it at the next start. It carries the stream transport's framed OSC
+packets inside TLS 1.3, with a certificate the engine makes for itself
+(`remote-identity.pem` in the config directory) and that a client pins by
+its SHA-256 fingerprint.
+
+`orender pair --name <client> --role viewer|operator|admin`, run on the
+engine's machine, prints a one-time code (ten minutes) and the fingerprint.
+The client opens its first connection with `/omniphony/pair [code]` and
+receives its own token (`/omniphony/pair/token`); every later connection
+starts with `/omniphony/auth [token]`. The engine keeps only a hash of the
+token (`remote-clients.json`). `orender pair --list` and `orender pair
+--revoke <client>` show and forget the paired clients; revoking one ends its
+connections.
+
+| Role | May |
+|------|-----|
+| `viewer` | register, receive state and telemetry, and manage its own subscriptions (`metering`, `diag/enabled`, the gain-table stream, `state/refresh`); changes nothing |
+| `operator` | what a datagram client on another machine may (above) |
+| `admin` | also save, reload, restart, profiles, uploads into the engine's stores and selecting a stored file by name; never a path on the engine's machine, a bridge library or the input pipe |
 
 ## Registration
 

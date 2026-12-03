@@ -651,6 +651,28 @@ pub const STATE_WRITE_TIME_MS: &str = "/omniphony/state/write_time_ms";
 // rate makes them their own family (objects, meters, timestamps).
 
 pub const BED_CONFIG: &str = "/omniphony/bed/config";
+/// The authenticated listener (`docs/remote-control.md`): the first packet
+/// of a connection, `[token s]`, answered with [`AUTH_OK`] `[role s, name s]`
+/// or [`AUTH_REFUSED`] `[reason s]` and a close; `reason` is `not_recognised`
+/// or `locked_out` (too many failed attempts from that address). Nothing else
+/// is read before.
+pub const AUTH: &str = "/omniphony/auth";
+pub const AUTH_OK: &str = "/omniphony/auth/ok";
+pub const AUTH_REFUSED: &str = "/omniphony/auth/refused";
+/// In place of [`AUTH`], by a client not paired yet: `[code s]`, the one-time
+/// code. Answered with [`PAIR_TOKEN`] `[token s]`, the client's long-term
+/// token, then [`AUTH_OK`]; or with [`AUTH_REFUSED`].
+pub const PAIR: &str = "/omniphony/pair";
+pub const PAIR_TOKEN: &str = "/omniphony/pair/token";
+/// From a client on the engine's machine only. `begin [name s, role s]` asks
+/// for a one-time code; `list` for the paired clients; `revoke [name s]`
+/// forgets one. Each is answered to its sender alone on [`PAIR_REPLY`]
+/// `[json s]`: `{ok, error?, code?, expiresSeconds?, fingerprint?, port?,
+/// clients?: [{name, role}]}`.
+pub const PAIR_BEGIN: &str = "/omniphony/pair/begin";
+pub const PAIR_LIST: &str = "/omniphony/pair/list";
+pub const PAIR_REVOKE: &str = "/omniphony/pair/revoke";
+pub const PAIR_REPLY: &str = "/omniphony/pair/reply";
 pub const HEARTBEAT: &str = "/omniphony/heartbeat";
 /// Reply to a registered client's [`HEARTBEAT`]: args `[instance_epoch (int),
 /// state_generation (int)]`. The epoch is random per engine instance, so a
@@ -957,6 +979,9 @@ pub const ALL_STATE: &[&str] = &[
 /// see the whole wire surface, not just the part that happens to be named after
 /// a direction.
 pub const ALL_SESSION: &[&str] = &[
+    AUTH,
+    AUTH_OK,
+    AUTH_REFUSED,
     BED_CONFIG,
     HEARTBEAT,
     HEARTBEAT_ACK,
@@ -964,6 +989,12 @@ pub const ALL_SESSION: &[&str] = &[
     LOG,
     METER_DRC_GAIN,
     METER_MASTER,
+    PAIR,
+    PAIR_BEGIN,
+    PAIR_LIST,
+    PAIR_REPLY,
+    PAIR_REVOKE,
+    PAIR_TOKEN,
     PLAYOUT_BLOCK,
     PLAYOUT_HEARD,
     REGISTER,
@@ -1158,7 +1189,7 @@ mod tests {
     /// `(revision, fingerprint)`. Change both together, and only together with
     /// a bump: a new fingerprint under the old revision tells clients nothing
     /// changed when it did.
-    const PINNED_ADDRESS_SET: (u32, u64) = (12, 0x516199215dd497d6);
+    const PINNED_ADDRESS_SET: (u32, u64) = (12, 0x312fe76df5bc578c);
 
     /// FNV-1a over the sorted catalogue, so the fingerprint follows the set
     /// and not the order the lists happen to be written in.

@@ -184,6 +184,7 @@ impl NoBridgeRuntime {
             sender.attach_host_handler(handler);
         }
         sender.set_rx_bind(opts.bind);
+        sender.set_remote_control(opts.remote_control);
         sender.start_listener(opts.port_in, request_yield)?;
         self.osc = Some(sender);
         Ok(())

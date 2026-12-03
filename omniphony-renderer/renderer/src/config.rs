@@ -197,6 +197,13 @@ pub struct RenderConfig {
     pub osc_host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_bind: Option<String>,
+    /// Port of the authenticated control listener for clients on other
+    /// machines (`docs/remote-control.md`); absent or 0, there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_control_port: Option<u16>,
+    /// Address that listener binds (default every interface).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_control_bind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_port: Option<u16>,
     #[serde(

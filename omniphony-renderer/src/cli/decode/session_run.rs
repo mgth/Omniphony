@@ -214,6 +214,7 @@ fn host_config_from(
             metering: args.osc_metering,
             bind: orender_engine::osc_settings::parse_osc_bind(&args.osc_bind)
                 .unwrap_or(std::net::Ipv4Addr::LOCALHOST),
+            remote_control: orender_engine::osc_settings::resolve_remote_control(Some(render_cfg)),
         },
         seconds: None,
         report_every: 0.0,
