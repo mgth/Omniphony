@@ -161,6 +161,7 @@ jobs:
           done
           for attempt in 1 2 3; do
             if sudo apt-get install -y \
+              dbus-daemon \
               libpipewire-0.3-dev \
               libasound2-dev \
               libxkbcommon-dev \
@@ -296,7 +297,8 @@ jobs:
       # The head-tracker helper the engine starts as a child process: a
       # workspace of its own (so the Bluetooth stack is never linked into the
       # renderer), shipped next to orender and liborender. Its end-to-end
-      # tests spawn the built binary on loopback; no tracker is needed. Both
+      # tests spawn the built binary on loopback and against a simulated BlueZ
+      # (tests/bluez.rs, on a private dbus-daemon); no tracker is needed. Both
       # feature sets are tested: the default one (the `nx` Bluetooth source,
       # btleplug and tokio, what the releases ship) and the `sony`-only one
       # without them.
@@ -839,7 +841,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             if sudo timeout 180 apt-get update \
-              && sudo apt-get install -y libpipewire-0.3-dev libclang-dev clang libdbus-1-dev pkg-config; then
+              && sudo apt-get install -y libpipewire-0.3-dev libclang-dev clang libdbus-1-dev dbus-daemon pkg-config; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then

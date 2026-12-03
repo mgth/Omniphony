@@ -22,6 +22,9 @@ pub enum NxError {
     #[error("the tracker did not connect within {0} s")]
     ConnectTimeout(u64),
 
+    #[error("the Bluetooth adapter was removed")]
+    AdapterGone,
+
     #[error("interrupted")]
     Interrupted,
 

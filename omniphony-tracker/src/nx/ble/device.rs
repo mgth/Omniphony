@@ -186,25 +186,40 @@ impl Adapters {
     /// another), else when there is another adapter to look for that very
     /// device on. The adapters are listed again while waiting, since one can
     /// be plugged in during a connection pending for as long as the tracker
-    /// sleeps.
-    pub async fn handoff_due(&mut self, limit: Duration, by_name: bool) {
+    /// sleeps. Also resolve, at any time, when the current adapter is gone: its
+    /// pending connection never completes, and BlueZ may not even answer it.
+    pub async fn handoff_due(&mut self, limit: Duration, by_name: bool) -> NxError {
         const RELIST_EVERY: Duration = Duration::from_secs(5);
-        tokio::time::sleep(limit).await;
-        if by_name {
-            return;
-        }
-        if SINGLE_ADAPTER {
-            return std::future::pending().await;
-        }
+        let give_up = Instant::now() + limit;
         loop {
-            match Self::listed(&self.manager).await {
-                Ok(listed) => self.count = listed.len(),
-                Err(e) => debug!(%e, "listing the adapters failed"),
+            let expired = Instant::now() >= give_up;
+            if by_name && expired {
+                return NxError::ConnectTimeout(limit.as_secs());
             }
-            if self.count > 1 {
-                return;
+            if SINGLE_ADAPTER {
+                if !by_name {
+                    return std::future::pending().await;
+                }
+            } else {
+                match Self::listed(&self.manager).await {
+                    Ok(listed) => {
+                        self.count = listed.len();
+                        if !listed.iter().any(|(key, _)| *key == self.key) {
+                            debug!(key = %self.key, "the adapter is gone");
+                            return NxError::AdapterGone;
+                        }
+                    }
+                    Err(e) => debug!(%e, "listing the adapters failed"),
+                }
+                if expired && self.count > 1 {
+                    return NxError::ConnectTimeout(limit.as_secs());
+                }
             }
-            tokio::time::sleep(RELIST_EVERY).await;
+            let wait = match give_up.saturating_duration_since(Instant::now()) {
+                Duration::ZERO => RELIST_EVERY,
+                left => left.min(RELIST_EVERY),
+            };
+            tokio::time::sleep(wait).await;
         }
     }
 

@@ -151,7 +151,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
             let mut requested = false;
             let connected = tokio::select! {
                 r = ble::wait_for_connection(&target, &mut requested) => r,
-                _ = adapters.handoff_due(PENDING_CONNECT_LIMIT, opts.address.is_none()) => {
+                due = adapters.handoff_due(PENDING_CONNECT_LIMIT, opts.address.is_none()) => {
                     // Drop the pending connect: completed here later, it
                     // would hide the tracker from the next scan. Not another
                     // client's.
@@ -159,7 +159,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                         let _ =
                             tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await;
                     }
-                    Err(NxError::ConnectTimeout(PENDING_CONNECT_LIMIT.as_secs()))
+                    Err(due)
                 }
                 _ = wait_shutdown(shutdown) => {
                     // Drop the pending connect so BlueZ does not complete it
