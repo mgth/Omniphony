@@ -3,7 +3,8 @@
 use std::time::{Duration, Instant};
 
 use btleplug::api::{
-    Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
+    Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, PeripheralProperties,
+    ScanFilter, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use tracing::{debug, info, warn};
@@ -190,9 +191,29 @@ impl Adapters {
         &self.current
     }
 
-    /// Whether there is another adapter to try (as of the last listing).
-    pub fn several(&self) -> bool {
-        self.count > 1
+    /// Resolve once a connection pending on the current adapter should be
+    /// handed to another one: `limit` after the call if there are several
+    /// adapters, and as soon as another one turns up after that. The adapters
+    /// are listed again while waiting, since a controller can be plugged in
+    /// during a connection pending for as long as the tracker sleeps.
+    ///
+    /// Never resolves where there is a single adapter ([`SINGLE_ADAPTER`]).
+    pub async fn handoff_due(&mut self, limit: Duration) {
+        const RELIST_EVERY: Duration = Duration::from_secs(5);
+        if SINGLE_ADAPTER {
+            return std::future::pending().await;
+        }
+        tokio::time::sleep(limit).await;
+        loop {
+            match Self::listed(&self.manager).await {
+                Ok(listed) => self.count = listed.len(),
+                Err(e) => debug!(%e, "listing the adapters failed"),
+            }
+            if self.count > 1 {
+                return;
+            }
+            tokio::time::sleep(RELIST_EVERY).await;
+        }
     }
 
     /// Move to the adapter after the current one, by name, among those there
@@ -254,14 +275,14 @@ pub async fn scan(duration: Duration) -> Result<Vec<ScannedDevice>, NxError> {
 
     let mut out = Vec::new();
     for p in adapter.peripherals().await? {
-        let (name, rssi) = match p.properties().await? {
-            Some(props) => (props.local_name, props.rssi),
-            None => (None, None),
+        let (is_nx, name, rssi) = match p.properties().await? {
+            Some(props) => (
+                name_matches(&props, DEFAULT_NAME),
+                props.local_name,
+                props.rssi,
+            ),
+            None => (false, None, None),
         };
-        let is_nx = name
-            .as_deref()
-            .map(|n| n.to_lowercase().contains(DEFAULT_NAME))
-            .unwrap_or(false);
         out.push(ScannedDevice {
             address: device_address(&p),
             name,
@@ -319,9 +340,9 @@ pub async fn scan_for_match(
     adapter: &Adapter,
     opts: &ConnectOptions,
 ) -> Result<Peripheral, NxError> {
-    // WinRT keeps every device ever seen: start each window without the
-    // previous ones' (nothing is connected while scanning).
-    if cfg!(windows)
+    // WinRT and CoreBluetooth keep every device ever seen: start each window
+    // without the previous ones' (nothing is connected while scanning).
+    if cfg!(any(windows, target_os = "macos"))
         && let Err(e) = adapter.clear_peripherals().await
     {
         debug!(%e, "clearing the discovery cache failed");
@@ -467,15 +488,10 @@ pub fn log_battery(battery: BatteryStatus) {
 /// rejected, permission denied, the device or adapter gone) is returned, so
 /// the caller reports it instead of showing a sleeping tracker.
 ///
-/// `limit` bounds the wait ([`NxError::ConnectTimeout`]): with another adapter
-/// to try, a tracker this one keeps failing to reach (a stale pairing whose
-/// connects abort) may be reachable there. `None` waits for as long as it
-/// takes, the right thing for a sleeping tracker on the only adapter.
-pub async fn wait_for_connection(
-    target: &Peripheral,
-    limit: Option<Duration>,
-) -> Result<(), NxError> {
-    let started = Instant::now();
+/// Waits for as long as it takes, the right thing for a sleeping tracker on
+/// the only adapter; the caller bounds it when there is another adapter to
+/// try ([`Adapters::handoff_due`]).
+pub async fn wait_for_connection(target: &Peripheral) -> Result<(), NxError> {
     const POLL: Duration = Duration::from_secs(2);
     const REARM_EVERY: Duration = Duration::from_secs(60);
     const HINT_EVERY: Duration = Duration::from_secs(120);
@@ -499,11 +515,6 @@ pub async fn wait_for_connection(
         }
         tokio::time::sleep(POLL).await;
         let now = Instant::now();
-        if let Some(limit) = limit
-            && now.duration_since(started) >= limit
-        {
-            return Err(NxError::ConnectTimeout(limit.as_secs()));
-        }
         if now.duration_since(last_rearm) >= REARM_EVERY {
             // Re-arm in case the pending connect was dropped; "In Progress" (one
             // is still pending) is expected and harmless here.
@@ -534,6 +545,11 @@ const DEFINITIVE_CONNECT_ERRORS: [&str; 8] = [
     "org.freedesktop.DBus.Error.AccessDenied",
 ];
 
+/// What CoreBluetooth answers once it has discarded the peripheral (Bluetooth
+/// turned off, say): the handle never connects again, only a new discovery
+/// yields a working one.
+const DISCARDED_PERIPHERAL: [&str; 2] = ["Device disconnected", "Peripheral no longer available"];
+
 /// Whether a connect error is a definitive failure rather than a pending
 /// connection to a tracker that is asleep (`In Progress`, a D-Bus reply
 /// timeout, "not connected" — all cured by waiting).
@@ -542,6 +558,7 @@ pub fn is_definitive(error: &btleplug::Error) -> bool {
     match error {
         E::PermissionDenied | E::DeviceNotFound | E::NotSupported(_) => true,
         E::TimedOut(_) | E::NotConnected => false,
+        E::RuntimeError(text) if DISCARDED_PERIPHERAL.contains(&text.as_str()) => true,
         // BlueZ errors arrive boxed (bluez-async's `DbusError`): their
         // display text is the D-Bus message alone ("Authentication
         // Rejected"); the error name is only in the debug form ("D-Bus
@@ -570,6 +587,16 @@ pub async fn is_connected(tracker: &Tracker) -> bool {
     tracker.peripheral.is_connected().await.unwrap_or(false)
 }
 
+/// Whether either of the device's names contains `wanted` (lower case): the
+/// one shown (`local_name`, under BlueZ the alias the user may have given it)
+/// or the one it advertises, which a rename leaves alone.
+fn name_matches(props: &PeripheralProperties, wanted: &str) -> bool {
+    [&props.local_name, &props.advertisement_name]
+        .into_iter()
+        .flatten()
+        .any(|name| name.to_lowercase().contains(wanted))
+}
+
 /// Return the first peripheral matching `opts`, if currently known to the adapter.
 async fn find_match(
     adapter: &Adapter,
@@ -583,8 +610,8 @@ async fn find_match(
             }
             continue;
         }
-        if let Some(name) = p.properties().await?.and_then(|pr| pr.local_name)
-            && name.to_lowercase().contains(&wanted_name)
+        if let Some(props) = p.properties().await?
+            && name_matches(&props, &wanted_name)
         {
             return Ok(Some(p));
         }
@@ -609,6 +636,28 @@ mod tests {
         // What BlueZ rejects with "percentage is not valid".
         assert_eq!(classify_battery(&[101]), BatteryStatus::Invalid(101));
         assert_eq!(classify_battery(&[0xff]), BatteryStatus::Invalid(255));
+    }
+
+    #[test]
+    fn a_renamed_tracker_matches_by_its_advertised_name() {
+        let named = |local: Option<&str>, advertised: Option<&str>| PeripheralProperties {
+            local_name: local.map(Into::into),
+            advertisement_name: advertised.map(Into::into),
+            ..Default::default()
+        };
+        for (local, advertised, matches) in [
+            (Some("Studio headphones"), Some("Nx Tracker 2"), true),
+            (Some("Nx Tracker"), None, true),
+            (None, Some("NX TRACKER"), true),
+            (Some("Studio headphones"), Some("Other"), false),
+            (None, None, false),
+        ] {
+            assert_eq!(
+                name_matches(&named(local, advertised), DEFAULT_NAME),
+                matches,
+                "{local:?} {advertised:?}"
+            );
+        }
     }
 
     #[test]
@@ -666,6 +715,15 @@ mod definitive_tests {
         assert!(is_definitive(&other(
             "org.freedesktop.DBus.Error.UnknownObject: Method \"Connect\" doesn't exist"
         )));
+    }
+
+    /// As CoreBluetooth reports a peripheral it has dropped.
+    #[test]
+    fn a_discarded_peripheral_is_definitive() {
+        for text in ["Device disconnected", "Peripheral no longer available"] {
+            assert!(is_definitive(&E::RuntimeError(text.into())), "{text}");
+        }
+        assert!(!is_definitive(&E::RuntimeError("busy".into())));
     }
 
     #[test]

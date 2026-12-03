@@ -284,6 +284,54 @@ fn module_path() -> Option<PathBuf> {
     None
 }
 
+/// Keep the module (shared library) this code is in loaded until the process
+/// exits, whatever its host unloads: threads outlive the last engine (the
+/// supervisor, kept for the next track's engine), and unloading the library
+/// would unmap the code they resume in. A no-op for a host that links the
+/// engine into its executable. Returns whether the module is pinned.
+#[cfg(unix)]
+pub fn pin_module() -> bool {
+    let addr = pin_module as fn() -> bool as *const libc::c_void;
+    // SAFETY: as in `module_path`; `dli_fname` is the loader's own name for
+    // the module, so `RTLD_NOLOAD` finds the loaded one by it, even a
+    // relative one after a change of directory. The handle is kept for good.
+    unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        if libc::dladdr(addr, &mut info) == 0 || info.dli_fname.is_null() {
+            return false;
+        }
+        !libc::dlopen(
+            info.dli_fname,
+            libc::RTLD_LAZY | libc::RTLD_NOLOAD | libc::RTLD_NODELETE,
+        )
+        .is_null()
+    }
+}
+
+/// Keep the module this code is in loaded (see the Unix version).
+#[cfg(windows)]
+pub fn pin_module() -> bool {
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
+    };
+    let addr = pin_module as fn() -> bool as *const u16;
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: with FROM_ADDRESS the "name" is an address inside the module.
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            addr,
+            &mut module,
+        ) != 0
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn pin_module() -> bool {
+    false
+}
+
 /// [`resolve`] with the process's state passed in (see [`candidates`]).
 pub fn resolve_in(
     exe_dir: Option<PathBuf>,

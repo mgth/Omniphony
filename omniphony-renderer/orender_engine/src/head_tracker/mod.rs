@@ -138,10 +138,15 @@ const ENGINE_HANDOFF_LINGER: std::time::Duration = std::time::Duration::from_sec
 /// The process-wide supervisor every [`crate::Engine`] attaches to. Created
 /// on first use; its thread starts only when a helper is first wanted. It
 /// is never shut down: at process exit the helper's stdin closes with the
-/// process, and the helper exits on that EOF.
+/// process, and the helper exits on that EOF. Since its threads outlive the
+/// last engine, the library they run in is pinned in memory
+/// ([`resolve::pin_module`]): a host may unload it after that engine.
 pub fn global() -> &'static Supervisor {
     static GLOBAL: OnceLock<Supervisor> = OnceLock::new();
     GLOBAL.get_or_init(|| {
+        if !resolve::pin_module() {
+            log::debug!("head tracker: the engine's module could not be pinned in memory");
+        }
         Supervisor::new(SupervisorConfig {
             linger: ENGINE_HANDOFF_LINGER,
             ..SupervisorConfig::default()

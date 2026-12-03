@@ -46,7 +46,8 @@ const DOZE_HINT: &str =
     "stream stopped — tracker dozing; move it or short-press its button to wake it";
 
 /// With several adapters, how long a connection may stay pending on one before
-/// the next is tried (one adapter: no limit, the tracker may just be asleep).
+/// the next is tried (one adapter: no limit, the tracker may just be asleep,
+/// until another is plugged in).
 const PENDING_CONNECT_LIMIT: Duration = Duration::from_secs(20);
 
 /// Run the source until shutdown. `Err` only for fatal errors (no adapter, no
@@ -136,7 +137,13 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
         } else {
             info!(?name, %address, "connecting to tracker (will wait if it is asleep)");
             let connected = tokio::select! {
-                r = ble::wait_for_connection(&target, adapters.several().then_some(PENDING_CONNECT_LIMIT)) => r,
+                r = ble::wait_for_connection(&target) => r,
+                _ = adapters.handoff_due(PENDING_CONNECT_LIMIT) => {
+                    // Drop the pending connect: completed here later, it
+                    // would hide the tracker from the other adapter.
+                    let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await;
+                    Err(NxError::ConnectTimeout(PENDING_CONNECT_LIMIT.as_secs()))
+                }
                 _ = wait_shutdown(shutdown) => {
                     // Drop the pending connect so BlueZ does not complete it
                     // for nobody.
