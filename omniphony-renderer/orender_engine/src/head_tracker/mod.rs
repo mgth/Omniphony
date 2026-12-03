@@ -39,7 +39,7 @@
 //! the linger meant for the next engine of a track change.
 //!
 //! Poses from the helper and from OSC go through the same recenter,
-//! calibration and smoothing ([`ingest_pose`], [`ingest_helper_pose`]).
+//! calibration and smoothing ([`ingest_osc_pose`], [`ingest_helper_pose`]).
 //! While a helper source is selected OSC poses on the configured address are
 //! ignored (`HeadTracking::accepts_osc`), and a helper's poses are ingested
 //! only while the live params call for that helper ([`helper_wanted`]), so
@@ -59,9 +59,13 @@ pub use supervisor::{
     HelperSpec, Notifier, PosePublisher, Supervisor, SupervisorConfig, helper_args,
 };
 
-/// Feed one raw sensor orientation to the live head pose: the recenter,
-/// axis calibration and smoothing of `HeadTracking::ingest`. Shared by the
-/// OSC listener and the helper's reader thread.
+/// Feed the orientation of an OSC message on `addr` to the live head pose:
+/// the recenter, axis calibration and smoothing of `HeadTracking::ingest`,
+/// which a helper's poses go through too ([`ingest_helper_pose`]). Ingested only
+/// if that is the tracking address while the OSC source is selected. Returns
+/// whether it was. As for a helper's pose, the check and the commit are one
+/// write section, so no pose of the stream before lands after an option
+/// change; a refused one takes no copy of the params.
 ///
 /// The moving pose rides the dedicated ~30 Hz `/state/head_pose` channel;
 /// the full live-state bundle only needs to go out when the *stream*
@@ -69,15 +73,22 @@ pub use supervisor::{
 /// valid pose. Bumping it per packet — even throttled — kept the entire
 /// state bundle rebroadcasting for as long as the tracker ran, and every
 /// idle client re-applied an unchanged snapshot.
-pub fn ingest_pose(ctrl: &RendererControl, raw: HeadPose) {
+pub fn ingest_osc_pose(ctrl: &RendererControl, addr: &str, values: &[f32]) -> bool {
     {
         let mut live = ctrl.live.write();
+        if !live.binaural.tracking.accepts_osc(addr) {
+            return false;
+        }
+        let Some(raw) = live.binaural.tracking.format.parse(values) else {
+            return false;
+        };
         ingest_into(&mut live, raw);
     }
     note_packet(ctrl);
+    true
 }
 
-/// [`ingest_pose`] for a pose from the helper started for `spec`: ingested
+/// [`ingest_osc_pose`] for a pose from the helper started for `spec`: ingested
 /// only if the live params still call for that very helper — a helper
 /// source with these options ([`HelperSpec::matches`]) and the binaural
 /// output, the condition [`EngineLink::sync`] starts it on. Returns whether
@@ -115,7 +126,7 @@ fn ingest_into(live: &mut LiveParams, raw: HeadPose) {
 }
 
 /// After a pose: bump the live state when the stream (re)starts (see
-/// [`ingest_pose`]). Called once the write guard is dropped.
+/// [`ingest_osc_pose`]). Called once the write guard is dropped.
 fn note_packet(ctrl: &RendererControl) {
     static LAST_PACKET_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     const STREAM_RESUME_GAP_MS: u64 = 2_000;

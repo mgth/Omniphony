@@ -10,16 +10,18 @@
 //! Both only ever *write* to `a011`; no other characteristic is written, so a
 //! firmware/DFU service (if present) is never touched.
 
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use btleplug::api::{CharPropFlags, Characteristic, Peripheral as _};
 use btleplug::platform::Peripheral;
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, Stream, StreamExt};
 use uuid::Uuid;
 
 use super::device::{
     ConnectOptions, connect_raw, connect_subscribed, find_char, interruptible, write_type_for,
 };
+use super::stream::Frame;
 use super::{stream, uuids};
 use crate::nx::error::NxError;
 use crate::shutdown::Shutdown;
@@ -91,7 +93,8 @@ async fn dump_on(p: &Peripheral) -> Result<(), NxError> {
 pub enum ProbeAction {
     /// `[rate u32 LE, 0x01]` — request streaming at `hz`.
     Rate(u32),
-    /// `[0x32, 0, 0, 0, 0x00]` — enable byte cleared; expect notifications to stop.
+    /// `[0x32, 0, 0, 0, 0x00]` — enable byte cleared; expect notifications to stop
+    /// (see [`probe_stop`]).
     Stop,
     /// Arbitrary raw bytes.
     Raw(Vec<u8>),
@@ -126,10 +129,14 @@ async fn probe_on(p: &Peripheral, action: ProbeAction, secs: u64) -> Result<(), 
     let s = stream::frames_on(p, notify_char.uuid).await?;
     futures::pin_mut!(s);
 
+    if matches!(action, ProbeAction::Stop) {
+        return probe_stop(p, &write_char, s, secs).await;
+    }
+
     // (label, command bytes) to run in order.
     let steps: Vec<(String, Vec<u8>)> = match &action {
         ProbeAction::Rate(hz) => vec![(format!("rate {hz}"), uuids::start_cmd(*hz).to_vec())],
-        ProbeAction::Stop => vec![("stop (enable=0)".to_string(), vec![0x32, 0, 0, 0, 0x00])],
+        ProbeAction::Stop => Vec::new(), // `probe_stop`, above
         ProbeAction::Raw(bytes) => {
             let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
             vec![(format!("cmd {hex}"), bytes.clone())]
@@ -139,7 +146,6 @@ async fn probe_on(p: &Peripheral, action: ProbeAction, secs: u64) -> Result<(), 
             .map(|r| (format!("rate {r:>4}"), uuids::start_cmd(*r).to_vec()))
             .collect(),
     };
-    let is_stop = matches!(action, ProbeAction::Stop);
 
     for (label, cmd) in &steps {
         // The window opens when the write is issued, and the count with it:
@@ -178,26 +184,76 @@ async fn probe_on(p: &Peripheral, action: ProbeAction, secs: u64) -> Result<(), 
             .await?;
             write.await?;
         }
-        if is_stop {
-            if count == 0 {
-                print(format!(
-                    "{label}: no notifications in {secs}s — stream stopped"
-                ))
-                .await?;
-            } else {
-                print(format!(
-                    "{label}: still {count} notifications ({hz:.1} Hz) — enable=0 not honoured"
-                ))
-                .await?;
-            }
-        } else {
-            print(format!(
-                "{label:>12} -> {hz:>6.1} Hz  ({count} frames, {last_len} B)"
-            ))
-            .await?;
-        }
+        print(format!(
+            "{label:>12} -> {hz:>6.1} Hz  ({count} frames, {last_len} B)"
+        ))
+        .await?;
     }
     Ok(())
+}
+
+/// How long after a stop's acknowledgement a notification may still be one
+/// sent before it.
+const STOP_SETTLE: Duration = Duration::from_millis(200);
+
+/// Count the frames of `s` until `until` completes, and say what it gave.
+async fn count_until<T>(
+    mut s: Pin<&mut impl Stream<Item = Frame>>,
+    until: impl Future<Output = T>,
+) -> (u64, T) {
+    tokio::pin!(until);
+    let mut count = 0;
+    let mut ended = false;
+    loop {
+        tokio::select! {
+            out = &mut until => return (count, out),
+            frame = s.next(), if !ended => match frame {
+                Some(_) => count += 1,
+                None => ended = true,
+            },
+        }
+    }
+}
+
+/// Whether a stop command ends the stream: the frames of a window before it
+/// and of one after its acknowledgement, those in between apart (the tracker
+/// streams until the command takes effect).
+async fn probe_stop(
+    p: &Peripheral,
+    write_char: &Characteristic,
+    mut s: Pin<&mut impl Stream<Item = Frame>>,
+    secs: u64,
+) -> Result<(), NxError> {
+    let window = Duration::from_secs(secs);
+    while let Some(Some(_)) = s.next().now_or_never() {}
+    let (before, ()) = count_until(s.as_mut(), tokio::time::sleep(window)).await;
+    let stop = async {
+        p.write(
+            write_char,
+            &[0x32, 0, 0, 0, 0x00],
+            write_type_for(write_char),
+        )
+        .await?;
+        tokio::time::sleep(STOP_SETTLE).await;
+        Ok::<_, NxError>(())
+    };
+    let (during, written) = count_until(s.as_mut(), stop).await;
+    written?;
+    let (after, ()) = count_until(s.as_mut(), tokio::time::sleep(window)).await;
+    let verdict = if !p.is_connected().await? {
+        "the link was lost, no verdict"
+    } else if after > 0 {
+        "enable=0 not honoured"
+    } else if before + during == 0 {
+        "nothing was streaming, no verdict"
+    } else {
+        "stream stopped"
+    };
+    print(format!(
+        "stop (enable=0): {before} notifications in the {secs}s before, {during} until it took \
+         effect, {after} in the {secs}s after — {verdict}"
+    ))
+    .await
 }
 
 /// Count `a015` frames over `secs` on an already-subscribed connection.

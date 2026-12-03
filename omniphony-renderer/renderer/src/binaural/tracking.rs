@@ -309,8 +309,10 @@ pub struct HeadTracking {
     pub invert: bool,
     /// Orientation captured at the last recenter — defines "looking forward".
     pub reference: HeadPose,
-    /// Last raw orientation received (captured as the reference on recenter).
-    pub last_raw: HeadPose,
+    /// Last raw orientation received from the stream in use (captured as the
+    /// reference on recenter); `None` until it sends one
+    /// ([`forget_samples`](Self::forget_samples)).
+    pub last_raw: Option<HeadPose>,
     /// Arrival time of the last packet, for the time-based smoothing step.
     /// `None` until the first packet.
     pub last_packet: Option<std::time::Instant>,
@@ -324,7 +326,7 @@ pub struct HeadTracking {
     /// Bumped by every published write of the live params that changes an
     /// option the tracker helper depends on (the source, the Sony port, the
     /// output mode): see
-    /// `live_params::note_helper_option_writes`. Writers never set it; the
+    /// `live_params::note_tracking_writes`. Writers never set it; the
     /// live cell does, from the value the write started from, so it only
     /// ever grows. The render thread compares this one integer per frame
     /// instead of the options themselves, and the
@@ -391,7 +393,7 @@ impl Default for HeadTracking {
             smoothing: 0.2,
             invert: false,
             reference: HeadPose::identity(),
-            last_raw: HeadPose::identity(),
+            last_raw: None,
             last_packet: None,
             axes: HeadPose::identity(),
             calibration: Calibration::default(),
@@ -409,6 +411,9 @@ pub const SMOOTHING_REFERENCE_HZ: f32 = 30.0;
 /// (app in the background, Bluetooth drop) then resumes should converge on
 /// its first packets, not teleport to the target in one.
 const MAX_STEP_S: f32 = 0.25;
+
+/// Why a capture is refused before the first sample.
+const NO_SAMPLE: &str = "the head tracker has not sent a pose yet";
 
 impl HeadTracking {
     /// Whether `addr` is the configured tracking address (non-empty match).
@@ -437,6 +442,29 @@ impl HeadTracking {
         }
     }
 
+    /// Whether the poses `other` calls for come from the same stream, read
+    /// the same way: the source, and the options it reads its poses by.
+    pub fn same_stream(&self, other: &Self) -> bool {
+        self.source == other.source
+            && match self.source {
+                HeadTrackingSource::Osc => {
+                    self.address == other.address && self.format == other.format
+                }
+                HeadTrackingSource::Sony => self.sony_port == other.sony_port,
+                HeadTrackingSource::Nx => true,
+            }
+    }
+
+    /// Forget what the stream in use sent: the last sample and the
+    /// calibration in progress. Another sensor's poses are in another frame,
+    /// so neither may be used with them. The live cell does this when a write
+    /// changes the stream (`live_params::note_tracking_writes`).
+    pub fn forget_samples(&mut self) {
+        self.last_raw = None;
+        self.last_packet = None;
+        self.calibration = Calibration::default();
+    }
+
     /// Convert a raw device orientation, relative to the recenter reference, into
     /// the world→head rotation the renderer applies to source positions. At the
     /// instant of recenter (`raw == reference`) this is the identity.
@@ -458,17 +486,19 @@ impl HeadTracking {
     /// reset, `Err` with the reason when the step is out of order or the
     /// captured poses do not describe a turn / a nod.
     pub fn calibrate(&mut self, step: CalibrationStep) -> Result<bool, String> {
+        if step == CalibrationStep::Reset {
+            self.axes = HeadPose::identity();
+            self.calibration = Calibration::default();
+            return Ok(false);
+        }
+        let raw = self.last_raw.ok_or(NO_SAMPLE)?;
         match step {
-            CalibrationStep::Reset => {
-                self.axes = HeadPose::identity();
-                self.calibration = Calibration::default();
-                Ok(false)
-            }
+            CalibrationStep::Reset => unreachable!("handled above"),
             CalibrationStep::Front => {
                 // Looking ahead is also the recenter.
-                self.reference = self.last_raw;
+                self.reference = raw;
                 self.calibration = Calibration {
-                    front: Some(self.last_raw),
+                    front: Some(raw),
                     left: None,
                 };
                 Ok(false)
@@ -477,11 +507,11 @@ impl HeadTracking {
                 let Some(front) = self.calibration.front else {
                     return Err("look ahead first (step 1) before turning left".into());
                 };
-                let turn = front.conjugate().mul(self.last_raw);
+                let turn = front.conjugate().mul(raw);
                 if turn.axis().is_none() {
                     return Err("the head did not turn: no rotation between the two poses".into());
                 }
-                self.calibration.left = Some(self.last_raw);
+                self.calibration.left = Some(raw);
                 Ok(false)
             }
             CalibrationStep::Up => {
@@ -496,7 +526,7 @@ impl HeadTracking {
                     .mul(left)
                     .axis()
                     .ok_or_else(|| "the turn had no rotation".to_string())?;
-                let nod = front.conjugate().mul(self.last_raw).axis().ok_or_else(|| {
+                let nod = front.conjugate().mul(raw).axis().ok_or_else(|| {
                     "the head did not nod: no rotation between the poses".to_string()
                 })?;
                 // Orthonormalise: right ⟂ up, front = up × right.
@@ -539,7 +569,7 @@ impl HeadTracking {
         current: HeadPose,
         now: std::time::Instant,
     ) -> HeadPose {
-        self.last_raw = raw;
+        self.last_raw = Some(raw);
         let target = self.world_to_head(raw);
         let dt = match self.last_packet.replace(now) {
             Some(prev) => now
@@ -566,8 +596,11 @@ impl HeadTracking {
     }
 
     /// Capture the current raw orientation as the new "forward" reference.
-    pub fn recenter(&mut self) {
-        self.reference = self.last_raw;
+    /// `Err` with the reason, and nothing changed, when the stream in use has
+    /// sent none yet.
+    pub fn recenter(&mut self) -> Result<(), &'static str> {
+        self.reference = self.last_raw.ok_or(NO_SAMPLE)?;
+        Ok(())
     }
 }
 
@@ -637,7 +670,7 @@ mod tests {
         // Look 40° right, recenter: the rendered pose must become identity.
         let raw = HeadPose::from_euler_deg(40.0, 0.0, 0.0);
         ht.ingest(raw, HeadPose::identity(), std::time::Instant::now());
-        ht.recenter();
+        ht.recenter().unwrap();
         let pose = ht.ingest(raw, HeadPose::identity(), std::time::Instant::now());
         approx(pose, HeadPose::identity());
     }
@@ -696,7 +729,7 @@ mod tests {
             ..Default::default()
         };
         feed(&mut plain, HeadPose::identity());
-        plain.recenter();
+        plain.recenter().unwrap();
         let wrong = feed(&mut plain, head).rotate([0.0, 1.0, 0.0]);
         assert!(
             wrong[2].abs() > 0.1,
@@ -712,6 +745,15 @@ mod tests {
     #[test]
     fn calibration_refuses_bad_steps() {
         let mut ht = HeadTracking::default();
+        // Before any sample: nothing to capture.
+        assert!(ht.calibrate(CalibrationStep::Front).is_err());
+        assert!(ht.recenter().is_err());
+        assert_eq!(ht.calibration.step(), 0);
+        ht.ingest(
+            HeadPose::identity(),
+            HeadPose::identity(),
+            std::time::Instant::now(),
+        );
         assert!(ht.calibrate(CalibrationStep::Left).is_err());
         assert!(ht.calibrate(CalibrationStep::Up).is_err());
         assert_eq!(ht.calibrate(CalibrationStep::Front), Ok(false));

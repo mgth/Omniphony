@@ -114,11 +114,11 @@ impl Output {
     /// current heading".
     pub fn osc(settings: &OscSettings, recenter: Arc<AtomicBool>) -> Result<Self> {
         validate_osc_address(&settings.address)?;
-        let target = settings
+        let resolved = settings
             .target
             .to_socket_addrs()
-            .with_context(|| format!("resolving OSC target {}", settings.target))?
-            .next()
+            .with_context(|| format!("resolving OSC target {}", settings.target))?;
+        let target = preferred_target(resolved)
             .with_context(|| format!("no socket address resolved for {}", settings.target))?;
         let bind: SocketAddr = if target.is_ipv4() {
             ([0, 0, 0, 0], 0).into()
@@ -186,6 +186,20 @@ impl Output {
             Sink::Osc(osc) => osc.send(Orientation::from_xyzw(xyzw)),
         }
     }
+}
+
+/// The address to send to among those a target resolved to: the first IPv4
+/// one, else the first. The engine listens on IPv4, and `localhost` usually
+/// resolves to `::1` first.
+fn preferred_target(resolved: impl IntoIterator<Item = SocketAddr>) -> Option<SocketAddr> {
+    let mut first = None;
+    for addr in resolved {
+        if addr.is_ipv4() {
+            return Some(addr);
+        }
+        first = first.or(Some(addr));
+    }
+    first
 }
 
 /// Shortest gap between two OSC sends for a rate cap of `max_hz` (positive and
@@ -395,6 +409,17 @@ mod tests {
         };
         assert_eq!(m.addr, "/test");
         assert_eq!(m.args.len(), 4);
+    }
+
+    #[test]
+    fn a_dual_stack_target_is_reached_over_ipv4() {
+        let v6: SocketAddr = "[::1]:9000".parse().unwrap();
+        let other_v6: SocketAddr = "[::2]:9000".parse().unwrap();
+        let v4: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        assert_eq!(preferred_target([v6, v4]), Some(v4));
+        assert_eq!(preferred_target([v4, v6]), Some(v4));
+        assert_eq!(preferred_target([v6, other_v6]), Some(v6));
+        assert_eq!(preferred_target([]), None);
     }
 
     #[test]

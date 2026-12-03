@@ -71,6 +71,10 @@ pub struct Device {
     pub notify_delay: Duration,
     /// How long a command's acknowledgement takes.
     pub ack_delay: Duration,
+    /// How long a start / stop command takes to take effect.
+    pub apply_delay: Duration,
+    /// Acknowledge a stop command without obeying it.
+    pub ignore_stop: bool,
     /// How long reading the battery takes, and what it says.
     pub battery_delay: Duration,
     pub battery: u8,
@@ -81,6 +85,8 @@ pub struct Device {
     notifying: HashSet<String>,
     pending: Option<Pending>,
     last_frame: Option<Instant>,
+    /// A command to apply: when, and whether it starts the stream.
+    command: Option<(Instant, bool)>,
 }
 
 impl Device {
@@ -332,6 +338,9 @@ fn tick(conn: &Connection, state: &mut State) {
             if std::mem::take(&mut device.lose_link) && device.connected {
                 device.drop_link();
                 emit_dropped(conn, &path);
+            }
+            if let Some((_, start)) = device.command.take_if(|(due, _)| now >= *due) {
+                device.streaming = start && device.connected;
             }
             let streams = device.connected && device.streaming && !device.notifying.is_empty();
             if streams && device.last_frame.is_none_or(|t| now >= t + FRAME) {
@@ -606,7 +615,10 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
         }
         "WriteValue" => {
             let value: Vec<u8> = msg.get1().unwrap_or_default();
-            device.streaming = value.get(4) == Some(&1);
+            let start = value.get(4) == Some(&1);
+            if start || !device.ignore_stop {
+                device.command = Some((Instant::now() + device.apply_delay, start));
+            }
             let due = Instant::now() + device.ack_delay;
             state.delayed.push((due, msg.method_return()));
             return None;

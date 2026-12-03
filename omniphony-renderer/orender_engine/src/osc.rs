@@ -1287,21 +1287,13 @@ fn collect_f32(args: &[rosc::OscType]) -> Vec<f32> {
 fn apply_head_tracking_packet(packet: &OscPacket, ctrl: &RendererControl) -> bool {
     match packet {
         OscPacket::Message(msg) => {
-            let format = {
-                let live = ctrl.live.read();
-                if !live.binaural.tracking.accepts_osc(&msg.addr) {
-                    return false;
-                }
-                live.binaural.tracking.format
-            };
-            let args = collect_f32(&msg.args);
-            match format.parse(&args) {
-                Some(raw) => {
-                    crate::head_tracker::ingest_pose(ctrl, raw);
-                    true
-                }
-                None => false,
+            // Most messages are not poses: leave the write lock to those that
+            // are, which are checked again under it.
+            if !ctrl.live.read().binaural.tracking.accepts_osc(&msg.addr) {
+                return false;
             }
+            let args = collect_f32(&msg.args);
+            crate::head_tracker::ingest_osc_pose(ctrl, &msg.addr, &args)
         }
         OscPacket::Bundle(bundle) => {
             let mut updated = false;

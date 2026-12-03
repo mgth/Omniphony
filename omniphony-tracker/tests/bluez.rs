@@ -10,7 +10,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bluez_sim::{AUTH_REJECTED, Sim};
+use bluez_sim::{AUTH_REJECTED, Device, Sim};
 
 const BIN: &str = env!("CARGO_BIN_EXE_omniphony-tracker");
 const SECOND: Duration = Duration::from_secs(1);
@@ -316,6 +316,37 @@ fn diagnostics_leave_a_streaming_link_up() {
     assert_ok(&sim, &["gatt"]);
     assert_eq!(sim.calls("Disconnect hci0/01"), 0, "{}", sim.log());
     helper.assert_streams_for(2 * SECOND);
+}
+
+/// The stop verdict is about the notifications after the stop took effect.
+#[test]
+fn a_stop_is_judged_on_what_follows_it() {
+    const STOP: [&str; 4] = ["probe", "--stop", "--secs", "1"];
+    let streaming = |d: &mut Device| {
+        d.connected = true;
+        d.streaming = true;
+    };
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        streaming(d);
+        d.ack_delay = Duration::from_millis(100);
+        d.apply_delay = Duration::from_millis(100);
+    });
+    let text = assert_ok(&sim, &STOP);
+    assert!(
+        text.contains("0 in the 1s after — stream stopped"),
+        "{text}"
+    );
+    // Nothing streams any more: no verdict on a second stop.
+    let text = assert_ok(&sim, &STOP);
+    assert!(text.contains("nothing was streaming"), "{text}");
+
+    sim.edit("hci0", 1, |d| {
+        streaming(d);
+        d.ignore_stop = true;
+    });
+    let text = assert_ok(&sim, &STOP);
+    assert!(text.contains("enable=0 not honoured"), "{text}");
 }
 
 #[test]

@@ -2178,19 +2178,25 @@ fn debug_assert_bumped_after_publish() {
 /// The live cell's publish hook ([`LiveCell::with_publish_hook`]): bump
 /// `binaural.tracking.helper_revision` when a write changes an option the
 /// tracker helper depends on — the source, the Sony port or the output
-/// mode — and keep it otherwise, whatever the writer left there.
+/// mode — and keep it otherwise, whatever the writer left there. And forget
+/// the tracker's samples when a write changes the stream they come from
+/// (`HeadTracking::same_stream`), in the same publication, whichever path the
+/// option was written by.
 ///
 /// Runs on the writer's thread. The comparison is the control side's: the
 /// render thread then compares one integer per frame. The render thread's
 /// own rare writes (a clipping frame folding into the master gain) run it
 /// too, after the clone of the whole params a write costs anyway.
-pub fn note_helper_option_writes(base: &LiveParams, draft: &mut LiveParams) {
+pub fn note_tracking_writes(base: &LiveParams, draft: &mut LiveParams) {
     let (old, new) = (&base.binaural, &draft.binaural);
     let changed = old.output_mode != new.output_mode
         || old.tracking.source != new.tracking.source
         || old.tracking.sony_port != new.tracking.sony_port;
     draft.binaural.tracking.helper_revision =
         base.binaural.tracking.helper_revision + u64::from(changed);
+    if !base.binaural.tracking.same_stream(&draft.binaural.tracking) {
+        draft.binaural.tracking.forget_samples();
+    }
 }
 
 impl RendererControl {
@@ -2208,7 +2214,7 @@ impl RendererControl {
     ) -> Arc<Self> {
         Arc::new(Self {
             measurement: crate::measurement::MeasurementControl::default(),
-            live: LiveCell::with_publish_hook(live, note_helper_option_writes),
+            live: LiveCell::with_publish_hook(live, note_tracking_writes),
             topology: ArcSwap::new(Arc::new(initial_topology)),
             editable_layout: Mutex::new(editable_layout),
             backend_rebuild_params: RwLock::new(backend_rebuild_params),
@@ -3281,6 +3287,56 @@ impl RendererControl {
 #[cfg(test)]
 mod helper_revision_tests {
     use crate::binaural::HeadTrackingSource;
+
+    /// Every way to change where poses come from drops the samples of the
+    /// stream before, and the other options keep them.
+    #[test]
+    fn a_change_of_stream_forgets_the_samples_of_the_one_before() {
+        use crate::binaural::{CalibrationStep, HeadPose, HeadTracking, HeadTrackingFormat};
+        let control = crate::test_support::fixture_control();
+        let write = |f: &dyn Fn(&mut HeadTracking)| f(&mut control.live.write().binaural.tracking);
+        let captured = || {
+            let live = control.live.read();
+            let t = &live.binaural.tracking;
+            (t.last_raw.is_some(), t.calibration.step())
+        };
+        let feed = || {
+            write(&|t| {
+                t.ingest(
+                    HeadPose::from_euler_deg(90.0, 0.0, 0.0),
+                    HeadPose::identity(),
+                    std::time::Instant::now(),
+                );
+                t.calibrate(CalibrationStep::Front).unwrap();
+            });
+            assert_eq!(captured(), (true, 1));
+        };
+        let changes: [&dyn Fn(&mut HeadTracking); 5] = [
+            &|t| t.address = Some("/rot".into()),
+            &|t| t.format = HeadTrackingFormat::Euler,
+            &|t| t.source = HeadTrackingSource::Sony,
+            &|t| t.sony_port = 4251,
+            &|t| t.source = HeadTrackingSource::Nx,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            feed();
+            write(change);
+            assert_eq!(captured(), (false, 0), "change {i}");
+            let reference = control.live.read().binaural.tracking.reference;
+            write(&|t| assert!(t.recenter().is_err(), "change {i}"));
+            let live = control.live.read();
+            assert_eq!(live.binaural.tracking.reference, reference, "change {i}");
+        }
+        // Nx reads neither the port nor the OSC options.
+        feed();
+        write(&|t| {
+            t.sony_port = 4243;
+            t.address = None;
+            t.smoothing = 0.5;
+            t.invert = true;
+        });
+        assert_eq!(captured(), (true, 1));
+    }
 
     /// Every published change of an option the tracker helper depends on
     /// bumps the revision — a return to an earlier value included — and
