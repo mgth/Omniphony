@@ -22,6 +22,9 @@ pub enum NxError {
     #[error("the tracker did not connect within {0} s")]
     ConnectTimeout(u64),
 
+    #[error("interrupted")]
+    Interrupted,
+
     #[error("bluetooth error: {0}")]
     Bt(#[from] btleplug::Error),
 }

@@ -144,6 +144,10 @@ fn spawn_recenter_reader(flag: Arc<AtomicBool>) {
         });
 }
 
+/// How long an interrupted diagnostic has to release its link.
+#[cfg(feature = "nx")]
+const DIAGNOSTIC_GRACE: Duration = Duration::from_secs(3);
+
 #[cfg(feature = "nx")]
 fn diagnostics(command: cli::Command) -> Result<()> {
     use anyhow::Context as _;
@@ -154,20 +158,27 @@ fn diagnostics(command: cli::Command) -> Result<()> {
         .enable_all()
         .build()
         .context("starting the async runtime")?;
+    // Ctrl-C abandons the command, which drops the link it opened.
+    let shutdown = Shutdown::new().with_exit_deadline(DIAGNOSTIC_GRACE);
+    shutdown.install_signal_handler();
+    let stop = &shutdown;
     rt.block_on(async move {
         match command {
             cli::Command::Run(_) => unreachable!("handled by run()"),
             cli::Command::Scan(args) => {
-                let devices = ble::scan(std::time::Duration::from_secs(args.secs)).await?;
+                let devices =
+                    ble::interruptible(stop, ble::scan(Duration::from_secs(args.secs))).await?;
                 print_scan(&devices);
             }
             cli::Command::Battery(args) => {
-                let p = ble::connect_raw(&args.connect_options()).await?;
-                let battery = ble::read_battery(&p.peripheral).await;
-                println!("{} battery: {battery}", ble::device_address(&p.peripheral));
+                let p = ble::connect_raw(&args.connect_options(), stop).await?;
+                let read = async { Ok(ble::read_battery(&p.peripheral).await) };
+                let battery = ble::interruptible(stop, read).await;
                 p.close().await;
+                let battery = battery?;
+                println!("{} battery: {battery}", ble::device_address(&p.peripheral));
             }
-            cli::Command::Gatt(args) => gatt::dump(&args.connect_options()).await?,
+            cli::Command::Gatt(args) => gatt::dump(&args.connect_options(), stop).await?,
             cli::Command::Probe(args) => {
                 let action = if let Some(spec) = args.sweep.as_deref() {
                     gatt::ProbeAction::Sweep(parse_rate_list(spec)?)
@@ -182,10 +193,16 @@ fn diagnostics(command: cli::Command) -> Result<()> {
                         "specify one of --rate <hz>, --stop, --cmd <hex>, or --sweep <spec>"
                     );
                 };
-                gatt::probe(&args.device.connect_options(), action, args.secs).await?;
+                gatt::probe(&args.device.connect_options(), action, args.secs, stop).await?;
             }
             cli::Command::Kick(args) => {
-                gatt::kick(&args.device.connect_options(), args.secs, !args.no_rearm).await?
+                gatt::kick(
+                    &args.device.connect_options(),
+                    args.secs,
+                    !args.no_rearm,
+                    stop,
+                )
+                .await?
             }
         }
         Ok(())

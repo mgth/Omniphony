@@ -62,7 +62,7 @@ pub fn run(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdown) -> Resu
     result
 }
 
-async fn wait_shutdown(shutdown: &Shutdown) {
+pub(crate) async fn wait_shutdown(shutdown: &Shutdown) {
     while !shutdown.requested() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -148,18 +148,26 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
             info!(?name, %address, "tracker already connected — reusing link");
         } else {
             info!(?name, %address, "connecting to tracker (will wait if it is asleep)");
+            let mut requested = false;
             let connected = tokio::select! {
-                r = ble::wait_for_connection(&target) => r,
+                r = ble::wait_for_connection(&target, &mut requested) => r,
                 _ = adapters.handoff_due(PENDING_CONNECT_LIMIT, opts.address.is_none()) => {
                     // Drop the pending connect: completed here later, it
-                    // would hide the tracker from the next scan.
-                    let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await;
+                    // would hide the tracker from the next scan. Not another
+                    // client's.
+                    if requested {
+                        let _ =
+                            tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await;
+                    }
                     Err(NxError::ConnectTimeout(PENDING_CONNECT_LIMIT.as_secs()))
                 }
                 _ = wait_shutdown(shutdown) => {
                     // Drop the pending connect so BlueZ does not complete it
                     // for nobody.
-                    let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await;
+                    if requested {
+                        let _ =
+                            tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await;
+                    }
                     return Ok(());
                 }
             };
@@ -182,7 +190,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                 pause(RETRY_DELAY, shutdown).await;
                 continue;
             }
-            opened = Some(id.clone());
+            opened = requested.then(|| id.clone());
         }
 
         let ours = opened.as_ref() == Some(&id);

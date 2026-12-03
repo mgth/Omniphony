@@ -17,14 +17,17 @@ use btleplug::platform::Peripheral;
 use futures::{FutureExt, StreamExt};
 use uuid::Uuid;
 
-use super::device::{ConnectOptions, connect_raw, connect_subscribed, find_char, write_type_for};
+use super::device::{
+    ConnectOptions, connect_raw, connect_subscribed, find_char, interruptible, write_type_for,
+};
 use super::{stream, uuids};
 use crate::nx::error::NxError;
+use crate::shutdown::Shutdown;
 
 /// Connect (no start command) and print the full GATT table.
-pub async fn dump(opts: &ConnectOptions) -> Result<(), NxError> {
-    let connection = connect_raw(opts).await?;
-    let result = dump_on(&connection.peripheral).await;
+pub async fn dump(opts: &ConnectOptions, stop: &Shutdown) -> Result<(), NxError> {
+    let connection = connect_raw(opts, stop).await?;
+    let result = interruptible(stop, dump_on(&connection.peripheral)).await;
     connection.close().await;
     result
 }
@@ -86,9 +89,14 @@ pub enum ProbeAction {
 /// Write command(s) to `a011`, measuring the resulting `a015` rate after each
 /// for `secs`. A [`ProbeAction::Sweep`] reuses a single connection + stream so
 /// it does not reconnect between rates (reconnect churn wedges the BLE link).
-pub async fn probe(opts: &ConnectOptions, action: ProbeAction, secs: u64) -> Result<(), NxError> {
-    let connection = connect_subscribed(opts).await?;
-    let result = probe_on(&connection.peripheral, action, secs).await;
+pub async fn probe(
+    opts: &ConnectOptions,
+    action: ProbeAction,
+    secs: u64,
+    stop: &Shutdown,
+) -> Result<(), NxError> {
+    let connection = connect_subscribed(opts, stop).await?;
+    let result = interruptible(stop, probe_on(&connection.peripheral, action, secs)).await;
     connection.close().await;
     result
 }
@@ -190,9 +198,14 @@ async fn count_frames(p: &Peripheral, notify_uuid: Uuid, secs: u64) -> Result<u6
 /// false` it is a **control**: a second window with no intervention, to check
 /// whether a degraded stream recovers on its own — so a spontaneous recovery is
 /// not mistaken for the re-arm working (N=1 + post-hoc = Skinner's pigeon).
-pub async fn kick(opts: &ConnectOptions, secs: u64, rearm: bool) -> Result<(), NxError> {
-    let connection = connect_subscribed(opts).await?;
-    let result = kick_on(&connection.peripheral, secs, rearm).await;
+pub async fn kick(
+    opts: &ConnectOptions,
+    secs: u64,
+    rearm: bool,
+    stop: &Shutdown,
+) -> Result<(), NxError> {
+    let connection = connect_subscribed(opts, stop).await?;
+    let result = interruptible(stop, kick_on(&connection.peripheral, secs, rearm)).await;
     connection.close().await;
     result
 }

@@ -11,6 +11,7 @@ use tracing::{debug, info, warn};
 
 use super::uuids;
 use crate::nx::error::NxError;
+use crate::shutdown::Shutdown;
 
 /// Default advertised-name substring used to recognise the tracker.
 pub const DEFAULT_NAME: &str = "nx tracker";
@@ -314,7 +315,7 @@ async fn scan_adapter(
 
     let mut out = Vec::new();
     for p in adapter.peripherals().await? {
-        let (is_nx, name, rssi) = match p.properties().await? {
+        let (is_nx, name, rssi) = match properties(&p).await {
             Some(props) => (
                 name_matches(&props, DEFAULT_NAME),
                 props.local_name,
@@ -354,72 +355,131 @@ impl Connection {
 /// Locate the tracker, on whichever adapter reaches it, and bring up a
 /// connection with services discovered, WITHOUT subscribing or writing any
 /// command. Opens its own D-Bus session: for one-shot diagnostics, not loops.
-pub async fn connect_raw(opts: &ConnectOptions) -> Result<Connection, NxError> {
-    connect_any(opts, false).await
+pub async fn connect_raw(opts: &ConnectOptions, stop: &Shutdown) -> Result<Connection, NxError> {
+    connect_any(opts, false, stop).await
 }
 
 /// As [`connect_raw`], also subscribed to `a015`: an adapter refused the
 /// subscription is passed over like one that cannot connect.
-pub async fn connect_subscribed(opts: &ConnectOptions) -> Result<Connection, NxError> {
-    connect_any(opts, true).await
+pub async fn connect_subscribed(
+    opts: &ConnectOptions,
+    stop: &Shutdown,
+) -> Result<Connection, NxError> {
+    connect_any(opts, true, stop).await
 }
 
-async fn connect_any(opts: &ConnectOptions, subscribe: bool) -> Result<Connection, NxError> {
+async fn connect_any(
+    opts: &ConnectOptions,
+    subscribe: bool,
+    stop: &Shutdown,
+) -> Result<Connection, NxError> {
     let mut error: Option<NxError> = None;
+    let mut note = |key: &str, e: NxError| {
+        info!(adapter = %key, "no connection through this adapter: {e}");
+        // A failure to reach a device says more than its absence from
+        // another adapter.
+        let absent = matches!(e, NxError::NotFound(_) | NxError::NotFoundAddress(_));
+        if error.is_none() || !absent {
+            error = Some(e);
+        }
+    };
     for (key, adapter) in all_adapters().await? {
-        match connect_on(&adapter, opts, subscribe).await {
-            Ok(connection) => return Ok(connection),
-            Err(e) => {
-                info!(adapter = %key, "no connection through this adapter: {e}");
-                // A failure to reach the device says more than its absence
-                // from another adapter.
-                let absent = matches!(e, NxError::NotFound(_) | NxError::NotFoundAddress(_));
-                if error.is_none() || !absent {
-                    error = Some(e);
+        // Every matching device once, then the next adapter.
+        let mut tried = Vec::new();
+        loop {
+            let found = interruptible(stop, scan_for_match(&adapter, opts, &tried)).await;
+            let target = match found {
+                Ok(target) if tried.contains(&target.id()) => break,
+                Ok(target) => target,
+                Err(NxError::Interrupted) => {
+                    stop_scan(&adapter).await;
+                    return Err(NxError::Interrupted);
                 }
+                Err(e) => {
+                    note(&key, e);
+                    break;
+                }
+            };
+            tried.push(target.id());
+            match connect_to(target, subscribe, stop).await {
+                Ok(connection) => return Ok(connection),
+                Err(NxError::Interrupted) => return Err(NxError::Interrupted),
+                Err(e) => note(&key, e),
+            }
+            if opts.address.is_some() {
+                break;
             }
         }
     }
     Err(error.unwrap_or(NxError::NoAdapter))
 }
 
-/// One attempt through `adapter`: a single `connect()` (loops that wait for a
+/// Run `work`, abandoning it with [`NxError::Interrupted`] once `stop` is
+/// requested (Ctrl-C).
+pub async fn interruptible<T>(
+    stop: &Shutdown,
+    work: impl std::future::Future<Output = Result<T, NxError>>,
+) -> Result<T, NxError> {
+    tokio::select! {
+        r = work => r,
+        _ = crate::nx::wait_shutdown(stop) => Err(NxError::Interrupted),
+    }
+}
+
+/// Issue one `connect()`. `ours` is set when the link, if one comes up, is
+/// this request's doing (also while it is in flight, for a caller that
+/// abandons it): not when another client's was already in progress. A
+/// request of ours that outlived its reply stays ours.
+async fn request_connection(target: &Peripheral, ours: &mut bool) -> Result<(), btleplug::Error> {
+    let before = std::mem::replace(ours, true);
+    let result = target.connect().await;
+    if result.as_ref().is_err_and(is_in_progress) {
+        *ours = before;
+    }
+    result
+}
+
+/// BlueZ's answer while a connection to the device is already being made.
+fn is_in_progress(error: &btleplug::Error) -> bool {
+    format!("{error} {error:?}").contains("org.bluez.Error.InProgress")
+}
+
+/// One attempt at `target`: a single `connect()` (loops that wait for a
 /// sleeping tracker use [`wait_for_connection`]). A link it brought up is
-/// dropped if a later step fails, so that another adapter can find the device.
-async fn connect_on(
-    adapter: &Adapter,
-    opts: &ConnectOptions,
+/// dropped if a later step fails or is interrupted, so that another adapter
+/// can find the device.
+async fn connect_to(
+    target: Peripheral,
     subscribe: bool,
+    stop: &Shutdown,
 ) -> Result<Connection, NxError> {
-    let target = scan_for_match(adapter, opts, &[]).await?;
-    let name = target.properties().await?.and_then(|p| p.local_name);
+    let name = properties(&target).await.and_then(|p| p.local_name);
     let address = device_address(&target);
-    // The device may already be connected (the engine's helper streaming from
-    // it, a previous run that was killed before it could disconnect, or a
-    // wake-from-sleep). Re-issuing connect in that state yields a BlueZ "In
-    // Progress" error, so only connect if needed.
-    let opened = !target.is_connected().await.unwrap_or(false);
-    let connection = Connection {
-        peripheral: target,
-        opened,
-    };
-    let target = &connection.peripheral;
-    let result = async {
-        if opened {
-            info!(?name, %address, "connecting to tracker");
-            target.connect().await?;
-        } else {
+    let mut opened = false;
+    let result = interruptible(stop, async {
+        // The device may already be connected (the engine's helper streaming
+        // from it, a previous run that was killed before it could disconnect,
+        // or a wake-from-sleep). Re-issuing connect in that state yields a
+        // BlueZ "In Progress" error, so only connect if needed.
+        if target.is_connected().await.unwrap_or(false) {
             info!(?name, %address, "tracker already connected — reusing link");
+        } else {
+            info!(?name, %address, "connecting to tracker");
+            request_connection(&target, &mut opened).await?;
         }
         target.discover_services().await?;
         if subscribe {
-            let notify = find_char(target, uuids::CHAR_NOTIFY)
+            let notify = find_char(&target, uuids::CHAR_NOTIFY)
                 .ok_or(NxError::MissingCharacteristic("a015 (notify)"))?;
             target.subscribe(&notify).await?;
         }
         Ok(())
-    }
+    })
     .await;
+    let connection = Connection {
+        peripheral: target,
+        opened,
+    };
     match result {
         Ok(()) => Ok(connection),
         Err(e) => {
@@ -439,11 +499,12 @@ async fn connect_on(
 /// already owns one, so a retry on the same adapter after a failed
 /// enumeration would otherwise stay stuck on "busy".
 ///
-/// When looking by name, another match is preferred to the devices in
-/// `tried` (which did not answer, or not usefully): one of those is returned
-/// only once it has been seen in this window and others have had
-/// [`OTHERS_FIRST`] to show up, or at the window's end. The least recently
-/// tried comes first. A device asked for by address is returned as is.
+/// When looking by name, a match that is heard in this window or connected is
+/// returned at once, unless it is in `tried` (did not answer, or not
+/// usefully). Live ones get [`LIVE_FIRST`] to show up; then one only cached
+/// is taken, or a tried one that is heard or connected, and at the window's
+/// end any. The least recently tried comes first. A device asked for by
+/// address is returned as is.
 pub async fn scan_for_match(
     adapter: &Adapter,
     opts: &ConnectOptions,
@@ -465,13 +526,8 @@ pub async fn scan_for_match(
             let matches = find_matches(adapter, opts).await?;
             let now = Instant::now();
             let expired = now >= deadline;
-            // Cached by BlueZ or not, a device heard in this window has an
-            // RSSI; the other backends only list those heard.
-            let candidates: Vec<_> = matches
-                .iter()
-                .map(|(p, rssi)| (p.id(), rssi.is_some()))
-                .collect();
-            let settled = now.duration_since(started) >= OTHERS_FIRST;
+            let candidates: Vec<_> = matches.iter().map(|(p, live)| (p.id(), *live)).collect();
+            let settled = now.duration_since(started) >= LIVE_FIRST;
             if let Some(i) = choose(&candidates, tried, settled, expired) {
                 return Ok(matches[i].0.clone());
             }
@@ -489,11 +545,11 @@ pub async fn scan_for_match(
     result
 }
 
-/// How long a window leaves other trackers to show up before one already
-/// tried is taken again.
-const OTHERS_FIRST: Duration = Duration::from_secs(3);
+/// How long a window leaves live trackers to show up before one that is only
+/// cached, or was already tried, is taken.
+const LIVE_FIRST: Duration = Duration::from_secs(3);
 
-/// Which of the `candidates` (id, heard in this window) to connect to (see
+/// Which of the `candidates` (id, heard now or connected) to connect to (see
 /// [`scan_for_match`]).
 fn choose<Id: PartialEq>(
     candidates: &[(Id, bool)],
@@ -505,16 +561,17 @@ fn choose<Id: PartialEq>(
     let new = candidates
         .iter()
         .enumerate()
-        .filter(|(_, (id, _))| rank(id).is_none())
-        .min_by_key(|(_, (_, heard))| !*heard);
+        .filter(|(_, (id, live))| rank(id).is_none() && (*live || settled || expired))
+        .min_by_key(|(_, (_, live))| !*live);
     if let Some((i, _)) = new {
         return Some(i);
     }
     candidates
         .iter()
         .enumerate()
-        .filter(|(_, (_, heard))| expired || (settled && *heard))
-        .min_by_key(|(_, (id, heard))| (!*heard, rank(id)))
+        // All tried, or new ones still given time to be heard.
+        .filter(|(_, (id, live))| rank(id).is_some() && (expired || (settled && *live)))
+        .min_by_key(|(_, (id, live))| (!*live, rank(id)))
         .map(|(i, _)| i)
 }
 
@@ -641,12 +698,15 @@ pub fn log_battery(battery: BatteryStatus) {
 /// Waits for as long as it takes, the right thing for a sleeping tracker on
 /// the only adapter; the caller bounds it when there is another adapter to
 /// try ([`Adapters::handoff_due`]).
-pub async fn wait_for_connection(target: &Peripheral) -> Result<(), NxError> {
+///
+/// `ours` tells whether the link (or the pending request, if the wait is
+/// abandoned) is this process's, see [`request_connection`].
+pub async fn wait_for_connection(target: &Peripheral, ours: &mut bool) -> Result<(), NxError> {
     const POLL: Duration = Duration::from_secs(2);
     const REARM_EVERY: Duration = Duration::from_secs(60);
     const HINT_EVERY: Duration = Duration::from_secs(120);
 
-    if let Err(e) = target.connect().await {
+    if let Err(e) = request_connection(target, ours).await {
         if is_definitive(&e) {
             return Err(e.into());
         }
@@ -668,7 +728,7 @@ pub async fn wait_for_connection(target: &Peripheral) -> Result<(), NxError> {
         if now.duration_since(last_rearm) >= REARM_EVERY {
             // Re-arm in case the pending connect was dropped; "In Progress" (one
             // is still pending) is expected and harmless here.
-            if let Err(e) = target.connect().await {
+            if let Err(e) = request_connection(target, ours).await {
                 if is_definitive(&e) {
                     return Err(e.into());
                 }
@@ -753,24 +813,39 @@ fn name_matches(props: &PeripheralProperties, wanted: &str) -> bool {
         .any(|name| name.to_lowercase().contains(wanted))
 }
 
-/// The peripherals known to the adapter that match `opts`, with their RSSI.
+/// The device's properties, if they can be read: one that cannot (it went
+/// away since it was listed) says nothing about the others.
+async fn properties(p: &Peripheral) -> Option<PeripheralProperties> {
+    match p.properties().await {
+        Ok(props) => props,
+        Err(e) => {
+            debug!(address = %device_address(p), %e, "reading properties failed");
+            None
+        }
+    }
+}
+
+/// The peripherals known to the adapter that match `opts`, and whether each
+/// is live: heard in this window (BlueZ lists cached devices too, but those
+/// have no RSSI) or connected. The one asked for by address counts as live.
 async fn find_matches(
     adapter: &Adapter,
     opts: &ConnectOptions,
-) -> Result<Vec<(Peripheral, Option<i16>)>, NxError> {
+) -> Result<Vec<(Peripheral, bool)>, NxError> {
     let wanted_name = opts.name_contains.to_lowercase();
     let mut found = Vec::new();
     for p in adapter.peripherals().await? {
         if let Some(addr) = &opts.address {
             if device_address(&p).eq_ignore_ascii_case(addr) {
-                return Ok(vec![(p, None)]);
+                return Ok(vec![(p, true)]);
             }
             continue;
         }
-        if let Some(props) = p.properties().await?
+        if let Some(props) = properties(&p).await
             && name_matches(&props, &wanted_name)
         {
-            found.push((p, props.rssi));
+            let live = props.rssi.is_some() || p.is_connected().await.unwrap_or(false);
+            found.push((p, live));
         }
     }
     Ok(found)
@@ -819,7 +894,7 @@ mod tests {
 
     #[test]
     fn another_tracker_comes_before_those_already_tried() {
-        // (candidates (id, heard), tried, settled, expired) -> index
+        // (candidates (id, live), tried, settled, expired) -> index
         type Case = (
             &'static [(u8, bool)],
             &'static [u8],
@@ -827,10 +902,13 @@ mod tests {
             bool,
             Option<usize>,
         );
-        let cases: [Case; 8] = [
+        let cases: [Case; 10] = [
+            // Only cached: after the live ones had time to show up.
+            (&[(1, false)], &[], true, false, Some(0)),
+            (&[(1, false), (2, true)], &[2], false, false, None),
             // Of two new ones, the one heard now.
             (&[(1, false), (2, true)], &[], false, false, Some(1)),
-            (&[(1, false)], &[], false, false, Some(0)),
+            (&[(1, false)], &[], false, false, None),
             (&[(1, true), (2, false)], &[1], true, false, Some(1)),
             // Only the tried one: not at once, not while unheard.
             (&[(1, true)], &[1], false, false, None),
@@ -930,6 +1008,23 @@ mod definitive_tests {
             assert!(is_definitive(&E::RuntimeError(text.into())), "{text}");
         }
         assert!(!is_definitive(&E::RuntimeError("busy".into())));
+    }
+
+    #[test]
+    fn another_clients_request_is_recognised() {
+        assert!(super::is_in_progress(&other(
+            "org.bluez.Error.InProgress: In Progress"
+        )));
+        assert!(!super::is_in_progress(&E::TimedOut(Duration::from_secs(
+            25
+        ))));
+        #[cfg(target_os = "linux")]
+        assert!(super::is_in_progress(&E::from(
+            bluez_async::BluetoothError::DbusError(dbus::Error::new_custom(
+                "org.bluez.Error.InProgress",
+                "In Progress"
+            ))
+        )));
     }
 
     #[test]
