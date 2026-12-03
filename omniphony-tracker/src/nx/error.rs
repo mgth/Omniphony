@@ -28,6 +28,9 @@ pub enum NxError {
     #[error("interrupted")]
     Interrupted,
 
+    #[error("writing the output failed: {0}")]
+    Output(#[from] std::io::Error),
+
     #[error("bluetooth error: {0}")]
     Bt(#[from] btleplug::Error),
 }

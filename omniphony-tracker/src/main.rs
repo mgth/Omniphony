@@ -13,6 +13,8 @@ mod shutdown;
 mod sony;
 
 use std::io::BufRead as _;
+#[cfg(feature = "nx")]
+use std::io::Write as _;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -168,7 +170,7 @@ fn diagnostics(command: cli::Command) -> Result<()> {
             cli::Command::Scan(args) => {
                 let devices =
                     ble::interruptible(stop, ble::scan(Duration::from_secs(args.secs))).await?;
-                print_scan(&devices);
+                print_scan(&devices)?;
             }
             cli::Command::Battery(args) => {
                 let p = ble::connect_raw(&args.connect_options(), stop).await?;
@@ -176,7 +178,11 @@ fn diagnostics(command: cli::Command) -> Result<()> {
                 let battery = ble::interruptible(stop, read).await;
                 p.close().await;
                 let battery = battery?;
-                println!("{} battery: {battery}", ble::device_address(&p.peripheral));
+                writeln!(
+                    std::io::stdout(),
+                    "{} battery: {battery}",
+                    ble::device_address(&p.peripheral)
+                )?;
             }
             cli::Command::Gatt(args) => gatt::dump(&args.connect_options(), stop).await?,
             cli::Command::Probe(args) => {
@@ -211,18 +217,26 @@ fn diagnostics(command: cli::Command) -> Result<()> {
 
 /// Pretty-print the result of a BLE scan.
 #[cfg(feature = "nx")]
-fn print_scan(devices: &[nx::ble::ScannedDevice]) {
+fn print_scan(devices: &[nx::ble::ScannedDevice]) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
     if devices.is_empty() {
-        println!("No BLE devices found. Is Bluetooth powered on? (see README.md)");
-        return;
+        return writeln!(
+            out,
+            "No BLE devices found. Is Bluetooth powered on? (see README.md)"
+        );
     }
-    println!("{:<20} {:>5}  {:<28}", "ADDRESS", "RSSI", "NAME");
+    writeln!(out, "{:<20} {:>5}  {:<28}", "ADDRESS", "RSSI", "NAME")?;
     for d in devices {
         let rssi = d.rssi.map(|r| r.to_string()).unwrap_or_else(|| "?".into());
         let name = d.name.clone().unwrap_or_else(|| "(unknown)".into());
         let marker = if d.is_nx { "  <-- Nx tracker" } else { "" };
-        println!("{:<20} {:>5}  {:<28} {}", d.address, rssi, name, marker);
+        writeln!(
+            out,
+            "{:<20} {:>5}  {:<28} {}",
+            d.address, rssi, name, marker
+        )?;
     }
+    Ok(())
 }
 
 /// Parse a `probe --sweep` spec: a comma list ("50,60,70") or a range

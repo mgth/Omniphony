@@ -24,6 +24,16 @@ use super::{stream, uuids};
 use crate::nx::error::NxError;
 use crate::shutdown::Shutdown;
 
+/// Print a line. A reader that left is an error, not a panic, and one that
+/// does not read blocks no task of the runtime: either way the command still
+/// releases its link.
+async fn print(line: impl Into<String>) -> Result<(), NxError> {
+    use std::io::Write as _;
+    let line = line.into();
+    let written = tokio::task::spawn_blocking(move || writeln!(std::io::stdout(), "{line}"));
+    Ok(written.await.map_err(std::io::Error::other)??)
+}
+
 /// Connect (no start command) and print the full GATT table.
 pub async fn dump(opts: &ConnectOptions, stop: &Shutdown) -> Result<(), NxError> {
     let connection = connect_raw(opts, stop).await?;
@@ -34,20 +44,22 @@ pub async fn dump(opts: &ConnectOptions, stop: &Shutdown) -> Result<(), NxError>
 
 async fn dump_on(p: &Peripheral) -> Result<(), NxError> {
     let name = p.properties().await?.and_then(|pr| pr.local_name);
-    println!(
+    print(format!(
         "Connected: {} ({})\n",
         name.as_deref().unwrap_or("(unknown)"),
         super::device::device_address(p)
-    );
+    ))
+    .await?;
 
     let mut services: Vec<_> = p.services().into_iter().collect();
     services.sort_by_key(|s| s.uuid);
     for service in services {
-        println!(
+        print(format!(
             "Service {} {}",
             short_uuid(&service.uuid),
             label(&service.uuid)
-        );
+        ))
+        .await?;
         let mut chars: Vec<Characteristic> = service.characteristics.into_iter().collect();
         chars.sort_by_key(|c| c.uuid);
         for c in chars {
@@ -60,15 +72,16 @@ async fn dump_on(p: &Peripheral) -> Result<(), NxError> {
                 .as_deref()
                 .map(|v| format!("  = {}", render_value(v)))
                 .unwrap_or_default();
-            println!(
+            print(format!(
                 "  {}  {:<26} {}{}",
                 short_uuid(&c.uuid),
                 props_str(c.properties),
                 label(&c.uuid),
                 rendered
-            );
+            ))
+            .await?;
         }
-        println!();
+        print("").await?;
     }
     Ok(())
 }
@@ -159,19 +172,29 @@ async fn probe_on(p: &Peripheral, action: ProbeAction, secs: u64) -> Result<(), 
         }
         let hz = count as f64 / start.elapsed().as_secs_f64().max(1e-9);
         if !written {
-            println!("{label}: the write was still unacknowledged after {secs}s");
+            print(format!(
+                "{label}: the write was still unacknowledged after {secs}s"
+            ))
+            .await?;
             write.await?;
         }
         if is_stop {
             if count == 0 {
-                println!("{label}: no notifications in {secs}s — stream stopped");
+                print(format!(
+                    "{label}: no notifications in {secs}s — stream stopped"
+                ))
+                .await?;
             } else {
-                println!(
+                print(format!(
                     "{label}: still {count} notifications ({hz:.1} Hz) — enable=0 not honoured"
-                );
+                ))
+                .await?;
             }
         } else {
-            println!("{label:>12} -> {hz:>6.1} Hz  ({count} frames, {last_len} B)");
+            print(format!(
+                "{label:>12} -> {hz:>6.1} Hz  ({count} frames, {last_len} B)"
+            ))
+            .await?;
         }
     }
     Ok(())
@@ -218,13 +241,14 @@ async fn kick_on(p: &Peripheral, secs: u64, rearm: bool) -> Result<(), NxError> 
     let secs = secs.max(1);
 
     let before = count_frames(p, notify_char.uuid, secs).await?;
-    println!(
+    print(format!(
         "baseline:      {before:>4} frames / {secs}s  ({:.1} Hz)",
         before as f64 / secs as f64
-    );
+    ))
+    .await?;
 
     if rearm {
-        println!("re-arming: unsubscribe -> subscribe (CCCD 1->0->1) + start…");
+        print("re-arming: unsubscribe -> subscribe (CCCD 1->0->1) + start…").await?;
         p.unsubscribe(&notify_char).await?;
         p.subscribe(&notify_char).await?;
         p.write(
@@ -234,13 +258,14 @@ async fn kick_on(p: &Peripheral, secs: u64, rearm: bool) -> Result<(), NxError> 
         )
         .await?;
     } else {
-        println!("control: NO re-arm — measuring a second window to test self-recovery…");
+        print("control: NO re-arm — measuring a second window to test self-recovery…").await?;
     }
     let after = count_frames(p, notify_char.uuid, secs).await?;
-    println!(
+    print(format!(
         "after:         {after:>4} frames / {secs}s  ({:.1} Hz)",
         after as f64 / secs as f64
-    );
+    ))
+    .await?;
 
     // A rise in the second window only implicates the re-arm if it does NOT
     // happen in the `--no-rearm` control. A full stall (0 Hz) appears firmware-
@@ -249,20 +274,23 @@ async fn kick_on(p: &Peripheral, secs: u64, rearm: bool) -> Result<(), NxError> 
     let r_after = after as f64 / secs as f64;
     let rose = after >= before + before / 3 + 5;
     if rose && rearm {
-        println!(
+        print(format!(
             "=> rate rose after re-arm: {r_before:.1} -> {r_after:.1} Hz — but N=1: run \
              `kick --no-rearm` on a degraded stream to rule out spontaneous self-recovery \
              before crediting the re-arm."
-        );
+        ))
+        .await?;
     } else if rose {
-        println!(
+        print(format!(
             "=> control: rate rose to {r_after:.1} Hz WITHOUT any re-arm — self-recovery; \
              the re-arm is not what fixes it."
-        );
+        ))
+        .await?;
     } else if after == 0 {
-        println!("=> full stall (0 Hz) — no GATT path revived it; short-press the device button.");
+        print("=> full stall (0 Hz) — no GATT path revived it; short-press the device button.")
+            .await?;
     } else {
-        println!("=> no change ({r_after:.1} Hz).");
+        print(format!("=> no change ({r_after:.1} Hz).")).await?;
     }
     Ok(())
 }

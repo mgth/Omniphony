@@ -278,6 +278,9 @@ pub fn init_logging(verbose: u8) {
         .with_target(false)
         .with_ansi(false)
         .with_writer(std::io::stderr)
+        // Reported on stderr too, with a panic when it is closed (the reader
+        // left): the link would not be released.
+        .log_internal_errors(false)
         .init();
 }
 

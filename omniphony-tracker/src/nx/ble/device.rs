@@ -326,8 +326,15 @@ async fn scan_adapter(
 ) -> Result<Vec<ScannedDevice>, NxError> {
     adapter.start_scan(ScanFilter::default()).await?;
     tokio::time::sleep(duration).await;
+    // Before the discovery stops: BlueZ then forgets what only it had seen,
+    // and every signal strength.
+    let seen = sightings(adapter).await;
     stop_scan(adapter).await;
+    seen
+}
 
+/// Every device the adapter knows now.
+async fn sightings(adapter: &Adapter) -> Result<Vec<ScannedDevice>, NxError> {
     let mut out = Vec::new();
     for p in adapter.peripherals().await? {
         let (is_nx, name, rssi) = match properties(&p).await {

@@ -361,6 +361,73 @@ fn a_diagnostic_does_not_cancel_a_helpers_pending_connection() {
     assert!(sim.connecting("hci0", 1), "{}", sim.log());
 }
 
+#[test]
+fn an_exit_while_subscribing_drops_the_link_it_opened() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| d.notify_delay = 10 * SECOND);
+    let helper = Helper::start(&sim, &[]);
+    wait(10 * SECOND, || sim.calls("StartNotify hci0/01") > 0).expect("subscribes");
+    helper.stop();
+    assert!(!sim.connected("hci0", 1), "{}", sim.log());
+}
+
+#[test]
+fn an_exit_while_the_start_is_unacknowledged_drops_the_link_it_opened() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.ack_delay = 10 * SECOND;
+        d.battery_delay = 10 * SECOND;
+    });
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    helper.stop();
+    assert!(!sim.connected("hci0", 1), "{}", sim.log());
+}
+
+#[test]
+fn a_diagnostic_whose_reader_left_drops_the_link_it_opened() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    for args in [
+        &["battery"][..],
+        &["gatt"],
+        &["probe", "--rate", "50", "--secs", "1"],
+        &["kick", "--no-rearm", "--secs", "1"],
+    ] {
+        let mut child = Command::new(BIN)
+            .args(args)
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &sim.bus)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop((child.stdout.take(), child.stderr.take()));
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(1), "{args:?}");
+        assert!(!sim.connected("hci0", 1), "{args:?}\n{}", sim.log());
+    }
+}
+
+#[test]
+fn a_helper_whose_readers_left_drops_the_link_it_opened() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let mut child = Command::new(BIN)
+        .args(["run", "--source", "nx", "--output", "stdio"])
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &sim.bus)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines().map_while(Result::ok);
+    assert!(lines.any(|l| l.starts_with("P ")));
+    drop((lines, child.stderr.take()));
+    wait(5 * SECOND, || child.try_wait().unwrap().is_some()).expect("helper exits");
+    assert!(!sim.connected("hci0", 1), "{}", sim.log());
+}
+
 // ── Where diagnostics look ──────────────────────────────────────────────────
 
 #[test]
@@ -385,6 +452,19 @@ fn diagnostics_try_every_adapter() {
     ] {
         assert_ok(&sim, args);
         assert!(!sim.connected("hci0", 1) && !sim.connected("hci1", 1));
+    }
+}
+
+#[test]
+fn a_scan_lists_what_only_its_discovery_saw() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    sim.device("hci0", 2, |d| d.found_after = Some(SECOND / 5));
+    let text = assert_ok(&sim, &["scan", "--secs", "1"]);
+    for n in 1..=2 {
+        let line = format!("AA:BB:CC:DD:EE:0{n}");
+        let line = text.lines().find(|l| l.starts_with(&line));
+        assert!(line.is_some_and(|l| l.contains("-50")), "{text}");
     }
 }
 

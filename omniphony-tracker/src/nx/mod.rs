@@ -194,25 +194,32 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
         }
 
         let ours = opened.as_ref() == Some(&id);
-        let tracker = match ble::subscribe_on(target.clone(), name).await {
-            Ok(t) => t,
-            Err(e) => {
-                warn!("subscribing to the tracker failed: {e} — retrying");
-                out.set_state(State::Connecting, Some(e.to_string()));
-                if ours
-                    && let Ok(Ok(())) =
-                        tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await
-                {
-                    opened = None;
+        let tracker =
+            match ble::interruptible(shutdown, ble::subscribe_on(target.clone(), name)).await {
+                Ok(t) => t,
+                Err(e) => {
+                    let interrupted = matches!(e, NxError::Interrupted);
+                    if !interrupted {
+                        warn!("subscribing to the tracker failed: {e} — retrying");
+                        out.set_state(State::Connecting, Some(e.to_string()));
+                    }
+                    if ours
+                        && let Ok(Ok(())) =
+                            tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await
+                    {
+                        opened = None;
+                    }
+                    if interrupted {
+                        return Ok(());
+                    }
+                    // Another adapter may be allowed what this one is refused.
+                    if !adapters.replace_if_gone().await? {
+                        adapters.advance().await?;
+                    }
+                    pause(RETRY_DELAY, shutdown).await;
+                    continue;
                 }
-                // Another adapter may be allowed what this one is refused.
-                if !adapters.replace_if_gone().await? {
-                    adapters.advance().await?;
-                }
-                pause(RETRY_DELAY, shutdown).await;
-                continue;
-            }
-        };
+            };
         info!(
             name = ?tracker.name,
             address = %tracker.address,
@@ -225,7 +232,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
         });
 
         let mut streamed = false;
-        match ble::frames(&tracker).await {
+        match ble::interruptible(shutdown, ble::frames(&tracker)).await {
             Ok(stream) => {
                 pin_mut!(stream);
                 // The start command and the battery read both run beside the
@@ -233,19 +240,23 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                 // the start, and a slow gauge must not hold back the poses.
                 let mut start = Some(tokio::spawn(ble::send_start(&tracker, opts.rate_hz)));
                 let mut battery = Battery::start(tracker.peripheral.clone());
-                streamed = follow_stream(
-                    &mut stream,
-                    &tracker,
-                    &mut start,
-                    &mut battery,
-                    out,
-                    shutdown,
-                )
-                .await;
+                // Interruptible as a whole: BlueZ can keep it waiting.
+                streamed = tokio::select! {
+                    streamed = follow_stream(
+                        &mut stream,
+                        &tracker,
+                        &mut start,
+                        &mut battery,
+                        out,
+                        shutdown,
+                    ) => streamed,
+                    _ = wait_shutdown(shutdown) => false,
+                };
                 if let Some(task) = start {
                     task.abort();
                 }
             }
+            Err(NxError::Interrupted) => {}
             Err(e) => warn!("could not subscribe to notifications: {e} — reconnecting"),
         }
         // Stream ended, link dropped, or shutdown: release the link so the

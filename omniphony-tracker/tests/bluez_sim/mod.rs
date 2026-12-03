@@ -67,6 +67,8 @@ pub struct Device {
     pub refuse_connect: Option<Refusal>,
     /// Refuse this many `StartNotify` calls (`u32::MAX`: all).
     pub refuse_notify: u32,
+    /// How long subscribing takes.
+    pub notify_delay: Duration,
     /// How long a command's acknowledgement takes.
     pub ack_delay: Duration,
     /// How long reading the battery takes, and what it says.
@@ -588,16 +590,15 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
         "StartNotify" => {
             state.log.push(format!("StartNotify {id}"));
             if device.refuse_notify > 0 {
-                device.refuse_notify = device.refuse_notify.saturating_sub(1).max(
-                    if device.refuse_notify == u32::MAX {
-                        u32::MAX
-                    } else {
-                        0
-                    },
-                );
+                if device.refuse_notify != u32::MAX {
+                    device.refuse_notify -= 1;
+                }
                 return error(msg, NOT_AUTHORIZED);
             }
             device.notifying.insert(client);
+            let due = Instant::now() + device.notify_delay;
+            state.delayed.push((due, msg.method_return()));
+            return None;
         }
         "StopNotify" => {
             state.log.push(format!("StopNotify {id}"));
