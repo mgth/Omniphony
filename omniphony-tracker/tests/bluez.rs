@@ -349,6 +349,20 @@ fn a_stop_is_judged_on_what_follows_it() {
     assert!(text.contains("enable=0 not honoured"), "{text}");
 }
 
+/// A link found up while its services are still being resolved: the battery
+/// is read once they are there, not reported absent.
+#[test]
+fn a_borrowed_link_is_read_once_its_services_are_resolved() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.connected = true;
+        d.services_after = Some(Instant::now() + 2 * SECOND);
+    });
+    let args = ["battery", "--address", "AA:BB:CC:DD:EE:01"];
+    assert!(assert_ok(&sim, &args).contains("83%"));
+    assert_eq!(sim.calls("Disconnect hci0/01"), 0, "{}", sim.log());
+}
+
 /// Another client connected between the check and the request: its link.
 #[test]
 fn a_link_another_client_wins_the_race_for_is_left_up() {

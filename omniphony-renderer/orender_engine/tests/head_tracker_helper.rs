@@ -16,9 +16,9 @@
 //! - `--source sony --sony-port 1`: reports an error and exits at once.
 //! - `--source sony --sony-port 2`: reports `waiting` and ignores its
 //!   stdin's EOF, so only a kill stops it.
-//! - `--source sony --sony-port 4`: a pose from a device `A`, half a second
-//!   later `receiving` with no device named, then from a device `B`, with no
-//!   pose, then silence.
+//! - `--source sony --sony-port 4`: a pose from a device not named, then
+//!   every half second `receiving` from a device `A`, from one not named
+//!   and from a device `B`, with no pose, then silence.
 //! - `--source sony --sony-port 3`: exits at once, saying nothing.
 //!
 //! A few tests run a whole `Engine` (the reference bridge on the demo
@@ -168,7 +168,7 @@ fn fake_helper(args: &[String]) {
     });
     if two_devices {
         let pose = "P 0 0 0.70710677 0.70710677";
-        for (device, pose) in [(r#""A""#, pose), ("null", ""), (r#""B""#, "")] {
+        for (device, pose) in [("null", pose), (r#""A""#, ""), ("null", ""), (r#""B""#, "")] {
             say(&format!(
                 r#"S {{"state":"receiving","device":{device},"battery":null,"message":null}}"#
             ));
@@ -621,10 +621,10 @@ fn a_capture_never_uses_a_sample_of_an_ended_session() {
     assert!(wait_until(WAIT, || sampled(&control)));
     assert_eq!(front(&control), Ok(false));
     let step = || control.live.read().binaural.tracking.calibration.step();
-    assert!(wait_until(WAIT, || control
-        .head_tracker_status()
-        .device
-        .is_none()));
+    let device = || control.head_tracker_status().device.clone();
+    assert!(wait_until(WAIT, || device().as_deref() == Some("A")));
+    assert_eq!(step(), 1, "the first name learnt is the same device's");
+    assert!(wait_until(WAIT, || device().is_none()));
     assert_eq!(step(), 1, "a status naming no device is about the same one");
     assert!(wait_until(WAIT, || {
         control.head_tracker_status().device.as_deref() == Some("B")

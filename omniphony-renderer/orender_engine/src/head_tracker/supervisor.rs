@@ -1043,8 +1043,9 @@ fn read_stdout(
                 // Another device, or the link to this one was lost (two
                 // trackers may share a name): another session. A status
                 // that names no device (Sony's name is optional) is not
-                // about another one.
-                let other = status.device.is_some() && status.device != device;
+                // about another one, nor is the first name learnt.
+                let named = status.device.is_some() && status.device != device;
+                let other = named && device.is_some();
                 let ended = status.state != HelperState::Receiving || other;
                 if ended && std::mem::take(&mut posed) {
                     match start_session(&shared, generation) {
@@ -1052,7 +1053,7 @@ fn read_stdout(
                         None => return,
                     }
                 }
-                if other {
+                if named {
                     device.clone_from(&status.device);
                 }
                 let mut state = shared.lock();

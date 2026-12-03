@@ -66,6 +66,8 @@ pub struct Device {
     /// Listed, but its object is gone when read.
     pub ghost: bool,
     pub refuse_connect: Option<Refusal>,
+    /// Its services show only from then on (still being resolved before).
+    pub services_after: Option<Instant>,
     /// Another client connects it just before the next `Connect` is handled.
     pub raced: bool,
     /// Refuse this many `StartNotify` calls (`u32::MAX`: all).
@@ -93,6 +95,10 @@ pub struct Device {
 }
 
 impl Device {
+    fn resolved(&self) -> bool {
+        self.services_after.is_none_or(|at| Instant::now() >= at)
+    }
+
     fn drop_link(&mut self) {
         self.connected = false;
         self.streaming = false;
@@ -430,7 +436,11 @@ fn device_props(adapter: &str, device: &Device, discovering: bool) -> PropMap {
     put(&mut p, "Blocked", false);
     put(&mut p, "LegacyPairing", false);
     put(&mut p, "Connected", device.connected);
-    put(&mut p, "ServicesResolved", device.connected);
+    put(
+        &mut p,
+        "ServicesResolved",
+        device.connected && device.resolved(),
+    );
     put(&mut p, "UUIDs", Vec::<String>::new());
     put(
         &mut p,
@@ -530,7 +540,7 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
     let id = format!("{a}/{}", &device.address[15..]);
     if member == "Introspect" {
         let mut nodes: Vec<&str> = match rest.len() {
-            1 if device.connected => CHARS.iter().map(|c| c.0).collect(),
+            1 if device.connected && device.resolved() => CHARS.iter().map(|c| c.0).collect(),
             2 => CHARS
                 .iter()
                 .filter(|c| c.0 == rest[1])

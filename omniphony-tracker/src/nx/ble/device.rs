@@ -486,6 +486,29 @@ fn is_in_progress(error: &btleplug::Error) -> bool {
     format!("{error} {error:?}").contains("org.bluez.Error.InProgress")
 }
 
+/// How long a connected device has to show its services, and how often they
+/// are read meanwhile.
+const SERVICES_TIMEOUT: Duration = Duration::from_secs(10);
+const SERVICES_POLL: Duration = Duration::from_millis(200);
+
+/// Read the device's services once they are all there: a link found up (or
+/// just made) may be reported before its services are resolved, and a
+/// characteristic not listed yet is not an absent one. They are taken as
+/// complete when two readings in a row list the same, or at the timeout.
+async fn discover(target: &Peripheral) -> Result<(), NxError> {
+    let deadline = Instant::now() + SERVICES_TIMEOUT;
+    let mut before = 0;
+    loop {
+        target.discover_services().await?;
+        let listed = target.characteristics().len();
+        if (listed > 0 && listed == before) || Instant::now() >= deadline {
+            return Ok(());
+        }
+        before = listed;
+        tokio::time::sleep(SERVICES_POLL).await;
+    }
+}
+
 /// One attempt at `target`: a single `connect()` (loops that wait for a
 /// sleeping tracker use [`wait_for_connection`]). A link it brought up is
 /// dropped if a later step fails or is interrupted, so that another adapter
@@ -509,7 +532,7 @@ async fn connect_to(
             info!(?name, %address, "connecting to tracker");
             request_connection(&target, &mut opened).await?;
         }
-        target.discover_services().await?;
+        discover(&target).await?;
         if subscribe {
             let notify = find_char(&target, uuids::CHAR_NOTIFY)
                 .ok_or(NxError::MissingCharacteristic("a015 (notify)"))?;
@@ -658,7 +681,7 @@ pub(super) fn find_char(peripheral: &Peripheral, uuid: uuid::Uuid) -> Option<Cha
 /// (`In Progress` / `Timeout waiting for reply`).
 pub async fn subscribe_on(target: Peripheral, name: Option<String>) -> Result<Tracker, NxError> {
     let address = device_address(&target);
-    target.discover_services().await?;
+    discover(&target).await?;
 
     let notify_char = find_char(&target, uuids::CHAR_NOTIFY)
         .ok_or(NxError::MissingCharacteristic("a015 (notify)"))?;
