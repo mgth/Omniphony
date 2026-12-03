@@ -7,7 +7,11 @@
 //! A renderer on this machine is tried over TCP first, every time the
 //! listener (re)registers; a refused connection (an engine before contract
 //! revision 2, or one that could not bind the port) falls back to datagrams at
-//! once. A remote renderer is always reached by datagrams.
+//! once. A remote renderer is reached by datagrams, unless this Studio is
+//! paired with it (`secure`, `docs/remote-control.md`): then it is reached
+//! over its authenticated listener, the same stream inside TLS, and by
+//! nothing else — while that connection cannot be made the link is
+//! [`Link::Offline`], and nothing is sent in the clear.
 //!
 //! On a stream nothing is lost and nothing arrives out of order, so the
 //! repairs the listener runs for datagrams (snapshot re-requests, state
@@ -20,6 +24,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use super::secure::{self, Pairing, Remote, Session};
 use crate::osc_contract::stream;
 
 /// A loopback connection is accepted or refused at once; this only bounds a
@@ -37,6 +42,9 @@ const UNCONFIRMED_BACKOFF: Duration = Duration::from_secs(30);
 /// After an engine's connection closed, wait this long before trying TCP
 /// again, so a renderer closing connections at once cannot spin the listener.
 const CLOSED_BACKOFF: Duration = Duration::from_secs(1);
+/// After an authenticated connection that could not be made (the engine is
+/// off, or refuses us), try again this often.
+const SECURE_RETRY: Duration = Duration::from_secs(3);
 /// Bytes received and not yet handled by the listener. Past it the reader
 /// stops reading, so the connection fills and the engine sees a slow client:
 /// it drops telemetry for it, and disconnects it rather than drop state.
@@ -59,8 +67,10 @@ pub(super) enum Inbound {
 }
 
 pub(super) struct StreamLink {
-    /// The write half; the reader thread owns a clone.
+    /// The connection, to shut it down; the reader thread reads it.
     stream: TcpStream,
+    /// Where packets are written: the socket, or the TLS session over it.
+    writer: Box<dyn Write + Send>,
     packets: Receiver<Inbound>,
     budget: Arc<Budget>,
     peer: SocketAddr,
@@ -73,6 +83,9 @@ pub(super) struct StreamLink {
 pub(super) enum Link {
     Datagram,
     Stream(StreamLink),
+    /// A paired renderer whose authenticated connection is not open:
+    /// nothing is sent and nothing received until it is.
+    Offline,
 }
 
 /// What one wait on the link gave.
@@ -102,9 +115,13 @@ impl Link {
     ) -> std::io::Result<()> {
         match self {
             Self::Datagram => socket.send_to(packet, to).map(|_| ()),
+            Self::Offline => Err(std::io::ErrorKind::NotConnected.into()),
             Self::Stream(link) => {
                 let framed = stream::frame(packet)?;
-                let written = link.stream.write_all(&framed);
+                let written = link
+                    .writer
+                    .write_all(&framed)
+                    .and_then(|()| link.writer.flush());
                 if written.is_err() {
                     let _ = link.stream.shutdown(Shutdown::Both);
                 }
@@ -122,6 +139,10 @@ impl Link {
         timeout: Duration,
         backoff: &mut Backoff,
     ) -> std::io::Result<Received> {
+        if matches!(self, Self::Offline) {
+            std::thread::sleep(timeout);
+            return Ok(Received::Timeout);
+        }
         let Self::Stream(link) = self else {
             return match socket.recv_from(buf) {
                 Ok((n, from)) => Ok(Received::Datagram(n, from)),
@@ -183,8 +204,24 @@ impl Link {
     /// not to yet. Stays on datagrams when the connection is refused.
     ///
     /// Says whether it opened one now: the caller then registers over it.
-    pub(super) fn prepare(&mut self, target: SocketAddr, backoff: &Backoff) -> bool {
-        if self.is_stream() || !target.ip().is_loopback() || backoff.active() {
+    pub(super) fn prepare(
+        &mut self,
+        target: SocketAddr,
+        backoff: &mut Backoff,
+        remote: &Remote,
+    ) -> bool {
+        if self.is_stream() {
+            return false;
+        }
+        if let Some(pairing) = remote.pairing_for(target) {
+            return self.prepare_secure(target, &pairing, backoff, remote);
+        }
+        if matches!(self, Self::Offline) {
+            // The pairing was forgotten: an ordinary remote renderer again.
+            *self = Self::Datagram;
+        }
+        remote.clear_session();
+        if !target.ip().is_loopback() || backoff.active() {
             return false;
         }
         match connect(target) {
@@ -195,6 +232,55 @@ impl Link {
             }
             Err(e) => {
                 log::debug!("[osc] no stream transport at {target} ({e}); datagrams");
+                false
+            }
+        }
+    }
+}
+
+impl Link {
+    /// [`Self::prepare`] for a paired renderer: the authenticated stream, or
+    /// nothing.
+    fn prepare_secure(
+        &mut self,
+        target: SocketAddr,
+        pairing: &Pairing,
+        backoff: &mut Backoff,
+        remote: &Remote,
+    ) -> bool {
+        *self = Self::Offline;
+        if backoff.active() {
+            return false;
+        }
+        let opened = secure::connect(target, pairing).and_then(|admitted| {
+            let role = admitted.role.clone();
+            let link = start(
+                admitted.socket,
+                admitted.reader,
+                Box::new(admitted.writer),
+                target,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((link, role))
+        });
+        match opened {
+            Ok((link, role)) => {
+                log::info!("[osc] connected to {target} over TLS as {role}");
+                remote.set_session(Session {
+                    role: Some(role),
+                    error: None,
+                });
+                *self = Self::Stream(link);
+                true
+            }
+            Err(error) => {
+                log::warn!("[osc] no authenticated connection to {target}: {error}");
+                remote.set_session(Session {
+                    role: None,
+                    error: Some(error),
+                });
+                backoff.until = Some(Instant::now() + SECURE_RETRY);
                 false
             }
         }
@@ -275,8 +361,22 @@ impl Budget {
 fn connect(target: SocketAddr) -> std::io::Result<StreamLink> {
     let stream = TcpStream::connect_timeout(&target, CONNECT_TIMEOUT)?;
     stream.set_nodelay(true)?;
+    let reader = stream.try_clone()?;
+    let writer = Box::new(stream.try_clone()?);
+    start(stream, reader, writer, target, false)
+}
+
+/// Run a connection as the link: `reader` on a thread of its own, `writer`
+/// kept for the sends. `confirmed`: the peer is already known to be an
+/// engine (it authenticated us).
+fn start(
+    stream: TcpStream,
+    mut reader: impl std::io::Read + Send + 'static,
+    writer: Box<dyn Write + Send>,
+    target: SocketAddr,
+    confirmed: bool,
+) -> std::io::Result<StreamLink> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    let mut reader = stream.try_clone()?;
     let (tx, packets) = mpsc::channel();
     let budget = Arc::new(Budget::default());
     let reader_budget = Arc::clone(&budget);
@@ -304,11 +404,12 @@ fn connect(target: SocketAddr) -> std::io::Result<StreamLink> {
         })?;
     Ok(StreamLink {
         stream,
+        writer,
         packets,
         budget,
         peer: target,
         opened: Instant::now(),
-        confirmed: false,
+        confirmed,
     })
 }
 

@@ -211,11 +211,17 @@ recommendation.
 pressed from another machine: the policy is unchanged, only who may press
 it.
 
-**Restart.** Under a service manager (systemd unit, Windows service) a
-remote `restart` should end the process and let the manager start the new
-one, under the service's own account and limits, rather than have the
-engine start its own successor. How `restart` behaves today in each launch
-mode is to be checked when this step is written.
+**Restart.** `restart` never starts another process: the engine ends its
+render pipeline and builds it again from `config.yaml` inside the process it
+already is (`cmd_render`'s loop: the CLI, a systemd unit and the Windows
+service alike; the engine a player embeds rebuilds inside the player). So a
+remote administrator's `restart` stays under the account, the limits and the
+supervision the engine was started with, and there is nothing for the
+service manager to do. `quit` ends the process; under systemd
+(`Restart=on-failure`) and under the Windows service a clean exit is not
+restarted, so a remote `quit` leaves a headless engine down until someone
+starts it on its machine. It stays an administrator's control for that
+reason.
 
 ### Studio
 
@@ -271,7 +277,8 @@ Each is one PR and leaves the engine shippable.
 5. **The TLS listener, pairing and `remote-clients.json`**, with
    `orender pair`. Roles enforced through step 2's policy.
 6. **Studio pairing dialog and role-aware UI.**
-7. **Restart through the service manager.**
+7. **Restart under a service manager**: checked, nothing to change (see
+   *Restart* above).
 
 Steps 2 to 4 need no cryptography and already make a tunnelled headless
 engine fully usable. Steps 5 and 6 remove the need for the tunnel.

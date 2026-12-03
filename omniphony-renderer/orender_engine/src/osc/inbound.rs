@@ -329,7 +329,7 @@ impl RemoteListener {
         match opened {
             Ok(remote) => {
                 log::info!(
-                    "remote control: authenticated listener on {}:{} (TLS, paired clients                      only; certificate SHA-256 {})",
+                    "remote control: authenticated listener on {}:{} (TLS, paired clients only; certificate SHA-256 {})",
                     addr.ip(),
                     remote.desk.port,
                     remote.desk.fingerprint

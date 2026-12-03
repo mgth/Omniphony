@@ -90,7 +90,7 @@ pub fn resolve_remote_control(render_cfg: Option<&RenderConfig>) -> Option<Socke
         Ok(ip) => Some(SocketAddrV4::new(ip, port)),
         Err(_) => {
             log::warn!(
-                "remote control: remote_control_bind '{bind}' is not an IPv4 address;                  the authenticated listener is off"
+                "remote control: remote_control_bind '{bind}' is not an IPv4 address; the authenticated listener is off"
             );
             None
         }

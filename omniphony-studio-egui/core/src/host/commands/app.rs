@@ -127,6 +127,7 @@ fn connect_resolved(
     if *current != request {
         return Err("connection request superseded".into());
     }
+    super::remote::follow(state, host, port, addr);
     finish_session_operations(state);
     {
         let mut live = state.inner.lock().unwrap();

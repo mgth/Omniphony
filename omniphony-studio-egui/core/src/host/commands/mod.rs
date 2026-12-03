@@ -19,6 +19,7 @@ pub mod mpv_config;
 pub mod mpv_overlay;
 pub mod orender;
 pub mod profiles;
+pub mod remote;
 pub mod render;
 pub mod resampling;
 pub mod sofa;
@@ -177,6 +178,7 @@ impl SharedState {
         stats: Arc<crate::osc::OscStats>,
         waker: crate::osc::Waker,
     ) -> Self {
+        remote::restore(&config_dir, &stats.remote);
         Self {
             jobs: Default::default(),
             config: crate::host::config::RuntimeConfig::new(&config_dir, waker.clone()),

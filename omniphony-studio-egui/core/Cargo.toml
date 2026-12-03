@@ -33,6 +33,10 @@ memory-stats = "1"
 # Tauri host's; `rustls` rather than a system TLS stack so the three CI
 # targets build the same way.
 ureq = { version = "2", default-features = false, features = ["tls", "json", "gzip"] }
+# TLS to an engine on another machine (`osc::secure`): the versions `ureq`
+# already brings, with the same `ring` provider, so nothing new is built.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+ring = "0.17"
 # SOFA global attributes for the HRTF browser's licence line. Same pin as the
 # renderer (fix/no-debug-panics: a corrupt download is an error, not a panic,
 # in debug builds too); pure Rust, and without the default features it brings
@@ -56,3 +60,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+# The engine's side of `osc::secure`'s tests: a self-signed certificate.
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

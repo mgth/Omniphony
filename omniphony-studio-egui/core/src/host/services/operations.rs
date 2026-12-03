@@ -13,6 +13,12 @@ pub enum Action {
         host: String,
         port: u16,
     },
+    /// Pair with the engine a pairing link names, then connect to it.
+    Pair {
+        link: String,
+    },
+    /// Forget the pairing with the engine Studio is pointed at.
+    ForgetPairing,
     Launch,
     /// Quit the renderer this Studio launched and launch it again, so a
     /// rebuilt binary is the one running.
@@ -57,7 +63,10 @@ impl Operations {
         self.launching = matches!(action, Action::Launch | Action::Restart);
         let host = state.clone();
         self.pending = Some(super::jobs::run(state, move || {
-            let refresh = !matches!(&action, Action::Connect { .. });
+            let refresh = !matches!(
+                &action,
+                Action::Connect { .. } | Action::Pair { .. } | Action::ForgetPairing
+            );
             let result = execute(&host, action);
             if let Err(error) = &result {
                 app::push_log(&host, "error", "host", error.clone());
@@ -122,6 +131,8 @@ fn execute(state: &SharedState, action: Action) -> Result<(), String> {
                 config.osc_metering_enabled = metering;
             })
         }
+        Action::Pair { link } => crate::host::commands::remote::pair(state, &link),
+        Action::ForgetPairing => crate::host::commands::remote::forget(state),
         Action::Stop => {
             orender::stop_orender(state);
             Ok(())

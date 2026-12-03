@@ -17,6 +17,7 @@ mod link;
 #[allow(dead_code)]
 pub mod parser;
 mod playout;
+pub mod secure;
 pub mod state_sync;
 
 use std::net::{SocketAddr, UdpSocket};
@@ -98,6 +99,9 @@ pub struct OscStats {
     pub send_window: SendWindow,
     /// The renderer's last goodbye, for the auto-start watchdog.
     pub goodbye: Goodbye,
+    /// The engines this Studio is paired with, and the authenticated
+    /// session's state (`secure`).
+    pub remote: secure::Remote,
 }
 
 /// When the renderer last said goodbye (`STATE_SHUTDOWN`). A renderer that
@@ -224,6 +228,7 @@ impl OscStats {
             stream_link: AtomicBool::new(false),
             send_window: SendWindow::default(),
             goodbye: Goodbye::default(),
+            remote: secure::Remote::default(),
         })
     }
 
@@ -404,7 +409,15 @@ fn listener_loop(
     let mut next_tcp_probe = Instant::now() + TCP_PROBE_INTERVAL;
 
     if let Some(addr) = register {
-        register_with(&mut link, &backoff, &socket, addr, port, metering);
+        register_with(
+            &mut link,
+            &mut backoff,
+            &stats.remote,
+            &socket,
+            addr,
+            port,
+            metering,
+        );
     }
 
     loop {
@@ -422,7 +435,15 @@ fn listener_loop(
                 stats.registered.store(false, Ordering::Relaxed);
                 repaint_pending = true;
                 if let Some(addr) = register {
-                    register_with(&mut link, &backoff, &socket, addr, port, metering);
+                    register_with(
+                        &mut link,
+                        &mut backoff,
+                        &stats.remote,
+                        &socket,
+                        addr,
+                        port,
+                        metering,
+                    );
                 }
                 None
             }
@@ -494,7 +515,15 @@ fn listener_loop(
                                     "[osc] renderer does not know this client; re-registering"
                                 );
                             }
-                            register_with(&mut link, &backoff, &socket, addr, port, metering);
+                            register_with(
+                                &mut link,
+                                &mut backoff,
+                                &stats.remote,
+                                &socket,
+                                addr,
+                                port,
+                                metering,
+                            );
                         }
                         if outcome.ack {
                             last_ack = Instant::now();
@@ -573,7 +602,15 @@ fn listener_loop(
                     // cannot answer a socket bound to loopback.
                     port = rebind_for_target(&mut socket, target, port, read_timeout);
                     stats.listen_port.store(u64::from(port), Ordering::Relaxed);
-                    register_with(&mut link, &backoff, &socket, target, port, metering);
+                    register_with(
+                        &mut link,
+                        &mut backoff,
+                        &stats.remote,
+                        &socket,
+                        target,
+                        port,
+                        metering,
+                    );
                 }
                 Control::SetMetering { enabled } => {
                     metering = enabled;
@@ -647,9 +684,17 @@ fn listener_loop(
             // register again.
             if !link.is_stream() && now >= next_tcp_probe {
                 next_tcp_probe = now + TCP_PROBE_INTERVAL;
-                if link.prepare(addr, &backoff) {
+                if link.prepare(addr, &mut backoff, &stats.remote) {
                     last_snapshot_request = now;
-                    register_with(&mut link, &backoff, &socket, addr, port, metering);
+                    register_with(
+                        &mut link,
+                        &mut backoff,
+                        &stats.remote,
+                        &socket,
+                        addr,
+                        port,
+                        metering,
+                    );
                 }
             }
             // Until the renderer's state bundle has fully arrived, keep asking
@@ -659,7 +704,15 @@ fn listener_loop(
             {
                 last_snapshot_request = now;
                 log::debug!("[osc] snapshot not ready yet, re-requesting the live state bundle");
-                register_with(&mut link, &backoff, &socket, addr, port, metering);
+                register_with(
+                    &mut link,
+                    &mut backoff,
+                    &stats.remote,
+                    &socket,
+                    addr,
+                    port,
+                    metering,
+                );
             }
             if now.duration_since(last_heartbeat) >= HEARTBEAT_INTERVAL {
                 last_heartbeat = now;
@@ -678,7 +731,15 @@ fn listener_loop(
                     repaint_pending = true;
                     // A stream that stopped answering is dead too.
                     link.close();
-                    register_with(&mut link, &backoff, &socket, addr, port, metering);
+                    register_with(
+                        &mut link,
+                        &mut backoff,
+                        &stats.remote,
+                        &socket,
+                        addr,
+                        port,
+                        metering,
+                    );
                 }
             }
             // Recover lost gain-table chunks (remote renderer case).
@@ -954,13 +1015,14 @@ fn handle_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut P
 /// heartbeat interval for it.
 fn register_with(
     link: &mut Link,
-    backoff: &Backoff,
+    backoff: &mut Backoff,
+    remote: &secure::Remote,
     socket: &UdpSocket,
     to: SocketAddr,
     listen_port: u16,
     metering: bool,
 ) {
-    link.prepare(to, backoff);
+    link.prepare(to, backoff, remote);
     send_register(link, socket, to, listen_port, metering);
     if link.is_stream() {
         send_int(

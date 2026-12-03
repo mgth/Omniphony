@@ -393,6 +393,7 @@ impl StudioSpike {
                 {
                     self.connect();
                 }
+                self.pairing_rows(ui);
                 ui.separator();
                 self.renderer_controls(ui);
             });
@@ -565,6 +566,60 @@ impl StudioSpike {
     /// owns the child and the two-second grace.
     pub(crate) fn stop_launched_renderer(&mut self) {
         crate::host::commands::orender::stop_launched_renderer(&self.host);
+    }
+
+    /// Pairing with an engine on another machine (`docs/remote-control.md`):
+    /// the link `orender pair` prints there, or, once paired with the engine
+    /// Studio is pointed at, who this Studio is to it.
+    fn pairing_rows(&mut self, ui: &mut egui::Ui) {
+        use crate::host::services::operations::Action;
+        let status = crate::host::commands::remote::status(&self.host);
+        let idle = !self.host_operations.pending();
+        if let Some((name, role)) = &status.paired {
+            // The role of the open session when there is one: the engine's
+            // word, which a later re-pairing there may have changed.
+            let role = status.role.as_deref().unwrap_or(role);
+            ui.label(
+                egui::RichText::new(tf("osc.pairedAs", &[("name", name), ("role", role)]))
+                    .size(theme::FONT_SIZE_SMALL)
+                    .color(theme::TEXT_MUTED),
+            );
+            if let Some(error) = &status.error {
+                ui.label(
+                    egui::RichText::new(tf("osc.pairingError", &[("error", error)]))
+                        .size(theme::FONT_SIZE_SMALL)
+                        .color(theme::WARN),
+                );
+            }
+            if ui
+                .add_enabled(idle, egui::Button::new(t("osc.forgetPairing")))
+                .clicked()
+            {
+                self.host_operations
+                    .request(&self.host, Action::ForgetPairing);
+            }
+            return;
+        }
+        widgets::label_row_help(ui, t("osc.pairingLink"), "help.osc.pairingLink", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.pairing_link)
+                    .hint_text("omniphony://…")
+                    .desired_width(140.0),
+            );
+        });
+        let ready = idle && !self.pairing_link.trim().is_empty();
+        if ui
+            .add_enabled(ready, egui::Button::new(t("osc.pair")))
+            .clicked()
+            && self.host_operations.request(
+                &self.host,
+                Action::Pair {
+                    link: self.pairing_link.clone(),
+                },
+            )
+        {
+            self.pairing_link.clear();
+        }
     }
 
     /// Point the client at the configured renderer and save the choice, like

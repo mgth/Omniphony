@@ -1,0 +1,678 @@
+//! The client side of the engine's authenticated listener
+//! (`docs/remote-control.md`, part B): the stream transport's framed OSC
+//! packets inside TLS 1.3, to an engine on another machine.
+//!
+//! There is no certificate authority. The engine makes its own certificate;
+//! this client learns its SHA-256 fingerprint when it is paired (from the
+//! pairing link, typed or scanned on the engine's machine) and accepts no
+//! other afterwards. A pairing exchanges a one-time code for a token of this
+//! client's own, which opens every later connection.
+
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rosc::{OscMessage, OscPacket, OscType};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
+use serde::{Deserialize, Serialize};
+
+use crate::osc_contract::{self, stream};
+
+/// A connection is opened, and the engine answers who we are, within this.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// The engine's answers before the session: an address and a short string.
+const ANSWER_MAX: usize = 4096;
+
+/// An engine this Studio is paired with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pairing {
+    /// The host as the user gave it (a name or an address).
+    pub host: String,
+    /// The authenticated listener's port.
+    pub port: u16,
+    /// SHA-256 of the engine's certificate, lowercase hex.
+    pub fingerprint: String,
+    /// This client's token. A credential: the file that holds it is
+    /// owner-only, and it is never logged.
+    pub token: String,
+    /// The name the engine knows this client by.
+    #[serde(default)]
+    pub name: String,
+    /// What the engine lets this client do: `viewer`, `operator`, `admin`.
+    #[serde(default)]
+    pub role: String,
+}
+
+/// What a pairing link carries: `omniphony://host:port/?fp=<hex>&code=<code>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingLink {
+    pub host: String,
+    pub port: u16,
+    pub fingerprint: String,
+    pub code: String,
+}
+
+impl PairingLink {
+    /// Read a link as `orender pair` prints it. `Err` says what is wrong
+    /// with it, for the user.
+    pub fn parse(link: &str) -> Result<Self, String> {
+        let rest = link
+            .trim()
+            .strip_prefix("omniphony://")
+            .ok_or("a pairing link starts with omniphony://")?;
+        let (authority, query) = rest.split_once('?').ok_or("the link has no code")?;
+        let authority = authority.trim_end_matches('/');
+        let (host, port) = authority.rsplit_once(':').ok_or("the link has no port")?;
+        let port: u16 = port.parse().map_err(|_| "the link's port is not a port")?;
+        let host = host.trim_matches(['[', ']']).to_string();
+        if host.is_empty() || port == 0 {
+            return Err("the link names no engine".into());
+        }
+        let mut fingerprint = None;
+        let mut code = None;
+        for pair in query.split('&') {
+            match pair.split_once('=') {
+                Some(("fp", value)) => fingerprint = Some(value.trim().to_ascii_lowercase()),
+                Some(("code", value)) => code = Some(value.trim().to_ascii_uppercase()),
+                _ => {}
+            }
+        }
+        let fingerprint = fingerprint
+            .filter(|fp| fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("the link has no certificate fingerprint")?;
+        let code = code
+            .filter(|code| !code.is_empty())
+            .ok_or("the link has no code")?;
+        Ok(Self {
+            host,
+            port,
+            fingerprint,
+            code,
+        })
+    }
+}
+
+/// The engines this Studio is paired with, and what the listener last learnt
+/// from the one it talks to. Shared between the listener, which reads it to
+/// connect, and the host, which changes it and writes it to disk.
+#[derive(Default)]
+pub struct Remote {
+    pairings: Mutex<Vec<(SocketAddr, Pairing)>>,
+    session: Mutex<Session>,
+}
+
+/// The authenticated session's state, for the UI.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Session {
+    /// The role the engine admitted this client with, while connected.
+    pub role: Option<String>,
+    /// Why the last connection was not made.
+    pub error: Option<String>,
+}
+
+impl Remote {
+    /// The pairing for the engine at `target`, if there is one.
+    pub fn pairing_for(&self, target: SocketAddr) -> Option<Pairing> {
+        self.pairings
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(addr, _)| *addr == target)
+            .map(|(_, pairing)| pairing.clone())
+    }
+
+    /// Keep `pairing` for the engine at `addr`, in place of any other for it.
+    pub fn insert(&self, addr: SocketAddr, pairing: Pairing) {
+        let mut pairings = self.pairings.lock().unwrap();
+        pairings.retain(|(known, _)| *known != addr);
+        pairings.push((addr, pairing));
+    }
+
+    /// Forget the pairing with the engine at `addr`.
+    pub fn remove(&self, addr: SocketAddr) -> bool {
+        let mut pairings = self.pairings.lock().unwrap();
+        let before = pairings.len();
+        pairings.retain(|(known, _)| *known != addr);
+        pairings.len() != before
+    }
+
+    pub fn all(&self) -> Vec<Pairing> {
+        let pairings = self.pairings.lock().unwrap();
+        pairings.iter().map(|(_, p)| p.clone()).collect()
+    }
+
+    /// Every pairing with the address it is kept under.
+    pub fn entries(&self) -> Vec<(SocketAddr, Pairing)> {
+        self.pairings.lock().unwrap().clone()
+    }
+
+    /// The engine paired as `host:port` is now at `addr`. True when that
+    /// moved a pairing.
+    pub fn rekey(&self, host: &str, port: u16, addr: SocketAddr) -> bool {
+        let mut pairings = self.pairings.lock().unwrap();
+        let Some(at) = pairings.iter().position(|(known, pairing)| {
+            *known != addr && pairing.port == port && pairing.host.eq_ignore_ascii_case(host)
+        }) else {
+            return false;
+        };
+        if pairings.iter().any(|(known, _)| *known == addr) {
+            return false;
+        }
+        pairings[at].0 = addr;
+        true
+    }
+
+    pub fn session(&self) -> Session {
+        self.session.lock().unwrap().clone()
+    }
+
+    /// Not talking to a paired engine: nothing to report.
+    pub(super) fn clear_session(&self) {
+        let mut session = self.session.lock().unwrap();
+        if session.role.is_some() || session.error.is_some() {
+            *session = Session::default();
+        }
+    }
+
+    pub(super) fn set_session(&self, session: Session) {
+        *self.session.lock().unwrap() = session;
+    }
+}
+
+/// Trusts the one certificate whose SHA-256 is the pinned fingerprint.
+#[derive(Debug)]
+struct Pinned {
+    fingerprint: String,
+    provider: Arc<CryptoProvider>,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if sha256_hex(end_entity.as_ref()) == self.fingerprint {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "this is not the engine that was paired (another certificate)".into(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.3 only".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+type Shared = Arc<Mutex<ClientConnection>>;
+
+fn flush(conn: &mut ClientConnection, out: &mut TcpStream) -> io::Result<()> {
+    while conn.wants_write() {
+        conn.write_tls(out)?;
+    }
+    Ok(())
+}
+
+/// The receiving half of an encrypted connection. The two halves share one
+/// TLS state behind a lock that is never held across a blocking read, so the
+/// reader thread waiting on a quiet engine does not hold up a send.
+pub(super) struct TlsReader {
+    conn: Shared,
+    socket: TcpStream,
+    out: TcpStream,
+    raw: Vec<u8>,
+}
+
+impl Read for TlsReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            {
+                let mut conn = self.conn.lock().unwrap();
+                match conn.reader().read(buf) {
+                    Ok(read) => return Ok(read),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let read = self.socket.read(&mut self.raw)?;
+            if read == 0 {
+                return Ok(0);
+            }
+            let mut conn = self.conn.lock().unwrap();
+            let mut input = &self.raw[..read];
+            while !input.is_empty() {
+                conn.read_tls(&mut input)?;
+                conn.process_new_packets().map_err(io::Error::other)?;
+            }
+            flush(&mut conn, &mut self.out)?;
+        }
+    }
+}
+
+/// The sending half.
+pub(super) struct TlsWriter {
+    conn: Shared,
+    out: TcpStream,
+}
+
+impl Write for TlsWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let written = conn.writer().write(buf)?;
+        flush(&mut conn, &mut self.out)?;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        flush(&mut conn, &mut self.out)
+    }
+}
+
+/// Open the encrypted connection to the engine at `target`, which must
+/// present the certificate `fingerprint` names.
+fn open(target: SocketAddr, fingerprint: &str) -> io::Result<(TcpStream, TlsReader, TlsWriter)> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Pinned {
+            fingerprint: fingerprint.to_ascii_lowercase(),
+            provider,
+        }))
+        .with_no_client_auth();
+    // The name is not what is checked (the fingerprint is): the address does.
+    let mut conn = ClientConnection::new(Arc::new(config), ServerName::from(target.ip()))
+        .map_err(io::Error::other)?;
+    let stream = TcpStream::connect_timeout(&target, PATIENCE)?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(PATIENCE))?;
+    stream.set_write_timeout(Some(PATIENCE))?;
+    let mut io = stream.try_clone()?;
+    while conn.is_handshaking() {
+        conn.complete_io(&mut io)?;
+    }
+    let conn: Shared = Arc::new(Mutex::new(conn));
+    Ok((
+        stream.try_clone()?,
+        TlsReader {
+            conn: Arc::clone(&conn),
+            socket: stream.try_clone()?,
+            out: stream.try_clone()?,
+            raw: vec![0u8; 16 * 1024],
+        },
+        TlsWriter { conn, out: stream },
+    ))
+}
+
+fn write_message(out: &mut impl Write, addr: &str, arg: &str) -> io::Result<()> {
+    let packet = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+        addr: addr.to_string(),
+        args: vec![OscType::String(arg.to_string())],
+    }))
+    .map_err(io::Error::other)?;
+    out.write_all(&stream::frame(&packet)?)?;
+    out.flush()
+}
+
+fn read_message(reader: &mut impl Read) -> Result<OscMessage, String> {
+    let packet = stream::read_frame(reader, ANSWER_MAX)
+        .map_err(|e| format!("the engine did not answer: {e}"))?
+        .ok_or("the engine closed the connection")?;
+    match rosc::decoder::decode_udp(&packet) {
+        Ok((_, OscPacket::Message(message))) => Ok(message),
+        _ => Err("the engine's answer is not an OSC message".into()),
+    }
+}
+
+fn text(message: &OscMessage, index: usize) -> String {
+    match message.args.get(index) {
+        Some(OscType::String(text)) => text.clone(),
+        _ => String::new(),
+    }
+}
+
+/// The engine's word for a refusal, in the user's. `unknown` is what
+/// `not_recognised` means for what was presented: a token or a code.
+fn refusal(reason: &str, unknown: &str) -> String {
+    match reason {
+        "not_recognised" => unknown.to_string(),
+        "locked_out" => "too many failed attempts from this machine: wait a minute".into(),
+        other => format!("the engine refused the connection ({other})"),
+    }
+}
+
+const TOKEN_UNKNOWN: &str = "the engine no longer knows this Studio (revoked?): pair it again";
+const CODE_UNKNOWN: &str = "the code is wrong, was already used, or has expired";
+
+/// The admission the engine sends once it knows the client: its role, and
+/// the name it was paired under.
+fn admission(reader: &mut impl Read, unknown: &str) -> Result<(String, String), String> {
+    let message = read_message(reader)?;
+    match message.addr.as_str() {
+        osc_contract::AUTH_OK => Ok((text(&message, 0), text(&message, 1))),
+        osc_contract::AUTH_REFUSED => Err(refusal(&text(&message, 0), unknown)),
+        other => Err(format!("the engine answered {other} to the authentication")),
+    }
+}
+
+/// An authenticated connection: the socket (to shut it down), its two
+/// halves, and the role the engine gave.
+pub(super) struct Admitted {
+    pub(super) socket: TcpStream,
+    pub(super) reader: TlsReader,
+    pub(super) writer: TlsWriter,
+    pub(super) role: String,
+}
+
+/// Connect to the engine at `target` as the client `pairing` names.
+pub(super) fn connect(target: SocketAddr, pairing: &Pairing) -> Result<Admitted, String> {
+    let (socket, mut reader, mut writer) =
+        open(target, &pairing.fingerprint).map_err(|e| format!("{target}: {e}"))?;
+    write_message(&mut writer, osc_contract::AUTH, &pairing.token)
+        .map_err(|e| format!("{target}: {e}"))?;
+    let (role, _) = admission(&mut reader, TOKEN_UNKNOWN)?;
+    // Admitted: a quiet engine is no longer a failed connection.
+    socket.set_read_timeout(None).map_err(|e| e.to_string())?;
+    Ok(Admitted {
+        socket,
+        reader,
+        writer,
+        role,
+    })
+}
+
+/// Exchange the link's one-time code for a pairing with the engine at
+/// `target` (the link's host, resolved). The connection is closed after:
+/// the listener opens its own with the token.
+pub fn pair(target: SocketAddr, link: &PairingLink) -> Result<Pairing, String> {
+    let (socket, mut reader, mut writer) =
+        open(target, &link.fingerprint).map_err(|e| format!("{target}: {e}"))?;
+    write_message(&mut writer, osc_contract::PAIR, &link.code)
+        .map_err(|e| format!("{target}: {e}"))?;
+    let first = read_message(&mut reader)?;
+    let token = match first.addr.as_str() {
+        osc_contract::PAIR_TOKEN => text(&first, 0),
+        osc_contract::AUTH_REFUSED => return Err(refusal(&text(&first, 0), CODE_UNKNOWN)),
+        other => return Err(format!("the engine answered {other} to the pairing")),
+    };
+    if token.is_empty() {
+        return Err("the engine sent no token".into());
+    }
+    let (role, name) = admission(&mut reader, CODE_UNKNOWN)?;
+    let _ = socket.shutdown(std::net::Shutdown::Both);
+    Ok(Pairing {
+        host: link.host.clone(),
+        port: link.port,
+        fingerprint: link.fingerprint.clone(),
+        token,
+        name,
+        role,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_is_read_as_orender_prints_it() {
+        let fp = "ab".repeat(32);
+        let link = PairingLink::parse(&format!(
+            " omniphony://htpc.local:9443/?fp={}&code=abcd-efgh-jklm ",
+            fp.to_uppercase()
+        ))
+        .unwrap();
+        assert_eq!(
+            link,
+            PairingLink {
+                host: "htpc.local".into(),
+                port: 9443,
+                fingerprint: fp.clone(),
+                code: "ABCD-EFGH-JKLM".into(),
+            }
+        );
+        for bad in [
+            "http://htpc.local:9443/?fp=ab&code=x",
+            "omniphony://htpc.local/?fp=ab&code=x",
+            "omniphony://htpc.local:9443/?fp=short&code=x",
+            &format!("omniphony://htpc.local:9443/?fp={fp}"),
+            &format!("omniphony://:9443/?fp={fp}&code=x"),
+        ] {
+            assert!(PairingLink::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_pairing_is_kept_per_engine() {
+        let remote = Remote::default();
+        let addr: SocketAddr = "192.168.1.20:9443".parse().unwrap();
+        let pairing = |token: &str| Pairing {
+            host: "htpc".into(),
+            port: 9443,
+            fingerprint: "ab".repeat(32),
+            token: token.into(),
+            name: "studio".into(),
+            role: "admin".into(),
+        };
+        remote.insert(addr, pairing("one"));
+        remote.insert(addr, pairing("two"));
+        assert_eq!(remote.all().len(), 1);
+        assert_eq!(remote.pairing_for(addr).unwrap().token, "two");
+        assert!(
+            remote
+                .pairing_for("192.168.1.20:9000".parse().unwrap())
+                .is_none()
+        );
+        assert!(remote.remove(addr));
+        assert!(!remote.remove(addr));
+    }
+
+    /// A stand-in for the engine's listener: one certificate, and for each
+    /// connection the answer to its first packet.
+    struct Engine {
+        addr: SocketAddr,
+        fingerprint: String,
+    }
+
+    fn engine(connections: usize) -> Engine {
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["omniphony-engine".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let fingerprint = sha256_hex(cert.der());
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap();
+        let config = Arc::new(config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..connections {
+                let Ok((socket, _)) = listener.accept() else {
+                    return;
+                };
+                let conn = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, socket);
+                let Ok(first) = read_message(&mut tls) else {
+                    continue;
+                };
+                let secret = text(&first, 0);
+                let mut say = |addr: &str, args: &[&str]| {
+                    let packet = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+                        addr: addr.to_string(),
+                        args: args
+                            .iter()
+                            .map(|a| OscType::String(a.to_string()))
+                            .collect(),
+                    }))
+                    .unwrap();
+                    let _ = tls.write_all(&stream::frame(&packet).unwrap());
+                    let _ = tls.flush();
+                };
+                match (first.addr.as_str(), secret.as_str()) {
+                    (osc_contract::PAIR, "GOOD-CODE") => {
+                        say(osc_contract::PAIR_TOKEN, &["the-token"]);
+                        say(osc_contract::AUTH_OK, &["admin", "studio"]);
+                    }
+                    (osc_contract::AUTH, "the-token") => {
+                        say(osc_contract::AUTH_OK, &["admin", "studio"]);
+                        // The session: echo one packet back.
+                        if let Ok(Some(packet)) = stream::read_frame(&mut tls, ANSWER_MAX) {
+                            let _ = tls.write_all(&stream::frame(&packet).unwrap());
+                            let _ = tls.flush();
+                        }
+                    }
+                    _ => say(osc_contract::AUTH_REFUSED, &["not_recognised"]),
+                }
+            }
+        });
+        Engine { addr, fingerprint }
+    }
+
+    fn link_to(engine: &Engine, code: &str) -> PairingLink {
+        PairingLink {
+            host: "127.0.0.1".into(),
+            port: engine.addr.port(),
+            fingerprint: engine.fingerprint.clone(),
+            code: code.into(),
+        }
+    }
+
+    #[test]
+    fn a_code_becomes_a_token_that_opens_the_session() {
+        let engine = engine(4);
+        let pairing = pair(engine.addr, &link_to(&engine, "GOOD-CODE")).unwrap();
+        assert_eq!(pairing.token, "the-token");
+        assert_eq!(
+            (pairing.name.as_str(), pairing.role.as_str()),
+            ("studio", "admin")
+        );
+
+        let mut admitted = connect(engine.addr, &pairing).unwrap();
+        assert_eq!(admitted.role, "admin");
+        // Both halves work after the admission.
+        admitted.socket.set_read_timeout(Some(PATIENCE)).unwrap();
+        write_message(&mut admitted.writer, "/omniphony/register", "x").unwrap();
+        assert_eq!(
+            read_message(&mut admitted.reader).unwrap().addr,
+            "/omniphony/register"
+        );
+
+        // A wrong code and a revoked token are told apart from each other.
+        let refused = pair(engine.addr, &link_to(&engine, "BAD-CODE")).unwrap_err();
+        assert_eq!(refused, CODE_UNKNOWN);
+        let revoked = Pairing {
+            token: "old".into(),
+            ..pairing
+        };
+        assert_eq!(connect(engine.addr, &revoked).err().unwrap(), TOKEN_UNKNOWN);
+    }
+
+    #[test]
+    fn another_certificate_is_not_the_paired_engine() {
+        let engine = engine(1);
+        let mut link = link_to(&engine, "GOOD-CODE");
+        link.fingerprint = "0".repeat(64);
+        let error = pair(engine.addr, &link).unwrap_err();
+        assert!(error.contains("not the engine that was paired"), "{error}");
+    }
+
+    /// Against a real engine: pair with the link in
+    /// `OMNIPHONY_TEST_PAIRING_LINK` (from `orender pair --host 127.0.0.1`),
+    /// then let the listener connect with the token and take the snapshot.
+    /// Run by hand: `cargo test -p omniphony-studio-core -- --ignored
+    /// a_real_engine`.
+    #[test]
+    #[ignore = "needs a running engine and a fresh pairing link"]
+    fn a_real_engine_admits_the_listener() {
+        use std::sync::atomic::Ordering;
+        let link = std::env::var("OMNIPHONY_TEST_PAIRING_LINK").expect("a pairing link");
+        let link = PairingLink::parse(&link).unwrap();
+        let target = crate::osc::resolve(&format!("{}:{}", link.host, link.port)).unwrap();
+        let pairing = pair(target, &link).expect("the engine pairs this client");
+        let role = pairing.role.clone();
+
+        let stats = crate::osc::OscStats::new();
+        stats.remote.insert(target, pairing);
+        let live = Arc::new(Mutex::new(crate::osc::dispatch::Live::new(
+            crate::model::app_state::AppState::new(Vec::new()),
+        )));
+        let (_port, _tx, mut worker) = crate::osc::spawn_listener(
+            live.clone(),
+            Arc::new(|| {}),
+            stats.clone(),
+            crate::osc::ListenerConfig {
+                listen_port: 0,
+                register: Some(target),
+                metering: false,
+                playout_sync: false,
+            },
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !(stats.registered.load(Ordering::Relaxed)
+            && live.lock().unwrap().app.osc_snapshot_ready)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no snapshot over the authenticated stream: {:?}",
+                stats.remote.session()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(stats.stream_link.load(Ordering::Relaxed));
+        assert_eq!(stats.remote.session().role, Some(role));
+        worker.shutdown();
+    }
+}
