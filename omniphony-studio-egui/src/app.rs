@@ -95,6 +95,9 @@ pub struct StudioSpike {
     pub(crate) output_path_edit: crate::ui::text_draft::TextDraft,
     pub(crate) speaker_name_edit: crate::ui::text_draft::TextDraft,
     pub(crate) head_address_edit: crate::ui::text_draft::TextDraft,
+    /// The head tracker's helper setting: the Sony app's port, committed on
+    /// Enter or blur.
+    pub(crate) tracker_port_edit: crate::ui::text_draft::TextDraft,
     /// The session and profile the drafts above were typed for.
     pub(crate) draft_scope:
         crate::ui::text_draft::DraftScope<crate::host::commands::layout_io::DraftContext>,
@@ -470,6 +473,7 @@ impl StudioSpike {
             output_path_edit: Default::default(),
             speaker_name_edit: Default::default(),
             head_address_edit: Default::default(),
+            tracker_port_edit: Default::default(),
             draft_scope: Default::default(),
             speaker_tab: Default::default(),
             speaker_test_mode: "toggle".to_owned(),
@@ -1049,6 +1053,7 @@ impl StudioSpike {
             &mut self.output_path_edit,
             &mut self.speaker_name_edit,
             &mut self.head_address_edit,
+            &mut self.tracker_port_edit,
         ] {
             draft.discard();
         }
