@@ -1240,14 +1240,95 @@ impl Drop for OscSender {
     }
 }
 
-/// Numeric OSC args → `f32`, dropping anything that is not a number.
+/// The orientation components of a pose message: its leading numeric,
+/// finite arguments, at most the four a quaternion takes. The first
+/// argument that is not one ends them, so a component that is a string or
+/// not finite leaves too few for any format instead of letting the next
+/// number slide into its place; arguments after complete components
+/// (a sensor app's metadata) are ignored.
 ///
 /// Sensor apps pick their own tag for the same reading, so this goes through
 /// the shared parser rather than deciding again which tags count.
 fn collect_f32(args: &[rosc::OscType]) -> Vec<f32> {
     args.iter()
-        .filter_map(|a| runtime_control::osc::parse_f32_arg(Some(a)))
+        .map_while(|a| runtime_control::osc::parse_f32_arg(Some(a)).filter(|v| v.is_finite()))
+        .take(4)
         .collect()
+}
+
+#[cfg(test)]
+mod pose_argument_tests {
+    use super::collect_f32;
+    use renderer::binaural::HeadTrackingFormat;
+    use rosc::OscType::{self, Double, Float, Int, String as Str};
+
+    fn parse(format: HeadTrackingFormat, args: &[OscType]) -> bool {
+        format.parse(&collect_f32(args)).is_some()
+    }
+
+    /// A component that is not a number, or not finite, refuses the
+    /// message in every format: no later number takes its place. Metadata
+    /// after complete components is still ignored.
+    #[test]
+    fn a_pose_component_out_of_place_refuses_the_message() {
+        use HeadTrackingFormat::{Auto, Euler, Quat, RotVec};
+        let bad = Str("bad".into());
+        for format in [Auto, Quat, RotVec, Euler] {
+            assert!(
+                !parse(format, &[Float(0.0), Float(0.0), bad.clone(), Float(1.0)]),
+                "{format:?}"
+            );
+            assert!(
+                !parse(format, &[bad.clone(), Float(0.0), Float(0.0), Float(1.0)]),
+                "{format:?}"
+            );
+            assert!(
+                !parse(
+                    format,
+                    &[Float(f32::NAN), Float(0.0), Float(0.0), Float(1.0)]
+                ),
+                "{format:?}"
+            );
+            assert!(
+                !parse(
+                    format,
+                    &[
+                        Float(0.0),
+                        Float(f32::INFINITY),
+                        Float(0.0),
+                        Float(1.0),
+                        Float(0.0)
+                    ]
+                ),
+                "{format:?}"
+            );
+        }
+        // Complete components, then metadata: read.
+        let meta = Str("sensor-7".into());
+        assert!(parse(
+            Quat,
+            &[Float(0.0), Float(0.0), Float(0.0), Float(1.0), meta.clone()]
+        ));
+        assert!(parse(
+            Auto,
+            &[Float(0.0), Float(0.0), Float(0.0), Float(1.0), meta.clone()]
+        ));
+        assert!(parse(
+            RotVec,
+            &[Float(0.1), Float(0.0), Float(0.0), meta.clone()]
+        ));
+        assert!(parse(
+            Euler,
+            &[Int(90), Double(0.0), Float(0.0), meta.clone()]
+        ));
+        // Auto reads three leading numbers as a rotation vector, as before.
+        assert_eq!(
+            collect_f32(&[Float(0.1), Float(0.0), Float(0.0), meta]),
+            vec![0.1, 0.0, 0.0]
+        );
+        // At most four components are kept.
+        assert_eq!(collect_f32(&vec![Float(1.0); 6]).len(), 4);
+    }
 }
 
 /// Apply a head-tracking packet if its address matches the configured tracking
