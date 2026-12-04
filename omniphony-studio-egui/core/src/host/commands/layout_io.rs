@@ -691,6 +691,20 @@ mod tests {
         assert!(rx.try_iter().count() > 0);
     }
 
+    /// A name typed over a speaker is not given to another one found at
+    /// its place.
+    #[test]
+    fn a_name_is_given_to_the_speaker_it_was_typed_over() {
+        use crate::host::commands::speakers::rename_speaker_shown;
+        let (state, rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        state.inner.lock().unwrap().app.brir_speakers = Some(vec![speaker("Sub")]);
+        assert!(!rename_speaker_shown(&state, 0, "Left", "Leftx".into()));
+        assert_eq!(rx.try_iter().count(), 0);
+        assert!(rename_speaker_shown(&state, 0, "Sub", "Subx".into()));
+        assert!(rx.try_iter().count() > 0);
+    }
+
     fn fixture_layout() -> Layout {
         Layout {
             key: "test".into(),
