@@ -661,48 +661,47 @@ mod tests {
         }
     }
 
-    /// The file was chosen for the speaker shown at a place: it is not set
-    /// on another one found there, whichever list is the one shown.
-    #[test]
-    fn a_filter_is_set_on_the_speaker_it_was_chosen_for_in_the_list_shown() {
-        use crate::host::commands::speakers::speaker_correction_filter_for;
-        let (state, rx) =
-            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
-        state.inner.lock().unwrap().app.brir_speakers = Some(vec![speaker("L"), speaker("R")]);
-        assert!(!speaker_correction_filter_for(
-            &state,
-            1,
-            "L",
-            "/f.wav".into()
-        ));
-        assert!(!speaker_correction_filter_for(
-            &state,
-            2,
-            "R",
-            "/f.wav".into()
-        ));
-        assert_eq!(rx.try_iter().count(), 0);
-        assert!(speaker_correction_filter_for(
-            &state,
-            1,
-            "R",
-            "/f.wav".into()
-        ));
-        assert!(rx.try_iter().count() > 0);
+    fn shown_speakers(state: &SharedState, speakers: Vec<Speaker>) {
+        let mut live = state.inner.lock().unwrap();
+        live.app.layouts = vec![Layout {
+            key: "shown".into(),
+            name: "Shown".into(),
+            speakers,
+            radius_m: 1.0,
+        }];
+        live.app.selected_layout_key = Some("shown".into());
     }
 
-    /// A name typed over a speaker is not given to another one found at
-    /// its place.
+    /// An edit addressed by a place is for the speaker that was shown
+    /// there: a file chosen or removed, a name typed, are not given to
+    /// another one found at that place, nor to a list become read-only.
     #[test]
-    fn a_name_is_given_to_the_speaker_it_was_typed_over() {
-        use crate::host::commands::speakers::rename_speaker_shown;
+    fn an_edit_by_place_is_for_the_speaker_that_was_shown_there() {
+        use crate::host::commands::speakers::{
+            rename_speaker_shown, speaker_correction_filter_for,
+        };
         let (state, rx) =
             crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
-        state.inner.lock().unwrap().app.brir_speakers = Some(vec![speaker("Sub")]);
+        shown_speakers(&state, vec![speaker("Sub"), speaker("R")]);
+        let file = || Some("/f.wav".to_owned());
+        assert!(!speaker_correction_filter_for(&state, 0, "Left", file()));
+        assert!(!speaker_correction_filter_for(&state, 0, "Left", None));
+        assert!(!speaker_correction_filter_for(&state, 2, "R", file()));
         assert!(!rename_speaker_shown(&state, 0, "Left", "Leftx".into()));
         assert_eq!(rx.try_iter().count(), 0);
+
+        assert!(speaker_correction_filter_for(&state, 1, "R", file()));
+        assert!(speaker_correction_filter_for(&state, 1, "R", None));
         assert!(rename_speaker_shown(&state, 0, "Sub", "Subx".into()));
         assert!(rx.try_iter().count() > 0);
+
+        // The same speaker at the same place, in a list that is no longer
+        // to be edited (a BRIR's own layout is shown).
+        state.inner.lock().unwrap().app.brir_speakers = Some(vec![speaker("Sub"), speaker("R")]);
+        assert!(!speaker_correction_filter_for(&state, 1, "R", file()));
+        assert!(!speaker_correction_filter_for(&state, 1, "R", None));
+        assert!(!rename_speaker_shown(&state, 0, "Sub", "Subx".into()));
+        assert_eq!(rx.try_iter().count(), 0);
     }
 
     fn fixture_layout() -> Layout {

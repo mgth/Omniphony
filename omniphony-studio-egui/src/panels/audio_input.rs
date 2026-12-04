@@ -126,7 +126,14 @@ impl StudioSpike {
                     Some(list) => self.bridge_list_group(ui, list, bridges.local),
                     // An engine that publishes no list: its single path.
                     None => {
-                        if let Some(path) = text_row(
+                        // Typed where it can be committed (see the bridge
+                        // list's own field).
+                        let settled =
+                            crate::host::commands::layout_io::DraftContext::fields_settled(
+                                &self.host,
+                            );
+                        let path = text_row_when(
+                            settled,
                             ui,
                             "bridge-path",
                             t("input.bridgeBinary"),
@@ -134,8 +141,12 @@ impl StudioSpike {
                             &mut self.input_edits.bridge,
                             &bridges.single_path,
                             t("input.autoDetect"),
-                        ) {
-                            self.commit_draft(|host| input::set_render_bridge_path(host, path));
+                        );
+                        if let Some(path) = path {
+                            // For an engine that still publishes no list.
+                            self.commit_draft(|host| {
+                                bridges::set_single_path(host, path);
+                            });
                         }
                     }
                 }
@@ -319,34 +330,41 @@ impl StudioSpike {
                                 .on_hover_text(t("input.bridges.remove"))
                                 .clicked()
                             {
-                                action = Some(Action::Remove(index));
+                                action = Some((Action::Remove(index), Some(row.path.clone())));
                             }
                             if ui
                                 .add_enabled(settled && index < last, egui::Button::new("⏷"))
                                 .on_hover_text(t("input.bridges.down"))
                                 .clicked()
                             {
-                                action = Some(Action::Move {
-                                    from: index,
-                                    to: index + 1,
-                                });
+                                action = Some((
+                                    Action::Move {
+                                        from: index,
+                                        to: index + 1,
+                                    },
+                                    Some(row.path.clone()),
+                                ));
                             }
                             if ui
                                 .add_enabled(settled && index > 0, egui::Button::new("⏶"))
                                 .on_hover_text(t("input.bridges.up"))
                                 .clicked()
                             {
-                                action = Some(Action::Move {
-                                    from: index,
-                                    to: index - 1,
-                                });
+                                action = Some((
+                                    Action::Move {
+                                        from: index,
+                                        to: index - 1,
+                                    },
+                                    Some(row.path.clone()),
+                                ));
                             }
                         },
                     );
                 }
                 // A typed path: the picker's file is the Studio machine's,
                 // which is not the renderer's when it runs elsewhere.
-                if let Some(path) = text_row(
+                let added = text_row_when(
+                    settled,
                     ui,
                     "bridge-add",
                     t("input.bridges.addPath"),
@@ -354,16 +372,24 @@ impl StudioSpike {
                     &mut self.input_edits.bridge,
                     "",
                     t("input.bridges.pathHint"),
-                ) {
-                    action = Some(Action::Add(path));
+                );
+                if let Some(path) = added {
+                    action = Some((Action::Add(path), None));
                 }
                 widgets::note(ui, t("input.bridges.applyNote"));
             });
         // The whole list is sent, made of the one shown: a typed path, a
         // row removed or moved are of the session, profile and values they
         // were chosen from.
-        if let Some(action) = action {
-            self.commit_draft(|host| bridges::apply(host, action));
+        // A row's edit is for the bridge the row showed, whatever sits at
+        // its index by now.
+        if let Some((action, row)) = action {
+            self.commit_draft(|host| match row {
+                Some(path) => {
+                    bridges::apply_to_row(host, action, &path);
+                }
+                None => bridges::apply(host, action),
+            });
         }
         if browse {
             self.pick_files(
@@ -427,7 +453,25 @@ fn text_row(
     source: &str,
     hint: &str,
 ) -> Option<String> {
+    text_row_when(true, ui, key, label, help, draft, source, hint)
+}
+
+/// The same, its field disabled unless `enabled` (the label and its help
+/// stay as they are): a field whose commit would be refused is not typed
+/// into.
+#[allow(clippy::too_many_arguments)]
+fn text_row_when(
+    enabled: bool,
+    ui: &mut Ui,
+    key: &str,
+    label: &str,
+    help: &str,
+    draft: &mut TextDraft,
+    source: &str,
+    hint: &str,
+) -> Option<String> {
     widgets::label_row_help(ui, label, help, |ui| {
-        draft.show(ui, key, source, hint, 170.0, true)
+        ui.add_enabled_ui(enabled, |ui| draft.show(ui, key, source, hint, 170.0, true))
+            .inner
     })
 }

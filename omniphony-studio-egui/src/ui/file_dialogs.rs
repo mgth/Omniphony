@@ -152,7 +152,10 @@ impl StudioSpike {
                         ),
                         Purpose::CorrectionFilter { speaker, name } => {
                             return crate::host::commands::speakers::speaker_correction_filter_for(
-                                &self.host, speaker, &name, path,
+                                &self.host,
+                                speaker,
+                                &name,
+                                Some(path),
                             );
                         }
                         _ => {}

@@ -90,6 +90,11 @@ pub struct StudioSpike {
     pub(crate) renderer_tab: crate::panels::renderer::RendererTab,
     /// Named-pipe path remembered while the file output is switched off.
     pub(crate) audio_pipe_path: String,
+    /// The named-pipe switch was turned on here and no path is committed
+    /// yet: the path field stays shown while the renderer still reports no
+    /// file, until a path is committed, the switch is turned off or the
+    /// session or profile changes.
+    pub(crate) audio_pipe_wanted: bool,
     pub(crate) input_edits: crate::panels::audio_input::InputEdits,
     pub(crate) backend_path_edits: crate::panels::renderer::BackendPathDrafts,
     pub(crate) script_name_field: crate::panels::script_editor::ScriptNameField,
@@ -464,6 +469,7 @@ impl StudioSpike {
             mpv_orender: Default::default(),
             renderer_tab: Default::default(),
             audio_pipe_path: String::new(),
+            audio_pipe_wanted: false,
             input_edits: Default::default(),
             backend_path_edits: Default::default(),
             script_name_field: Default::default(),
@@ -1065,6 +1071,7 @@ impl StudioSpike {
         // The path the named-pipe switch restores was typed for the profile
         // of before.
         self.audio_pipe_path.clear();
+        self.audio_pipe_wanted = false;
         if !same_profile {
             // A name being typed and a confirmation left open are about the
             // profiles of the session they were opened in.

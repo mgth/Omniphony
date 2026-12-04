@@ -213,17 +213,24 @@ impl StudioSpike {
         let held = self.speaker_at_edit_pin(index, speaker);
         let speaker = held.as_ref().unwrap_or(speaker);
         ui.add_enabled_ui(!frozen, |ui| {
+            // Typed where it can be committed: not while the values of the
+            // profile shown are awaited.
+            let settled =
+                crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
             let name = widgets::label_row_help(ui, t("common.name"), "help.speaker.name", |ui| {
-                self.speaker_name_edit.show(
-                    ui,
-                    // Of the speaker, not of its place: a layout replaced
-                    // puts another one there, which has no draft.
-                    ("speaker-name", &layout_key, index, &speaker.id),
-                    &speaker.id,
-                    "",
-                    150.0,
-                    false,
-                )
+                ui.add_enabled_ui(settled, |ui| {
+                    self.speaker_name_edit.show(
+                        ui,
+                        // Of the speaker, not of its place: a layout replaced
+                        // puts another one there, which has no draft.
+                        ("speaker-name", &layout_key, index, &speaker.id),
+                        &speaker.id,
+                        "",
+                        150.0,
+                        false,
+                    )
+                })
+                .inner
             });
             if let Some(name) = name {
                 // Typed text: committed only to the session and profile it
@@ -483,14 +490,15 @@ impl StudioSpike {
                 },
                 &["wav".to_owned()],
             ),
-            // By its place in the layout shown: through the drafts' guard.
+            // Through the drafts' guard, and for the speaker shown here.
             Some(1) => {
                 self.commit_draft(|host| {
-                    crate::host::commands::speakers::control_speaker_correction_filter(
+                    crate::host::commands::speakers::speaker_correction_filter_for(
                         host,
-                        index as i32,
+                        index,
+                        &speaker.id,
                         None,
-                    )
+                    );
                 });
             }
             _ => {}
