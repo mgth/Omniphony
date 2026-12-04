@@ -96,7 +96,7 @@ pub struct RunArgs {
     #[arg(long, default_value_t = 60.0, value_parser = parse_max_hz)]
     pub max_hz: f64,
 
-    /// osc: exponential smoothing in [0, 1): 0 = instant, higher = smoother/laggier.
+    /// osc: exponential smoothing in [0, 0.9999]: 0 = instant, higher = smoother/laggier.
     #[arg(long, default_value_t = 0.0, value_parser = parse_smoothing)]
     pub smoothing: f64,
 
@@ -141,9 +141,10 @@ pub struct ScanArgs {
 #[derive(Args)]
 pub struct NxDeviceArgs {
     /// Force the device by address instead of discovering it by name: the MAC
-    /// address, or on macOS the peripheral UUID that `scan` shows.
-    #[arg(long)]
-    pub address: Option<String>,
+    /// address, or on macOS the peripheral UUID that `scan` shows. Parsed
+    /// here: a malformed one is a usage error before any Bluetooth work.
+    #[arg(long, value_parser = parse_device_address)]
+    pub address: Option<crate::nx::ble::DeviceAddress>,
 
     /// Case-insensitive substring the advertised name must contain.
     #[arg(long, default_value = "nx tracker")]
@@ -155,10 +156,16 @@ pub struct NxDeviceArgs {
 }
 
 #[cfg(feature = "nx")]
+fn parse_device_address(s: &str) -> Result<crate::nx::ble::DeviceAddress, String> {
+    s.parse()
+        .map_err(|e: crate::nx::error::NxError| e.to_string())
+}
+
+#[cfg(feature = "nx")]
 impl NxDeviceArgs {
     pub fn connect_options(&self) -> crate::nx::ble::ConnectOptions {
         crate::nx::ble::ConnectOptions {
-            address: self.address.clone(),
+            address: self.address,
             name_contains: self.name.clone(),
             scan_secs: self.scan_secs,
             rate_hz: 50, // unused: diagnostics connect without sending start
@@ -220,14 +227,15 @@ pub fn parse_max_hz(s: &str) -> Result<f64, String> {
     Ok(hz)
 }
 
-/// Parse the OSC smoothing factor: a number in `[0, 1)`, used as given (in
-/// `f64`: an `f32` would round the factors closest to 1 up to 1).
+/// Parse the OSC smoothing factor: a number in `[0, MAX_SMOOTHING]`, used as
+/// given (in `f64`).
 pub fn parse_smoothing(s: &str) -> Result<f64, String> {
     let smoothing: f64 = s
         .parse()
         .map_err(|e| format!("{s:?} is not a number: {e}"))?;
-    if !(0.0..1.0).contains(&smoothing) {
-        return Err(format!("the smoothing must be in [0, 1), not {s}"));
+    let max = crate::output::MAX_SMOOTHING;
+    if !(0.0..=max).contains(&smoothing) {
+        return Err(format!("the smoothing must be in [0, {max}], not {s}"));
     }
     Ok(smoothing)
 }
@@ -432,7 +440,7 @@ mod tests {
         for (text, value) in [("0", 0.0), ("0.5", 0.5), ("0.99", 0.99), ("0.999", 0.999)] {
             assert_eq!(parse_smoothing(text), Ok(value), "{text}");
         }
-        assert_eq!(parse_smoothing("0.99999999"), Ok(0.999_999_99));
+        assert_eq!(parse_smoothing("0.9999"), Ok(0.9999));
         for bad in [
             "1",
             "1.5",
@@ -443,6 +451,9 @@ mod tests {
             "-inf",
             "",
             "x",
+            "0.99991",
+            "0.99999999",
+            "0.9999999999999999",
             "0.99999999999999999999",
         ] {
             assert!(parse_smoothing(bad).is_err(), "{bad:?}");

@@ -77,6 +77,10 @@ pub struct Device {
     pub raced: bool,
     /// Refuse this many `StartNotify` calls (`u32::MAX`: all).
     pub refuse_notify: u32,
+    /// Refuse this many `Disconnect` calls, the link staying up.
+    pub refuse_disconnect: u32,
+    /// Never answer this many `Disconnect` calls, the link staying up.
+    pub ignore_disconnect: u32,
     /// How long subscribing takes.
     pub notify_delay: Duration,
     /// How long a command's acknowledgement takes.
@@ -668,6 +672,14 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
             }
             "Disconnect" => {
                 state.log.push(format!("Disconnect {id}"));
+                if device.refuse_disconnect > 0 {
+                    device.refuse_disconnect -= 1;
+                    return error(msg, FAILED);
+                }
+                if device.ignore_disconnect > 0 {
+                    device.ignore_disconnect -= 1;
+                    return None;
+                }
                 if let Some(pending) = device.pending.take() {
                     let _ = conn.send(pending.cancelled);
                 }

@@ -112,6 +112,11 @@ impl Shutdown {
     /// (macOS) registers no filter for an empty event mask, so `POLLIN` is
     /// asked for: on a pipe's write end its read filter fires only with the
     /// peer's EOF (`POLLHUP`), as nothing is ever read from that end.
+    ///
+    /// A socket whose peer only half-closes it (a TCP FIN, `CLOSE_WAIT`)
+    /// raises none of these: it is not taken for the end, the next failed
+    /// write is. stdin's EOF is the lifetime signal the contract guarantees
+    /// (README, "Lifetime").
     #[cfg(unix)]
     pub fn watch_stdout_closed(&self) {
         // SAFETY: `fstat` fills a zeroed, owned `stat` for fd 1.

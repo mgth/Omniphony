@@ -125,8 +125,11 @@ fn run_source(args: &RunArgs, out: &mut Output, shutdown: &Shutdown) -> Result<(
         Source::Sony => sony::run(args.sony_port, out, shutdown),
         #[cfg(feature = "nx")]
         Source::Nx => {
+            // Parsed once, before any search: a malformed address is an
+            // error now, not a tracker that is never found.
+            let address = args.nx.address.as_deref().map(str::parse).transpose()?;
             let opts = nx::ble::ConnectOptions {
-                address: args.nx.address.clone(),
+                address,
                 name_contains: args.nx.name.clone(),
                 scan_secs: args.nx.scan_secs,
                 rate_hz: args.nx.rate,
