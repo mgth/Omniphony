@@ -1030,15 +1030,18 @@ fn resume_follows_the_options_edited_during_standby() {
 /// A paused player whose Sony helper waits for its first packet is switched
 /// to the Nx (or to another port): with no frame, the Sony helper
 /// still runs and its status is still the last one published, yet the
-/// snapshot shows `off` — the status is about another helper — until the
-/// options come back to it.
+/// snapshot shows `off`: the status is about another helper. When the
+/// options come back to it, what was recorded before is not shown again as
+/// it stood (it was recorded under another selection); the next frame has
+/// the supervisor record the running helper's status under the new one.
 fn a_status_is_shown_only_under_its_own_helper_options() {
     let control = tracked_control(HeadTrackingSource::Sony, 2);
     let supervisor: &'static Supervisor = Box::leak(Box::new(Supervisor::new(quick_config())));
-    let link = EngineLink::new(supervisor, Arc::clone(&control));
+    let mut link = EngineLink::new(supervisor, Arc::clone(&control));
     assert!(wait_until(WAIT, || state_of(&control) == HelperState::Waiting));
     let helper = |json: &serde_json::Value| json["binaural"]["tracking"]["helper"].clone();
     assert_eq!(helper(&snapshot(&control))["state"], "waiting");
+    let before = supervisor.helper_pid();
 
     type Change<'a> = (&'a str, &'a dyn Fn(&mut renderer::live_params::LiveParams));
     let changes: [Change; 2] = [
@@ -1056,13 +1059,22 @@ fn a_status_is_shown_only_under_its_own_helper_options() {
         let shown = helper(&snapshot(&control));
         assert_eq!(shown["state"], "off", "{what}: {shown}");
         assert_eq!(shown["message"], serde_json::Value::Null, "{what}: {shown}");
-        // Back to the helper's options: its status shows again.
+        // Back to the helper's options: the report of before the change
+        // is not revived…
         {
             let mut live = control.live.write();
             live.binaural.tracking.source = HeadTrackingSource::Sony;
             live.binaural.tracking.sony_port = 2;
         }
-        assert_eq!(helper(&snapshot(&control))["state"], "waiting", "{what}");
+        // …(`a_helper_chosen_again_is_another_selection` in the renderer),
+        // and the next frame shows what the helper, still the same one,
+        // last said.
+        link.sync();
+        assert!(
+            wait_until(WAIT, || helper(&snapshot(&control))["state"] == "waiting"),
+            "{what}"
+        );
+        assert_eq!(supervisor.helper_pid(), before, "{what}: the same helper");
     }
     drop(link);
     supervisor.shutdown();

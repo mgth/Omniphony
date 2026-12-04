@@ -1277,7 +1277,10 @@ fn collect_f32(args: &[rosc::OscType]) -> Vec<f32> {
 }
 
 /// Apply a head-tracking packet if its address matches the configured tracking
-/// address. Recurses into bundles (sensor apps often batch readings). Reads the
+/// address while the OSC source is selected (`HeadTracking::accepts_osc`): a
+/// hardware source owns the pose alone, so an OSC feed left running neither
+/// turns the head nor gives a recenter or a calibration step a sample.
+/// Recurses into bundles (sensor apps often batch readings). Reads the
 /// config from the live params and writes them only on a match.
 /// Returns `true` if the pose was updated.
 ///
@@ -1373,6 +1376,161 @@ mod test_support {
             }
         }
         panic!("no free port for the test listener");
+    }
+}
+
+#[cfg(test)]
+mod head_tracking_packet_tests {
+    use super::*;
+    use renderer::binaural::{HeadPose, HeadTrackingFormat, HeadTrackingSource};
+    use rosc::{OscBundle, OscTime, OscType};
+
+    fn message(addr: &str, args: &[f32]) -> OscPacket {
+        OscPacket::Message(OscMessage {
+            addr: addr.to_string(),
+            args: args.iter().map(|v| OscType::Float(*v)).collect(),
+        })
+    }
+
+    fn bundle(content: Vec<OscPacket>) -> OscPacket {
+        OscPacket::Bundle(OscBundle {
+            timetag: OscTime {
+                seconds: 0,
+                fractional: 1,
+            },
+            content,
+        })
+    }
+
+    fn control(source: HeadTrackingSource) -> Arc<RendererControl> {
+        let control = renderer::test_support::fixture_control();
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.address = Some("/rot".into());
+            live.binaural.tracking.format = HeadTrackingFormat::Quat;
+            live.binaural.tracking.smoothing = 0.0;
+            live.binaural.tracking.source = source;
+        }
+        control
+    }
+
+    /// What the packet left: the sample a capture would use, and the pose.
+    fn left(control: &RendererControl) -> (bool, HeadPose) {
+        let live = control.live.read();
+        (
+            live.binaural.tracking.last_raw.is_some(),
+            live.binaural.head_pose,
+        )
+    }
+
+    /// A quarter turn about the vertical, as `[x, y, z, w]`.
+    const TURN: [f32; 4] = [
+        0.0,
+        0.0,
+        std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+    ];
+
+    /// While a helper source is selected, an OSC feed left running on the
+    /// configured address neither turns the head nor gives a recenter or a
+    /// calibration step a sample: alone, in a bundle, or in a nested one.
+    #[test]
+    fn a_helper_source_refuses_osc_poses_alone_and_in_bundles() {
+        let packets = || {
+            [
+                message("/rot", &TURN),
+                bundle(vec![message("/rot", &TURN)]),
+                bundle(vec![
+                    message("/other", &TURN),
+                    bundle(vec![message("/rot", &TURN), message("/rot", &TURN)]),
+                ]),
+            ]
+        };
+        for source in [HeadTrackingSource::Nx, HeadTrackingSource::Sony] {
+            let control = control(source);
+            for (i, packet) in packets().iter().enumerate() {
+                assert!(
+                    !apply_head_tracking_packet(packet, &control),
+                    "{source:?} packet {i}"
+                );
+                assert_eq!(left(&control), (false, HeadPose::identity()));
+                let mut live = control.live.write();
+                assert!(live.binaural.tracking.recenter().is_err());
+            }
+        }
+        // The OSC source takes each of them.
+        for (i, packet) in packets().iter().enumerate() {
+            let control = control(HeadTrackingSource::Osc);
+            assert!(apply_head_tracking_packet(packet, &control), "packet {i}");
+            let (sampled, pose) = left(&control);
+            assert!(sampled && pose != HeadPose::identity(), "packet {i}");
+        }
+        // And only on its address.
+        let control = control(HeadTrackingSource::Osc);
+        assert!(!apply_head_tracking_packet(
+            &message("/other", &TURN),
+            &control
+        ));
+        assert_eq!(left(&control), (false, HeadPose::identity()));
+    }
+
+    /// A message that carries no orientation (an empty quaternion, a value
+    /// that is no number, too few values) is not a sample: it arms no
+    /// capture and leaves the pose alone, where the genuine identity does
+    /// count as one.
+    #[test]
+    fn a_message_without_an_orientation_is_no_sample() {
+        let nan = f32::NAN;
+        let invalid: [&[f32]; 5] = [
+            &[0.0, 0.0, 0.0, 0.0],
+            &[0.0, nan, 0.0, 1.0],
+            &[0.0, 0.0, f32::INFINITY, 1.0],
+            &[0.0, 0.0, 1.0],
+            &[],
+        ];
+        for args in invalid {
+            let control = control(HeadTrackingSource::Osc);
+            for packet in [message("/rot", args), bundle(vec![message("/rot", args)])] {
+                assert!(!apply_head_tracking_packet(&packet, &control), "{args:?}");
+                assert_eq!(left(&control), (false, HeadPose::identity()), "{args:?}");
+                let mut live = control.live.write();
+                assert!(live.binaural.tracking.recenter().is_err(), "{args:?}");
+            }
+            // After a real sample, it neither moves the pose nor replaces it.
+            assert!(apply_head_tracking_packet(
+                &message("/rot", &TURN),
+                &control
+            ));
+            let before = left(&control);
+            let raw = control.live.read().binaural.tracking.last_raw;
+            assert!(!apply_head_tracking_packet(
+                &message("/rot", args),
+                &control
+            ));
+            assert_eq!(left(&control), before, "{args:?}");
+            assert_eq!(control.live.read().binaural.tracking.last_raw, raw);
+        }
+        // A non-float argument among the four leaves too few values.
+        let control = control(HeadTrackingSource::Osc);
+        let mixed = OscPacket::Message(OscMessage {
+            addr: "/rot".to_string(),
+            args: vec![
+                OscType::Float(0.0),
+                OscType::String("x".into()),
+                OscType::Float(0.0),
+                OscType::Float(1.0),
+            ],
+        });
+        assert!(!apply_head_tracking_packet(&mixed, &control));
+        assert_eq!(left(&control), (false, HeadPose::identity()));
+
+        // The identity is an orientation: a sample, and a recenter on it.
+        assert!(apply_head_tracking_packet(
+            &message("/rot", &[0.0, 0.0, 0.0, 1.0]),
+            &control
+        ));
+        assert_eq!(left(&control), (true, HeadPose::identity()));
+        assert!(control.live.write().binaural.tracking.recenter().is_ok());
     }
 }
 
