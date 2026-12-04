@@ -856,9 +856,6 @@ fn reverb_cfg_mut(render: &mut RenderConfig) -> &mut crate::config::ReverbConfig
         .get_or_insert_with(Default::default)
 }
 
-/// Whether the OSC address `to` names another sensor than `from`: both are
-/// addresses, and not the same one.
-
 /// The sensor whose captures `ht` keeps for `source`: the one its OSC
 /// address or Sony port names, read as the params are seeded from it (the
 /// port brought into range, absent at the default). `None` for the OSC
@@ -4383,7 +4380,7 @@ mod tests {
             let ht = head_tracking_cfg(&render).unwrap();
             assert_eq!(
                 ht.frame_quats("sony").1,
-                kept.then_some(quat.unwrap()),
+                quat.filter(|_| kept),
                 "{from:?} to {to}"
             );
             assert_eq!(ht.reference_quat, quat);

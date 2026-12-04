@@ -1367,8 +1367,10 @@ mod tests {
         assert_eq!(ht.frame_of(Osc).reference, turned);
 
         // No sensor, no capture: nothing is filed under none.
-        let mut off = HeadTracking::default();
-        off.last_raw = Some(turned);
+        let mut off = HeadTracking {
+            last_raw: Some(turned),
+            ..HeadTracking::default()
+        };
         assert!(off.recenter().is_err());
         assert!(off.calibrate(CalibrationStep::Front).is_err());
         assert!(off.calibrate(CalibrationStep::Reset).is_err());
