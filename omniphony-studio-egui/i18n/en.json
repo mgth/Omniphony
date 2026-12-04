@@ -260,6 +260,7 @@
   "input.bridges.add": "Add…",
   "input.bridges.addTitle": "Pick a decoder bridge library and append it to the list",
   "input.bridges.addRemote": "The renderer runs on another machine: type the bridge's path on that machine below",
+  "input.bridges.addConnecting": "A connection is being made: the list can be edited once it is established",
   "input.bridges.auto": "None configured: the renderer loads every bridge it discovers. Adding one replaces the discovery.",
   "input.bridges.autoNone": "None configured, and auto-discovery found none: the renderer runs without a decoder.",
   "input.bridges.remove": "Remove from the list",

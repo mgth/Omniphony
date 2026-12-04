@@ -212,7 +212,13 @@ pub enum Action {
         editor: NameEditor,
         name: String,
     },
-    Delete(String),
+    /// Delete `delete` after switching to `keep`: the two names the
+    /// confirmation showed. The fallback is the one that was confirmed, not
+    /// one chosen again from a list that changed since.
+    Delete {
+        delete: String,
+        keep: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -247,13 +253,8 @@ fn resolve(action: Action, snapshot: &Snapshot) -> Option<Resolved> {
                 .then_some(Resolved::Rename(old, name)),
             }
         }
-        Action::Delete(delete) => {
-            if !exists(&delete) {
-                return None;
-            }
-            let keep = snapshot.names.iter().find(|n| *n != &delete)?.clone();
-            Some(Resolved::SwitchAndDelete { keep, delete })
-        }
+        Action::Delete { delete, keep } => (delete != keep && exists(&delete) && exists(&keep))
+            .then_some(Resolved::SwitchAndDelete { keep, delete }),
     }
 }
 
@@ -342,6 +343,12 @@ mod tests {
             ..Default::default()
         }
     }
+    fn delete(delete: &str, keep: &str) -> Action {
+        Action::Delete {
+            delete: delete.into(),
+            keep: keep.into(),
+        }
+    }
     fn submit(editor: NameEditor, name: &str) -> Action {
         Action::Submit {
             editor,
@@ -383,16 +390,35 @@ mod tests {
     fn deletion_revalidates_the_remaining_profiles() {
         let mut current = snapshot();
         assert_eq!(
-            resolve(Action::Delete("A".into()), &current),
+            resolve(delete("A", "B"), &current),
             Some(Resolved::SwitchAndDelete {
                 keep: "B".into(),
                 delete: "A".into()
             })
         );
+        assert_eq!(resolve(delete("A", "A"), &current), None);
         current.names = vec!["A".into()];
-        assert_eq!(resolve(Action::Delete("A".into()), &current), None);
-        assert_eq!(resolve(Action::Delete("B".into()), &current), None);
+        assert_eq!(resolve(delete("A", "B"), &current), None);
+        assert_eq!(resolve(delete("B", "A"), &current), None);
         assert_eq!(resolve(Action::Switch("B".into()), &current), None);
+    }
+
+    /// The fallback is the profile the confirmation named: one announced
+    /// ahead of it since is not switched to, and the deletion is not made
+    /// with another when the one confirmed is gone.
+    #[test]
+    fn deletion_switches_to_the_confirmed_profile_or_not_at_all() {
+        let mut current = snapshot();
+        current.names = vec!["A".into(), "AA".into(), "B".into()];
+        assert_eq!(
+            resolve(delete("A", "B"), &current),
+            Some(Resolved::SwitchAndDelete {
+                keep: "B".into(),
+                delete: "A".into()
+            })
+        );
+        current.names = vec!["A".into(), "AA".into()];
+        assert_eq!(resolve(delete("A", "B"), &current), None);
     }
 
     /// A name typed, or a confirmation given, under one session is not
@@ -405,7 +431,7 @@ mod tests {
         let actions: [fn() -> Action; 4] = [
             || submit(NameEditor::Rename("A".into()), "C"),
             || submit(NameEditor::Create, "C"),
-            || Action::Delete("A".into()),
+            || delete("A", "B"),
             || Action::Switch("B".into()),
         ];
         for action in actions {

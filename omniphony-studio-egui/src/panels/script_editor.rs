@@ -379,9 +379,10 @@ impl StudioSpike {
             key: key.to_owned(),
             language,
             extensions,
-            owner: Some(crate::host::commands::layout_io::DraftContext::of(
-                &self.host,
-            )),
+            // The row the editor was opened from was drawn under the
+            // frame's session and profile: the document is theirs, not
+            // those of a profile announced since the frame began.
+            owner: self.draft_scope.context().cloned(),
             ..Default::default()
         });
         self.script_name_field.replace();
@@ -680,14 +681,16 @@ impl StudioSpike {
                 self.request_backend_file(Some(name));
             }
             Action::Browse => {
-                if let Some(editor) = &self.script_editor {
+                if let Some(editor) = &self.script_editor
+                    && let Some(owner) = editor.owner.clone()
+                {
                     let purpose = crate::ui::file_dialogs::Purpose::Script {
                         navigation: editor.navigation.clone(),
                         backend: editor.backend.clone(),
                         key: editor.key.clone(),
                     };
                     let extensions = editor.extensions.clone();
-                    self.pick_files(ctx, purpose, &extensions);
+                    self.pick_files_for(ctx, purpose, &extensions, &owner);
                 }
             }
             Action::New => {

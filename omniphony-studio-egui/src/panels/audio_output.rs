@@ -245,15 +245,13 @@ impl StudioSpike {
                     )
                 });
             if let Some(path) = path {
-                let remembered = (!path.is_empty()).then(|| path.clone());
+                let (remembered, wanted) = pipe_after_commit(&path);
                 if self.commit_draft(|host| audio::set_output_file(host, path)) {
                     // A path committed: from here the renderer's own
                     // report says whether there is a file. An empty one
                     // is sent nowhere, and the field stays.
-                    self.audio_pipe_wanted = remembered.is_none();
-                    if let Some(path) = remembered {
-                        self.audio_pipe_path = path;
-                    }
+                    self.audio_pipe_wanted = wanted;
+                    self.audio_pipe_path = remembered;
                 }
             }
         }
@@ -489,5 +487,34 @@ mod named_pipe_tests {
             r#"{"outputFile": null}"#
         ));
         assert!(!named_pipe_shown(&file(&state), &mut wanted));
+    }
+}
+
+/// What a path committed in the named pipe's field leaves for the switch:
+/// the path it restores when turned on again, and whether the field stays
+/// asked for with no file reported. Only a pipe's path is remembered: an
+/// empty field forgets the one before it, and `-` is the standard output,
+/// which the switch must not send again as a pipe.
+fn pipe_after_commit(path: &str) -> (String, bool) {
+    match path.trim() {
+        "" => (String::new(), true),
+        "-" => (String::new(), false),
+        _ => (path.to_owned(), false),
+    }
+}
+
+#[cfg(test)]
+mod pipe_commit_tests {
+    use super::pipe_after_commit;
+
+    /// The switch restores a pipe's path only: clearing the field forgets
+    /// the path committed before, and the standard output is not one.
+    #[test]
+    fn only_a_pipe_path_is_remembered_for_the_switch() {
+        assert_eq!(pipe_after_commit("/new-fifo"), ("/new-fifo".into(), false));
+        assert_eq!(pipe_after_commit(""), (String::new(), true));
+        assert_eq!(pipe_after_commit("  "), (String::new(), true));
+        assert_eq!(pipe_after_commit("-"), (String::new(), false));
+        assert_eq!(pipe_after_commit(" - "), (String::new(), false));
     }
 }

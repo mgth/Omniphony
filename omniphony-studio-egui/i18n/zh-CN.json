@@ -260,6 +260,7 @@
   "input.bridges.add": "添加…",
   "input.bridges.addTitle": "选择一个解码桥库并添加到列表",
   "input.bridges.addRemote": "渲染器运行在另一台机器上：请在下方输入该机器上桥的路径",
+  "input.bridges.addConnecting": "正在建立连接：连接建立后即可编辑列表",
   "input.bridges.auto": "未配置：渲染器会加载它发现的所有桥。添加一个将取代自动发现。",
   "input.bridges.autoNone": "未配置，且自动发现未找到任何桥：渲染器在没有解码器的情况下运行。",
   "input.bridges.remove": "从列表中移除",

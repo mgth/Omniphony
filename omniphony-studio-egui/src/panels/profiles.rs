@@ -20,7 +20,9 @@ pub struct ProfilePanel {
     editor: Option<cmd::NameEditor>,
     name: String,
     focus_name: bool,
-    delete_confirm: Option<String>,
+    /// The profile to delete and the one to switch to first, as the
+    /// confirmation names them.
+    delete_confirm: Option<(String, String)>,
     /// A switch held back because the renderer has unsaved edits.
     switch_confirm: Option<String>,
     /// Advanced each time the name editor is opened or dropped: part of
@@ -138,7 +140,7 @@ impl ProfilePanel {
         if std::mem::take(&mut self.opened) {
             self.owner = owner.clone();
         }
-        self.name_editor(ui, &mut action);
+        self.name_editor(ui, names, *unsaved, &mut action);
         self.delete_modal(ui, names, &mut action);
         self.switch_modal(ui, active.as_deref(), names, &mut action);
         let chosen_in = if direct {
@@ -169,7 +171,10 @@ impl ProfilePanel {
                     .on_hover_text(t("profiles.delete"))
                     .clicked()
                 {
-                    self.delete_confirm = active.clone();
+                    self.delete_confirm = active.as_ref().and_then(|name| {
+                        let keep = names.iter().find(|n| *n != name)?;
+                        Some((name.clone(), keep.clone()))
+                    });
                     self.opened = true;
                 }
                 if ui
@@ -275,7 +280,13 @@ impl ProfilePanel {
     }
 
     /// `#profileNameRow`: hidden until create or rename opens it.
-    fn name_editor(&mut self, ui: &mut Ui, intent: &mut Option<cmd::Action>) {
+    fn name_editor(
+        &mut self,
+        ui: &mut Ui,
+        names: &[String],
+        unsaved: bool,
+        intent: &mut Option<cmd::Action>,
+    ) {
         for id in self.name_retired.drain(..) {
             ui.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
         }
@@ -326,6 +337,15 @@ impl ProfilePanel {
         if !submit {
             return;
         }
+        // A new profile under a name that exists is a switch to that one,
+        // which drops the unsaved edits like any other: ask first, for the
+        // owner of the name typed.
+        let existing = self.name.trim();
+        if action == cmd::NameEditor::Create && unsaved && names.iter().any(|n| n == existing) {
+            self.switch_confirm = Some(existing.to_owned());
+            self.close_name_editor();
+            return;
+        }
         *intent = Some(cmd::Action::Submit {
             editor: action,
             name: self.name.clone(),
@@ -336,17 +356,16 @@ impl ProfilePanel {
     /// The web asks with `window.confirm`; a native window gets a modal that
     /// spells out the two messages the confirmation actually sends.
     fn delete_modal(&mut self, ui: &mut Ui, names: &[String], intent: &mut Option<cmd::Action>) {
-        let Some(name) = self.delete_confirm.clone() else {
+        let Some((name, keep)) = self.delete_confirm.clone() else {
             return;
         };
-        if !names.contains(&name) {
+        // The two names the dialog shows are the ones confirmed: with
+        // either gone it closes, to be asked again with the profiles there
+        // are, instead of naming another fallback under the pointer.
+        if !names.contains(&name) || !names.contains(&keep) {
             self.delete_confirm = None;
             return;
         }
-        let Some(keep) = names.iter().find(|n| *n != &name).cloned() else {
-            self.delete_confirm = None;
-            return;
-        };
         let modal = egui::Modal::new(egui::Id::new("profile-delete-confirm"))
             .frame(widgets::modal_frame())
             .show(ui.ctx(), |ui| {
@@ -379,7 +398,10 @@ impl ProfilePanel {
                     {
                         // Switch first: the renderer will not delete the profile
                         // it is running on.
-                        *intent = Some(cmd::Action::Delete(name.clone()));
+                        *intent = Some(cmd::Action::Delete {
+                            delete: name.clone(),
+                            keep: keep.clone(),
+                        });
                         self.delete_confirm = None;
                     }
                 });
@@ -480,7 +502,7 @@ mod tests {
         };
         let mut panel = ProfilePanel::default();
         panel.open_name_editor(cmd::NameEditor::Rename("A".into()), "A".into());
-        panel.delete_confirm = Some("A".into());
+        panel.delete_confirm = Some(("A".into(), "B".into()));
         panel.switch_confirm = Some("B".into());
         let typed = vec![egui::Event::Text("x".into())];
         assert!(frame(&ctx, &mut panel, &snapshot, vec![]).is_none());
@@ -641,6 +663,69 @@ mod tests {
         assert_eq!(panel.owner, None);
     }
 
+    /// The confirmation names the profile switched to: with that one gone
+    /// it closes instead of being confirmed for another, and one opened
+    /// again names the profiles there are.
+    #[test]
+    fn a_delete_confirmation_closes_when_the_fallback_it_named_is_gone() {
+        let ctx = egui::Context::default();
+        let mut panel = ProfilePanel {
+            delete_confirm: Some(("A".into(), "B".into())),
+            ..Default::default()
+        };
+        let mut snapshot = cmd::Snapshot {
+            active: Some("A".into()),
+            names: vec!["A".into(), "AA".into(), "B".into()],
+            ..Default::default()
+        };
+        // Another profile announced ahead of the fallback changes nothing.
+        assert!(frame(&ctx, &mut panel, &snapshot, vec![]).is_none());
+        assert_eq!(panel.delete_confirm, Some(("A".into(), "B".into())));
+        snapshot.names = vec!["A".into(), "AA".into()];
+        assert!(frame(&ctx, &mut panel, &snapshot, vec![]).is_none());
+        assert!(panel.delete_confirm.is_none());
+    }
+
+    /// Creating under a name that exists switches to that profile: with
+    /// unsaved edits it is asked like a switch from the list, not sent.
+    #[test]
+    fn a_new_profile_under_an_existing_name_asks_before_dropping_unsaved_edits() {
+        let ctx = egui::Context::default();
+        let mut snapshot = cmd::Snapshot {
+            active: Some("A".into()),
+            names: vec!["A".into(), "B".into()],
+            unsaved: true,
+            ..Default::default()
+        };
+        let enter = || vec![key(egui::Key::Enter)];
+        let mut panel = ProfilePanel::default();
+        panel.open_name_editor(cmd::NameEditor::Create, " B ".into());
+        assert!(frame(&ctx, &mut panel, &snapshot, vec![]).is_none());
+        assert!(frame(&ctx, &mut panel, &snapshot, enter()).is_none());
+        assert_eq!(panel.switch_confirm.as_deref(), Some("B"));
+        assert!(panel.editor.is_none());
+
+        // With nothing unsaved, and for a name that is new, it is sent.
+        snapshot.unsaved = false;
+        for name in ["B", "C"] {
+            let mut panel = ProfilePanel::default();
+            panel.open_name_editor(cmd::NameEditor::Create, name.into());
+            assert!(frame(&ctx, &mut panel, &snapshot, vec![]).is_none());
+            assert!(matches!(
+                frame(&ctx, &mut panel, &snapshot, enter()),
+                Some(cmd::Action::Submit { .. })
+            ));
+        }
+        snapshot.unsaved = true;
+        let mut panel = ProfilePanel::default();
+        panel.open_name_editor(cmd::NameEditor::Create, "C".into());
+        assert!(frame(&ctx, &mut panel, &snapshot, vec![]).is_none());
+        assert!(matches!(
+            frame(&ctx, &mut panel, &snapshot, enter()),
+            Some(cmd::Action::Submit { .. })
+        ));
+    }
+
     #[test]
     fn escape_cancels_without_intent_and_removed_profiles_close_confirmation() {
         let ctx = egui::Context::default();
@@ -648,7 +733,7 @@ mod tests {
             editor: Some(cmd::NameEditor::Create),
             name: "Draft".into(),
             focus_name: true,
-            delete_confirm: Some("Removed".into()),
+            delete_confirm: Some(("Removed".into(), "B".into())),
             switch_confirm: None,
             name_generation: 0,
             name_widget: None,
