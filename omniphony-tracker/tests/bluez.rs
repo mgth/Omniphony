@@ -768,17 +768,43 @@ fn an_exit_during_a_stalled_release_still_drops_the_link() {
 /// asked again) from theirs within the shutdown grace.
 #[test]
 fn an_exit_releases_every_link_made_here_at_once() {
+    // Whichever of the two stalls: one at a time, the first stalling would
+    // leave no time for the second.
+    for stalling in [2, 1] {
+        let sim = Sim::new(&["hci0"]);
+        sim.device("hci0", 1, |d| {
+            d.refuse_notify = u32::MAX;
+            // On the failed subscription, and before the next tracker.
+            d.refuse_disconnect = 2;
+        });
+        sim.device("hci0", 2, |d| d.found_after = Some(SECOND));
+        let helper = Helper::start(&sim, &[]);
+        helper.first_pose(&sim, 20 * SECOND);
+        assert!(sim.connected("hci0", 1), "{}", sim.log());
+        sim.edit("hci0", stalling, |d| d.ignore_disconnect = 1);
+        helper.stop();
+        let other = 3 - stalling;
+        let log = sim.log();
+        assert!(!sim.connected("hci0", other), "{stalling} stalled\n{log}");
+    }
+}
+
+/// A connection asked for, given up on and whose cancel was refused stays
+/// this process's when it completes later: asked for again meanwhile, BlueZ
+/// answers "in progress", and the link that comes up is released on exit.
+#[test]
+fn a_pending_connection_that_completes_after_a_refused_cancel_is_ours() {
     let sim = Sim::new(&["hci0"]);
     sim.device("hci0", 1, |d| {
-        d.refuse_notify = u32::MAX;
-        // On the failed subscription, and before the next tracker.
-        d.refuse_disconnect = 2;
+        d.awake = false;
+        d.refuse_disconnect = 1;
     });
-    sim.device("hci0", 2, |d| d.found_after = Some(SECOND));
     let helper = Helper::start(&sim, &[]);
-    helper.first_pose(&sim, 20 * SECOND);
-    assert!(sim.connected("hci0", 1), "{}", sim.log());
-    sim.edit("hci0", 2, |d| d.ignore_disconnect = 1);
+    // Given up on after the pending limit (20 s), and asked for again.
+    wait(40 * SECOND, || sim.calls("Connect hci0/01") >= 2)
+        .unwrap_or_else(|| panic!("asked again\n{}", sim.log()));
+    sim.edit("hci0", 1, |d| d.awake = true);
+    helper.first_pose(&sim, 10 * SECOND);
     helper.stop();
     assert!(!sim.connected("hci0", 1), "{}", sim.log());
 }

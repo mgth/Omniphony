@@ -216,7 +216,10 @@ async fn sessions(
             }
         } else {
             info!(?name, %address, "connecting to tracker (will wait if it is asleep)");
-            let mut requested = false;
+            // A connection asked for before and still pending (its cancel
+            // failed) is ours: BlueZ answers the new request "in progress",
+            // which keeps this.
+            let mut requested = opened.iter().any(|o| o.pending && o.peripheral.id() == id);
             let connected = tokio::select! {
                 r = ble::wait_for_connection(&target, &mut requested) => r,
                 due = adapters.handoff_due(PENDING_CONNECT_LIMIT, opts.address.is_none()) => {
