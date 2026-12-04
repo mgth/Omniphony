@@ -39,6 +39,11 @@ pub struct ScriptEditor {
     saved_text: String,
     saved_name: String,
     confirm: Option<Action>,
+    /// The renderer session and profile the document was opened from: the
+    /// only ones it is read from again or saved to. The same backend, key
+    /// and file name can exist on another renderer, or mean another file
+    /// under another profile.
+    owner: Option<crate::host::commands::layout_io::DraftContext>,
 }
 
 #[derive(Clone, Debug)]
@@ -325,6 +330,9 @@ impl StudioSpike {
             key: key.to_owned(),
             language,
             extensions,
+            owner: Some(crate::host::commands::layout_io::DraftContext::of(
+                &self.host,
+            )),
             ..Default::default()
         });
         crate::host::commands::render::backend_file_list(&self.host, backend.to_owned());
@@ -337,12 +345,26 @@ impl StudioSpike {
         let Some(editor) = &mut self.script_editor else {
             return;
         };
-        editor.status = Some((t("backend.file.editor.loading").to_owned(), false));
-        editor.pending = Some(Pending::Load {
-            text: editor.text.clone(),
-        });
+        let Some(owner) = editor.owner.clone() else {
+            return;
+        };
         let (backend, key) = (editor.backend.clone(), editor.key.clone());
-        crate::host::commands::render::backend_file_get(&self.host, backend, key, name);
+        // Read from the renderer and profile the document is of, or not at
+        // all: the buffer and its name stay as they are.
+        let asked = self.commit_for_profile(&owner, |host| {
+            crate::host::commands::render::backend_file_get(host, backend, key, name)
+        });
+        let Some(editor) = &mut self.script_editor else {
+            return;
+        };
+        if asked {
+            editor.status = Some((t("backend.file.editor.loading").to_owned(), false));
+            editor.pending = Some(Pending::Load {
+                text: editor.text.clone(),
+            });
+        } else {
+            editor.status = Some((t("backend.file.editor.connectionChanged").to_owned(), true));
+        }
     }
 
     pub(crate) fn script_editor_modal(&mut self, ctx: &egui::Context) {
@@ -564,16 +586,17 @@ impl StudioSpike {
                     return;
                 }
                 let host = self.host.clone();
-                if session
-                    .with_local_target(&host, || {
-                        if let Some(editor) = &mut self.script_editor {
-                            editor.navigation = std::sync::Arc::new(());
-                            editor.name = path.clone();
-                        }
-                        self.request_backend_file(Some(path));
-                    })
-                    .is_none()
-                {
+                // The token only says the choice is still for this local
+                // renderer. The read is asked once it is released: the
+                // document's owner takes the same locks to check itself.
+                let chosen = session.with_local_target(&host, || ()).is_some();
+                if chosen {
+                    if let Some(editor) = &mut self.script_editor {
+                        editor.navigation = std::sync::Arc::new(());
+                        editor.name = path.clone();
+                    }
+                    self.request_backend_file(Some(path));
+                } else {
                     if let Some(editor) = &mut self.script_editor {
                         editor.status = Some((
                             "File choice discarded: renderer session or profile changed".into(),
@@ -641,17 +664,34 @@ impl StudioSpike {
             editor.status = Some((t("backend.file.editor.nameRequired").to_owned(), true));
             return;
         }
-        editor.status = Some((t("backend.file.editor.saving").to_owned(), false));
-        editor.pending = Some(Pending::Save {
-            text: editor.text.clone(),
-            name: name.clone(),
-        });
+        let Some(owner) = editor.owner.clone() else {
+            return;
+        };
         let (backend, key, content) = (
             editor.backend.clone(),
             editor.key.clone(),
             editor.text.clone(),
         );
-        crate::host::commands::render::backend_file_put(&self.host, backend, key, name, content);
+        // Saved to the renderer and profile the document was opened from,
+        // or not at all: another one would have its own file of that name
+        // overwritten and selected. The text stays in the editor, for the
+        // user to take elsewhere.
+        let put_name = name.clone();
+        let sent = self.commit_for_profile(&owner, |host| {
+            crate::host::commands::render::backend_file_put(host, backend, key, put_name, content)
+        });
+        let Some(editor) = &mut self.script_editor else {
+            return;
+        };
+        if sent {
+            editor.status = Some((t("backend.file.editor.saving").to_owned(), false));
+            editor.pending = Some(Pending::Save {
+                text: editor.text.clone(),
+                name,
+            });
+        } else {
+            editor.status = Some((t("backend.file.editor.connectionChanged").to_owned(), true));
+        }
     }
 
     /// Adopt a content message addressed to the open editor. Taking it rather
