@@ -98,6 +98,12 @@ pub struct OscStats {
     pub send_window: SendWindow,
     /// The renderer's last goodbye, for the auto-start watchdog.
     pub goodbye: Goodbye,
+    /// Held by the listener while it applies what the renderer sent (on
+    /// arrival or out of the playout queue) or a reconnection, and by a
+    /// session-bound commit from its validation to its last queued command
+    /// (`DraftContext::commit`, `SessionToken::with_current`): the profile or the session cannot change
+    /// between the two. Taken before the model's lock, never under it.
+    pub apply_gate: Mutex<()>,
 }
 
 /// When the renderer last said goodbye (`STATE_SHUTDOWN`). A renderer that
@@ -224,6 +230,7 @@ impl OscStats {
             stream_link: AtomicBool::new(false),
             send_window: SendWindow::default(),
             goodbye: Goodbye::default(),
+            apply_gate: Mutex::new(()),
         })
     }
 
@@ -445,6 +452,7 @@ fn listener_loop(
                     Ok(packet) => {
                         let mut outcome = PacketOutcome::default();
                         {
+                            let _applying = stats.apply_gate.lock().unwrap();
                             let mut model = live.lock().unwrap();
                             handle_packet(
                                 &packet,
@@ -515,6 +523,7 @@ fn listener_loop(
         if playout.next_due_in(now) == Some(Duration::ZERO) {
             let mut outcome = PacketOutcome::default();
             {
+                let _applying = stats.apply_gate.lock().unwrap();
                 let mut model = live.lock().unwrap();
                 playout.release_due(now, |m| {
                     handle_message(&m, &mut model, &stats, &mut outcome);
@@ -562,6 +571,7 @@ fn listener_loop(
                     last_snapshot_request = Instant::now();
                     playout.reset();
                     {
+                        let _applying = stats.apply_gate.lock().unwrap();
                         let mut model = live.lock().unwrap();
                         apply_connection_reset(&mut model, request);
                     }

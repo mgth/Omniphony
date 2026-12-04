@@ -78,6 +78,76 @@ impl DraftContext {
         }
     }
 
+    /// Commit what was typed under it: `work` (the model writes and the
+    /// commands of the commit) runs only if the session and profile are
+    /// still the ones it was typed for, and no connection is being made.
+    /// Nothing can change them from the validation to the last command
+    /// `work` queues: the connection lock keeps a DNS worker from queuing a
+    /// reconnect, the listener's gate keeps a renderer message (another
+    /// profile, another session) from being applied. `work` must not ask for
+    /// anything that takes the connection lock itself, which is not
+    /// reentrant: a connection, a profile operation (`profiles::apply_for`
+    /// is the way for those), or taking or checking a context or a
+    /// [`SessionToken`].
+    ///
+    /// Refused too between a profile operation asked here and the
+    /// renderer's answer, and between the announcement of another profile
+    /// and the snapshot of its values: the fields show the profile of
+    /// before meanwhile (`ProfileSettle`). A refusal is said in the log.
+    ///
+    /// What it cannot see is a change another client asked for that the
+    /// renderer has made and not yet announced: the renderer is the one to
+    /// refuse a command then.
+    pub fn commit<R>(&self, state: &SharedState, work: impl FnOnce() -> R) -> Option<R> {
+        self.commit_checked(state, true, work)
+    }
+
+    /// [`commit`](Self::commit) for an action on the profiles themselves (a
+    /// switch, a name): it does not depend on the values shown, so it is
+    /// not held back while those of a profile just announced are awaited.
+    pub(crate) fn commit_action<R>(
+        &self,
+        state: &SharedState,
+        work: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.commit_checked(state, false, work)
+    }
+
+    fn commit_checked<R>(
+        &self,
+        state: &SharedState,
+        values_shown: bool,
+        work: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let request = state.connection_request.lock().unwrap();
+        let _applying = state.stats.apply_gate.lock().unwrap();
+        {
+            let mut live = state.inner.lock().unwrap();
+            if live.pending_connection_request.is_some()
+                || live.queued_connection_request.is_some()
+                || (values_shown && live.profile_settle.pending(std::time::Instant::now()))
+                || *request != self.request
+                || state
+                    .stats
+                    .connection_epoch
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    != self.epoch
+                || live.layout_context_generation != self.context_generation
+                || live.app.active_profile != self.profile
+            {
+                // The field already went back to the renderer's value: say
+                // why what was typed is not there.
+                live.push_log(
+                    "warn",
+                    "studio",
+                    "Edit not applied: the renderer connection or profile was changing",
+                );
+                return None;
+            }
+        }
+        Some(work())
+    }
+
     /// Whether drafts typed under it still belong to the session and profile
     /// shown (no allocation: asked every frame).
     pub fn is_current(&self, state: &SharedState) -> bool {
@@ -142,8 +212,13 @@ impl SessionToken {
     /// Keep validation and queuing a session-bound action in one connection
     /// critical section. In particular a DNS worker cannot enqueue Reconnect
     /// between a successful validation and the caller's control message.
+    ///
+    /// The listener's gate is held as well, as for a draft commit: a
+    /// renderer message announcing another profile or session is not
+    /// applied between the validation and the caller's last command.
     pub fn with_current<R>(&self, state: &SharedState, work: impl FnOnce() -> R) -> Option<R> {
         let request = state.connection_request.lock().unwrap();
+        let _applying = state.stats.apply_gate.lock().unwrap();
         {
             let live = state.inner.lock().unwrap();
             if !self.eligible
@@ -181,6 +256,7 @@ impl SessionToken {
     /// access is already finished; only validation/model/ordered commands remain.
     pub fn apply(self, state: &SharedState, mut layout: Layout) -> Result<(), String> {
         let request = state.connection_request.lock().unwrap();
+        let _applying = state.stats.apply_gate.lock().unwrap();
         let mut live = state.inner.lock().unwrap();
         if !self.eligible
             || live.pending_connection_request.is_some()
@@ -598,6 +674,174 @@ mod tests {
             "where a token for an action is refused"
         );
     }
+    /// A commit is validated when it writes, not when the frame began:
+    /// whatever ended the context in between refuses it, and so does a
+    /// connection being made (a context taken while it pends is one to type
+    /// under, not to commit to: the destination is changing).
+    #[test]
+    fn a_commit_is_refused_once_its_context_ended_or_while_the_destination_changes() {
+        type Change = fn(&SharedState);
+        let ends: [(&str, Change); 7] = [
+            ("another profile announced", |s| announce(s, "B")),
+            ("B then A again, between two frames", |s| {
+                announce(s, "B");
+                announce(s, "A");
+            }),
+            ("a switch asked here", |s| {
+                super::super::profiles::control_profile_switch(s, "B".into(), false)
+            }),
+            ("another connection asked for", |s| {
+                super::super::app::begin_connection(s);
+            }),
+            ("a reconnect queued by a lookup that finished", |s| {
+                s.inner.lock().unwrap().queued_connection_request = Some(1)
+            }),
+            ("another session", |s| {
+                let epoch = &s.stats.connection_epoch;
+                epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+            ("the model of another producer", |s| {
+                let mut live = s.inner.lock().unwrap();
+                live.layout_context_generation += 1;
+            }),
+        ];
+        for (what, change) in ends {
+            let state = super::super::tests::state();
+            shown(&state, "A");
+            let context = DraftContext::of(&state);
+            assert_eq!(context.commit(&state, || 7), Some(7));
+            change(&state);
+            let mut ran = false;
+            assert_eq!(context.commit(&state, || ran = true), None, "{what}");
+            assert!(!ran, "{what}");
+        }
+        // The same profile announced again is the same context.
+        let state = super::super::tests::state();
+        shown(&state, "A");
+        let context = DraftContext::of(&state);
+        announce(&state, "A");
+        assert!(context.is_current(&state));
+        assert!(context.commit(&state, || ()).is_some());
+        // Typed while a connection pends: kept, and not committed.
+        super::super::app::begin_connection(&state);
+        let pending = DraftContext::of(&state);
+        assert!(pending.is_current(&state));
+        assert!(pending.commit(&state, || ()).is_none());
+    }
+
+    /// From the validation to the end of the commit, neither a lookup's
+    /// reconnect nor a renderer message can get in: the locks they need are
+    /// held.
+    #[test]
+    fn nothing_changes_the_context_while_a_commit_runs() {
+        let state = super::super::tests::state();
+        let context = DraftContext::of(&state);
+        let held = context.commit(&state, || {
+            (
+                state.connection_request.try_lock().is_err(),
+                state.stats.apply_gate.try_lock().is_err(),
+                // The model itself is free: the commands lock it.
+                state.inner.try_lock().is_ok(),
+            )
+        });
+        assert_eq!(held, Some((true, true, true)));
+        assert!(state.stats.apply_gate.try_lock().is_ok());
+    }
+
+    /// Between a profile's announcement and the snapshot of its values the
+    /// fields show the profile of before: nothing typed is committed then,
+    /// and what was typed over those values ends with their arrival. The
+    /// same between a profile operation asked here and its answer. An
+    /// action on the profiles themselves is not held back.
+    #[test]
+    fn no_draft_is_committed_until_the_values_of_the_profile_announced_are_shown() {
+        let state = super::super::tests::state();
+        shown(&state, "A");
+        announce(&state, "B");
+        let typed_early = DraftContext::of(&state);
+        assert!(typed_early.is_current(&state));
+        assert!(typed_early.commit(&state, || ()).is_none());
+        assert!(typed_early.commit_action(&state, || ()).is_some());
+        snapshot_complete(&state);
+        assert!(!typed_early.is_current(&state), "typed over A's values");
+        assert!(typed_early.commit(&state, || ()).is_none());
+        let context = DraftContext::of(&state);
+        assert!(context.commit(&state, || ()).is_some());
+        // An ordinary snapshot (a refresh) ends nothing.
+        snapshot_complete(&state);
+        assert!(context.is_current(&state));
+
+        // Asked here: held from the request to the renderer's answer, which
+        // may be a refusal (the profiles announced again, unchanged).
+        super::super::profiles::control_profile_switch(&state, "A".into(), false);
+        let context = DraftContext::of(&state);
+        assert!(context.commit(&state, || ()).is_none());
+        announce(&state, "B");
+        assert!(context.is_current(&state));
+        assert!(context.commit(&state, || ()).is_some());
+
+        // A refusal is said in the log, once per refused commit.
+        let logged = || {
+            let live = state.inner.lock().unwrap();
+            live.log
+                .iter()
+                .filter(|entry| entry.message.contains("Edit not applied"))
+                .count()
+        };
+        let before = logged();
+        announce(&state, "A");
+        assert!(DraftContext::of(&state).commit(&state, || ()).is_none());
+        assert_eq!(logged(), before + 1);
+    }
+
+    /// An answer or a snapshot that never comes does not refuse commits
+    /// for ever.
+    #[test]
+    fn the_wait_for_a_profiles_values_is_bounded() {
+        use crate::osc::dispatch::ProfileSettle;
+        let start = std::time::Instant::now();
+        let later = start + std::time::Duration::from_secs(60);
+        let mut settle = ProfileSettle::default();
+        assert!(!settle.pending(start));
+        settle.asked(start);
+        assert!(settle.pending(start));
+        assert!(!settle.pending(later));
+        settle.announced(true, start);
+        assert!(settle.pending(start));
+        assert!(!settle.pending(later));
+        assert!(settle.values_arrived());
+        assert!(!settle.pending(start));
+        assert!(!settle.values_arrived());
+        // Two operations in a row (create, then switch): both answers.
+        settle.asked(start);
+        settle.asked(start);
+        settle.announced(false, start);
+        assert!(settle.pending(start));
+        settle.announced(false, start);
+        assert!(!settle.pending(start));
+    }
+
+    /// A profile announced, and its values received.
+    fn shown(state: &SharedState, active: &str) {
+        announce(state, active);
+        snapshot_complete(state);
+    }
+
+    fn snapshot_complete(state: &SharedState) {
+        crate::osc::dispatch::apply_event(
+            &mut state.inner.lock().unwrap(),
+            crate::osc::parser::OscEvent::StateSnapshotComplete,
+        );
+    }
+
+    fn announce(state: &SharedState, active: &str) {
+        let value = format!(r#"{{"active":"{active}","names":["A","B"]}}"#);
+        crate::osc::dispatch::apply_event(
+            &mut state.inner.lock().unwrap(),
+            crate::osc::parser::OscEvent::StateProfiles { value },
+        );
+    }
+
     #[test]
     fn ordinary_snapshot_changes_do_not_invalidate_a_native_file_choice() {
         let state = super::super::tests::state();

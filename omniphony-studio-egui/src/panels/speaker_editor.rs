@@ -224,7 +224,16 @@ impl StudioSpike {
                 )
             });
             if let Some(name) = name {
-                self.edit_speaker(id, "name", serde_json::json!(name));
+                // Typed text: committed only to the session and profile it
+                // was typed for (the other speaker edits are immediate).
+                self.commit_draft(|host| {
+                    speakers::apply_layout_document(
+                        host,
+                        serde_json::json!({
+                            "speakerEdits": [{ "id": id.max(0), "name": name }]
+                        }),
+                    )
+                });
             }
             let mut spatialize = speaker.spatialize != 0;
             if widgets::switch_row_help(

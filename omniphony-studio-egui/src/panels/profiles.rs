@@ -23,18 +23,53 @@ pub struct ProfilePanel {
     delete_confirm: Option<String>,
     /// A switch held back because the renderer has unsaved edits.
     switch_confirm: Option<String>,
+    /// Advanced each time the name editor is opened or dropped: part of
+    /// its text field's identity, so the selection, the undo history and
+    /// an input-method composition of one edit never reach the next.
+    name_generation: u64,
+    /// The generation of a name field no longer shown, whose egui state is
+    /// dropped at the next draw.
+    name_retired: Option<u64>,
 }
 
 impl StudioSpike {
     pub(crate) fn profiles_row(&mut self, ui: &mut Ui) {
         let snapshot = cmd::Snapshot::read(&self.host);
-        if let Some(action) = self.profiles.show(ui, &snapshot) {
-            cmd::apply(&self.host, action);
+        if let Some(action) = self.profiles.show(ui, &snapshot)
+            && let Some(chosen_in) = self.draft_scope.context()
+        {
+            // Chosen, typed or confirmed under the session and profile the
+            // drafts belong to: the core refuses it for another (the same
+            // profile name can exist on another renderer).
+            cmd::apply_for(&self.host, chosen_in, action);
         }
     }
 }
 
 impl ProfilePanel {
+    /// Drop what was being typed or asked (a name, a confirmation): the
+    /// session or the profile it was about is no longer the one shown.
+    pub fn discard_pending(&mut self) {
+        self.close_name_editor();
+        self.delete_confirm = None;
+        self.switch_confirm = None;
+    }
+
+    fn open_name_editor(&mut self, editor: cmd::NameEditor, name: String) {
+        self.close_name_editor();
+        self.editor = Some(editor);
+        self.name = name;
+        self.focus_name = true;
+    }
+
+    fn close_name_editor(&mut self) {
+        self.editor = None;
+        self.name.clear();
+        self.focus_name = false;
+        self.name_retired.get_or_insert(self.name_generation);
+        self.name_generation = self.name_generation.wrapping_add(1);
+    }
+
     /// Draw from a snapshot and return at most one user intent. The core checks
     /// it against current state before sending commands; drawing never owns I/O.
     pub fn show(&mut self, ui: &mut Ui, snapshot: &cmd::Snapshot) -> Option<cmd::Action> {
@@ -67,14 +102,10 @@ impl ProfilePanel {
                     .clicked()
                     && let Some(name) = &active
                 {
-                    self.editor = Some(cmd::NameEditor::Rename(name.clone()));
-                    self.name = name.clone();
-                    self.focus_name = true;
+                    self.open_name_editor(cmd::NameEditor::Rename(name.clone()), name.clone());
                 }
                 if ui.button("+").on_hover_text(t("profiles.create")).clicked() {
-                    self.editor = Some(cmd::NameEditor::Create);
-                    self.name.clear();
-                    self.focus_name = true;
+                    self.open_name_editor(cmd::NameEditor::Create, String::new());
                 }
                 let label = active.clone().unwrap_or_default();
                 let combo = egui::ComboBox::from_id_salt("profile-select")
@@ -165,6 +196,10 @@ impl ProfilePanel {
 
     /// `#profileNameRow`: hidden until create or rename opens it.
     fn name_editor(&mut self, ui: &mut Ui, intent: &mut Option<cmd::Action>) {
+        if let Some(retired) = self.name_retired.take() {
+            let id = ui.make_persistent_id(("profile-name", retired));
+            ui.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
+        }
         let Some(action) = self.editor.clone() else {
             return;
         };
@@ -173,6 +208,7 @@ impl ProfilePanel {
         ui.horizontal(|ui| {
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.name)
+                    .id(ui.make_persistent_id(("profile-name", self.name_generation)))
                     .hint_text(t("profiles.namePlaceholder"))
                     .font(egui::FontId::proportional(theme::FONT_SIZE))
                     .desired_width(ui.available_width() - 56.0),
@@ -198,7 +234,7 @@ impl ProfilePanel {
             }
         });
         if cancel {
-            self.editor = None;
+            self.close_name_editor();
             return;
         }
         if !submit {
@@ -208,7 +244,7 @@ impl ProfilePanel {
             editor: action,
             name: self.name.clone(),
         });
-        self.editor = None;
+        self.close_name_editor();
     }
 
     /// The web asks with `window.confirm`; a native window gets a modal that
@@ -337,6 +373,58 @@ mod tests {
         assert!(frame(&ctx, &mut panel, &snapshot, vec![]).is_none());
     }
 
+    /// What is being typed or asked is dropped with the session or profile
+    /// it was about, and the name field shown next is another widget (no
+    /// selection, history or composition of the edit before).
+    #[test]
+    fn a_change_of_context_drops_the_name_being_typed_and_the_confirmations() {
+        let ctx = egui::Context::default();
+        let snapshot = cmd::Snapshot {
+            active: Some("A".into()),
+            names: vec!["A".into(), "B".into()],
+            ..Default::default()
+        };
+        let mut panel = ProfilePanel::default();
+        panel.open_name_editor(cmd::NameEditor::Rename("A".into()), "A".into());
+        panel.delete_confirm = Some("A".into());
+        panel.switch_confirm = Some("B".into());
+        let typed = vec![egui::Event::Text("x".into())];
+        assert!(frame(&ctx, &mut panel, &snapshot, vec![]).is_none());
+        assert!(frame(&ctx, &mut panel, &snapshot, typed).is_none());
+        let generation = panel.name_generation;
+
+        panel.discard_pending();
+        assert!(panel.editor.is_none());
+        assert!(panel.name.is_empty());
+        assert!(panel.delete_confirm.is_none() && panel.switch_confirm.is_none());
+        assert_ne!(panel.name_generation, generation);
+        // Enter and a late character reach nothing.
+        let late = vec![egui::Event::Text("y".into()), key(egui::Key::Enter)];
+        assert!(frame(&ctx, &mut panel, &snapshot, late).is_none());
+        // Opened again in the same frame the old one was last shown, the
+        // field is another widget: what a composition begun in the edit of
+        // before commits, and what Undo would bring back, do not reach it
+        // before it has the focus of its own.
+        panel.open_name_editor(cmd::NameEditor::Rename("A".into()), "A".into());
+        panel.focus_name = false;
+        let undo = egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let late = vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("你".into())),
+            egui::Event::Text("y".into()),
+            undo,
+            key(egui::Key::Enter),
+        ];
+        assert!(frame(&ctx, &mut panel, &snapshot, late).is_none());
+        assert_eq!(panel.name, "A");
+        assert!(panel.editor.is_some());
+    }
+
     #[test]
     fn escape_cancels_without_intent_and_removed_profiles_close_confirmation() {
         let ctx = egui::Context::default();
@@ -346,6 +434,8 @@ mod tests {
             focus_name: true,
             delete_confirm: Some("Removed".into()),
             switch_confirm: None,
+            name_generation: 0,
+            name_retired: None,
         };
         let snapshot = cmd::Snapshot {
             active: Some("A".into()),

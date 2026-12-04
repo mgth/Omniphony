@@ -958,7 +958,11 @@ impl StudioSpike {
                     if let Some(typed) = typed {
                         // A value that is not a port is not sent; the field
                         // then shows the engine's port again.
-                        cmd::control_head_tracking_sony_port(&self.host, &typed);
+                        // Only for the session and profile it was typed
+                        // under, like every other draft.
+                        self.commit_draft(|host| {
+                            let _ = cmd::control_head_tracking_sony_port(host, &typed);
+                        });
                     }
                 }
             }
@@ -1023,7 +1027,7 @@ impl StudioSpike {
             },
         );
         if let Some(address) = edited {
-            cmd::control_head_tracking_address(&self.host, address);
+            self.commit_draft(|host| cmd::control_head_tracking_address(host, address));
         }
 
         let format = text(doc, &["tracking", "format"]).unwrap_or_else(|| "auto".to_owned());
