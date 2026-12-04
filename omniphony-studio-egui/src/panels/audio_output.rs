@@ -75,7 +75,11 @@ impl StudioSpike {
                 // the file rows while a file is what is being written, with
                 // the backend select that leads back to a device.
                 let advanced = self.advanced;
-                ui.add_enabled_ui(ready, |ui| {
+                // Not while a profile's values are awaited: the settings go
+                // out as one document made of the values held.
+                let settled =
+                    crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+                ui.add_enabled_ui(ready && settled, |ui| {
                     if advanced || file_backend {
                         self.output_backend_row(ui, file_backend);
                     }

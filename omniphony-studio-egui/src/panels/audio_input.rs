@@ -143,7 +143,11 @@ impl StudioSpike {
                 if !policy.input {
                     return;
                 }
-                ui.add_enabled_ui(policy.renderer_ready, |ui| {
+                // Not while a profile's values are awaited: what is shown
+                // is not what a document sent now would be made of.
+                let settled =
+                    crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+                ui.add_enabled_ui(policy.renderer_ready && settled, |ui| {
                     let mut chosen = mode.clone();
                     widgets::label_row_help(ui, t("input.mode"), "help.input.mode", |ui| {
                         widgets::bounded_combo(ui, 150.0, |ui, w| {
@@ -268,6 +272,9 @@ impl StudioSpike {
     fn bridge_list_group(&mut self, ui: &mut Ui, list: &bridges::BridgeList, local: bool) {
         let mut action = None;
         let mut browse = false;
+        // The whole list is sent, made of the one shown: not edited while
+        // the values of the profile shown are awaited.
+        let settled = crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
         let mut group = Group::new(t("input.bridges")).help("help.input.bridges");
         if list.restart_pending {
             group = group.status(t("input.bridges.pending"), theme::WARN);
@@ -308,14 +315,14 @@ impl StudioSpike {
                             };
                             // Right to left: remove, then down, then up.
                             if ui
-                                .button("✕")
+                                .add_enabled(settled, egui::Button::new("✕"))
                                 .on_hover_text(t("input.bridges.remove"))
                                 .clicked()
                             {
                                 action = Some(Action::Remove(index));
                             }
                             if ui
-                                .add_enabled(index < last, egui::Button::new("⏷"))
+                                .add_enabled(settled && index < last, egui::Button::new("⏷"))
                                 .on_hover_text(t("input.bridges.down"))
                                 .clicked()
                             {
@@ -325,7 +332,7 @@ impl StudioSpike {
                                 });
                             }
                             if ui
-                                .add_enabled(index > 0, egui::Button::new("⏶"))
+                                .add_enabled(settled && index > 0, egui::Button::new("⏶"))
                                 .on_hover_text(t("input.bridges.up"))
                                 .clicked()
                             {

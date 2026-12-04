@@ -36,8 +36,7 @@ fn profile_switch_in_session(state: &SharedState, value: String, save_first: boo
     if save_first {
         args.push(rosc::OscType::String("save".into()));
     }
-    // The services' clock takes the wait just started back to the renderer
-    // if it lasts.
+    // The wait just started has an end, which the services' clock keeps.
     (state.waker)();
     send_control(
         &state.osc_tx,
@@ -65,8 +64,7 @@ fn profile_create_in_session(state: &SharedState, value: String) {
         live.profile_settle
             .asked(ProfileOp::Create(name.clone()), std::time::Instant::now());
     }
-    // The services' clock takes the wait just started back to the renderer
-    // if it lasts.
+    // The wait just started has an end, which the services' clock keeps.
     (state.waker)();
     send_control(
         &state.osc_tx,
@@ -94,8 +92,7 @@ fn profile_delete_in_session(state: &SharedState, value: String) {
         live.profile_settle
             .asked(ProfileOp::Delete(name.clone()), std::time::Instant::now());
     }
-    // The services' clock takes the wait just started back to the renderer
-    // if it lasts.
+    // The wait just started has an end, which the services' clock keeps.
     (state.waker)();
     send_control(
         &state.osc_tx,
@@ -129,8 +126,7 @@ fn profile_rename_in_session(state: &SharedState, old: String, new: String) {
             std::time::Instant::now(),
         );
     }
-    // The services' clock takes the wait just started back to the renderer
-    // if it lasts.
+    // The wait just started has an end, which the services' clock keeps.
     (state.waker)();
     send_control(
         &state.osc_tx,
@@ -273,10 +269,6 @@ fn apply_in_session(state: &SharedState, action: Action) {
         // The new profile is made from what the user hears, unsaved edits
         // included, so switching to it discards nothing.
         Some(Resolved::CreateAndSwitch(name)) => {
-            // Both for the destination the action was validated for: the
-            // second sent alone to another renderer (a delete, to one that
-            // has an inactive profile of that name) is worse than a pair
-            // the first one's own answer cuts in two.
             profile_create_in_session(state, name.clone());
             profile_switch_in_session(state, name, false);
         }
@@ -464,7 +456,7 @@ mod tests {
         apply(&state, Action::SaveAndSwitch("B".into()));
         let sent: Vec<_> = rx.try_iter().collect();
         assert_eq!(sent.len(), 1);
-        let crate::osc::Control::Send { address, args, .. } = &sent[0] else {
+        let crate::osc::Control::Send { address, args } = &sent[0] else {
             panic!("{sent:?}");
         };
         assert_eq!(address, osc_contract::CONTROL_PROFILE_SWITCH);

@@ -627,11 +627,9 @@ impl StudioSpike {
         {
             editor.navigation = std::sync::Arc::new(());
         }
-        // The name the field holds from here on is another document's, or
-        // the field is gone.
-        if !matches!(action, Action::Browse | Action::Save) {
-            self.script_name_field.replace();
-        }
+        // The field and the buffer are replaced where the document is: an
+        // action refused, or a reload that brings nothing, leaves the user
+        // their cursor and their undo history.
         match action {
             Action::Picked {
                 path,
@@ -655,6 +653,7 @@ impl StudioSpike {
                         editor.navigation = std::sync::Arc::new(());
                         editor.name = path.clone();
                     }
+                    self.script_name_field.replace();
                     self.request_backend_file(Some(path));
                 } else {
                     if let Some(editor) = &mut self.script_editor {
@@ -668,6 +667,7 @@ impl StudioSpike {
             Action::Close | Action::Quit => {
                 crate::host::services::backend_files::cancel(&self.host);
                 self.script_editor = None;
+                self.script_name_field.replace();
                 if matches!(action, Action::Quit) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -676,6 +676,7 @@ impl StudioSpike {
                 if let Some(editor) = &mut self.script_editor {
                     editor.name = name.clone();
                 }
+                self.script_name_field.replace();
                 self.request_backend_file(Some(name));
             }
             Action::Browse => {
@@ -691,6 +692,7 @@ impl StudioSpike {
             }
             Action::New => {
                 crate::host::services::backend_files::cancel(&self.host);
+                self.script_name_field.replace();
                 if let Some(editor) = &mut self.script_editor {
                     let ext = editor
                         .extensions

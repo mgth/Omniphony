@@ -423,6 +423,9 @@ impl StudioSpike {
         let shown_enabled = enabled;
         let mut toggled = false;
         let mut action = None;
+        // A filter is chosen or removed for the speaker shown: not while
+        // the values of the profile shown are awaited.
+        let settled = crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
         Group::new(t("outputCorrection.enabled"))
             .help("help.outputCorrection.enabled")
             .actions(|ui| {
@@ -435,8 +438,8 @@ impl StudioSpike {
                     name.as_deref().unwrap_or(t("speaker.correction.none")),
                     "help.outputCorrection.enabled",
                     &[
-                        (t("speaker.correction.choose"), true),
-                        (t("speaker.correction.remove"), has_filter),
+                        (t("speaker.correction.choose"), settled),
+                        (t("speaker.correction.remove"), has_filter && settled),
                     ],
                 );
                 if !has_filter {

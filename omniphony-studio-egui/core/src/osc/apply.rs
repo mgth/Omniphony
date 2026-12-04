@@ -13,42 +13,20 @@ use crate::model::layouts::{Layout, Speaker};
 use omniphony_geometry::f64 as geometry;
 
 // ── domain-state payloads (`/omniphony/state/*` JSON documents) ──────────────
-
-/// A field a document can leave out (the value held stands) or state as
-/// `null` (there is none: the value held, of another profile maybe, goes).
-/// A plain `Option` reads both as "left out".
-fn explicit<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    T: serde::Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Some)
-}
-
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AudioDomainState {
     output_devices: Option<Vec<OutputDeviceOption>>,
-    #[serde(default, deserialize_with = "explicit")]
-    output_device: Option<Option<String>>,
-    #[serde(default, deserialize_with = "explicit")]
-    output_device_effective: Option<Option<String>>,
-    #[serde(default, deserialize_with = "explicit")]
-    output_host: Option<Option<String>>,
-    #[serde(default, deserialize_with = "explicit")]
-    output_backend: Option<Option<String>>,
-    #[serde(default, deserialize_with = "explicit")]
-    output_file: Option<Option<String>>,
-    #[serde(default, deserialize_with = "explicit")]
-    output_file_format: Option<Option<String>>,
-    #[serde(default, deserialize_with = "explicit")]
-    sample_rate: Option<Option<u32>>,
-    #[serde(default, deserialize_with = "explicit")]
-    sample_format: Option<Option<String>>,
-    #[serde(default, deserialize_with = "explicit")]
-    error: Option<Option<String>>,
-    #[serde(default, deserialize_with = "explicit")]
-    latency_target_ms: Option<Option<u32>>,
+    output_device: Option<String>,
+    output_device_effective: Option<String>,
+    output_host: Option<String>,
+    output_backend: Option<String>,
+    output_file: Option<String>,
+    output_file_format: Option<String>,
+    sample_rate: Option<u32>,
+    sample_format: Option<String>,
+    error: Option<String>,
+    latency_target_ms: Option<u32>,
     /// The latency held in place of the target when the stream needs more;
     /// absent or null while the target holds.
     latency_target_held_ms: Option<f64>,
@@ -451,41 +429,36 @@ pub fn apply_audio_domain_state(s: &mut AppState, value: &str) -> bool {
     if let Some(devices) = parsed.output_devices {
         s.set_audio_output_devices(devices);
     }
-    // Stated as null is stated: the value of before (another profile's)
-    // does not stay in its place.
     if let Some(output_device) = parsed.output_device {
-        s.set_audio_requested_output_device(output_device.as_deref().unwrap_or_default());
+        s.set_audio_requested_output_device(&output_device);
     }
     if let Some(output_device_effective) = parsed.output_device_effective {
-        s.set_audio_effective_output_device(output_device_effective.as_deref().unwrap_or_default());
+        s.set_audio_effective_output_device(&output_device_effective);
     }
     if let Some(output_host) = parsed.output_host {
-        s.set_audio_output_host(output_host.as_deref().unwrap_or_default());
+        s.set_audio_output_host(&output_host);
     }
     if let Some(output_backend) = parsed.output_backend {
-        s.set_audio_output_backend(output_backend);
+        s.set_audio_output_backend(Some(output_backend));
     }
     if let Some(output_file) = parsed.output_file {
-        s.set_audio_output_file(output_file);
+        s.set_audio_output_file(Some(output_file));
     }
     if let Some(output_file_format) = parsed.output_file_format {
-        s.set_audio_output_file_format(output_file_format);
+        s.set_audio_output_file_format(Some(output_file_format));
     }
     if let Some(sample_rate) = parsed.sample_rate {
-        s.set_audio_sample_rate_value(sample_rate.unwrap_or(0));
+        s.set_audio_sample_rate_value(sample_rate);
     }
     if let Some(sample_format) = parsed.sample_format {
-        match sample_format {
-            Some(format) => s.set_audio_sample_format(format),
-            None => s.audio.audio_sample_format = None,
-        }
+        s.set_audio_sample_format(sample_format);
     }
     if let Some(error) = parsed.error {
-        s.set_audio_error(error.as_deref().unwrap_or_default());
+        s.set_audio_error(&error);
     }
     if let Some(latency_target_ms) = parsed.latency_target_ms {
-        s.latency.latency_target_ms = latency_target_ms.map(i64::from);
-        s.latency.latency_requested_ms = latency_target_ms.map(i64::from);
+        s.latency.latency_target_ms = Some(latency_target_ms as i64);
+        s.latency.latency_requested_ms = Some(latency_target_ms as i64);
     }
     // Every document says it: one without the field means the target holds.
     s.latency.latency_held_ms = parsed.latency_target_held_ms.map(|ms| ms.round() as i64);
@@ -1486,45 +1459,6 @@ mod domain_state_tests {
 #[cfg(test)]
 mod audio_domain_tests {
     use super::*;
-
-    /// A field stated as null is stated: the value held, which can be the
-    /// profile of before's, does not stay in its place (the next edit sent
-    /// it back to the renderer). A field left out is not stated.
-    #[test]
-    fn a_null_clears_what_a_field_left_out_keeps() {
-        let mut state = AppState::default();
-        let of_a = r#"{"outputDevice": "dac", "outputDeviceEffective": "dac",
-            "outputHost": "ALSA", "outputBackend": "pipewire", "outputFile": "/a.fifo",
-            "outputFileFormat": "w64", "sampleRate": 44100, "error": "busy",
-            "sampleFormat": "f32", "latencyTargetMs": 40}"#;
-        assert!(apply_audio_domain_state(&mut state, of_a));
-        assert!(apply_audio_domain_state(
-            &mut state,
-            r#"{"outputHost": "ALSA"}"#
-        ));
-        assert_eq!(state.latency.latency_requested_ms, Some(40));
-        let audio = &state.audio;
-        assert_eq!(audio.audio_sample_rate, Some(44100));
-        assert_eq!(audio.audio_output_device.as_deref(), Some("dac"));
-        assert_eq!(audio.audio_output_file.as_deref(), Some("/a.fifo"));
-        let of_b = r#"{"outputDevice": null, "outputDeviceEffective": null,
-            "outputHost": null, "outputBackend": null, "outputFile": null,
-            "outputFileFormat": null, "sampleRate": null, "error": null,
-            "sampleFormat": null, "latencyTargetMs": null}"#;
-        assert!(apply_audio_domain_state(&mut state, of_b));
-        let audio = &state.audio;
-        assert_eq!(audio.audio_sample_rate, None);
-        assert_eq!(audio.audio_output_device, None);
-        assert_eq!(audio.audio_output_device_effective, None);
-        assert_eq!(audio.audio_output_host, None);
-        assert_eq!(audio.audio_output_backend, None);
-        assert_eq!(audio.audio_output_file, None);
-        assert_eq!(audio.audio_output_file_format, None);
-        assert_eq!(audio.audio_error, None);
-        assert_eq!(audio.audio_sample_format, None);
-        assert_eq!(state.latency.latency_target_ms, None);
-        assert_eq!(state.latency.latency_requested_ms, None);
-    }
 
     /// The output host the engine names reaches the model, and an empty
     /// string (no stream open, or a backend without a host) clears it.

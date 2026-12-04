@@ -26,7 +26,6 @@ impl Ctl {
         let _ = self.tx.send(Control::Send {
             address: address.to_owned(),
             args,
-            destination: crate::osc::CommitScope::destination(),
         });
     }
 

@@ -272,7 +272,7 @@ mod tests {
 
         let sent: Vec<crate::osc::Control> = rx.try_iter().collect();
         assert_eq!(sent.len(), 1, "one message for 128 speakers");
-        let crate::osc::Control::Send { address, args, .. } = &sent[0] else {
+        let crate::osc::Control::Send { address, args } = &sent[0] else {
             panic!("not a control message");
         };
         assert_eq!(address, osc_contract::CONTROL_CONFIG_SPEAKERS);
