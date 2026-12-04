@@ -81,6 +81,9 @@ pub struct Device {
     pub refuse_disconnect: u32,
     /// Never answer this many `Disconnect` calls, the link staying up.
     pub ignore_disconnect: u32,
+    /// A refused `Disconnect` comes with a `flicker`: the tracker woke
+    /// meanwhile, and was reached but not held.
+    pub flicker_on_refusal: bool,
     /// How long subscribing takes.
     pub notify_delay: Duration,
     /// How long a command's acknowledgement takes.
@@ -677,6 +680,7 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
                 state.log.push(format!("Disconnect {id}"));
                 if device.refuse_disconnect > 0 {
                     device.refuse_disconnect -= 1;
+                    device.flicker |= device.flicker_on_refusal;
                     return error(msg, FAILED);
                 }
                 if device.ignore_disconnect > 0 {

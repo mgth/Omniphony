@@ -1378,8 +1378,9 @@ impl Drop for OscHelper {
     }
 }
 
-/// Just after a pose the rate cap let through (2 Hz here), while the tracker
-/// keeps streaming at 50 Hz: the cap holds the poses of the next 500 ms.
+/// 100 ms after a pose the rate cap let through, while the tracker keeps
+/// streaming at 50 Hz: the cap holds the poses since, until its interval is
+/// over.
 fn held_back(helper: &OscHelper) -> Instant {
     let first = helper.next_after(helper.started, 8 * SECOND);
     helper.next_after(first, 2 * SECOND);
@@ -1406,12 +1407,14 @@ fn a_pose_the_rate_cap_held_back_is_sent_when_the_stream_stops() {
 }
 
 /// Once the link is lost, the pose the rate cap still holds is not sent: it
-/// belongs to a session that is over.
+/// belongs to a session that is over. At 5 Hz the held pose falls due
+/// (100 ms after the loss) before the frame wait's own tick (250 ms): the
+/// wake for it is the first one after the loss.
 #[test]
 fn a_pose_held_back_is_not_sent_once_the_link_is_lost() {
     let sim = Sim::new(&["hci0"]);
     sim.device("hci0", 1, |_| {});
-    let helper = OscHelper::start(&sim, "2");
+    let helper = OscHelper::start(&sim, "5");
     let lost = held_back(&helper);
     sim.edit("hci0", 1, |d| d.lose_link = true);
     // Before the next session: the retry pause alone is 2 s.
@@ -1471,17 +1474,92 @@ fn a_link_left_up_is_released_before_another_tracker() {
 /// A connection asked for and given up on at exit is cancelled even when the
 /// first cancel is refused: completed later, it would hold the tracker for
 /// nobody.
+/// Also when a link came up and fell while it was pending (a waking tracker
+/// reached and not held): that was not the connection asked for.
 #[test]
 fn a_pending_connection_whose_cancel_fails_is_cancelled_on_exit() {
+    // A flicker before the exit, or with the refusal of the cancel itself.
+    for (before, with_refusal) in [(false, false), (true, false), (false, true)] {
+        let sim = Sim::new(&["hci0"]);
+        sim.device("hci0", 1, |d| {
+            d.awake = false;
+            d.refuse_disconnect = 1;
+            d.flicker_on_refusal = with_refusal;
+        });
+        let helper = Helper::start(&sim, &[]);
+        wait(10 * SECOND, || sim.connecting("hci0", 1)).expect("connection pending");
+        if before {
+            sim.edit("hci0", 1, |d| d.flicker = true);
+            std::thread::sleep(SECOND / 2);
+        }
+        helper.stop();
+        let log = sim.log();
+        let case = format!("flicker before {before}, with the refusal {with_refusal}");
+        assert!(!sim.connecting("hci0", 1), "{case}\n{log}");
+    }
+}
+
+/// An exit during a release that stalls (here after a refused subscription)
+/// does not wait for it past the shutdown grace: the exit's own release
+/// asks again, and the link goes.
+#[test]
+fn an_exit_during_a_stalled_release_still_drops_the_link() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.refuse_notify = u32::MAX;
+        d.ignore_disconnect = 1;
+    });
+    let helper = Helper::start(&sim, &[]);
+    wait(10 * SECOND, || sim.calls("Disconnect hci0/01") == 1).expect("a release");
+    helper.stop();
+    assert!(!sim.connected("hci0", 1), "{}", sim.log());
+    assert_eq!(sim.calls("Disconnect hci0/01"), 2, "{}", sim.log());
+}
+
+/// On exit every link made here is released at once: one whose Disconnect
+/// is never answered does not keep the others (here one refused before,
+/// asked again) from theirs within the shutdown grace.
+#[test]
+fn an_exit_releases_every_link_made_here_at_once() {
+    // Whichever of the two stalls: one at a time, the first stalling would
+    // leave no time for the second.
+    for stalling in [2, 1] {
+        let sim = Sim::new(&["hci0"]);
+        sim.device("hci0", 1, |d| {
+            d.refuse_notify = u32::MAX;
+            // On the failed subscription, and before the next tracker.
+            d.refuse_disconnect = 2;
+        });
+        sim.device("hci0", 2, |d| d.found_after = Some(SECOND));
+        let helper = Helper::start(&sim, &[]);
+        helper.first_pose(&sim, 20 * SECOND);
+        assert!(sim.connected("hci0", 1), "{}", sim.log());
+        sim.edit("hci0", stalling, |d| d.ignore_disconnect = 1);
+        helper.stop();
+        let other = 3 - stalling;
+        let log = sim.log();
+        assert!(!sim.connected("hci0", other), "{stalling} stalled\n{log}");
+    }
+}
+
+/// A connection asked for, given up on and whose cancel was refused stays
+/// this process's when it completes later: asked for again meanwhile, BlueZ
+/// answers "in progress", and the link that comes up is released on exit.
+#[test]
+fn a_pending_connection_that_completes_after_a_refused_cancel_is_ours() {
     let sim = Sim::new(&["hci0"]);
     sim.device("hci0", 1, |d| {
         d.awake = false;
         d.refuse_disconnect = 1;
     });
     let helper = Helper::start(&sim, &[]);
-    wait(10 * SECOND, || sim.connecting("hci0", 1)).expect("connection pending");
+    // Given up on after the pending limit (20 s), and asked for again.
+    wait(40 * SECOND, || sim.calls("Connect hci0/01") >= 2)
+        .unwrap_or_else(|| panic!("asked again\n{}", sim.log()));
+    sim.edit("hci0", 1, |d| d.awake = true);
+    helper.first_pose(&sim, 10 * SECOND);
     helper.stop();
-    assert!(!sim.connecting("hci0", 1), "{}", sim.log());
+    assert!(!sim.connected("hci0", 1), "{}", sim.log());
 }
 
 #[test]
