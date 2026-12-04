@@ -27,9 +27,14 @@ pub struct ProfilePanel {
     /// its text field's identity, so the selection, the undo history and
     /// an input-method composition of one edit never reach the next.
     name_generation: u64,
-    /// The generation of a name field no longer shown, whose egui state is
-    /// dropped at the next draw.
-    name_retired: Option<u64>,
+    /// The name field as egui knows it, once shown: the identity it was
+    /// given where it is drawn (inside the row, not the panel).
+    name_widget: Option<egui::Id>,
+    /// Name fields no longer shown, whose egui state is dropped at the next
+    /// draw.
+    name_retired: Vec<egui::Id>,
+    /// As of the last draw, an action would not be sent: nothing confirms.
+    held: bool,
 }
 
 impl StudioSpike {
@@ -66,7 +71,7 @@ impl ProfilePanel {
         self.editor = None;
         self.name.clear();
         self.focus_name = false;
-        self.name_retired.get_or_insert(self.name_generation);
+        self.name_retired.extend(self.name_widget.take());
         self.name_generation = self.name_generation.wrapping_add(1);
     }
 
@@ -77,7 +82,11 @@ impl ProfilePanel {
             active,
             names,
             unsaved,
+            busy,
         } = snapshot;
+        // Nothing is confirmed while an action would not be sent: the
+        // name typed and the question asked stay as they are meanwhile.
+        self.held = *busy;
         let mut action = None;
         let has_active = active.as_deref().is_some_and(|a| !a.is_empty());
         // The three buttons are placed first, right to left, and the list takes
@@ -85,6 +94,26 @@ impl ProfilePanel {
         // needs the buttons' width, and the hand-written guess was ten points
         // short: the row ran past the panel at its minimum width.
         ui.horizontal(|ui| {
+            ui.add_enabled_ui(!*busy, |ui| {
+                self.buttons_and_list(ui, active, names, *unsaved, has_active, &mut action);
+            });
+        });
+        self.name_editor(ui, &mut action);
+        self.delete_modal(ui, names, &mut action);
+        self.switch_modal(ui, active.as_deref(), names, &mut action);
+        action
+    }
+
+    fn buttons_and_list(
+        &mut self,
+        ui: &mut Ui,
+        active: &Option<String>,
+        names: &[String],
+        unsaved: bool,
+        has_active: bool,
+        action: &mut Option<cmd::Action>,
+    ) {
+        {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // The renderer refuses to delete the last profile, so the button
                 // says so rather than letting the message be rejected silently.
@@ -130,18 +159,14 @@ impl ProfilePanel {
                 // A switch drops the unsaved edits: ask first when there are
                 // some (docs/persistence-policy.md).
                 if let Some(name) = picked {
-                    if *unsaved {
+                    if unsaved {
                         self.switch_confirm = Some(name);
                     } else {
-                        action = Some(cmd::Action::Switch(name));
+                        *action = Some(cmd::Action::Switch(name));
                     }
                 }
             });
-        });
-        self.name_editor(ui, &mut action);
-        self.delete_modal(ui, names, &mut action);
-        self.switch_modal(ui, active.as_deref(), names, &mut action);
-        action
+        }
     }
 
     /// Switching with unsaved edits: save them into the outgoing profile,
@@ -176,11 +201,18 @@ impl ProfilePanel {
                 ));
                 ui.add_space(theme::PANEL_GAP);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(t("profiles.saveAndSwitch")).clicked() {
+                    let free = !self.held;
+                    if ui
+                        .add_enabled(free, egui::Button::new(t("profiles.saveAndSwitch")))
+                        .clicked()
+                    {
                         *intent = Some(cmd::Action::SaveAndSwitch(name.clone()));
                         self.switch_confirm = None;
                     }
-                    if ui.button(t("profiles.switchWithoutSaving")).clicked() {
+                    if ui
+                        .add_enabled(free, egui::Button::new(t("profiles.switchWithoutSaving")))
+                        .clicked()
+                    {
                         *intent = Some(cmd::Action::Switch(name.clone()));
                         self.switch_confirm = None;
                     }
@@ -196,8 +228,7 @@ impl ProfilePanel {
 
     /// `#profileNameRow`: hidden until create or rename opens it.
     fn name_editor(&mut self, ui: &mut Ui, intent: &mut Option<cmd::Action>) {
-        if let Some(retired) = self.name_retired.take() {
-            let id = ui.make_persistent_id(("profile-name", retired));
+        for id in self.name_retired.drain(..) {
             ui.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
         }
         let Some(action) = self.editor.clone() else {
@@ -206,9 +237,11 @@ impl ProfilePanel {
         let mut submit = false;
         let mut cancel = false;
         ui.horizontal(|ui| {
+            let id = ui.make_persistent_id(("profile-name", self.name_generation));
+            self.name_widget = Some(id);
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.name)
-                    .id(ui.make_persistent_id(("profile-name", self.name_generation)))
+                    .id(id)
                     .hint_text(t("profiles.namePlaceholder"))
                     .font(egui::FontId::proportional(theme::FONT_SIZE))
                     .desired_width(ui.available_width() - 56.0),
@@ -217,13 +250,18 @@ impl ProfilePanel {
                 edit.request_focus();
             }
             if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                submit = true;
+                // Held: the name stays, and so does the caret.
+                if self.held {
+                    edit.request_focus();
+                } else {
+                    submit = true;
+                }
             }
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 cancel = true;
             }
             if ui
-                .button("✓")
+                .add_enabled(!self.held, egui::Button::new("✓"))
                 .on_hover_text(t("profiles.confirmName"))
                 .clicked()
             {
@@ -283,7 +321,12 @@ impl ProfilePanel {
                         self.delete_confirm = None;
                     }
                     if ui
-                        .button(egui::RichText::new(t("profiles.delete")).color(theme::ERROR))
+                        .add_enabled(
+                            !self.held,
+                            egui::Button::new(
+                                egui::RichText::new(t("profiles.delete")).color(theme::ERROR),
+                            ),
+                        )
                         .clicked()
                     {
                         // Switch first: the renderer will not delete the profile
@@ -425,6 +468,78 @@ mod tests {
         assert!(panel.editor.is_some());
     }
 
+    /// The name field's egui state goes with the field, under the identity
+    /// it was drawn with (inside the row): opening and closing the editor
+    /// leaves none behind.
+    #[test]
+    fn closed_name_editors_leave_no_widget_state_behind() {
+        let ctx = egui::Context::default();
+        let mut panel = ProfilePanel::default();
+        let snapshot = cmd::Snapshot {
+            active: Some("A".into()),
+            names: vec!["A".into(), "B".into()],
+            ..Default::default()
+        };
+        let mut shown = Vec::new();
+        for _ in 0..20 {
+            panel.open_name_editor(cmd::NameEditor::Create, String::new());
+            frame(&ctx, &mut panel, &snapshot, vec![]);
+            frame(
+                &ctx,
+                &mut panel,
+                &snapshot,
+                vec![egui::Event::Text("n".into())],
+            );
+            let id = panel.name_widget.expect("drawn");
+            assert!(egui::TextEdit::load_state(&ctx, id).is_some());
+            shown.push(id);
+            panel.discard_pending();
+        }
+        frame(&ctx, &mut panel, &snapshot, vec![]);
+        shown.dedup();
+        assert_eq!(shown.len(), 20);
+        for id in shown {
+            assert!(egui::TextEdit::load_state(&ctx, id).is_none(), "{id:?}");
+        }
+        assert!(panel.name_retired.is_empty());
+    }
+
+    /// While an action would not be sent (an operation on the profiles not
+    /// answered), confirming does nothing and loses nothing: the name typed
+    /// is submitted once the wait is over.
+    #[test]
+    fn a_name_confirmed_while_actions_are_held_is_kept_and_submitted_after() {
+        let ctx = egui::Context::default();
+        let mut panel = ProfilePanel {
+            editor: Some(cmd::NameEditor::Create),
+            focus_name: true,
+            ..Default::default()
+        };
+        let mut snapshot = cmd::Snapshot {
+            active: Some("A".into()),
+            names: vec!["A".into()],
+            busy: true,
+            ..Default::default()
+        };
+        assert!(frame(&ctx, &mut panel, &snapshot, vec![]).is_none());
+        let typed = vec![egui::Event::Text("Night".into())];
+        assert!(frame(&ctx, &mut panel, &snapshot, typed).is_none());
+        for _ in 0..2 {
+            assert!(frame(&ctx, &mut panel, &snapshot, vec![key(egui::Key::Enter)]).is_none());
+            assert_eq!(panel.editor, Some(cmd::NameEditor::Create));
+            assert_eq!(panel.name, "Night");
+        }
+        snapshot.busy = false;
+        assert!(frame(&ctx, &mut panel, &snapshot, vec![]).is_none());
+        assert_eq!(
+            frame(&ctx, &mut panel, &snapshot, vec![key(egui::Key::Enter)]),
+            Some(cmd::Action::Submit {
+                editor: cmd::NameEditor::Create,
+                name: "Night".into()
+            })
+        );
+    }
+
     #[test]
     fn escape_cancels_without_intent_and_removed_profiles_close_confirmation() {
         let ctx = egui::Context::default();
@@ -435,7 +550,9 @@ mod tests {
             delete_confirm: Some("Removed".into()),
             switch_confirm: None,
             name_generation: 0,
-            name_retired: None,
+            name_widget: None,
+            name_retired: Vec::new(),
+            held: false,
         };
         let snapshot = cmd::Snapshot {
             active: Some("A".into()),

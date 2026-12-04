@@ -41,6 +41,9 @@ impl<C> DraftScope<C> {
 #[derive(Default)]
 pub struct TextDraft {
     target: Option<Id>,
+    /// The widget last shown, whether or not a draft is still attached to
+    /// it: what egui keeps a state for.
+    shown: Option<Id>,
     /// Advanced by each [`discard`](Self::discard): part of the widget's
     /// identity, so the field shown after one is another widget to egui.
     generation: u64,
@@ -83,11 +86,19 @@ impl TextDraft {
     /// of before, so nothing typed or being composed for the old entity can
     /// land in the new one.
     pub fn discard(&mut self) {
-        if let Some(id) = self.target.take() {
+        self.target = None;
+        if let Some(id) = self.shown.take() {
             self.retired.get_or_insert(id);
         }
         self.generation = self.generation.wrapping_add(1);
         self.forget();
+    }
+
+    /// The identities egui knows this draft's widgets under: the one shown
+    /// and the one a discard left behind, for an owner that drops the draft
+    /// and has their state removed.
+    pub fn widgets(&self) -> impl Iterator<Item = Id> + use<> {
+        self.shown.into_iter().chain(self.retired)
     }
 
     /// Drop the draft, the widget staying the same one (it was disabled or
@@ -183,6 +194,10 @@ impl TextDraft {
             ui.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(retired));
         }
         let id = self.widget_id(ui, key);
+        if let Some(before) = self.shown.replace(id).filter(|before| *before != id) {
+            // Shown under another key: the widget of before is gone too.
+            ui.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(before));
+        }
         if self.target != Some(id) {
             // Taken up anew (first shown, after a discard, or in place of
             // another field this draft served): whatever history egui holds
