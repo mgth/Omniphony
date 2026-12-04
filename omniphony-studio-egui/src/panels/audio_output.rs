@@ -325,9 +325,14 @@ impl StudioSpike {
             if self.sample_rate_edit.is_none() {
                 self.sample_rate_edit = Some(current.to_string());
             }
+            let id = ui.make_persistent_id("sample-rate-edit");
+            if std::mem::take(&mut self.sample_rate_history_stale) {
+                crate::ui::text_draft::forget_edit_history(ui.ctx(), id);
+            }
             let text = self.sample_rate_edit.get_or_insert_with(String::new);
             let response = ui.add(
                 egui::TextEdit::singleline(text)
+                    .id(id)
                     .desired_width(90.0)
                     .font(egui::FontId::proportional(theme::FONT_SIZE)),
             );
