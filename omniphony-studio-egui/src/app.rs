@@ -159,9 +159,7 @@ pub struct StudioSpike {
     /// Which coordinate table the channel editor is showing.
     pub(crate) channel_coord_mode: crate::host::channels::CoordMode,
     /// The sample rate being typed, until it is applied or abandoned.
-    pub(crate) sample_rate_edit: Option<String>,
-    /// Its edit history is of another session or profile.
-    pub(crate) sample_rate_history_stale: bool,
+    pub(crate) sample_rate_edit: crate::ui::text_draft::TextDraft,
     /// Which gradient stop each custom-colormap editor has selected.
     pub(crate) object_stop_selected: Option<usize>,
     pub(crate) speaker_stop_selected: Option<usize>,
@@ -505,8 +503,7 @@ impl StudioSpike {
             // No bundle here, so the resolver falls through to the paths a
             // native build actually has: the repo's own build, then the
             // executable's own directory.
-            sample_rate_edit: None,
-            sample_rate_history_stale: false,
+            sample_rate_edit: Default::default(),
             object_stop_selected: None,
             speaker_stop_selected: None,
             info_modal_open: None,
@@ -1049,13 +1046,32 @@ impl StudioSpike {
             &mut self.output_path_edit,
             &mut self.speaker_name_edit,
             &mut self.head_address_edit,
+            &mut self.sample_rate_edit,
         ] {
             draft.discard();
         }
         self.input_edits.discard();
-        // Shown again from the renderer's answer, with nothing to undo.
-        self.sample_rate_edit = None;
-        self.sample_rate_history_stale = true;
+        // The path the named-pipe switch restores was typed for the profile
+        // of before.
+        self.audio_pipe_path.clear();
+        // A name being typed and a confirmation left open are about the
+        // profiles of the session they were opened in.
+        self.profiles.discard_pending();
+    }
+
+    /// Commit what a draft field returned: `work` runs only if the session
+    /// and the profile are still the ones the text was typed for, checked
+    /// by the core at the moment it writes the model and queues the
+    /// commands (the frame's own check, in `logic`, is earlier than the
+    /// field's Enter). Returns whether it ran.
+    pub(crate) fn commit_draft(
+        &self,
+        work: impl FnOnce(&crate::host::commands::SharedState),
+    ) -> bool {
+        self.draft_scope
+            .context()
+            .and_then(|typed_in| typed_in.commit(&self.host, || work(&self.host)))
+            .is_some()
     }
 }
 

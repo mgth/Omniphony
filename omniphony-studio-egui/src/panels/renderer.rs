@@ -31,6 +31,10 @@ pub struct BackendPathDrafts {
     frame: Option<u64>,
     epoch: Option<u64>,
     context: Option<crate::host::commands::layout_io::SessionToken>,
+    /// Advanced when the context is left: part of each field's identity, so
+    /// the focus, the selection, the undo history and an input-method
+    /// composition of the fields of before reach none of the new ones.
+    generation: u64,
 }
 struct PathDraft {
     id: egui::Id,
@@ -40,6 +44,7 @@ struct PathDraft {
 impl BackendPathDrafts {
     fn discard_context(&mut self) {
         self.entries.clear();
+        self.generation = self.generation.wrapping_add(1);
     }
     fn sync_context(&mut self, host: &SharedState) -> bool {
         if self
@@ -620,8 +625,10 @@ impl StudioSpike {
                         if local {
                             browse = ui.button(t("backend.file.browse")).clicked();
                         }
+                        let generation = self.backend_path_edits.generation;
+                        let field = ("backend-file", backend, key, epoch, generation);
                         let draft = self.backend_path_edits.field(
-                            ui.make_persistent_id(("backend-file", backend, key, epoch)),
+                            ui.make_persistent_id(field),
                             epoch,
                             ui.ctx().cumulative_frame_nr(),
                         );
@@ -633,14 +640,7 @@ impl StudioSpike {
                             None if kind_type == "path" => "/path/to/backend.lua".to_owned(),
                             None => "name.ext".to_owned(),
                         };
-                        committed = draft.show(
-                            ui,
-                            ("backend-file", backend, key, epoch),
-                            source,
-                            &hint,
-                            120.0,
-                            true,
-                        );
+                        committed = draft.show(ui, field, source, &hint, 120.0, true);
                     });
                 });
                 if edit {
@@ -1741,7 +1741,9 @@ mod path_draft_tests {
                 for name in ["first", "second"] {
                     let id = ("backend-file", backend, name, epoch);
                     if focus && name == "first" {
-                        ui.memory_mut(|memory| memory.request_focus(ui.make_persistent_id(id)));
+                        // A draft never discarded: its widget's identity.
+                        let widget = crate::ui::text_draft::TextDraft::default().widget_id(ui, id);
+                        ui.memory_mut(|memory| memory.request_focus(widget));
                     }
                     if let Some(value) = drafts
                         .field(ui.make_persistent_id(id), epoch, ctx.cumulative_frame_nr())

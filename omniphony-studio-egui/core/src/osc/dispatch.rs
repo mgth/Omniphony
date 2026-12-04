@@ -131,6 +131,9 @@ pub struct Live {
     pub snapshot_epoch: u64,
     /// Layout imports must not outlive a transport reset or local profile intent.
     pub(crate) layout_context_generation: u64,
+    /// A profile operation asked for, or a profile announced, whose values
+    /// the model does not hold yet.
+    pub(crate) profile_settle: ProfileSettle,
     /// Latest reserved DNS intent and latest reconnect not yet drained by the
     /// transport. Kept separately: a newer DNS failure must not make an older
     /// queued reconnect look complete to a native file picker.
@@ -617,6 +620,7 @@ impl Live {
             last_frame_reset: None,
             snapshot_epoch: 0,
             layout_context_generation: 0,
+            profile_settle: Default::default(),
             pending_connection_request: None,
             queued_connection_request: None,
             started: Instant::now(),
@@ -717,6 +721,52 @@ fn non_empty(value: String) -> Option<String> {
         None
     } else {
         Some(value)
+    }
+}
+
+/// The stretch during which the fields do not show the profile they are
+/// about to commit to: from a profile operation asked here to the renderer's
+/// answer, and from the announcement of another profile to the snapshot that
+/// brings its values. A draft commit is refused meanwhile
+/// (`DraftContext::commit`).
+///
+/// Bounded: an answer or a snapshot that never comes (lost, or a renderer
+/// that sends its values some other way) must not refuse commits for ever.
+#[derive(Default)]
+pub(crate) struct ProfileSettle {
+    answers_due: u32,
+    values_due: bool,
+    until: Option<std::time::Instant>,
+}
+
+impl ProfileSettle {
+    /// How long an answer or a snapshot is waited for.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+
+    /// A profile operation was sent.
+    pub(crate) fn asked(&mut self, now: std::time::Instant) {
+        self.answers_due = self.answers_due.saturating_add(1);
+        self.until = Some(now + Self::PATIENCE);
+    }
+
+    /// The renderer announced its profiles: an answer, and, when the active
+    /// one `changed`, values to wait for.
+    pub(crate) fn announced(&mut self, changed: bool, now: std::time::Instant) {
+        self.answers_due = self.answers_due.saturating_sub(1);
+        if changed {
+            self.values_due = true;
+            self.until = Some(now + Self::PATIENCE);
+        }
+    }
+
+    /// A snapshot is complete. Returns whether it brought the values of a
+    /// profile announced before it.
+    pub(crate) fn values_arrived(&mut self) -> bool {
+        std::mem::take(&mut self.values_due)
+    }
+
+    pub(crate) fn pending(&self, now: std::time::Instant) -> bool {
+        (self.answers_due > 0 || self.values_due) && self.until.is_some_and(|until| now < until)
     }
 }
 
@@ -1063,7 +1113,24 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             snapshot_if(apply_monitoring_domain_state(&mut live.app, &value))
         }
         OscEvent::StateProfiles { value } => {
-            snapshot_if(apply_profiles_domain_state(&mut live.app, &value))
+            // Another profile announced is another context for what is being
+            // typed or chosen, also when the one of before is announced
+            // again before anything looked (A, B, A between two frames). The
+            // same profile announced again is not.
+            let before = live.app.active_profile.clone();
+            let applied = apply_profiles_domain_state(&mut live.app, &value);
+            let changed = live.app.active_profile != before;
+            if changed {
+                live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
+            }
+            // The renderer answers every profile operation, refused ones
+            // included, with this message; the values of another profile
+            // follow it, in a snapshot.
+            if applied {
+                live.profile_settle
+                    .announced(changed, std::time::Instant::now());
+            }
+            snapshot_if(applied)
         }
         OscEvent::StateDebugSpeakerGaintableMeta { value } => {
             gaintable_on_meta(&value);
@@ -1083,6 +1150,11 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             Change::Scene
         }
         OscEvent::StateSnapshotComplete => {
+            if live.profile_settle.values_arrived() {
+                // What the fields showed since the announcement was the
+                // profile of before's: anything typed over it ends here.
+                live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
+            }
             live.app.osc_snapshot_ready = true;
             Change::Snapshot
         }

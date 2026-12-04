@@ -914,7 +914,7 @@ impl StudioSpike {
             },
         );
         if let Some(address) = edited {
-            cmd::control_head_tracking_address(&self.host, address);
+            self.commit_draft(|host| cmd::control_head_tracking_address(host, address));
         }
 
         let format = text(doc, &["tracking", "format"]).unwrap_or_else(|| "auto".to_owned());
