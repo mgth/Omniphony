@@ -450,8 +450,8 @@ fn a_stop_is_timed_beside_a_slow_link_check() {
     let address = sim.device("hci0", 1, |d| {
         d.connected = true;
         d.streaming = true;
-        // Obeyed after 100 ms: a few frames follow the write.
-        d.apply_delay = Duration::from_millis(100);
+        // Obeyed after 300 ms: some frames follow the write.
+        d.apply_delay = Duration::from_millis(300);
         d.slow_reads_after = Some((10, Duration::from_millis(1400)));
     });
     let args = ["probe", "--stop", "--secs", "1", "--address", &address];
@@ -461,13 +461,13 @@ fn a_stop_is_timed_beside_a_slow_link_check() {
         .split_once(" ms after its acknowledgement")
         .and_then(|(head, _)| head.rsplit_once('(')?.1.parse().ok())
         .unwrap_or_else(|| panic!("no delay in {text}"));
-    assert!((50..400).contains(&delay), "{delay} ms\n{text}");
+    assert!((150..700).contains(&delay), "{delay} ms\n{text}");
     let during: u64 = text
         .split_once(" until it took effect")
         .and_then(|(head, _)| head.rsplit_once(", ")?.1.parse().ok())
         .unwrap_or_else(|| panic!("no count in {text}"));
     assert!(
-        (1..=15).contains(&during),
+        (5..=35).contains(&during),
         "{during} frames after the write\n{text}"
     );
 }
@@ -783,6 +783,55 @@ fn an_empty_sweep_is_refused_before_connecting() {
         let (ok, text) = diagnostic(&sim, &["probe", "--sweep", spec]);
         assert!(!ok, "{spec:?}\n{text}");
         assert_eq!(sim.log(), "", "{spec:?} reached the adapter");
+    }
+}
+
+/// A write that fails because the link fell says nothing about the command:
+/// the loss is what is reported.
+#[test]
+fn a_write_failed_by_a_lost_link_reports_the_loss() {
+    let sim = Sim::new(&["hci0"]);
+    for (n, args) in [
+        (1, &["probe", "--rate", "50", "--secs", "1"][..]),
+        (2, &["probe", "--stop", "--secs", "1"]),
+    ] {
+        let address = sim.device("hci0", n, |d| {
+            d.connected = true;
+            d.streaming = true;
+            d.drop_on_write = true;
+        });
+        let args = [args, &["--address", &address]].concat();
+        let (ok, text) = diagnostic(&sim, &args);
+        assert!(
+            !ok && !text.contains(" Hz ") && !text.contains("stop (enable=0)"),
+            "{text}"
+        );
+        assert!(text.contains("lost"), "{args:?}\n{text}");
+    }
+}
+
+/// A malformed address is a usage error of the diagnostic, before any
+/// Bluetooth work; every way of writing a good one names the tracker.
+#[test]
+fn a_diagnostic_takes_its_address_however_it_is_written() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    for wrong in ["AA:BB:CC:DD:EE", "tracker", ""] {
+        let out = Command::new(BIN)
+            .args(["battery", "--address", wrong])
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &sim.bus)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{wrong:?}\n{text}");
+        assert!(text.contains("not a tracker address"), "{text}");
+        assert!(!text.contains("--nx-address"), "{text}");
+        assert_eq!(sim.log(), "", "{wrong:?} reached the adapter");
+    }
+    for written in ["aabbccddee01", "aa:bb:cc:dd:ee:01"] {
+        let text = assert_ok(&sim, &["battery", "--address", written]);
+        assert!(text.contains("83%"), "{written}\n{text}");
     }
 }
 

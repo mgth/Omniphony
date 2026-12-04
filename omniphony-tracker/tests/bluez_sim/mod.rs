@@ -89,6 +89,9 @@ pub struct Device {
     pub apply_delay: Duration,
     /// Acknowledge a stop command without obeying it.
     pub ignore_stop: bool,
+    /// The link falls as the next command is written, and the write fails
+    /// with it.
+    pub drop_on_write: bool,
     /// How long reading the battery takes, and what it says.
     pub battery_delay: Duration,
     pub battery: u8,
@@ -726,6 +729,12 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
         "StopNotify" => {
             state.log.push(format!("StopNotify {id}"));
             device.notifying.remove(&client);
+        }
+        "WriteValue" if std::mem::take(&mut device.drop_on_write) => {
+            device.drop_link();
+            let reply = error(msg, NOT_CONNECTED);
+            emit_dropped(conn, &format!("/org/bluez/{a}/{}", rest[0]));
+            return reply;
         }
         "WriteValue" => {
             let value: Vec<u8> = msg.get1().unwrap_or_default();

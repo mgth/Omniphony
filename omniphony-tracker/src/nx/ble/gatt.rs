@@ -183,15 +183,17 @@ async fn probe_on(c: &Connection, action: ProbeAction, secs: u64) -> Result<(), 
         let window = counted.ended.saturating_duration_since(start);
         let hz = counted.frames as f64 / window.as_secs_f64().max(1e-9);
         match acknowledged {
-            Some(written) => written?,
+            Some(written) => refused(c, written).await?,
             None => {
+                // Said of the tracker: not over a link that was lost.
+                c.link_up().await?;
                 print(format!(
                     "{label}: the write was still unacknowledged after {secs}s"
                 ))
                 .await?;
                 // Awaited before the next step, over a link still watched.
                 let (_, written) = count(c, s.as_mut(), &mut write, None).await?;
-                written.expect("no quiet limit")?;
+                refused(c, written.expect("no quiet limit")).await?;
             }
         }
         c.link_up().await?;
@@ -200,6 +202,17 @@ async fn probe_on(c: &Connection, action: ProbeAction, secs: u64) -> Result<(), 
             counted.frames, counted.last_len
         ))
         .await?;
+    }
+    Ok(())
+}
+
+/// The outcome of a write. A write that failed over a link that was lost
+/// says nothing about the command: the loss is the error
+/// ([`NxError::LinkLost`]), even if the stack answered the write first.
+async fn refused(c: &Connection, written: btleplug::Result<()>) -> Result<(), NxError> {
+    if let Err(e) = written {
+        c.link_up().await?;
+        return Err(e.into());
     }
     Ok(())
 }
@@ -329,7 +342,7 @@ async fn probe_stop(
         write_type_for(write_char),
     );
     let (until_ack, written) = count(c, s.as_mut(), write, None).await?;
-    written.expect("no quiet limit")?;
+    refused(c, written.expect("no quiet limit")).await?;
     let acknowledged = until_ack.ended;
     let (trailing, never_quiet) = count(c, s.as_mut(), sleep(window + QUIET), Some(QUIET)).await?;
     let quiet = never_quiet.is_none();

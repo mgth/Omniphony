@@ -141,8 +141,8 @@ pub struct ScanArgs {
 #[derive(Args)]
 pub struct NxDeviceArgs {
     /// Force the device by address instead of discovering it by name: the MAC
-    /// address, or on macOS the peripheral UUID that `scan` shows. Parsed
-    /// here: a malformed one is a usage error before any Bluetooth work.
+    /// address, or on macOS the peripheral UUID that `scan` shows.
+    // Parsed here: a malformed one is a usage error before any Bluetooth work.
     #[arg(long, value_parser = parse_device_address)]
     pub address: Option<crate::nx::ble::DeviceAddress>,
 
@@ -157,8 +157,12 @@ pub struct NxDeviceArgs {
 
 #[cfg(feature = "nx")]
 fn parse_device_address(s: &str) -> Result<crate::nx::ble::DeviceAddress, String> {
-    s.parse()
-        .map_err(|e: crate::nx::error::NxError| e.to_string())
+    use crate::nx::error::NxError;
+    // Clap names the option: the message only says what it takes.
+    s.parse().map_err(|e: NxError| match e {
+        NxError::InvalidAddress(_, form) => format!("not a tracker address: give {form}"),
+        e => e.to_string(),
+    })
 }
 
 #[cfg(feature = "nx")]
