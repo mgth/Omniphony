@@ -190,6 +190,30 @@ pub fn control_speaker_delay(state: &SharedState, id: i32, delay_ms: f32) {
     );
 }
 
+/// Set the correction filter file of the speaker at `index` of the speakers
+/// shown (`Live::selected_speakers`, the list the choice was made from), if
+/// it is still the one named `name`: the file was chosen for a speaker, and
+/// a layout replaced meanwhile puts another at the same place. Returns
+/// whether it was.
+pub fn speaker_correction_filter_for(
+    state: &SharedState,
+    index: usize,
+    name: &str,
+    path: String,
+) -> bool {
+    let same = state
+        .inner
+        .lock()
+        .unwrap()
+        .selected_speakers()
+        .get(index)
+        .is_some_and(|speaker| speaker.id == name);
+    if same {
+        control_speaker_correction_filter(state, index as i32, Some(path));
+    }
+    same
+}
+
 /// Name speaker `id`'s room correction filter file, or remove it with
 /// `None`. The renderer loads it and reports how on `/state/speakers`; until
 /// then the speaker reads as pending.
@@ -232,6 +256,27 @@ pub fn control_speaker_spatialize(state: &SharedState, id: i32, spatialize: i32)
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "spatialize": spatialize != 0 }] }),
     );
+}
+
+/// Rename the speaker at `index` of the speakers shown, if it is still the
+/// one named `was`: the name was typed over that speaker, and a layout
+/// replaced meanwhile puts another at the same place. Returns whether it
+/// was.
+pub fn rename_speaker_shown(state: &SharedState, index: usize, was: &str, name: String) -> bool {
+    let same = state
+        .inner
+        .lock()
+        .unwrap()
+        .selected_speakers()
+        .get(index)
+        .is_some_and(|speaker| speaker.id == was);
+    if same {
+        apply_layout_document(
+            state,
+            serde_json::json!({ "speakerEdits": [{ "id": index, "name": name }] }),
+        );
+    }
+    same
 }
 
 pub fn control_speaker_name(state: &SharedState, id: i32, name: String) {

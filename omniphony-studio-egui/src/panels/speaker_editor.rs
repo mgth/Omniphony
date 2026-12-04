@@ -216,7 +216,9 @@ impl StudioSpike {
             let name = widgets::label_row_help(ui, t("common.name"), "help.speaker.name", |ui| {
                 self.speaker_name_edit.show(
                     ui,
-                    ("speaker-name", &layout_key, index),
+                    // Of the speaker, not of its place: a layout replaced
+                    // puts another one there, which has no draft.
+                    ("speaker-name", &layout_key, index, &speaker.id),
                     &speaker.id,
                     "",
                     150.0,
@@ -225,14 +227,10 @@ impl StudioSpike {
             });
             if let Some(name) = name {
                 // Typed text: committed only to the session and profile it
-                // was typed for (the other speaker edits are immediate).
+                // was typed for (the other speaker edits are immediate),
+                // and to the speaker it was typed over.
                 self.commit_draft(|host| {
-                    speakers::apply_layout_document(
-                        host,
-                        serde_json::json!({
-                            "speakerEdits": [{ "id": id.max(0), "name": name }]
-                        }),
-                    )
+                    speakers::rename_speaker_shown(host, index, &speaker.id, name);
                 });
             }
             let mut spatialize = speaker.spatialize != 0;
@@ -423,6 +421,9 @@ impl StudioSpike {
         let shown_enabled = enabled;
         let mut toggled = false;
         let mut action = None;
+        // A filter is chosen or removed for the speaker shown: not while
+        // the values of the profile shown are awaited.
+        let settled = crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
         Group::new(t("outputCorrection.enabled"))
             .help("help.outputCorrection.enabled")
             .actions(|ui| {
@@ -435,8 +436,8 @@ impl StudioSpike {
                     name.as_deref().unwrap_or(t("speaker.correction.none")),
                     "help.outputCorrection.enabled",
                     &[
-                        (t("speaker.correction.choose"), true),
-                        (t("speaker.correction.remove"), has_filter),
+                        (t("speaker.correction.choose"), settled),
+                        (t("speaker.correction.remove"), has_filter && settled),
                     ],
                 );
                 if !has_filter {
@@ -476,14 +477,22 @@ impl StudioSpike {
         match action {
             Some(0) => self.pick_files(
                 ui.ctx(),
-                crate::ui::file_dialogs::Purpose::CorrectionFilter { speaker: index },
+                crate::ui::file_dialogs::Purpose::CorrectionFilter {
+                    speaker: index,
+                    name: speaker.id.clone(),
+                },
                 &["wav".to_owned()],
             ),
-            Some(1) => crate::host::commands::speakers::control_speaker_correction_filter(
-                &self.host,
-                index as i32,
-                None,
-            ),
+            // By its place in the layout shown: through the drafts' guard.
+            Some(1) => {
+                self.commit_draft(|host| {
+                    crate::host::commands::speakers::control_speaker_correction_filter(
+                        host,
+                        index as i32,
+                        None,
+                    )
+                });
+            }
             _ => {}
         }
     }

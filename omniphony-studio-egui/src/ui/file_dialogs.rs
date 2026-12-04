@@ -25,9 +25,11 @@ pub enum Purpose {
     Brir,
     /// A decoder bridge library, appended to the bridge list.
     Bridge,
-    /// A room correction filter (mono WAV) for the speaker at this index.
+    /// A room correction filter (mono WAV) for the speaker at this index,
+    /// which had this name when the choice began.
     CorrectionFilter {
         speaker: usize,
+        name: String,
     },
 }
 pub struct PendingPicker {
@@ -63,9 +65,27 @@ impl StudioSpike {
         } else {
             Box::pin(async move { dialog.pick_file().await.map(|file| vec![file]) })
         };
+        // A row of a list, a speaker by its place: chosen from the values
+        // shown, and no longer meant once others are.
+        let session = if matches!(purpose, Purpose::Bridge | Purpose::CorrectionFilter { .. }) {
+            SessionToken::for_values(&self.host)
+        } else {
+            SessionToken::new(&self.host)
+        };
+        // Not begun at all from values that are not the profile's yet.
+        if matches!(purpose, Purpose::Bridge | Purpose::CorrectionFilter { .. })
+            && !session.usable()
+        {
+            self.log(
+                "warn",
+                "files",
+                "File choice not opened: the renderer connection or profile is changing",
+            );
+            return;
+        }
         self.file_picker = Some(PendingPicker {
             purpose,
-            session: SessionToken::new(&self.host),
+            session,
             future,
         });
         ctx.request_repaint();
@@ -110,9 +130,8 @@ impl StudioSpike {
                 Arc::new(picker.session),
             ),
             purpose => {
-                let accepted = picker
-                    .session
-                    .with_local_target(&self.host, || match purpose {
+                let accepted = picker.session.with_local_target(&self.host, || {
+                    match purpose {
                         Purpose::Backend { backend, key } => {
                             crate::host::commands::render::control_backend_param(
                                 &self.host,
@@ -131,16 +150,16 @@ impl StudioSpike {
                             &self.host,
                             crate::host::commands::bridges::Action::Add(path),
                         ),
-                        Purpose::CorrectionFilter { speaker } => {
-                            crate::host::commands::speakers::control_speaker_correction_filter(
-                                &self.host,
-                                speaker as i32,
-                                Some(path),
-                            )
+                        Purpose::CorrectionFilter { speaker, name } => {
+                            return crate::host::commands::speakers::speaker_correction_filter_for(
+                                &self.host, speaker, &name, path,
+                            );
                         }
                         _ => {}
-                    });
-                if accepted.is_none() {
+                    }
+                    true
+                });
+                if accepted != Some(true) {
                     self.log(
                         "warn",
                         "files",
