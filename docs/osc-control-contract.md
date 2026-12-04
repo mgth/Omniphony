@@ -359,7 +359,12 @@ were captured from: the source, and for the OSC source its address (spaces
 aside), for the `sony` source its port. Selecting another sensor, or none
 (tracking off), applies none of them to it: a sensor never captured from is
 neutral, and one selected again (`/a` → `/b` → `/a`, also in one batch, or
-with tracking off in between) gets its own back. In `config.yaml` the file
+with tracking off in between) gets its own back. A running engine keeps
+the frames of 16 sensors: past that, a recenter or calibration step of a
+17th is refused with an error, and a profile switch or rebuild that reads
+a 17th sensor's frame from the file applies none to it and logs a warning
+(no frame learnt is dropped; a restart starts the list again from the
+file). In `config.yaml` the file
 keeps one sensor per source, the one it names: the OSC source's are
 `head_tracking.reference_quat` / `axes_quat`, for `osc_address` (or, while
 tracking is off, for the address `osc_sensor` names), the helper sources'
@@ -391,7 +396,7 @@ nor counts as the pose a recenter needs.
 | `/control/head/quat` | f×4 | Set head pose directly (quaternion). Transient. |
 | `/control/head/recenter` | — | Capture the current orientation as "front" (persisted to `config.yaml` right away). Refused until the tracking source in use has sent a pose; with no tracking in use, only the manual pose goes back to front. |
 | `/control/head/calibrate` | s | Three-pose sensor-axis calibration, one step per message: `front` (also recenters), `left`, `up`, or `reset`. The result is persisted right away. Refused with no tracking in use (no sensor to calibrate). |
-| `/control/head/tracking/address` | s | Feed address the engine listens on with the `osc` source (`""` disables tracking there; the `nx` and `sony` sources ignore it). Registry option `head_tracking_osc_address` (group `head_tracking`). |
+| `/control/head/tracking/address` | s | Feed address the engine listens on with the `osc` source (`""` disables tracking there; the `nx` and `sony` sources take no pose from it, but until their helper has sent one it still decides which room-response orientations stay resident with `/control/binaural/brir/head_tracking` `auto`). Registry option `head_tracking_osc_address` (group `head_tracking`). |
 | `/control/head/tracking/format` | s | `auto` \| `quat` \| `rotvec` \| `euler`. Registry option `head_tracking_format` (group `head_tracking`). |
 | `/control/head/tracking/smoothing` | f `[0,0.999]` | Pose smoothing (higher = smoother/laggier). Registry option `head_tracking_smoothing` (group `head_tracking`). |
 | `/control/head/tracking/invert` | int bool | Mirror the applied rotation. Registry option `head_tracking_invert` (group `head_tracking`). |
@@ -444,7 +449,7 @@ values are dropped.
 | `/control/binaural/diffuse_field_eq` | int bool | Diffuse-field equalisation of the HRIR set. Registry option `binaural_diffuse_field_eq`. |
 | `/control/binaural/air_absorption` | int bool | Distance-dependent air absorption. Registry option `binaural_air_absorption`. |
 | `/control/binaural/sphere_coordinates` | int bool | Read room coordinates on the listener's sphere rather than in the room cube (direct path only). Registry option `binaural_sphere_coordinates`. |
-| `/control/binaural/brir/head_tracking` | int bool, or `auto` | Which measured head orientations of a room response stay resident: all (`1`), front only (`0`), or `auto` (all when poses are expected: an OSC address set with the `osc` source, or a tracker helper that has sent a pose; selecting `nx` or `sony` loads nothing more by itself, and on this revision, where no helper runs, such a source keeps the front only). Registry option `brir_head_tracking` (`auto` \| `on` \| `off`; group `brir`). |
+| `/control/binaural/brir/head_tracking` | int bool, or `auto` | Which measured head orientations of a room response stay resident: all (`1`), front only (`0`), or `auto` (all when an OSC address is set, or once a tracker helper has sent a pose; the front only otherwise). Selecting `nx` or `sony` changes nothing by itself: until its helper sends a pose (never, on this revision, where no helper runs), the OSC address decides, so setting or clearing `/control/head/tracking/address` loads or drops the other orientations under any source (all of them can be hundreds of MB, see `BINAURAL.md`). Registry option `brir_head_tracking` (`auto` \| `on` \| `off`; group `brir`). |
 | `/control/binaural/brir/max_length` | f `[0,10]` s | Truncate the room response (`0` = whole). Registry option `brir_max_length_s` (group `brir`). |
 | `/control/binaural/brir/tail_floor` | f `[20,120]` dB | Cut the tail this far below the response's energy. Registry option `brir_tail_floor_db` (group `brir`). |
 | `/control/binaural/hrir_update_lattice` | s | `exact` \| `fine` \| `balanced` \| `coarse` — how far an object must turn before its HRIR is rebuilt. Registry option alias (see [Live options](#live-options)). |

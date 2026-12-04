@@ -518,7 +518,8 @@ impl SensorId {
 /// sensor ([`HeadTracking::frames`]). Shared on copy: a write of the live
 /// params clones them whole, the render thread's rare ones included, and a
 /// clone must not allocate; a capture or a read copies the list on write.
-/// Bounded: past [`KnownFrames::MAX`] sensors the oldest entry goes.
+/// Bounded: past [`KnownFrames::MAX`] sensors a new one is refused, and
+/// every frame learnt stays (a capture reports the refusal).
 #[derive(Debug, Clone, Default)]
 pub struct KnownFrames(Arc<Vec<(SensorId, SensorFrame)>>);
 
@@ -531,17 +532,18 @@ impl KnownFrames {
         self.0.iter().find(|(id, _)| id == sensor).map(|(_, f)| *f)
     }
 
-    /// Record `frame` as `sensor`'s.
-    pub fn set(&mut self, sensor: SensorId, frame: SensorFrame) {
-        let list = Arc::make_mut(&mut self.0);
-        if let Some(entry) = list.iter_mut().find(|(id, _)| *id == sensor) {
-            entry.1 = frame;
-            return;
+    /// Record `frame` as `sensor`'s. `false`, and nothing changed, for a
+    /// sensor not known yet once [`MAX`](Self::MAX) are.
+    pub fn set(&mut self, sensor: SensorId, frame: SensorFrame) -> bool {
+        if let Some(at) = self.0.iter().position(|(id, _)| *id == sensor) {
+            Arc::make_mut(&mut self.0)[at].1 = frame;
+            return true;
         }
-        if list.len() >= Self::MAX {
-            list.remove(0);
+        if self.0.len() >= Self::MAX {
+            return false;
         }
-        list.push((sensor, frame));
+        Arc::make_mut(&mut self.0).push((sensor, frame));
+        true
     }
 
     /// Every sensor known, oldest first.
@@ -651,6 +653,8 @@ const NO_SAMPLE: &str = "the head tracker has not sent a pose yet";
 /// Why a capture is refused with no sensor in use (the OSC source without
 /// an address). No sample is kept then, so [`NO_SAMPLE`] comes first.
 const NO_SENSOR: &str = "no head tracker is in use";
+const FRAMES_FULL: &str =
+    "too many head-tracking sensors calibrated in this session; restart to calibrate another";
 
 impl HeadTracking {
     /// Whether the next Save replaces the stored source with the live one
@@ -701,13 +705,22 @@ impl HeadTracking {
     /// captured from ([`captured`](Self::captured)). `None`, and nothing
     /// changed, when no sensor is in use. What [`recenter`](Self::recenter)
     /// and [`calibrate`](Self::calibrate) do with a sample.
-    pub fn capture(&mut self, change: impl FnOnce(&mut SensorFrame)) -> Option<()> {
-        let sensor = self.sensor()?;
-        let mut frame = self.frames.get(&sensor).unwrap_or_default();
+    pub fn capture(&mut self, change: impl FnOnce(&mut SensorFrame)) -> Result<(), &'static str> {
+        let sensor = self.sensor().ok_or(NO_SENSOR)?;
+        let known = self.frames.get(&sensor);
+        let mut frame = known.unwrap_or_default();
         change(&mut frame);
-        self.frames.set(sensor.clone(), frame);
+        // Kept like any other, so that a neutral capture is written over
+        // what a file holds for the sensor. Only when no room is left does
+        // a neutral frame for a sensor never captured go unkept: it is what
+        // that sensor reads already.
+        if !self.frames.set(sensor.clone(), frame)
+            && !(known.is_none() && frame == SensorFrame::default())
+        {
+            return Err(FRAMES_FULL);
+        }
         self.captured = Some(sensor);
-        Some(())
+        Ok(())
     }
 
     /// Whether `addr` is the configured tracking address (non-empty match).
@@ -826,8 +839,7 @@ impl HeadTracking {
     /// captured poses do not describe a turn / a nod.
     pub fn calibrate(&mut self, step: CalibrationStep) -> Result<bool, String> {
         if step == CalibrationStep::Reset {
-            self.capture(|frame| frame.axes = HeadPose::identity())
-                .ok_or(NO_SENSOR)?;
+            self.capture(|frame| frame.axes = HeadPose::identity())?;
             self.calibration = Calibration::default();
             return Ok(false);
         }
@@ -836,8 +848,7 @@ impl HeadTracking {
             CalibrationStep::Reset => unreachable!("handled above"),
             CalibrationStep::Front => {
                 // Looking ahead is also the recenter.
-                self.capture(|frame| frame.reference = raw)
-                    .ok_or(NO_SENSOR)?;
+                self.capture(|frame| frame.reference = raw)?;
                 self.calibration = Calibration {
                     front: Some(raw),
                     left: None,
@@ -889,8 +900,7 @@ impl HeadTracking {
                     up[2] * right[0] - up[0] * right[2],
                     up[0] * right[1] - up[1] * right[0],
                 ];
-                self.capture(|frame| frame.axes = HeadPose::from_rows(right, front_axis, up))
-                    .ok_or(NO_SENSOR)?;
+                self.capture(|frame| frame.axes = HeadPose::from_rows(right, front_axis, up))?;
                 self.calibration = Calibration::default();
                 Ok(true)
             }
@@ -944,7 +954,7 @@ impl HeadTracking {
     /// sent none yet.
     pub fn recenter(&mut self) -> Result<(), &'static str> {
         let raw = self.last_raw.ok_or(NO_SAMPLE)?;
-        self.capture(|frame| frame.reference = raw).ok_or(NO_SENSOR)
+        self.capture(|frame| frame.reference = raw)
     }
 }
 
@@ -1257,7 +1267,7 @@ mod tests {
             address: Some("/rot".into()),
             ..Default::default()
         };
-        ht.ingest(turned, HeadPose::identity(), now());
+        ht.ingest(turned, HeadPose::identity(), std::time::Instant::now());
         ht.recenter().unwrap();
         ht.capture(|frame| frame.axes = axes).unwrap();
         let osc = SensorFrame {
@@ -1275,7 +1285,7 @@ mod tests {
                 (ht.reference(), ht.axes()),
                 (HeadPose::identity(), HeadPose::identity())
             );
-            let pose = ht.ingest(turned, HeadPose::identity(), now());
+            let pose = ht.ingest(turned, HeadPose::identity(), std::time::Instant::now());
             approx(pose, ht.world_to_head(turned));
             approx(
                 pose,
@@ -1324,7 +1334,7 @@ mod tests {
             address: Some("/a".into()),
             ..Default::default()
         };
-        ht.ingest(turned, HeadPose::identity(), now());
+        ht.ingest(turned, HeadPose::identity(), std::time::Instant::now());
         ht.recenter().unwrap();
         let a = ht.sensor().unwrap();
         assert_eq!(ht.captured.as_ref(), Some(&a));
@@ -1346,7 +1356,7 @@ mod tests {
         // The same for the ports of the Sony source.
         ht.source = Sony;
         ht.forget_samples();
-        ht.ingest(turned, HeadPose::identity(), now());
+        ht.ingest(turned, HeadPose::identity(), std::time::Instant::now());
         ht.calibrate(CalibrationStep::Front).unwrap();
         let sony_4243 = ht.frame();
         assert_eq!(sony_4243.reference, turned);
@@ -1386,19 +1396,37 @@ mod tests {
             reference: HeadPose::from_euler_deg(10.0, 0.0, 0.0),
             axes: HeadPose::identity(),
         };
+        let sony = |port| SensorId::of(HeadTrackingSource::Sony, None, port).unwrap();
         for port in 0..(KnownFrames::MAX as u16 + 4) {
-            frames.set(
-                SensorId::of(HeadTrackingSource::Sony, None, port).unwrap(),
-                frame,
+            assert_eq!(
+                frames.set(sony(port), frame),
+                (port as usize) < KnownFrames::MAX
             );
         }
+        // Full: a new sensor is refused, every frame learnt stays, and a
+        // known one is still updated.
         assert_eq!(frames.iter().count(), KnownFrames::MAX);
-        let last = SensorId::of(HeadTrackingSource::Sony, None, KnownFrames::MAX as u16 + 3);
-        assert_eq!(frames.get(&last.unwrap()), Some(frame));
-        assert_eq!(
-            frames.get(&SensorId::of(HeadTrackingSource::Sony, None, 0).unwrap()),
-            None
-        );
+        assert_eq!(frames.get(&sony(0)), Some(frame));
+        assert_eq!(frames.get(&sony(KnownFrames::MAX as u16)), None);
+        assert!(frames.set(sony(0), SensorFrame::default()));
+        assert_eq!(frames.get(&sony(0)), Some(SensorFrame::default()));
+        assert!(frames.set(sony(0), frame));
+
+        // Through captures: the 17th OSC address recentred is refused with
+        // an error, and the first one keeps its reference.
+        let turned = HeadPose::from_euler_deg(90.0, 0.0, 0.0);
+        let mut ht = HeadTracking::default();
+        for n in 0..=KnownFrames::MAX {
+            ht.address = Some(format!("/s{n}").into());
+            ht.ingest(turned, HeadPose::identity(), std::time::Instant::now());
+            let recentred = ht.recenter();
+            assert_eq!(recentred.is_ok(), n < KnownFrames::MAX, "{n}");
+            // A reset of a sensor never captured needs no room.
+            assert!(ht.calibrate(CalibrationStep::Reset).is_ok(), "{n}");
+        }
+        assert_eq!(ht.frame(), SensorFrame::default());
+        ht.address = Some("/s0".into());
+        assert_eq!(ht.frame().reference, turned);
         // A copy shares the list.
         let copy = frames.clone();
         assert!(Arc::ptr_eq(&copy.0, &frames.0));

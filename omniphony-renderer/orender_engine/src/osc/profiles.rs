@@ -149,8 +149,9 @@ pub(crate) fn handle_profile_message(
         let mut live = config.clone();
         // Without the host amend, as a switch-in re-seeds: host-owned fields
         // (output device, live input, resampling, latency) only take effect
-        // at engine start, so the new profile keeps the file's.
-        runtime_control::persist::store_live_into_config(control, None, &mut live);
+        // at engine start, so the new profile keeps the file's. The sensor
+        // frames are the ones the listener hears, not the file's.
+        runtime_control::persist::store_live_copy_into_config(control, &mut live);
         let mut render = live.render.unwrap_or_default();
         // A copy of what plays, tracking source included: the active
         // profile may keep a stored source this build does not know, the
@@ -841,6 +842,49 @@ mod tests {
             assert!(!text.contains("live_source"), "case {i}: {text}");
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
+    }
+
+    /// The new profile hears what the listener hears: each sensor's frame
+    /// as the live state reads it, neutral included, also where the active
+    /// profile's file got a reference meanwhile (kept there).
+    #[test]
+    fn create_copies_the_live_sensor_frame_not_the_files() {
+        let frame_of = |path: &std::path::Path, profile: &str| {
+            let config = Config::load_or_default(path);
+            let render = if profile == config.active_profile_name() {
+                config.render.clone().unwrap_or_default()
+            } else {
+                config.profiles[profile].clone()
+            };
+            let ht = render
+                .binaural
+                .and_then(|b| b.head_tracking)
+                .unwrap_or_default();
+            (ht.osc_address.clone(), ht.frame_quats("osc"))
+        };
+        let turned = [0.0, 0.0, 0.0, 1.0];
+        let (path, control) = two_profiles_with_an_unsaved_edit("create-frame");
+        control.live.write().binaural.tracking.address = Some("/rot".into());
+        // The file of the active profile names the same sensor, with a
+        // reference the live state never read.
+        let mut config = Config::load_or_default(&path);
+        let ht = config
+            .render
+            .get_or_insert_with(Default::default)
+            .binaural
+            .get_or_insert_with(Default::default)
+            .head_tracking
+            .get_or_insert_with(Default::default);
+        ht.osc_address = Some("/rot".into());
+        ht.reference_quat = Some(turned);
+        config.save(&path).unwrap();
+        run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["c"]);
+        assert_eq!(frame_of(&path, "c"), (Some("/rot".into()), (None, None)));
+        assert_eq!(
+            frame_of(&path, "a"),
+            (Some("/rot".into()), (Some(turned), None))
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// A measured filter no Save has written is part of what the user hears:
