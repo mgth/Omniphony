@@ -258,6 +258,27 @@ pub fn control_speaker_spatialize(state: &SharedState, id: i32, spatialize: i32)
     );
 }
 
+/// Rename the speaker at `index` of the speakers shown, if it is still the
+/// one named `was`: the name was typed over that speaker, and a layout
+/// replaced meanwhile puts another at the same place. Returns whether it
+/// was.
+pub fn rename_speaker_shown(state: &SharedState, index: usize, was: &str, name: String) -> bool {
+    let same = state
+        .inner
+        .lock()
+        .unwrap()
+        .selected_speakers()
+        .get(index)
+        .is_some_and(|speaker| speaker.id == was);
+    if same {
+        apply_layout_document(
+            state,
+            serde_json::json!({ "speakerEdits": [{ "id": index, "name": name }] }),
+        );
+    }
+    same
+}
+
 pub fn control_speaker_name(state: &SharedState, id: i32, name: String) {
     let trimmed = name.trim();
     if trimmed.is_empty() {

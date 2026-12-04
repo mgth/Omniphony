@@ -216,7 +216,9 @@ impl StudioSpike {
             let name = widgets::label_row_help(ui, t("common.name"), "help.speaker.name", |ui| {
                 self.speaker_name_edit.show(
                     ui,
-                    ("speaker-name", &layout_key, index),
+                    // Of the speaker, not of its place: a layout replaced
+                    // puts another one there, which has no draft.
+                    ("speaker-name", &layout_key, index, &speaker.id),
                     &speaker.id,
                     "",
                     150.0,
@@ -225,14 +227,10 @@ impl StudioSpike {
             });
             if let Some(name) = name {
                 // Typed text: committed only to the session and profile it
-                // was typed for (the other speaker edits are immediate).
+                // was typed for (the other speaker edits are immediate),
+                // and to the speaker it was typed over.
                 self.commit_draft(|host| {
-                    speakers::apply_layout_document(
-                        host,
-                        serde_json::json!({
-                            "speakerEdits": [{ "id": id.max(0), "name": name }]
-                        }),
-                    )
+                    speakers::rename_speaker_shown(host, index, &speaker.id, name);
                 });
             }
             let mut spatialize = speaker.spatialize != 0;
