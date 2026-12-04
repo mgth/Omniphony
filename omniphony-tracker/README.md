@@ -48,7 +48,9 @@ always go to stderr.
 With `--output osc` the quaternion is sent as four floats `x y z w` on
 `--osc-address` (what `nxosc run --profile omniphony` did); press Enter to
 recenter (forward = the heading of the latest sample when Enter is pressed;
-before the first sample of a stream, that first sample). An IPv4 broadcast
+before the first sample of a stream, or once the stream has been silent for
+2 s, the next sample; looking straight up or down, within 1°, there is no
+heading, and the recenter waits for a sample that has one). An IPv4 broadcast
 target (e.g. `192.168.1.255:9000`) is allowed. Set the engine's head-tracking OSC
 address to the same value. Only the newline counts on stdin, from a terminal
 or a pipe. Started in the background of a shell (`... &`), the helper keeps
@@ -97,7 +99,8 @@ must be watched for its peer's orderly close.
 Lifetime: **stdin reaching EOF is the signal the helper is guaranteed to
 follow**: it exits with code 0 (the engine keeps the write end of the
 child's stdin, so the helper dies with the engine even if the engine is
-killed). It also exits on SIGINT / SIGTERM / Ctrl-C, and when the reader of
+killed). It also exits on SIGINT / SIGTERM / SIGHUP / Ctrl-C (one it was
+started with ignored, as by `nohup`, stays ignored), and when the reader of
 a stdout pipe is gone, at once even while idle. On a stdout that is a
 socket, a peer that leaves is noticed at the next write that fails, not
 before: a half-closed peer (a TCP FIN) is not taken as the end, so stdin's

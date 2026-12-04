@@ -110,9 +110,11 @@ fn bind_loopback(port: u16) -> std::io::Result<UdpSocket> {
 /// wildcard address, `SO_EXCLUSIVEADDRUSE` or not, and that bind then takes
 /// the loopback traffic from the wildcard owner. So the loopback is claimed
 /// first, with `SO_EXCLUSIVEADDRUSE` (a wildcard listener that comes later
-/// may bind, but without the loopback: the helper's traffic stays its own),
-/// and then the system's table of UDP endpoints is read: a wildcard owner of
-/// the port, one that came before or in between, makes the port occupied.
+/// may bind, but without the loopback: the helper's traffic stays its own).
+/// The system's table of UDP endpoints is read before that bind, so that an
+/// owner of the port on the wildcard address is not bound over even for a
+/// moment, and after it, for one that came in between: either makes the
+/// port occupied.
 /// Nothing is bound on the wildcard address, which a firewall would ask
 /// about. Port 0 (any free port) needs no check: the system picks a port
 /// nobody holds.
@@ -121,9 +123,16 @@ fn bind_loopback(port: u16) -> std::io::Result<UdpSocket> {
     use windows_sys::Win32::Networking::WinSock::WSAEADDRINUSE;
     // `std` starts Winsock with the first socket it makes.
     drop(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?);
-    let socket = bind_exclusive(Ipv4Addr::LOCALHOST, port)?;
+    let occupied = || Err(std::io::Error::from_raw_os_error(WSAEADDRINUSE));
+    // An owner already there is not bound over at all: the bind would take
+    // its loopback traffic while the table is read.
     if port != 0 && wildcard_owner(port)? {
-        return Err(std::io::Error::from_raw_os_error(WSAEADDRINUSE));
+        return occupied();
+    }
+    let socket = bind_exclusive(Ipv4Addr::LOCALHOST, port)?;
+    // One that came in between.
+    if port != 0 && wildcard_owner(port)? {
+        return occupied();
     }
     Ok(socket)
 }
@@ -318,7 +327,7 @@ impl Stream {
             }
             s.message = None;
         });
-        out.pose(sample.xyzw);
+        out.pose_at(sample.xyzw, now);
     }
 
     /// Report the stream stale once it has been silent for the stale delay.

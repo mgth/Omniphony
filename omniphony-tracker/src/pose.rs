@@ -7,6 +7,10 @@
 //! triple hits gimbal lock; the quaternion stays valid, which is why the
 //! outputs send the quaternion.
 
+/// How close to vertical (degrees from straight up or down) a head has no
+/// heading to take as forward.
+pub const VERTICAL_DEG: f32 = 1.0;
+
 /// Head orientation.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Orientation {
@@ -36,6 +40,19 @@ impl Orientation {
             pitch_deg: pitch.to_degrees(),
             roll_deg: roll.to_degrees(),
         }
+    }
+
+    /// The horizontal heading (yaw, degrees), when there is one: `None`
+    /// within [`VERTICAL_DEG`] of looking straight up or down, where the
+    /// forward direction has (almost) no horizontal part and its yaw is
+    /// rounding noise (a pole read exactly comes out as 0° or 180° at
+    /// random).
+    pub fn heading_deg(&self) -> Option<f32> {
+        let [w, x, y, z] = self.quat;
+        // The forward axis's horizontal part, whose angle is the yaw and
+        // whose length is cos(pitch).
+        let horizontal = (2.0 * (w * z - x * y)).hypot(1.0 - 2.0 * (x * x + z * z));
+        (horizontal >= VERTICAL_DEG.to_radians().sin()).then_some(self.yaw_deg)
     }
 
     /// Build from a quaternion in wire order `(x, y, z, w)`.
@@ -98,6 +115,32 @@ mod tests {
         near(o.yaw_deg, 0.0, 1e-3);
         near(o.pitch_deg, 0.0, 1e-3);
         near(o.roll_deg, 0.0, 1e-3);
+    }
+
+    /// A head pitched `pitch` degrees, turned `yaw` degrees.
+    fn pitched(yaw: f32, pitch: f32) -> Orientation {
+        let half = pitch.to_radians() * 0.5;
+        Orientation::from_quat(half.cos(), half.sin(), 0.0, 0.0).with_yaw_offset(-yaw)
+    }
+
+    /// Straight up or down, and within a degree of it, there is no heading,
+    /// whatever the yaw the pose was built with; short of that, the heading
+    /// is the yaw.
+    #[test]
+    fn a_vertical_head_has_no_heading() {
+        for pitch in [90.0, -90.0, 89.5, -89.5] {
+            for yaw in [0.0, 40.0, -135.0] {
+                let o = pitched(yaw, pitch);
+                assert_eq!(o.heading_deg(), None, "pitch {pitch}, yaw {yaw}: {o:?}");
+            }
+        }
+        for pitch in [0.0, 45.0, -60.0, 88.5, -88.5] {
+            for yaw in [0.0, 40.0, -135.0] {
+                let heading = pitched(yaw, pitch).heading_deg();
+                let heading = heading.unwrap_or_else(|| panic!("pitch {pitch}, yaw {yaw}"));
+                near(heading, yaw, 1e-2);
+            }
+        }
     }
 
     #[test]

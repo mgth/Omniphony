@@ -22,6 +22,29 @@ fn helper_command() -> Command {
     command
 }
 
+/// Run `read`, a blocking read of what a starting helper prints, on a
+/// thread of its own, and wait for it [`TIMEOUT`] at most: a helper that
+/// stays alive without printing is then ended (which ends the read) and the
+/// test fails, instead of waiting forever.
+fn bounded<T: Send + 'static>(
+    child: &mut Child,
+    what: &str,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, done) = channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read());
+    });
+    match done.recv_timeout(TIMEOUT) {
+        Ok(value) => value,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{what}: not printed in time (or the read failed)");
+        }
+    }
+}
+
 struct Helper {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -143,19 +166,22 @@ fn exits_when_stdout_closes_while_idle() {
         .expect("spawn helper");
     let _stdin = child.stdin.take();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut port = None;
-    for _ in 0..2 {
-        let mut line = String::new();
-        stdout.read_line(&mut line).unwrap();
-        if line.contains("\"waiting\"") {
-            let json: serde_json::Value = serde_json::from_str(&line[2..]).unwrap();
-            let message = json["message"].as_str().unwrap();
-            port = message
-                .rsplit(':')
-                .next()
-                .and_then(|p| p.parse::<u16>().ok());
+    let (port, stdout) = bounded(&mut child, "the waiting status", move || {
+        let mut port = None;
+        for _ in 0..2 {
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            if line.contains("\"waiting\"") {
+                let json: serde_json::Value = serde_json::from_str(&line[2..]).unwrap();
+                let message = json["message"].as_str().unwrap();
+                port = message
+                    .rsplit(':')
+                    .next()
+                    .and_then(|p| p.parse::<u16>().ok());
+            }
         }
-    }
+        (port, stdout)
+    });
     let port = port.expect("waiting status with its port");
     drop(stdout);
 
@@ -414,18 +440,22 @@ mod pipes {
         )
     }
 
-    /// Read lines from `stdout` until the `waiting` status, and return the
-    /// port it names.
-    fn listening_port(stdout: &mut BufReader<File>) -> u16 {
-        loop {
-            let mut line = String::new();
-            assert_ne!(stdout.read_line(&mut line).unwrap(), 0, "stdout ended");
-            if line.contains("\"waiting\"") {
-                let json: serde_json::Value = serde_json::from_str(&line[2..]).unwrap();
-                let message = json["message"].as_str().unwrap().to_owned();
-                return message.rsplit(':').next().unwrap().parse().unwrap();
+    /// Read lines from `stdout` until the `waiting` status ([`bounded`]),
+    /// and return the port it names, and `stdout` to read on.
+    fn listening_port(child: &mut Child, stdout: BufReader<File>) -> (u16, BufReader<File>) {
+        bounded(child, "the waiting status", move || {
+            let mut stdout = stdout;
+            loop {
+                let mut line = String::new();
+                assert_ne!(stdout.read_line(&mut line).unwrap(), 0, "stdout ended");
+                if line.contains("\"waiting\"") {
+                    let json: serde_json::Value = serde_json::from_str(&line[2..]).unwrap();
+                    let message = json["message"].as_str().unwrap().to_owned();
+                    let port = message.rsplit(':').next().unwrap().parse().unwrap();
+                    return (port, stdout);
+                }
             }
-        }
+        })
     }
 
     fn still_running(child: &mut Child, during: Duration) {
@@ -466,8 +496,8 @@ mod pipes {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn helper");
-        let mut stdout = BufReader::new(File::from(OwnedFd::from(child.stdout.take().unwrap())));
-        listening_port(&mut stdout);
+        let stdout = BufReader::new(File::from(OwnedFd::from(child.stdout.take().unwrap())));
+        let (_, _stdout) = listening_port(&mut child, stdout);
         still_running(&mut child, Duration::from_millis(600));
         // Bytes sent are ignored, not taken for an end either.
         File::from(keep.try_clone().unwrap())
@@ -498,8 +528,7 @@ mod pipes {
             .spawn()
             .expect("spawn helper");
         let _stdin = child.stdin.take();
-        let mut stdout = BufReader::new(File::from(read));
-        let port = listening_port(&mut stdout);
+        let (port, stdout) = listening_port(&mut child, BufReader::new(File::from(read)));
         let feed = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let target = (Ipv4Addr::LOCALHOST, port);
 
@@ -612,7 +641,17 @@ mod pipes {
     /// `--output osc` with the helper's log on a pipe: the port it listens
     /// on, read from the log.
     fn osc_helper(stdin: Stdio, target: &str, max_hz: &str) -> (Killed, u16) {
-        let child = helper_command()
+        osc_helper_from(helper_command(), stdin, target, max_hz)
+    }
+
+    /// [`osc_helper`], from a prepared `command`.
+    fn osc_helper_from(
+        mut command: Command,
+        stdin: Stdio,
+        target: &str,
+        max_hz: &str,
+    ) -> (Killed, u16) {
+        let child = command
             .args(["run", "--output", "osc", "--source", "sony"])
             .args(["--sony-port", "0", "--osc-address", "/pose"])
             .args(["--osc-target", target, "--max-hz", max_hz])
@@ -789,16 +828,16 @@ mod pipes {
             }
         };
         let (receiver, target) = receiver();
-        let script = format!(
-            "set -m; '{BIN}' run --output osc --source sony --sony-port 0 \
-             --osc-address /pose --osc-target {target} --max-hz 1000 & \
-             echo \"helper pid $!\"; wait"
-        );
+        // The paths are arguments, not part of the script: any byte in them
+        // (a quote) stays data.
+        let script = "set -m; \"$1\" run --output osc --source sony --sony-port 0 \
+             --osc-address /pose --osc-target \"$2\" --max-hz 1000 & \
+             echo \"helper pid $!\"; wait";
         let terminal = || Stdio::from(slave.try_clone().unwrap());
         let mut shell = Command::new("sh");
         shell
             .env("RUST_LOG", LOG_FILTER)
-            .args(["-c", &script])
+            .args(["-c", script, "sh", BIN, &target])
             .stdin(terminal())
             .stdout(terminal())
             .stderr(terminal());
@@ -833,33 +872,28 @@ mod pipes {
                 }
             }
         });
-        // The shell is ended with the test; the helper, a job of its own
-        // process group, by its pid.
+        // The shell and the helper are ended with the test, however it ends
+        // (before the helper's pid is known included): every process of the
+        // session the shell leads.
         let mut shell = Killed(shell);
-        struct Kill(Option<i32>);
-        impl Drop for Kill {
-            fn drop(&mut self) {
-                if let Some(pid) = self.0 {
-                    // SAFETY: ends the helper this test started.
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                }
-            }
-        }
-        let mut helper = Kill(None);
+        // Declared after the shell, so dropped first: the scan runs while
+        // the shell is not reaped yet, and its pid cannot be reused.
+        let _session = KillSession(shell.0.id() as i32);
+        // Shell and helper write to the terminal independently: the pid and
+        // the listening line come in either order.
+        let (mut pid, mut port) = (None, None);
         let deadline = Instant::now() + TIMEOUT;
-        let port = loop {
+        while pid.is_none() || port.is_none() {
             let wait = deadline.saturating_duration_since(Instant::now());
             let line = shown
                 .recv_timeout(wait)
-                .expect("the helper never said where it listens");
-            if let Some(pid) = line.trim().strip_prefix("helper pid ") {
-                helper.0 = pid.parse().ok();
+                .expect("the helper's pid and where it listens, in time");
+            if let Some(found) = line.trim().strip_prefix("helper pid ") {
+                pid = found.parse::<i32>().ok();
             }
-            if let Some(port) = listening_in(&line) {
-                break port;
-            }
-        };
-        let pid = helper.0.expect("the shell printed the helper's pid");
+            port = port.or(listening_in(&line));
+        }
+        let (pid, port) = (pid.unwrap(), port.unwrap());
 
         let feed = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let pose = pose_for(&feed, port, &receiver, &sample(1.0));
@@ -870,8 +904,85 @@ mod pipes {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
         let state = stat.rsplit(')').next().unwrap().trim_start();
         assert!(!state.starts_with('T'), "the helper is stopped: {stat}");
-
-        drop(helper);
         let _ = shell.0.kill();
+    }
+
+    /// A signal the helper was started with ignored (`nohup` ignores
+    /// SIGHUP, a shell's background job SIGINT) stays ignored: the helper
+    /// keeps tracking through it. Not ignored, each still ends it, in
+    /// order.
+    #[test]
+    fn signals_started_ignored_stay_ignored() {
+        use std::os::unix::process::CommandExt as _;
+        for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+            let (ignoring, target) = receiver();
+            let mut command = helper_command();
+            // SAFETY: only `signal` between fork and exec (async-signal-
+            // safe); the "ignore" disposition is kept across the exec.
+            unsafe {
+                command.pre_exec(move || {
+                    libc::signal(signal, libc::SIG_IGN);
+                    Ok(())
+                });
+            }
+            let (mut child, port) = osc_helper_from(command, Stdio::piped(), &target, "1000");
+            let pid = child.0.id() as i32;
+            // SAFETY: signals the helper this test started.
+            unsafe { libc::kill(pid, signal) };
+            still_running(&mut child.0, Duration::from_millis(400));
+            let feed = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            pose_for(&feed, port, &ignoring, &sample(0.0));
+
+            // Started with the default disposition (whatever the test runner
+            // has), the same signal ends it.
+            let (default, target) = receiver();
+            let mut command = helper_command();
+            // SAFETY: as above.
+            unsafe {
+                command.pre_exec(move || {
+                    libc::signal(signal, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
+            let (mut child, port) = osc_helper_from(command, Stdio::piped(), &target, "1000");
+            pose_for(&feed, port, &default, &sample(0.0));
+            // SAFETY: signals the helper this test started.
+            unsafe { libc::kill(child.0.id() as i32, signal) };
+            let status = exit_of(&mut child.0);
+            assert!(status.success(), "signal {signal}: {status:?}");
+        }
+    }
+
+    /// Kills, when dropped, every process of the session `0` leads.
+    struct KillSession(i32);
+
+    impl Drop for KillSession {
+        fn drop(&mut self) {
+            let Ok(entries) = std::fs::read_dir("/proc") else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.parse::<i32>().ok())
+                else {
+                    continue;
+                };
+                let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                    continue;
+                };
+                // After the `(comm)`: state, ppid, pgrp, session.
+                let session = stat
+                    .rsplit(')')
+                    .next()
+                    .and_then(|rest| rest.split_whitespace().nth(3))
+                    .and_then(|field| field.parse::<i32>().ok());
+                if session == Some(self.0) {
+                    // SAFETY: ends a process of the session this test made.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
+        }
     }
 }
