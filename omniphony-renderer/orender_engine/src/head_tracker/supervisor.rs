@@ -515,6 +515,9 @@ impl Supervisor {
         // picked it for before the handover and commits after it: when it
         // is active again (the newer engine detached) the poses it takes
         // are of the session started here, read after the handover.
+        // Ended after the unlock: if the newer engine is detached and a pose
+        // of `session` reaches this one first, that pose is forgotten too,
+        // and the engine waits for the next one.
         if let Some((control, session)) = left_behind {
             super::end_helper_sessions(&control, session);
         }
@@ -1074,7 +1077,10 @@ fn read_stdout(
         if state.generation != generation {
             return;
         }
-        state.session = session;
+        // Never back: an engine attached between `start_session` and this
+        // thread's start moved it on, and the engine it left behind refuses
+        // the poses of the session before.
+        state.session = state.session.max(session);
     }
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::with_capacity(128);
@@ -1696,6 +1702,68 @@ mod tests {
         assert_eq!(calibration_step(&control), 1);
         drop(tx);
         reader.join().unwrap();
+    }
+
+    /// A blank device name names no device: the session goes on, and with
+    /// it the captures taken in it, as for a status with no name at all.
+    #[test]
+    fn a_blank_device_name_keeps_the_session() {
+        let (supervisor, control, tx, reader) = fed_engine();
+        tx.send(receiving("\"A\"")).unwrap();
+        tx.send(POSE.to_vec()).unwrap();
+        until("the pose of A", || supervisor.helper_poses_read() == 1);
+        capture_front(&control);
+        for (n, blank) in ["\"\"", "\"  \"", "\"\\t\"", "null"]
+            .into_iter()
+            .enumerate()
+        {
+            tx.send(receiving(blank)).unwrap();
+            tx.send(POSE.to_vec()).unwrap();
+            until("the next pose", || {
+                supervisor.helper_poses_read() == n as u64 + 2
+            });
+            assert_eq!(
+                calibration_step(&control),
+                1,
+                "a blank name {blank} is no device"
+            );
+        }
+        tx.send(receiving("\"A\"")).unwrap();
+        tx.send(POSE.to_vec()).unwrap();
+        until("A again", || supervisor.helper_poses_read() == 6);
+        assert_eq!(calibration_step(&control), 1, "still A's session");
+        drop(tx);
+        reader.join().unwrap();
+    }
+
+    /// A reader that starts after a handover numbers its poses with the
+    /// session the handover started, never with the older one it was
+    /// started with: the engine left behind takes its poses again once it
+    /// is back in front.
+    #[test]
+    fn a_reader_started_after_a_handover_feeds_the_engine_left_behind() {
+        let supervisor = frozen_supervisor();
+        let sony = spec(HeadTrackingSource::Sony);
+        let (first, _, publisher) = engine(&sony);
+        supervisor.attach(Arc::clone(&first), Some(publisher), Some(sony.clone()));
+        // The session the helper starts with, taken before the handover…
+        let started = next_session();
+        let (second, _, publisher) = engine(&sony);
+        let second_id = supervisor.attach(Arc::clone(&second), Some(publisher), Some(sony.clone()));
+        supervisor.detach(second_id);
+        // …and its reader running only after it.
+        let generation = supervisor.shared.lock().generation;
+        read_stdout(
+            Arc::clone(&supervisor.shared),
+            generation,
+            started,
+            sony,
+            SONY_LINES,
+        );
+        assert!(
+            turned(&first),
+            "the engine back in front takes the poses again"
+        );
     }
 
     /// The silence is read before the line that ends it: a status naming

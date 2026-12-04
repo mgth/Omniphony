@@ -62,8 +62,10 @@ use std::time::{Duration, Instant};
 /// another session whatever it says. The helper reports its stream `stale`
 /// after 2 s; the margin covers what its lines take to be read, so that the
 /// engine's clock never cuts a stream the helper's own counts as one. One
-/// threshold, on a monotonic clock, kept per engine (the last packet its
-/// tracking took in): two engines, or OSC and a helper, never share it.
+/// threshold, on a monotonic clock. The live-state bump is judged per engine
+/// (the last packet its tracking took in: two engines, or OSC and a helper,
+/// never share it); the cut of a helper's session, per reader (the last pose
+/// line it read).
 pub(crate) const STREAM_GAP: Duration = Duration::from_millis(2250);
 
 pub use supervisor::{
