@@ -6,6 +6,8 @@
 
 mod cli;
 mod lines;
+#[cfg(feature = "nx")]
+mod nx;
 mod output;
 mod pose;
 mod shutdown;
@@ -105,6 +107,17 @@ fn run_source(args: &RunArgs, out: &mut Output, shutdown: &Shutdown) -> Result<(
             std::thread::park();
         },
         Source::Sony => sony::run(args.sony_port, out, shutdown),
+        #[cfg(feature = "nx")]
+        Source::Nx => {
+            let opts = nx::ble::ConnectOptions {
+                address: args.nx.address.clone(),
+                name_contains: args.nx.name.clone(),
+                scan_secs: args.nx.scan_secs,
+                rate_hz: args.nx.rate,
+            };
+            nx::run(&opts, out, shutdown)
+        }
+        #[cfg(not(feature = "nx"))]
         Source::Nx => {
             let _ = (
                 &args.nx.address,
@@ -112,7 +125,7 @@ fn run_source(args: &RunArgs, out: &mut Output, shutdown: &Shutdown) -> Result<(
                 args.nx.scan_secs,
                 args.nx.rate,
             );
-            anyhow::bail!("this build has no Bluetooth support")
+            anyhow::bail!("this build has no Bluetooth support (built without the `nx` feature)")
         }
     }
 }

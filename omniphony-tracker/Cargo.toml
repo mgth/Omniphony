@@ -9,12 +9,26 @@ version = "0.7.0"
 edition = "2024"
 rust-version = "1.89"
 license = "GPL-3.0-or-later"
-description = "Head-tracker helper for Omniphony: Sony Head Tracker (UDP JSON) to stdio or OSC"
+description = "Head-tracker helper for Omniphony: Waves Nx Head Tracker (BLE) and Sony Head Tracker (UDP JSON) to stdio or OSC"
 publish = false
 
 [[bin]]
 name = "omniphony-tracker"
 path = "src/main.rs"
+
+[features]
+default = ["nx"]
+# Waves Nx Head Tracker over Bluetooth LE. Pulls btleplug (BlueZ/D-Bus on
+# Linux) and tokio; without it the helper only has the `sony` source.
+nx = [
+    "dep:btleplug",
+    "dep:tokio",
+    "dep:futures",
+    "dep:uuid",
+    "dep:thiserror",
+    "dep:bluez-async",
+    "dep:dbus",
+]
 
 [dependencies]
 anyhow = "1"
@@ -25,6 +39,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+btleplug = { version = "0.13.5", optional = true }
+futures = { version = "0.3", optional = true }
+thiserror = { version = "2", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"], optional = true }
+uuid = { version = "1", optional = true }
 
 # The shutdown deadline's immediate exit (no stdio flush).
 [target.'cfg(unix)'.dependencies]
@@ -40,3 +60,8 @@ windows-sys = { version = "0.61", features = [
     "Wdk_Storage_FileSystem",
 ] }
 
+# Nx tests build BlueZ errors as btleplug's BlueZ backend reports them.
+# Optional so a Sony-only build (no `nx`) needs no D-Bus development files.
+[target.'cfg(target_os = "linux")'.dependencies]
+bluez-async = { version = "0.9", optional = true }
+dbus = { version = "0.9", optional = true }

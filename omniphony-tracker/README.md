@@ -7,16 +7,19 @@ an OSC sender.
 
 Sources:
 
-- `nx`: the **Waves Nx Head Tracker** over Bluetooth LE. Not in this build
-  yet: its options are accepted, and `--source nx` ends with an error.
+- `nx`: the **Waves Nx Head Tracker** over Bluetooth LE (BlueZ on Linux).
 - `sony`: the JSON feed of the third-party **Sony Head Tracker** app, one
   UTF-8 JSON datagram per sample on UDP `127.0.0.1:4243`.
 
 ## Build
 
 ```sh
-cargo build --release
+cargo build --release                        # both sources
+cargo build --release --no-default-features  # sony only: no btleplug, tokio or D-Bus
 ```
+
+On Linux the `nx` feature (on by default) needs the D-Bus development files
+(`libdbus-1-dev` + `pkg-config` on Debian/Ubuntu, `dbus` on Arch).
 
 ## Usage
 
@@ -28,7 +31,7 @@ omniphony-tracker run --source nx|sony --output stdio|osc [options]
 |--------|---------|---------|
 | `--source nx\|sony` | (required) | which tracker to read |
 | `--output stdio\|osc` | `stdio` | line protocol on stdout, or OSC over UDP |
-| `--nx-address ADDR` | discover by name | nx: force the device by MAC address (on macOS: the peripheral UUID `scan` shows) |
+| `--nx-address ADDR` | discover by name | nx: force the device by MAC address (on macOS: the peripheral UUID) |
 | `--nx-name TEXT` | `nx tracker` | nx: substring of the advertised name (case-insensitive) |
 | `--nx-scan-secs N` | `10` | nx: length of each scan before retrying |
 | `--nx-rate HZ` | `50` | nx: notification rate requested from the tracker (useful 20–100) |
@@ -92,6 +95,20 @@ status followed by a non-zero exit; retrying is the caller's job.
 
 ## Sources in detail
 
+### `nx` (Waves Nx Head Tracker)
+
+Pair and trust the tracker once with `bluetoothctl` (`power on`, `scan on`,
+`pair <MAC>`, `trust <MAC>`); `trust` lets it reconnect after sleep. The
+helper talks to BlueZ over D-Bus and needs no extra privileges.
+
+The `a015` notification carries a unit quaternion as four little-endian
+`int16` in Q1.14 (`x, y, z, w`) followed by a constant `00 03`. The start
+command written to `a011` is `[rate u32 LE, 0x01]`. When the tracker dozes the
+link usually stays up: the helper holds it (status `stale`) and resumes when
+it is moved or its button is short-pressed, reconnecting only when the link
+really drops. A tracker that connects but never streams usually has flat
+batteries; the status message says so.
+
 ### `sony` (Sony Head Tracker app)
 
 Datagrams are JSON with schema `version` 2: `quaternion` = `[w, x, y, z]`,
@@ -104,6 +121,7 @@ is a clear error rather than a silent share.
 
 ## Credits and license
 
+- Nx source: ported from mgth/nx-tracker-osc (`nxosc`).
 - Sony source: decoder adapted from the contribution by PhorusYu in
   mgth/Omniphony PR 893 and PR 895.
 
