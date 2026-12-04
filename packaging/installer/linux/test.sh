@@ -43,6 +43,8 @@ esac
 ORENDER
     chmod 755 "$dir/omniphony-studio-egui" "$dir/orender"
     echo "engine $tag" > "$dir/engine/liborender.so.0"
+    printf '#!/bin/sh\necho "tracker %s"\n' "$tag" > "$dir/engine/omniphony-tracker"
+    chmod 755 "$dir/engine/omniphony-tracker"
     echo layout > "$dir/layouts/7.1.4.yaml"
     echo model > "$dir/assets/la_dame_de_brassempouy_centered.glb"
     echo licence > "$dir/LICENSE"
@@ -95,6 +97,7 @@ has "$root/uninstall.sh"
 has "$HOME/.local/share/applications/mpv-omniphony.desktop"
 has "$HOME/.local/share/icons/hicolor/128x128/apps/omniphony-studio-egui.png"
 [ "$(cat "$lib/liborender.so.0")" = "engine v1.0" ] || fail "engine not in the per-user folder"
+[ "$("$lib/omniphony-tracker")" = "tracker v1.0" ] || fail "head-tracker helper not executable in the per-user folder"
 [ "$("$HOME/.local/bin/mpv-omniphony")" = "player v1.0" ] || fail "player link"
 [ "$("$HOME/.local/bin/omniphony-studio-egui")" = "studio v1.0" ] || fail "Studio link"
 grep -q "^Exec=\"$HOME/.local/bin/omniphony-studio-egui\"$" \

@@ -2,7 +2,10 @@
 #
 # orender — the Omniphony spatial audio engine: the `orender` CLI renderer plus
 # the C shared library (liborender.so) consumed by embedded hosts such as the
-# mpv `ad_orender` decoder (see the separate mpv-omniphony repo) or any C host.
+# mpv `ad_orender` decoder (see the separate mpv-omniphony repo) or any C host,
+# and `omniphony-tracker`, the head-tracker helper the engine starts as a
+# child process (found on PATH). The helper links libdbus for its Bluetooth
+# source; BlueZ is only needed at run time by that source.
 #
 # The format-decoder bridge is a runtime dlopen plugin and ships separately as
 # `harletty-bridge` (Apache-2.0). It is optional: without it the engine still
@@ -11,12 +14,13 @@
 pkgname=orender
 pkgver=0.7.0
 pkgrel=1
-pkgdesc="Omniphony spatial audio engine (orender CLI + liborender.so)"
+pkgdesc="Omniphony spatial audio engine (orender CLI + liborender.so + head-tracker helper)"
 arch=('x86_64')
 url="https://github.com/mgth/Omniphony"
 license=('GPL-3.0-only')
-depends=('gcc-libs' 'pipewire')
-optdepends=('harletty-bridge: decode compressed/object-audio formats via the orender bridge plugin')
+depends=('gcc-libs' 'pipewire' 'dbus')
+optdepends=('harletty-bridge: decode compressed/object-audio formats via the orender bridge plugin'
+            'bluez: Waves Nx Head Tracker (Bluetooth LE) source of omniphony-tracker')
 makedepends=('rust' 'cargo')
 # !lto: makepkg's -flto=auto CFLAGS turn the cc-built vendored Lua (mlua) into
 # GCC LTO bitcode that the Rust linker cannot read (undefined lua_* symbols).
@@ -38,6 +42,14 @@ build() {
     export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=src"
     # CLI (workspace root package, bin `orender`) + the cdylib (orender_ffi).
     cargo build --release -p omniphony-renderer -p orender_ffi
+
+    # The head-tracker helper: a workspace of its own, default features
+    # (the Bluetooth source included). Releases before it shipped (v0.7.0)
+    # have no omniphony-tracker/, so it is built only when present.
+    if [ -f "$srcdir/$_src/omniphony-tracker/Cargo.toml" ]; then
+        cd "$srcdir/$_src/omniphony-tracker"
+        cargo build --release --locked
+    fi
 }
 
 package() {
@@ -45,6 +57,13 @@ package() {
 
     # The CLI renderer.
     install -Dm755 target/release/orender "$pkgdir/usr/bin/orender"
+
+    # The head-tracker helper, next to orender and on PATH for the player's
+    # engine (when the source has it, see build()).
+    if [ -f "$srcdir/$_src/omniphony-tracker/Cargo.toml" ]; then
+        install -Dm755 "$srcdir/$_src/omniphony-tracker/target/release/omniphony-tracker" \
+            "$pkgdir/usr/bin/omniphony-tracker"
+    fi
 
     # Versioned shared object + SemVer symlinks. The release cdylib already
     # carries DT_SONAME = liborender.so.0 (see orender_ffi/build.rs).

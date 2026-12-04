@@ -225,6 +225,14 @@ Section "Player, Studio and engine" SecCore
   !insertmacro RefuseIfLocked "$INSTDIR\studio\omniphony-studio-egui.exe"
   !insertmacro RefuseIfLocked "$INSTDIR\studio\orender.exe"
   !insertmacro RefuseIfLocked "$EngineDir\orender.dll"
+  ; A machine-wide install's engine copy next to the player (below).
+  !insertmacro RefuseIfLocked "$INSTDIR\player\orender.dll"
+  ; The head-tracker helper a running engine (the player's or orender's)
+  ; holds, in each of the three places it is installed: a copy running
+  ; there would survive the CopyFiles below beside the new engine.
+  !insertmacro RefuseIfLocked "$INSTDIR\studio\omniphony-tracker.exe"
+  !insertmacro RefuseIfLocked "$EngineDir\omniphony-tracker.exe"
+  !insertmacro RefuseIfLocked "$INSTDIR\player\omniphony-tracker.exe"
 
   ; What the release this one replaces installed and this one no longer has.
   ; Only this product's own uninstaller, the one the registry names for this
@@ -464,6 +472,9 @@ Section "Uninstall"
     !insertmacro RefuseIfLocked "$INSTDIR\studio\orender.exe"
     !insertmacro RefuseIfLocked "$EngineDir\orender.dll"
     !insertmacro RefuseIfLocked "$INSTDIR\player\orender.dll"
+    !insertmacro RefuseIfLocked "$INSTDIR\studio\omniphony-tracker.exe"
+    !insertmacro RefuseIfLocked "$EngineDir\omniphony-tracker.exe"
+    !insertmacro RefuseIfLocked "$INSTDIR\player\omniphony-tracker.exe"
     ${If} $Machine == "1"
     ${AndIf} $0 == "1"
       nsExec::ExecToLog 'sc.exe delete ${SERVICE_NAME}'

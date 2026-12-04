@@ -112,12 +112,14 @@ jobs:
             sleep 10
           done
           # What the renderer links (PipeWire, ALSA through cpal), as in
-          # release.yml. The Studio links nothing that needs a -dev package.
+          # release.yml, and D-Bus for the head-tracker helper's Bluetooth
+          # source. The Studio links nothing that needs a -dev package.
           sudo apt-get install -y \
             libpipewire-0.3-dev \
             libasound2-dev \
             libxkbcommon-dev \
             libwayland-dev \
+            libdbus-1-dev \
             pkg-config
 
       # Required to compile cpal with ASIO on Windows. Licensing rationale and
@@ -134,6 +136,12 @@ jobs:
         working-directory: omniphony-renderer
         run: |
           cargo build --release --locked -p omniphony-renderer -p orender_ffi
+
+      # The head-tracker helper the installers ship beside orender and the
+      # engine library: see release.yml.
+      - name: Build the head-tracker helper
+        working-directory: omniphony-tracker
+        run: cargo build --release --locked
 
       # The Studio's installers (#677), with the orender and engine library
       # built above. Its own build tree and toolchain (rust-toolchain.toml in
@@ -159,7 +167,8 @@ jobs:
           python scripts/check_windows_crt_imports.py \
             omniphony-renderer/target/release/orender.exe \
             omniphony-renderer/target/release/orender.dll \
-            omniphony-studio-egui/target/release/omniphony-studio-egui.exe
+            omniphony-studio-egui/target/release/omniphony-studio-egui.exe \
+            omniphony-tracker/target/release/omniphony-tracker.exe
 
       - name: Install cargo-packager
         run: cargo install cargo-packager --version 0.11.8 --locked

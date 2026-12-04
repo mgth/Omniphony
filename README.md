@@ -195,6 +195,8 @@ prebuilt download for it.
 | macOS arm64 (Apple Silicon) | tested | tested | yes — Studio `.dmg`, `liborender` |
 | Linux arm64 (aarch64) | tested | not built | no — build from source |
 
+The head-tracker helper the engine starts for head-tracking hardware (`omniphony-tracker`) is tested on the same four platforms and ships wherever `orender` and `liborender` do.
+
 Tests that need a sound device or a running PipeWire
 session are skipped by CI on every platform, so the audio backends themselves
 (PipeWire, ASIO, CoreAudio) are compiled but not exercised there. Anything not listed — macOS on Intel, 32-bit targets — is not built by

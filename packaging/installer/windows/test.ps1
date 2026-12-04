@@ -121,6 +121,17 @@ if ($service.PathName -ne $expected) { Fail "service command line: $($service.Pa
 if ($service.StartMode -ne 'Manual') { Fail "service start mode: $($service.StartMode)" }
 if ($service.DisplayName -ne 'Omniphony Renderer') { Fail "service display name: $($service.DisplayName)" }
 
+if ((Get-Content "$machine\player\omniphony-tracker.exe") -ne 'helper-v2.0') { Fail 'helper not next to the player' }
+
+Write-Host '== the helper next to the player in use refuses the upgrade'
+$held = [System.IO.File]::Open("$machine\player\omniphony-tracker.exe", 'Open', 'Read', 'Read')
+try {
+    $code = Setup $v2 @('/S', '/ALLUSERS')
+    if ($code -eq 0) { Fail 'the installer ran with the player''s helper in use' }
+} finally { $held.Close() }
+Has "$machine\player\omniphony-tracker.exe"; Has "$machine\studio\orender.exe"
+if ($null -eq (Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'")) { Fail 'a refused upgrade removed the service' }
+
 Write-Host '== installed again with /SERVICE=auto: the same service, reconfigured'
 if ((Setup $v2 @('/S', '/ALLUSERS', '/SERVICE=auto')) -ne 0) { Fail 'per-machine reinstall' }
 $service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
