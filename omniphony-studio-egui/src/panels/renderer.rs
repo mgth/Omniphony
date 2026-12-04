@@ -25,16 +25,21 @@ use super::renderer_perf;
 /// Drafts for the few file/path parameters in a generated backend form. Keys
 /// include backend identity; storage is bounded to fields visible this frame
 /// or the preceding frame, and a new renderer session drops every old draft.
+/// The context they are typed in is the application's draft scope, like
+/// every other text field: it ends them ([`discard_context`]
+/// (Self::discard_context)) and validates their commit.
 #[derive(Default)]
 pub struct BackendPathDrafts {
     entries: Vec<PathDraft>,
     frame: Option<u64>,
     epoch: Option<u64>,
-    context: Option<crate::host::commands::layout_io::SessionToken>,
     /// Advanced when the context is left: part of each field's identity, so
     /// the focus, the selection, the undo history and an input-method
     /// composition of the fields of before reach none of the new ones.
     generation: u64,
+    /// The widgets of the fields dropped, by the identity egui knew them
+    /// under: their state there is removed at the next draw.
+    retired: Vec<egui::Id>,
 }
 struct PathDraft {
     id: egui::Id,
@@ -42,22 +47,41 @@ struct PathDraft {
     draft: crate::ui::text_draft::TextDraft,
 }
 impl BackendPathDrafts {
-    fn discard_context(&mut self) {
-        self.entries.clear();
+    /// The context the fields were typed in is over: none of them is shown
+    /// again, and those shown next are other widgets.
+    pub(crate) fn discard_context(&mut self) {
+        self.drop_entries(|_| true);
         self.generation = self.generation.wrapping_add(1);
     }
-    fn sync_context(&mut self, host: &SharedState) -> bool {
-        if self
-            .context
-            .as_ref()
-            .is_none_or(|context| !context.is_current(host))
-        {
-            self.discard_context();
-            self.context = Some(crate::host::commands::layout_io::SessionToken::new(host));
+
+    /// Drop the entries `gone` names, keeping the identities of their
+    /// widgets for [`forget_retired`](Self::forget_retired).
+    fn drop_entries(&mut self, gone: impl Fn(&PathDraft) -> bool) {
+        let retired = &mut self.retired;
+        self.entries.retain(|entry| {
+            let drop = gone(entry);
+            if drop {
+                retired.extend(entry.draft.widgets());
+            }
+            !drop
+        });
+    }
+
+    /// Remove from egui the state of the widgets no longer shown.
+    ///
+    /// A field shown again after frames without it is the widget it was
+    /// (same key, same generation): its state is the one in use, and stays.
+    fn forget_retired(&mut self, ctx: &egui::Context) {
+        let entries = &self.entries;
+        for id in self.retired.drain(..) {
+            if entries
+                .iter()
+                .any(|entry| entry.draft.widgets().any(|shown| shown == id))
+            {
+                continue;
+            }
+            ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
         }
-        self.context
-            .as_ref()
-            .is_some_and(|context| context.is_current(host))
     }
 
     fn field(
@@ -67,12 +91,11 @@ impl BackendPathDrafts {
         frame: u64,
     ) -> &mut crate::ui::text_draft::TextDraft {
         if self.epoch != Some(epoch) {
-            self.entries.clear();
+            self.drop_entries(|_| true);
             self.epoch = Some(epoch);
         }
         if self.frame != Some(frame) {
-            self.entries
-                .retain(|entry| entry.seen >= frame.saturating_sub(1));
+            self.drop_entries(|entry| entry.seen < frame.saturating_sub(1));
             self.frame = Some(frame);
         }
         let index = self
@@ -479,7 +502,12 @@ impl StudioSpike {
         values: Option<&serde_json::Value>,
         gate: impl Fn(&str) -> Option<&'static str>,
     ) {
-        let context_current = self.backend_path_edits.sync_context(&self.host);
+        self.backend_path_edits.forget_retired(ui.ctx());
+        // A path is typed only over the value of the profile shown, where
+        // it could be committed: not while a connection is being made, a
+        // profile operation is unanswered or a profile's values are awaited.
+        let context_current =
+            crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
         let salt = target.salt();
         for spec in params {
             let Some(key) = spec.get("key").and_then(|v| v.as_str()) else {
@@ -719,11 +747,17 @@ impl StudioSpike {
                     .and_then(|k| k.get("type"))
                     .and_then(|v| v.as_str());
                 if matches!(kind_type, Some("path" | "file")) {
-                    if let Some(context) = &self.backend_path_edits.context {
-                        context.with_current(&self.host, || {
-                            self.send_backend_param(backend, key, value)
-                        });
-                    }
+                    // Typed text, committed like every other draft: only to
+                    // the session and profile, and over the values, it was
+                    // typed under.
+                    self.commit_draft(|host| {
+                        render::control_backend_param(
+                            host,
+                            key.to_owned(),
+                            value,
+                            Some(backend.to_owned()),
+                        )
+                    });
                 } else {
                     self.send_backend_param(backend, key, value);
                 }
@@ -1738,6 +1772,7 @@ mod path_draft_tests {
                 ..Default::default()
             },
             |ui| {
+                drafts.forget_retired(ui.ctx());
                 for name in ["first", "second"] {
                     let id = ("backend-file", backend, name, epoch);
                     if focus && name == "first" {
@@ -1811,7 +1846,7 @@ mod path_draft_tests {
             false,
             vec![egui::Event::Paste("old draft".into())],
         );
-        // The adapter invalidates on a changed core SessionToken. The renderer
+        // The application ends the context when its draft scope is left. The renderer
         // may keep exactly the same backend/key/transport epoch in profile B.
         drafts.discard_context();
         assert!(
@@ -1827,6 +1862,102 @@ mod path_draft_tests {
             .is_empty()
         );
     }
+    /// egui keeps a state per text widget: every field dropped (its context
+    /// left, its backend or session gone, no longer shown) has its own
+    /// removed, under the identity it was shown with, and a field shown
+    /// again and again in one context is one widget.
+    #[test]
+    fn dropped_fields_leave_no_widget_state_behind() {
+        use egui::TextEdit;
+        let ctx = egui::Context::default();
+        let mut drafts = BackendPathDrafts::default();
+        let flush = |drafts: &mut BackendPathDrafts| {
+            let mut output = ctx.run_ui(Default::default(), |ui| drafts.forget_retired(ui.ctx()));
+            output.textures_delta.clear();
+        };
+        let widgets = |drafts: &BackendPathDrafts| -> Vec<egui::Id> {
+            drafts
+                .entries
+                .iter()
+                .flat_map(|e| e.draft.widgets())
+                .collect()
+        };
+        let mut seen = Vec::new();
+        // Forty draws in one context: the same two widgets.
+        for _ in 0..40 {
+            frame(&ctx, &mut drafts, "backend", 0, "a.lua", true, vec![]);
+        }
+        let first = widgets(&drafts);
+        assert_eq!(first.len(), 2);
+        assert!(
+            first
+                .iter()
+                .all(|id| TextEdit::load_state(&ctx, *id).is_some())
+        );
+        seen.extend(first.clone());
+        // The context is left, twenty times, a field typed into each time.
+        for _ in 0..20 {
+            drafts.discard_context();
+            frame(&ctx, &mut drafts, "backend", 0, "a.lua", true, vec![]);
+            frame(
+                &ctx,
+                &mut drafts,
+                "backend",
+                0,
+                "a.lua",
+                false,
+                vec![egui::Event::Text("x".into())],
+            );
+            seen.extend(widgets(&drafts));
+        }
+        // Another backend, another session, then nothing shown at all.
+        frame(&ctx, &mut drafts, "other", 0, "a.lua", true, vec![]);
+        seen.extend(widgets(&drafts));
+        frame(&ctx, &mut drafts, "other", 1, "a.lua", true, vec![]);
+        seen.extend(widgets(&drafts));
+        let last = widgets(&drafts);
+        drafts.discard_context();
+        flush(&mut drafts);
+        assert!(drafts.entries.is_empty() && drafts.retired.is_empty());
+        assert!(seen.len() > 40);
+        for id in seen {
+            assert!(TextEdit::load_state(&ctx, id).is_none(), "{id:?}");
+        }
+        assert!(!last.is_empty());
+    }
+
+    /// A field hidden for a few frames (its section collapsed) and shown
+    /// again is the widget it was: the state egui holds for it is in use,
+    /// and is not removed as that of the entry dropped meanwhile.
+    #[test]
+    fn a_field_shown_again_keeps_its_widget_state() {
+        use egui::TextEdit;
+        let ctx = egui::Context::default();
+        let mut drafts = BackendPathDrafts::default();
+        let widgets = |drafts: &BackendPathDrafts| -> Vec<egui::Id> {
+            drafts
+                .entries
+                .iter()
+                .flat_map(|e| e.draft.widgets())
+                .collect()
+        };
+        frame(&ctx, &mut drafts, "backend", 0, "a.lua", true, vec![]);
+        let shown = widgets(&drafts);
+        assert!(!shown.is_empty());
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(Default::default(), |_| {});
+            output.textures_delta.clear();
+        }
+        for _ in 0..3 {
+            frame(&ctx, &mut drafts, "backend", 0, "a.lua", true, vec![]);
+            assert_eq!(widgets(&drafts), shown);
+            for id in &shown {
+                assert!(TextEdit::load_state(&ctx, *id).is_some(), "{id:?}");
+            }
+        }
+        assert!(drafts.retired.is_empty());
+    }
+
     #[test]
     fn changed_backend_or_session_never_commits_an_old_path_and_storage_is_bounded() {
         let ctx = egui::Context::default();

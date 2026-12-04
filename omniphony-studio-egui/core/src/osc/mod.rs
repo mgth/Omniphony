@@ -767,6 +767,7 @@ fn reset_connection_model(model: &mut Live) {
     fresh.log = std::mem::take(&mut model.log);
     fresh.snapshot_epoch = model.snapshot_epoch.wrapping_add(1);
     fresh.layout_context_generation = model.layout_context_generation.wrapping_add(1);
+    fresh.values_generation = model.values_generation.wrapping_add(1);
     fresh.pending_connection_request = model.pending_connection_request;
     fresh.queued_connection_request = model.queued_connection_request;
     *model = fresh;
