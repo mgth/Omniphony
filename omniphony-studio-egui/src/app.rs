@@ -95,6 +95,9 @@ pub struct StudioSpike {
     pub(crate) output_path_edit: crate::ui::text_draft::TextDraft,
     pub(crate) speaker_name_edit: crate::ui::text_draft::TextDraft,
     pub(crate) head_address_edit: crate::ui::text_draft::TextDraft,
+    /// The session and profile the drafts above were typed for.
+    pub(crate) draft_scope:
+        crate::ui::text_draft::DraftScope<crate::host::commands::layout_io::DraftContext>,
     /// Speaker editor: tab, and the test pane's own settings (the web keeps
     /// these in `localStorage`, keyed `speakerTest.*`).
     pub(crate) speaker_tab: crate::panels::speaker_editor::SpeakerTab,
@@ -157,6 +160,8 @@ pub struct StudioSpike {
     pub(crate) channel_coord_mode: crate::host::channels::CoordMode,
     /// The sample rate being typed, until it is applied or abandoned.
     pub(crate) sample_rate_edit: Option<String>,
+    /// Its edit history is of another session or profile.
+    pub(crate) sample_rate_history_stale: bool,
     /// Which gradient stop each custom-colormap editor has selected.
     pub(crate) object_stop_selected: Option<usize>,
     pub(crate) speaker_stop_selected: Option<usize>,
@@ -465,6 +470,7 @@ impl StudioSpike {
             output_path_edit: Default::default(),
             speaker_name_edit: Default::default(),
             head_address_edit: Default::default(),
+            draft_scope: Default::default(),
             speaker_tab: Default::default(),
             speaker_test_mode: "toggle".to_owned(),
             speaker_test_isolation: "test_only".to_owned(),
@@ -500,6 +506,7 @@ impl StudioSpike {
             // native build actually has: the repo's own build, then the
             // executable's own directory.
             sample_rate_edit: None,
+            sample_rate_history_stale: false,
             object_stop_selected: None,
             speaker_stop_selected: None,
             info_modal_open: None,
@@ -1024,8 +1031,37 @@ impl StudioSpike {
     }
 }
 
+impl StudioSpike {
+    /// Text typed and not committed belongs to the renderer session and the
+    /// profile it was typed under: the same field of another profile (same
+    /// place, same identity) must not receive it on Enter or blur. Echoes
+    /// within a profile leave the typing alone.
+    fn discard_drafts_of_another_context(&mut self) {
+        use crate::host::commands::layout_io::DraftContext;
+        let host = &self.host;
+        if !self.draft_scope.left(
+            |typed_in| typed_in.is_current(host),
+            || DraftContext::of(host),
+        ) {
+            return;
+        }
+        for draft in [
+            &mut self.output_path_edit,
+            &mut self.speaker_name_edit,
+            &mut self.head_address_edit,
+        ] {
+            draft.discard();
+        }
+        self.input_edits.discard();
+        // Shown again from the renderer's answer, with nothing to undo.
+        self.sample_rate_edit = None;
+        self.sample_rate_history_stale = true;
+    }
+}
+
 impl eframe::App for StudioSpike {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.discard_drafts_of_another_context();
         self.guard_unsaved_quit(ctx);
         self.poll_file_picker(ctx);
         self.poll_sofa_job();
