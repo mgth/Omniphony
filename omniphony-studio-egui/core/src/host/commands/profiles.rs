@@ -148,6 +148,11 @@ pub struct Snapshot {
     /// operation on the profiles not answered yet): what is being chosen
     /// or typed is kept, and confirmed once this is over.
     pub busy: bool,
+    /// The session and profile this was read under, in the same look at
+    /// the model as the names: what the user opens from this picture (a
+    /// name editor, a confirmation) is theirs, whatever is announced
+    /// before it is confirmed.
+    pub owner: Option<super::layout_io::DraftContext>,
 }
 
 impl Snapshot {
@@ -157,17 +162,22 @@ impl Snapshot {
             names: app.profile_names.clone(),
             unsaved: false,
             busy: false,
+            owner: None,
         }
     }
 
     /// The read model with the renderer's unsaved state, which needs the
     /// connection as well as the model.
     pub fn read(state: &SharedState) -> Self {
-        Self {
-            unsaved: super::engine::has_unsaved_edits(state),
-            busy: !super::layout_io::DraftContext::actions_settled(state),
-            ..Self::of(&state.read().app)
-        }
+        let unsaved = super::engine::has_unsaved_edits(state);
+        super::layout_io::DraftContext::read(state, |owner, live| Self {
+            unsaved,
+            busy: live.pending_connection_request.is_some()
+                || live.queued_connection_request.is_some()
+                || live.profile_settle.operations_waited(),
+            owner: Some(owner),
+            ..Self::of(&live.app)
+        })
     }
 }
 

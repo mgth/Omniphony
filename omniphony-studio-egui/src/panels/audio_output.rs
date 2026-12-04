@@ -75,7 +75,11 @@ impl StudioSpike {
                 // the file rows while a file is what is being written, with
                 // the backend select that leads back to a device.
                 let advanced = self.advanced;
-                ui.add_enabled_ui(ready, |ui| {
+                // Not while a profile's values are awaited: the settings go
+                // out as one document made of the values held.
+                let settled =
+                    crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+                ui.add_enabled_ui(ready && settled, |ui| {
                     if advanced || file_backend {
                         self.output_backend_row(ui, file_backend);
                     }
@@ -188,8 +192,10 @@ impl StudioSpike {
                 .on_hover_text(label_of(&current));
             },
         );
+        // The audio settings go out as one document, made of the values
+        // held: through the drafts' guard, like the fields.
         if chosen != current {
-            audio::set_output_device(&self.host, chosen);
+            self.commit_draft(|host| audio::set_output_device(host, chosen));
         }
     }
 
@@ -205,12 +211,15 @@ impl StudioSpike {
             "help.audio.namedPipe",
             &mut named_pipe,
         ) {
+            // Through the drafts' guard: the path remembered was typed for
+            // the profile shown when the frame began, and the switch is
+            // about the file shown then.
             if named_pipe {
                 // Restore the path the switch remembered, if there is one.
-                audio::set_output_file(&self.host, self.audio_pipe_path.clone());
-            } else {
+                let path = self.audio_pipe_path.clone();
+                self.commit_draft(|host| audio::set_output_file(host, path));
+            } else if self.commit_draft(|host| audio::set_output_file(host, "-".to_owned())) {
                 self.audio_pipe_path = file.clone();
-                audio::set_output_file(&self.host, "-".to_owned());
             }
         }
         if named_pipe {
@@ -337,7 +346,7 @@ impl StudioSpike {
             );
         });
         if let Some(rate) = apply {
-            audio::set_sample_rate(&self.host, rate);
+            self.commit_draft(|host| audio::set_sample_rate(host, rate));
         } else if let Some(typed) = typed {
             let rate = typed.trim().parse::<u32>().unwrap_or(0);
             self.commit_draft(|host| audio::set_sample_rate(host, rate));

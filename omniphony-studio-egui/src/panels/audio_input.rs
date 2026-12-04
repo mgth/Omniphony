@@ -143,7 +143,11 @@ impl StudioSpike {
                 if !policy.input {
                     return;
                 }
-                ui.add_enabled_ui(policy.renderer_ready, |ui| {
+                // Not while a profile's values are awaited: what is shown
+                // is not what a document sent now would be made of.
+                let settled =
+                    crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+                ui.add_enabled_ui(policy.renderer_ready && settled, |ui| {
                     let mut chosen = mode.clone();
                     widgets::label_row_help(ui, t("input.mode"), "help.input.mode", |ui| {
                         widgets::bounded_combo(ui, 150.0, |ui, w| {
@@ -158,8 +162,12 @@ impl StudioSpike {
                                 })
                         });
                     });
+                    // The input settings go out as one document, made of the
+                    // values held: through the drafts' guard, so that the
+                    // values of the profile of before are not sent back to
+                    // the one that replaced it.
                     if chosen != mode {
-                        input::set_input_mode(&self.host, chosen);
+                        self.commit_draft(|host| input::set_input_mode(host, chosen));
                     }
 
                     // The fields of the mode chosen, in a group of their own
@@ -200,10 +208,10 @@ impl StudioSpike {
                                     "help.input.carrierChannels",
                                     &mut on,
                                 ) {
-                                    input::set_carrier_channels(
-                                        &self.host,
-                                        on.then_some(input::DEFAULT_CARRIER_CHANNELS),
-                                    );
+                                    let channels = on.then_some(input::DEFAULT_CARRIER_CHANNELS);
+                                    self.commit_draft(|host| {
+                                        input::set_carrier_channels(host, channels)
+                                    });
                                 }
                                 if let Some(mut channels) = carrier {
                                     widgets::label_row(ui, t("input.carrierChannels"), |ui| {
@@ -213,7 +221,9 @@ impl StudioSpike {
                                         if widgets::number_field(ui, widgets::FIELD_WIDTH, field)
                                             .changed()
                                         {
-                                            input::set_carrier_channels(&self.host, Some(channels));
+                                            self.commit_draft(|host| {
+                                                input::set_carrier_channels(host, Some(channels))
+                                            });
                                         }
                                     });
                                 }
@@ -241,7 +251,7 @@ impl StudioSpike {
                         t("input.apply")
                     };
                     if ui.button(label).clicked() {
-                        input::apply_input(&self.host);
+                        self.commit_draft(input::apply_input);
                     }
                 });
                 // Values staged some other way (another client, a script)
@@ -262,6 +272,9 @@ impl StudioSpike {
     fn bridge_list_group(&mut self, ui: &mut Ui, list: &bridges::BridgeList, local: bool) {
         let mut action = None;
         let mut browse = false;
+        // The whole list is sent, made of the one shown: not edited while
+        // the values of the profile shown are awaited.
+        let settled = crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
         let mut group = Group::new(t("input.bridges")).help("help.input.bridges");
         if list.restart_pending {
             group = group.status(t("input.bridges.pending"), theme::WARN);
@@ -302,14 +315,14 @@ impl StudioSpike {
                             };
                             // Right to left: remove, then down, then up.
                             if ui
-                                .button("✕")
+                                .add_enabled(settled, egui::Button::new("✕"))
                                 .on_hover_text(t("input.bridges.remove"))
                                 .clicked()
                             {
                                 action = Some(Action::Remove(index));
                             }
                             if ui
-                                .add_enabled(index < last, egui::Button::new("⏷"))
+                                .add_enabled(settled && index < last, egui::Button::new("⏷"))
                                 .on_hover_text(t("input.bridges.down"))
                                 .clicked()
                             {
@@ -319,7 +332,7 @@ impl StudioSpike {
                                 });
                             }
                             if ui
-                                .add_enabled(index > 0, egui::Button::new("⏶"))
+                                .add_enabled(settled && index > 0, egui::Button::new("⏶"))
                                 .on_hover_text(t("input.bridges.up"))
                                 .clicked()
                             {
@@ -346,13 +359,11 @@ impl StudioSpike {
                 }
                 widgets::note(ui, t("input.bridges.applyNote"));
             });
-        match action {
-            // A typed path is of the session it was typed for.
-            Some(action @ Action::Add(_)) => {
-                self.commit_draft(|host| bridges::apply(host, action));
-            }
-            Some(action) => bridges::apply(&self.host, action),
-            None => {}
+        // The whole list is sent, made of the one shown: a typed path, a
+        // row removed or moved are of the session, profile and values they
+        // were chosen from.
+        if let Some(action) = action {
+            self.commit_draft(|host| bridges::apply(host, action));
         }
         if browse {
             self.pick_files(

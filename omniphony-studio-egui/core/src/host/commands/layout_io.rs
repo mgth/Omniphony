@@ -72,9 +72,31 @@ pub struct DraftContext {
 }
 impl DraftContext {
     pub fn of(state: &SharedState) -> Self {
+        Self::read(state, |context, _| context)
+    }
+
+    /// A context of no session, the `n`th: equal to itself only and current
+    /// nowhere. For a frontend's tests, which have no host to take one of.
+    #[doc(hidden)]
+    pub fn detached(n: u64) -> Self {
+        Self {
+            request: u64::MAX - n,
+            epoch: u64::MAX,
+            context_generation: u64::MAX,
+            values_generation: u64::MAX,
+            profile: None,
+        }
+    }
+
+    /// The context, and whatever `read` takes from the model in the same
+    /// look at it: a picture drawn from the one is owned by the other.
+    pub(crate) fn read<R>(
+        state: &SharedState,
+        read: impl FnOnce(Self, &crate::osc::dispatch::Live) -> R,
+    ) -> R {
         let request = *state.connection_request.lock().unwrap();
         let live = state.inner.lock().unwrap();
-        Self {
+        let context = Self {
             request,
             epoch: state
                 .stats
@@ -83,7 +105,8 @@ impl DraftContext {
             context_generation: live.layout_context_generation,
             values_generation: live.values_generation,
             profile: live.app.active_profile.clone(),
-        }
+        };
+        read(context, &live)
     }
 
     /// Commit what was typed under it: `work` (the model writes and the
@@ -233,15 +256,35 @@ pub struct SessionToken {
     request: u64,
     epoch: u64,
     context_generation: u64,
+    /// For a choice made from the values shown (a row of a list, a speaker
+    /// by its place): the `Live::values_generation` it was made under.
+    values_generation: Option<u64>,
     profile: Option<String>,
 }
 impl SessionToken {
     pub fn new(state: &SharedState) -> Self {
+        Self::taken(state, false)
+    }
+
+    /// A token for a choice that is about the values shown, not only the
+    /// session and profile: which speaker of the layout a file is for, the
+    /// list a path is appended to. Not usable when taken while the values
+    /// of the profile shown are still awaited (what is shown is the profile
+    /// of before's), and ended by their arrival.
+    pub fn for_values(state: &SharedState) -> Self {
+        Self::taken(state, true)
+    }
+
+    fn taken(state: &SharedState, values: bool) -> Self {
         let request = *state.connection_request.lock().unwrap();
         let live = state.inner.lock().unwrap();
         Self {
             eligible: live.pending_connection_request.is_none()
-                && live.queued_connection_request.is_none(),
+                && live.queued_connection_request.is_none()
+                // No clock: this is asked from a click, in draw code. A
+                // wait given up is ended by `services::profile_settle`.
+                && !(values && live.profile_settle.waited()),
+            values_generation: values.then_some(live.values_generation),
             request,
             epoch: state
                 .stats
@@ -267,7 +310,23 @@ impl SessionToken {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 == self.epoch
             && live.layout_context_generation == self.context_generation
+            && self.values_still(&live)
             && live.app.active_profile == self.profile
+    }
+
+    /// Whether the choice can be made at all: not while a connection is
+    /// being made, nor, for one made from the values shown, while those of
+    /// the profile shown are awaited. Asked before a dialog is opened.
+    pub fn usable(&self) -> bool {
+        self.eligible
+    }
+
+    /// The values the choice was made from are still the ones shown.
+    fn values_still(&self, live: &crate::osc::dispatch::Live) -> bool {
+        // An announcement that makes values awaited also moves the layout
+        // context, which ends the token by itself.
+        self.values_generation
+            .is_none_or(|generation| generation == live.values_generation)
     }
 
     /// Keep validation and queuing a session-bound action in one connection
@@ -290,6 +349,7 @@ impl SessionToken {
                 || live
                     .profile_settle
                     .operations_outstanding(std::time::Instant::now())
+                || !self.values_still(&live)
                 || *request != self.request
                 || state
                     .stats
@@ -599,6 +659,50 @@ mod tests {
             freq_high: Some(120.0),
             correction_filter: None,
         }
+    }
+
+    /// The file was chosen for the speaker shown at a place: it is not set
+    /// on another one found there, whichever list is the one shown.
+    #[test]
+    fn a_filter_is_set_on_the_speaker_it_was_chosen_for_in_the_list_shown() {
+        use crate::host::commands::speakers::speaker_correction_filter_for;
+        let (state, rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        state.inner.lock().unwrap().app.brir_speakers = Some(vec![speaker("L"), speaker("R")]);
+        assert!(!speaker_correction_filter_for(
+            &state,
+            1,
+            "L",
+            "/f.wav".into()
+        ));
+        assert!(!speaker_correction_filter_for(
+            &state,
+            2,
+            "R",
+            "/f.wav".into()
+        ));
+        assert_eq!(rx.try_iter().count(), 0);
+        assert!(speaker_correction_filter_for(
+            &state,
+            1,
+            "R",
+            "/f.wav".into()
+        ));
+        assert!(rx.try_iter().count() > 0);
+    }
+
+    /// A name typed over a speaker is not given to another one found at
+    /// its place.
+    #[test]
+    fn a_name_is_given_to_the_speaker_it_was_typed_over() {
+        use crate::host::commands::speakers::rename_speaker_shown;
+        let (state, rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        state.inner.lock().unwrap().app.brir_speakers = Some(vec![speaker("Sub")]);
+        assert!(!rename_speaker_shown(&state, 0, "Left", "Leftx".into()));
+        assert_eq!(rx.try_iter().count(), 0);
+        assert!(rename_speaker_shown(&state, 0, "Sub", "Subx".into()));
+        assert!(rx.try_iter().count() > 0);
     }
 
     fn fixture_layout() -> Layout {
@@ -1144,6 +1248,28 @@ mod tests {
             &mut state.inner.lock().unwrap(),
             crate::osc::parser::OscEvent::StateProfiles { value },
         );
+    }
+
+    /// A choice made from the values shown (a speaker by its place, a row
+    /// of a list) is not made while the values of the profile shown are
+    /// awaited, and does not outlive their arrival; a choice about the
+    /// profile itself does.
+    #[test]
+    fn a_choice_made_from_the_values_shown_waits_for_them_and_ends_with_them() {
+        let state = super::super::tests::state();
+        shown(&state, "A");
+        announce(&state, "B");
+        let early = SessionToken::for_values(&state);
+        let about_the_profile = SessionToken::new(&state);
+        assert!(!early.is_current(&state));
+        assert!(early.with_current(&state, || ()).is_none());
+        snapshot_complete(&state);
+        assert!(early.with_current(&state, || ()).is_none(), "made from A's");
+        assert!(about_the_profile.with_current(&state, || ()).is_some());
+        let made_from_b = SessionToken::for_values(&state);
+        // An ordinary snapshot is the same values, refreshed.
+        snapshot_complete(&state);
+        assert!(made_from_b.with_current(&state, || ()).is_some());
     }
 
     #[test]
