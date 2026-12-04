@@ -190,26 +190,32 @@ pub fn control_speaker_delay(state: &SharedState, id: i32, delay_ms: f32) {
     );
 }
 
+/// Whether the speaker at `index` of the speakers shown
+/// (`Live::selected_speakers`, the list an edit was made from) is still the
+/// one named `name`, and still one that can be edited. An edit addressed by
+/// a place is for the speaker that was shown there: a layout replaced
+/// meanwhile puts another at the same place, or makes the list read-only.
+fn shown_speaker_is(state: &SharedState, index: usize, name: &str) -> bool {
+    let live = state.inner.lock().unwrap();
+    !live.app.speakers_read_only()
+        && live
+            .selected_speakers()
+            .get(index)
+            .is_some_and(|speaker| speaker.id == name)
+}
+
 /// Set the correction filter file of the speaker at `index` of the speakers
-/// shown (`Live::selected_speakers`, the list the choice was made from), if
-/// it is still the one named `name`: the file was chosen for a speaker, and
-/// a layout replaced meanwhile puts another at the same place. Returns
-/// whether it was.
+/// shown, or remove it with `None`, if that speaker is still the one named
+/// `name` (see `shown_speaker_is`). Returns whether it was.
 pub fn speaker_correction_filter_for(
     state: &SharedState,
     index: usize,
     name: &str,
-    path: String,
+    path: Option<String>,
 ) -> bool {
-    let same = state
-        .inner
-        .lock()
-        .unwrap()
-        .selected_speakers()
-        .get(index)
-        .is_some_and(|speaker| speaker.id == name);
+    let same = shown_speaker_is(state, index, name);
     if same {
-        control_speaker_correction_filter(state, index as i32, Some(path));
+        control_speaker_correction_filter(state, index as i32, path);
     }
     same
 }
@@ -259,17 +265,10 @@ pub fn control_speaker_spatialize(state: &SharedState, id: i32, spatialize: i32)
 }
 
 /// Rename the speaker at `index` of the speakers shown, if it is still the
-/// one named `was`: the name was typed over that speaker, and a layout
-/// replaced meanwhile puts another at the same place. Returns whether it
-/// was.
+/// one named `was`, over which the name was typed (see `shown_speaker_is`).
+/// Returns whether it was.
 pub fn rename_speaker_shown(state: &SharedState, index: usize, was: &str, name: String) -> bool {
-    let same = state
-        .inner
-        .lock()
-        .unwrap()
-        .selected_speakers()
-        .get(index)
-        .is_some_and(|speaker| speaker.id == was);
+    let same = shown_speaker_is(state, index, was);
     if same {
         apply_layout_document(
             state,

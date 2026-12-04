@@ -903,14 +903,21 @@ impl StudioSpike {
             t("binaural.oscAddressLabel"),
             "help.binaural.oscAddress",
             |ui| {
-                self.head_address_edit.show(
-                    ui,
-                    "tracking-address",
-                    &address,
-                    "/android/rotationvector",
-                    170.0,
-                    true,
-                )
+                // Typed where it can be committed: not while a connection
+                // is being made.
+                let settled =
+                    crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+                ui.add_enabled_ui(settled, |ui| {
+                    self.head_address_edit.show(
+                        ui,
+                        "tracking-address",
+                        &address,
+                        "/android/rotationvector",
+                        170.0,
+                        true,
+                    )
+                })
+                .inner
             },
         );
         if let Some(address) = edited {

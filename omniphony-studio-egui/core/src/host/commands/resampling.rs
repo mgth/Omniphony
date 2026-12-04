@@ -166,7 +166,7 @@ mod sync_setting_tests {
         let sent: Vec<(String, Vec<rosc::OscType>)> = rx
             .try_iter()
             .filter_map(|control| match control {
-                Control::Send { address, args, .. } => Some((address, args)),
+                Control::Send { address, args } => Some((address, args)),
                 _ => None,
             })
             .collect();

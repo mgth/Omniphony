@@ -255,19 +255,51 @@ pub fn edited(list: &[String], action: &Action) -> Option<Vec<String>> {
     Some(next)
 }
 
+/// The list an edit applies to.
+fn requested(state: &SharedState) -> Vec<String> {
+    let live = state.read();
+    match &live.app.render_bridges {
+        Some(bridges) => bridges.requested.clone(),
+        // No list published: an engine that only knows the single path.
+        None => live.app.render_bridge_path.iter().cloned().collect(),
+    }
+}
+
 /// Apply an edit to the current list and send the result.
 pub fn apply(state: &SharedState, action: Action) {
-    let current = {
-        let live = state.read();
-        match &live.app.render_bridges {
-            Some(bridges) => bridges.requested.clone(),
-            // No list published: an engine that only knows the single path.
-            None => live.app.render_bridge_path.iter().cloned().collect(),
-        }
-    };
-    if let Some(next) = edited(&current, &action) {
+    if let Some(next) = edited(&requested(state), &action) {
         set_render_bridge_paths(state, next);
     }
+}
+
+/// Apply an edit made on the row that showed `path`, if the entry it names
+/// by its index is still that one: the list can be replaced or reordered
+/// between the row being drawn and the edit being made, and the index
+/// would then be another bridge's. Returns whether it was.
+pub fn apply_to_row(state: &SharedState, action: Action, path: &str) -> bool {
+    let current = requested(state);
+    let index = match &action {
+        Action::Remove(index) => *index,
+        Action::Move { from, .. } => *from,
+        Action::Add(_) => return false,
+    };
+    let same = current.get(index).is_some_and(|entry| entry == path);
+    if same && let Some(next) = edited(&current, &action) {
+        set_render_bridge_paths(state, next);
+    }
+    same
+}
+
+/// Set the one bridge of an engine that publishes no list, if it still
+/// publishes none: the field was shown for the single path, and a list
+/// published meanwhile would be replaced whole by it. Returns whether it
+/// was.
+pub fn set_single_path(state: &SharedState, path: String) -> bool {
+    let single = state.read().app.render_bridges.is_none();
+    if single {
+        set_render_bridge_paths(state, vec![path]);
+    }
+    single
 }
 
 /// Ask for these bridges, in load order; empty for auto-discovery. Applied
@@ -375,7 +407,7 @@ mod tests {
     fn sent(rx: &std::sync::mpsc::Receiver<crate::osc::Control>) -> Vec<(String, Vec<String>)> {
         rx.try_iter()
             .filter_map(|control| match control {
-                crate::osc::Control::Send { address, args, .. } => Some((
+                crate::osc::Control::Send { address, args } => Some((
                     address,
                     args.into_iter()
                         .map(|arg| match arg {
@@ -680,6 +712,61 @@ mod tests {
         );
         assert_eq!(edited(&list, &Action::Move { from: 1, to: 1 }), None);
         assert_eq!(edited(&list, &Action::Move { from: 0, to: 3 }), None);
+    }
+
+    /// An edit of a row is for the bridge the row showed: with the list
+    /// reordered since, the entry now at that index is left alone. The
+    /// single path's field is for an engine that publishes no list.
+    #[test]
+    fn a_row_edit_is_for_the_bridge_the_row_showed() {
+        let (state, rx) = state_with_outbox(std::sync::Arc::new(|| {}));
+        state.inner.lock().unwrap().app.render_bridges = Some(bridges(
+            &["/second.so", "/first.so"],
+            vec![
+                loaded("/second.so", &["dts"]),
+                loaded("/first.so", &["iamf"]),
+            ],
+        ));
+        // Drawn when the list was [first, second].
+        assert!(!apply_to_row(&state, Action::Remove(0), "/first.so"));
+        assert!(!apply_to_row(
+            &state,
+            Action::Move { from: 0, to: 1 },
+            "/first.so"
+        ));
+        assert!(!set_single_path(&state, "/only.so".into()));
+        assert!(sent(&rx).is_empty());
+
+        assert!(apply_to_row(
+            &state,
+            Action::Move { from: 1, to: 0 },
+            "/first.so"
+        ));
+        assert!(apply_to_row(&state, Action::Remove(0), "/first.so"));
+        assert_eq!(
+            sent(&rx),
+            vec![
+                (
+                    osc_contract::CONTROL_RENDER_BRIDGE_PATHS.to_owned(),
+                    strings(&["/first.so", "/second.so"])
+                ),
+                (
+                    osc_contract::CONTROL_RENDER_BRIDGE_PATHS.to_owned(),
+                    strings(&["/second.so"])
+                )
+            ]
+        );
+
+        // An engine that publishes no list takes the single path.
+        let (state, rx) = state_with_outbox(std::sync::Arc::new(|| {}));
+        assert!(set_single_path(&state, "/only.so".into()));
+        assert_eq!(
+            sent(&rx),
+            vec![(
+                osc_contract::CONTROL_RENDER_BRIDGE_PATH.to_owned(),
+                strings(&["/only.so"])
+            )]
+        );
     }
 
     /// An edit sends the whole list, one string per bridge, and shows it at

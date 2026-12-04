@@ -649,11 +649,13 @@ impl StudioSpike {
                 // document's owner takes the same locks to check itself.
                 let chosen = session.with_local_target(&host, || ()).is_some();
                 if chosen {
+                    // The name, the buffer and their widgets change
+                    // together, when the file's content is accepted: a
+                    // read that fails leaves the document that was there,
+                    // under its own name.
                     if let Some(editor) = &mut self.script_editor {
                         editor.navigation = std::sync::Arc::new(());
-                        editor.name = path.clone();
                     }
-                    self.script_name_field.replace();
                     self.request_backend_file(Some(path));
                 } else {
                     if let Some(editor) = &mut self.script_editor {
@@ -672,11 +674,9 @@ impl StudioSpike {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
+            // As for a picked file: nothing of the document changes until
+            // the content asked for is accepted.
             Action::Open(name) => {
-                if let Some(editor) = &mut self.script_editor {
-                    editor.name = name.clone();
-                }
-                self.script_name_field.replace();
                 self.request_backend_file(Some(name));
             }
             Action::Browse => {

@@ -401,7 +401,7 @@ mod tests {
     fn sent(rx: &std::sync::mpsc::Receiver<Control>) -> Vec<(String, String)> {
         rx.try_iter()
             .map(|control| match control {
-                Control::Send { address, args, .. } => {
+                Control::Send { address, args } => {
                     let [OscType::String(value)] = args.as_slice() else {
                         panic!("one string expected on {address}: {args:?}");
                     };

@@ -6,7 +6,6 @@
 
 use super::OscControlMsg;
 use super::{SharedState, send_control};
-use crate::osc::dispatch::ProfileOp;
 use crate::osc_contract;
 
 /// Switch profiles. The renderer discards the outgoing profile's unsaved
@@ -26,8 +25,6 @@ fn profile_switch_in_session(state: &SharedState, value: String, save_first: boo
     {
         let mut live = state.inner.lock().unwrap();
         live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
-        live.profile_settle
-            .asked(ProfileOp::Switch(name.clone()), std::time::Instant::now());
         if save_first {
             live.save_requested = true;
         }
@@ -36,9 +33,6 @@ fn profile_switch_in_session(state: &SharedState, value: String, save_first: boo
     if save_first {
         args.push(rosc::OscType::String("save".into()));
     }
-    // The services' clock takes the wait just started back to the renderer
-    // if it lasts.
-    (state.waker)();
     send_control(
         &state.osc_tx,
         OscControlMsg::SendArgs {
@@ -62,12 +56,7 @@ fn profile_create_in_session(state: &SharedState, value: String) {
     {
         let mut live = state.inner.lock().unwrap();
         live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
-        live.profile_settle
-            .asked(ProfileOp::Create(name.clone()), std::time::Instant::now());
     }
-    // The services' clock takes the wait just started back to the renderer
-    // if it lasts.
-    (state.waker)();
     send_control(
         &state.osc_tx,
         OscControlMsg::SendString {
@@ -91,12 +80,7 @@ fn profile_delete_in_session(state: &SharedState, value: String) {
     {
         let mut live = state.inner.lock().unwrap();
         live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
-        live.profile_settle
-            .asked(ProfileOp::Delete(name.clone()), std::time::Instant::now());
     }
-    // The services' clock takes the wait just started back to the renderer
-    // if it lasts.
-    (state.waker)();
     send_control(
         &state.osc_tx,
         OscControlMsg::SendString {
@@ -121,17 +105,7 @@ fn profile_rename_in_session(state: &SharedState, old: String, new: String) {
     {
         let mut live = state.inner.lock().unwrap();
         live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
-        live.profile_settle.asked(
-            ProfileOp::Rename {
-                old: old.clone(),
-                new: new.clone(),
-            },
-            std::time::Instant::now(),
-        );
     }
-    // The services' clock takes the wait just started back to the renderer
-    // if it lasts.
-    (state.waker)();
     send_control(
         &state.osc_tx,
         OscControlMsg::SendArgs {
@@ -148,9 +122,8 @@ pub struct Snapshot {
     pub names: Vec<String>,
     /// The renderer holds unsaved edits, which a switch would discard.
     pub unsaved: bool,
-    /// An action would not be sent now (a connection being made, an
-    /// operation on the profiles not answered yet): what is being chosen
-    /// or typed is kept, and confirmed once this is over.
+    /// An action would not be sent now (a connection being made): what is
+    /// being chosen or typed is kept, and confirmed once this is over.
     pub busy: bool,
     /// The session and profile this was read under, in the same look at
     /// the model as the names: what the user opens from this picture (a
@@ -177,8 +150,7 @@ impl Snapshot {
         super::layout_io::DraftContext::read(state, |owner, live| Self {
             unsaved,
             busy: live.pending_connection_request.is_some()
-                || live.queued_connection_request.is_some()
-                || live.profile_settle.operations_waited(),
+                || live.queued_connection_request.is_some(),
             owner: Some(owner),
             ..Self::of(&live.app)
         })
@@ -261,7 +233,7 @@ pub fn apply_for(
     action: Action,
 ) -> bool {
     owner
-        .commit_action(state, || apply_in_session(state, action))
+        .commit(state, || apply_in_session(state, action))
         .is_some()
 }
 
@@ -273,10 +245,6 @@ fn apply_in_session(state: &SharedState, action: Action) {
         // The new profile is made from what the user hears, unsaved edits
         // included, so switching to it discards nothing.
         Some(Resolved::CreateAndSwitch(name)) => {
-            // Both for the destination the action was validated for: the
-            // second sent alone to another renderer (a delete, to one that
-            // has an inactive profile of that name) is worse than a pair
-            // the first one's own answer cuts in two.
             profile_create_in_session(state, name.clone());
             profile_switch_in_session(state, name, false);
         }
@@ -392,64 +360,6 @@ mod tests {
         }
     }
 
-    /// With a switch asked and not answered, the profile shown is not the
-    /// one the renderer will be on when it gets to the next message: a
-    /// create ("a copy of the current one"), a rename or a delete chosen on
-    /// what is shown sends nothing. Once the switch is answered, what is
-    /// chosen for the profile announced goes out, before its values come
-    /// and after.
-    #[test]
-    fn an_action_waits_for_the_answer_to_the_switch_before_it() {
-        use crate::host::commands::layout_io::DraftContext;
-        use crate::osc::{dispatch::apply_event, parser::OscEvent};
-        let (state, rx) =
-            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
-        let announce = |active: &str| {
-            let value = format!(r#"{{"active":"{active}","names":["A","B"]}}"#);
-            apply_event(
-                &mut state.inner.lock().unwrap(),
-                OscEvent::StateProfiles { value },
-            );
-        };
-        announce("A");
-        apply_event(
-            &mut state.inner.lock().unwrap(),
-            OscEvent::StateSnapshotComplete,
-        );
-        control_profile_switch(&state, "B".into(), false);
-        assert_eq!(rx.try_iter().count(), 1);
-        let shown = DraftContext::of(&state);
-        for action in [
-            submit(NameEditor::Create, "Copy of A"),
-            submit(NameEditor::Rename("A".into()), "C"),
-            Action::Delete("A".into()),
-        ] {
-            assert!(!apply_for(&state, &shown, action));
-        }
-        // A snapshot repeating A is no answer.
-        announce("A");
-        assert!(!apply_for(
-            &state,
-            &shown,
-            submit(NameEditor::Create, "Copy of A")
-        ));
-        assert_eq!(rx.try_iter().count(), 0);
-
-        announce("B");
-        let chosen = DraftContext::of(&state);
-        apply_event(
-            &mut state.inner.lock().unwrap(),
-            OscEvent::StateSnapshotComplete,
-        );
-        // B's own values arriving did not end what was chosen for B.
-        assert!(apply_for(
-            &state,
-            &chosen,
-            submit(NameEditor::Rename("B".into()), "C")
-        ));
-        assert_eq!(rx.try_iter().count(), 1);
-    }
-
     /// "Save and switch" asks the renderer to save before it switches, in one
     /// message, so a failed save cannot be followed by the switch anyway.
     #[test]
@@ -464,7 +374,7 @@ mod tests {
         apply(&state, Action::SaveAndSwitch("B".into()));
         let sent: Vec<_> = rx.try_iter().collect();
         assert_eq!(sent.len(), 1);
-        let crate::osc::Control::Send { address, args, .. } = &sent[0] else {
+        let crate::osc::Control::Send { address, args } = &sent[0] else {
             panic!("{sent:?}");
         };
         assert_eq!(address, osc_contract::CONTROL_PROFILE_SWITCH);
