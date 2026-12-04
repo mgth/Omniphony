@@ -1,5 +1,5 @@
 # Head-tracker helper. Standalone on purpose (own workspace, own lock file):
-# the engine launches it as a child process so the Bluetooth stack is never
+# made to run as a child process of the engine, so the Bluetooth stack is never
 # linked into the renderer. See README.md for the stdio protocol.
 [workspace]
 
@@ -22,7 +22,7 @@ clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 rosc = "0.11"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
@@ -34,6 +34,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
     "Win32_Foundation",
+    "Win32_Networking_WinSock",
     "Win32_System_Console",
     "Win32_System_IO",
     "Win32_Storage_FileSystem",

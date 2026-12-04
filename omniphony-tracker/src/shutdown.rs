@@ -9,7 +9,6 @@
 //! timer that hard-exits the process if the orderly shutdown (BLE disconnect,
 //! socket release) has not finished within the grace period.
 
-use std::io::Read as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -19,6 +18,8 @@ use tracing::{debug, warn};
 #[derive(Clone, Default)]
 pub struct Shutdown {
     flag: Arc<AtomicBool>,
+    /// The shutdown is a failure's: the process exits non-zero.
+    failed: Arc<AtomicBool>,
     /// When set, the first request starts a timer that exits the process
     /// after this long.
     exit_grace: Option<Duration>,
@@ -29,8 +30,9 @@ impl Shutdown {
         Self::default()
     }
 
-    /// Bound the shutdown: once requested, the process exits (code 0) after
-    /// `grace` even if the main loop is still blocked. Call before cloning.
+    /// Bound the shutdown: once requested, the process exits after `grace`
+    /// even if the main loop is still blocked (code 0, or a failure's after
+    /// [`fail`](Self::fail)). Call before cloning.
     pub fn with_exit_deadline(mut self, grace: Duration) -> Self {
         self.exit_grace = Some(grace);
         self
@@ -39,8 +41,21 @@ impl Shutdown {
     pub fn request(&self) {
         let first = !self.flag.swap(true, Ordering::Relaxed);
         if first && let Some(grace) = self.exit_grace {
-            arm_exit_timer(grace);
+            arm_exit_timer(grace, Arc::clone(&self.failed));
         }
+    }
+
+    /// Request shutdown because the helper cannot do its job (its output
+    /// cannot be written): the exit code is a failure's, by the normal path
+    /// and by the deadline alike.
+    pub fn fail(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+        self.request();
+    }
+
+    /// Whether the shutdown requested is a failure's.
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
     }
 
     pub fn requested(&self) -> bool {
@@ -57,19 +72,19 @@ impl Shutdown {
     }
 
     /// Background thread: drain stdin and request shutdown when it reaches
-    /// EOF (or fails). Input lines are ignored.
+    /// EOF (or fails). Input lines are ignored. An empty nonblocking pipe
+    /// (the supervisor still holds its write end) is waited on: it is not
+    /// an end.
     pub fn watch_stdin_eof(&self) {
         let me = self.clone();
         let spawned = std::thread::Builder::new()
             .name("stdin-eof".into())
             .spawn(move || {
-                let mut stdin = std::io::stdin().lock();
                 let mut buf = [0_u8; 256];
                 loop {
-                    match stdin.read(&mut buf) {
+                    match crate::pipe::read_stdin(&mut buf) {
                         Ok(0) => break,
                         Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                         Err(e) => {
                             debug!("stdin read failed: {e}");
                             break;
@@ -224,17 +239,18 @@ impl Shutdown {
 const STDOUT_POLL: Duration = Duration::from_millis(250);
 
 /// Exit the process after `grace` unless `main` returns first. A requested
-/// shutdown is a success, so the code is 0 either way.
+/// shutdown is a success (code 0) unless it was a failure's (`failed`, read
+/// when the deadline comes).
 ///
 /// The deadline writes nothing and calls no exit handler: a log line, or
 /// `std::process::exit`'s flush of stdout, can block on a full pipe and
 /// keep the device or port held — the very thing the deadline is for.
-fn arm_exit_timer(grace: Duration) {
+fn arm_exit_timer(grace: Duration, failed: Arc<AtomicBool>) {
     let spawned = std::thread::Builder::new()
         .name("shutdown-deadline".into())
         .spawn(move || {
             std::thread::sleep(grace);
-            exit_now();
+            exit_now(i32::from(failed.load(Ordering::Relaxed)));
         });
     if let Err(e) = spawned {
         // Without the timer we can still exit through the normal path.
@@ -242,20 +258,20 @@ fn arm_exit_timer(grace: Duration) {
     }
 }
 
-/// Terminate the process at once with code 0: no destructors, no exit
+/// Terminate the process at once with `code`: no destructors, no exit
 /// handlers, no stdio flush.
-fn exit_now() -> ! {
+fn exit_now(code: i32) -> ! {
     #[cfg(unix)]
     // SAFETY: `_exit` only ends the process; it touches no Rust state.
     unsafe {
-        libc::_exit(0)
+        libc::_exit(code)
     }
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
         // SAFETY: terminating the current process with a pseudo-handle.
         unsafe {
-            TerminateProcess(GetCurrentProcess(), 0);
+            TerminateProcess(GetCurrentProcess(), code as u32);
         }
         // TerminateProcess on the current process does not return.
         std::process::abort()
