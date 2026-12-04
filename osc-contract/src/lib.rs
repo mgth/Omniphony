@@ -177,8 +177,10 @@ pub const CONTROL_HEAD_TRACKING_ADDRESS: &str = "/omniphony/control/head/trackin
 pub const CONTROL_HEAD_TRACKING_FORMAT: &str = "/omniphony/control/head/tracking/format";
 pub const CONTROL_HEAD_TRACKING_INVERT: &str = "/omniphony/control/head/tracking/invert";
 pub const CONTROL_HEAD_TRACKING_SMOOTHING: &str = "/omniphony/control/head/tracking/smoothing";
-/// `s`: `osc` | `nx` | `sony` — where poses come from; the two hardware
-/// sources run the `omniphony-tracker` helper, which the engine launches.
+/// `s`: `osc` | `nx` | `sony` — where poses come from. The two hardware
+/// sources are to be read through the `omniphony-tracker` helper, which
+/// this version does not start yet: selecting one stores the choice, OSC
+/// poses are then ignored, and the helper's status stays `off`.
 pub const CONTROL_HEAD_TRACKING_SOURCE: &str = "/omniphony/control/head/tracking/source";
 /// `i`: UDP port of the Sony Head Tracker app (`sony` source).
 pub const CONTROL_HEAD_TRACKING_SONY_PORT: &str = "/omniphony/control/head/tracking/sony_port";

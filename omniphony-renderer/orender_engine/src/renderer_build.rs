@@ -572,16 +572,27 @@ pub fn seed_control_from_render_config(
                     }
                 }
                 if let Some(ht) = bin.head_tracking.as_ref() {
-                    // Each source's sensor has its own.
+                    // Each source's sensor has its own, kept next to what
+                    // names that sensor (its OSC address, its Sony port).
                     for source in renderer::binaural::HeadTrackingSource::EACH {
                         let (reference, axes) = ht.frame_quats(source.as_str());
-                        let frame = &mut live.binaural.tracking.frames[source.index()];
-                        if let Some(q) = reference {
-                            frame.reference = renderer::binaural::HeadPose::from_quat_array(q);
+                        if reference.is_none() && axes.is_none() {
+                            continue;
                         }
-                        if let Some(q) = axes {
-                            frame.axes = renderer::binaural::HeadPose::from_quat_array(q);
-                        }
+                        let Some(sensor) = renderer::options::stored_sensor(ht, source) else {
+                            continue;
+                        };
+                        let pose = |q: Option<[f32; 4]>| {
+                            q.map_or_else(
+                                renderer::binaural::HeadPose::identity,
+                                renderer::binaural::HeadPose::from_quat_array,
+                            )
+                        };
+                        let frame = renderer::binaural::SensorFrame {
+                            reference: pose(reference),
+                            axes: pose(axes),
+                        };
+                        live.binaural.tracking.frames.set(sensor, frame);
                     }
                 }
             }
@@ -1208,9 +1219,8 @@ mod tests {
         let pose = HeadPose::from_quat_array;
         let renderer = built_with(None);
         let control = renderer.renderer_control();
-        let frame = |source: HeadTrackingSource| {
-            control.live.read().binaural.tracking.frames[source.index()]
-        };
+        let frame =
+            |source: HeadTrackingSource| control.live.read().binaural.tracking.frame_of(source);
 
         apply_render_config_live(&control, &first).expect("first");
         assert_eq!(
@@ -1235,6 +1245,21 @@ mod tests {
         assert_eq!(frame(HeadTrackingSource::Nx), SensorFrame::default());
         apply_render_config_live(&control, &bare).expect("bare");
         assert_eq!(frame(HeadTrackingSource::Osc), SensorFrame::default());
+        // Tracking off, its captures named by `osc_sensor`: filed under
+        // that address, applied when it is set again and to no other.
+        let off = config(
+            "binaural:\n  head_tracking:\n    osc_sensor: /first\n    reference_quat: [0.5, 0.5, 0.5, 0.5]\n",
+        );
+        apply_render_config_live(&control, &off).expect("off");
+        assert_eq!(control.live.read().binaural.tracking.address, None);
+        assert_eq!(frame(HeadTrackingSource::Osc), SensorFrame::default());
+        control.live.write().binaural.tracking.address = Some("/second".into());
+        assert_eq!(frame(HeadTrackingSource::Osc), SensorFrame::default());
+        control.live.write().binaural.tracking.address = Some("/first".into());
+        assert_eq!(
+            frame(HeadTrackingSource::Osc).reference,
+            pose([0.5, 0.5, 0.5, 0.5])
+        );
         // And back: the first profile's own again.
         apply_render_config_live(&control, &first).expect("first again");
         assert_eq!(

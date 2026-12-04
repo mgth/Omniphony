@@ -50,7 +50,8 @@ pub use brir_stage::{BrirStage, BrirStatus, BrirSummary};
 pub use head_pose::HeadPose;
 pub use tracking::{
     CalibrationStep, DEFAULT_SONY_PORT, HeadTrackerReport, HeadTrackerStatus, HeadTracking,
-    HeadTrackingFormat, HeadTrackingSource, HelperSpec, HelperState, SensorFrame,
+    HeadTrackingFormat, HeadTrackingSource, HelperSpec, HelperState, KnownFrames, SensorFrame,
+    SensorId,
 };
 
 use itd_delay::ItdDelay;

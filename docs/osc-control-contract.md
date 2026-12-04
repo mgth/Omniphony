@@ -355,13 +355,19 @@ See `omniphony-renderer/BINAURAL.md`.
 > looks for the executable) is the contract the series implements.
 
 The recenter reference and the axis calibration belong to the sensor they
-were captured from: each source keeps its own, and selecting another source
-starts from that source's (neutral until captured). Another OSC address set
-is another sensor too: the OSC source's reference and calibration go back to
-neutral. In `config.yaml` the OSC source's are `head_tracking.reference_quat`
-/ `axes_quat`, the helper sources' are under `head_tracking.sensors.<source>`;
-a recenter or a calibration writes the keys of the sensor it captured from
-and no other. An entry of `sensors` under a name this build has no source
+were captured from: the source, and for the OSC source its address (spaces
+aside), for the `sony` source its port. Selecting another sensor, or none
+(tracking off), applies none of them to it: a sensor never captured from is
+neutral, and one selected again (`/a` → `/b` → `/a`, also in one batch, or
+with tracking off in between) gets its own back. In `config.yaml` the file
+keeps one sensor per source, the one it names: the OSC source's are
+`head_tracking.reference_quat` / `axes_quat`, for `osc_address` (or, while
+tracking is off, for the address `osc_sensor` names), the helper sources'
+are under `head_tracking.sensors.<source>` (the `sony` one for
+`sony_port`). A recenter or a calibration is written at once only into a
+file that names the sensor it was captured from, and touches no other
+sensor's keys; one taken under an address or port not saved yet waits for
+the Save, which writes it with what names its sensor. An entry of `sensors` under a name this build has no source
 for is kept, whatever its value (the value, not its spelling or its place
 in the map).
 
@@ -384,13 +390,13 @@ nor counts as the pose a recenter needs.
 | `/control/head/orientation` | f×3 (euler °) | Set head pose directly (yaw, pitch, roll). Transient, like the tracker feed. |
 | `/control/head/quat` | f×4 | Set head pose directly (quaternion). Transient. |
 | `/control/head/recenter` | — | Capture the current orientation as "front" (persisted to `config.yaml` right away). Refused until the tracking source in use has sent a pose; with no tracking in use, only the manual pose goes back to front. |
-| `/control/head/calibrate` | s | Three-pose sensor-axis calibration, one step per message: `front` (also recenters), `left`, `up`, or `reset`. The result is persisted right away. |
+| `/control/head/calibrate` | s | Three-pose sensor-axis calibration, one step per message: `front` (also recenters), `left`, `up`, or `reset`. The result is persisted right away. Refused with no tracking in use (no sensor to calibrate). |
 | `/control/head/tracking/address` | s | Feed address the engine listens on with the `osc` source (`""` disables tracking there; the `nx` and `sony` sources ignore it). Registry option `head_tracking_osc_address` (group `head_tracking`). |
 | `/control/head/tracking/format` | s | `auto` \| `quat` \| `rotvec` \| `euler`. Registry option `head_tracking_format` (group `head_tracking`). |
 | `/control/head/tracking/smoothing` | f `[0,0.999]` | Pose smoothing (higher = smoother/laggier). Registry option `head_tracking_smoothing` (group `head_tracking`). |
 | `/control/head/tracking/invert` | int bool | Mirror the applied rotation. Registry option `head_tracking_invert` (group `head_tracking`). |
-| `/control/head/tracking/source` | s | `osc` \| `nx` \| `sony`: where poses come from. `nx` and `sony` run the `omniphony-tracker` helper while the output is binaural; a change (re)starts or stops it. Registry option `head_tracking_source` (group `head_tracking`). |
-| `/control/head/tracking/sony_port` | i `[1,65535]` | UDP port of the Sony Head Tracker app (`sony` source; default 4243). A change restarts the `sony` helper. Registry option `head_tracking_sony_port` (group `head_tracking`). |
+| `/control/head/tracking/source` | s | `osc` \| `nx` \| `sony`: where poses come from. `nx` and `sony` are to run the `omniphony-tracker` helper while the output is binaural, a change (re)starting or stopping it; not on this revision (see the note above). Every value set is a choice the next Save writes, over a stored value this build does not know included. Registry option `head_tracking_source` (group `head_tracking`). |
+| `/control/head/tracking/sony_port` | i `[1,65535]` | UDP port of the Sony Head Tracker app (`sony` source; default 4243), and the sensor its reference and calibration belong to. A change is to restart the `sony` helper (not on this revision). Registry option `head_tracking_sony_port` (group `head_tracking`). |
 
 `/state/renderer` carries the input under `binaural.tracking`: `source`,
 `sonyPort`, `address`, `format`,
