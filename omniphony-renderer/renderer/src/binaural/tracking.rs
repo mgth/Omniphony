@@ -44,35 +44,54 @@ impl HeadTrackingFormat {
         }
     }
 
-    /// Decode a raw orientation from the message's float arguments.
+    /// Decode a raw orientation from the message's float arguments. `None`
+    /// for a payload that is no orientation: too few values, one that is not
+    /// finite, or a quaternion with no direction (zero, or too large to
+    /// measure). Such a payload is not a sample of the sensor: it must not
+    /// be taken for the identity, which is one.
     pub fn parse(self, args: &[f32]) -> Option<HeadPose> {
         match self {
-            Self::Quat => {
-                let [x, y, z, w] = first4(args)?;
-                Some(HeadPose::from_quat(w, x, y, z))
-            }
-            Self::RotVec => {
-                let [x, y, z] = first3(args)?;
-                Some(rotvec_to_pose(x, y, z))
-            }
+            Self::Quat => quat_pose(first4(args)?),
+            Self::RotVec => rotvec_pose(first3(args)?),
             Self::Euler => {
-                let [yaw, pitch, roll] = first3(args)?;
+                let [yaw, pitch, roll] = finite(first3(args)?)?;
                 Some(HeadPose::from_euler_deg(yaw, pitch, roll))
             }
             Self::Auto => {
                 if args.len() >= 4 {
-                    let [x, y, z, w] = first4(args)?;
-                    Some(HeadPose::from_quat(w, x, y, z))
-                } else if args.len() >= 3 {
-                    let [x, y, z] = first3(args)?;
-                    Some(rotvec_to_pose(x, y, z))
+                    quat_pose(first4(args)?)
                 } else {
-                    None
+                    rotvec_pose(first3(args)?)
                 }
             }
         }
     }
 }
+
+/// The values, if every one is a finite number.
+fn finite<const N: usize>(values: [f32; N]) -> Option<[f32; N]> {
+    values.iter().all(|v| v.is_finite()).then_some(values)
+}
+
+/// An `[x, y, z, w]` quaternion as a pose, if it has a direction.
+fn quat_pose(values: [f32; 4]) -> Option<HeadPose> {
+    let [x, y, z, w] = finite(values)?;
+    let norm = (w * w + x * x + y * y + z * z).sqrt();
+    (norm.is_finite() && norm >= MIN_QUAT_NORM).then(|| HeadPose::from_quat(w, x, y, z))
+}
+
+/// A rotation vector as a pose. All zeros is a genuine one: no rotation.
+fn rotvec_pose(values: [f32; 3]) -> Option<HeadPose> {
+    let [x, y, z] = finite(values)?;
+    // Too large to measure has no direction either.
+    (x * x + y * y + z * z)
+        .is_finite()
+        .then(|| rotvec_to_pose(x, y, z))
+}
+
+/// Shortest quaternion taken for an orientation. Senders give unit ones;
+/// this only tells a rounded one from an empty payload.
+const MIN_QUAT_NORM: f32 = 1e-3;
 
 fn first3(a: &[f32]) -> Option<[f32; 3]> {
     match a {
@@ -121,6 +140,19 @@ pub const DEFAULT_SONY_PORT: u16 = 4243;
 
 impl HeadTrackingSource {
     pub const ALL: [&'static str; 3] = ["osc", "nx", "sony"];
+    pub const COUNT: usize = Self::ALL.len();
+    /// Every source, in the order of [`index`](Self::index).
+    pub const EACH: [Self; Self::COUNT] = [Self::Osc, Self::Nx, Self::Sony];
+
+    /// Where this source's per-sensor state is kept
+    /// ([`HeadTracking::frames`]).
+    pub fn index(self) -> usize {
+        match self {
+            Self::Osc => 0,
+            Self::Nx => 1,
+            Self::Sony => 2,
+        }
+    }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -230,6 +262,11 @@ pub struct HelperSpec {
     /// The Sony app's port; 0 for the other sources, so changing it does
     /// not restart a helper that does not use it.
     pub sony_port: u16,
+    /// Which selection of this helper it is
+    /// ([`HeadTracking::helper_selection`]): the same source and port chosen
+    /// again after another choice is another helper, whose status and poses
+    /// are not the ones of before.
+    pub selection: u64,
 }
 
 impl HelperSpec {
@@ -238,12 +275,15 @@ impl HelperSpec {
         tracking.source.uses_helper().then(|| Self {
             source: tracking.source,
             sony_port: Self::port_for(tracking),
+            selection: tracking.helper_selection,
         })
     }
 
     /// Whether `tracking` calls for this very spec (no allocation).
     pub fn matches(&self, tracking: &HeadTracking) -> bool {
-        self.source == tracking.source && self.sony_port == Self::port_for(tracking)
+        self.source == tracking.source
+            && self.sony_port == Self::port_for(tracking)
+            && self.selection == tracking.helper_selection
     }
 
     /// The port a helper for `tracking` is given: the Sony port for the
@@ -299,10 +339,18 @@ impl std::ops::Deref for HeadTrackerReport {
 pub struct HeadTracking {
     /// Where poses come from (see [`HeadTrackingSource`]).
     pub source: HeadTrackingSource,
-    /// The config names a source this build does not know (a newer build's),
-    /// read as the default, and no source was chosen since: a save keeps the
-    /// file's value. Choosing a source, the default included, ends that.
+    /// The config the params were seeded from names a source this build
+    /// does not know (a newer build's), read as the default, and no source
+    /// was chosen since. Choosing one, the default included, ends that, and
+    /// is then a change to save even where the live source reads the same.
     pub unknown_source_kept: bool,
+    /// A source was chosen since the params were seeded from the config:
+    /// another one than the live source, or any one over a stored source
+    /// this build does not know. Until then a save leaves alone such a
+    /// source in the file, also one written there while the engine runs;
+    /// a choice replaces it. Handed over to the next engine instance with
+    /// the unsaved state.
+    pub source_chosen: bool,
     /// UDP port of the Sony Head Tracker app (the `sony` source).
     pub sony_port: u16,
     /// OSC address carrying the orientation. `None`/empty → tracking disabled.
@@ -315,8 +363,13 @@ pub struct HeadTracking {
     pub smoothing: f32,
     /// Flip the applied rotation, for sensors whose motion comes out mirrored.
     pub invert: bool,
-    /// Orientation captured at the last recenter — defines "looking forward".
-    pub reference: HeadPose,
+    /// The recenter reference and the axis calibration of each source's
+    /// sensor ([`SensorFrame`]), by [`HeadTrackingSource::index`]. They
+    /// describe how one sensor sits on the head: the source in use reads
+    /// its own ([`reference`](Self::reference), [`axes`](Self::axes)), and
+    /// selecting another one neither applies them to that sensor nor loses
+    /// them.
+    pub frames: [SensorFrame; HeadTrackingSource::COUNT],
     /// Last raw orientation received from the stream in use (captured as the
     /// reference on recenter); `None` until it sends one
     /// ([`forget_samples`](Self::forget_samples)).
@@ -324,11 +377,6 @@ pub struct HeadTracking {
     /// Arrival time of the last packet, for the time-based smoothing step.
     /// `None` until the first packet.
     pub last_packet: Option<std::time::Instant>,
-    /// Sensor-to-head axis calibration: the rotation taking a vector's
-    /// coordinates in the sensor's frame to the head's (right, front, up).
-    /// Identity until calibrated — the sensor's axes are then assumed to be
-    /// the head's, which is only true for one way of strapping it on.
-    pub axes: HeadPose,
     /// Poses captured so far by an in-progress calibration.
     pub calibration: Calibration,
     /// Bumped by every published write of the live params that changes an
@@ -341,9 +389,38 @@ pub struct HeadTracking {
     /// engine's supervisor records the revision it applied, so a later edit
     /// that returns to an earlier value is still a change.
     pub helper_revision: u64,
+    /// Counts the changes of the helper the options call for: its source,
+    /// the port it reads, and whether one is wanted at all (a helper source
+    /// with the binaural output). Kept by the live cell like the revision.
+    /// A status or a pose is of one selection ([`HelperSpec::selection`]),
+    /// so what a helper reported is not shown again when the same choice
+    /// comes back after another.
+    pub helper_selection: u64,
     /// The oldest tracker-helper session whose poses are still taken
-    /// ([`end_helper_sessions`](Self::end_helper_sessions)).
+    /// ([`end_helper_sessions`](Self::end_helper_sessions)). Never lowered:
+    /// the live cell keeps the highest across a reload of the params.
     pub helper_session: u64,
+}
+
+/// How one sensor sits on the head, as captured from its own poses.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SensorFrame {
+    /// Orientation captured at the last recenter — defines "looking forward".
+    pub reference: HeadPose,
+    /// Sensor-to-head axis calibration: the rotation taking a vector's
+    /// coordinates in the sensor's frame to the head's (right, front, up).
+    /// Identity until calibrated — the sensor's axes are then assumed to be
+    /// the head's, which is only true for one way of strapping it on.
+    pub axes: HeadPose,
+}
+
+impl Default for SensorFrame {
+    fn default() -> Self {
+        Self {
+            reference: HeadPose::identity(),
+            axes: HeadPose::identity(),
+        }
+    }
 }
 
 /// The three poses of an axis calibration, captured in order: looking
@@ -399,17 +476,18 @@ impl Default for HeadTracking {
         Self {
             source: HeadTrackingSource::Osc,
             unknown_source_kept: false,
+            source_chosen: false,
             sony_port: DEFAULT_SONY_PORT,
             address: None,
             format: HeadTrackingFormat::Auto,
             smoothing: 0.2,
             invert: false,
-            reference: HeadPose::identity(),
+            frames: [SensorFrame::default(); HeadTrackingSource::COUNT],
             last_raw: None,
             last_packet: None,
-            axes: HeadPose::identity(),
             calibration: Calibration::default(),
             helper_revision: 0,
+            helper_selection: 0,
             helper_session: 0,
         }
     }
@@ -439,6 +517,21 @@ fn same_address(a: &Option<Arc<str>>, b: &Option<Arc<str>>) -> bool {
 const NO_SAMPLE: &str = "the head tracker has not sent a pose yet";
 
 impl HeadTracking {
+    /// The recenter reference of the sensor in use.
+    pub fn reference(&self) -> HeadPose {
+        self.frames[self.source.index()].reference
+    }
+
+    /// The axis calibration of the sensor in use.
+    pub fn axes(&self) -> HeadPose {
+        self.frames[self.source.index()].axes
+    }
+
+    /// What was captured from the sensor in use.
+    pub fn frame_mut(&mut self) -> &mut SensorFrame {
+        &mut self.frames[self.source.index()]
+    }
+
     /// Whether `addr` is the configured tracking address (non-empty match).
     pub fn matches(&self, addr: &str) -> bool {
         self.address
@@ -507,14 +600,15 @@ impl HeadTracking {
     /// instant of recenter (`raw == reference`) this is the identity.
     fn world_to_head(&self, raw: HeadPose) -> HeadPose {
         // The relative rotation since the recenter, in the sensor's frame…
+        let SensorFrame { reference, axes } = self.frames[self.source.index()];
         let rel = if self.invert {
-            self.reference.conjugate().mul(raw)
+            reference.conjugate().mul(raw)
         } else {
-            raw.conjugate().mul(self.reference)
+            raw.conjugate().mul(reference)
         };
         // …expressed in the head's frame through the axis calibration
         // (a similarity: identity axes leave it untouched).
-        self.axes.mul(rel).mul(self.axes.conjugate()).normalized()
+        axes.mul(rel).mul(axes.conjugate()).normalized()
     }
 
     /// Advance the axis calibration with the current raw orientation.
@@ -524,7 +618,7 @@ impl HeadTracking {
     /// captured poses do not describe a turn / a nod.
     pub fn calibrate(&mut self, step: CalibrationStep) -> Result<bool, String> {
         if step == CalibrationStep::Reset {
-            self.axes = HeadPose::identity();
+            self.frame_mut().axes = HeadPose::identity();
             self.calibration = Calibration::default();
             return Ok(false);
         }
@@ -533,7 +627,7 @@ impl HeadTracking {
             CalibrationStep::Reset => unreachable!("handled above"),
             CalibrationStep::Front => {
                 // Looking ahead is also the recenter.
-                self.reference = raw;
+                self.frame_mut().reference = raw;
                 self.calibration = Calibration {
                     front: Some(raw),
                     left: None,
@@ -585,7 +679,7 @@ impl HeadTracking {
                     up[2] * right[0] - up[0] * right[2],
                     up[0] * right[1] - up[1] * right[0],
                 ];
-                self.axes = HeadPose::from_rows(right, front_axis, up);
+                self.frame_mut().axes = HeadPose::from_rows(right, front_axis, up);
                 self.calibration = Calibration::default();
                 Ok(true)
             }
@@ -636,7 +730,7 @@ impl HeadTracking {
     /// `Err` with the reason, and nothing changed, when the stream in use has
     /// sent none yet.
     pub fn recenter(&mut self) -> Result<(), &'static str> {
-        self.reference = self.last_raw.ok_or(NO_SAMPLE)?;
+        self.frame_mut().reference = self.last_raw.ok_or(NO_SAMPLE)?;
         Ok(())
     }
 }
@@ -774,7 +868,7 @@ mod tests {
         );
         // Reset forgets it.
         assert_eq!(ht.calibrate(CalibrationStep::Reset), Ok(false));
-        assert_eq!(ht.axes, HeadPose::identity());
+        assert_eq!(ht.axes(), HeadPose::identity());
     }
 
     /// Steps out of order, or poses without movement, are refused with a
@@ -796,7 +890,7 @@ mod tests {
         assert_eq!(ht.calibrate(CalibrationStep::Front), Ok(false));
         // No movement between front and left: refused.
         assert!(ht.calibrate(CalibrationStep::Left).is_err());
-        assert_eq!(ht.axes, HeadPose::identity());
+        assert_eq!(ht.axes(), HeadPose::identity());
         assert_eq!(CalibrationStep::from_str("Up"), Some(CalibrationStep::Up));
         assert_eq!(CalibrationStep::from_str("sideways"), None);
     }
@@ -860,5 +954,162 @@ mod tests {
             da > 1e-3 && db > 1e-3,
             "expected strictly between endpoints"
         );
+    }
+
+    /// A payload that is no orientation is not a sample, in any format: it
+    /// must not arm a recenter or a calibration step as the identity would.
+    #[test]
+    fn a_payload_that_is_no_orientation_is_not_a_sample() {
+        use HeadTrackingFormat::{Auto, Euler, Quat, RotVec};
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        let refused: [(HeadTrackingFormat, &[f32]); 16] = [
+            (Quat, &[0.0, 0.0, 0.0, 0.0]),
+            (Auto, &[0.0, 0.0, 0.0, 0.0]),
+            (Quat, &[1e-6, 0.0, 0.0, 1e-6]),
+            (Quat, &[0.0, nan, 0.0, 1.0]),
+            (Quat, &[0.0, 0.0, 0.0, inf]),
+            (Quat, &[f32::MAX, f32::MAX, 0.0, 0.0]),
+            (Auto, &[0.0, 0.0, nan, 1.0]),
+            (Auto, &[nan, 0.0, 0.0]),
+            (RotVec, &[0.0, inf, 0.0]),
+            (RotVec, &[0.0, 0.0]),
+            (Euler, &[nan, 0.0, 0.0]),
+            (Euler, &[0.0, 0.0, -inf]),
+            (Euler, &[10.0, 0.0]),
+            (Quat, &[0.0, 0.0, 1.0]),
+            (RotVec, &[3e19, 3e19, 3e19]),
+            (Auto, &[f32::MAX, 0.0, 0.0]),
+        ];
+        for (format, args) in refused {
+            assert!(format.parse(args).is_none(), "{format:?} {args:?}");
+        }
+        // The genuine identity is an orientation, in every format, and so is
+        // a quaternion that is not quite a unit one.
+        let identity: [(HeadTrackingFormat, &[f32]); 5] = [
+            (Quat, &[0.0, 0.0, 0.0, 1.0]),
+            (Auto, &[0.0, 0.0, 0.0, 1.0]),
+            (Auto, &[0.0, 0.0, 0.0]),
+            (RotVec, &[0.0, 0.0, 0.0]),
+            (Euler, &[0.0, 0.0, 0.0]),
+        ];
+        for (format, args) in identity {
+            approx(format.parse(args).unwrap(), HeadPose::identity());
+        }
+        approx(
+            Quat.parse(&[0.0, 0.0, 0.0, 0.5]).unwrap(),
+            HeadPose::identity(),
+        );
+        // What was parsed is what a capture needs.
+        let mut ht = HeadTracking::default();
+        let raw = Quat.parse(&[0.0, 0.0, 0.0, 1.0]).unwrap();
+        ht.ingest(raw, HeadPose::identity(), std::time::Instant::now());
+        assert!(ht.recenter().is_ok());
+    }
+
+    /// A reference and a calibration describe how one sensor sits on the
+    /// head: each source keeps its own, and a capture goes to the sensor
+    /// that supplied the sample.
+    #[test]
+    fn each_source_keeps_the_frame_of_its_own_sensor() {
+        let now = std::time::Instant::now;
+        let turned = HeadPose::from_euler_deg(40.0, 0.0, 0.0);
+        let axes = HeadPose::from_euler_deg(0.0, 0.0, 90.0);
+        let mut ht = HeadTracking {
+            smoothing: 0.0,
+            ..Default::default()
+        };
+        ht.ingest(turned, HeadPose::identity(), now());
+        ht.recenter().unwrap();
+        ht.frame_mut().axes = axes;
+        let osc = SensorFrame {
+            reference: turned,
+            axes,
+        };
+        assert_eq!(ht.frames[HeadTrackingSource::Osc.index()], osc);
+
+        // Another sensor starts neutral: its poses are not read through the
+        // first one's frame.
+        for source in [HeadTrackingSource::Nx, HeadTrackingSource::Sony] {
+            ht.source = source;
+            ht.forget_samples();
+            assert_eq!(
+                (ht.reference(), ht.axes()),
+                (HeadPose::identity(), HeadPose::identity())
+            );
+            let pose = ht.ingest(turned, HeadPose::identity(), now());
+            approx(pose, ht.world_to_head(turned));
+            approx(
+                pose,
+                HeadTracking {
+                    source,
+                    ..Default::default()
+                }
+                .world_to_head(turned),
+            );
+        }
+
+        // Its captures are its own, a calibration reset included…
+        let other = HeadPose::from_euler_deg(-70.0, 0.0, 0.0);
+        ht.ingest(other, HeadPose::identity(), now());
+        ht.recenter().unwrap();
+        assert_eq!(ht.reference(), other);
+        assert_eq!(ht.frames[HeadTrackingSource::Osc.index()], osc);
+        assert_eq!(
+            ht.frames[HeadTrackingSource::Nx.index()],
+            SensorFrame::default()
+        );
+        ht.source = HeadTrackingSource::Osc;
+        ht.forget_samples();
+        ht.calibrate(CalibrationStep::Reset).unwrap();
+        assert_eq!(ht.axes(), HeadPose::identity());
+        assert_eq!(ht.reference(), turned, "a reset keeps the reference");
+        // …and each one comes back as it was left.
+        ht.source = HeadTrackingSource::Sony;
+        assert_eq!(ht.reference(), other);
+        for (i, source) in HeadTrackingSource::EACH.into_iter().enumerate() {
+            assert_eq!(source.index(), i);
+            assert_eq!(HeadTrackingSource::ALL[i], source.as_str());
+        }
+    }
+
+    /// A status is about one selection of a helper: the same source and
+    /// port chosen again is another one, which the old status is not shown
+    /// for.
+    #[test]
+    fn a_status_is_shown_for_the_selection_it_is_about_only() {
+        let mut tracking = HeadTracking {
+            source: HeadTrackingSource::Sony,
+            sony_port: 4251,
+            helper_selection: 7,
+            ..Default::default()
+        };
+        let report = HeadTrackerReport {
+            status: HeadTrackerStatus::engine(HelperState::Receiving, None),
+            about: HelperSpec::from_tracking(&tracking),
+        };
+        assert!(report.shown_for(&tracking, true).is_some());
+        assert!(report.shown_for(&tracking, false).is_none());
+        // Every way for the options to call for another helper.
+        let others: [&dyn Fn(&mut HeadTracking); 4] = [
+            &|t| t.helper_selection += 1,
+            &|t| t.sony_port = 4243,
+            &|t| t.source = HeadTrackingSource::Nx,
+            &|t| t.source = HeadTrackingSource::Osc,
+        ];
+        for (i, change) in others.iter().enumerate() {
+            let mut other = tracking.clone();
+            change(&mut other);
+            assert!(report.shown_for(&other, true).is_none(), "change {i}");
+        }
+        // What the helper does not read leaves it the same one.
+        tracking.smoothing = 0.5;
+        tracking.address = Some("/rot".into());
+        assert!(report.shown_for(&tracking, true).is_some());
+        // A status about no helper in particular is shown for any.
+        let general = HeadTrackerReport {
+            status: HeadTrackerStatus::engine(HelperState::Error, None),
+            about: None,
+        };
+        assert!(general.shown_for(&tracking, true).is_some());
     }
 }
