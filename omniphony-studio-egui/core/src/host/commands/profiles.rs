@@ -298,8 +298,15 @@ pub fn apply_for(
 
 fn apply_in_session(state: &SharedState, action: Action) {
     let snapshot = Snapshot::of(&state.read().app);
-    if let Action::Switch(name) = &action
+    // Every action that ends in a plain switch (a switch, a create under a
+    // name that exists) drops unsaved edits: only the one the user chose
+    // knowing that (`DiscardAndSwitch`) goes ahead while the renderer has
+    // them, or has not said.
+    let discard_chosen = matches!(action, Action::DiscardAndSwitch(_));
+    let resolved = resolve(action, &snapshot);
+    if let Some(Resolved::Switch(name)) = &resolved
         && snapshot.unsaved
+        && !discard_chosen
     {
         let mut live = state.inner.lock().unwrap();
         live.push_log(
@@ -312,7 +319,6 @@ fn apply_in_session(state: &SharedState, action: Action) {
         );
         return;
     }
-    let resolved = resolve(action, &snapshot);
     match resolved {
         Some(Resolved::Switch(name)) => profile_switch_in_session(state, name, false),
         Some(Resolved::SaveAndSwitch(name)) => profile_switch_in_session(state, name, true),
@@ -520,6 +526,18 @@ mod tests {
             }
             let clean = expected == SaveState::Clean;
             assert_eq!(Snapshot::read(&state).unsaved, !clean);
+            // Creating under a name that exists is a switch: the same rule.
+            apply(
+                &state,
+                Action::Submit {
+                    editor: NameEditor::Create,
+                    name: "B".into(),
+                },
+            );
+            assert_eq!(rx.try_iter().count(), usize::from(clean), "{expected:?}");
+            if clean {
+                state.inner.lock().unwrap().app.active_profile = Some("A".into());
+            }
             apply(&state, Action::Switch("B".into()));
             assert_eq!(rx.try_iter().count(), usize::from(clean), "{expected:?}");
             if !clean {

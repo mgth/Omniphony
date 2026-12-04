@@ -221,8 +221,11 @@ impl SessionToken {
         let request = *state.connection_request.lock().unwrap();
         let live = state.inner.lock().unwrap();
         Self {
+            // As for a field: not while the renderer's answer to a profile
+            // operation, or the values of the profile shown, are awaited.
             eligible: live.pending_connection_request.is_none()
-                && live.queued_connection_request.is_none(),
+                && live.queued_connection_request.is_none()
+                && !fields_wait(state, &live),
             request,
             epoch: state
                 .stats
@@ -265,6 +268,7 @@ impl SessionToken {
                 == self.epoch
             && live.layout_context_generation == self.context_generation
             && live.app.active_profile == self.profile
+            && !fields_wait(state, &live)
     }
 
     /// Keep validation and queuing a session-bound action in one connection
@@ -290,6 +294,9 @@ impl SessionToken {
                     != self.epoch
                 || live.layout_context_generation != self.context_generation
                 || live.app.active_profile != self.profile
+                // Completed while a profile operation's answer is awaited:
+                // the renderer may already run another profile.
+                || fields_wait(state, &live)
             {
                 return None;
             }
@@ -327,6 +334,7 @@ impl SessionToken {
                 != self.epoch
             || live.layout_context_generation != self.context_generation
             || live.app.active_profile != self.profile
+            || fields_wait(state, &live)
         {
             return Err("Layout import discarded: renderer session or profile changed".into());
         }
@@ -855,6 +863,26 @@ mod tests {
         let token = SessionToken::of_owner(&state, &drawn_under);
         state.inner.lock().unwrap().queued_connection_request = None;
         assert_eq!(token.with_current(&state, || 7), None);
+    }
+
+    /// A file choice made while a profile operation's answer is awaited is
+    /// refused, as a field's commit is, also when nothing bumped the context
+    /// generation; and none is started in that window.
+    #[test]
+    fn a_file_choice_waits_for_a_profile_operation_s_answer() {
+        let state = super::super::tests::state();
+        shown(&state, "A");
+        let token = SessionToken::new(&state);
+        assert!(token.is_current(&state));
+        state.inner.lock().unwrap().profile_settle.asked(
+            crate::osc::dispatch::ProfileOp::Switch("B".into()),
+            std::time::Instant::now(),
+        );
+        assert!(!token.is_current(&state));
+        assert_eq!(token.with_current(&state, || 7), None);
+        assert!(!SessionToken::new(&state).is_current(&state));
+        let drawn_under = DraftContext::of(&state);
+        assert!(!SessionToken::of_owner(&state, &drawn_under).is_current(&state));
     }
 
     /// From the validation to the end of the commit, neither a lookup's
