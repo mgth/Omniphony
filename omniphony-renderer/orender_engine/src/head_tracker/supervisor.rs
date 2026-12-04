@@ -44,6 +44,7 @@
 //! no linger: its helper is stopped at once, so the other process's helper
 //! can open the device or port.
 
+use super::STREAM_GAP;
 use super::protocol::{self, HelperLine};
 use renderer::binaural::{HeadTrackerStatus, HeadTrackingSource, HelperState};
 use renderer::live_params::RendererControl;
@@ -160,6 +161,11 @@ pub(super) struct State {
     generation: u64,
     /// The current helper's stdout reached EOF (it exited, or closed it).
     child_gone: bool,
+    /// The session the reader numbers the poses it commits with: moved by
+    /// [`start_session`], and when the active engine hands over to another
+    /// one ([`Supervisor::attach`]), so that the engine left behind refuses
+    /// every pose it might still be handed of the delivery before.
+    session: u64,
     /// Last published status, handed to an engine that becomes active.
     status: HeadTrackerStatus,
     /// The helper `status` is about, `None` for one the supervisor sets
@@ -221,12 +227,6 @@ impl Notifier {
     }
 }
 
-/// Poses this far apart are of two sessions whatever the helper says: the
-/// delay after which it reports its stream `stale` (2 s), and a margin for
-/// what its lines take to be read, so that this clock never cuts a stream
-/// the helper's own counts as one.
-const SESSION_GAP: Duration = Duration::from_millis(2250);
-
 /// A new session number, higher than every one before in this process (an
 /// engine may be attached to several supervisors in turn). A session is one
 /// helper process following one device: samples of two are never combined.
@@ -236,18 +236,20 @@ fn next_session() -> u64 {
 }
 
 /// Start a new session: every attached engine forgets the samples of those
-/// before, and refuses their poses. `None`, and nothing done, if the helper
+/// before, and refuses their poses; the reader numbers the poses it reads
+/// next with it ([`State::session`]). `None`, and nothing done, if the helper
 /// started as `generation` is no longer the current one: a session taken by
 /// its late reader would end the next helper's. Called with the state
 /// unlocked (the live params' lock is never taken under it).
 fn start_session(shared: &Shared, generation: u64) -> Option<u64> {
     let (session, controls) = {
-        let state = shared.lock();
+        let mut state = shared.lock();
         if state.generation != generation {
             return None;
         }
         let controls: Vec<_> = state.sinks.iter().map(|s| Arc::clone(&s.control)).collect();
-        (next_session(), controls)
+        state.session = next_session();
+        (state.session, controls)
     };
     for control in controls {
         super::end_helper_sessions(&control, session);
@@ -479,16 +481,23 @@ impl Supervisor {
         spec: Option<HelperSpec>,
         applied: Option<u64>,
     ) -> u64 {
-        let (id, start_thread) = {
+        let (id, start_thread, left_behind) = {
             let mut state = self.shared.lock();
             state.next_id += 1;
             let id = state.next_id;
-            // The previous active engine gets no more poses: say so there.
-            if let Some(previous) = state.sinks.last() {
-                previous
-                    .control
-                    .set_head_tracker_status(HeadTrackerStatus::default());
-            }
+            // The previous active engine gets no more poses: say so there,
+            // and end the delivery it had (below, once unlocked).
+            let left_behind = match state.sinks.last() {
+                Some(previous) => {
+                    previous
+                        .control
+                        .set_head_tracker_status(HeadTrackerStatus::default());
+                    let control = Arc::clone(&previous.control);
+                    state.session = next_session();
+                    Some((control, state.session))
+                }
+                None => None,
+            };
             show_inherited(&control, &state, spec.as_ref(), selection_of(&control));
             // An engine following its live params needs the thread to
             // notice their changes, helper or not.
@@ -497,8 +506,18 @@ impl Supervisor {
                 .sinks
                 .push(Sink::new(id, control, spec, publisher, applied));
             self.shared.wake();
-            (id, Self::claim_thread(&mut state, wanted))
+            (id, Self::claim_thread(&mut state, wanted), left_behind)
         };
+        // Invariant: an engine captures (recenter, calibration) only from a
+        // pose delivered to it while it is the active one. The engine left
+        // behind forgets the sample and the partial calibration it had, and
+        // refuses the poses of the delivery before, also one a reader
+        // picked it for before the handover and commits after it: when it
+        // is active again (the newer engine detached) the poses it takes
+        // are of the session started here, read after the handover.
+        if let Some((control, session)) = left_behind {
+            super::end_helper_sessions(&control, session);
+        }
         if start_thread {
             self.start_thread();
         }
@@ -1040,15 +1059,23 @@ fn read_line_bounded(
 /// engine. The supervisor's lock is never held across the live params' lock
 /// or the publisher (the OSC clients').
 ///
-/// `session` numbers the poses: a new one starts with each device the helper
-/// follows, or link to it ([`start_session`]).
+/// `session` numbers the poses until a new one starts: with each device the
+/// helper follows, or link to it, or at a handover between engines
+/// ([`State::session`]).
 fn read_stdout(
     shared: Arc<Shared>,
     generation: u64,
-    mut session: u64,
+    session: u64,
     spec: HelperSpec,
     stdout: impl Read,
 ) {
+    {
+        let mut state = shared.lock();
+        if state.generation != generation {
+            return;
+        }
+        state.session = session;
+    }
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::with_capacity(128);
     // The device named in this session, and when its last pose came (none
@@ -1059,19 +1086,24 @@ fn read_stdout(
         let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
-        match protocol::parse_line(text) {
+        let parsed = protocol::parse_line(text);
+        // A stream that resumes after the helper's own stale delay is
+        // another session, whether or not the helper said so, and whatever
+        // line resumes it. Decided before the line is: a status naming the
+        // device of the resumed stream gives that session its first name,
+        // and is not compared with the name of the stream before.
+        let now = Instant::now();
+        if !matches!(parsed, HelperLine::Other)
+            && posed.is_some_and(|last| now.saturating_duration_since(last) >= STREAM_GAP)
+        {
+            if start_session(&shared, generation).is_none() {
+                return;
+            }
+            device = None;
+            posed = None;
+        }
+        match parsed {
             HelperLine::Pose(raw) => {
-                // A stream that resumes after the helper's own stale delay
-                // is another session, whether or not the helper said so
-                // (ours does, before the pose).
-                let now = Instant::now();
-                if posed.is_some_and(|last| now.duration_since(last) >= SESSION_GAP) {
-                    match start_session(&shared, generation) {
-                        Some(next) => session = next,
-                        None => return,
-                    }
-                    device = None;
-                }
                 posed = Some(now);
                 let target = {
                     let mut state = shared.lock();
@@ -1079,6 +1111,7 @@ fn read_stdout(
                         return;
                     }
                     state.poses_read += 1;
+                    let session = state.session;
                     state
                         .sinks
                         .last()
@@ -1089,12 +1122,17 @@ fn read_stdout(
                             // attach cleared it: no clone in steady state.
                             let cleared = state.status_spec.as_ref() == Some(&spec)
                                 && sink.control.head_tracker_status.load().status != state.status;
-                            (Arc::clone(&sink.control), sink.publisher.clone(), cleared)
+                            (
+                                Arc::clone(&sink.control),
+                                sink.publisher.clone(),
+                                cleared,
+                                session,
+                            )
                         })
                 };
                 // No engine (lingering between two), or one that wants
                 // another helper or none: nothing to turn.
-                let Some((control, publisher, cleared)) = target else {
+                let Some((control, publisher, cleared, session)) = target else {
                     continue;
                 };
                 if super::ingest_helper_pose(&control, &spec, session, raw) {
@@ -1121,11 +1159,11 @@ fn read_stdout(
                     && device.is_some()
                     && status.device.is_some()
                     && status.device != device;
-                if (!receiving || other) && posed.take().is_some() {
-                    match start_session(&shared, generation) {
-                        Some(next) => session = next,
-                        None => return,
-                    }
+                if (!receiving || other)
+                    && posed.take().is_some()
+                    && start_session(&shared, generation).is_none()
+                {
+                    return;
                 }
                 if !receiving {
                     device = None;
@@ -1632,7 +1670,7 @@ mod tests {
         tx.send(POSE.to_vec()).unwrap();
         until("the first pose", || supervisor.helper_poses_read() == 1);
         capture_front(&control);
-        std::thread::sleep(SESSION_GAP / 2);
+        std::thread::sleep(STREAM_GAP / 2);
         tx.send(POSE.to_vec()).unwrap();
         until("the second pose", || supervisor.helper_poses_read() == 2);
         assert_eq!(
@@ -1640,7 +1678,7 @@ mod tests {
             1,
             "a short gap is the same stream"
         );
-        std::thread::sleep(SESSION_GAP + Duration::from_millis(20));
+        std::thread::sleep(STREAM_GAP + Duration::from_millis(20));
         tx.send(POSE.to_vec()).unwrap();
         until("the resumed pose", || supervisor.helper_poses_read() == 3);
         assert_eq!(
@@ -1656,6 +1694,92 @@ mod tests {
             control.head_tracker_status().device.as_deref() == Some("B")
         });
         assert_eq!(calibration_step(&control), 1);
+        drop(tx);
+        reader.join().unwrap();
+    }
+
+    /// The silence is read before the line that ends it: a status naming
+    /// the device of a stream resumed after the stale delay is the first
+    /// name of the new session, so another device named next is another
+    /// session, whose captures are not combined with this one's.
+    #[test]
+    fn a_name_given_after_a_silent_gap_is_the_first_of_the_new_session() {
+        let (supervisor, control, tx, reader) = fed_engine();
+        let device = || control.head_tracker_status().device.clone();
+        tx.send(receiving("\"A\"")).unwrap();
+        tx.send(POSE.to_vec()).unwrap();
+        until("the first pose", || supervisor.helper_poses_read() == 1);
+        std::thread::sleep(STREAM_GAP + Duration::from_millis(20));
+        // A announces itself before its resumed pose.
+        tx.send(receiving("\"A\"")).unwrap();
+        tx.send(POSE.to_vec()).unwrap();
+        until("the resumed pose", || supervisor.helper_poses_read() == 2);
+        capture_front(&control);
+        assert_eq!(calibration_step(&control), 1);
+        tx.send(receiving("\"B\"")).unwrap();
+        until("the name B", || device().as_deref() == Some("B"));
+        assert_eq!(
+            calibration_step(&control),
+            0,
+            "B is another device than the A this session was named after"
+        );
+        drop(tx);
+        reader.join().unwrap();
+    }
+
+    /// An engine captures only from a pose delivered to it while it is the
+    /// active one. A handover to another engine ends what the one left
+    /// behind had (its sample and its partial calibration), and a pose a
+    /// reader picked it for before the handover is refused after it; back
+    /// in front (the newer engine detached), it needs a pose of its own
+    /// again before a recenter or a calibration step.
+    #[test]
+    fn an_engine_left_behind_captures_only_from_poses_delivered_to_it_afterwards() {
+        let (supervisor, first, tx, reader) = fed_engine();
+        let sony = spec(HeadTrackingSource::Sony);
+        let front = renderer::binaural::CalibrationStep::Front;
+        let no_sample = |control: &RendererControl| {
+            let mut live = control.live.write();
+            let tracking = &mut live.binaural.tracking;
+            tracking.last_raw.is_none()
+                && tracking.recenter().is_err()
+                && tracking.calibrate(front).is_err()
+        };
+        tx.send(receiving("\"A\"")).unwrap();
+        tx.send(POSE.to_vec()).unwrap();
+        until("the first engine's pose", || {
+            supervisor.helper_poses_read() == 1
+        });
+        capture_front(&first);
+        assert_eq!(calibration_step(&first), 1);
+        let before = supervisor.shared.lock().session;
+
+        let (second, _, publisher) = engine(&sony);
+        let second_id = supervisor.attach(Arc::clone(&second), Some(publisher), Some(sony.clone()));
+        assert_eq!(calibration_step(&first), 0, "its partial calibration ends");
+        assert!(no_sample(&first), "its sample is forgotten");
+        // A pose picked for it before the handover, committed after.
+        let late = renderer::binaural::HeadPose::from_quat(0.0, 0.0, 0.38268343, 0.9238795);
+        assert!(!super::super::ingest_helper_pose(
+            &first, &sony, before, late
+        ));
+        assert!(
+            no_sample(&first),
+            "a pose of the delivery before is refused"
+        );
+
+        tx.send(POSE.to_vec()).unwrap();
+        until("the second engine's pose", || {
+            second.live.read().binaural.tracking.last_raw.is_some()
+        });
+        supervisor.detach(second_id);
+        assert!(no_sample(&first), "back in front, nothing of its own yet");
+        tx.send(POSE.to_vec()).unwrap();
+        until("a pose delivered to it", || {
+            supervisor.helper_poses_read() == 3
+        });
+        capture_front(&first);
+        assert_eq!(calibration_step(&first), 1);
         drop(tx);
         reader.join().unwrap();
     }

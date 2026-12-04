@@ -54,6 +54,17 @@ pub mod supervisor;
 use renderer::binaural::HeadPose;
 use renderer::live_params::{LiveParams, OutputMode, RendererControl};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Poses this far apart are two streams, from OSC or from a helper: the
+/// stream is said to (re)start (the live-state bundle goes out again, see
+/// [`ingest_osc_pose`]), and the helper's poses after such a silence are
+/// another session whatever it says. The helper reports its stream `stale`
+/// after 2 s; the margin covers what its lines take to be read, so that the
+/// engine's clock never cuts a stream the helper's own counts as one. One
+/// threshold, on a monotonic clock, kept per engine (the last packet its
+/// tracking took in): two engines, or OSC and a helper, never share it.
+pub(crate) const STREAM_GAP: Duration = Duration::from_millis(2250);
 
 pub use supervisor::{
     HelperSpec, Notifier, PosePublisher, Supervisor, SupervisorConfig, helper_args,
@@ -74,7 +85,7 @@ pub use supervisor::{
 /// state bundle rebroadcasting for as long as the tracker ran, and every
 /// idle client re-applied an unchanged snapshot.
 pub fn ingest_osc_pose(ctrl: &RendererControl, addr: &str, values: &[f32]) -> bool {
-    {
+    let resumed = {
         let mut live = ctrl.live.write();
         if !live.binaural.tracking.accepts_osc(addr) {
             return false;
@@ -82,9 +93,11 @@ pub fn ingest_osc_pose(ctrl: &RendererControl, addr: &str, values: &[f32]) -> bo
         let Some(raw) = live.binaural.tracking.format.parse(values) else {
             return false;
         };
-        ingest_into(&mut live, raw);
+        ingest_into(&mut live, raw)
+    };
+    if resumed {
+        ctrl.bump_live_state();
     }
-    note_packet(ctrl);
     true
 }
 
@@ -106,14 +119,16 @@ pub fn ingest_helper_pose(
     session: u64,
     raw: HeadPose,
 ) -> bool {
-    {
+    let resumed = {
         let mut live = ctrl.live.write();
         if !helper_wanted(&live, spec) || session < live.binaural.tracking.helper_session {
             return false;
         }
-        ingest_into(&mut live, raw);
+        ingest_into(&mut live, raw)
+    };
+    if resumed {
+        ctrl.bump_live_state();
     }
-    note_packet(ctrl);
     true
 }
 
@@ -142,27 +157,20 @@ pub fn helper_wanted(live: &LiveParams, spec: &HelperSpec) -> bool {
     live.binaural.output_mode == OutputMode::Binaural && spec.matches(&live.binaural.tracking)
 }
 
-fn ingest_into(live: &mut LiveParams, raw: HeadPose) {
+/// Take `raw` in; returns whether it (re)starts the stream: the first
+/// packet this engine's tracking takes in since its samples were last
+/// forgotten, or one after [`STREAM_GAP`] of silence. The caller bumps the
+/// live state then, once the write guard is dropped.
+fn ingest_into(live: &mut LiveParams, raw: HeadPose) -> bool {
+    let now = Instant::now();
+    let resumed = live
+        .binaural
+        .tracking
+        .last_packet
+        .is_none_or(|last| now.saturating_duration_since(last) >= STREAM_GAP);
     let current = live.binaural.head_pose;
-    live.binaural.head_pose =
-        live.binaural
-            .tracking
-            .ingest(raw, current, std::time::Instant::now());
-}
-
-/// After a pose: bump the live state when the stream (re)starts (see
-/// [`ingest_osc_pose`]). Called once the write guard is dropped.
-fn note_packet(ctrl: &RendererControl) {
-    static LAST_PACKET_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    const STREAM_RESUME_GAP_MS: u64 = 2_000;
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let last = LAST_PACKET_MS.swap(now_ms, std::sync::atomic::Ordering::Relaxed);
-    if last == 0 || now_ms.saturating_sub(last) >= STREAM_RESUME_GAP_MS {
-        ctrl.bump_live_state();
-    }
+    live.binaural.head_pose = live.binaural.tracking.ingest(raw, current, now);
+    resumed
 }
 
 /// How long the process-wide supervisor keeps a helper running after the
@@ -281,7 +289,57 @@ impl Drop for EngineLink {
 mod tests {
     use super::*;
     use renderer::binaural::{HeadTrackingSource, HelperState};
-    use std::time::Duration;
+
+    /// A stream (re)starts per engine, on a monotonic clock: the first pose
+    /// an engine takes in sends its live state out, also while another
+    /// engine is receiving, and so does a pose after [`STREAM_GAP`] of
+    /// silence on that engine; poses closer together do not, from OSC or
+    /// from a helper alike (one threshold for both).
+    #[test]
+    fn a_stream_restart_is_noticed_per_engine() {
+        let engine = || {
+            let control = renderer::test_support::fixture_control();
+            {
+                let mut live = control.live.write();
+                live.binaural.output_mode = OutputMode::Binaural;
+                live.binaural.tracking.source = HeadTrackingSource::Osc;
+                live.binaural.tracking.address = Some(Arc::from("/head"));
+            }
+            control
+        };
+        let (a, b) = (engine(), engine());
+        // A quaternion `[x, y, z, w]`, read as one by the default format.
+        let values = [0.0, 0.0, 0.0, 1.0];
+        let osc = |control: &RendererControl| {
+            let before = control.live_state_generation();
+            assert!(ingest_osc_pose(control, "/head", &values));
+            control.live_state_generation() != before
+        };
+        assert!(osc(&a), "the first pose starts a's stream");
+        assert!(!osc(&a), "the next one continues it");
+        assert!(osc(&b), "b's stream is its own, a's does not hide it");
+        assert!(!osc(&a));
+
+        // A silence of STREAM_GAP, on a's clock alone.
+        let silent = Instant::now().checked_sub(STREAM_GAP).unwrap();
+        a.live.write().binaural.tracking.last_packet = Some(silent);
+        assert!(osc(&a), "a pose after the silence restarts it");
+        assert!(!osc(&b));
+
+        // The helper source uses the same threshold.
+        let pose = HeadPose::identity();
+        a.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
+        a.live.write().binaural.tracking.last_packet = Some(Instant::now());
+        let nx = HelperSpec::from_tracking(&a.live.read().binaural.tracking).unwrap();
+        let helper = |control: &RendererControl| {
+            let before = control.live_state_generation();
+            assert!(ingest_helper_pose(control, &nx, u64::MAX, pose));
+            control.live_state_generation() != before
+        };
+        assert!(!helper(&a), "within the gap: the same stream");
+        a.live.write().binaural.tracking.last_packet = Some(silent);
+        assert!(helper(&a), "after it: another");
+    }
 
     /// The render thread's `sync` never waits on the supervisor: with its
     /// lock held elsewhere, a frame that turns a helper on, changes its port
