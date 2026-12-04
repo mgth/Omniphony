@@ -44,6 +44,7 @@ const NOT_FOUND_HINT: &str =
     "tracker not found — it is asleep or out of range; short-press its button to wake it";
 const DOZE_HINT: &str =
     "stream stopped — tracker dozing; move it or short-press its button to wake it";
+const SESSION_ENDED_HINT: &str = "connection to the tracker lost — reconnecting";
 
 /// How long a connection may stay pending before discovery resumes, for
 /// another tracker or on another adapter. No limit for a tracker asked for by
@@ -290,7 +291,20 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
                 }
             }
             Err(NxError::Interrupted) => {}
-            Err(e) => warn!("could not subscribe to notifications: {e} — reconnecting"),
+            Err(e) => {
+                warn!("could not subscribe to notifications: {e} — reconnecting");
+                out.set_state(
+                    State::Connecting,
+                    Some(format!("could not subscribe to notifications: {e}")),
+                );
+            }
+        }
+        // The session is over, whichever way it ended: say so now, not after
+        // the release and the pause below (seconds), during which a reader
+        // would still take the last pose for a live one. A reason already
+        // given (a refused start command) is kept.
+        if !shutdown.requested() && out.status().state != State::Connecting {
+            out.set_state(State::Connecting, Some(SESSION_ENDED_HINT.into()));
         }
         // Stream ended, link dropped, or shutdown: release the link so the
         // next connect starts clean (and nothing is left held on exit); of a
@@ -377,6 +391,12 @@ where
             .pending_due(Instant::now())
             .map_or(TICK, |due| due.max(Duration::from_millis(1)).min(TICK));
         match tokio::time::timeout(wait, stream.next()).await {
+            // A frame still queued when the link is known lost is not sent:
+            // the session is over.
+            Ok(Some(_)) if watch.lost() => {
+                info!("link dropped — reconnecting");
+                return last_frame.is_some();
+            }
             Ok(Some(frame)) => match decode::decode(&frame.bytes) {
                 Ok(o) => {
                     if idle_logged.take().is_some() {
@@ -401,13 +421,15 @@ where
             }
             Err(_) => {}
         }
-        out.tick(Instant::now());
         // Lost, even if another client has it up again since: the
-        // subscription went with the link.
+        // subscription went with the link. Before the tick: a pose the rate
+        // cap still holds is not sent once the link is known lost (the
+        // caller's end of session drops it).
         if watch.lost() {
             info!("link dropped — reconnecting");
             return last_frame.is_some();
         }
+        out.tick(Instant::now());
         if start.as_ref().is_some_and(|t| t.is_finished()) {
             let result = match start.take().expect("checked above").await {
                 Ok(r) => r.map_err(|e| e.to_string()),

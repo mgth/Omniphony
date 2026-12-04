@@ -66,6 +66,16 @@ impl Helper {
         self.started.elapsed()
     }
 
+    /// The lines written since `since`, in order.
+    fn lines_since(&self, since: Instant) -> Vec<String> {
+        let lines = self.lines.lock().unwrap();
+        lines
+            .iter()
+            .filter(|(at, _)| *at >= since)
+            .map(|(_, l)| l.clone())
+            .collect()
+    }
+
     fn statuses(&self) -> String {
         let lines = self.lines.lock().unwrap();
         lines
@@ -217,6 +227,29 @@ fn a_tracker_asked_for_by_address_is_retried_at_once() {
     let sim = Sim::new(&["hci0"]);
     let address = sim.device("hci0", 1, |d| d.refuse_notify = 1);
     Helper::start(&sim, &["--address", &address]).first_pose(&sim, 7 * SECOND);
+}
+
+/// However the address is written, it names the tracker; one that names no
+/// device is refused at once rather than searched for forever.
+#[test]
+fn a_tracker_asked_for_by_address_is_found_however_it_is_written() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    for written in ["aabbccddee01", "aa:bb:cc:dd:ee:01"] {
+        let helper = Helper::start(&sim, &["--nx-address", written]);
+        helper.first_pose(&sim, 5 * SECOND);
+        helper.stop();
+    }
+    let mut helper = Helper::start(&sim, &["--nx-address", "AA:BB:CC:DD:EE"]);
+    let exited = wait(5 * SECOND, || helper.child.try_wait().unwrap().is_some());
+    let statuses = helper.statuses();
+    exited.unwrap_or_else(|| panic!("still running\n{statuses}"));
+    assert!(!helper.child.wait().unwrap().success());
+    assert!(
+        statuses.contains("\"error\"") && statuses.contains("not a tracker address"),
+        "{statuses}"
+    );
+    assert_eq!(sim.calls("Connect hci0/01"), 2, "{}", sim.log());
 }
 
 // ── Whose link it is ────────────────────────────────────────────────────────
@@ -492,6 +525,45 @@ fn a_lost_link_comes_back() {
     let lost = Instant::now();
     wait(20 * SECOND, || helper.poses_since(lost + SECOND / 2) > 0)
         .unwrap_or_else(|| panic!("{}\n{}", sim.log(), helper.statuses()));
+}
+
+/// A link that drops ends the session at once: the reader is told before the
+/// release and the pause before the next attempt (seconds), so that nothing
+/// takes the last pose for a live one meanwhile; no pose follows until a new
+/// session is `receiving`.
+#[test]
+fn a_lost_link_ends_the_session_at_once() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    helper.assert_streams_for(SECOND / 2);
+    let before = Instant::now();
+    sim.edit("hci0", 1, |d| d.lose_link = true);
+    let ended = |l: &String| l.starts_with("S ") && !l.contains("\"receiving\"");
+    // Well under the 2 s retry pause the old end waited for.
+    wait(3 * SECOND / 2, || {
+        helper.lines_since(before).iter().any(ended)
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "still receiving 1.5 s after the link dropped\n{}\n{}",
+            sim.log(),
+            helper.statuses()
+        )
+    });
+    // Until the next session, whatever it is: no pose without `receiving`.
+    std::thread::sleep(SECOND);
+    let lines = helper.lines_since(before);
+    let end = lines.iter().position(ended).unwrap();
+    let mut receiving = false;
+    for line in &lines[end..] {
+        if line.starts_with("S ") {
+            receiving = line.contains("\"receiving\"");
+        } else if line.starts_with("P ") {
+            assert!(receiving, "a pose outside a session\n{}", lines.join("\n"));
+        }
+    }
 }
 
 #[test]

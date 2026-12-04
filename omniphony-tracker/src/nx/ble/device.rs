@@ -31,11 +31,70 @@ pub fn device_address(p: &Peripheral) -> String {
     }
 }
 
+/// A device named by `--nx-address`, parsed once so that every way of writing
+/// it names the same tracker: the MAC address (`AA:BB:CC:DD:EE:FF`,
+/// `aabbccddeeff`), or on macOS the peripheral UUID (see [`device_address`]).
+/// Compared with the peripherals as an identifier, never as text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceAddress(
+    #[cfg(target_os = "macos")] uuid::Uuid,
+    #[cfg(not(target_os = "macos"))] btleplug::api::BDAddr,
+);
+
+/// What `--nx-address` takes on this platform, for the error that refuses it.
+#[cfg(target_os = "macos")]
+const ADDRESS_FORM: &str = "the peripheral UUID that `scan` shows";
+#[cfg(not(target_os = "macos"))]
+const ADDRESS_FORM: &str = "a MAC address such as AA:BB:CC:DD:EE:FF";
+
+impl std::str::FromStr for DeviceAddress {
+    type Err = NxError;
+
+    fn from_str(s: &str) -> Result<Self, NxError> {
+        let invalid = || NxError::InvalidAddress(s.to_owned(), ADDRESS_FORM);
+        s.trim().parse().map(Self).map_err(|_| invalid())
+    }
+}
+
+impl std::fmt::Display for DeviceAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl DeviceAddress {
+    /// Whether `p` is the device this names.
+    pub fn names(&self, p: &Peripheral) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            p.id() == PeripheralId::from(self.0)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            p.address() == self.0
+        }
+    }
+
+    /// The identifier of the device this names, where one can be made
+    /// without having heard the device (not under BlueZ, whose identifier is
+    /// an object path of the adapter's).
+    fn peripheral_id(&self) -> Option<PeripheralId> {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            Some(self.0.into())
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            None
+        }
+    }
+}
+
 /// How to locate the tracker.
 #[derive(Clone, Debug)]
 pub struct ConnectOptions {
-    /// Exact MAC address; takes precedence over `name_contains` when set.
-    pub address: Option<String>,
+    /// Exact device; takes precedence over `name_contains` when set.
+    pub address: Option<DeviceAddress>,
     /// Case-insensitive substring the advertised name must contain.
     pub name_contains: String,
     /// How long to look for the device before failing.
@@ -275,14 +334,16 @@ const RETRIEVE_TIMEOUT: Duration = Duration::from_secs(8);
 /// search goes on with what the discovery hears.
 async fn held_by_system(
     adapter: &Adapter,
-    address: Option<&str>,
+    address: Option<&DeviceAddress>,
     limit: Duration,
 ) -> Vec<Peripheral> {
     if !cfg!(any(windows, target_os = "macos")) {
         return Vec::new();
     }
     let options = RetrievePeripheralsOptions {
-        identifiers: address.and_then(peripheral_id).map(|id| vec![id]),
+        identifiers: address
+            .and_then(DeviceAddress::peripheral_id)
+            .map(|id| vec![id]),
         services: Some(vec![uuids::SERVICE]),
     };
     let limit = limit.min(RETRIEVE_TIMEOUT);
@@ -308,26 +369,6 @@ fn without<T, Id: PartialEq>(listed: Vec<T>, held: &[T], id: impl Fn(&T) -> Id) 
         .into_iter()
         .filter(|l| !held.contains(&id(l)))
         .collect()
-}
-
-/// The identifier of the device `address` names (as [`device_address`] shows
-/// it), where one can be made without having heard the device.
-fn peripheral_id(address: &str) -> Option<PeripheralId> {
-    #[cfg(windows)]
-    {
-        let address: btleplug::api::BDAddr = address.parse().ok()?;
-        Some(address.into())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let id: uuid::Uuid = address.parse().ok()?;
-        Some(id.into())
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = address;
-        None
-    }
 }
 
 /// Whether a tracker the system holds connected ([`held_by_system`]: it has
@@ -583,7 +624,7 @@ pub async fn scan_for_match(
         let deadline = started + window;
         // Beside the discovery, not before it: the system may take seconds
         // to answer, and a tracker that advertises is found meanwhile.
-        let retrieval = held_by_system(adapter, opts.address.as_deref(), window);
+        let retrieval = held_by_system(adapter, opts.address.as_ref(), window);
         tokio::pin!(retrieval);
         let mut held: Option<Vec<Peripheral>> = None;
         loop {
@@ -597,7 +638,7 @@ pub async fn scan_for_match(
             }
             if expired {
                 return Err(match &opts.address {
-                    Some(a) => NxError::NotFoundAddress(a.clone()),
+                    Some(a) => NxError::NotFoundAddress(a.to_string()),
                     None => NxError::NotFound(opts.name_contains.clone()),
                 });
             }
@@ -917,7 +958,7 @@ async fn find_matches(
     let wanted_name = opts.name_contains.to_lowercase();
     let listed = adapter.peripherals().await?;
     if let Some(addr) = &opts.address {
-        let named = |p: &&Peripheral| device_address(p).eq_ignore_ascii_case(addr);
+        let named = |p: &&Peripheral| addr.names(p);
         let found = listed.iter().chain(held).find(named);
         return Ok(found.map(|p| (p.clone(), true)).into_iter().collect());
     }
@@ -1006,9 +1047,54 @@ mod tests {
 
     #[test]
     fn an_address_names_an_identifier_only_where_one_can_be_made() {
-        let made = peripheral_id("AA:BB:CC:DD:EE:01").is_some();
-        assert_eq!(made, cfg!(windows));
-        assert_eq!(peripheral_id("not an address"), None);
+        #[cfg(not(target_os = "macos"))]
+        let written = "AA:BB:CC:DD:EE:01";
+        #[cfg(target_os = "macos")]
+        let written = "6f1c2a3b-4d5e-4f60-8172-8394a5b6c7d8";
+        let address: DeviceAddress = written.parse().unwrap();
+        assert_eq!(
+            address.peripheral_id().is_some(),
+            cfg!(any(windows, target_os = "macos"))
+        );
+    }
+
+    /// Every way of writing one device names the same one; anything else is
+    /// refused rather than never found.
+    #[test]
+    fn an_address_is_one_device_however_it_is_written() {
+        #[cfg(not(target_os = "macos"))]
+        let (canonical, others, foreign): (_, &[&str], _) = (
+            "AA:BB:CC:DD:EE:01",
+            &[
+                "aa:bb:cc:dd:ee:01",
+                "AABBCCDDEE01",
+                "aabbccddee01",
+                " AA:BB:CC:DD:EE:01 ",
+            ],
+            "6f1c2a3b-4d5e-4f60-8172-8394a5b6c7d8",
+        );
+        #[cfg(target_os = "macos")]
+        let (canonical, others, foreign): (_, &[&str], _) = (
+            "6f1c2a3b-4d5e-4f60-8172-8394a5b6c7d8",
+            &[
+                "6F1C2A3B-4D5E-4F60-8172-8394A5B6C7D8",
+                "6f1c2a3b4d5e4f6081728394a5b6c7d8",
+            ],
+            "AA:BB:CC:DD:EE:01",
+        );
+        let address: DeviceAddress = canonical.parse().unwrap();
+        for other in others {
+            assert_eq!(other.parse::<DeviceAddress>().unwrap(), address, "{other}");
+        }
+        for wrong in [foreign, "not an address", "", "AA:BB:CC:DD:EE"] {
+            assert!(
+                matches!(
+                    wrong.parse::<DeviceAddress>(),
+                    Err(NxError::InvalidAddress(..))
+                ),
+                "{wrong:?}"
+            );
+        }
     }
 
     #[test]

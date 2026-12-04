@@ -13,6 +13,9 @@ pub enum NxError {
     )]
     NotFound(String),
 
+    #[error("{0:?} is not a tracker address: --nx-address takes {1}")]
+    InvalidAddress(String, &'static str),
+
     #[error("no device found at address {0} — check the MAC and that it is advertising")]
     NotFoundAddress(String),
 
