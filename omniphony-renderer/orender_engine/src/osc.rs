@@ -14,6 +14,7 @@ mod decode;
 mod dispatch;
 mod export;
 mod gaintable;
+mod guard;
 mod inbound;
 mod measurement;
 mod metadata_emit;
@@ -487,6 +488,44 @@ impl WarnLimiter {
     }
 }
 
+/// Apply one control message from `src` and tell it what became of it: the
+/// path of a lone control and of each control of a guarded bundle. While a
+/// measurement session owns the renderer (`measuring`), none is applied. A
+/// guard alone, outside a bundle, guards nothing and is refused.
+#[allow(clippy::too_many_arguments)]
+fn apply_control(
+    msg: &OscMessage,
+    src: &Peer,
+    ctrl: &Arc<RendererControl>,
+    measuring: bool,
+    host: Option<&Arc<dyn HostControlHandler>>,
+    realtime_seq: &mut RealtimeSeqState,
+    socket: &Arc<UdpSocket>,
+    clients: &Arc<OscClientRegistry>,
+    gaintable_cache: &Arc<GaintableCache>,
+    control_errors: &mut WarnLimiter,
+) {
+    let outcome = if measuring {
+        ControlOutcome::NotAllowed(
+            "a measurement session owns the renderer; end it before changing settings".into(),
+        )
+    } else if msg.addr == osc_contract::CONTROL_GUARD {
+        ControlOutcome::Invalid("a guard opens a bundle; sent alone it guards nothing".into())
+    } else {
+        handle_control_message(
+            msg,
+            src,
+            ctrl,
+            host,
+            realtime_seq,
+            socket,
+            clients,
+            gaintable_cache,
+        )
+    };
+    report_control_outcome(socket, src, &msg.addr, outcome, control_errors);
+}
+
 /// Tell the sender of a control message what became of it, when it was not
 /// applied ([`osc_contract::STATE_CONTROL_ERROR`]). Every refusal is answered:
 /// the reply goes to the one sender, the way the message came. The log is held
@@ -951,25 +990,62 @@ impl OscSender {
                                     if msg.addr.starts_with("/omniphony/control/") =>
                                 {
                                     if let Some(ref ctrl) = control {
-                                        let outcome = if measurement.as_ref().is_some_and(|service| service.active()) {
-                                            ControlOutcome::NotAllowed("a measurement session owns the renderer; end it before changing settings".into())
-                                        } else { handle_control_message(
+                                        let measuring = measurement.as_ref().is_some_and(|service| service.active());
+                                        apply_control(
                                             &msg,
                                             src,
                                             ctrl,
+                                            measuring,
                                             host_handler.as_ref(),
                                             &mut realtime_seq,
                                             &socket,
                                             &clients,
                                             &gaintable_cache,
-                                        ) };
-                                        report_control_outcome(
-                                            &socket,
-                                            src,
-                                            &msg.addr,
-                                            outcome,
                                             &mut control_errors,
                                         );
+                                    }
+                                }
+
+                                // A guarded bundle (osc_contract::CONTROL_GUARD):
+                                // its controls, all of them in order, only
+                                // while the engine instance and the profile
+                                // generation they were validated for are
+                                // current. Checked here, in the thread that
+                                // also carries out profile operations.
+                                Ok((_, OscPacket::Bundle(bundle))) if guard::opens(&bundle) => {
+                                    if let Some(ref ctrl) = control {
+                                        match guard::check(&bundle, instance_epoch, ctrl.profile_generation()) {
+                                            Ok(controls) => {
+                                                let measuring = measurement.as_ref().is_some_and(|service| service.active());
+                                                for msg in controls {
+                                                    apply_control(
+                                                        msg,
+                                                        src,
+                                                        ctrl,
+                                                        measuring,
+                                                        host_handler.as_ref(),
+                                                        &mut realtime_seq,
+                                                        &socket,
+                                                        &clients,
+                                                        &gaintable_cache,
+                                                        &mut control_errors,
+                                                    );
+                                                }
+                                            }
+                                            Err(refusal) => {
+                                                control_errors.report(format_args!(
+                                                    "OSC: guarded bundle from {src}: {}",
+                                                    refusal.message
+                                                ));
+                                                send_control_error(
+                                                    &socket,
+                                                    src,
+                                                    osc_contract::CONTROL_GUARD,
+                                                    refusal.code,
+                                                    &refusal.message,
+                                                );
+                                            }
+                                        }
                                     }
                                 }
 

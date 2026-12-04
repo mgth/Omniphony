@@ -215,6 +215,11 @@ pub(crate) fn handle_control_message(
             RuntimeCommand::ReloadConfig => {
                 log::info!("OSC reload_config requested");
                 if sys::shutdown::is_restartable() {
+                    // The restart from config discards the live state. Move
+                    // the profile generation now, so that a guarded bundle
+                    // arriving before the restart is refused as stale rather
+                    // than applied and then lost.
+                    control.set_profiles_info(control.profiles_info());
                     sys::shutdown::request_restart_from_config();
                 } else {
                     super::profiles::reload_config_in_place(
@@ -1586,6 +1591,126 @@ mod notify_tests {
             !messages.iter().any(|m| m.addr == osc_contract::LOG),
             "and nothing else"
         );
+
+        drop(sender);
+    }
+
+    /// Through the real listener: a guarded bundle is applied whole, in
+    /// order, while the engine instance and profile generation it names are
+    /// current; once either moved (another profile operation, another
+    /// instance) none of it is, and its sender alone is told why. A
+    /// malformed one is refused whole, and a guard alone guards nothing.
+    #[test]
+    fn a_guarded_bundle_is_applied_whole_or_not_at_all() {
+        use crate::osc::test_support::{SERIAL, listening_sender};
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let control = fixture_control();
+        let (sender, port) = listening_sender(&control);
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let send = |packet: rosc::OscPacket| {
+            let bytes = rosc::encoder::encode(&packet).unwrap();
+            client.send_to(&bytes, ("127.0.0.1", port)).unwrap();
+        };
+        let message = |addr: &str, args: Vec<OscType>| {
+            rosc::OscPacket::Message(OscMessage {
+                addr: addr.to_string(),
+                args,
+            })
+        };
+        let guarded = |epoch: i32, generation: i32, content: Vec<rosc::OscPacket>| {
+            let mut all = vec![message(
+                osc_contract::CONTROL_GUARD,
+                vec![OscType::Int(epoch), OscType::Int(generation)],
+            )];
+            all.extend(content);
+            rosc::OscPacket::Bundle(rosc::OscBundle {
+                timetag: rosc::OscTime {
+                    seconds: 0,
+                    fractional: 1,
+                },
+                content: all,
+            })
+        };
+        let rear = |value: f32| {
+            message(
+                osc_contract::CONTROL_ROOM_RATIO_REAR,
+                vec![OscType::Float(value)],
+            )
+        };
+        let applied = || control.live.read().room_ratio_rear;
+        // Everything sent before it has been dispatched once its ack is in.
+        let barrier = |token: i32| {
+            send(message(osc_contract::SYNC, vec![OscType::Int(token)]));
+            awaited(&client, osc_contract::SYNC_ACK).expect("the sync is acked");
+        };
+        let refused = |code: &str| {
+            let reply = awaited(&client, osc_contract::STATE_CONTROL_ERROR)
+                .expect("a refused bundle is answered");
+            assert_eq!(
+                reply.args.first(),
+                Some(&OscType::String(osc_contract::CONTROL_GUARD.into()))
+            );
+            assert_eq!(reply.args.get(1), Some(&OscType::String(code.to_string())));
+            assert_conforms(&reply);
+        };
+
+        let local_port = i32::from(client.local_addr().unwrap().port());
+        send(message(
+            osc_contract::REGISTER,
+            vec![OscType::Int(local_port)],
+        ));
+        send(message(
+            osc_contract::HEARTBEAT,
+            vec![OscType::Int(local_port)],
+        ));
+        let ack = awaited(&client, osc_contract::HEARTBEAT_ACK).expect("the heartbeat is acked");
+        let OscType::Int(epoch) = ack.args[0] else {
+            panic!("an epoch: {:?}", ack.args);
+        };
+        let generation = control.profile_generation() as i32;
+        // Published with the profiles, which is where a client reads it.
+        let profiles: serde_json::Value =
+            serde_json::from_str(&runtime_control::snapshot::profiles_state_json(&control))
+                .unwrap();
+        assert_eq!(profiles["generation"], serde_json::json!(generation as u32));
+
+        // Current: every control, in order.
+        send(guarded(epoch, generation, vec![rear(2.5), rear(3.0)]));
+        barrier(1);
+        assert_eq!(applied(), 3.0);
+
+        // A profile operation carried out since (by anyone), or another
+        // instance: none of it.
+        control.set_profiles_info(control.profiles_info());
+        assert_ne!(control.profile_generation() as i32, generation);
+        send(guarded(epoch, generation, vec![rear(4.0), rear(5.0)]));
+        refused(osc_contract::CONTROL_ERROR_STALE_DESTINATION);
+        let generation = control.profile_generation() as i32;
+        send(guarded(epoch.wrapping_add(1), generation, vec![rear(4.0)]));
+        refused(osc_contract::CONTROL_ERROR_STALE_DESTINATION);
+        barrier(2);
+        assert_eq!(applied(), 3.0);
+
+        // Malformed: refused whole, the valid control in it included.
+        send(guarded(
+            epoch,
+            generation,
+            vec![rear(6.0), message(osc_contract::REGISTER, vec![])],
+        ));
+        refused(osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS);
+        // A guard alone guards nothing.
+        send(message(
+            osc_contract::CONTROL_GUARD,
+            vec![OscType::Int(epoch), OscType::Int(generation)],
+        ));
+        refused(osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS);
+        barrier(3);
+        assert_eq!(applied(), 3.0);
+
+        // Validated again against the current generation: applied.
+        send(guarded(epoch, generation, vec![rear(7.0)]));
+        barrier(4);
+        assert_eq!(applied(), 7.0);
 
         drop(sender);
     }

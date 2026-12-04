@@ -1181,6 +1181,8 @@ impl Config {
         crate::live_params::ProfilesInfo {
             active: self.active_profile_name().to_string(),
             names: self.profile_names(),
+            // `RendererControl::set_profiles_info` sets it.
+            generation: 0,
         }
     }
 

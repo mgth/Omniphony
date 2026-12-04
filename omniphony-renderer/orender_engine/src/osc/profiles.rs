@@ -311,6 +311,11 @@ pub(crate) fn adopt_handoff_live_state(
     // the Save refusal keys on follows the state, as at boot.
     let status = renderer::config::live_load_status(&path, &config, restored);
     apply_switched_profile(&config, control, socket, clients, gaintable_cache);
+    // The departing host may have switched, created or renamed profiles:
+    // what this instance publishes, and the generation a guarded bundle was
+    // validated for, both move with the adoption.
+    control.set_profiles_info(config.profiles_info());
+    broadcast_profiles_state(control, socket, clients);
     control.set_config_status(Some(status.as_str().into()));
     if restored {
         // Sidecar state only ever lived in that file, so it is unsaved by
@@ -667,6 +672,44 @@ mod tests {
             collect(packet, &mut out);
         }
         out
+    }
+
+    /// The profile generation `/control/guard` checks moves with every
+    /// profile operation carried out, and with a reload; one refused or
+    /// changing nothing (a switch to the active profile) leaves it.
+    #[test]
+    fn every_profile_operation_carried_out_moves_the_profile_generation() {
+        let (path, control) = two_profiles_with_an_unsaved_edit("generation");
+        let mut generation = control.profile_generation();
+        let mut moved = |control: &Arc<RendererControl>, expected: bool, what: &str| {
+            let now = control.profile_generation();
+            assert_eq!(now != generation, expected, "{what}");
+            generation = now;
+        };
+        for (addr, args, carried_out) in [
+            (osc_contract::CONTROL_PROFILE_SWITCH, &["a"][..], false),
+            (
+                osc_contract::CONTROL_PROFILE_SWITCH,
+                &["missing"][..],
+                false,
+            ),
+            (osc_contract::CONTROL_PROFILE_CREATE, &["c"][..], true),
+            (osc_contract::CONTROL_PROFILE_SWITCH, &["b"][..], true),
+            (osc_contract::CONTROL_PROFILE_RENAME, &["c", "d"][..], true),
+            (osc_contract::CONTROL_PROFILE_DELETE, &["d"][..], true),
+            (osc_contract::CONTROL_PROFILE_DELETE, &["d"][..], false),
+        ] {
+            run(&control, addr, args);
+            moved(&control, carried_out, &format!("{addr} {args:?}"));
+        }
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        let cache = Arc::new(GaintableCache::new());
+        reload_config_in_place(&control, None, &socket, &clients, &cache);
+        moved(&control, true, "reload");
+        adopt_handoff_live_state(&control, &socket, &clients, &cache);
+        moved(&control, true, "standby resume");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Every profile operation ends in a write, so on a file that fails to

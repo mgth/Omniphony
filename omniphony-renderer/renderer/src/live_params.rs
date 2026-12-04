@@ -2142,11 +2142,13 @@ pub struct RendererControl {
     pub(crate) grid: crate::evaluation_grid::GridRequests,
 }
 
-/// Client-visible view of the named config profiles (active + names).
+/// Client-visible view of the named config profiles (active + names), and
+/// its generation: moved by every [`RendererControl::set_profiles_info`].
 #[derive(Debug, Clone)]
 pub struct ProfilesInfo {
     pub active: String,
     pub names: Vec<String>,
+    pub generation: u32,
 }
 
 impl Default for ProfilesInfo {
@@ -2154,6 +2156,7 @@ impl Default for ProfilesInfo {
         Self {
             active: crate::config::DEFAULT_PROFILE.to_string(),
             names: vec![crate::config::DEFAULT_PROFILE.to_string()],
+            generation: 0,
         }
     }
 }
@@ -2239,9 +2242,19 @@ impl RendererControl {
         })
     }
 
-    /// Set the client-visible profiles view (boot seed and OSC profile ops).
+    /// Set the client-visible profiles view (boot seed, OSC profile ops,
+    /// config reload). Each call moves its `generation` past the one before,
+    /// whatever `info` carries: what a client validated against the profiles
+    /// before it is not taken for what follows (`osc_contract::CONTROL_GUARD`).
     pub fn set_profiles_info(&self, info: ProfilesInfo) {
-        *self.profiles_info.lock() = info;
+        let mut current = self.profiles_info.lock();
+        let generation = current.generation.wrapping_add(1);
+        *current = ProfilesInfo { generation, ..info };
+    }
+
+    /// The profiles view's generation alone, without cloning the names.
+    pub fn profile_generation(&self) -> u32 {
+        self.profiles_info.lock().generation
     }
 
     /// Drop every host-set plugin parameter. The live profile switch calls

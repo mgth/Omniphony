@@ -753,6 +753,8 @@ pub fn profiles_state_json(control: &RendererControl) -> String {
     json!({
         "active": info.active,
         "names": info.names,
+        // What `/control/guard` checks (contract revision 12).
+        "generation": info.generation,
     })
     .to_string()
 }
