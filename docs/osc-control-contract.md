@@ -351,14 +351,26 @@ See `omniphony-renderer/BINAURAL.md`.
 > `off`.
 > No `starting`, `missing` or other helper state is published, so a client
 > must not wait for one. The helper behaviour described below (a change of
-> source or port (re)starting it, the states it reports) is the contract the
-> series implements.
+> source or port (re)starting it, the states it reports, where the engine
+> looks for the executable) is the contract the series implements.
 
 The recenter reference and the axis calibration belong to the sensor they
 were captured from: each source keeps its own, and selecting another source
-starts from that source's (neutral until captured). In `config.yaml` the OSC
-source's are `head_tracking.reference_quat` / `axes_quat`, the helper
-sources' are under `head_tracking.sensors.<source>`.
+starts from that source's (neutral until captured). Another OSC address set
+is another sensor too: the OSC source's reference and calibration go back to
+neutral. In `config.yaml` the OSC source's are `head_tracking.reference_quat`
+/ `axes_quat`, the helper sources' are under `head_tracking.sensors.<source>`;
+a recenter or a calibration writes the keys of the sensor it captured from
+and no other.
+
+A change of where poses come from (the source, the OSC address or format,
+the Sony port) retires the pose the stream of before left: the head goes
+back to the front until the new stream sends one. A pose set by hand
+(`/control/head/orientation`, `/control/head/quat`) is not a stream's and
+stays. A message on the feed address that carries no orientation (a
+quaternion with no direction, a rotation vector longer than one, a value
+that is not a number, too few values) is ignored: it neither turns the head
+nor counts as the pose a recenter needs.
 
 | Address | Args | Meaning |
 |---|---|---|
@@ -419,7 +431,7 @@ values are dropped.
 | `/control/binaural/diffuse_field_eq` | int bool | Diffuse-field equalisation of the HRIR set. Registry option `binaural_diffuse_field_eq`. |
 | `/control/binaural/air_absorption` | int bool | Distance-dependent air absorption. Registry option `binaural_air_absorption`. |
 | `/control/binaural/sphere_coordinates` | int bool | Read room coordinates on the listener's sphere rather than in the room cube (direct path only). Registry option `binaural_sphere_coordinates`. |
-| `/control/binaural/brir/head_tracking` | int bool, or `auto` | Which measured head orientations of a room response stay resident: all (`1`), front only (`0`), or `auto` (all when head tracking is in use: an OSC address set, or a tracker-helper source selected). Registry option `brir_head_tracking` (`auto` \| `on` \| `off`; group `brir`). |
+| `/control/binaural/brir/head_tracking` | int bool, or `auto` | Which measured head orientations of a room response stay resident: all (`1`), front only (`0`), or `auto` (all when poses are expected: an OSC address set with the `osc` source, or a tracker helper that has sent a pose; selecting `nx` or `sony` loads nothing more by itself, and on this revision, where no helper runs, such a source keeps the front only). Registry option `brir_head_tracking` (`auto` \| `on` \| `off`; group `brir`). |
 | `/control/binaural/brir/max_length` | f `[0,10]` s | Truncate the room response (`0` = whole). Registry option `brir_max_length_s` (group `brir`). |
 | `/control/binaural/brir/tail_floor` | f `[20,120]` dB | Cut the tail this far below the response's energy. Registry option `brir_tail_floor_db` (group `brir`). |
 | `/control/binaural/hrir_update_lattice` | s | `exact` \| `fine` \| `balanced` \| `coarse` — how far an object must turn before its HRIR is rebuilt. Registry option alias (see [Live options](#live-options)). |
@@ -918,12 +930,15 @@ its registry option `head_tracking_helper_path` and the `/state/renderer` key
 `binaural.tracking.helperPath`. The helper is an executable the engine
 starts: a path in the machine-wide configuration, or written over the
 control port, would let one account choose what another account's player
-runs. The engine now finds `omniphony-tracker` only where it is installed
+runs. The engine is to find `omniphony-tracker` only where it is installed
 (next to the executable, next to the engine library, the per-user engine
-directory, then `PATH`); a developer points it at another build with the
+directory, then `PATH`), a developer pointing it at another build with the
 environment variable `ORENDER_TRACKER_HELPER` (the helper's full path),
 which only the user who launches the engine controls, and which `orender`
-running as a Windows service ignores. An engine answers the old address
+running as a Windows service ignores. That lookup is not in this revision of
+the engine, which starts no helper and reads neither the directories nor
+the variable ([Head tracking](#head-tracking-binaural)); the addresses and
+keys are as described. An engine answers the old address
 like any address it does not know (`unknown_address`); a `helper_path` key
 left in `config.yaml` is kept as written and not read.
 

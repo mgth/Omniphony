@@ -37,10 +37,25 @@ pub fn save_live_config(
     refuse_live_state_from_defaults(control, &path)?;
     let mut config = renderer::config::Config::load_for_update(&path)?;
     write_inline_filters(control, &path)?;
+    // The tracking-source choices made so far are the ones this Save writes.
+    let source_choices = {
+        let live = control.live.read();
+        let tracking = &live.binaural.tracking;
+        tracking.source_chosen.then_some(tracking.source_choices)
+    };
     store_live_into_config(control, host, &mut config);
     // A deliberate save supersedes any pending live-handoff overlay.
     commit_config(&path, &config)?;
     control.mark_clean();
+    // The file holds that choice now: it is spent. What the file is given
+    // later (a newer build's source) is kept by the next Save, unless a
+    // source was chosen meanwhile, which stays pending.
+    if let Some(choices) = source_choices {
+        let mut live = control.live.write();
+        if live.binaural.tracking.source_choices == choices {
+            live.binaural.tracking.source_chosen = false;
+        }
+    }
     Ok(SaveLiveConfigResult {
         path,
         restart_required: false,
@@ -230,14 +245,6 @@ pub fn save_live_config_to_path(
 ) -> Result<()> {
     let mut config = renderer::config::Config::load_or_default(base_path);
     store_live_into_config(control, host, &mut config);
-    // A tracking source chosen and not saved yet stays one for the next
-    // instance: its Save replaces a stored source this build does not know,
-    // as this instance's would have.
-    if control.live.read().binaural.tracking.source_chosen
-        && let Some(render) = config.render.as_mut()
-    {
-        head_tracking_config(render).source_chosen = Some(true);
-    }
     // The next instance reads `config_status` from the file, which the user
     // may have fixed meanwhile: tell it this state is still the fallback.
     config.live_from_parse_error =
@@ -392,16 +399,19 @@ impl PersistOp {
     /// an engine rebuild (mpv track change) and a restart.
     pub const HEAD_CENTER: Self = Self {
         what: "head recenter",
-        // Every sensor's, each under its own name: the one recentered is
-        // the source that was live at the capture, which may no longer be
-        // (a change of source right after), and the file may name yet
-        // another (a choice not saved).
+        // Of the sensor that supplied the capture, under its own name, and
+        // of no other: the source selected may have changed since, the file
+        // may name yet another (a choice not saved), and what the file holds
+        // for the other sensors is not this write's to touch.
         store: PersistStore::Live(|render, live| {
+            let tracking = &live.binaural.tracking;
+            let source = tracking.captured;
             let ht = head_tracking_config(render);
-            for source in renderer::binaural::HeadTrackingSource::EACH {
-                let frame = live.binaural.tracking.frames[source.index()];
-                *ht.frame_quats_mut(source.as_str()).0 = non_identity_quat(frame.reference);
+            if !holds_the_sensor(ht, tracking) {
+                return;
             }
+            *ht.frame_quats_mut(source.as_str()).0 =
+                non_identity_quat(tracking.frames[source.index()].reference);
             ht.prune_sensors();
         }),
     };
@@ -410,11 +420,14 @@ impl PersistOp {
     pub const HEAD_AXES: Self = Self {
         what: "head axes",
         store: PersistStore::Live(|render, live| {
+            let tracking = &live.binaural.tracking;
+            let source = tracking.captured;
             let ht = head_tracking_config(render);
-            for source in renderer::binaural::HeadTrackingSource::EACH {
-                let frame = live.binaural.tracking.frames[source.index()];
-                *ht.frame_quats_mut(source.as_str()).1 = non_identity_quat(frame.axes);
+            if !holds_the_sensor(ht, tracking) {
+                return;
             }
+            *ht.frame_quats_mut(source.as_str()).1 =
+                non_identity_quat(tracking.frames[source.index()].axes);
             ht.prune_sensors();
         }),
     };
@@ -434,6 +447,22 @@ impl PersistOp {
             render.diag_rate = Some(round6(control.diag_rate_hz()));
         }),
     };
+}
+
+/// Whether the captures `config` keeps for the sensor last captured from
+/// are that sensor's: always for a helper source's, and for the OSC source
+/// when the config names the address in use. With another OSC address set
+/// and not saved yet, the config's captures are another sensor's: the new
+/// one's wait for the Save, which writes them with their address.
+fn holds_the_sensor(
+    config: &renderer::config::HeadTrackingConfig,
+    tracking: &renderer::binaural::HeadTracking,
+) -> bool {
+    tracking.captured != renderer::binaural::HeadTrackingSource::Osc
+        || !renderer::options::another_osc_sensor(
+            config.osc_address.as_deref(),
+            tracking.address.as_deref().unwrap_or(""),
+        )
 }
 
 fn head_tracking_config(render: &mut RenderConfig) -> &mut renderer::config::HeadTrackingConfig {
@@ -1036,21 +1065,21 @@ mod tests {
     }
 
     /// A recenter and a calibration are written at once to the sensor that
-    /// supplied the capture, the live source's, while the file may still name
-    /// another source (a choice not saved yet): the other sensors' captures
-    /// stay as they were, in the file and at the Save.
+    /// supplied the capture, and to that one only: the file may name another
+    /// source (a choice not saved yet), the source may have changed by the
+    /// time the write runs, and what the file holds for the other sensors,
+    /// edited there since startup included, is not this write's to touch.
     #[test]
     fn head_captures_are_written_to_the_sensor_that_supplied_them() {
-        use renderer::binaural::{HeadPose, HeadTrackingSource};
+        use renderer::binaural::{CalibrationStep, HeadPose, HeadTrackingSource};
         let path = temp_config_path("head-sensors");
         std::fs::write(
             &path,
-            "render:\n  binaural:\n    head_tracking:\n      osc_address: /rot\n      reference_quat: [0.5, 0.5, 0.5, 0.5]\n      sensors:\n        sony:\n          axes_quat: [0.0, 1.0, 0.0, 0.0]\n",
+            "render:\n  binaural:\n    head_tracking:\n      osc_address: /rot\n      reference_quat: [0.5, 0.5, 0.5, 0.5]\n      axes_quat: [0.5, -0.5, 0.5, 0.5]\n      sensors:\n        nx:\n          reference_quat: [0.0, 0.0, 1.0, 0.0]\n          axes_quat: [0.0, 1.0, 0.0, 0.0]\n        sony:\n          axes_quat: [0.0, 1.0, 0.0, 0.0]\n",
         )
         .unwrap();
-        let osc = [0.5, 0.5, 0.5, 0.5];
-        let sony = [0.0, 1.0, 0.0, 0.0];
-        let nx = [0.0, 0.0, 1.0, 0.0];
+        let osc = ([0.5, 0.5, 0.5, 0.5], [0.5, -0.5, 0.5, 0.5]);
+        let on_disk = ([0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0]);
         let load = || {
             renderer::config::Config::load_or_default(&path)
                 .render
@@ -1059,42 +1088,93 @@ mod tests {
                 .expect("head_tracking present")
         };
 
+        // The live params know nothing of what the file holds for the
+        // helper sources' sensors (written there after startup).
         let control = crate::test_support::fixture_control();
         control.set_config_path(path.clone());
-        {
-            // As seeded from the file, then Nx chosen and not saved.
+        let turned = HeadPose::from_euler_deg(40.0, 0.0, 0.0);
+        let capture = |f: &dyn Fn(&mut renderer::binaural::HeadTracking)| {
             let mut live = control.live.write();
             let tracking = &mut live.binaural.tracking;
-            tracking.frames[HeadTrackingSource::Osc.index()].reference =
-                HeadPose::from_quat_array(osc);
-            tracking.frames[HeadTrackingSource::Sony.index()].axes =
-                HeadPose::from_quat_array(sony);
-            tracking.source = HeadTrackingSource::Nx;
-            tracking.frame_mut().reference = HeadPose::from_quat_array(nx);
-            tracking.frame_mut().axes = HeadPose::from_quat_array(sony);
-        }
+            tracking.ingest(turned, HeadPose::identity(), std::time::Instant::now());
+            f(tracking);
+        };
+        let frame = |source: HeadTrackingSource| {
+            let frame = control.live.read().binaural.tracking.frames[source.index()];
+            (
+                non_identity_quat(frame.reference),
+                non_identity_quat(frame.axes),
+            )
+        };
+
+        // An OSC recenter, then a calibration reset: the OSC keys only.
+        capture(&|t| t.recenter().unwrap());
+        persist_ops(&control, &[PersistOp::HEAD_CENTER]);
+        let ht = load();
+        assert_eq!(
+            ht.frame_quats("osc"),
+            (frame(HeadTrackingSource::Osc).0, Some(osc.1))
+        );
+        assert_ne!(ht.frame_quats("osc").0, Some(osc.0));
+        assert_eq!(ht.frame_quats("nx"), (Some(on_disk.0), Some(on_disk.1)));
+        capture(&|t| drop(t.calibrate(CalibrationStep::Reset)));
+        persist_ops(&control, &[PersistOp::HEAD_AXES]);
+        let ht = load();
+        assert_eq!(ht.frame_quats("osc").1, None);
+        assert_eq!(ht.frame_quats("nx"), (Some(on_disk.0), Some(on_disk.1)));
+        assert_eq!(ht.frame_quats("sony"), (None, Some(on_disk.1)));
+
+        // Nx chosen, not saved: its capture goes under its own name, also
+        // when the source changed before the write ran.
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
+        capture(&|t| t.recenter().unwrap());
+        let nx = frame(HeadTrackingSource::Nx);
+        assert!(nx.0.is_some());
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Sony;
+        let before = load();
         persist_ops(&control, &[PersistOp::HEAD_CENTER]);
         let ht = load();
         assert_eq!(ht.source, None, "the choice waits for the Save");
-        assert_eq!(ht.frame_quats("nx"), (Some(nx), None));
-        assert_eq!(ht.frame_quats("osc"), (Some(osc), None));
-        assert_eq!(ht.frame_quats("sony"), (None, Some(sony)));
-        persist_ops(&control, &[PersistOp::HEAD_AXES]);
-        let ht = load();
-        assert_eq!(ht.frame_quats("nx"), (Some(nx), Some(sony)));
-        assert_eq!(ht.frame_quats("osc"), (Some(osc), None));
+        assert_eq!(ht.frame_quats("nx"), (nx.0, Some(on_disk.1)));
+        assert_eq!(ht.frame_quats("osc"), before.frame_quats("osc"));
+        assert_eq!(ht.frame_quats("sony"), (None, Some(on_disk.1)));
 
-        // Back to identity: the keys go, and the emptied sensor with them.
-        control.live.write().binaural.tracking.frames[HeadTrackingSource::Nx.index()] =
-            Default::default();
+        // Another OSC address set, not saved: the file's OSC captures are
+        // the sensor of before's, and a capture from the new one waits for
+        // the Save, which writes it with its address.
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.source = HeadTrackingSource::Osc;
+            live.binaural.tracking.address = Some("/elsewhere".into());
+        }
+        capture(&|t| t.recenter().unwrap());
+        capture(&|t| drop(t.calibrate(CalibrationStep::Reset)));
+        let before = load();
+        persist_ops(&control, &[PersistOp::HEAD_CENTER, PersistOp::HEAD_AXES]);
+        let ht = load();
+        assert_eq!(ht.osc_address.as_deref(), Some("/rot"));
+        assert_eq!(ht.frame_quats("osc"), before.frame_quats("osc"));
+        assert_eq!(ht.frame_quats("nx"), before.frame_quats("nx"));
+        // Back on the file's address (with spaces around it): its own again.
+        control.live.write().binaural.tracking.address = Some(" /rot ".into());
+        capture(&|t| t.recenter().unwrap());
+        persist_ops(&control, &[PersistOp::HEAD_CENTER]);
+        assert_eq!(
+            load().frame_quats("osc").0,
+            frame(HeadTrackingSource::Osc).0
+        );
+
+        // Back to identity: the key goes, and an emptied sensor with it.
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
+        control.live.write().binaural.tracking.frame_mut().reference = HeadPose::identity();
+        capture(&|t| drop(t.calibrate(CalibrationStep::Reset)));
         persist_ops(&control, &[PersistOp::HEAD_CENTER, PersistOp::HEAD_AXES]);
         let ht = load();
         assert!(!ht.sensors.contains_key("nx"));
-        assert_eq!(ht.frame_quats("sony"), (None, Some(sony)));
+        assert_eq!(ht.frame_quats("sony"), (None, Some(on_disk.1)));
 
-        // The Save writes every sensor's, under its own name.
-        control.live.write().binaural.tracking.frame_mut().reference =
-            HeadPose::from_quat_array(nx);
+        // The Save writes the live state: every sensor's, under its name.
+        capture(&|t| t.recenter().unwrap());
         let mut config = renderer::config::Config::load_or_default(&path);
         store_live_into_config(&control, None, &mut config);
         let ht = config
@@ -1103,19 +1183,21 @@ mod tests {
             .and_then(|b| b.head_tracking)
             .unwrap();
         assert_eq!(ht.source.as_deref(), Some("nx"));
-        assert_eq!(ht.frame_quats("nx"), (Some(nx), None));
-        assert_eq!(ht.frame_quats("osc"), (Some(osc), None));
-        assert_eq!(ht.frame_quats("sony"), (None, Some(sony)));
+        assert_eq!(ht.frame_quats("nx"), frame(HeadTrackingSource::Nx));
+        assert_eq!(ht.frame_quats("osc"), frame(HeadTrackingSource::Osc));
+        assert_eq!(ht.frame_quats("sony"), (None, None));
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// A source chosen over a stored one this build does not know, and not
-    /// saved before the engine is rebuilt (a track change), is still a
-    /// choice for the next instance: its Save replaces the stored value.
-    /// Without a choice the value goes through the handoff untouched.
+    /// The tracking source in use goes to the next engine instance with the
+    /// unsaved state, whatever the file's `source` says, and so does a
+    /// choice not saved yet: an unknown stored value neither takes the
+    /// place of the live source nor survives a choice, and without a choice
+    /// it goes through untouched.
     #[test]
-    fn a_source_choice_survives_the_handoff_to_the_next_instance() {
+    fn the_live_source_and_its_choice_survive_the_handoff() {
+        use renderer::binaural::HeadTrackingSource;
         use renderer::config::{Config, live_sidecar_path};
         use renderer::options::{OptionEnv, RawOptionValue, find, seed_live_from_config};
         let source_of = |config: &Config| {
@@ -1127,21 +1209,28 @@ mod tests {
                 .and_then(|h| h.source.clone())
         };
         let spec = find("head_tracking_source").unwrap();
-        for (chosen, saved) in [
-            (None, Some("future_tracker")),
-            (Some("osc"), None),
-            (Some("nx"), Some("nx")),
-        ] {
-            let path =
-                temp_config_path(&format!("head-source-handoff-{}", chosen.unwrap_or("none")));
-            std::fs::write(
-                &path,
-                "render:\n  binaural:\n    head_tracking:\n      source: future_tracker\n",
-            )
-            .unwrap();
+        let port = find("head_tracking_sony_port").unwrap();
+        // (the file at startup, the choice, the live source after the
+        // handoff, what the successor's Save leaves in the file)
+        let cases: [(&str, Option<&str>, &str, Option<&str>); 6] = [
+            ("future_tracker", None, "osc", Some("future_tracker")),
+            ("future_tracker", Some("osc"), "osc", None),
+            ("future_tracker", Some("nx"), "nx", Some("nx")),
+            ("sony", None, "sony", Some("future_tracker")),
+            ("sony", Some("nx"), "nx", Some("nx")),
+            ("sony", Some("osc"), "osc", None),
+        ];
+        for (i, (startup, chosen, live_source, saved)) in cases.into_iter().enumerate() {
+            let path = temp_config_path(&format!("head-source-handoff-{i}"));
+            let yaml = |source: &str| {
+                format!("render:\n  binaural:\n    head_tracking:\n      source: {source}\n")
+            };
+            std::fs::write(&path, yaml(startup)).unwrap();
             let sidecar = live_sidecar_path(&path);
 
-            // The instance that takes the choice, then hands over.
+            // The instance that starts on the file, which is then given a
+            // source this build does not know; an unrelated option is
+            // edited, a source chosen or not, and the state handed over.
             let before = crate::test_support::fixture_control();
             let env = OptionEnv::of(&before);
             let base = Config::load_or_default(&path);
@@ -1150,12 +1239,19 @@ mod tests {
                 base.render.as_ref().unwrap(),
                 &env,
             );
+            std::fs::write(&path, yaml("future_tracker")).unwrap();
+            (port.set)(
+                &mut before.live.write(),
+                &RawOptionValue::Number(5000.0),
+                &env,
+            )
+            .unwrap();
             if let Some(chosen) = chosen {
                 (spec.set)(&mut before.live.write(), &RawOptionValue::Str(chosen), &env).unwrap();
             }
             save_live_config_to_path(&before, None, &path, &sidecar).unwrap();
 
-            // The next one seeds from what was handed over, and saves.
+            // The next one runs on what was handed over…
             let after = crate::test_support::fixture_control();
             let env = OptionEnv::of(&after);
             let handed = Config::load_or_default(&sidecar);
@@ -1164,12 +1260,189 @@ mod tests {
                 handed.render.as_ref().unwrap(),
                 &env,
             );
-            let mut config = Config::load_or_default(&path);
-            store_live_into_config(&after, None, &mut config);
-            assert_eq!(source_of(&config).as_deref(), saved, "{chosen:?}");
-            // The mark is the handoff's only: a Save never writes it.
-            let text = serde_yaml_ng::to_string(&config).unwrap();
-            assert!(!text.contains("source_chosen"), "{text}");
+            {
+                let live = after.live.read();
+                assert_eq!(
+                    live.binaural.tracking.source,
+                    HeadTrackingSource::parse(live_source).unwrap(),
+                    "case {i}"
+                );
+                assert_eq!(live.binaural.tracking.sony_port, 5000, "case {i}");
+            }
+            // …and its Save writes the choice, or keeps the unknown value.
+            after.set_config_path(path.clone());
+            save_live_config(&after, None).unwrap();
+            assert_eq!(
+                source_of(&Config::load_or_default(&path)).as_deref(),
+                saved,
+                "case {i}"
+            );
+            // The mark is the handoff's only: the permanent file has none.
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("live_source"), "case {i}: {text}");
+
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// The permanent file never holds the handoff's mark, by whatever way a
+    /// config that carries one is saved there (the command line's
+    /// `--save-config` saves the config it was handed), in the render block
+    /// and in the profiles.
+    #[test]
+    fn the_handoff_mark_stays_out_of_the_permanent_file() {
+        use renderer::config::{Config, LiveSourceMark, live_sidecar_path};
+        let path = temp_config_path("head-source-mark");
+        let mark = || {
+            Some(LiveSourceMark {
+                source: "nx".to_owned(),
+                chosen: true,
+            })
+        };
+        let mut config = Config::default();
+        let render = config.render.get_or_insert_with(Default::default);
+        head_tracking_config(render).live_source = mark();
+        head_tracking_config(render).osc_address = Some("/rot".to_owned());
+        let mut profile = RenderConfig::default();
+        head_tracking_config(&mut profile).live_source = mark();
+        config.profiles.insert("other".to_owned(), profile);
+
+        config.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("live_source"), "{text}");
+        assert!(text.contains("osc_address: /rot"), "{text}");
+        commit_config(&path, &config).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("live_source"), "{text}");
+        // The handoff keeps it.
+        let sidecar = live_sidecar_path(&path);
+        config.save_without_backup(&sidecar).unwrap();
+        let handed = Config::load_or_default(&sidecar);
+        let marked = |render: Option<&RenderConfig>| {
+            render
+                .and_then(|r| r.binaural.as_ref())
+                .and_then(|b| b.head_tracking.as_ref())
+                .is_some_and(|h| h.live_source.is_some())
+        };
+        assert!(marked(handed.render.as_ref()));
+        // Of the live state only: a profile entry tells none, in any file.
+        assert!(!marked(handed.profiles.get("other")));
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A Save writes the tracking source chosen, and the choice is spent:
+    /// a source this build does not know written to the file after it is
+    /// kept by the next Save, the live source being a helper's or not. A
+    /// source chosen since is written in its turn.
+    #[test]
+    fn a_saved_source_choice_is_spent() {
+        use renderer::options::{OptionEnv, RawOptionValue, find};
+        let path = temp_config_path("head-source-choice");
+        let yaml = |source: &str| {
+            format!("render:\n  binaural:\n    head_tracking:\n      source: {source}\n")
+        };
+        std::fs::write(&path, yaml("future_tracker")).unwrap();
+        let stored = || {
+            renderer::config::Config::load_or_default(&path)
+                .render
+                .and_then(|r| r.binaural)
+                .and_then(|b| b.head_tracking)
+                .and_then(|h| h.source)
+        };
+        let control = crate::test_support::fixture_control();
+        control.set_config_path(path.clone());
+        let source = find("head_tracking_source").unwrap();
+        let port = find("head_tracking_sony_port").unwrap();
+        let set = |spec: &renderer::options::OptionSpec, raw: RawOptionValue| {
+            let env = OptionEnv::of(&control);
+            (spec.set)(&mut control.live.write(), &raw, &env).unwrap();
+        };
+        for (chosen, saved) in [("nx", Some("nx")), ("osc", None), ("sony", Some("sony"))] {
+            set(source, RawOptionValue::Str(chosen));
+            save_live_config(&control, None).unwrap();
+            assert_eq!(stored().as_deref(), saved, "{chosen}");
+            assert!(!control.live.read().binaural.tracking.source_chosen);
+
+            // Written to the file after that Save; only a port is edited.
+            std::fs::write(&path, yaml("future_tracker")).unwrap();
+            set(port, RawOptionValue::Number(5000.0));
+            save_live_config(&control, None).unwrap();
+            assert_eq!(stored().as_deref(), Some("future_tracker"), "{chosen}");
+            set(port, RawOptionValue::Number(4243.0));
+        }
+        // A choice made after the Save read the options is not spent by it.
+        set(source, RawOptionValue::Str("nx"));
+        let choices = control.live.read().binaural.tracking.source_choices;
+        set(source, RawOptionValue::Str("osc"));
+        assert_ne!(
+            control.live.read().binaural.tracking.source_choices,
+            choices
+        );
+        save_live_config(&control, None).unwrap();
+        assert_eq!(stored(), None);
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A source given on the command line is a choice like a client's: the
+    /// config it is folded into carries it to the control that starts on
+    /// it, whose Save then writes it over a stored source this build does
+    /// not know. The live source given again is none.
+    #[test]
+    fn a_source_from_the_command_line_is_a_choice_the_save_writes() {
+        use renderer::config::Config;
+        use renderer::options::{
+            OptionEnv, RawOptionValue, seed_live_from_config, store_client_values,
+        };
+        for (i, (on_disk, flag, saved)) in [
+            ("future_tracker", "nx", Some("nx")),
+            ("future_tracker", "sony", Some("sony")),
+            ("future_tracker", "osc", None),
+            ("sony", "nx", Some("nx")),
+            ("sony", "osc", None),
+            ("sony", "sony", Some("sony")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = temp_config_path(&format!("head-source-cli-{i}"));
+            std::fs::write(
+                &path,
+                format!("render:\n  binaural:\n    head_tracking:\n      source: {on_disk}\n"),
+            )
+            .unwrap();
+            // The command line: the file, with the flag folded in.
+            let mut effective = Config::load_or_default(&path);
+            let refused = store_client_values(
+                effective.render.as_mut().unwrap(),
+                &[("head_tracking_source", RawOptionValue::Str(flag))],
+                &OptionEnv::detached(),
+            );
+            assert!(refused.is_empty());
+
+            // The control that starts on it publishes the flag's source…
+            let control = crate::test_support::fixture_control();
+            let env = OptionEnv::of(&control);
+            seed_live_from_config(
+                &mut control.live.write(),
+                effective.render.as_ref().unwrap(),
+                &env,
+            );
+            assert_eq!(control.live.read().binaural.tracking.source.as_str(), flag);
+            // …and its Save records it.
+            control.set_config_path(path.clone());
+            save_live_config(&control, None).unwrap();
+            let stored = Config::load_or_default(&path)
+                .render
+                .and_then(|r| r.binaural)
+                .and_then(|b| b.head_tracking)
+                .and_then(|h| h.source);
+            assert_eq!(stored.as_deref(), saved, "{on_disk} with --{flag}");
+            // `--save-config` saves the effective config itself.
+            effective.save(&path).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("live_source"), "{text}");
 
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }

@@ -566,12 +566,12 @@ pub struct HeadTrackingConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub sony_port: Option<i64>,
-    /// Written only in the handoff of an unsaved state to the next engine
-    /// instance, never by a Save: a source was chosen and not saved yet
-    /// (`HeadTracking::source_chosen`), so the Save to come replaces a
-    /// stored source this build does not know.
+    /// The live source where `source` alone does not tell it: carried by a
+    /// config that hands the live state over (the sidecar of an unsaved
+    /// state, the effective config of a command line), never written to the
+    /// permanent file ([`Config::save`] drops it). See [`LiveSourceMark`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_chosen: Option<bool>,
+    pub live_source: Option<LiveSourceMark>,
     /// OSC address carrying the head orientation. Empty/None → tracking disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_address: Option<String>,
@@ -607,6 +607,18 @@ pub struct HeadTrackingConfig {
     /// See `Config::extra` — preserve unknown keys through round-trips.
     #[serde(flatten, default, skip_serializing_if = "Mapping::is_empty")]
     pub extra: Mapping,
+}
+
+/// What the tracking source option hands over besides the stored `source`
+/// ([`HeadTrackingConfig::live_source`]): the source in use, which is not
+/// the stored one while that holds a value this build does not know, and
+/// whether it was chosen and not saved yet, so that the Save to come
+/// replaces such a value.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
+pub struct LiveSourceMark {
+    pub source: String,
+    #[serde(default)]
+    pub chosen: bool,
 }
 
 /// One sensor's recenter reference and axis calibration
@@ -1284,7 +1296,26 @@ impl Config {
     /// legacy file is migrated into the implicit `"default"` profile on its
     /// first save by a profiles-aware binary.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        replace_file(path, self.to_yaml()?.as_bytes(), true, || Ok(()))
+        // The permanent file: what only hands a live state over stays out.
+        let mut durable = self.clone();
+        durable.drop_handover_marks();
+        replace_file(path, durable.to_yaml()?.as_bytes(), true, || Ok(()))
+    }
+
+    /// Remove what a config carries only to hand a live state over
+    /// ([`HeadTrackingConfig::live_source`]), in the render block and in
+    /// every profile.
+    pub fn drop_handover_marks(&mut self) {
+        let renders = self.render.iter_mut().chain(self.profiles.values_mut());
+        for render in renders {
+            if let Some(ht) = render
+                .binaural
+                .as_mut()
+                .and_then(|b| b.head_tracking.as_mut())
+            {
+                ht.live_source = None;
+            }
+        }
     }
 
     /// [`Config::save`] without the `.bak` and without syncing the directory:
@@ -1300,6 +1331,17 @@ impl Config {
     fn to_yaml(&self) -> anyhow::Result<String> {
         let mut out = self.clone();
         out.schema_version = Some(CONFIG_SCHEMA_VERSION);
+        // A handover mark tells the live state, which is the render block's:
+        // a profile entry has none to tell, in any file.
+        let marks = out.profiles.values_mut().filter_map(|profile| {
+            profile
+                .binaural
+                .as_mut()
+                .and_then(|b| b.head_tracking.as_mut())
+        });
+        for ht in marks {
+            ht.live_source = None;
+        }
         out.sync_active_profile();
         Ok(serde_yaml_ng::to_string(&out)?)
     }

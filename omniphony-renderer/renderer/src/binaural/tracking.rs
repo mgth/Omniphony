@@ -83,11 +83,16 @@ fn quat_pose(values: [f32; 4]) -> Option<HeadPose> {
 /// A rotation vector as a pose. All zeros is a genuine one: no rotation.
 fn rotvec_pose(values: [f32; 3]) -> Option<HeadPose> {
     let [x, y, z] = finite(values)?;
-    // Too large to measure has no direction either.
-    (x * x + y * y + z * z)
-        .is_finite()
-        .then(|| rotvec_to_pose(x, y, z))
+    // The vector part of a unit quaternion is no longer than one: a longer
+    // one (rounding aside) is some other reading, not a rotation, and one
+    // too large to measure is not a number at all.
+    let length_sq = x * x + y * y + z * z;
+    (length_sq <= MAX_ROTVEC_LENGTH_SQ).then(|| rotvec_to_pose(x, y, z))
 }
+
+/// Longest rotation vector taken for one, squared: one, and the rounding of
+/// a sender that transmits a half turn in single precision.
+const MAX_ROTVEC_LENGTH_SQ: f32 = 1.0 + 1e-3;
 
 /// Shortest quaternion taken for an orientation. Senders give unit ones;
 /// this only tells a rounded one from an empty payload.
@@ -118,9 +123,10 @@ fn rotvec_to_pose(x: f32, y: f32, z: f32) -> HeadPose {
 ///
 /// `Osc` is the original input: any program sending OSC to the configured
 /// address. The other sources are tracker hardware read by the separate
-/// `omniphony-tracker` helper executable, which the engine launches and
-/// supervises itself (the Bluetooth / vendor plumbing stays out of the
-/// engine's address space). While a helper source is selected, OSC poses on
+/// `omniphony-tracker` helper executable, which the engine is to launch and
+/// supervise itself (the Bluetooth / vendor plumbing stays out of the
+/// engine's address space; that part is not in this revision, where a
+/// helper source receives no pose). While a helper source is selected, OSC poses on
 /// the configured address are ignored, so two sources never fight; the
 /// address and format stay as the user set them for when `Osc` comes back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -349,6 +355,9 @@ pub struct HeadTracking {
     /// a choice replaces it. Handed over to the next engine instance with
     /// the unsaved state.
     pub source_chosen: bool,
+    /// Counts the choices ([`source_chosen`](Self::source_chosen)), so that
+    /// a Save takes back the one it wrote and no later one.
+    pub source_choices: u32,
     /// UDP port of the Sony Head Tracker app (the `sony` source).
     pub sony_port: u16,
     /// OSC address carrying the orientation. `None`/empty → tracking disabled.
@@ -368,10 +377,27 @@ pub struct HeadTracking {
     /// selecting another one neither applies them to that sensor nor loses
     /// them.
     pub frames: [SensorFrame; HeadTrackingSource::COUNT],
+    /// The source whose sensor supplied the last capture (a recenter, a
+    /// calibration step or reset): the one whose frame the immediate write
+    /// of that capture stores, whatever source is selected by the time the
+    /// write runs.
+    pub captured: HeadTrackingSource,
     /// Last raw orientation received from the stream in use (captured as the
     /// reference on recenter); `None` until it sends one
     /// ([`forget_samples`](Self::forget_samples)).
     pub last_raw: Option<HeadPose>,
+    /// The pose a stream last gave the renderer ([`ingest`](Self::ingest)'s
+    /// result), `None` once a change of stream retired it. Tells a head
+    /// pose that is a stream's from one set by hand, which a change of
+    /// stream leaves alone (`live_params::note_tracking_writes`). Kept when
+    /// a stream merely stops (a helper session ending): the pose it left is
+    /// still its own.
+    pub last_pose: Option<HeadPose>,
+    /// A pose arrived from the helper selected, under the selection in
+    /// force (`live_params::note_tracking_writes` clears it when another
+    /// helper is called for). Until then a helper source tracks nothing:
+    /// see [`tracks_listener`](Self::tracks_listener).
+    pub helper_fed: bool,
     /// Arrival time of the last packet, for the time-based smoothing step.
     /// `None` until the first packet.
     pub last_packet: Option<std::time::Instant>,
@@ -466,13 +492,17 @@ impl Default for HeadTracking {
             source: HeadTrackingSource::Osc,
             unknown_source_kept: false,
             source_chosen: false,
+            source_choices: 0,
             sony_port: DEFAULT_SONY_PORT,
             address: None,
             format: HeadTrackingFormat::Auto,
             smoothing: 0.2,
             invert: false,
             frames: [SensorFrame::default(); HeadTrackingSource::COUNT],
+            captured: HeadTrackingSource::Osc,
             last_raw: None,
+            last_pose: None,
+            helper_fed: false,
             last_packet: None,
             calibration: Calibration::default(),
             helper_revision: 0,
@@ -547,6 +577,30 @@ impl HeadTracking {
         }
     }
 
+    /// Whether poses are expected to turn the listener's head, which is
+    /// what the costly per-orientation data is kept for (the BRIR set): an
+    /// OSC address configured for the OSC source, or a helper source whose
+    /// helper has sent a pose. A helper source merely selected is not
+    /// enough: nothing may ever answer (no tracker, no helper).
+    pub fn tracks_listener(&self) -> bool {
+        match self.source {
+            HeadTrackingSource::Osc => self.in_use(),
+            _ => self.helper_fed,
+        }
+    }
+
+    /// Whether the poses `other` calls for come from the same sensor: the
+    /// same stream, however its poses are decoded. Another format reads the
+    /// same head another way; the pose in use is still that head's.
+    pub fn same_sensor(&self, other: &Self) -> bool {
+        self.source == other.source
+            && match self.source {
+                HeadTrackingSource::Osc => same_address(&self.address, &other.address),
+                HeadTrackingSource::Sony => self.sony_port == other.sony_port,
+                HeadTrackingSource::Nx => true,
+            }
+    }
+
     /// Whether the poses `other` calls for come from the same stream, read
     /// the same way: the source, and the options it reads its poses by.
     pub fn same_stream(&self, other: &Self) -> bool {
@@ -607,6 +661,7 @@ impl HeadTracking {
     /// captured poses do not describe a turn / a nod.
     pub fn calibrate(&mut self, step: CalibrationStep) -> Result<bool, String> {
         if step == CalibrationStep::Reset {
+            self.captured = self.source;
             self.frame_mut().axes = HeadPose::identity();
             self.calibration = Calibration::default();
             return Ok(false);
@@ -616,6 +671,7 @@ impl HeadTracking {
             CalibrationStep::Reset => unreachable!("handled above"),
             CalibrationStep::Front => {
                 // Looking ahead is also the recenter.
+                self.captured = self.source;
                 self.frame_mut().reference = raw;
                 self.calibration = Calibration {
                     front: Some(raw),
@@ -668,6 +724,7 @@ impl HeadTracking {
                     up[2] * right[0] - up[0] * right[2],
                     up[0] * right[1] - up[1] * right[0],
                 ];
+                self.captured = self.source;
                 self.frame_mut().axes = HeadPose::from_rows(right, front_axis, up);
                 self.calibration = Calibration::default();
                 Ok(true)
@@ -690,6 +747,7 @@ impl HeadTracking {
         now: std::time::Instant,
     ) -> HeadPose {
         self.last_raw = Some(raw);
+        self.helper_fed |= self.source.uses_helper();
         let target = self.world_to_head(raw);
         let dt = match self.last_packet.replace(now) {
             Some(prev) => now
@@ -699,7 +757,9 @@ impl HeadTracking {
             // First packet: behave as one reference interval.
             None => 1.0 / SMOOTHING_REFERENCE_HZ,
         };
-        current.nlerp(target, Self::step(self.smoothing, dt))
+        let pose = current.nlerp(target, Self::step(self.smoothing, dt));
+        self.last_pose = Some(pose);
+        pose
     }
 
     /// Fraction of the way to the target to move after `dt` seconds:
@@ -720,6 +780,7 @@ impl HeadTracking {
     /// sent none yet.
     pub fn recenter(&mut self) -> Result<(), &'static str> {
         self.frame_mut().reference = self.last_raw.ok_or(NO_SAMPLE)?;
+        self.captured = self.source;
         Ok(())
     }
 }
@@ -951,7 +1012,7 @@ mod tests {
     fn a_payload_that_is_no_orientation_is_not_a_sample() {
         use HeadTrackingFormat::{Auto, Euler, Quat, RotVec};
         let (nan, inf) = (f32::NAN, f32::INFINITY);
-        let refused: [(HeadTrackingFormat, &[f32]); 16] = [
+        let refused: [(HeadTrackingFormat, &[f32]); 20] = [
             (Quat, &[0.0, 0.0, 0.0, 0.0]),
             (Auto, &[0.0, 0.0, 0.0, 0.0]),
             (Quat, &[1e-6, 0.0, 0.0, 1e-6]),
@@ -968,6 +1029,10 @@ mod tests {
             (Quat, &[0.0, 0.0, 1.0]),
             (RotVec, &[3e19, 3e19, 3e19]),
             (Auto, &[f32::MAX, 0.0, 0.0]),
+            (RotVec, &[2.0, 0.0, 0.0]),
+            (Auto, &[2.0, 0.0, 0.0]),
+            (RotVec, &[0.6, 0.6, 0.6]),
+            (Auto, &[0.0, 1.01, 0.0]),
         ];
         for (format, args) in refused {
             assert!(format.parse(args).is_none(), "{format:?} {args:?}");
@@ -988,6 +1053,16 @@ mod tests {
             Quat.parse(&[0.0, 0.0, 0.0, 0.5]).unwrap(),
             HeadPose::identity(),
         );
+        // A half turn is the longest rotation vector, rounding included.
+        for half_turn in [[1.0, 0.0, 0.0], [0.0, 1.0002, 0.0], [0.6, 0.0, 0.8]] {
+            let [x, y, z] = half_turn;
+            for format in [RotVec, Auto] {
+                let pose = format.parse(&half_turn).unwrap();
+                assert!(pose.w.abs() < 0.02, "{half_turn:?}: {pose:?}");
+                let n = (x * x + y * y + z * z).sqrt();
+                approx(pose, HeadPose::from_quat(0.0, x / n, y / n, z / n));
+            }
+        }
         // What was parsed is what a capture needs.
         let mut ht = HeadTracking::default();
         let raw = Quat.parse(&[0.0, 0.0, 0.0, 1.0]).unwrap();

@@ -1189,6 +1189,64 @@ mod tests {
         }
     }
 
+    /// A config applied to the running engine brings each sensor's recenter
+    /// reference and calibration with its options: the OSC sensor's are
+    /// those of the address the config names, also when that address is
+    /// another one than the profile before had (whose captures do not carry
+    /// over), and a config without any starts neutral.
+    #[test]
+    fn a_profile_switch_brings_each_sensors_captures_with_its_address() {
+        use renderer::binaural::{HeadPose, HeadTrackingSource, SensorFrame};
+        let config = |yaml: &str| -> RenderConfig { serde_yaml_ng::from_str(yaml).unwrap() };
+        let first = config(
+            "binaural:\n  head_tracking:\n    osc_address: /first\n    reference_quat: [0.5, 0.5, 0.5, 0.5]\n    sensors:\n      nx:\n        axes_quat: [0.0, 1.0, 0.0, 0.0]\n",
+        );
+        let second = config(
+            "binaural:\n  head_tracking:\n    osc_address: /second\n    axes_quat: [0.0, 0.0, 1.0, 0.0]\n",
+        );
+        let bare = config("binaural:\n  head_tracking:\n    osc_address: /third\n");
+        let pose = HeadPose::from_quat_array;
+        let renderer = built_with(None);
+        let control = renderer.renderer_control();
+        let frame = |source: HeadTrackingSource| {
+            control.live.read().binaural.tracking.frames[source.index()]
+        };
+
+        apply_render_config_live(&control, &first).expect("first");
+        assert_eq!(
+            frame(HeadTrackingSource::Osc),
+            SensorFrame {
+                reference: pose([0.5, 0.5, 0.5, 0.5]),
+                axes: HeadPose::identity(),
+            }
+        );
+        assert_eq!(
+            frame(HeadTrackingSource::Nx).axes,
+            pose([0.0, 1.0, 0.0, 0.0])
+        );
+        apply_render_config_live(&control, &second).expect("second");
+        assert_eq!(
+            frame(HeadTrackingSource::Osc),
+            SensorFrame {
+                reference: HeadPose::identity(),
+                axes: pose([0.0, 0.0, 1.0, 0.0]),
+            }
+        );
+        assert_eq!(frame(HeadTrackingSource::Nx), SensorFrame::default());
+        apply_render_config_live(&control, &bare).expect("bare");
+        assert_eq!(frame(HeadTrackingSource::Osc), SensorFrame::default());
+        // And back: the first profile's own again.
+        apply_render_config_live(&control, &first).expect("first again");
+        assert_eq!(
+            frame(HeadTrackingSource::Osc).reference,
+            pose([0.5, 0.5, 0.5, 0.5])
+        );
+        assert_eq!(
+            control.live.read().binaural.tracking.address.as_deref(),
+            Some("/first")
+        );
+    }
+
     /// The demonstration backend is for contributors: a release build (no
     /// `example-backend` feature) must not offer it.
     #[test]
