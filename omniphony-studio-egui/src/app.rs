@@ -1044,14 +1044,6 @@ impl StudioSpike {
     fn discard_drafts_of_another_context(&mut self) {
         use crate::host::commands::layout_io::DraftContext;
         let host = &self.host;
-        // The session and profile may be the same while the values shown
-        // are no longer those the text was typed over (the values of a
-        // profile arrive after its announcement): the text ends, what was
-        // chosen for the profile itself does not.
-        let same_profile = self
-            .draft_scope
-            .context()
-            .is_some_and(|typed_in| typed_in.identity_is_current(host));
         if !self.draft_scope.left(
             |typed_in| typed_in.is_current(host),
             || DraftContext::of(host),
@@ -1072,16 +1064,14 @@ impl StudioSpike {
         // of before.
         self.audio_pipe_path.clear();
         self.audio_pipe_wanted = false;
-        if !same_profile {
-            // A name being typed and a confirmation left open are about the
-            // profiles of the session they were opened in.
-            self.profiles.discard_pending();
-        }
+        // A name being typed and a confirmation left open are not the
+        // frame's: they keep the owner they were opened under, which may be
+        // newer than the frame's (opened after another profile was
+        // announced mid-frame), and `profiles_row` ends them with it.
     }
 
-    /// Run `work` if the session and the profile are still the ones the
-    /// drafts belong to and no profile operation is unanswered, whatever
-    /// the values shown: for what is bound to the renderer and profile and
+    /// Run `work` if the session and the profile are still the ones `owner`
+    /// was taken under: for what is bound to the renderer and profile and
     /// not to a field's value. Returns whether it ran.
     pub(crate) fn commit_for_profile(
         &self,

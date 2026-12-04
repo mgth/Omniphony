@@ -213,8 +213,8 @@ impl StudioSpike {
         let held = self.speaker_at_edit_pin(index, speaker);
         let speaker = held.as_ref().unwrap_or(speaker);
         ui.add_enabled_ui(!frozen, |ui| {
-            // Typed where it can be committed: not while the values of the
-            // profile shown are awaited.
+            // Typed where it can be committed: not while a connection is
+            // being made.
             let settled =
                 crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
             let name = widgets::label_row_help(ui, t("common.name"), "help.speaker.name", |ui| {
@@ -428,8 +428,8 @@ impl StudioSpike {
         let shown_enabled = enabled;
         let mut toggled = false;
         let mut action = None;
-        // A filter is chosen or removed for the speaker shown: not while
-        // the values of the profile shown are awaited.
+        // A filter is chosen or removed for the speaker shown: not while a
+        // connection is being made, when it would be refused.
         let settled = crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
         Group::new(t("outputCorrection.enabled"))
             .help("help.outputCorrection.enabled")

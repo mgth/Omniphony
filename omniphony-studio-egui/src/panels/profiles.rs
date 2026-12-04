@@ -52,7 +52,7 @@ impl StudioSpike {
             .profiles
             .owner
             .as_ref()
-            .is_some_and(|opened_in| !opened_in.identity_is_current(&self.host))
+            .is_some_and(|opened_in| !opened_in.is_current(&self.host))
         {
             self.profiles.discard_pending();
         }
@@ -555,9 +555,9 @@ mod tests {
         assert!(panel.name_retired.is_empty());
     }
 
-    /// While an action would not be sent (an operation on the profiles not
-    /// answered), confirming does nothing and loses nothing: the name typed
-    /// is submitted once the wait is over.
+    /// While an action would not be sent (`Snapshot::busy`), confirming
+    /// does nothing and loses nothing: the name typed is kept, and
+    /// submitted once actions are sent again.
     #[test]
     fn a_name_confirmed_while_actions_are_held_is_kept_and_submitted_after() {
         let ctx = egui::Context::default();

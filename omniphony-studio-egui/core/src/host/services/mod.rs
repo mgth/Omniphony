@@ -18,7 +18,6 @@ pub mod mpv_config;
 pub mod object_test;
 pub mod operations;
 pub mod overlay;
-pub mod profile_settle;
 pub mod speaker_test;
 pub mod updates;
 pub mod virtual_bed;
@@ -71,7 +70,6 @@ impl Services {
         for tick in [
             self.meters.tick(state, now),
             backend_files::tick(state, now),
-            profile_settle::tick(state, now),
             self.speaker_test.tick(state, now),
             self.gain_tables.tick(state, now),
             self.idle_feed.tick(state, now),

@@ -903,8 +903,8 @@ impl StudioSpike {
             t("binaural.oscAddressLabel"),
             "help.binaural.oscAddress",
             |ui| {
-                // Typed where it can be committed: not while the values of
-                // the profile shown are awaited.
+                // Typed where it can be committed: not while a connection
+                // is being made.
                 let settled =
                     crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
                 ui.add_enabled_ui(settled, |ui| {

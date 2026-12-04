@@ -154,8 +154,8 @@ impl StudioSpike {
                 if !policy.input {
                     return;
                 }
-                // Not while a profile's values are awaited: what is shown
-                // is not what a document sent now would be made of.
+                // Not while a connection is being made: a document sent then
+                // would be refused (`DraftContext::commit`).
                 let settled =
                     crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
                 ui.add_enabled_ui(policy.renderer_ready && settled, |ui| {
@@ -174,9 +174,11 @@ impl StudioSpike {
                         });
                     });
                     // The input settings go out as one document, made of the
-                    // values held: through the drafts' guard, so that the
-                    // values of the profile of before are not sent back to
-                    // the one that replaced it.
+                    // values held: through the drafts' guard, so that they
+                    // are not sent to another session or profile than the
+                    // one they were shown for. (Between another profile's
+                    // announcement and its values they are still the old
+                    // profile's: #922.)
                     if chosen != mode {
                         self.commit_draft(|host| input::set_input_mode(host, chosen));
                     }
@@ -283,8 +285,8 @@ impl StudioSpike {
     fn bridge_list_group(&mut self, ui: &mut Ui, list: &bridges::BridgeList, local: bool) {
         let mut action = None;
         let mut browse = false;
-        // The whole list is sent, made of the one shown: not edited while
-        // the values of the profile shown are awaited.
+        // The whole list is sent, made of the one shown: not edited while a
+        // connection is being made, when it would be refused.
         let settled = crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
         let mut group = Group::new(t("input.bridges")).help("help.input.bridges");
         if list.restart_pending {
