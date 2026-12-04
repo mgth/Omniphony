@@ -64,9 +64,14 @@ fn parse_status(rest: &str) -> Option<HeadTrackerStatus> {
     if matches!(state, HelperState::Off | HelperState::Missing) {
         return None;
     }
+    // Surrounding whitespace is no part of a name or a message, and a text
+    // with nothing else is none: a blank device name is no name (the
+    // engine compares names to tell devices apart).
     let text = |key: &str| {
         json.get(key)
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.chars().take(MAX_TEXT_CHARS).collect::<String>())
     };
     Some(HeadTrackerStatus {
@@ -165,6 +170,40 @@ mod tests {
             assert!(status.battery.is_none_or(f32::is_sign_positive), "{line:?}");
             assert_eq!(status.device.as_deref(), Some("x"), "{line:?}");
         }
+    }
+
+    /// A device name or a message is read without its surrounding
+    /// whitespace, and one that is blank (empty, spaces, tabs, a line
+    /// ending) reads as absent, as `null` and a missing key do: every way of
+    /// naming no device names none.
+    #[test]
+    fn a_blank_device_name_or_message_is_absent() {
+        for blank in [
+            r#""""#,
+            r#"" ""#,
+            r#""  ""#,
+            r#""\t""#,
+            r#"" \r\n ""#,
+            "null",
+        ] {
+            let line = format!(r#"S {{"state":"receiving","device":{blank},"message":{blank}}}"#);
+            let HelperLine::Status(status) = parse_line(&line) else {
+                panic!("{line:?} refused");
+            };
+            assert_eq!(status.device, None, "{line:?}");
+            assert_eq!(status.message, None, "{line:?}");
+        }
+        let HelperLine::Status(missing) = parse_line(r#"S {"state":"receiving"}"#) else {
+            panic!("refused");
+        };
+        assert_eq!((missing.device, missing.message), (None, None));
+        let HelperLine::Status(padded) =
+            parse_line(r#"S {"state":"receiving","device":" Nx 1234 ","message":" ok "}"#)
+        else {
+            panic!("refused");
+        };
+        assert_eq!(padded.device.as_deref(), Some("Nx 1234"));
+        assert_eq!(padded.message.as_deref(), Some("ok"));
     }
 
     #[test]
