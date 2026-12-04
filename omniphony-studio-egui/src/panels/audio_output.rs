@@ -206,16 +206,8 @@ impl StudioSpike {
             .audio_output_file
             .clone()
             .unwrap_or_else(|| "-".into());
-        // A renderer that has no file says so again at any moment (an echo
-        // of another setting): the choice made here is not closed by it
-        // while its path is being typed.
         let reported = file != "-" && !file.is_empty();
-        if reported {
-            // The renderer has a file: its report is what the switch shows
-            // from here, also when the file goes away later.
-            self.audio_pipe_wanted = false;
-        }
-        let mut named_pipe = file != "-" || self.audio_pipe_wanted;
+        let mut named_pipe = named_pipe_shown(&file, &mut self.audio_pipe_wanted);
         if widgets::switch_row_help(
             ui,
             t("audio.namedPipe"),
@@ -431,4 +423,71 @@ fn summary(
         summary.push_str(&format!(" • Error: {error}"));
     }
     summary
+}
+
+/// Whether the named-pipe switch shows on, for the renderer's `file` report
+/// (`-` for none: a field it left out or stated as null reads as that) and
+/// the choice made here (`wanted`: switched on with no path yet).
+///
+/// A renderer that has no file says so again at any moment (an echo of
+/// another setting, which states `outputFile: null`): the choice made here is
+/// not closed by it while its path is being typed. Once the renderer has a
+/// file, its report is what the switch shows, also when the file goes away
+/// later.
+fn named_pipe_shown(file: &str, wanted: &mut bool) -> bool {
+    if file != "-" && !file.is_empty() {
+        *wanted = false;
+    }
+    file != "-" || *wanted
+}
+
+#[cfg(test)]
+mod named_pipe_tests {
+    use super::named_pipe_shown;
+    use crate::model::app_state::AppState;
+    use crate::osc::apply::apply_audio_domain_state;
+
+    fn file(state: &AppState) -> String {
+        state
+            .audio
+            .audio_output_file
+            .clone()
+            .unwrap_or_else(|| "-".into())
+    }
+
+    /// The switch turned on with no path: an echo that states no file, by
+    /// an explicit `null` or by `-`, does not close the field being typed
+    /// into; a file the renderer reports takes over, and its going away
+    /// later closes the switch.
+    #[test]
+    fn an_echo_of_no_file_keeps_the_field_asked_for() {
+        let mut state = AppState::default();
+        assert!(apply_audio_domain_state(
+            &mut state,
+            r#"{"outputFile": null}"#
+        ));
+        let mut wanted = false;
+        assert!(!named_pipe_shown(&file(&state), &mut wanted));
+        wanted = true;
+        for echo in [
+            r#"{"outputFile": null, "sampleRate": 48000}"#,
+            r#"{"outputFile": "-"}"#,
+            r#"{"sampleRate": 44100}"#,
+        ] {
+            assert!(apply_audio_domain_state(&mut state, echo), "{echo}");
+            assert!(named_pipe_shown(&file(&state), &mut wanted), "{echo}");
+            assert!(wanted, "{echo}");
+        }
+        assert!(apply_audio_domain_state(
+            &mut state,
+            r#"{"outputFile": "/a.fifo"}"#
+        ));
+        assert!(named_pipe_shown(&file(&state), &mut wanted));
+        assert!(!wanted);
+        assert!(apply_audio_domain_state(
+            &mut state,
+            r#"{"outputFile": null}"#
+        ));
+        assert!(!named_pipe_shown(&file(&state), &mut wanted));
+    }
 }
