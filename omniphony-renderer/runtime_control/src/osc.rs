@@ -2080,9 +2080,9 @@ fn head_calibrate(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
         _ => None,
     });
     let Some(step) = step else {
-        effects.log_message =
-            Some("OSC: head/calibrate expects front | left | up | reset".to_string());
-        return Some(effects);
+        return Some(ControlEffects::rejected(
+            "head/calibrate expects front | left | up | reset",
+        ));
     };
     let mut live = ctx.renderer.live.write();
     match live.binaural.tracking.calibrate(step) {
@@ -2107,7 +2107,7 @@ fn head_calibrate(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
         Err(reason) => {
             // Nothing changed, but the step's state is published.
             effects.publish_only = true;
-            effects.log_message = Some(format!("OSC: head/calibrate {step:?} refused: {reason}"));
+            effects.rejected = Some(format!("head/calibrate {step:?} refused: {reason}"));
         }
     }
     Some(effects)
@@ -2118,8 +2118,22 @@ fn head_recenter(_msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
     // Capture the current raw tracker orientation as "forward" and snap the
     // rendered pose to identity so the scene faces straight ahead.
     let mut live = ctx.renderer.live.write();
-    live.binaural.tracking.recenter();
+    let captured = live.binaural.tracking.recenter();
+    if let Err(reason) = captured
+        && live.binaural.tracking.in_use()
+    {
+        // Nothing of the tracker's to take as forward yet.
+        return Some(ControlEffects::rejected(format!(
+            "head/recenter refused: {reason}"
+        )));
+    }
     live.binaural.head_pose = renderer::binaural::HeadPose::identity();
+    if captured.is_err() {
+        // No tracker: only the manual pose goes back to forward.
+        effects.publish_only = true;
+        effects.log_message = Some("OSC: head/recenter".to_string());
+        return Some(effects);
+    }
     // Persist the new reference to config right away so the centering survives
     // an engine rebuild (mpv track change) and a restart.
     effects.persist.push(crate::persist::PersistOp::HEAD_CENTER);
@@ -2243,4 +2257,70 @@ fn spread_size_to_spread_mode(
         }
     }
     Some(effects)
+}
+
+#[cfg(test)]
+mod head_capture_tests {
+    use super::*;
+    use renderer::binaural::{HeadPose, HeadTrackingSource};
+
+    fn message(addr: &str, args: Vec<OscType>) -> OscMessage {
+        OscMessage {
+            addr: addr.to_string(),
+            args,
+        }
+    }
+
+    /// After a switch to another source, neither a recenter nor a calibration
+    /// step takes (or writes to the file) a pose of the source before.
+    #[test]
+    fn a_capture_waits_for_a_sample_of_the_source_in_use() {
+        let ctx = RuntimeControlContext::new(crate::test_support::fixture_control());
+        let select = |source| ctx.renderer.live.write().binaural.tracking.source = source;
+        let feed = || {
+            ctx.renderer.live.write().binaural.tracking.ingest(
+                HeadPose::from_euler_deg(90.0, 0.0, 0.0),
+                HeadPose::identity(),
+                std::time::Instant::now(),
+            );
+        };
+        let reference = || ctx.renderer.live.read().binaural.tracking.reference;
+        let recenter = || {
+            let msg = message(osc_contract::CONTROL_HEAD_RECENTER, vec![]);
+            head_recenter(&msg, &ctx).unwrap()
+        };
+        let front = || {
+            let front = vec![OscType::String("front".into())];
+            let msg = message(osc_contract::CONTROL_HEAD_CALIBRATE, front);
+            head_calibrate(&msg, &ctx).unwrap()
+        };
+        select(HeadTrackingSource::Sony);
+        feed();
+        select(HeadTrackingSource::Nx);
+        let before = reference();
+        for effects in [recenter(), front()] {
+            assert!(effects.persist.is_empty());
+            assert!(effects.rejected.unwrap().contains("refused"));
+            assert_eq!(reference(), before);
+        }
+        feed();
+        let captured = recenter();
+        assert_eq!((captured.persist.len(), captured.rejected), (1, None));
+        assert_ne!(reference(), before);
+        assert_eq!(front().persist.len(), 1);
+
+        // No tracking in use: the manual pose goes back to forward, and the
+        // reference is left alone.
+        {
+            let mut live = ctx.renderer.live.write();
+            live.binaural.tracking.source = HeadTrackingSource::Osc;
+            live.binaural.tracking.address = None;
+            live.binaural.head_pose = HeadPose::from_euler_deg(30.0, 0.0, 0.0);
+        }
+        let before = reference();
+        assert!(recenter().persist.is_empty());
+        assert_eq!(reference(), before);
+        let live = ctx.renderer.live.read();
+        assert_eq!(live.binaural.head_pose, HeadPose::identity());
+    }
 }

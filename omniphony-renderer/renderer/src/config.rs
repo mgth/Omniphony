@@ -442,8 +442,9 @@ pub struct BinauralConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brir_sofa_path: Option<PathBuf>,
     /// Keep every measured head orientation of the BRIR resident (head
-    /// tracking). Default: only when `head_tracking.osc_address` is set;
-    /// otherwise the single orientation nearest straight ahead is loaded.
+    /// tracking). Default: only when head tracking is in use
+    /// (`head_tracking.osc_address` set, or a helper `source`); otherwise
+    /// the single orientation nearest straight ahead is loaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brir_head_tracking: Option<bool>,
     /// Longest BRIR kept, in seconds (default 2.0; 0 = whole responses).
@@ -546,6 +547,18 @@ pub struct ReflectionsConfig {
 /// the address and the value format are configurable.
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct HeadTrackingConfig {
+    /// Where poses come from: `"osc"` (default: the OSC address below),
+    /// `"nx"` or `"sony"` (the `omniphony-tracker` helper the engine
+    /// launches). A value this build does not know is kept as written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    // There is no `helper_path`: the engine finds the `omniphony-tracker`
+    // helper only where it is installed (or `$ORENDER_TRACKER_HELPER`, a
+    // developer override), never from this machine-wide file. A file that
+    // still has the key keeps it in `extra`, unread.
+    /// UDP port of the Sony Head Tracker app (`sony` source). Absent → 4243.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sony_port: Option<u16>,
     /// OSC address carrying the head orientation. Empty/None → tracking disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_address: Option<String>,
@@ -1807,6 +1820,37 @@ mod tests {
             !yaml.contains("smoothing") && !yaml.contains("invert"),
             "None should omit the keys: {yaml}"
         );
+    }
+
+    #[test]
+    fn head_tracking_helper_keys_round_trip_and_omit_when_absent() {
+        let yaml = "source: nx\nsony_port: 5000\nosc_address: /rot\nfuture_key: 1\n";
+        let ht: HeadTrackingConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(ht.source.as_deref(), Some("nx"));
+        assert_eq!(ht.sony_port, Some(5000));
+        assert_eq!(ht.osc_address.as_deref(), Some("/rot"));
+        assert_eq!(ht.extra.len(), 1, "only the unknown key lands in extra");
+        let back = serde_yaml_ng::to_string(&ht).unwrap();
+        assert!(back.contains("future_key"), "unknown key dropped: {back}");
+
+        let bare = serde_yaml_ng::to_string(&HeadTrackingConfig::default()).unwrap();
+        assert!(
+            !bare.contains("source") && !bare.contains("sony"),
+            "None should omit the keys: {bare}"
+        );
+    }
+
+    /// `helper_path` was removed (the helper is found where it is installed,
+    /// or from `$ORENDER_TRACKER_HELPER`): a file that still has it loads,
+    /// and keeps the key as an unknown one, unread.
+    #[test]
+    fn head_tracking_removed_helper_path_is_kept_as_unknown() {
+        let yaml = "source: sony\nhelper_path: /opt/omniphony-tracker\n";
+        let ht: HeadTrackingConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(ht.source.as_deref(), Some("sony"));
+        assert_eq!(ht.extra.len(), 1);
+        let back = serde_yaml_ng::to_string(&ht).unwrap();
+        assert!(back.contains("helper_path"), "old key dropped: {back}");
     }
 
     #[test]
