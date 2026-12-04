@@ -272,18 +272,14 @@ pub fn apply(state: &SharedState, action: Action) {
     }
 }
 
-/// Apply an edit made on the row that showed `path`, if the entry it names
-/// by its index is still that one: the list can be replaced or reordered
-/// between the row being drawn and the edit being made, and the index
-/// would then be another bridge's. Returns whether it was.
-pub fn apply_to_row(state: &SharedState, action: Action, path: &str) -> bool {
+/// Apply an edit made on a row of the list `shown`, if the list is still
+/// that one: an edit names its rows by their index, and the list can be
+/// replaced or reordered between the rows being drawn and the edit being
+/// made. Every index would then be another bridge's, the one moved and the
+/// one it changes places with alike. Returns whether it was.
+pub fn apply_to_shown(state: &SharedState, action: Action, shown: &[String]) -> bool {
     let current = requested(state);
-    let index = match &action {
-        Action::Remove(index) => *index,
-        Action::Move { from, .. } => *from,
-        Action::Add(_) => return false,
-    };
-    let same = current.get(index).is_some_and(|entry| entry == path);
+    let same = current == shown;
     if same && let Some(next) = edited(&current, &action) {
         set_render_bridge_paths(state, next);
     }
@@ -714,11 +710,11 @@ mod tests {
         assert_eq!(edited(&list, &Action::Move { from: 0, to: 3 }), None);
     }
 
-    /// An edit of a row is for the bridge the row showed: with the list
-    /// reordered since, the entry now at that index is left alone. The
-    /// single path's field is for an engine that publishes no list.
+    /// An edit of a row is for the list its rows were drawn from: with the
+    /// list reordered since, the entries now at its indices are left alone.
+    /// The single path's field is for an engine that publishes no list.
     #[test]
-    fn a_row_edit_is_for_the_bridge_the_row_showed() {
+    fn a_row_edit_is_for_the_list_the_rows_were_drawn_from() {
         let (state, rx) = state_with_outbox(std::sync::Arc::new(|| {}));
         state.inner.lock().unwrap().app.render_bridges = Some(bridges(
             &["/second.so", "/first.so"],
@@ -728,21 +724,27 @@ mod tests {
             ],
         ));
         // Drawn when the list was [first, second].
-        assert!(!apply_to_row(&state, Action::Remove(0), "/first.so"));
-        assert!(!apply_to_row(
+        let drawn = strings(&["/first.so", "/second.so"]);
+        assert!(!apply_to_shown(&state, Action::Remove(0), &drawn));
+        assert!(!apply_to_shown(
             &state,
             Action::Move { from: 0, to: 1 },
-            "/first.so"
+            &drawn
         ));
         assert!(!set_single_path(&state, "/only.so".into()));
         assert!(sent(&rx).is_empty());
 
-        assert!(apply_to_row(
+        let drawn = strings(&["/second.so", "/first.so"]);
+        assert!(apply_to_shown(
             &state,
             Action::Move { from: 1, to: 0 },
-            "/first.so"
+            &drawn
         ));
-        assert!(apply_to_row(&state, Action::Remove(0), "/first.so"));
+        // The list the move made is another one: the rows drawn before it
+        // no longer edit it.
+        assert!(!apply_to_shown(&state, Action::Remove(0), &drawn));
+        let drawn = strings(&["/first.so", "/second.so"]);
+        assert!(apply_to_shown(&state, Action::Remove(0), &drawn));
         assert_eq!(
             sent(&rx),
             vec![
@@ -756,6 +758,19 @@ mod tests {
                 )
             ]
         );
+
+        // A move is of two rows: with the row moved still in its place and
+        // the other one replaced, it is not made.
+        let (state, rx) = state_with_outbox(std::sync::Arc::new(|| {}));
+        state.inner.lock().unwrap().app.render_bridges =
+            Some(bridges(&["/one.so", "/three.so", "/two.so"], vec![]));
+        let drawn = strings(&["/one.so", "/two.so", "/three.so"]);
+        assert!(!apply_to_shown(
+            &state,
+            Action::Move { from: 0, to: 1 },
+            &drawn
+        ));
+        assert!(sent(&rx).is_empty());
 
         // An engine that publishes no list takes the single path.
         let (state, rx) = state_with_outbox(std::sync::Arc::new(|| {}));

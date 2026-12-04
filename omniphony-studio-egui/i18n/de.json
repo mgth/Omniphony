@@ -260,6 +260,7 @@
   "input.bridges.add": "Hinzufügen…",
   "input.bridges.addTitle": "Eine Decoder-Bridge-Bibliothek wählen und an die Liste anhängen",
   "input.bridges.addRemote": "Der Renderer läuft auf einem anderen Rechner: gib unten den Pfad der Bridge auf diesem Rechner ein",
+  "input.bridges.addConnecting": "Eine Verbindung wird hergestellt: die Liste kann danach bearbeitet werden",
   "input.bridges.auto": "Keine konfiguriert: der Renderer lädt jede Bridge, die er findet. Eine hinzuzufügen ersetzt die Suche.",
   "input.bridges.autoNone": "Keine konfiguriert, und die Auto-Erkennung hat keine gefunden: der Renderer läuft ohne Decoder.",
   "input.bridges.remove": "Aus der Liste entfernen",

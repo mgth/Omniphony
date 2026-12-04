@@ -294,10 +294,16 @@ impl StudioSpike {
         }
         group
             .actions(|ui| {
+                // The file chosen is appended to the list shown: not while
+                // a connection is being made, when it would be refused.
                 browse = ui
-                    .add_enabled(local, egui::Button::new(t("input.bridges.add")))
+                    .add_enabled(local && settled, egui::Button::new(t("input.bridges.add")))
                     .on_hover_text(t("input.bridges.addTitle"))
-                    .on_disabled_hover_text(t("input.bridges.addRemote"))
+                    .on_disabled_hover_text(t(if local {
+                        "input.bridges.addConnecting"
+                    } else {
+                        "input.bridges.addRemote"
+                    }))
                     .clicked();
             })
             .show(ui, |ui| {
@@ -326,40 +332,46 @@ impl StudioSpike {
                             let Some(index) = row.position else {
                                 return;
                             };
-                            // Right to left: remove, then down, then up.
-                            if ui
-                                .add_enabled(settled, egui::Button::new("✕"))
-                                .on_hover_text(t("input.bridges.remove"))
-                                .clicked()
-                            {
-                                action = Some((Action::Remove(index), Some(row.path.clone())));
-                            }
-                            if ui
-                                .add_enabled(settled && index < last, egui::Button::new("⏷"))
-                                .on_hover_text(t("input.bridges.down"))
-                                .clicked()
-                            {
-                                action = Some((
-                                    Action::Move {
-                                        from: index,
-                                        to: index + 1,
-                                    },
-                                    Some(row.path.clone()),
-                                ));
-                            }
-                            if ui
-                                .add_enabled(settled && index > 0, egui::Button::new("⏶"))
-                                .on_hover_text(t("input.bridges.up"))
-                                .clicked()
-                            {
-                                action = Some((
-                                    Action::Move {
-                                        from: index,
-                                        to: index - 1,
-                                    },
-                                    Some(row.path.clone()),
-                                ));
-                            }
+                            // A press belongs to the row of the list it
+                            // was made in: released after the list changed
+                            // (this row replaced, or the one a move would
+                            // change places with), it is no click.
+                            ui.push_id((&list.requested, index), |ui| {
+                                // Right to left: remove, then down, then up.
+                                if ui
+                                    .add_enabled(settled, egui::Button::new("✕"))
+                                    .on_hover_text(t("input.bridges.remove"))
+                                    .clicked()
+                                {
+                                    action = Some((Action::Remove(index), true));
+                                }
+                                if ui
+                                    .add_enabled(settled && index < last, egui::Button::new("⏷"))
+                                    .on_hover_text(t("input.bridges.down"))
+                                    .clicked()
+                                {
+                                    action = Some((
+                                        Action::Move {
+                                            from: index,
+                                            to: index + 1,
+                                        },
+                                        true,
+                                    ));
+                                }
+                                if ui
+                                    .add_enabled(settled && index > 0, egui::Button::new("⏶"))
+                                    .on_hover_text(t("input.bridges.up"))
+                                    .clicked()
+                                {
+                                    action = Some((
+                                        Action::Move {
+                                            from: index,
+                                            to: index - 1,
+                                        },
+                                        true,
+                                    ));
+                                }
+                            });
                         },
                     );
                 }
@@ -376,21 +388,22 @@ impl StudioSpike {
                     t("input.bridges.pathHint"),
                 );
                 if let Some(path) = added {
-                    action = Some((Action::Add(path), None));
+                    action = Some((Action::Add(path), false));
                 }
                 widgets::note(ui, t("input.bridges.applyNote"));
             });
         // The whole list is sent, made of the one shown: a typed path, a
         // row removed or moved are of the session, profile and values they
         // were chosen from.
-        // A row's edit is for the bridge the row showed, whatever sits at
-        // its index by now.
-        if let Some((action, row)) = action {
-            self.commit_draft(|host| match row {
-                Some(path) => {
-                    bridges::apply_to_row(host, action, &path);
+        // A row's edit is for the list the rows were drawn from: its
+        // indices name other bridges in any other.
+        if let Some((action, of_rows)) = action {
+            self.commit_draft(|host| {
+                if of_rows {
+                    bridges::apply_to_shown(host, action, &list.requested);
+                } else {
+                    bridges::apply(host, action);
                 }
-                None => bridges::apply(host, action),
             });
         }
         if browse {
