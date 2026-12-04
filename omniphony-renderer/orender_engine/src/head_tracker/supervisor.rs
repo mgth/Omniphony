@@ -105,6 +105,12 @@ struct Sink {
     id: u64,
     control: Arc<RendererControl>,
     spec: Option<HelperSpec>,
+    /// The selection of the engine's options (`HeadTracking::
+    /// helper_selection`) when `spec` was last recorded: what the statuses
+    /// of the helper run for it are reported under, so that the engine
+    /// refuses one from before its options left that helper and came back
+    /// (`RendererControl::set_head_tracker_status_about`).
+    selection: u64,
     publisher: Option<PosePublisher>,
     /// The engine's wishes are its own live params' (an engine attached
     /// with [`Supervisor::attach_engine`]); `applied` is then the helper
@@ -129,10 +135,12 @@ impl Sink {
         publisher: Option<PosePublisher>,
         applied: Option<u64>,
     ) -> Self {
+        let selection = selection_of(&control);
         Self {
             id,
             control,
             spec,
+            selection,
             publisher,
             applied,
             released: false,
@@ -260,6 +268,28 @@ fn publish_locked(state: &mut State, status: HeadTrackerStatus) {
 /// options select that helper, so a status from a helper the options have
 /// moved off (still running until the supervisor stops it) is hidden, and
 /// shown again if the user switches back to it.
+/// The selection `control`'s options are at (a lock-free load, safe under
+/// the supervisor's lock).
+fn selection_of(control: &RendererControl) -> u64 {
+    control.live.read().binaural.tracking.helper_selection
+}
+
+/// Record `status`, about the helper `about` names or about none, on
+/// `control`, under `selection`.
+fn record(
+    control: &RendererControl,
+    status: &HeadTrackerStatus,
+    about: Option<&HelperSpec>,
+    selection: u64,
+) {
+    match about {
+        Some(about) => {
+            control.set_head_tracker_status_about(status.clone(), about, selection);
+        }
+        None => control.set_head_tracker_status(status.clone()),
+    }
+}
+
 fn store_status(state: &mut State, status: HeadTrackerStatus) {
     if status.state != state.status.state {
         match &status.message {
@@ -268,8 +298,12 @@ fn store_status(state: &mut State, status: HeadTrackerStatus) {
         }
     }
     if let Some(sink) = state.sinks.last() {
-        sink.control
-            .set_head_tracker_status_about(status.clone(), state.status_spec.as_ref());
+        record(
+            &sink.control,
+            &status,
+            state.status_spec.as_ref(),
+            sink.selection,
+        );
     }
     state.status = status;
 }
@@ -306,12 +340,17 @@ fn publish_for_locked(state: &mut State, spec: &HelperSpec, status: HeadTrackerS
 /// Show on `control`, an engine that becomes active asking for `spec`, the
 /// last status — with the helper it is about — unless it is about another
 /// helper.
-fn show_inherited(control: &RendererControl, state: &State, spec: Option<&HelperSpec>) {
+fn show_inherited(
+    control: &RendererControl,
+    state: &State,
+    spec: Option<&HelperSpec>,
+    selection: u64,
+) {
     match &state.status_spec {
         Some(about) if Some(about) != spec => {
             control.set_head_tracker_status(HeadTrackerStatus::default())
         }
-        about => control.set_head_tracker_status_about(state.status.clone(), about.as_ref()),
+        about => record(control, &state.status, about.as_ref(), selection),
     }
 }
 
@@ -323,8 +362,13 @@ fn show_inherited(control: &RendererControl, state: &State, spec: Option<&Helper
 /// selection now in force (`HeadTrackerReport::selection`), or it would
 /// stay hidden until the helper next reports.
 fn set_request_locked(state: &mut State, id: u64, spec: Option<HelperSpec>) {
+    // The selection the options are at now that the spec is recorded: the
+    // one the status is shown under, and the helper's next ones reported.
+    if let Some(sink) = state.sinks.iter_mut().find(|s| s.id == id) {
+        sink.selection = selection_of(&sink.control);
+    }
     if let Some(sink) = state.sinks.last().filter(|s| s.id == id) {
-        show_inherited(&sink.control, state, spec.as_ref());
+        show_inherited(&sink.control, state, spec.as_ref(), sink.selection);
     }
     if let Some(sink) = state.sinks.iter_mut().find(|s| s.id == id) {
         sink.spec = spec;
@@ -445,7 +489,7 @@ impl Supervisor {
                     .control
                     .set_head_tracker_status(HeadTrackerStatus::default());
             }
-            show_inherited(&control, &state, spec.as_ref());
+            show_inherited(&control, &state, spec.as_ref(), selection_of(&control));
             // An engine following its live params needs the thread to
             // notice their changes, helper or not.
             let wanted = applied.is_some() || spec.is_some();
@@ -564,7 +608,12 @@ impl Supervisor {
         let was_active = state.sinks.last().is_some_and(|s| s.id == id);
         state.sinks.retain(|s| s.id != id);
         if was_active && let Some(active) = state.sinks.last() {
-            show_inherited(&active.control, &state, active.spec.as_ref());
+            show_inherited(
+                &active.control,
+                &state,
+                active.spec.as_ref(),
+                active.selection,
+            );
         }
         self.shared.wake();
     }
@@ -1126,8 +1175,12 @@ fn restore_status(
         .last()
         .filter(|sink| Arc::ptr_eq(&sink.control, control) && sink.spec.as_ref() == Some(spec))
     {
-        sink.control
-            .set_head_tracker_status_about(state.status.clone(), state.status_spec.as_ref());
+        record(
+            &sink.control,
+            &state.status,
+            state.status_spec.as_ref(),
+            sink.selection,
+        );
     }
 }
 
