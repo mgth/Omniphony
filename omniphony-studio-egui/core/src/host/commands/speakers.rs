@@ -193,6 +193,32 @@ pub fn control_speaker_delay(state: &SharedState, id: i32, delay_ms: f32) {
 /// Name speaker `id`'s room correction filter file, or remove it with
 /// `None`. The renderer loads it and reports how on `/state/speakers`; until
 /// then the speaker reads as pending.
+/// Set the correction filter file of the speaker at `index`, if it is still
+/// the one named `name`: the file was chosen for a speaker, and a layout
+/// replaced meanwhile puts another at the same place. Returns whether it
+/// was.
+pub fn speaker_correction_filter_for(
+    state: &SharedState,
+    index: usize,
+    name: &str,
+    path: String,
+) -> bool {
+    let same = state
+        .inner
+        .lock()
+        .unwrap()
+        .app
+        .layouts
+        .iter()
+        .find(|layout| layout.key == "omniphony-live")
+        .and_then(|layout| layout.speakers.get(index))
+        .is_some_and(|speaker| speaker.id == name);
+    if same {
+        control_speaker_correction_filter(state, index as i32, Some(path));
+    }
+    same
+}
+
 pub fn control_speaker_correction_filter(state: &SharedState, id: i32, path: Option<String>) {
     use crate::model::app_state::SpeakerCorrection;
     let id = id.max(0);

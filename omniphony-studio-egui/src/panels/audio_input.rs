@@ -158,8 +158,12 @@ impl StudioSpike {
                                 })
                         });
                     });
+                    // The input settings go out as one document, made of the
+                    // values held: through the drafts' guard, so that the
+                    // values of the profile of before are not sent back to
+                    // the one that replaced it.
                     if chosen != mode {
-                        input::set_input_mode(&self.host, chosen);
+                        self.commit_draft(|host| input::set_input_mode(host, chosen));
                     }
 
                     // The fields of the mode chosen, in a group of their own
@@ -200,10 +204,10 @@ impl StudioSpike {
                                     "help.input.carrierChannels",
                                     &mut on,
                                 ) {
-                                    input::set_carrier_channels(
-                                        &self.host,
-                                        on.then_some(input::DEFAULT_CARRIER_CHANNELS),
-                                    );
+                                    let channels = on.then_some(input::DEFAULT_CARRIER_CHANNELS);
+                                    self.commit_draft(|host| {
+                                        input::set_carrier_channels(host, channels)
+                                    });
                                 }
                                 if let Some(mut channels) = carrier {
                                     widgets::label_row(ui, t("input.carrierChannels"), |ui| {
@@ -213,7 +217,9 @@ impl StudioSpike {
                                         if widgets::number_field(ui, widgets::FIELD_WIDTH, field)
                                             .changed()
                                         {
-                                            input::set_carrier_channels(&self.host, Some(channels));
+                                            self.commit_draft(|host| {
+                                                input::set_carrier_channels(host, Some(channels))
+                                            });
                                         }
                                     });
                                 }
@@ -241,7 +247,7 @@ impl StudioSpike {
                         t("input.apply")
                     };
                     if ui.button(label).clicked() {
-                        input::apply_input(&self.host);
+                        self.commit_draft(input::apply_input);
                     }
                 });
                 // Values staged some other way (another client, a script)
@@ -346,13 +352,11 @@ impl StudioSpike {
                 }
                 widgets::note(ui, t("input.bridges.applyNote"));
             });
-        match action {
-            // A typed path is of the session it was typed for.
-            Some(action @ Action::Add(_)) => {
-                self.commit_draft(|host| bridges::apply(host, action));
-            }
-            Some(action) => bridges::apply(&self.host, action),
-            None => {}
+        // The whole list is sent, made of the one shown: a typed path, a
+        // row removed or moved are of the session, profile and values they
+        // were chosen from.
+        if let Some(action) = action {
+            self.commit_draft(|host| bridges::apply(host, action));
         }
         if browse {
             self.pick_files(

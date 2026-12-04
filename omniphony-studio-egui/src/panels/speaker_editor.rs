@@ -476,14 +476,22 @@ impl StudioSpike {
         match action {
             Some(0) => self.pick_files(
                 ui.ctx(),
-                crate::ui::file_dialogs::Purpose::CorrectionFilter { speaker: index },
+                crate::ui::file_dialogs::Purpose::CorrectionFilter {
+                    speaker: index,
+                    name: speaker.id.clone(),
+                },
                 &["wav".to_owned()],
             ),
-            Some(1) => crate::host::commands::speakers::control_speaker_correction_filter(
-                &self.host,
-                index as i32,
-                None,
-            ),
+            // By its place in the layout shown: through the drafts' guard.
+            Some(1) => {
+                self.commit_draft(|host| {
+                    crate::host::commands::speakers::control_speaker_correction_filter(
+                        host,
+                        index as i32,
+                        None,
+                    )
+                });
+            }
             _ => {}
         }
     }

@@ -274,6 +274,14 @@ pub enum Control {
     Send {
         address: String,
         args: Vec<OscType>,
+        /// Set for a command queued by a guarded commit: the
+        /// `Live::destination_generation` it was validated under. The
+        /// transport drops the command when the renderer has since become
+        /// another destination (another profile announced, a registration
+        /// ended): the listener applies what it receives before it drains
+        /// this queue, so a commit validated just before an announcement
+        /// would otherwise be sent just after it.
+        destination: Option<u64>,
     },
     /// [`Control::Send`] for a chunk of a large transfer whose `bytes` were
     /// reserved in [`OscStats::send_window`]: released once handled.
@@ -281,6 +289,7 @@ pub enum Control {
         address: String,
         args: Vec<OscType>,
         bytes: usize,
+        destination: Option<u64>,
     },
     /// Point the client at another renderer: register there, request the
     /// snapshot, restate the metering choice.
@@ -301,6 +310,10 @@ pub enum Control {
         speaker_index: i32,
     },
     UnsubscribeGainTable,
+    /// Ask the renderer for its whole state now (`CONTROL_STATE_REFRESH`):
+    /// something this client waits for is settled by nothing else, and the
+    /// listener's own asking (`StateSync::refresh_due`) waits for a packet.
+    RefreshState,
 }
 
 pub type ControlTx = Sender<Control>;
@@ -426,7 +439,10 @@ fn listener_loop(
             Ok(Received::StreamClosed) => {
                 // The renderer went away, or the port was not an engine's:
                 // register again, which tries the stream again when allowed.
-                stats.registered.store(false, Ordering::Relaxed);
+                if stats.registered.swap(false, Ordering::Relaxed) {
+                    let _applying = stats.apply_gate.lock().unwrap();
+                    end_registration(&mut live.lock().unwrap());
+                }
                 repaint_pending = true;
                 if let Some(addr) = register {
                     register_with(&mut link, &backoff, &socket, addr, port, metering);
@@ -594,8 +610,14 @@ fn listener_loop(
                     }
                 }
                 Control::SetPlayoutSync { enabled } => playout.set_enabled(enabled),
-                Control::Send { address, args } => {
-                    if let Some(addr) = register {
+                Control::Send {
+                    address,
+                    args,
+                    destination,
+                } => {
+                    if let Some(addr) = register
+                        && still_destined(&live, destination, &address)
+                    {
                         send_args(&mut link, &socket, addr, &address, args);
                     }
                 }
@@ -603,8 +625,11 @@ fn listener_loop(
                     address,
                     args,
                     bytes,
+                    destination,
                 } => {
-                    if let Some(addr) = register {
+                    if let Some(addr) = register
+                        && still_destined(&live, destination, &address)
+                    {
                         send_args(&mut link, &socket, addr, &address, args);
                     }
                     stats.send_window.release(bytes);
@@ -620,6 +645,17 @@ fn listener_loop(
                             addr,
                             "/omniphony/control/debug/speaker_gaintable/subscribe",
                             &[have_version, speaker_index],
+                        );
+                    }
+                }
+                Control::RefreshState => {
+                    if let Some(addr) = register {
+                        send_int(
+                            &mut link,
+                            &socket,
+                            addr,
+                            crate::osc_contract::CONTROL_STATE_REFRESH,
+                            i32::from(port),
                         );
                     }
                 }
@@ -681,6 +717,10 @@ fn listener_loop(
                 {
                     log::warn!("[osc] heartbeat timeout, re-registering");
                     stats.registered.store(false, Ordering::Relaxed);
+                    {
+                        let _applying = stats.apply_gate.lock().unwrap();
+                        end_registration(&mut live.lock().unwrap());
+                    }
                     repaint_pending = true;
                     // A stream that stopped answering is dead too.
                     link.close();
@@ -722,6 +762,73 @@ fn accepts_sender(target: Option<SocketAddr>, sender: SocketAddr) -> bool {
 fn decode_datagram(datagram: &[u8]) -> Result<OscPacket, OscError> {
     crate::osc_contract::nesting::check(datagram).map_err(OscError::BadPacket)?;
     decoder::decode_udp(datagram).map(|(_, packet)| packet)
+}
+
+thread_local! {
+    /// The destination the commit running on this thread was validated
+    /// under ([`CommitScope`]).
+    static COMMIT_DESTINATION: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Marks the commands queued on this thread, for as long as it lives, as
+/// those of a commit validated for `destination`
+/// (`Live::destination_generation`): [`Control::Send::destination`].
+pub(crate) struct CommitScope(Option<u64>);
+
+impl CommitScope {
+    pub(crate) fn enter(destination: u64) -> Self {
+        Self(COMMIT_DESTINATION.replace(Some(destination)))
+    }
+
+    /// Commands queued on this thread, for as long as it lives, carry no
+    /// destination, inside a commit too.
+    pub(crate) fn none() -> Self {
+        Self(COMMIT_DESTINATION.replace(None))
+    }
+
+    /// What a command queued now is to carry.
+    pub(crate) fn destination() -> Option<u64> {
+        COMMIT_DESTINATION.get()
+    }
+}
+
+impl Drop for CommitScope {
+    fn drop(&mut self) {
+        COMMIT_DESTINATION.set(self.0);
+    }
+}
+
+/// Whether a command queued for `destination` is still to be sent.
+fn still_destined(live: &Mutex<Live>, destination: Option<u64>, address: &str) -> bool {
+    let Some(destination) = destination else {
+        return true;
+    };
+    let mut live = live.lock().unwrap();
+    if live.destination_generation == destination {
+        return true;
+    }
+    log::debug!("[osc] {address} not sent: the renderer or its profile changed since");
+    live.push_log(
+        "warn",
+        "studio",
+        "Edit not applied: the renderer connection or profile was changing",
+    );
+    false
+}
+
+/// The registration ended (a goodbye, a renderer that no longer knows this
+/// client, a stream closed, no answer to the heartbeat): what was typed,
+/// chosen or queued for it is for no one now, and what the fields show is
+/// not known to be what answers next until its snapshot is in.
+fn end_registration(live: &mut Live) {
+    live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
+    live.destination_generation = live.destination_generation.wrapping_add(1);
+    live.profile_settle.await_values(Instant::now());
+}
+
+#[cfg(test)]
+pub(crate) fn reset_connection_model_for_test(model: &mut Live) {
+    reset_connection_model(model);
 }
 
 fn apply_connection_reset(model: &mut Live, request: u64) {
@@ -768,6 +875,10 @@ fn reset_connection_model(model: &mut Live) {
     fresh.snapshot_epoch = model.snapshot_epoch.wrapping_add(1);
     fresh.layout_context_generation = model.layout_context_generation.wrapping_add(1);
     fresh.values_generation = model.values_generation.wrapping_add(1);
+    fresh.destination_generation = model.destination_generation.wrapping_add(1);
+    // What the fields show from here on is not this renderer's until its
+    // snapshot is in.
+    fresh.profile_settle.await_values(Instant::now());
     fresh.pending_connection_request = model.pending_connection_request;
     fresh.queued_connection_request = model.queued_connection_request;
     *model = fresh;
@@ -820,7 +931,9 @@ fn handle_packet(
 fn handle_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut PacketOutcome) {
     stats.messages.fetch_add(1, Ordering::Relaxed);
     if m.addr == crate::osc_contract::STATE_SHUTDOWN {
-        stats.registered.store(false, Ordering::Relaxed);
+        if stats.registered.swap(false, Ordering::Relaxed) {
+            end_registration(live);
+        }
         // After the registration is dropped: the watchdog it wakes must find
         // the link down.
         stats.goodbye.heard(Instant::now());
@@ -870,6 +983,9 @@ fn handle_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut P
             // Remember whether this reply ends a registered episode, so the
             // loop logs the transition once and the retries at `debug`.
             out.lost_registration = stats.registered.swap(false, Ordering::Relaxed);
+            if out.lost_registration {
+                end_registration(live);
+            }
             out.reregister = true;
             out.change = out.change.max(Change::Snapshot);
             return;
@@ -1194,6 +1310,123 @@ mod nesting_tests {
 mod connection_tests {
     use super::*;
 
+    /// The listener applies what it has received before it drains the
+    /// commands queued: one queued by a commit validated for the profile of
+    /// before is not sent to the renderer that announced another, while
+    /// what carries no destination, and what is for the current one, is.
+    #[test]
+    fn a_command_queued_for_another_destination_is_not_transmitted() {
+        let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        renderer
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let live = Arc::new(Mutex::new(Live::new(
+            crate::model::app_state::AppState::new(Vec::new()),
+        )));
+        live.lock().unwrap().destination_generation = 5;
+        let stats = OscStats::new();
+        let (_, tx, mut worker) = spawn_listener(
+            live.clone(),
+            Arc::new(|| {}),
+            stats.clone(),
+            ListenerConfig {
+                listen_port: 0,
+                register: Some(renderer.local_addr().unwrap()),
+                metering: false,
+                playout_sync: true,
+            },
+        )
+        .unwrap();
+        let reserved = 64;
+        assert!(stats.send_window.reserve(reserved, Duration::from_secs(1)));
+        for (address, destination) in [
+            ("/test/stale", Some(4)),
+            ("/test/current", Some(5)),
+            ("/test/unowned", None),
+        ] {
+            tx.send(Control::Send {
+                address: address.into(),
+                args: vec![],
+                destination,
+            })
+            .unwrap();
+        }
+        tx.send(Control::SendCounted {
+            address: "/test/stale-counted".into(),
+            args: vec![],
+            bytes: reserved,
+            destination: Some(4),
+        })
+        .unwrap();
+        worker.shutdown();
+        let mut seen = Vec::new();
+        let mut buffer = [0; 2048];
+        while let Ok((size, _)) = renderer.recv_from(&mut buffer) {
+            if let Ok((_, OscPacket::Message(message))) = decoder::decode_udp(&buffer[..size])
+                && message.addr.starts_with("/test/")
+            {
+                seen.push(message.addr);
+            }
+            if seen.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(seen, ["/test/current", "/test/unowned"]);
+        renderer
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        while let Ok((size, _)) = renderer.recv_from(&mut buffer) {
+            if let Ok((_, OscPacket::Message(message))) = decoder::decode_udp(&buffer[..size]) {
+                assert!(!message.addr.starts_with("/test/stale"), "{}", message.addr);
+            }
+        }
+        // What was reserved for the dropped transfer is given back.
+        assert_eq!(stats.send_window.state.lock().unwrap().queued, 0);
+        // The user is told what became of the edit.
+        assert!(
+            live.lock()
+                .unwrap()
+                .log
+                .iter()
+                .any(|entry| entry.message.contains("Edit not applied"))
+        );
+    }
+
+    /// A registration that ends (a goodbye, a renderer that no longer knows
+    /// this client) ends what was typed, chosen or queued for it.
+    #[test]
+    fn the_end_of_a_registration_ends_what_was_for_it() {
+        for end in [
+            crate::osc_contract::STATE_SHUTDOWN,
+            crate::osc_contract::HEARTBEAT_UNKNOWN,
+        ] {
+            let stats = OscStats::new();
+            *stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
+            let mut live = Live::new(crate::model::app_state::AppState::new(Vec::new()));
+            let handle = |live: &mut Live, addr: &str| {
+                handle_message(
+                    &OscMessage {
+                        addr: addr.into(),
+                        args: vec![],
+                    },
+                    live,
+                    &stats,
+                    &mut PacketOutcome::default(),
+                )
+            };
+            handle(&mut live, crate::osc_contract::HEARTBEAT_ACK);
+            let (context, destination) =
+                (live.layout_context_generation, live.destination_generation);
+            handle(&mut live, end);
+            assert_ne!(live.layout_context_generation, context, "{end}");
+            assert_ne!(live.destination_generation, destination, "{end}");
+            // Said again while unregistered: nothing more ends.
+            let again = live.destination_generation;
+            handle(&mut live, end);
+            assert_eq!(live.destination_generation, again, "{end}");
+        }
+    }
+
     #[test]
     fn listener_shutdown_flushes_final_commands_and_releases_its_port() {
         for _ in 0..4 {
@@ -1219,6 +1452,7 @@ mod connection_tests {
             tx.send(Control::Send {
                 address: "/test/final-stop".into(),
                 args: vec![],
+                destination: None,
             })
             .unwrap();
             worker.shutdown();
@@ -1675,6 +1909,7 @@ mod send_size_tests {
                 OscType::String(content.clone()),
                 OscType::String("request".into()),
             ],
+            destination: None,
         })
         .unwrap();
         // Shutting down sends what is still queued.
@@ -1923,6 +2158,7 @@ mod stream_link_tests {
         tx.send(Control::Send {
             address: "/test/over-the-stream".into(),
             args: vec![],
+            destination: None,
         })
         .unwrap();
         let mut seen = false;

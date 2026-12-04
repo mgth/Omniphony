@@ -243,28 +243,39 @@ impl WatchdogControl {
 }
 
 pub fn send_control(tx: &ControlTx, msg: OscControlMsg) {
+    // Inside a guarded commit, the destination it was validated for.
+    let destination = crate::osc::CommitScope::destination();
     let control = match msg {
         OscControlMsg::SendFloat { address, value } => Control::Send {
             address,
             args: vec![OscType::Float(value)],
+            destination,
         },
         OscControlMsg::SendInt { address, value } => Control::Send {
             address,
             args: vec![OscType::Int(value)],
+            destination,
         },
         OscControlMsg::SendNoArgs { address } => Control::Send {
             address,
             args: Vec::new(),
+            destination,
         },
         OscControlMsg::SendString { address, value } => Control::Send {
             address,
             args: vec![OscType::String(value)],
+            destination,
         },
         OscControlMsg::SendFloats3 { address, a, b, c } => Control::Send {
             address,
             args: vec![OscType::Float(a), OscType::Float(b), OscType::Float(c)],
+            destination,
         },
-        OscControlMsg::SendArgs { address, args } => Control::Send { address, args },
+        OscControlMsg::SendArgs { address, args } => Control::Send {
+            address,
+            args,
+            destination,
+        },
         OscControlMsg::SendArgsCounted {
             address,
             args,
@@ -273,6 +284,7 @@ pub fn send_control(tx: &ControlTx, msg: OscControlMsg) {
             address,
             args,
             bytes,
+            destination,
         },
         OscControlMsg::Reconnect {
             host,

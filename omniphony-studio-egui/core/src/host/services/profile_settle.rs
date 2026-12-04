@@ -1,49 +1,45 @@
-//! Ends the wait for the answer to a profile operation, or for a profile's
-//! values, when it has lasted too long.
+//! Takes back to the renderer the wait for the answer to a profile
+//! operation, or for a profile's values, when it has lasted too long.
 //!
-//! The wait holds fields and actions back. A refusal the renderer only logs
-//! is answered by nothing, so the end of the wait is an event of its own:
-//! without it the fields stay as they were drawn until something else
-//! happens.
+//! The wait holds fields and actions back, and time alone releases nothing:
+//! after a refusal the renderer only logs, or a datagram lost, what is shown
+//! is not known to be what a commit would land on. The renderer is asked for
+//! its state again, now and then by the listener for as long as no whole
+//! snapshot comes (`StateSync`), and the whole snapshot it answers with ends
+//! the wait (`ProfileSettle`).
+//!
+//! A renderer older than the state generation has no such request. There
+//! the wait is given up, as it used to be.
 
 use std::time::Instant;
 
 use super::Tick;
 use crate::host::commands::SharedState;
+use crate::osc::dispatch::Settle;
 
 pub fn tick(state: &SharedState, now: Instant) -> Tick {
-    let (changed, next) = state.inner.lock().unwrap().profile_settle.tick(now);
-    Tick { changed, next }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::host::commands::layout_io::DraftContext;
-    use std::time::Duration;
-
-    /// A switch the renderer refuses without a word: the fields and the
-    /// actions come back when the wait is given up, with no frame drawn and
-    /// no packet received, and the view is told.
-    #[test]
-    fn a_wait_given_up_is_ended_without_frames() {
-        let state = crate::host::commands::tests::state();
-        assert!(tick(&state, Instant::now()).next.is_none());
-        crate::host::commands::profiles::control_profile_switch(&state, "Gone".into(), false);
-        assert!(!DraftContext::fields_settled(&state));
-        assert!(!DraftContext::actions_settled(&state));
-        let now = Instant::now();
-        let waiting = tick(&state, now);
-        assert!(!waiting.changed);
-        let due = waiting.next.expect("the wait has an end");
-        assert!(due > now && due <= now + Duration::from_secs(4));
-        assert!(!tick(&state, due - Duration::from_millis(1)).changed);
-        assert!(!DraftContext::fields_settled(&state));
-        let ended = tick(&state, due);
-        assert!(ended.changed);
-        assert!(ended.next.is_none());
-        assert!(DraftContext::fields_settled(&state));
-        assert!(DraftContext::actions_settled(&state));
-        assert!(!tick(&state, due + Duration::from_secs(1)).changed);
+    let mut live = state.inner.lock().unwrap();
+    let (settle, next) = live.profile_settle.tick(now);
+    if settle == Settle::Nothing {
+        return Tick {
+            changed: false,
+            next,
+        };
+    }
+    if !live.state_sync.counted() {
+        live.profile_settle.give_up();
+        return Tick {
+            changed: true,
+            next: None,
+        };
+    }
+    live.state_sync.ask();
+    drop(live);
+    // Now, not at the next packet: an idle renderer sends one every few
+    // seconds only.
+    let _ = state.osc_tx.send(crate::osc::Control::RefreshState);
+    Tick {
+        changed: false,
+        next: None,
     }
 }

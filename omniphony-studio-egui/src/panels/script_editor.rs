@@ -46,6 +46,52 @@ pub struct ScriptEditor {
     owner: Option<crate::host::commands::layout_io::DraftContext>,
 }
 
+/// The file-name field of the editor as egui knows it. Its identity is the
+/// document's: the selection, and above all the undo history, of the name
+/// of one document never reach the field of the next (an Undo there
+/// brought back the other document's name, and Save wrote under it). Kept
+/// by the application, since the editor goes when it is closed and the
+/// state of its last field is still to be removed then.
+#[derive(Default)]
+pub struct ScriptNameField {
+    generation: u64,
+    shown: Option<egui::Id>,
+    /// The buffer's own field, which is the document's as much as its
+    /// name's: an Undo there brought the other document's text back.
+    body: Option<egui::Id>,
+    retired: Vec<egui::Id>,
+}
+
+impl ScriptNameField {
+    /// Another document is in the editor, or none.
+    pub(crate) fn replace(&mut self) {
+        self.retired.extend(self.shown.take());
+        self.retired.extend(self.body.take());
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// The identity of the buffer's field for the document shown.
+    fn show_body(&mut self, ui: &egui::Ui) -> egui::Id {
+        let id = ui.make_persistent_id(("script-file-body", self.generation));
+        self.body = Some(id);
+        id
+    }
+
+    /// The identity of the field for the document shown, recorded as shown.
+    fn show(&mut self, ui: &egui::Ui) -> egui::Id {
+        let id = ui.make_persistent_id(("script-file-name", self.generation));
+        self.shown = Some(id);
+        id
+    }
+
+    /// Remove from egui the state of the fields no longer shown.
+    pub(crate) fn forget_retired(&mut self, ctx: &egui::Context) {
+        for id in self.retired.drain(..) {
+            ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Pending {
     Load { text: String },
@@ -79,7 +125,8 @@ impl ScriptEditor {
         self.status = Some((t("backend.file.editor.waitCancelled").to_owned(), false));
     }
 
-    fn accept_content(&mut self, file: crate::osc::dispatch::BackendFile) {
+    /// Returns whether another document replaced the one in the editor.
+    fn accept_content(&mut self, file: crate::osc::dispatch::BackendFile) -> bool {
         match self.pending.take() {
             Some(Pending::Load { text }) if text == self.text => {
                 self.text = file.content;
@@ -87,6 +134,7 @@ impl ScriptEditor {
                 self.saved_text.clone_from(&self.text);
                 self.saved_name.clone_from(&self.name);
                 self.status = Some((t("backend.file.editor.loaded").to_owned(), false));
+                return true;
             }
             Some(Pending::Load { .. }) => {
                 self.status = Some((t("backend.file.editor.editedDuringLoad").to_owned(), true));
@@ -100,6 +148,7 @@ impl ScriptEditor {
             }
             None => {}
         }
+        false
     }
 }
 
@@ -335,6 +384,7 @@ impl StudioSpike {
             )),
             ..Default::default()
         });
+        self.script_name_field.replace();
         crate::host::commands::render::backend_file_list(&self.host, backend.to_owned());
         self.request_backend_file(None);
     }
@@ -369,6 +419,7 @@ impl StudioSpike {
 
     pub(crate) fn script_editor_modal(&mut self, ctx: &egui::Context) {
         self.poll_backend_file();
+        self.script_name_field.forget_retired(ctx);
         if self.script_editor.is_none() {
             return;
         }
@@ -472,8 +523,10 @@ impl StudioSpike {
                 let Some(editor) = &mut self.script_editor else {
                     return;
                 };
+                let name_field = self.script_name_field.show(ui);
                 ui.add(
                     egui::TextEdit::singleline(&mut editor.name)
+                        .id(name_field)
                         .desired_width(160.0)
                         .hint_text(t("backend.file.editor.filenamePlaceholder")),
                 );
@@ -512,9 +565,11 @@ impl StudioSpike {
                 .max_height(body_height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    let body = self.script_name_field.show_body(ui);
                     ui.add_sized(
                         [ui.available_width(), body_height],
                         egui::TextEdit::multiline(&mut editor.text)
+                            .id(body)
                             .code_editor()
                             .desired_width(f32::INFINITY)
                             .layouter(&mut layouter),
@@ -571,6 +626,11 @@ impl StudioSpike {
             && let Some(editor) = &mut self.script_editor
         {
             editor.navigation = std::sync::Arc::new(());
+        }
+        // The name the field holds from here on is another document's, or
+        // the field is gone.
+        if !matches!(action, Action::Browse | Action::Save) {
+            self.script_name_field.replace();
         }
         match action {
             Action::Picked {
@@ -726,8 +786,9 @@ impl StudioSpike {
         if let Some(file) =
             crate::host::commands::app::take_backend_file(&self.host, &backend, &key)
             && let Some(editor) = &mut self.script_editor
+            && editor.accept_content(file)
         {
-            editor.accept_content(file);
+            self.script_name_field.replace();
         }
     }
 }
@@ -751,6 +812,58 @@ enum Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The name field of each document is a widget of its own: what egui
+    /// keeps for one (its undo history above all) is not there for the
+    /// next, and is removed once the field is no longer shown.
+    #[test]
+    fn the_name_field_of_another_document_starts_without_the_history_of_the_last() {
+        let ctx = egui::Context::default();
+        let mut field = ScriptNameField::default();
+        let mut name = String::from("A.lua");
+        let draw = |field: &mut ScriptNameField, name: &mut String, events| {
+            let mut shown = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    field.forget_retired(ui.ctx());
+                    let id = field.show(ui);
+                    let edit = ui.add(egui::TextEdit::singleline(name).id(id));
+                    edit.request_focus();
+                    let body = field.show_body(ui);
+                    assert_ne!(body, id);
+                    shown = Some(id);
+                },
+            );
+            output.textures_delta.clear();
+            shown.unwrap()
+        };
+        let of_a = draw(&mut field, &mut name, vec![]);
+        draw(&mut field, &mut name, vec![egui::Event::Text("x".into())]);
+        assert_eq!(name, "A.luax");
+        assert!(egui::TextEdit::load_state(&ctx, of_a).is_some());
+        // Another document, twenty times over.
+        let mut seen = vec![of_a];
+        for _ in 0..20 {
+            field.replace();
+            name = "B.lua".into();
+            let id = draw(&mut field, &mut name, vec![]);
+            assert!(!seen.contains(&id));
+            assert!(egui::TextEdit::load_state(&ctx, *seen.last().unwrap()).is_none());
+            seen.push(id);
+        }
+        // Closed: the last one goes too.
+        field.replace();
+        let mut output = ctx.run_ui(Default::default(), |ui| field.forget_retired(ui.ctx()));
+        output.textures_delta.clear();
+        for id in seen {
+            assert!(egui::TextEdit::load_state(&ctx, id).is_none(), "{id:?}");
+        }
+        assert!(field.retired.is_empty() && field.shown.is_none() && field.body.is_none());
+    }
 
     #[test]
     fn file_choice_identity_survives_typing_but_not_navigation_or_reopening() {

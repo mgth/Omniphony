@@ -36,7 +36,8 @@ fn profile_switch_in_session(state: &SharedState, value: String, save_first: boo
     if save_first {
         args.push(rosc::OscType::String("save".into()));
     }
-    // The wait just started has an end, which the services' clock keeps.
+    // The services' clock takes the wait just started back to the renderer
+    // if it lasts.
     (state.waker)();
     send_control(
         &state.osc_tx,
@@ -64,7 +65,8 @@ fn profile_create_in_session(state: &SharedState, value: String) {
         live.profile_settle
             .asked(ProfileOp::Create(name.clone()), std::time::Instant::now());
     }
-    // The wait just started has an end, which the services' clock keeps.
+    // The services' clock takes the wait just started back to the renderer
+    // if it lasts.
     (state.waker)();
     send_control(
         &state.osc_tx,
@@ -92,7 +94,8 @@ fn profile_delete_in_session(state: &SharedState, value: String) {
         live.profile_settle
             .asked(ProfileOp::Delete(name.clone()), std::time::Instant::now());
     }
-    // The wait just started has an end, which the services' clock keeps.
+    // The services' clock takes the wait just started back to the renderer
+    // if it lasts.
     (state.waker)();
     send_control(
         &state.osc_tx,
@@ -126,7 +129,8 @@ fn profile_rename_in_session(state: &SharedState, old: String, new: String) {
             std::time::Instant::now(),
         );
     }
-    // The wait just started has an end, which the services' clock keeps.
+    // The services' clock takes the wait just started back to the renderer
+    // if it lasts.
     (state.waker)();
     send_control(
         &state.osc_tx,
@@ -148,6 +152,11 @@ pub struct Snapshot {
     /// operation on the profiles not answered yet): what is being chosen
     /// or typed is kept, and confirmed once this is over.
     pub busy: bool,
+    /// The session and profile this was read under, in the same look at
+    /// the model as the names: what the user opens from this picture (a
+    /// name editor, a confirmation) is theirs, whatever is announced
+    /// before it is confirmed.
+    pub owner: Option<super::layout_io::DraftContext>,
 }
 
 impl Snapshot {
@@ -157,17 +166,22 @@ impl Snapshot {
             names: app.profile_names.clone(),
             unsaved: false,
             busy: false,
+            owner: None,
         }
     }
 
     /// The read model with the renderer's unsaved state, which needs the
     /// connection as well as the model.
     pub fn read(state: &SharedState) -> Self {
-        Self {
-            unsaved: super::engine::has_unsaved_edits(state),
-            busy: !super::layout_io::DraftContext::actions_settled(state),
-            ..Self::of(&state.read().app)
-        }
+        let unsaved = super::engine::has_unsaved_edits(state);
+        super::layout_io::DraftContext::read(state, |owner, live| Self {
+            unsaved,
+            busy: live.pending_connection_request.is_some()
+                || live.queued_connection_request.is_some()
+                || live.profile_settle.operations_waited(),
+            owner: Some(owner),
+            ..Self::of(&live.app)
+        })
     }
 }
 
@@ -260,6 +274,10 @@ fn apply_in_session(state: &SharedState, action: Action) {
         // included, so switching to it discards nothing.
         Some(Resolved::CreateAndSwitch(name)) => {
             profile_create_in_session(state, name.clone());
+            // The second of a pair is bound to the first, not to the
+            // destination: the answer to the first can move that before
+            // this one is sent, and it names its target itself.
+            let _unbound = crate::osc::CommitScope::none();
             profile_switch_in_session(state, name, false);
         }
         Some(Resolved::Rename(old, name)) => profile_rename_in_session(state, old, name),
@@ -267,6 +285,7 @@ fn apply_in_session(state: &SharedState, action: Action) {
         // delete confirmation already asked.
         Some(Resolved::SwitchAndDelete { keep, delete }) => {
             profile_switch_in_session(state, keep, false);
+            let _unbound = crate::osc::CommitScope::none();
             profile_delete_in_session(state, delete);
         }
         None => {}
@@ -446,7 +465,7 @@ mod tests {
         apply(&state, Action::SaveAndSwitch("B".into()));
         let sent: Vec<_> = rx.try_iter().collect();
         assert_eq!(sent.len(), 1);
-        let crate::osc::Control::Send { address, args } = &sent[0] else {
+        let crate::osc::Control::Send { address, args, .. } = &sent[0] else {
             panic!("{sent:?}");
         };
         assert_eq!(address, osc_contract::CONTROL_PROFILE_SWITCH);
