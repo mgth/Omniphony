@@ -51,6 +51,49 @@ pub fn import_layout_from_path(
     }))
 }
 
+/// The renderer session and profile that text being typed belongs to: a draft
+/// typed under one is never committed to another. A connection asked for, a
+/// session that changed (a reconnection included) and a profile operation
+/// each end it; echoes and snapshots do not. Unlike a [`SessionToken`], one
+/// taken while a connection is pending is usable: text can be typed then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftContext {
+    request: u64,
+    epoch: u64,
+    context_generation: u64,
+    profile: Option<String>,
+}
+impl DraftContext {
+    pub fn of(state: &SharedState) -> Self {
+        let request = *state.connection_request.lock().unwrap();
+        let live = state.inner.lock().unwrap();
+        Self {
+            request,
+            epoch: state
+                .stats
+                .connection_epoch
+                .load(std::sync::atomic::Ordering::Relaxed),
+            context_generation: live.layout_context_generation,
+            profile: live.app.active_profile.clone(),
+        }
+    }
+
+    /// Whether drafts typed under it still belong to the session and profile
+    /// shown (no allocation: asked every frame).
+    pub fn is_current(&self, state: &SharedState) -> bool {
+        let request = state.connection_request.lock().unwrap();
+        let live = state.inner.lock().unwrap();
+        *request == self.request
+            && state
+                .stats
+                .connection_epoch
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == self.epoch
+            && live.layout_context_generation == self.context_generation
+            && live.app.active_profile == self.profile
+    }
+}
+
 /// Identity captured when the user starts choosing a layout. A late file read
 /// must not replace a different renderer session or profile.
 #[derive(Debug)]
@@ -501,6 +544,58 @@ mod tests {
                     "connection transition must not accept an old draft"
                 ))
                 .is_none()
+        );
+    }
+    /// Every way the session or the profile shown changes ends a draft's
+    /// context; what leaves them as they are does not.
+    #[test]
+    fn a_draft_context_ends_with_its_session_or_profile_only() {
+        type Change = fn(&SharedState);
+        let ends: [(&str, Change); 5] = [
+            ("another profile, by whoever switched", |s| {
+                s.inner.lock().unwrap().app.active_profile = Some("B".into())
+            }),
+            ("a switch asked here, before its echo", |s| {
+                super::super::profiles::control_profile_switch(s, "B".into(), false)
+            }),
+            ("the same profile loaded again", |s| {
+                super::super::profiles::control_profile_switch(s, "A".into(), false)
+            }),
+            ("another connection asked for", |s| {
+                super::super::app::begin_connection(s);
+            }),
+            ("another session", |s| {
+                let epoch = &s.stats.connection_epoch;
+                epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+        ];
+        for (what, change) in ends {
+            let state = super::super::tests::state();
+            state.inner.lock().unwrap().app.active_profile = Some("A".into());
+            let context = DraftContext::of(&state);
+            assert!(context.is_current(&state));
+            change(&state);
+            assert!(!context.is_current(&state), "{what}");
+            assert_ne!(DraftContext::of(&state), context, "{what}");
+        }
+
+        let state = super::super::tests::state();
+        state.inner.lock().unwrap().app.active_profile = Some("A".into());
+        let context = DraftContext::of(&state);
+        state.inner.lock().unwrap().snapshot_epoch += 1;
+        assert!(context.is_current(&state), "an echo");
+        // A connection asked for ends it; one taken while it pends holds.
+        super::super::app::begin_connection(&state);
+        assert!(!context.is_current(&state));
+        let pending = DraftContext::of(&state);
+        state.inner.lock().unwrap().snapshot_epoch += 1;
+        assert!(
+            pending.is_current(&state),
+            "typing while a connection pends"
+        );
+        assert!(
+            !SessionToken::new(&state).is_current(&state),
+            "where a token for an action is refused"
         );
     }
     #[test]
