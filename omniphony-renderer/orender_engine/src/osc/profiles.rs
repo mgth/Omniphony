@@ -152,6 +152,16 @@ pub(crate) fn handle_profile_message(
         // at engine start, so the new profile keeps the file's.
         runtime_control::persist::store_live_into_config(control, None, &mut live);
         let mut render = live.render.unwrap_or_default();
+        // A copy of what plays, tracking source included: the active
+        // profile may keep a stored source this build does not know, the
+        // new one says the source in use.
+        if let Some(ht) = render
+            .binaural
+            .as_mut()
+            .and_then(|b| b.head_tracking.as_mut())
+        {
+            ht.settle_live_source();
+        }
         // What the user hears includes the measured filters no Save has
         // written yet: the new profile gets files of its own, and the
         // active profile keeps them unsaved.
@@ -771,6 +781,66 @@ mod tests {
         assert!(!saved_back(&path, "a"));
         assert!(control.config_dirty.load(Ordering::Relaxed));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The new profile is what plays, tracking source included, also where
+    /// the active profile's file holds a source this build does not know
+    /// (kept there) or the choice is not saved yet.
+    #[test]
+    fn create_stores_the_tracking_source_in_use() {
+        use renderer::binaural::HeadTrackingSource;
+        let source_of = |path: &std::path::Path, profile: &str| {
+            let config = Config::load_or_default(path);
+            let render = if profile == config.active_profile_name() {
+                config.render.clone().unwrap_or_default()
+            } else {
+                config.profiles[profile].clone()
+            };
+            render
+                .binaural
+                .and_then(|b| b.head_tracking)
+                .and_then(|h| h.source)
+        };
+        let on_disk = |path: &std::path::Path, source: &str| {
+            let mut config = Config::load_or_default(path);
+            let render = config.render.get_or_insert_with(Default::default);
+            render
+                .binaural
+                .get_or_insert_with(Default::default)
+                .head_tracking
+                .get_or_insert_with(Default::default)
+                .source = Some(source.to_owned());
+            config.save(path).unwrap();
+        };
+        // (live source, chosen since the load, what the file says meanwhile)
+        let cases = [
+            (HeadTrackingSource::Sony, false, Some("future_tracker")),
+            (HeadTrackingSource::Osc, false, Some("future_tracker")),
+            (HeadTrackingSource::Nx, true, Some("future_tracker")),
+            (HeadTrackingSource::Osc, true, Some("sony")),
+            (HeadTrackingSource::Sony, true, None),
+        ];
+        for (i, (live_source, chosen, file)) in cases.into_iter().enumerate() {
+            let (path, control) = two_profiles_with_an_unsaved_edit(&format!("create-source-{i}"));
+            if let Some(file) = file {
+                on_disk(&path, file);
+            }
+            {
+                let mut live = control.live.write();
+                live.binaural.tracking.source = live_source;
+                live.binaural.tracking.source_chosen = chosen;
+            }
+            run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["c"]);
+            let expected = live_source
+                .uses_helper()
+                .then(|| live_source.as_str().to_owned());
+            assert_eq!(source_of(&path, "c"), expected, "case {i}");
+            // The active profile's file is as it was.
+            assert_eq!(source_of(&path, "a").as_deref(), file, "case {i}");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("live_source"), "case {i}: {text}");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
     }
 
     /// A measured filter no Save has written is part of what the user hears:

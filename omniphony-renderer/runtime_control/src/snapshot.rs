@@ -862,6 +862,22 @@ pub fn build_live_state_bundle_with_host(
             args: vec![OscType::String(renderer_state_json)],
         }),
         OscPacket::Message(OscMessage {
+            // The pose in use, with the state it belongs to. The dedicated
+            // channel only speaks while a feed sends poses: one that a
+            // change of sensor put back to the front, or that was set by
+            // hand or moved by a recenter, has no later packet to tell it.
+            addr: crate::osc_contract::STATE_HEAD_POSE.to_string(),
+            args: [
+                live.binaural.head_pose.w,
+                live.binaural.head_pose.x,
+                live.binaural.head_pose.y,
+                live.binaural.head_pose.z,
+            ]
+            .into_iter()
+            .map(OscType::Float)
+            .collect(),
+        }),
+        OscPacket::Message(OscMessage {
             addr: crate::osc_contract::STATE_LAYOUT.to_string(),
             args: vec![OscType::String(layout_json)],
         }),

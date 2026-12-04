@@ -498,5 +498,6 @@ from the loudspeakers rather than the file, and `ratio` in the shape of
 `hrirEffective`, the set actually being convolved, and `hrirError`: when a SOFA file cannot be loaded the
 renderer falls back to the embedded KEMAR set, and these two say so
 (`hrirSource` keeps the request) — plus a dedicated lightweight
-`/omniphony/state/head_pose` (`ffff` = w x y z, ~30 Hz) for low-latency pose
-consumers such as the Studio 3D head.
+`/omniphony/state/head_pose` (`ffff` = w x y z, ~30 Hz while a feed sends
+poses, and once in every snapshot) for low-latency pose consumers such as
+the Studio 3D head.

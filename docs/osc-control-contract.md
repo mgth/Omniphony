@@ -361,13 +361,20 @@ is another sensor too: the OSC source's reference and calibration go back to
 neutral. In `config.yaml` the OSC source's are `head_tracking.reference_quat`
 / `axes_quat`, the helper sources' are under `head_tracking.sensors.<source>`;
 a recenter or a calibration writes the keys of the sensor it captured from
-and no other.
+and no other. An entry of `sensors` under a name this build has no source
+for is kept, whatever its value (the value, not its spelling or its place
+in the map).
 
-A change of where poses come from (the source, the OSC address or format,
-the Sony port) retires the pose the stream of before left: the head goes
-back to the front until the new stream sends one. A pose set by hand
-(`/control/head/orientation`, `/control/head/quat`) is not a stream's and
-stays. A message on the feed address that carries no orientation (a
+A change of sensor (the source, the OSC address, the Sony port) retires the
+pose the sensor of before left: the head goes back to the front until the
+new one sends a pose. A pose set by hand (`/control/head/orientation`,
+`/control/head/quat`) is not a sensor's and stays. A change of OSC format
+alone is the same sensor read another way: the rendered orientation is
+kept, and the sample and the calibration in progress taken from the packets
+read the old way are not: a recenter or a calibration capture is refused,
+and a calibration starts over, until a packet valid in the new format
+arrives. The stored reference and calibration stay, though they were
+captured in the old reading: recenter after changing the format. A message on the feed address that carries no orientation (a
 quaternion with no direction, a rotation vector longer than one, a value
 that is not a number, too few values) is ignored: it neither turns the head
 nor counts as the pose a recenter needs.
@@ -625,7 +632,7 @@ snapshot, but none commits the user's unsaved edits
 | Address | Args | Meaning |
 |---|---|---|
 | `/control/profile/switch` | name s, mode s? | Switch to a profile (refused if its layout file is missing). The outgoing profile's unsaved edits are discarded, unless `mode` is `"save"`: then they are saved into it first (the full Save), and a failed save cancels the switch. |
-| `/control/profile/create` | name s | Create a profile from the current state, unsaved edits included; the active profile's file and unsaved state are untouched. |
+| `/control/profile/create` | name s | Create a profile from the current state, unsaved edits included (the tracking source is the one in use, also where the active profile stores one this build does not know); the active profile's file and unsaved state are untouched. |
 | `/control/profile/delete` | name s | Delete a profile. Unsaved edits stay pending. |
 | `/control/profile/rename` | old s, new s | Rename a profile. Unsaved edits stay pending. |
 
@@ -841,7 +848,9 @@ exhaustive machine-readable list.
   `backend/file/error`: point-to-point replies to `/control/backend/file/*`.
 - **Head tracking** — `head_pose` (4-float quaternion `w,x,y,z`, broadcast at
   ~30 Hz while a tracking feed is active — OSC or the tracker helper — for
-  low-latency client display).
+  low-latency client display, and in every snapshot: a pose no feed
+  reports, set by hand or put back to the front by a change of sensor,
+  reaches clients that way).
 - **Metering / timing** — `clip`, `decode_time_ms`, `render_time_ms`,
   `write_time_ms`, `crossover_time_ms`, `frame_duration_ms`, `monitoring`,
   `loudness`, `realtime/{master_gain,speaker_gain}`.
