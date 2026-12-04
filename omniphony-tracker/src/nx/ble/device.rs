@@ -592,6 +592,12 @@ impl Connection {
         }
     }
 
+    /// Whether a loss of the link was seen since it was looked at: known at
+    /// once, without asking the Bluetooth stack.
+    pub fn seen_lost(&self) -> bool {
+        self.watch.lost()
+    }
+
     /// An error once the link was lost, even if it is up again: what a
     /// diagnostic read or counted across the loss says nothing about the
     /// tracker ([`NxError::LinkLost`]).

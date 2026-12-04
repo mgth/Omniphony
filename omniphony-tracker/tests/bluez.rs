@@ -410,6 +410,68 @@ fn a_stop_obeyed_late_is_a_stop() {
     }
 }
 
+/// A loss the link's watch saw ends a measurement at once, even while a
+/// check of the link is still waiting for the Bluetooth stack.
+#[test]
+fn a_loss_ends_a_measurement_while_a_link_check_hangs() {
+    let sim = Sim::new(&["hci0"]);
+    let address = sim.device("hci0", 1, |d| {
+        d.connected = true;
+        d.streaming = true;
+        d.slow_reads_after = Some((10, 8 * SECOND));
+        d.lose_link_after = Some(20);
+    });
+    let args = [
+        "probe",
+        "--rate",
+        "50",
+        "--secs",
+        "6",
+        "--address",
+        &address,
+    ];
+    let started = Instant::now();
+    let (ok, text) = diagnostic(&sim, &args);
+    assert!(!ok && !text.contains(" Hz "), "{text}");
+    assert!(text.contains("lost"), "{text}");
+    assert!(
+        started.elapsed() < 4 * SECOND,
+        "{:?}\n{text}",
+        started.elapsed()
+    );
+}
+
+/// A slow answer about the link does not move a stop's timing: the frames
+/// that came before the write are not counted as after it, and the delay to
+/// the stop is the tracker's, not the Bluetooth stack's.
+#[test]
+fn a_stop_is_timed_beside_a_slow_link_check() {
+    let sim = Sim::new(&["hci0"]);
+    let address = sim.device("hci0", 1, |d| {
+        d.connected = true;
+        d.streaming = true;
+        // Obeyed after 100 ms: a few frames follow the write.
+        d.apply_delay = Duration::from_millis(100);
+        d.slow_reads_after = Some((10, Duration::from_millis(1400)));
+    });
+    let args = ["probe", "--stop", "--secs", "1", "--address", &address];
+    let text = assert_ok(&sim, &args);
+    assert!(text.contains("— stream stopped"), "{text}");
+    let delay: u64 = text
+        .split_once(" ms after its acknowledgement")
+        .and_then(|(head, _)| head.rsplit_once('(')?.1.parse().ok())
+        .unwrap_or_else(|| panic!("no delay in {text}"));
+    assert!((50..400).contains(&delay), "{delay} ms\n{text}");
+    let during: u64 = text
+        .split_once(" until it took effect")
+        .and_then(|(head, _)| head.rsplit_once(", ")?.1.parse().ok())
+        .unwrap_or_else(|| panic!("no count in {text}"));
+    assert!(
+        (1..=15).contains(&during),
+        "{during} frames after the write\n{text}"
+    );
+}
+
 /// What was counted, read or listed over a link lost meanwhile says nothing
 /// about the tracker: every diagnostic fails, with no figure and no verdict.
 #[test]
@@ -1098,6 +1160,19 @@ fn a_scan_leaves_out_what_is_only_cached() {
     assert!(text.contains("AA:BB:CC:DD:EE:01"), "{text}");
     assert!(!text.contains("AA:BB:CC:DD:EE:02"), "{text}");
     assert!(text.contains("AA:BB:CC:DD:EE:03"), "{text}");
+    // `link` is said of the connected one only, the one heard has its signal.
+    let line = |n: u8| {
+        let address = format!("AA:BB:CC:DD:EE:0{n}");
+        text.lines()
+            .find(|l| l.starts_with(&address))
+            .unwrap_or_else(|| panic!("{address} not listed\n{text}"))
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(line(1), "-50", "{text}");
+    assert_eq!(line(3), "link", "{text}");
 }
 
 #[test]

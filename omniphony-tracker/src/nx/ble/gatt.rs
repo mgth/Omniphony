@@ -194,6 +194,7 @@ async fn probe_on(c: &Connection, action: ProbeAction, secs: u64) -> Result<(), 
                 written.expect("no quiet limit")?;
             }
         }
+        c.link_up().await?;
         print(format!(
             "{label:>12} -> {hz:>6.1} Hz  ({} frames, {} B)",
             counted.frames, counted.last_len
@@ -216,8 +217,7 @@ struct Counted {
     /// Size of the last one.
     last_len: usize,
     last_at: Option<Instant>,
-    /// When the measurement ended: before the link was validated, which
-    /// takes what the Bluetooth stack takes and belongs to no window.
+    /// When the measurement ended.
     ended: Instant,
 }
 
@@ -231,8 +231,14 @@ struct Counted {
 ///
 /// Invariant: the window is `until` and nothing else. The link is asked
 /// about beside the count, never in its way: a slow answer neither holds the
-/// frames back nor pushes the end of the window, and the final check comes
-/// after [`Counted::ended`] is taken.
+/// frames back nor pushes the end of the window. A loss the link's watch saw
+/// ends the count at the next tick, even while a check is pending.
+///
+/// No validation follows the count either, so that nothing sits between two
+/// windows of one measurement (frames that arrive meanwhile would be counted
+/// in the next, at the wrong time). The caller validates the link once, with
+/// [`Connection::link_up`], after the last window it reports and before it
+/// prints: the watch remembers any loss, so that covers every window before.
 async fn count<T>(
     c: &Connection,
     mut s: Pin<&mut impl Stream<Item = Frame>>,
@@ -274,15 +280,17 @@ async fn count<T>(
             out = &mut until => break Some(out),
             _ = &mut silence, if quiet.is_some() => break None,
             up = &mut checking, if !checking.is_terminated() => up?,
-            _ = check.tick(), if checking.is_terminated() => {
-                checking.set(c.link_up().fuse());
+            _ = check.tick() => {
+                if c.seen_lost() {
+                    return Err(NxError::LinkLost);
+                }
+                if checking.is_terminated() {
+                    checking.set(c.link_up().fuse());
+                }
             }
         }
     };
     counted.ended = Instant::now();
-    // A check still pending started before the end; a new one covers the
-    // whole window (the link's watch remembers any loss since it began).
-    c.link_up().await?;
     Ok((counted, out))
 }
 
@@ -341,6 +349,7 @@ async fn probe_stop(
             format!(" ({ms} ms after its acknowledgement)")
         })
         .unwrap_or_default();
+    c.link_up().await?;
     let verdict = stop_verdict(before.frames, during, quiet, after);
     let before = before.frames;
     let since = if quiet {
@@ -355,7 +364,8 @@ async fn probe_stop(
     .await
 }
 
-/// Count `a015` frames over `secs` on an already-subscribed connection.
+/// Count `a015` frames over `secs` on an already-subscribed connection; the
+/// caller validates the link before it reports them (see [`count`]).
 async fn count_frames(c: &Connection, notify_uuid: Uuid, secs: u64) -> Result<u64, NxError> {
     let s = stream::frames_on(&c.peripheral, notify_uuid).await?;
     futures::pin_mut!(s);
@@ -412,6 +422,7 @@ async fn kick_on(c: &Connection, secs: u64, rearm: bool) -> Result<(), NxError> 
     let secs = secs.max(1);
 
     let before = count_frames(c, notify_char.uuid, secs).await?;
+    c.link_up().await?;
     print(format!(
         "baseline:      {before:>4} frames / {secs}s  ({:.1} Hz)",
         before as f64 / secs as f64
@@ -432,6 +443,7 @@ async fn kick_on(c: &Connection, secs: u64, rearm: bool) -> Result<(), NxError> 
         print("control: NO re-arm — measuring a second window to test self-recovery…").await?;
     }
     let after = count_frames(c, notify_char.uuid, secs).await?;
+    c.link_up().await?;
     print(format!(
         "after:         {after:>4} frames / {secs}s  ({:.1} Hz)",
         after as f64 / secs as f64
