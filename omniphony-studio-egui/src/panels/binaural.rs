@@ -985,10 +985,63 @@ impl StudioSpike {
     }
 }
 
-/// The readout's angles, from the tracker's quaternion.
+/// The readout's angles, from the rendered quaternion: the inverse of the
+/// renderer's `HeadPose::from_euler_deg`, which composes yaw about Z, then
+/// pitch about X, then roll about Y (q = qz·qx·qy).
 fn euler_degrees(w: f32, x: f32, y: f32, z: f32) -> (f32, f32, f32) {
-    let yaw = (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z));
-    let pitch = (2.0 * (w * x - z * y)).clamp(-1.0, 1.0).asin();
-    let roll = (2.0 * (w * y + z * x)).atan2(1.0 - 2.0 * (x * x + y * y));
+    let yaw = (2.0 * (w * z - x * y)).atan2(1.0 - 2.0 * (x * x + z * z));
+    let pitch = (2.0 * (w * x + y * z)).clamp(-1.0, 1.0).asin();
+    let roll = (2.0 * (w * y - x * z)).atan2(1.0 - 2.0 * (x * x + y * y));
     (yaw.to_degrees(), pitch.to_degrees(), roll.to_degrees())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::euler_degrees;
+
+    /// `HeadPose::from_euler_deg` as the renderer builds it: qz·qx·qy.
+    fn from_euler_deg(yaw: f32, pitch: f32, roll: f32) -> [f32; 4] {
+        let mul = |a: [f32; 4], b: [f32; 4]| {
+            [
+                a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+                a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+                a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+                a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+            ]
+        };
+        let half = |deg: f32| (deg.to_radians() * 0.5).sin_cos();
+        let (sy, cy) = half(yaw);
+        let (sp, cp) = half(pitch);
+        let (sr, cr) = half(roll);
+        mul(
+            mul([cy, 0.0, 0.0, sy], [cp, sp, 0.0, 0.0]),
+            [cr, 0.0, sr, 0.0],
+        )
+    }
+
+    /// Each angle reads back where it was set, mixed axes included, for
+    /// either sign of the quaternion.
+    #[test]
+    fn the_readout_decodes_the_renderers_rotation_order() {
+        for (yaw, pitch, roll) in [
+            (90.0, 0.0, 0.0),
+            (0.0, 30.0, 0.0),
+            (0.0, 0.0, 30.0),
+            (90.0, 30.0, 0.0),
+            (45.0, 30.0, 20.0),
+            (-120.0, -40.0, 75.0),
+            (170.0, 10.0, -160.0),
+        ] {
+            let [w, x, y, z] = from_euler_deg(yaw, pitch, roll);
+            for sign in [1.0, -1.0] {
+                let (a, b, c) = euler_degrees(sign * w, sign * x, sign * y, sign * z);
+                for (got, want) in [(a, yaw), (b, pitch), (c, roll)] {
+                    assert!(
+                        (got - want).abs() < 1e-3,
+                        "{yaw}/{pitch}/{roll} read as {a}/{b}/{c}"
+                    );
+                }
+            }
+        }
+    }
 }

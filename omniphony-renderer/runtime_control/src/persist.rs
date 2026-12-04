@@ -274,6 +274,28 @@ pub fn store_live_into_config(
     host: Option<&dyn HostControlHandler>,
     config: &mut renderer::config::Config,
 ) {
+    store_live(control, host, config, true);
+}
+
+/// [`store_live_into_config`] for a new config that copies what plays (a
+/// profile created from the live state): each sensor's frame is the one the
+/// live state reads, neutral included, never what `config` held for it.
+pub fn store_live_copy_into_config(
+    control: &Arc<RendererControl>,
+    config: &mut renderer::config::Config,
+) {
+    store_live(control, None, config, false);
+}
+
+/// `keep_unread_frames`: whether a sensor the live state never captured
+/// nor read keeps the frame `config` holds for it (an update of the file
+/// the state came from), or reads neutral like it does live (a copy).
+fn store_live(
+    control: &Arc<RendererControl>,
+    host: Option<&dyn HostControlHandler>,
+    config: &mut renderer::config::Config,
+    keep_unread_frames: bool,
+) {
     let live = control.live.read();
     let render = config.render.get_or_insert_with(Default::default);
     // The sensors whose captures the config held, before the options below
@@ -357,7 +379,7 @@ pub fn store_live_into_config(
             continue;
         };
         let known = tracking.frames.get(&sensor);
-        if known.is_none() && Some(&sensor) == stored_sensors[i].as_ref() {
+        if keep_unread_frames && known.is_none() && Some(&sensor) == stored_sensors[i].as_ref() {
             continue;
         }
         let frame = known.unwrap_or_default();

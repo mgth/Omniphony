@@ -968,7 +968,7 @@
   "help.speaker.name": "El nombre del altavoz en el layout. El mapeo de canales por nombre y el enrutamiento directo encuentran los altavoces por él, así que usa las etiquetas estándar (L, R, C, Ls…) cuando correspondan.",
   "help.twoDSources.surroundPlacement": "Dónde va el par surround (Ls/Rs) de un flujo 4.x/5.x: a los lados (unos ±90°) o detrás (unos ±135°). Con Trasero, un surround enrutado en directo va a un altavoz trasero si el layout lo tiene. Los flujos que ya incluyen canales traseros (7.x) no se ven afectados.",
   "help.log.level": "Cuánto informa el renderer en este registro, desde solo errores hasta cada mensaje de depuración. Cambia la verbosidad del propio renderer, no solo lo que se muestra.",
-  "help.binaural.pose": "La orientación de la cabeza que usa el renderizador: guiñada, cabeceo y alabeo en grados. Sigue al tracker mientras envía poses, si no una orientación fijada a mano, y vale 0 / 0 / 0 cuando nada ha girado la cabeza. Solo lectura.",
+  "help.binaural.pose": "La orientación de la cabeza que usa el renderizador: guiñada, cabeceo y alabeo en grados. Es la última orientación aplicada, del tracker o fijada a mano, y sigue en uso hasta que otra pose o un ajuste la cambie, también cuando el tracker deja de enviar. Vale 0 / 0 / 0 cuando nada ha girado la cabeza. Solo lectura.",
   "help.objectTestPeriod": "Segundos de una vuelta completa. Lento para seguir de cerca el paneo, rápido para oír el círculo como una trayectoria.",
   "objectTest.radius": "Radio",
   "objectTest.radiusOff": "apagado",
