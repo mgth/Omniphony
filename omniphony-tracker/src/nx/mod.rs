@@ -37,8 +37,13 @@ const IDLE_REMINDER: Duration = Duration::from_secs(120);
 const TICK: Duration = Duration::from_millis(250);
 /// How often a silent link is asked whether it is still connected.
 const LINK_CHECK_EVERY: Duration = Duration::from_secs(1);
-/// Upper bound on the disconnect issued at shutdown.
+/// Upper bound on a disconnect while running.
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// What the exit gives the releases of the links made here, all at once:
+/// under the process's hard shutdown grace (1 s, `main.rs`).
+const EXIT_RELEASE: Duration = Duration::from_millis(800);
+/// Pause before a refused release is asked again.
+const RELEASE_RETRY: Duration = Duration::from_millis(100);
 
 const NOT_FOUND_HINT: &str =
     "tracker not found — it is asleep or out of range; short-press its button to wake it";
@@ -91,8 +96,14 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
     let mut opened: Vec<Opened> = Vec::new();
     let result = sessions(opts, out, shutdown, &mut adapters, &mut opened).await;
     // Whichever way the loop ended: no link made here outlives the process,
-    // not even one whose release failed.
-    release_leftovers(&mut opened, None).await;
+    // not even one whose release failed. All of them at once, each asked
+    // again while refused, within what the exit leaves.
+    let budget = if shutdown.requested() {
+        EXIT_RELEASE
+    } else {
+        DISCONNECT_TIMEOUT
+    };
+    release_leftovers(&mut opened, None, budget, true).await;
     result
 }
 
@@ -169,7 +180,7 @@ async fn sessions(
 
         // A link made here and left up by a release that failed is not this
         // tracker's: released before another one is brought up.
-        release_leftovers(opened, Some(&id)).await;
+        release_leftovers(opened, Some(&id), DISCONNECT_TIMEOUT, false).await;
         // From before the link is looked at: a link lost later, even for a
         // moment, is no longer the one found or made here.
         let held = opened
@@ -210,9 +221,9 @@ async fn sessions(
                 }
                 _ = wait_shutdown(shutdown) => {
                     // Drop the pending connect so BlueZ does not complete it
-                    // for nobody.
+                    // for nobody: with the other links made here, on exit.
                     if requested {
-                        cancel_pending(opened, &target, &watch).await;
+                        keep_pending(opened, &target, &watch);
                     }
                     return Ok(());
                 }
@@ -253,14 +264,16 @@ async fn sessions(
                         warn!("subscribing to the tracker failed: {e} — retrying");
                         out.set_state(State::Connecting, Some(e.to_string()));
                     }
-                    if still_ours(opened, &id, &watch)
+                    let ours = still_ours(opened, &id, &watch);
+                    // On exit, released with the other links made here.
+                    if interrupted {
+                        return Ok(());
+                    }
+                    if ours
                         && let Ok(Ok(())) =
                             tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await
                     {
                         opened.retain(|o| o.peripheral.id() != id);
-                    }
-                    if interrupted {
-                        return Ok(());
                     }
                     // Another adapter may be allowed what this one is refused.
                     if !adapters.replace_if_gone().await? {
@@ -330,6 +343,12 @@ async fn sessions(
         // is whoever reconnected's, and nothing of it is released here.
         let lost = watch.lost();
         let ours = still_ours(opened, &id, &watch);
+        if shutdown.requested() {
+            // A link made here is released with the others, at once, by the
+            // exit. A borrowed one keeps its link; the subscription ends
+            // with this process.
+            break;
+        }
         let release = async {
             if lost {
                 Ok(())
@@ -348,9 +367,6 @@ async fn sessions(
             }
             Ok(Err(e)) => debug!(ours, "release failed: {e}"),
             Err(_) => debug!(ours, "release timed out"),
-        }
-        if shutdown.requested() {
-            break;
         }
         if streamed {
             tried.clear();
@@ -399,6 +415,19 @@ fn keep_opened(
     }
 }
 
+/// Record a connection this process asked for and has not seen made, to be
+/// cancelled with the links made here. Whatever the watch saw fall while it
+/// was pending (a waking tracker reached and not held) was not that link:
+/// once made, it is this process's, and is released as such.
+fn keep_pending(
+    opened: &mut Vec<Opened>,
+    target: &btleplug::platform::Peripheral,
+    watch: &ble::LinkWatch,
+) {
+    watch.made();
+    keep_opened(opened, target, watch);
+}
+
 /// Drop a connection this process asked for and gave up waiting on. One whose
 /// cancel failed or timed out may still complete: it is kept as made here, to
 /// be released with the others ([`release_leftovers`]).
@@ -412,46 +441,67 @@ async fn cancel_pending(
         Ok(Ok(())) => opened.retain(|o| o.peripheral.id() != target.id()),
         Ok(Err(e)) => {
             debug!("cancelling the pending connection failed: {e}");
-            keep_opened(opened, target, watch);
+            keep_pending(opened, target, watch);
         }
         Err(_) => {
             debug!("cancelling the pending connection timed out");
-            keep_opened(opened, target, watch);
+            keep_pending(opened, target, watch);
         }
     }
 }
 
-/// Release the links made here that a release left up, but the one of `keep`
-/// (the tracker about to be used again). One lost since is forgotten: what is
-/// up now is whoever reconnected's. One whose release fails again is kept,
-/// for the next attempt or the exit.
+/// Release the links made here, but the one of `keep` (the tracker about to
+/// be used again), all at once and each within `budget`: one that stalls
+/// does not hold back the others. One lost since is forgotten: what is up
+/// now is whoever reconnected's. With `again`, a refused release is asked
+/// again while the budget lasts. One still up after that is kept, for the
+/// next attempt or the exit.
 async fn release_leftovers(
     opened: &mut Vec<Opened>,
     keep: Option<&btleplug::platform::PeripheralId>,
+    budget: Duration,
+    again: bool,
 ) {
     use btleplug::api::Peripheral as _;
-    let mut kept = Vec::new();
-    for o in opened.drain(..) {
-        if keep.is_some_and(|k| *k == o.peripheral.id()) {
-            kept.push(o);
-            continue;
-        }
-        if o.watch.lost() {
-            continue;
-        }
-        match tokio::time::timeout(DISCONNECT_TIMEOUT, o.peripheral.disconnect()).await {
-            Ok(Ok(())) => debug!("released a link left up"),
-            Ok(Err(e)) => {
-                warn!("releasing a link left up failed: {e}");
-                kept.push(o);
-            }
-            Err(_) => {
-                warn!("releasing a link left up timed out");
-                kept.push(o);
-            }
+    let deadline = tokio::time::Instant::now() + budget;
+    let (kept, leftovers): (Vec<_>, Vec<_>) = opened
+        .drain(..)
+        .partition(|o| keep.is_some_and(|k| *k == o.peripheral.id()));
+    let released =
+        futures::future::join_all(leftovers.iter().map(|o| release_one(o, deadline, again))).await;
+    *opened = kept;
+    for (o, released) in leftovers.into_iter().zip(released) {
+        if !released {
+            warn!(
+                address = %ble::device_address(&o.peripheral),
+                "a link made here could not be released"
+            );
+            opened.push(o);
         }
     }
-    *opened = kept;
+}
+
+/// Disconnect one link made here, unless it fell meanwhile. Whether it is
+/// gone (released, or lost to whoever has it now).
+async fn release_one(o: &Opened, deadline: tokio::time::Instant, again: bool) -> bool {
+    use btleplug::api::Peripheral as _;
+    loop {
+        if o.watch.lost() {
+            return true;
+        }
+        match tokio::time::timeout_at(deadline, o.peripheral.disconnect()).await {
+            Ok(Ok(())) => {
+                debug!("released a link made here");
+                return true;
+            }
+            Ok(Err(e)) => debug!("releasing a link made here failed: {e}"),
+            Err(_) => return false,
+        }
+        if !again || tokio::time::Instant::now() + RELEASE_RETRY >= deadline {
+            return false;
+        }
+        tokio::time::sleep(RELEASE_RETRY).await;
+    }
 }
 
 /// Forward frames until shutdown, the stream ends, or the link drops. When the

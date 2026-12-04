@@ -52,7 +52,15 @@ impl std::str::FromStr for DeviceAddress {
 
     fn from_str(s: &str) -> Result<Self, NxError> {
         let invalid = || NxError::InvalidAddress(s.to_owned(), ADDRESS_FORM);
-        s.trim().parse().map(Self).map_err(|_| invalid())
+        let s = s.trim();
+        // Hex digits and separators only, checked first: btleplug's MAC
+        // parser cuts the text at byte offsets (a multibyte character there
+        // panics) and lets a sign through in front of each byte.
+        let allowed = |c: char| c.is_ascii_hexdigit() || c == ':' || c == '-';
+        if !s.chars().all(allowed) {
+            return Err(invalid());
+        }
+        s.parse().map(Self).map_err(|_| invalid())
     }
 }
 
@@ -1086,7 +1094,16 @@ mod tests {
         for other in others {
             assert_eq!(other.parse::<DeviceAddress>().unwrap(), address, "{other}");
         }
-        for wrong in [foreign, "not an address", "", "AA:BB:CC:DD:EE"] {
+        for wrong in [
+            foreign,
+            "not an address",
+            "",
+            "AA:BB:CC:DD:EE",
+            // Twelve bytes, a multibyte character across a byte boundary.
+            "a€aaaaaaaa",
+            "+a+b+c+d+e+f",
+            "+a:+b:+c:+d:+e:+f",
+        ] {
             assert!(
                 matches!(
                     wrong.parse::<DeviceAddress>(),
