@@ -291,7 +291,11 @@ so a client knows the change is not instant. `head_tracking` has none: each
 incoming packet is matched against the address as it arrives, and a change of
 the tracker-helper source or port is followed by the engine's helper
 supervisor at the next rendered frame (the helper restarts; its progress is
-published as `binaural.tracking.helper`). Rows whose
+published as `binaural.tracking.helper`). That supervisor is not in this
+revision: `head_tracking_source` and `head_tracking_sony_port` are stored,
+published and saved, a helper source stops the OSC poses from being read,
+and `binaural.tracking.helper` stays `off` (see the note in
+`docs/osc-control-contract.md`). Rows whose
 pre-registry address takes another shape (one ear of the pair, by index)
 declare `LegacyAddr::None` and are reached through the generic setters only.
 

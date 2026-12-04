@@ -2284,7 +2284,7 @@ mod head_capture_tests {
                 std::time::Instant::now(),
             );
         };
-        let reference = || ctx.renderer.live.read().binaural.tracking.reference;
+        let reference = || ctx.renderer.live.read().binaural.tracking.reference();
         let recenter = || {
             let msg = message(osc_contract::CONTROL_HEAD_RECENTER, vec![]);
             head_recenter(&msg, &ctx).unwrap()

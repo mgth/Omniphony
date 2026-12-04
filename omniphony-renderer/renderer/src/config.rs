@@ -557,8 +557,21 @@ pub struct HeadTrackingConfig {
     // developer override), never from this machine-wide file. A file that
     // still has the key keeps it in `extra`, unread.
     /// UDP port of the Sony Head Tracker app (`sony` source). Absent → 4243.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sony_port: Option<u16>,
+    /// Wider than a port so that a value out of range is brought into it
+    /// like one given on the command line, instead of failing the whole
+    /// file.
+    #[serde(
+        default,
+        deserialize_with = "lenient_port",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sony_port: Option<i64>,
+    /// Written only in the handoff of an unsaved state to the next engine
+    /// instance, never by a Save: a source was chosen and not saved yet
+    /// (`HeadTracking::source_chosen`), so the Save to come replaces a
+    /// stored source this build does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_chosen: Option<bool>,
     /// OSC address carrying the head orientation. Empty/None → tracking disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_address: Option<String>,
@@ -576,6 +589,13 @@ pub struct HeadTrackingConfig {
     /// head's).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub axes_quat: Option<[f32; 4]>,
+    /// The same two captures for the sensors of the helper sources, by
+    /// source name (`nx`, `sony`): a reference and a calibration describe
+    /// how one sensor sits on the head, so each source keeps its own, and
+    /// the two keys above are the OSC source's. A name this build does not
+    /// know is kept as written.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sensors: std::collections::BTreeMap<String, SensorFrameConfig>,
     /// Exponential orientation smoothing in [0, 0.999]: 0 = instant, higher =
     /// smoother/laggier. Absent → the tracker default.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -587,6 +607,120 @@ pub struct HeadTrackingConfig {
     /// See `Config::extra` — preserve unknown keys through round-trips.
     #[serde(flatten, default, skip_serializing_if = "Mapping::is_empty")]
     pub extra: Mapping,
+}
+
+/// One sensor's recenter reference and axis calibration
+/// ([`HeadTrackingConfig::sensors`]).
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
+pub struct SensorFrameConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_quat: Option<[f32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axes_quat: Option<[f32; 4]>,
+    /// See `Config::extra` — preserve unknown keys through round-trips.
+    #[serde(flatten, default, skip_serializing_if = "Mapping::is_empty")]
+    pub extra: Mapping,
+}
+
+/// A port as the YAML gives it, whatever its shape: an integer, a number
+/// with a fraction (rounded), or one written as text, like the values a
+/// client sends. Anything else is read as absent rather than failing the
+/// whole file for one key.
+fn lenient_port<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, D::Error> {
+    use serde::de::{self, IgnoredAny, MapAccess, SeqAccess};
+    struct Port;
+    fn number(n: f64) -> Option<i64> {
+        n.is_finite().then(|| n.round() as i64)
+    }
+    fn not_a_port() -> Option<i64> {
+        log::warn!("render.binaural.head_tracking.sony_port: not a port, ignored");
+        None
+    }
+    impl<'de> de::Visitor<'de> for Port {
+        type Value = Option<i64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a port number")
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(i64::try_from(v).unwrap_or(i64::MAX)))
+        }
+        fn visit_i128<E>(self, v: i128) -> Result<Self::Value, E> {
+            Ok(Some(v.clamp(i64::MIN.into(), i64::MAX.into()) as i64))
+        }
+        fn visit_u128<E>(self, v: u128) -> Result<Self::Value, E> {
+            Ok(Some(i64::try_from(v).unwrap_or(i64::MAX)))
+        }
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(number(v).or_else(not_a_port))
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            let v = v.trim();
+            Ok(v.parse::<i64>()
+                .ok()
+                .or_else(|| v.parse::<f64>().ok().and_then(number))
+                .or_else(not_a_port))
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(not_a_port())
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D: de::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+            de.deserialize_any(Port)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(not_a_port())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(not_a_port())
+        }
+    }
+    de.deserialize_any(Port)
+}
+
+impl HeadTrackingConfig {
+    /// The stored reference and calibration of `source`'s sensor.
+    pub fn frame_quats(&self, source: &str) -> (Option<[f32; 4]>, Option<[f32; 4]>) {
+        if source == "osc" {
+            return (self.reference_quat, self.axes_quat);
+        }
+        self.sensors
+            .get(source)
+            .map_or((None, None), |s| (s.reference_quat, s.axes_quat))
+    }
+
+    /// Where `source`'s sensor keeps its reference and calibration, made if
+    /// absent; [`prune_sensors`](Self::prune_sensors) drops what stays empty.
+    pub fn frame_quats_mut(
+        &mut self,
+        source: &str,
+    ) -> (&mut Option<[f32; 4]>, &mut Option<[f32; 4]>) {
+        if source == "osc" {
+            return (&mut self.reference_quat, &mut self.axes_quat);
+        }
+        let sensor = self.sensors.entry(source.to_owned()).or_default();
+        (&mut sensor.reference_quat, &mut sensor.axes_quat)
+    }
+
+    /// Drop the sensors of this build's sources that hold nothing, to keep
+    /// the YAML clean. Another name is not ours to remove.
+    pub fn prune_sensors(&mut self) {
+        self.sensors.retain(|name, s| {
+            !crate::binaural::HeadTrackingSource::ALL.contains(&name.as_str())
+                || s.reference_quat.is_some()
+                || s.axes_quat.is_some()
+                || !s.extra.is_empty()
+        });
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -1838,6 +1972,84 @@ mod tests {
             !bare.contains("source") && !bare.contains("sony"),
             "None should omit the keys: {bare}"
         );
+    }
+
+    /// A port out of a port's range does not fail the whole file: it loads,
+    /// for the option to bring it into its range.
+    #[test]
+    fn head_tracking_port_out_of_range_still_loads_the_file() {
+        for (yaml, port) in [
+            ("sony_port: 0\nosc_address: /rot\n", 0),
+            ("sony_port: 65536\nosc_address: /rot\n", 65536),
+            ("sony_port: -1\nosc_address: /rot\n", -1),
+            (
+                "sony_port: 99999999999\nosc_address: /rot\n",
+                99_999_999_999,
+            ),
+            (
+                "sony_port: 99999999999999999999\nosc_address: /rot\n",
+                i64::MAX,
+            ),
+            ("sony_port: 4243.0\nosc_address: /rot\n", 4243),
+            ("sony_port: 4243.6\nosc_address: /rot\n", 4244),
+            ("sony_port: 1e5\nosc_address: /rot\n", 100_000),
+            ("sony_port: \"4251\"\nosc_address: /rot\n", 4251),
+            ("sony_port: ' 4251.2 '\nosc_address: /rot\n", 4251),
+        ] {
+            let ht: HeadTrackingConfig = serde_yaml_ng::from_str(yaml).expect(yaml);
+            assert_eq!(ht.sony_port, Some(port), "{yaml}");
+            assert_eq!(ht.osc_address.as_deref(), Some("/rot"), "{yaml}");
+        }
+        // No port at all: absent, and the rest of the file still loads.
+        for yaml in [
+            "sony_port: ~\nosc_address: /rot\n",
+            "sony_port: no\nosc_address: /rot\n",
+            "sony_port: [4243]\nosc_address: /rot\n",
+            "sony_port: {a: 1}\nosc_address: /rot\n",
+            "sony_port: .nan\nosc_address: /rot\n",
+            "sony_port: port\nosc_address: /rot\n",
+            "osc_address: /rot\n",
+        ] {
+            let ht: HeadTrackingConfig = serde_yaml_ng::from_str(yaml).expect(yaml);
+            assert_eq!(ht.sony_port, None, "{yaml}");
+            assert_eq!(ht.osc_address.as_deref(), Some("/rot"), "{yaml}");
+        }
+    }
+
+    /// Each helper source's sensor has its own reference and calibration
+    /// under `sensors`; the top-level keys stay the OSC source's, where
+    /// older files have them. Unknown sensors and keys are kept.
+    #[test]
+    fn head_tracking_sensor_frames_are_kept_per_source() {
+        let q = [0.5, 0.5, 0.5, 0.5];
+        let r = [0.0, 1.0, 0.0, 0.0];
+        let yaml = "reference_quat: [0.5, 0.5, 0.5, 0.5]\nsensors:\n  nx:\n    axes_quat: [0.0, 1.0, 0.0, 0.0]\n    later: 1\n  future:\n    reference_quat: [0.0, 1.0, 0.0, 0.0]\n  empty_future: {}\n";
+        let mut ht: HeadTrackingConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(ht.frame_quats("osc"), (Some(q), None));
+        assert_eq!(ht.frame_quats("nx"), (None, Some(r)));
+        assert_eq!(ht.frame_quats("sony"), (None, None));
+
+        *ht.frame_quats_mut("sony").0 = Some(q);
+        *ht.frame_quats_mut("nx").1 = None;
+        *ht.frame_quats_mut("osc").1 = Some(r);
+        ht.prune_sensors();
+        assert_eq!(ht.frame_quats("osc"), (Some(q), Some(r)));
+        assert_eq!(ht.frame_quats("sony"), (Some(q), None));
+        assert!(ht.sensors.contains_key("nx"), "its unknown key keeps it");
+        assert!(ht.sensors.contains_key("future"));
+        assert!(ht.sensors.contains_key("empty_future"), "not ours to prune");
+
+        // Emptied ones leave no trace.
+        *ht.frame_quats_mut("sony").0 = None;
+        ht.prune_sensors();
+        assert!(!ht.sensors.contains_key("sony"));
+        let back = serde_yaml_ng::to_string(&ht).unwrap();
+        assert!(back.contains("later") && back.contains("future"), "{back}");
+        let mut plain = HeadTrackingConfig::default();
+        let _ = plain.frame_quats_mut("nx");
+        plain.prune_sensors();
+        let bare = serde_yaml_ng::to_string(&plain).unwrap();
+        assert!(!bare.contains("sensors"), "{bare}");
     }
 
     /// `helper_path` was removed (the helper is found where it is installed,

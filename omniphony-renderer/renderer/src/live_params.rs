@@ -2195,8 +2195,28 @@ pub fn note_tracking_writes(base: &LiveParams, draft: &mut LiveParams) {
     // A helper source's poses are refused while the output is not binaural,
     // so the sample from before is not its latest.
     let refused = old.output_mode != new.output_mode && new.tracking.source.uses_helper();
+    // Which helper is called for, if any: another one is another selection,
+    // also when it is the one of before chosen again.
+    let wanted = |b: &BinauralLiveParams| {
+        (b.output_mode == OutputMode::Binaural && b.tracking.source.uses_helper()).then(|| {
+            (
+                b.tracking.source,
+                crate::binaural::HelperSpec::port_for(&b.tracking),
+            )
+        })
+    };
+    let reselected = wanted(old) != wanted(new);
     draft.binaural.tracking.helper_revision =
         base.binaural.tracking.helper_revision + u64::from(changed);
+    draft.binaural.tracking.helper_selection =
+        base.binaural.tracking.helper_selection + u64::from(reselected);
+    // The sessions ended stay ended, whatever replaced the params (a profile
+    // applied to the running engine starts from the defaults).
+    draft.binaural.tracking.helper_session = base
+        .binaural
+        .tracking
+        .helper_session
+        .max(draft.binaural.tracking.helper_session);
     if refused || !base.binaural.tracking.same_stream(&draft.binaural.tracking) {
         draft.binaural.tracking.forget_samples();
     }
@@ -3325,10 +3345,10 @@ mod helper_revision_tests {
             feed();
             write(change);
             assert_eq!(captured(), (false, 0), "change {i}");
-            let reference = control.live.read().binaural.tracking.reference;
+            let reference = control.live.read().binaural.tracking.reference();
             write(&|t| assert!(t.recenter().is_err(), "change {i}"));
             let live = control.live.read();
-            assert_eq!(live.binaural.tracking.reference, reference, "change {i}");
+            assert_eq!(live.binaural.tracking.reference(), reference, "change {i}");
         }
         // An unrelated write shares the address with the copy it started from.
         let address = || {
@@ -3386,5 +3406,110 @@ mod helper_revision_tests {
         // Nor does a read-only guard.
         drop(control.live.write());
         assert_eq!(revision(), after + 1);
+    }
+
+    /// A helper source left and chosen again is another selection: what was
+    /// reported for the first one is not about the second. Every way to
+    /// call for another helper counts, and nothing else does.
+    #[test]
+    fn a_helper_chosen_again_is_another_selection() {
+        use crate::binaural::{HeadTrackerReport, HeadTrackerStatus, HelperSpec, HelperState};
+        let control = crate::test_support::fixture_control();
+        control.live.write().binaural.output_mode = super::OutputMode::Binaural;
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Sony;
+        let spec = || HelperSpec::from_tracking(&control.live.read().binaural.tracking).unwrap();
+        let first = spec();
+        let report = HeadTrackerReport {
+            status: HeadTrackerStatus::engine(HelperState::Receiving, None),
+            about: Some(first.clone()),
+        };
+        let shown = || {
+            let live = control.live.read();
+            report.shown_for(&live.binaural.tracking, true).is_some()
+        };
+        assert!(shown());
+
+        // Writes the helper does not depend on keep the selection.
+        control.live.write().binaural.tracking.smoothing = 0.5;
+        control.live.write().binaural.tracking.helper_selection = 0;
+        control.live.write().master_gain = 0.5;
+        assert_eq!(spec(), first);
+        assert!(shown());
+
+        // Each round trip ends on the same options and another selection.
+        let trips: [(
+            &dyn Fn(&mut super::LiveParams),
+            &dyn Fn(&mut super::LiveParams),
+        ); 4] = [
+            (
+                &|l| l.binaural.tracking.source = HeadTrackingSource::Osc,
+                &|l| l.binaural.tracking.source = HeadTrackingSource::Sony,
+            ),
+            (
+                &|l| l.binaural.tracking.source = HeadTrackingSource::Nx,
+                &|l| l.binaural.tracking.source = HeadTrackingSource::Sony,
+            ),
+            (&|l| l.binaural.tracking.sony_port = 4251, &|l| {
+                l.binaural.tracking.sony_port = crate::binaural::DEFAULT_SONY_PORT
+            }),
+            (
+                &|l| l.binaural.output_mode = super::OutputMode::SpeakerArray,
+                &|l| l.binaural.output_mode = super::OutputMode::Binaural,
+            ),
+        ];
+        let mut last = first.clone();
+        for (i, (away, back)) in trips.iter().enumerate() {
+            away(&mut control.live.write());
+            assert!(!shown(), "away {i}");
+            back(&mut control.live.write());
+            let now = spec();
+            assert_eq!((now.source, now.sony_port), (first.source, first.sony_port));
+            assert!(now.selection > last.selection, "trip {i}");
+            assert!(!shown(), "back {i}");
+            last = now;
+        }
+        // Away and back within one write is no other helper.
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.source = HeadTrackingSource::Nx;
+            live.binaural.tracking.source = HeadTrackingSource::Sony;
+        }
+        assert_eq!(spec(), last);
+    }
+
+    /// The helper sessions ended stay ended when the params are replaced
+    /// whole (a profile applied to the running engine starts from the
+    /// defaults): a pose of an ended session is not accepted again.
+    #[test]
+    fn the_ended_helper_sessions_survive_a_replacement_of_the_params() {
+        let control = crate::test_support::fixture_control();
+        let session = || control.live.read().binaural.tracking.helper_session;
+        control
+            .live
+            .write()
+            .binaural
+            .tracking
+            .end_helper_sessions(5);
+        assert_eq!(session(), 5);
+        *control.live.write() = super::LiveParams::default();
+        assert_eq!(session(), 5, "replaced by the defaults");
+        control.live.write().binaural.tracking = Default::default();
+        assert_eq!(session(), 5, "the tracking block replaced");
+        control.live.write().binaural.tracking.helper_session = 2;
+        assert_eq!(session(), 5, "never lowered");
+        control
+            .live
+            .write()
+            .binaural
+            .tracking
+            .end_helper_sessions(4);
+        assert_eq!(session(), 5, "a late call for an older session");
+        control
+            .live
+            .write()
+            .binaural
+            .tracking
+            .end_helper_sessions(6);
+        assert_eq!(session(), 6);
     }
 }
