@@ -135,6 +135,14 @@ pub struct Live {
     /// was typed over the values of the profile of before ends there, while
     /// the session and profile (`layout_context_generation`) are the same.
     pub(crate) values_generation: u64,
+    /// Advanced by what the renderer says that makes it another
+    /// destination for a command already queued: another active profile,
+    /// a registration that ended, a connection made anew. A command queued
+    /// by a guarded commit carries the value it was queued under, and the
+    /// transport drops it when this has moved (`Control::Send::destination`).
+    /// Not advanced by what is asked here: the commands of the operation
+    /// asked are for the destination it was asked of.
+    pub(crate) destination_generation: u64,
     /// A profile operation asked for, or a profile announced, whose values
     /// the model does not hold yet.
     pub(crate) profile_settle: ProfileSettle,
@@ -625,6 +633,7 @@ impl Live {
             snapshot_epoch: 0,
             layout_context_generation: 0,
             values_generation: 0,
+            destination_generation: 0,
             profile_settle: Default::default(),
             pending_connection_request: None,
             queued_connection_request: None,
@@ -761,53 +770,67 @@ impl ProfileOp {
 ///   order before anything sent after them, so until the last is answered
 ///   neither a field's value nor an action on the profiles (a copy of "the
 ///   current one") is about the profile shown;
-/// - the values of a profile just announced, until the snapshot that brings
-///   them. The profile shown is the right one; only the fields are the one
-///   of before's. Actions on the profile itself are not held back.
+/// - the values of the profile shown, from its announcement (or a
+///   connection made anew) to the whole snapshot that brings them. The
+///   profile shown is the right one; only the fields are the one of
+///   before's. Actions on the profile itself are not held back.
 ///
 /// An operation is answered by an announcement that shows it done
 /// ([`ProfileOp::done_in`]), or by the error the renderer broadcasts when
-/// it refuses one. An announcement that shows neither (a snapshot repeating
-/// the profile of before, the second announcement of the operation before)
-/// leaves it outstanding. A refusal the renderer only logs is not told from
-/// that, and is waited out.
+/// it refuses that operation, named by its target. An announcement that
+/// shows neither (a snapshot repeating the profile of before, the second
+/// announcement of the operation before) leaves it outstanding.
 ///
-/// Bounded: an answer or a snapshot that never comes (lost, refused in
-/// silence, or a renderer that sends its values some other way) must not
-/// refuse commits for ever.
+/// Time releases nothing. What no answer settled within [`PATIENCE`]
+/// (a refusal the renderer only logs, a datagram lost), and a refusal that
+/// cannot be told to be about the oldest operation, are settled by asking
+/// the renderer for its state again: it handles what one client sends in
+/// order, so a whole snapshot it sends after that request shows every
+/// operation done or not, and ends the wait.
+///
+/// [`PATIENCE`]: ProfileSettle::PATIENCE
 #[derive(Default)]
 pub(crate) struct ProfileSettle {
     due: std::collections::VecDeque<ProfileOp>,
     values_due: bool,
+    /// When the wait is taken back to the renderer.
     until: Option<std::time::Instant>,
+    /// The state was asked again: the next whole snapshot ends the wait.
+    reconciling: bool,
+}
+
+/// What the caller of a [`ProfileSettle`] method owes it.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Settle {
+    Nothing,
+    /// Ask the renderer for its state again (`StateSync::ask`).
+    Refresh,
 }
 
 impl ProfileSettle {
-    /// How long an answer or a snapshot is waited for.
-    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
-
-    /// How every refusal of a profile operation the renderer reports
-    /// starts (`orender_engine::osc::profiles`): "profile operation '…'
-    /// refused", "profile switch '…' refused", "profile switch '…' not
-    /// done", "profile operation failed to save config".
-    const REFUSAL: &'static str = "profile ";
-
-    /// What was waited for too long is given up, so that an old operation
-    /// is not taken for the one a later announcement answers.
-    fn expire(&mut self, now: std::time::Instant) {
-        if self.until.is_some_and(|until| now >= until) {
-            self.due.clear();
-            self.values_due = false;
-        }
-        if self.due.is_empty() && !self.values_due {
-            self.until = None;
-        }
-    }
+    /// How long an answer or a snapshot is waited for before the renderer
+    /// is asked for its state again.
+    pub(crate) const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
 
     /// A profile operation was sent.
     pub(crate) fn asked(&mut self, op: ProfileOp, now: std::time::Instant) {
-        self.expire(now);
         self.due.push_back(op);
+        // A state asked for before this was sent says nothing of it.
+        self.reconciling = false;
+        self.until = Some(now + Self::PATIENCE);
+    }
+
+    /// Nothing can settle the wait: the renderer has no state to ask again
+    /// (older than the state generation). What it holds back is let go, as
+    /// the lesser harm.
+    pub(crate) fn give_up(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The values shown are not known to be the profile's (a connection
+    /// made anew, whose snapshot is still to come).
+    pub(crate) fn await_values(&mut self, now: std::time::Instant) {
+        self.values_due = true;
         self.until = Some(now + Self::PATIENCE);
     }
 
@@ -821,13 +844,11 @@ impl ProfileSettle {
         changed: bool,
         now: std::time::Instant,
     ) {
-        self.expire(now);
         if self.due.front().is_some_and(|op| op.done_in(active, names)) {
             self.answered(now);
         }
         if changed {
-            self.values_due = true;
-            self.until = Some(now + Self::PATIENCE);
+            self.await_values(now);
         }
     }
 
@@ -838,62 +859,125 @@ impl ProfileSettle {
         self.due.pop_front();
         if !self.due.is_empty() {
             self.until = Some(now + Self::PATIENCE);
+        } else if !self.waited() {
+            self.until = None;
         }
     }
 
-    /// The renderer reported the error `message`: the refusal of the oldest
-    /// operation outstanding when it is one of those it reports for a
-    /// profile operation. Its other errors answer nothing here: the Save
-    /// button is not held back by an operation, and another client's save
-    /// can fail at any moment.
-    pub(crate) fn refused(&mut self, message: &str, now: std::time::Instant) {
-        self.expire(now);
-        if message.starts_with(Self::REFUSAL) {
-            self.answered(now);
+    /// The renderer reported the error `message`. The refusal of the oldest
+    /// operation outstanding, by its kind and target, answers it. One that
+    /// names another of ours, or names none (the config could not be
+    /// written), says an answer went missing or cannot be attributed: the
+    /// state is asked again. Anything else (a failed Save, which is not
+    /// held back by an operation; another client's refusal) is not about
+    /// what is waited for here.
+    pub(crate) fn refused(&mut self, message: &str, now: std::time::Instant) -> Settle {
+        if self.due.is_empty() {
+            return Settle::Nothing;
+        }
+        match Refusal::parse(message) {
+            None => Settle::Nothing,
+            Some(refusal) if self.due.front().is_some_and(|op| refusal.is_of(op)) => {
+                self.answered(now);
+                Settle::Nothing
+            }
+            Some(refusal) if refusal.unnamed() || self.due.iter().any(|op| refusal.is_of(op)) => {
+                self.reconcile()
+            }
+            Some(_) => Settle::Nothing,
         }
     }
 
-    /// Give up what was waited for too long. Returns whether something was,
-    /// and until when the rest is waited for: the clock of the services
-    /// runs this, so that what the wait holds back is released with nothing
-    /// else happening.
-    pub(crate) fn tick(&mut self, now: std::time::Instant) -> (bool, Option<std::time::Instant>) {
-        let waited = self.waited();
-        self.expire(now);
-        (waited && !self.waited(), self.until)
+    /// Take the wait back to the renderer.
+    fn reconcile(&mut self) -> Settle {
+        self.reconciling = true;
+        self.until = None;
+        Settle::Refresh
     }
 
-    /// Something is waited for, as of the last look at the clock: what
-    /// draw code asks, which reads no clock of its own.
+    /// The clock of the services: what was waited for long enough is asked
+    /// of the renderer again. Returns that, and until when the rest waits.
+    pub(crate) fn tick(&mut self, now: std::time::Instant) -> (Settle, Option<std::time::Instant>) {
+        if !self.waited() {
+            self.until = None;
+            return (Settle::Nothing, None);
+        }
+        match self.until {
+            Some(until) if now >= until => (self.reconcile(), None),
+            until => (Settle::Nothing, until),
+        }
+    }
+
+    /// A whole snapshot is in (every part of it, or one from a renderer
+    /// that counts none). Returns whether it brought values that were
+    /// waited for.
+    pub(crate) fn whole_snapshot(&mut self) -> bool {
+        if std::mem::take(&mut self.reconciling) {
+            // Sent after the request, which the renderer took after every
+            // operation before it: what it shows is what they came to.
+            self.due.clear();
+        }
+        let arrived = std::mem::take(&mut self.values_due);
+        if !self.waited() {
+            self.until = None;
+        }
+        arrived
+    }
+
+    /// Something is waited for: nothing typed into a field can be
+    /// committed. What draw code asks; no clock is read.
     pub(crate) fn waited(&self) -> bool {
         self.operations_waited() || self.values_due
     }
 
-    /// The same, for the operations alone.
+    /// Operations asked here are not answered yet.
     pub(crate) fn operations_waited(&self) -> bool {
         !self.due.is_empty()
     }
 
-    /// A snapshot is complete. Returns whether it brought the values of a
-    /// profile announced before it.
-    pub(crate) fn values_arrived(&mut self) -> bool {
-        std::mem::take(&mut self.values_due)
+    /// The fields do not show the values of the profile shown yet.
+    pub(crate) fn values_awaited(&self) -> bool {
+        self.values_due
+    }
+}
+
+/// An error of the renderer's that refuses a profile operation
+/// (`orender_engine::osc::profiles`): "profile switch '…' refused: …",
+/// "profile switch '…' not done: …", "profile operation '…' refused: …",
+/// and, naming none, "profile operation failed to save config: …".
+struct Refusal<'a> {
+    switch: bool,
+    /// The first argument of the operation refused: the profile to switch
+    /// to, create or delete, or the one to rename.
+    target: Option<&'a str>,
+}
+
+impl<'a> Refusal<'a> {
+    fn parse(message: &'a str) -> Option<Self> {
+        let (switch, rest) = match message.strip_prefix("profile switch ") {
+            Some(rest) => (true, rest),
+            None => (false, message.strip_prefix("profile operation ")?),
+        };
+        let target = rest.strip_prefix('\'').and_then(|rest| {
+            ["' refused: ", "' not done: "]
+                .iter()
+                .filter_map(|end| rest.find(end))
+                .min()
+                .map(|end| &rest[..end])
+        });
+        Some(Self { switch, target })
     }
 
-    /// Operations asked here are not answered yet.
-    pub(crate) fn operations_outstanding(&self, now: std::time::Instant) -> bool {
-        !self.due.is_empty() && self.until.is_some_and(|until| now < until)
+    fn unnamed(&self) -> bool {
+        self.target.is_none()
     }
 
-    /// The fields do not show the values of the profile announced yet.
-    pub(crate) fn values_awaited(&self, now: std::time::Instant) -> bool {
-        self.values_due && self.until.is_some_and(|until| now < until)
-    }
-
-    /// Either: nothing typed into a field can be committed.
-    #[cfg(test)]
-    pub(crate) fn pending(&self, now: std::time::Instant) -> bool {
-        self.operations_outstanding(now) || self.values_awaited(now)
+    fn is_of(&self, op: &ProfileOp) -> bool {
+        let target = match op {
+            ProfileOp::Switch(name) | ProfileOp::Create(name) | ProfileOp::Delete(name) => name,
+            ProfileOp::Rename { old, .. } => old,
+        };
+        self.target == Some(target.as_str()) && (!self.switch || matches!(op, ProfileOp::Switch(_)))
     }
 }
 
@@ -1249,6 +1333,7 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             let changed = live.app.active_profile != before;
             if changed {
                 live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
+                live.destination_generation = live.destination_generation.wrapping_add(1);
             }
             // The renderer answers a profile operation with this message
             // (a refusal it reports comes with an error, and one it cannot
@@ -1283,7 +1368,10 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             Change::Scene
         }
         OscEvent::StateSnapshotComplete => {
-            if live.profile_settle.values_arrived() {
+            // Whole only: the last datagram of a snapshot that lost an
+            // earlier one says nothing of the values that one carried.
+            live.state_sync.on_snapshot_complete();
+            if !live.state_sync.is_stale() && live.profile_settle.whole_snapshot() {
                 // What the fields showed since the announcement was the
                 // profile of before's: anything typed over it ends here.
                 // What was chosen for the profile itself since then (a name
@@ -1559,7 +1647,9 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
                 live.push_log("error", "config", text.clone());
                 live.save_requested = false;
                 // How the renderer refuses a profile operation.
-                live.profile_settle.refused(text, std::time::Instant::now());
+                if live.profile_settle.refused(text, std::time::Instant::now()) == Settle::Refresh {
+                    live.state_sync.ask();
+                }
             }
             live.app.save_error = message;
             Change::Snapshot

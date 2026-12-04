@@ -256,7 +256,7 @@ mod apply_tests {
         let sent = |rx: &std::sync::mpsc::Receiver<crate::osc::Control>| {
             rx.try_iter()
                 .filter_map(|control| match control {
-                    crate::osc::Control::Send { address, args }
+                    crate::osc::Control::Send { address, args, .. }
                         if address == osc_contract::CONTROL_OPTION =>
                     {
                         Some(args)
@@ -331,7 +331,7 @@ mod apply_tests {
         let last = rx
             .try_iter()
             .filter_map(|control| match control {
-                crate::osc::Control::Send { address, args }
+                crate::osc::Control::Send { address, args, .. }
                     if address == osc_contract::CONTROL_CONFIG_INPUT =>
                 {
                     match args.first() {

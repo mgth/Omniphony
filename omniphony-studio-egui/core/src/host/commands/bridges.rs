@@ -375,7 +375,7 @@ mod tests {
     fn sent(rx: &std::sync::mpsc::Receiver<crate::osc::Control>) -> Vec<(String, Vec<String>)> {
         rx.try_iter()
             .filter_map(|control| match control {
-                crate::osc::Control::Send { address, args } => Some((
+                crate::osc::Control::Send { address, args, .. } => Some((
                     address,
                     args.into_iter()
                         .map(|arg| match arg {
