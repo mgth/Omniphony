@@ -1935,7 +1935,10 @@ fn head_orientation(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Con
     let pitch = parse_f32_arg(msg.args.get(1)).unwrap_or(0.0);
     let roll = parse_f32_arg(msg.args.get(2)).unwrap_or(0.0);
     let mut live = ctx.renderer.live.write();
-    live.binaural.head_pose = renderer::binaural::HeadPose::from_euler_deg(yaw, pitch, roll);
+    live.binaural
+        .set_manual_pose(renderer::binaural::HeadPose::from_euler_deg(
+            yaw, pitch, roll,
+        ));
     // A manual pose, like the tracker's, is transient: never saved.
     effects.publish_only = true;
     effects.log_message = Some(format!("OSC: head/orientation -> {yaw},{pitch},{roll}"));
@@ -1950,7 +1953,8 @@ fn head_quat(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEff
     let y = parse_f32_arg(msg.args.get(2)).unwrap_or(0.0);
     let z = parse_f32_arg(msg.args.get(3)).unwrap_or(0.0);
     let mut live = ctx.renderer.live.write();
-    live.binaural.head_pose = renderer::binaural::HeadPose::from_quat(w, x, y, z);
+    live.binaural
+        .set_manual_pose(renderer::binaural::HeadPose::from_quat(w, x, y, z));
     // A manual pose, like the tracker's, is transient: never saved.
     effects.publish_only = true;
     effects.log_message = Some("OSC: head/quat".to_string());
@@ -2127,13 +2131,16 @@ fn head_recenter(_msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
             "head/recenter refused: {reason}"
         )));
     }
-    live.binaural.head_pose = renderer::binaural::HeadPose::identity();
     if captured.is_err() {
         // No tracker: only the manual pose goes back to forward.
+        live.binaural
+            .set_manual_pose(renderer::binaural::HeadPose::identity());
         effects.publish_only = true;
         effects.log_message = Some("OSC: head/recenter".to_string());
         return Some(effects);
     }
+    // The tracker's own pose, now facing forward.
+    live.binaural.head_pose = renderer::binaural::HeadPose::identity();
     // Persist the new reference to config right away so the centering survives
     // an engine rebuild (mpv track change) and a restart.
     effects.persist.push(crate::persist::PersistOp::HEAD_CENTER);

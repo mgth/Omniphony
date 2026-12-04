@@ -856,11 +856,34 @@ fn reverb_cfg_mut(render: &mut RenderConfig) -> &mut crate::config::ReverbConfig
         .get_or_insert_with(Default::default)
 }
 
-/// Whether the OSC address `to` names another sensor than `from`: both are
-/// addresses, and not the same one.
-pub fn another_osc_sensor(from: Option<&str>, to: &str) -> bool {
-    let (from, to) = (from.unwrap_or("").trim(), to.trim());
-    !from.is_empty() && !to.is_empty() && from != to
+/// The sensor whose captures `ht` keeps for `source`: the one its OSC
+/// address or Sony port names, read as the params are seeded from it (the
+/// port brought into range, absent at the default). `None` for the OSC
+/// source of a config naming no address: no sensor.
+pub fn stored_sensor(
+    ht: &crate::config::HeadTrackingConfig,
+    source: crate::binaural::HeadTrackingSource,
+) -> Option<crate::binaural::SensorId> {
+    let port = ht
+        .sony_port
+        .and_then(|port| raw_int(&RawOptionValue::Number(port as f64), SONY_PORT_KIND))
+        .map_or(crate::binaural::DEFAULT_SONY_PORT, |port| port as u16);
+    let address = ht
+        .osc_address
+        .as_deref()
+        .filter(|a| !a.trim().is_empty())
+        .or(ht.osc_sensor.as_deref());
+    crate::binaural::SensorId::of(source, address, port)
+}
+
+/// [`stored_sensor`] of every source, by [`HeadTrackingSource::index`].
+///
+/// [`HeadTrackingSource::index`]: crate::binaural::HeadTrackingSource::index
+fn stored_sensors(
+    render: &RenderConfig,
+) -> [Option<crate::binaural::SensorId>; crate::binaural::HeadTrackingSource::COUNT] {
+    crate::binaural::HeadTrackingSource::EACH
+        .map(|source| head_tracking_cfg(render).and_then(|ht| stored_sensor(ht, source)))
 }
 
 fn head_tracking_cfg(render: &RenderConfig) -> Option<&crate::config::HeadTrackingConfig> {
@@ -2852,21 +2875,12 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
         help_i18n_key: Some("help.binaural.oscAddress"),
         legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_ADDRESS),
         // Empty disables tracking with the `osc` source (a helper source
-        // ignores the address).
-        // Another address is another sensor: the reference and calibration
-        // captured from the one of before are not its own, and it starts
-        // neutral. Tracking turned off (no address) and on again with the
-        // same address is the same sensor, and no address has no sensor to
-        // tell from the next one. Only a value set does this; a config
-        // being read brings the captures that go with its address
-        // (`config_seed`).
+        // ignores the address). Another address is another sensor, which
+        // reads its own reference and calibration (`HeadTracking::frames`,
+        // kept by sensor): nothing is dropped here.
         set: |live, raw, _env| {
             let address = raw_str(raw)?.trim();
             let tracking = &mut live.binaural.tracking;
-            if another_osc_sensor(tracking.address.as_deref(), address) {
-                tracking.frames[crate::binaural::HeadTrackingSource::Osc.index()] =
-                    Default::default();
-            }
             tracking.address = (!address.is_empty()).then(|| address.into());
             Some(address.to_string())
         },
@@ -2878,13 +2892,23 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
                 .unwrap_or("")
                 .into()
         },
+        // Turned off, the address goes and the sensor the OSC captures
+        // belong to stays named (`osc_sensor`), so that they come back with
+        // it, and apply to no other.
         config_store: |render, live, _env| {
-            head_tracking_cfg_mut(render).osc_address = live
-                .binaural
-                .tracking
-                .address
-                .as_deref()
-                .map(str::to_string);
+            let ht = head_tracking_cfg_mut(render);
+            let address = live.binaural.tracking.address.as_deref().map(str::trim);
+            let stored = stored_sensor(ht, crate::binaural::HeadTrackingSource::Osc);
+            match address.filter(|a| !a.is_empty()) {
+                Some(address) => {
+                    ht.osc_address = Some(address.to_string());
+                    ht.osc_sensor = None;
+                }
+                None => {
+                    ht.osc_address = None;
+                    ht.osc_sensor = stored.and_then(|s| s.address().map(str::to_string));
+                }
+            }
         },
         config_seed: |live, render, _env| {
             if let Some(address) = head_tracking_cfg(render).and_then(|h| h.osc_address.as_ref()) {
@@ -2935,23 +2959,20 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
         set: |live, raw, _env| {
             let source = crate::binaural::HeadTrackingSource::parse(raw_str(raw)?)?;
             let tracking = &mut live.binaural.tracking;
-            // A choice: another source, or any one (the default included)
-            // over a stored source this build does not know, which it
-            // replaces. The live source sent again where nothing unknown was
-            // read (a client echoing the state back) is none.
-            if tracking.source != source || tracking.unknown_source_kept {
-                tracking.source_chosen = true;
-                tracking.source_choices = tracking.source_choices.wrapping_add(1);
-            }
-            tracking.unknown_source_kept = false;
+            // Every source set is a choice, the live one sent again
+            // included: the next Save writes it over a value this build does
+            // not know, whenever that value reached the file.
+            tracking.source_chosen = true;
+            tracking.source_choices = tracking.source_choices.wrapping_add(1);
             tracking.source = source;
             Some(source.as_str().to_string())
         },
         get_json: |live| live.binaural.tracking.source.as_str().into(),
         // Omitted at the default. A value this build does not know (a newer
-        // build's source) is kept for as long as no source was chosen,
-        // whatever the live one: a save about something else must not lose
-        // it, also when it was written to the file while the engine ran.
+        // build's source) is kept unless a source was chosen since the last
+        // Save, whatever the live one: a save about something else must not
+        // lose it, also when it was written to the file while the engine
+        // ran.
         // Where the stored key then does not tell the live state (the value
         // kept, or a choice the permanent file has not seen), a mark does,
         // for whoever is seeded from this config; the permanent file never
@@ -2999,7 +3020,7 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
                 });
             let tracking = &mut live.binaural.tracking;
             tracking.source_chosen = mark.is_some_and(|(_, chosen)| chosen);
-            tracking.unknown_source_kept = known == Some(None) && !tracking.source_chosen;
+            tracking.stored_source_unknown = known == Some(None);
             match (mark, stored, known) {
                 (Some((source, _)), _, _) | (None, _, Some(Some(source))) => {
                     tracking.source = source
@@ -3202,16 +3223,16 @@ pub fn apply_batch(
         let mut live = control.live.write();
         for (spec, raw) in items {
             let before = (spec.get_json)(&live);
-            let kept = live.binaural.tracking.unknown_source_kept;
+            let replaced = live.binaural.tracking.replaces_stored_source();
             let Some(canonical) = (spec.set)(&mut live, raw, &env) else {
                 batch.results.push(None);
                 continue;
             };
-            // Also a change: the default chosen over a stored value this
-            // build does not know reads the same live, but a save now
-            // replaces that value, and so there is something to save.
+            // Also a change: a source chosen over a stored value this build
+            // does not know may read the same live, but a save now replaces
+            // that value, and so there is something to save.
             let changed = (spec.get_json)(&live) != before
-                || live.binaural.tracking.unknown_source_kept != kept;
+                || live.binaural.tracking.replaces_stored_source() != replaced;
             if changed {
                 batch.changed = true;
                 batch.rebuild = batch.rebuild.max(rebuild_for(spec));
@@ -3268,6 +3289,9 @@ pub fn reset_live_to_defaults(live: &mut LiveParams, env: &OptionEnv) {
             log::warn!("live option '{}' rejected its declared default", spec.key);
         }
     }
+    // Going back to the defaults is no choice of a tracking source: the
+    // config seeded next says whether one is pending.
+    live.binaural.tracking.source_chosen = false;
     // The family table is the loaded bridge's, not a setting: only the
     // families' own settings go back to their defaults.
     live.placement.reset_settings();
@@ -3461,7 +3485,7 @@ pub fn store_client_values(
     let mut live = LiveParams::default();
     reset_live_to_defaults(&mut live, env);
     seed_live_from_config(&mut live, render, env);
-    let osc_address = live.binaural.tracking.address.clone();
+    let sensors_before = stored_sensors(render);
     let mut refused = Vec::new();
     let mut applied = Vec::new();
     for (key, raw) in values {
@@ -3475,18 +3499,27 @@ pub fn store_client_values(
             (spec.config_store)(render, &live, env);
         }
     }
-    // Another OSC address is another sensor (the address row's `set`): the
-    // captures the config holds for the one of before do not go with it.
-    // They are not option rows, so they are dropped here.
-    let address = live.binaural.tracking.address.as_deref().unwrap_or("");
-    if another_osc_sensor(osc_address.as_deref(), address)
-        && let Some(ht) = render
-            .binaural
-            .as_mut()
-            .and_then(|b| b.head_tracking.as_mut())
+    // Another OSC address or Sony port is another sensor: the captures the
+    // config holds next to the one of before are not its own, and the file
+    // has room for one sensor per source. They are not option rows, so they
+    // are dropped here.
+    let sensors_after = stored_sensors(render);
+    if let Some(ht) = render
+        .binaural
+        .as_mut()
+        .and_then(|b| b.head_tracking.as_mut())
     {
-        ht.reference_quat = None;
-        ht.axes_quat = None;
+        for (i, source) in crate::binaural::HeadTrackingSource::EACH
+            .into_iter()
+            .enumerate()
+        {
+            if sensors_before[i] != sensors_after[i] {
+                let (reference, axes) = ht.frame_quats_mut(source.as_str());
+                *reference = None;
+                *axes = None;
+            }
+        }
+        ht.prune_sensors();
     }
     refused
 }
@@ -4167,16 +4200,16 @@ mod tests {
         (spec.config_store)(&mut render, &live, &env);
         assert_eq!(stored(&render).as_deref(), Some("future_tracker"));
 
-        // The live source sent again (a client echoing the state back) is
-        // no choice; another source is one, and so is coming back from it.
+        // Every source set is a choice, the live one sent again included:
+        // it says which source to keep, and the value on disk goes.
         let (mut render, mut live) = later(None);
         (spec.set)(&mut live, &RawOptionValue::Str("osc"), &env);
         (spec.config_store)(&mut render, &live, &env);
-        assert_eq!(stored(&render).as_deref(), Some("future_tracker"));
+        assert_eq!(stored(&render), None);
         let (mut render, mut live) = later(Some("sony"));
         (spec.set)(&mut live, &RawOptionValue::Str("sony"), &env);
         (spec.config_store)(&mut render, &live, &env);
-        assert_eq!(stored(&render).as_deref(), Some("future_tracker"));
+        assert_eq!(stored(&render).as_deref(), Some("sony"));
         let (mut render, mut live) = later(None);
         (spec.set)(&mut live, &RawOptionValue::Str("nx"), &env);
         (spec.config_store)(&mut render, &live, &env);
@@ -4242,72 +4275,47 @@ mod tests {
         assert_eq!(stored(&render), None);
     }
 
-    /// Another OSC address set is another sensor: the reference and
-    /// calibration captured from the one of before are not applied to it,
-    /// so an identity pose renders as the identity. The same address set
-    /// again keeps them, the helper sources' sensors are not concerned, and
-    /// a config being read brings its captures with its address.
+    /// Setting the OSC address drops no frame: another address is another
+    /// sensor, which reads its own (`HeadTracking::frames`), and the one of
+    /// before comes back with its address. A config being read brings its
+    /// address the same way.
     #[test]
-    fn another_osc_address_set_starts_from_a_neutral_frame() {
-        use crate::binaural::{HeadPose, HeadTrackingSource, SensorFrame};
+    fn setting_the_osc_address_keeps_every_sensors_frame() {
+        use crate::binaural::{HeadPose, HeadTrackingSource, SensorFrame, SensorId};
         let env = OptionEnv::detached();
         let spec = find("head_tracking_osc_address").expect("declared");
         let frame = SensorFrame {
             reference: HeadPose::from_euler_deg(90.0, 0.0, 0.0),
             axes: HeadPose::from_euler_deg(0.0, 0.0, 90.0),
         };
-        let osc = HeadTrackingSource::Osc.index();
-        let nx = HeadTrackingSource::Nx.index();
-        let captured = |address: Option<&str>| {
-            let mut live = LiveParams::default();
-            live.binaural.tracking.address = address.map(Into::into);
-            live.binaural.tracking.smoothing = 0.0;
-            live.binaural.tracking.frames[osc] = frame;
-            live.binaural.tracking.frames[nx] = frame;
-            live
-        };
-        for (from, to, kept) in [
-            (Some("/first"), "/first", true),
-            (Some("/first"), " /first ", true),
-            (None, "", true),
-            (Some("/first"), "/second", false),
-            (Some(" /first "), "/second", false),
-            // Tracking turned off, or on from off: no other sensor to tell.
-            (Some("/first"), "", true),
-            (None, "/second", true),
-            (Some(" /first "), "/first", true),
+        let mut live = LiveParams::default();
+        let first = SensorId::of(HeadTrackingSource::Osc, Some("/first"), 0).unwrap();
+        live.binaural.tracking.frames.set(first, frame);
+        for (to, expected) in [
+            ("/first", frame),
+            ("/second", SensorFrame::default()),
+            ("", SensorFrame::default()),
+            (" /first ", frame),
         ] {
-            for source in HeadTrackingSource::EACH {
-                let mut live = captured(from);
-                live.binaural.tracking.source = source;
-                (spec.set)(&mut live, &RawOptionValue::Str(to), &env).expect("accepted");
-                let expected = if kept { frame } else { SensorFrame::default() };
-                let tracking = &mut live.binaural.tracking;
-                assert_eq!(tracking.frames[osc], expected, "{from:?} to {to:?}");
-                assert_eq!(tracking.frames[nx], frame, "{from:?} to {to:?}");
-                if !kept && source == HeadTrackingSource::Osc {
-                    let pose = tracking.ingest(
-                        HeadPose::identity(),
-                        HeadPose::identity(),
-                        std::time::Instant::now(),
-                    );
-                    assert_eq!(pose, HeadPose::identity());
-                }
-            }
+            (spec.set)(&mut live, &RawOptionValue::Str(to), &env).expect("accepted");
+            assert_eq!(live.binaural.tracking.frame(), expected, "{to:?}");
         }
-        // Read from a config: the captures that came with it stay.
         let mut render = RenderConfig::default();
         head_tracking_cfg_mut(&mut render).osc_address = Some("/second".to_owned());
-        let mut live = captured(Some("/first"));
         (spec.config_seed)(&mut live, &render, &env);
-        assert_eq!(live.binaural.tracking.address.as_deref(), Some("/second"));
-        assert_eq!(live.binaural.tracking.frames[osc], frame);
+        assert_eq!(live.binaural.tracking.frame(), SensorFrame::default());
+        assert_eq!(
+            live.binaural.tracking.frames.iter().count(),
+            1,
+            "nothing dropped"
+        );
     }
 
-    /// The command line setting another OSC address in a config drops the
-    /// captures the config holds for the sensor of before, as the running
-    /// engine does; the same address, or tracking turned off or on, keeps
-    /// them, and so do the helper sources' sensors.
+    /// The command line naming another sensor in a config (another OSC
+    /// address, none, or one where there was none; another Sony port)
+    /// drops the captures the config holds next to the one of before: the
+    /// file keeps one sensor per source, and they are not the new one's.
+    /// The same sensor keeps them, and so do the other sources' sensors.
     #[test]
     fn another_osc_address_from_the_command_line_drops_the_stored_captures() {
         let env = OptionEnv::detached();
@@ -4316,8 +4324,10 @@ mod tests {
             (Some("/first"), "/second", false),
             (Some("/first"), "/first", true),
             (Some("/first"), " /first ", true),
+            // Off: the file still names the captures' sensor (`osc_sensor`).
             (Some("/first"), "", true),
-            (None, "/second", true),
+            (None, "/second", false),
+            (None, "", true),
         ] {
             let mut render = RenderConfig::default();
             let ht = head_tracking_cfg_mut(&mut render);
@@ -4348,6 +4358,33 @@ mod tests {
             &env,
         );
         assert_eq!(head_tracking_cfg(&render).unwrap().reference_quat, quat);
+
+        // Another Sony port: the Sony sensor's go, the OSC one's stay.
+        for (from, to, kept) in [
+            (None, 5000.0, false),
+            (Some(5000), 5000.0, true),
+            (Some(5000), 4243.0, false),
+        ] {
+            let mut render = RenderConfig::default();
+            let ht = head_tracking_cfg_mut(&mut render);
+            ht.osc_address = Some("/first".to_owned());
+            ht.reference_quat = quat;
+            ht.sony_port = from;
+            *ht.frame_quats_mut("sony").1 = quat;
+            let refused = store_client_values(
+                &mut render,
+                &[("head_tracking_sony_port", RawOptionValue::Number(to))],
+                &env,
+            );
+            assert!(refused.is_empty(), "{refused:?}");
+            let ht = head_tracking_cfg(&render).unwrap();
+            assert_eq!(
+                ht.frame_quats("sony").1,
+                quat.filter(|_| kept),
+                "{from:?} to {to}"
+            );
+            assert_eq!(ht.reference_quat, quat);
+        }
     }
 
     /// A handover mark is followed where the stored key does not tell the

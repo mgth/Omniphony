@@ -548,8 +548,10 @@ pub struct ReflectionsConfig {
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct HeadTrackingConfig {
     /// Where poses come from: `"osc"` (default: the OSC address below),
-    /// `"nx"` or `"sony"` (the `omniphony-tracker` helper the engine
-    /// launches). A value this build does not know is kept as written.
+    /// `"nx"` or `"sony"` (to be read through the `omniphony-tracker`
+    /// helper, which this version does not start yet: the choice is kept,
+    /// and no tracker is read). A value this build does not know is kept
+    /// as written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     // There is no `helper_path`: the engine finds the `omniphony-tracker`
@@ -575,6 +577,12 @@ pub struct HeadTrackingConfig {
     /// OSC address carrying the head orientation. Empty/None → tracking disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_address: Option<String>,
+    /// While tracking over OSC is off (no `osc_address`), the address whose
+    /// sensor the OSC reference and calibration below belong to: they come
+    /// back when that address is set again, and apply to no other. Absent
+    /// whenever `osc_address` names the sensor itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub osc_sensor: Option<String>,
     /// Orientation value format: `"auto"` (default), `"quat"`, `"rotvec"`, `"euler"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
@@ -688,7 +696,13 @@ impl<'de> Deserialize<'de> for SensorFrames {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<SensorFrames, A::Error> {
                 let mut frames = SensorFrames::default();
                 while let Some((key, value)) = map.next_entry::<Value, Value>()? {
-                    match key.as_str().filter(|name| SensorFrames::is_ours(name)) {
+                    // A plain string only: a tagged key (`!future nx`) is
+                    // another build's, whatever the text under its tag.
+                    let ours = match &key {
+                        Value::String(name) if SensorFrames::is_ours(name) => Some(name.as_str()),
+                        _ => None,
+                    };
+                    match ours {
                         Some(name) => {
                             let frame =
                                 serde_yaml_ng::from_value(value).map_err(de::Error::custom)?;
@@ -1431,6 +1445,40 @@ impl Config {
         replace_file(path, durable.to_yaml()?.as_bytes(), true, || Ok(()))
     }
 
+    /// Before the command line saves an effective config (`--save-config`)
+    /// over `permanent`, the file as it is now: give it the file's tracking
+    /// source unless a source was chosen. The effective config may come with
+    /// a live-handoff sidecar, whose source is merely the one the instance
+    /// before ran on; only a choice (a source set over OSC or by a flag,
+    /// which the mark says) replaces what the file holds, a value this build
+    /// does not know included.
+    pub fn keep_unchosen_source(&mut self, permanent: &Config) {
+        fn tracking(config: &Config) -> Option<&HeadTrackingConfig> {
+            config
+                .render
+                .as_ref()
+                .and_then(|r| r.binaural.as_ref())
+                .and_then(|b| b.head_tracking.as_ref())
+        }
+        let chosen = tracking(self)
+            .and_then(|ht| ht.live_source.as_ref())
+            .is_some_and(|mark| mark.chosen);
+        if chosen {
+            return;
+        }
+        let stored = tracking(permanent).and_then(|ht| ht.source.clone());
+        if stored.is_none() && tracking(self).is_none_or(|ht| ht.source.is_none()) {
+            return;
+        }
+        self.render
+            .get_or_insert_with(Default::default)
+            .binaural
+            .get_or_insert_with(Default::default)
+            .head_tracking
+            .get_or_insert_with(Default::default)
+            .source = stored;
+    }
+
     /// Remove what a config carries only to hand a live state over
     /// ([`HeadTrackingConfig::live_source`]), in the render block and in
     /// every profile.
@@ -2060,6 +2108,67 @@ pub fn migrate_legacy_windows_config() {}
 mod tests {
     use super::*;
 
+    /// `--save-config` writes the file's own tracking source unless a source
+    /// was chosen: a sidecar's source is merely the one the instance before
+    /// ran on, and must not replace what the file holds now.
+    #[test]
+    fn the_command_line_save_writes_a_source_only_when_chosen() {
+        let config = |yaml: &str| -> Config { serde_yaml_ng::from_str(yaml).unwrap() };
+        let source = |config: &Config| {
+            config
+                .render
+                .as_ref()
+                .and_then(|r| r.binaural.as_ref())
+                .and_then(|b| b.head_tracking.as_ref())
+                .and_then(|ht| ht.source.clone())
+        };
+        let permanent =
+            config("render:\n  binaural:\n    head_tracking:\n      source: future_tracker\n");
+        let bare = config("render: {}\n");
+        for (effective, file, expected) in [
+            // A sidecar that ran on Sony, no choice: the file's value stays.
+            (
+                "render:\n  binaural:\n    head_tracking:\n      source: sony\n",
+                &permanent,
+                Some("future_tracker"),
+            ),
+            (
+                "render:\n  binaural:\n    head_tracking:\n      source: sony\n",
+                &bare,
+                None,
+            ),
+            // A kept unknown value, marked unchosen: still the file's.
+            (
+                "render:\n  binaural:\n    head_tracking:\n      source: other\n      live_source: {source: osc, chosen: false}\n",
+                &permanent,
+                Some("future_tracker"),
+            ),
+            // A choice (a flag, or one carried by the sidecar) is written.
+            (
+                "render:\n  binaural:\n    head_tracking:\n      source: nx\n      live_source: {source: nx, chosen: true}\n",
+                &permanent,
+                Some("nx"),
+            ),
+            (
+                "render:\n  binaural:\n    head_tracking:\n      live_source: {source: osc, chosen: true}\n",
+                &permanent,
+                None,
+            ),
+            // Nothing about tracking anywhere: nothing made up.
+            ("render: {}\n", &permanent, Some("future_tracker")),
+        ] {
+            let mut effective = config(effective);
+            effective.keep_unchosen_source(file);
+            assert_eq!(source(&effective).as_deref(), expected, "{effective:?}");
+        }
+        let mut effective = config("render: {}\n");
+        effective.keep_unchosen_source(&bare);
+        assert!(
+            effective.render.unwrap().binaural.is_none(),
+            "no block made for nothing"
+        );
+    }
+
     #[test]
     fn room_metres_normalize_to_ratios_and_radius() {
         let mut rc = RenderConfig {
@@ -2239,7 +2348,9 @@ mod tests {
             "{deep: {deeper: [1, {x: y}]}}",
         ];
         for value in values {
-            for name in ["future", "osc", "NX", "7"] {
+            // A tagged key is another build's too, our names under the tag
+            // included: neither read as our frame nor colliding with it.
+            for name in ["future", "osc", "NX", "7", "!future nx", "!future sony"] {
                 let yaml = format!(
                     "sensors:\n  nx:\n    reference_quat: [0.5, 0.5, 0.5, 0.5]\n  {name}: {value}\n"
                 );

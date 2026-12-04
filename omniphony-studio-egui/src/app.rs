@@ -562,6 +562,14 @@ impl StudioSpike {
                 _ => Quat::IDENTITY,
             }
         };
+        // q and −q are the same rotation, and the slerp below takes the
+        // short way, which may land on −target: compare and ease towards
+        // the one on this side, or the animation never settles.
+        let target = if self.head_rotation.dot(target) < 0.0 {
+            -target
+        } else {
+            target
+        };
         if self.head_rotation.abs_diff_eq(target, 1e-4) {
             self.head_rotation = target;
             return;
