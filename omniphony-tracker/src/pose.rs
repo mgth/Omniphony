@@ -63,21 +63,17 @@ impl Orientation {
 
 /// Normalised linear interpolation between two quaternions, taking the shorter
 /// arc (quaternion double-cover). `t = 0` keeps `a`, `t = 1` reaches `b`.
-pub fn nlerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
-    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-    let b = if dot < 0.0 {
-        [-b[0], -b[1], -b[2], -b[3]]
-    } else {
-        b
-    };
-    let mut q = [
-        a[0] + t * (b[0] - a[0]),
-        a[1] + t * (b[1] - a[1]),
-        a[2] + t * (b[2] - a[2]),
-        a[3] + t * (b[3] - a[3]),
-    ];
-    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    if n > f32::EPSILON {
+/// In `f64`: the smoothing filter keeps its state at that precision, where a
+/// step much smaller than an `f32` can hold still adds up.
+pub fn nlerp(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
+    let dot: f64 = a.iter().zip(b).map(|(a, b)| a * b).sum();
+    let sign = if dot < 0.0 { -1.0 } else { 1.0 };
+    let mut q = [0.0; 4];
+    for i in 0..4 {
+        q[i] = a[i] + t * (sign * b[i] - a[i]);
+    }
+    let n = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if n > f64::EPSILON {
         for v in &mut q {
             *v /= n;
         }

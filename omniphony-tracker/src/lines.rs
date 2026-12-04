@@ -30,7 +30,53 @@ struct State {
 
 struct Line {
     bytes: Vec<u8>,
-    droppable: bool,
+    kind: Kind,
+}
+
+/// What a line is to the queue when it is full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// One of a stream of samples: the oldest makes room first.
+    Sample,
+    /// A state that the next one replaces: only the last queued matters to
+    /// the reader, once every sample is gone.
+    State,
+    /// A state that also separates the samples before it from those after
+    /// (`stale`): the reader must see one between the two, whatever else
+    /// is dropped.
+    Boundary,
+}
+
+/// Which line of a full queue makes room. The oldest sample, if there is
+/// one: the states around it stay, boundaries included. A queue of states
+/// only (the reader paused while the state kept changing): the oldest state
+/// that is neither the last (the current one) nor a boundary; then the
+/// oldest boundary that another follows, with no sample between them to
+/// separate. What is left is at most one boundary and the current state, so
+/// a queue of three lines or more always has room for both and a sample.
+fn evicted(queue: &VecDeque<Line>) -> usize {
+    if let Some(sample) = queue.iter().position(|l| l.kind == Kind::Sample) {
+        return sample;
+    }
+    let last = queue.len().saturating_sub(1);
+    if let Some(state) = queue.iter().take(last).position(|l| l.kind == Kind::State) {
+        return state;
+    }
+    let boundaries = || {
+        queue
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.kind == Kind::Boundary)
+    };
+    if boundaries().count() > 1 {
+        return boundaries().next().map_or(0, |(index, _)| index);
+    }
+    // One boundary and the current state fill the queue (a capacity of two):
+    // the state goes, the boundary stays.
+    queue
+        .iter()
+        .position(|l| l.kind != Kind::Boundary)
+        .unwrap_or(0)
 }
 
 impl Shared {
@@ -48,6 +94,9 @@ impl Lines {
         mut write: impl FnMut(&[u8]) -> io::Result<()> + Send + 'static,
         failed: impl FnOnce(io::Error) + Send + 'static,
     ) -> io::Result<Self> {
+        // A boundary, the current state and a sample: with less room one of
+        // the three would have to go ([`evicted`]).
+        assert!(capacity >= 3, "a queue of {capacity} lines is too short");
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -73,29 +122,32 @@ impl Lines {
                         break e;
                     }
                 };
+                // Reported before anyone waiting in `drain` is let go: what
+                // the report records (the exit code) is then already there
+                // for whoever drained to read.
+                failed(error);
                 let mut state = mine.lock();
                 state.failed = true;
                 state.writing = false;
                 state.queue.clear();
                 drop(state);
                 mine.changed.notify_all();
-                failed(error);
             })?;
         Ok(Self { shared, capacity })
     }
 
-    /// Queue a line. When the queue is full the oldest `droppable` line makes
-    /// room, or the oldest of all.
-    pub fn push(&self, bytes: Vec<u8>, droppable: bool) {
+    /// Queue a line. When the queue is full one line makes room
+    /// ([`evicted`]): never the boundary between two streams of samples.
+    pub fn push(&self, bytes: Vec<u8>, kind: Kind) {
         let mut state = self.shared.lock();
         if state.failed {
             return;
         }
         if state.queue.len() >= self.capacity {
-            let oldest = state.queue.iter().position(|l| l.droppable).unwrap_or(0);
-            state.queue.remove(oldest);
+            let index = evicted(&state.queue);
+            state.queue.remove(index);
         }
-        state.queue.push_back(Line { bytes, droppable });
+        state.queue.push_back(Line { bytes, kind });
         drop(state);
         self.shared.changed.notify_all();
     }
@@ -133,11 +185,11 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        lines.push(b"P0".to_vec(), true);
+        lines.push(b"P0".to_vec(), Kind::Sample);
         starts.recv().unwrap();
-        lines.push(b"S".to_vec(), false);
+        lines.push(b"S".to_vec(), Kind::State);
         for n in 1..=4_u8 {
-            lines.push(vec![b'P', b'0' + n], true);
+            lines.push(vec![b'P', b'0' + n], Kind::Sample);
         }
         lines.drain(Duration::from_millis(20));
         assert!(written.lock().unwrap().is_empty());
@@ -145,6 +197,68 @@ mod tests {
         lines.drain(Duration::from_secs(5));
         let written = written.lock().unwrap();
         assert_eq!(*written, [&b"P0"[..], b"S", b"P3", b"P4"]);
+    }
+
+    /// The reader pauses, the stream goes stale and resumes under names that
+    /// keep changing: however full the queue gets, a boundary stays between
+    /// the poses written before and the first pose kept of the new stream,
+    /// and the last state is the current one.
+    #[test]
+    fn a_full_queue_keeps_the_boundary_between_two_streams() {
+        fn line(text: &str, kind: Kind) -> Line {
+            Line {
+                bytes: text.as_bytes().to_vec(),
+                kind,
+            }
+        }
+        fn push(queue: &mut VecDeque<Line>, capacity: usize, text: &str, kind: Kind) {
+            if queue.len() >= capacity {
+                let index = evicted(queue);
+                queue.remove(index);
+            }
+            queue.push_back(line(text, kind));
+        }
+        fn texts(queue: &VecDeque<Line>) -> Vec<String> {
+            queue
+                .iter()
+                .map(|l| String::from_utf8(l.bytes.clone()).unwrap())
+                .collect()
+        }
+        for capacity in [3, 4, 8, 32] {
+            // Old poses, then the silence, then a new stream whose name
+            // alternates with each pose.
+            let mut queue = VecDeque::new();
+            for n in 0..capacity {
+                push(&mut queue, capacity, &format!("old{n}"), Kind::Sample);
+            }
+            push(&mut queue, capacity, "stale", Kind::Boundary);
+            for n in 0..200 {
+                push(&mut queue, capacity, &format!("name{n}"), Kind::State);
+                push(&mut queue, capacity, &format!("new{n}"), Kind::Sample);
+            }
+            let kept = texts(&queue);
+            let stale = kept.iter().position(|t| t == "stale");
+            let first_new = kept.iter().position(|t| t.starts_with("new"));
+            assert!(stale.is_some(), "{capacity}: {kept:?}");
+            assert!(
+                stale < first_new || first_new.is_none(),
+                "{capacity}: {kept:?}"
+            );
+            assert!(!kept.iter().any(|t| t.starts_with("old")), "{kept:?}");
+            assert_eq!(kept.last().map(String::as_str), Some("new199"));
+            assert!(kept.contains(&"name199".to_owned()), "{capacity}: {kept:?}");
+
+            // States only: one boundary and the current state are what is
+            // left, the later boundary when there are several.
+            let mut queue = VecDeque::new();
+            for n in 0..100 {
+                push(&mut queue, capacity, &format!("stale{n}"), Kind::Boundary);
+                push(&mut queue, capacity, &format!("name{n}"), Kind::State);
+            }
+            let kept = texts(&queue);
+            assert!(kept.contains(&"stale99".to_owned()), "{capacity}: {kept:?}");
+            assert_eq!(kept.last().map(String::as_str), Some("name99"));
+        }
     }
 
     #[test]
@@ -157,9 +271,9 @@ mod tests {
             move |e| tx.send(e.kind()).unwrap(),
         )
         .unwrap();
-        lines.push(b"a".to_vec(), true);
+        lines.push(b"a".to_vec(), Kind::Sample);
         assert_eq!(rx.recv().unwrap(), io::ErrorKind::BrokenPipe);
-        lines.push(b"b".to_vec(), false);
+        lines.push(b"b".to_vec(), Kind::State);
         lines.drain(Duration::from_secs(5));
         assert!(rx.recv().is_err());
     }
