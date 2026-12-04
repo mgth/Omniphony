@@ -5,6 +5,7 @@
 mod bluez_sim;
 
 use std::io::{BufRead as _, BufReader};
+use std::net::{Ipv4Addr, UdpSocket};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -564,6 +565,170 @@ fn a_lost_link_ends_the_session_at_once() {
             assert!(receiving, "a pose outside a session\n{}", lines.join("\n"));
         }
     }
+}
+
+/// A running `run --source nx --output osc`, rate-capped at `max_hz`, sending
+/// to a local socket: when each pose arrived.
+struct OscHelper {
+    child: Child,
+    arrivals: Arc<Mutex<Vec<Instant>>>,
+    started: Instant,
+}
+
+impl OscHelper {
+    fn start(sim: &Sim, max_hz: &str) -> Self {
+        let started = Instant::now();
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = receiver.local_addr().unwrap().to_string();
+        let child = Command::new(BIN)
+            .args(["run", "--source", "nx", "--output", "osc"])
+            .args(["--osc-target", &target, "--max-hz", max_hz])
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &sim.bus)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&arrivals);
+        std::thread::spawn(move || {
+            let mut buf = [0_u8; 256];
+            while receiver.recv(&mut buf).is_ok() {
+                sink.lock().unwrap().push(Instant::now());
+            }
+        });
+        Self {
+            child,
+            arrivals,
+            started,
+        }
+    }
+
+    /// The poses that arrived after `from` and up to `to`.
+    fn between(&self, from: Instant, to: Instant) -> usize {
+        let arrivals = self.arrivals.lock().unwrap();
+        arrivals.iter().filter(|t| **t > from && **t <= to).count()
+    }
+
+    /// Wait for a pose sent after `since`: when it came.
+    fn next_after(&self, since: Instant, within: Duration) -> Instant {
+        wait(within, || self.between(since, Instant::now()) > 0).expect("a pose");
+        let arrivals = self.arrivals.lock().unwrap();
+        *arrivals.iter().find(|t| **t > since).unwrap()
+    }
+}
+
+impl Drop for OscHelper {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Just after a pose the rate cap let through (2 Hz here), while the tracker
+/// keeps streaming at 50 Hz: the cap holds the poses of the next 500 ms.
+fn held_back(helper: &OscHelper) -> Instant {
+    let first = helper.next_after(helper.started, 8 * SECOND);
+    helper.next_after(first, 2 * SECOND);
+    std::thread::sleep(SECOND / 10);
+    Instant::now()
+}
+
+/// The last pose of a burst, which the OSC rate cap held back, is sent when
+/// its interval is over, even though no sample follows it.
+#[test]
+fn a_pose_the_rate_cap_held_back_is_sent_when_the_stream_stops() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let helper = OscHelper::start(&sim, "2");
+    let stopped = held_back(&helper);
+    sim.edit("hci0", 1, |d| d.streaming = false);
+    std::thread::sleep(SECOND);
+    assert_eq!(
+        helper.between(stopped + SECOND / 20, stopped + SECOND),
+        1,
+        "{}",
+        sim.log()
+    );
+}
+
+/// Once the link is lost, the pose the rate cap still holds is not sent: it
+/// belongs to a session that is over.
+#[test]
+fn a_pose_held_back_is_not_sent_once_the_link_is_lost() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let helper = OscHelper::start(&sim, "2");
+    let lost = held_back(&helper);
+    sim.edit("hci0", 1, |d| d.lose_link = true);
+    // Before the next session: the retry pause alone is 2 s.
+    std::thread::sleep(3 * SECOND / 2);
+    assert_eq!(
+        helper.between(lost, lost + 3 * SECOND / 2),
+        0,
+        "{}",
+        sim.log()
+    );
+}
+
+/// A link made here is released on exit even when BlueZ refuses the first
+/// `Disconnect`. (One never answered cannot be retried on exit: the whole
+/// shutdown is bounded by a grace shorter than the wait for the answer.)
+#[test]
+fn an_exit_whose_release_is_refused_still_drops_the_link_it_opened() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    sim.edit("hci0", 1, |d| d.refuse_disconnect = 1);
+    helper.stop();
+    assert!(!sim.connected("hci0", 1), "{}", sim.log());
+    assert_eq!(sim.calls("Disconnect hci0/01"), 2, "{}", sim.log());
+}
+
+/// A link made here whose release failed (refused, or never answered) is
+/// released before another tracker is brought up, not left holding the first
+/// one.
+#[test]
+fn a_link_left_up_is_released_before_another_tracker() {
+    for ignored in [false, true] {
+        let sim = Sim::new(&["hci0"]);
+        sim.device("hci0", 1, |d| {
+            d.refuse_notify = u32::MAX;
+            match ignored {
+                false => d.refuse_disconnect = 1,
+                true => d.ignore_disconnect = 1,
+            }
+        });
+        sim.device("hci0", 2, |d| d.found_after = Some(SECOND));
+        let helper = Helper::start(&sim, &[]);
+        helper.first_pose(&sim, 20 * SECOND);
+        let log = sim.log();
+        assert!(sim.connected("hci0", 2), "ignored {ignored}\n{log}");
+        assert!(!sim.connected("hci0", 1), "ignored {ignored}\n{log}");
+        assert_eq!(
+            sim.calls("Disconnect hci0/01"),
+            2,
+            "ignored {ignored}\n{log}"
+        );
+        helper.stop();
+    }
+}
+
+/// A connection asked for and given up on at exit is cancelled even when the
+/// first cancel is refused: completed later, it would hold the tracker for
+/// nobody.
+#[test]
+fn a_pending_connection_whose_cancel_fails_is_cancelled_on_exit() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.awake = false;
+        d.refuse_disconnect = 1;
+    });
+    let helper = Helper::start(&sim, &[]);
+    wait(10 * SECOND, || sim.connecting("hci0", 1)).expect("connection pending");
+    helper.stop();
+    assert!(!sim.connecting("hci0", 1), "{}", sim.log());
 }
 
 #[test]
