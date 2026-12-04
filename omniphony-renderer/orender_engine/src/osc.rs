@@ -407,6 +407,10 @@ pub struct OscSender {
     /// (port re-acquired) from one that failed because the port is still held, so
     /// it can re-arm standby instead of running portless (which strands Studio).
     listener_bound: bool,
+    /// Whether the running listener also holds the stream transport (TCP,
+    /// loopback) on the same port number. `start_listener` runs on datagrams
+    /// alone when that bind fails, and still reports `listener_bound`.
+    stream_bound: bool,
     /// Set by `resume` so the listener it starts adopts the live state the
     /// departing host handed off in the sidecar. Only a resume takes over from
     /// another instance; the first `start_listener` of a process follows the
@@ -557,6 +561,7 @@ impl OscSender {
             standby_stop: Arc::new(AtomicBool::new(false)),
             standby_thread: Mutex::new(None),
             listener_bound: false,
+            stream_bound: false,
             adopt_live_on_listen: false,
         })
     }
@@ -617,6 +622,8 @@ impl OscSender {
                 *local = None;
             }
         }
+        // Whatever listener ran before is gone, and with it its stream port.
+        self.stream_bound = false;
 
         let rx_socket = match bind_rx_socket(rx_port, request_yield, YIELD_REBIND_BUDGET) {
             Ok(socket) => socket,
@@ -643,6 +650,7 @@ impl OscSender {
                 None
             }
         };
+        let stream_bound = tcp_listener.is_some();
         let (feeds, inbound) = inbound::spawn_feeds(
             Arc::new(rx_socket),
             tcp_listener,
@@ -1013,6 +1021,7 @@ impl OscSender {
 
         *self.listener_thread.lock().unwrap() = Some(handle);
         self.listener_bound = true;
+        self.stream_bound = stream_bound;
 
         Ok(())
     }
@@ -1077,6 +1086,7 @@ impl OscSender {
         }
         self.listener_stop.store(false, Ordering::Relaxed);
         self.listener_bound = false;
+        self.stream_bound = false;
 
         let resume_socket = RESUME_SOCKET.lock().unwrap().take();
         let rx_port = self.rx_port;
@@ -1145,6 +1155,13 @@ impl OscSender {
     /// by mpv): the caller should re-arm standby rather than run portless.
     pub fn is_listening(&self) -> bool {
         self.listener_bound
+    }
+
+    /// Whether the running listener also accepts stream (TCP) clients. `false`
+    /// while [`is_listening`](Self::is_listening) is `true` means the stream
+    /// port was held by someone else: the engine serves datagram clients only.
+    pub fn is_stream_listening(&self) -> bool {
+        self.listener_bound && self.stream_bound
     }
 
     /// Whether any client is live. Lock-free, for the render path: the
@@ -1451,27 +1468,33 @@ mod test_support {
         OscSender::new(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1)).unwrap()
     }
 
-    /// A sender driving `control` whose listener is bound, and its port.
+    /// A sender driving `control` whose listener is bound on both transports
+    /// (datagram and stream), and its port.
     ///
     /// [`free_port`] leaves the port unclaimed until the listener binds it,
     /// and a test that does not hold [`SERIAL`] may be handed it meanwhile.
-    /// `start_listener` reports that as "not listening": take another port.
-    /// The UDP port being free says nothing of the TCP port of the same
-    /// number, which another test's ephemeral socket may hold: the listener
-    /// then runs on datagrams only and a stream client is refused. A port
-    /// counts only once the listener holds both.
+    /// It is also only known free for UDP: the same number may be in use on
+    /// TCP (a loopback connection's ephemeral end, from any test), and then
+    /// `start_listener` runs on datagrams alone. Either way, take another port.
     pub(super) fn listening_sender(control: &Arc<RendererControl>) -> (OscSender, u16) {
+        listening_sender_on(control, std::iter::repeat_with(free_port).take(8))
+    }
+
+    /// [`listening_sender`] over the given candidate ports, in order.
+    pub(super) fn listening_sender_on(
+        control: &Arc<RendererControl>,
+        ports: impl IntoIterator<Item = u16>,
+    ) -> (OscSender, u16) {
         let mut sender = test_sender();
         sender.attach_renderer_control(Arc::clone(control));
-        for _ in 0..8 {
-            let port = free_port();
+        for port in ports {
+            // A second call stops the listener the first one started.
             sender.start_listener(port, false).unwrap();
-            let stream_held = std::net::TcpListener::bind(("127.0.0.1", port)).is_err();
-            if sender.is_listening() && stream_held {
+            if sender.is_listening() && sender.is_stream_listening() {
                 return (sender, port);
             }
         }
-        panic!("no free port for the test listener");
+        panic!("no port free on both transports for the test listener");
     }
 }
 
