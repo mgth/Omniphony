@@ -213,6 +213,22 @@ impl SessionToken {
         }
     }
 
+    /// A token for a choice started from a picture drawn under `owner` (a
+    /// row's button): the session and profile are the ones that picture was
+    /// of, not the ones current when the choice starts, which can already
+    /// be another's.
+    pub fn of_owner(state: &SharedState, owner: &DraftContext) -> Self {
+        Self {
+            // Not one whose owner already ended: the choice would be
+            // refused once made, and is not to be started.
+            eligible: owner.is_current(state) && DraftContext::fields_settled(state),
+            request: owner.request,
+            epoch: owner.epoch,
+            context_generation: owner.context_generation,
+            profile: owner.profile.clone(),
+        }
+    }
+
     /// Whether a delayed UI choice still belongs to this renderer/profile.
     /// Commands revalidate on the application thread before queuing their work.
     pub fn is_current(&self, state: &SharedState) -> bool {
@@ -792,6 +808,33 @@ mod tests {
         let pending = DraftContext::of(&state);
         assert!(pending.is_current(&state));
         assert!(pending.commit(&state, || ()).is_none());
+    }
+
+    /// A choice started from a row is for the session and profile the row
+    /// was drawn under: with another profile announced before the choice
+    /// starts, a token taken then would be that other profile's.
+    #[test]
+    fn a_choice_started_from_a_picture_is_for_the_picture_s_owner() {
+        let state = super::super::tests::state();
+        shown(&state, "A");
+        let drawn_under = DraftContext::of(&state);
+        assert_eq!(
+            SessionToken::of_owner(&state, &drawn_under).with_current(&state, || 7),
+            Some(7)
+        );
+        announce(&state, "B");
+        let token = SessionToken::of_owner(&state, &drawn_under);
+        assert!(!token.is_current(&state));
+        assert_eq!(token.with_current(&state, || 7), None);
+        // Nor is one started while a connection is being made, also when
+        // the connection ends where it began.
+        let state = super::super::tests::state();
+        shown(&state, "A");
+        let drawn_under = DraftContext::of(&state);
+        state.inner.lock().unwrap().queued_connection_request = Some(1);
+        let token = SessionToken::of_owner(&state, &drawn_under);
+        state.inner.lock().unwrap().queued_connection_request = None;
+        assert_eq!(token.with_current(&state, || 7), None);
     }
 
     /// From the validation to the end of the commit, neither a lookup's

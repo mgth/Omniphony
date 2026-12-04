@@ -51,7 +51,32 @@ impl StudioSpike {
         purpose: Purpose,
         extensions: &[String],
     ) {
+        // The choice is for the session and profile of the picture the
+        // button was drawn in (the frame's), which another one announced
+        // since the frame began is not.
+        let Some(owner) = self.draft_scope.context().cloned() else {
+            return;
+        };
+        self.pick_files_for(ctx, purpose, extensions, &owner);
+    }
+
+    /// [`pick_files`](Self::pick_files) for a choice that belongs to
+    /// `owner`: a document's editor, whose owner is older than the frame.
+    pub(crate) fn pick_files_for(
+        &mut self,
+        ctx: &egui::Context,
+        purpose: Purpose,
+        extensions: &[String],
+        owner: &crate::host::commands::layout_io::DraftContext,
+    ) {
         if self.file_picker.is_some() {
+            return;
+        }
+        let session = SessionToken::of_owner(&self.host, owner);
+        // No dialog for a choice that would be refused once made (the
+        // owner ended, a connection being made); a Sofa import is of no
+        // session.
+        if !matches!(purpose, Purpose::Sofa) && !session.is_current(&self.host) {
             return;
         }
         let mut dialog = rfd::AsyncFileDialog::new();
@@ -67,7 +92,7 @@ impl StudioSpike {
         };
         self.file_picker = Some(PendingPicker {
             purpose,
-            session: SessionToken::new(&self.host),
+            session,
             future,
         });
         ctx.request_repaint();
