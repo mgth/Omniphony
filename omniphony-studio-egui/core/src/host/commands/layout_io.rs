@@ -1469,9 +1469,8 @@ mod tests {
         announce(&state, "B");
         assert_eq!(state.read().destination_generation, now + 1);
 
-        // The second command of a pair is bound to the first, not to the
-        // destination: the answer to the first can move that before the
-        // second is sent, and would cut the pair in two.
+        // Both commands of a pair are for the destination the action was
+        // validated for: neither is ever sent alone to another renderer.
         snapshot_complete(&state);
         sent.try_iter().for_each(drop);
         use super::super::profiles::{Action, NameEditor, apply_for};
@@ -1490,7 +1489,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(pair, [Some(now + 1), None]);
+        assert_eq!(pair, [Some(now + 1), Some(now + 1)]);
     }
 
     /// A choice made from the values shown (a speaker by its place, a row

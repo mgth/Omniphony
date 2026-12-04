@@ -780,12 +780,6 @@ impl CommitScope {
         Self(COMMIT_DESTINATION.replace(Some(destination)))
     }
 
-    /// Commands queued on this thread, for as long as it lives, carry no
-    /// destination, inside a commit too.
-    pub(crate) fn none() -> Self {
-        Self(COMMIT_DESTINATION.replace(None))
-    }
-
     /// What a command queued now is to carry.
     pub(crate) fn destination() -> Option<u64> {
         COMMIT_DESTINATION.get()

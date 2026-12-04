@@ -273,11 +273,11 @@ fn apply_in_session(state: &SharedState, action: Action) {
         // The new profile is made from what the user hears, unsaved edits
         // included, so switching to it discards nothing.
         Some(Resolved::CreateAndSwitch(name)) => {
+            // Both for the destination the action was validated for: the
+            // second sent alone to another renderer (a delete, to one that
+            // has an inactive profile of that name) is worse than a pair
+            // the first one's own answer cuts in two.
             profile_create_in_session(state, name.clone());
-            // The second of a pair is bound to the first, not to the
-            // destination: the answer to the first can move that before
-            // this one is sent, and it names its target itself.
-            let _unbound = crate::osc::CommitScope::none();
             profile_switch_in_session(state, name, false);
         }
         Some(Resolved::Rename(old, name)) => profile_rename_in_session(state, old, name),
@@ -285,7 +285,6 @@ fn apply_in_session(state: &SharedState, action: Action) {
         // delete confirmation already asked.
         Some(Resolved::SwitchAndDelete { keep, delete }) => {
             profile_switch_in_session(state, keep, false);
-            let _unbound = crate::osc::CommitScope::none();
             profile_delete_in_session(state, delete);
         }
         None => {}
