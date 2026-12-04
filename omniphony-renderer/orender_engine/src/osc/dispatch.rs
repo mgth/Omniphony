@@ -1001,6 +1001,88 @@ mod notify_tests {
             .any(|m| m.addr == osc_contract::STATE_CONFIG_SAVED && m.args == [OscType::Int(0)])
     }
 
+    /// The pose a client shows is the one in use, also when no feed sends
+    /// any: a change of sensor that puts the head back to the front, and a
+    /// pose set by hand, reach it with the state they belong to.
+    #[test]
+    fn a_pose_no_feed_reports_reaches_the_clients_with_the_state() {
+        use renderer::binaural::HeadPose;
+        let pose_of = |messages: &[OscMessage]| {
+            let msg = messages
+                .iter()
+                .rev()
+                .find(|m| m.addr == osc_contract::STATE_HEAD_POSE)
+                .expect("the bundle carries /state/head_pose");
+            let c: Vec<f32> = msg
+                .args
+                .iter()
+                .map(|a| match a {
+                    OscType::Float(f) => *f,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(c.len(), 4, "{msg:?}");
+            HeadPose::from_quat(c[0], c[1], c[2], c[3])
+        };
+        let near = |a: HeadPose, b: HeadPose| {
+            (a.w - b.w).abs() < 1e-5
+                && (a.x - b.x).abs() < 1e-5
+                && (a.y - b.y).abs() < 1e-5
+                && (a.z - b.z).abs() < 1e-5
+        };
+        let control = fixture_control();
+        let wire = wire();
+        let turned = HeadPose::from_euler_deg(180.0, 0.0, 0.0);
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.address = Some("/rot".into());
+            live.binaural.tracking.smoothing = 0.0;
+        }
+        {
+            let mut live = control.live.write();
+            let current = live.binaural.head_pose;
+            live.binaural.head_pose =
+                live.binaural
+                    .tracking
+                    .ingest(turned, current, std::time::Instant::now());
+        }
+        let tracked = control.live.read().binaural.head_pose;
+        assert!(!near(tracked, HeadPose::identity()));
+        broadcast_live_state(&control, None, &wire.engine, &wire.clients);
+        assert!(near(pose_of(&received(&wire.bystander)), tracked));
+
+        // What a write publishes: at once, or with the bundle the OSC loop
+        // sends when the generation moved.
+        let published = |addr: &str, args: Vec<OscType>| {
+            let generation = control.live_state_generation();
+            send(&wire, &control, addr, args);
+            if control.live_state_generation() != generation {
+                broadcast_live_state(&control, None, &wire.engine, &wire.clients);
+            }
+            pose_of(&received(&wire.bystander))
+        };
+        // Another sensor, which sends nothing: the head is back to the
+        // front, and the clients are told.
+        let shown = published(
+            osc_contract::CONTROL_HEAD_TRACKING_SOURCE,
+            vec![OscType::String("nx".into())],
+        );
+        assert!(near(shown, HeadPose::identity()), "{shown:?}");
+        // A pose set by hand.
+        let shown = published(
+            osc_contract::CONTROL_HEAD_ORIENTATION,
+            vec![
+                OscType::Float(45.0),
+                OscType::Float(0.0),
+                OscType::Float(0.0),
+            ],
+        );
+        assert!(
+            near(shown, HeadPose::from_euler_deg(45.0, 0.0, 0.0)),
+            "{shown:?}"
+        );
+    }
+
     #[test]
     fn a_generator_param_write_reaches_the_other_clients() {
         let control = fixture_control();

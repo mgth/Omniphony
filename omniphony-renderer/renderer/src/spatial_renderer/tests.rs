@@ -4049,6 +4049,54 @@ fn the_speaker_path_is_silent_while_a_brir_sets_bands_are_installed() {
     );
 }
 
+/// The whole BRIR set (every measured head orientation) is kept resident
+/// when poses are expected, and one orientation otherwise. Selecting a
+/// tracker helper source expects none yet: the set grows when its helper
+/// sends a pose, not for a tracker that may never answer, so the choice of
+/// a source reloads nothing by itself. An explicit setting overrides.
+#[test]
+fn a_helper_source_merely_selected_does_not_load_the_whole_brir_set() {
+    use crate::binaural::brir::OrientationSelection;
+    use crate::binaural::{HeadPose, HeadTrackingSource};
+    let control = crate::test_support::fixture_control();
+    let all = || {
+        let live = control.live.read();
+        matches!(
+            cascade::brir_load_options(&live.binaural).orientations,
+            OrientationSelection::All
+        )
+    };
+    let feed = || {
+        let mut live = control.live.write();
+        live.binaural.tracking.ingest(
+            HeadPose::identity(),
+            HeadPose::identity(),
+            std::time::Instant::now(),
+        );
+    };
+    control.live.write().binaural.output_mode = crate::live_params::OutputMode::Binaural;
+    assert!(!all(), "no tracking");
+    for source in [HeadTrackingSource::Nx, HeadTrackingSource::Sony] {
+        control.live.write().binaural.tracking.source = source;
+        assert!(!all(), "{source:?} selected, no pose");
+        feed();
+        assert!(all(), "{source:?} sending");
+    }
+    control.live.write().binaural.tracking.sony_port = 5000;
+    assert!(!all(), "another helper called for");
+    // The OSC source: its address, as before.
+    control.live.write().binaural.tracking.source = HeadTrackingSource::Osc;
+    assert!(!all());
+    control.live.write().binaural.tracking.address = Some("/rot".into());
+    assert!(all());
+    // The explicit setting wins either way.
+    control.live.write().binaural.brir.head_tracking = Some(false);
+    assert!(!all());
+    control.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
+    control.live.write().binaural.brir.head_tracking = Some(true);
+    assert!(all());
+}
+
 /// A set whose loudspeakers (with the LFE) outnumber the channels the
 /// renderer was opened with cannot replace the layout: it is reported, and
 /// the render stays on the editable layout (the nearest-emitter mapping).
