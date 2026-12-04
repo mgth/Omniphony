@@ -968,7 +968,7 @@
   "help.speaker.name": "Der Name des Lautsprechers im Layout. Kanalzuordnung nach Name und Direkt-Routing finden Lautsprecher darüber, daher wo passend die Standardbezeichnungen (L, R, C, Ls…) verwenden.",
   "help.twoDSources.surroundPlacement": "Wohin das Surround-Paar (Ls/Rs) eines 4.x/5.x-Streams geht: an die Seiten (etwa ±90°) oder nach hinten (etwa ±135°). Bei Hinten geht ein direkt geroutetes Surround an einen hinteren Lautsprecher, wenn das Layout einen hat. Streams mit eigenen hinteren Kanälen (7.x) sind nicht betroffen.",
   "help.log.level": "Wie viel der Renderer in dieses Log meldet, von nur Fehlern bis zu jeder Debug-Meldung. Ändert die Ausführlichkeit des Renderers selbst, nicht nur die Anzeige.",
-  "help.binaural.pose": "Die vom Tracker gemeldete Kopfausrichtung, live: Gieren, Nicken und Rollen in Grad. Nur lesend — zur Kontrolle der Kalibrierung.",
+  "help.binaural.pose": "Die Kopfausrichtung, mit der der Renderer arbeitet: Gieren, Nicken und Rollen in Grad. Sie folgt dem Tracker, solange er Posen sendet, sonst einer von Hand gesetzten Ausrichtung, und zeigt 0 / 0 / 0, solange nichts den Kopf gedreht hat. Nur lesend.",
   "help.objectTestPeriod": "Sekunden für einen vollen Umlauf. Langsam, um dem Panning genau zu folgen, schnell, um den Kreis als Bahn zu hören.",
   "objectTest.radius": "Radius",
   "objectTest.radiusOff": "aus",

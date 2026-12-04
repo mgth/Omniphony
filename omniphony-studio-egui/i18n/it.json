@@ -968,7 +968,7 @@
   "help.speaker.name": "Il nome dell'diffusore nel layout. La mappatura dei canali per nome e l'instradamento diretto trovano gli diffusori tramite esso, quindi usa le etichette standard (L, R, C, Ls…) dove si applicano.",
   "help.twoDSources.surroundPlacement": "Dove va la coppia surround (Ls/Rs) di un flusso 4.x/5.x: ai lati (circa ±90°) o dietro (circa ±135°). Con Posteriore, un surround instradato in diretto va a un diffusore posteriore se il layout ne ha uno. I flussi che hanno già canali posteriori (7.x) non sono interessati.",
   "help.log.level": "Quanto il renderer riporta in questo registro, dai soli errori fino a ogni messaggio di debug. Cambia la verbosità del renderer stesso, non solo ciò che viene mostrato.",
-  "help.binaural.pose": "L'orientamento della testa riportato dal tracker, in tempo reale: imbardata, beccheggio e rollio in gradi. Sola lettura: serve a verificare la calibrazione.",
+  "help.binaural.pose": "L'orientamento della testa usato dal renderer: imbardata, beccheggio e rollio in gradi. Segue il tracker finché invia pose, altrimenti un orientamento impostato a mano, e vale 0 / 0 / 0 quando nulla ha girato la testa. Sola lettura.",
   "help.objectTestPeriod": "Secondi per un giro completo. Lento per seguire da vicino il panning, veloce per sentire il cerchio come una traiettoria.",
   "objectTest.radius": "Raggio",
   "objectTest.radiusOff": "spento",

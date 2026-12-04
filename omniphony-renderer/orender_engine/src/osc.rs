@@ -1365,13 +1365,18 @@ mod test_support {
     /// [`free_port`] leaves the port unclaimed until the listener binds it,
     /// and a test that does not hold [`SERIAL`] may be handed it meanwhile.
     /// `start_listener` reports that as "not listening": take another port.
+    /// The UDP port being free says nothing of the TCP port of the same
+    /// number, which another test's ephemeral socket may hold: the listener
+    /// then runs on datagrams only and a stream client is refused. A port
+    /// counts only once the listener holds both.
     pub(super) fn listening_sender(control: &Arc<RendererControl>) -> (OscSender, u16) {
         let mut sender = test_sender();
         sender.attach_renderer_control(Arc::clone(control));
         for _ in 0..8 {
             let port = free_port();
             sender.start_listener(port, false).unwrap();
-            if sender.is_listening() {
+            let stream_held = std::net::TcpListener::bind(("127.0.0.1", port)).is_err();
+            if sender.is_listening() && stream_held {
                 return (sender, port);
             }
         }

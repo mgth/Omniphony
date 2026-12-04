@@ -5,7 +5,8 @@
 //!   recenter, axis calibration and smoothing, as for an OSC pose.
 //! - `S <json>`: the helper's status, `{"state": "starting" | "scanning" |
 //!   "connecting" | "waiting" | "receiving" | "stale" | "error", "device":
-//!   string|null, "battery": number|null, "message": string|null}`.
+//!   string|null, "battery": number|null, "message": string|null}`, the
+//!   battery a percentage: a value outside 0 to 100 reads as unknown.
 //!
 //! Anything else is ignored, so the helper may print a banner, and a later
 //! helper may add line kinds without breaking an older engine.
@@ -63,9 +64,14 @@ fn parse_status(rest: &str) -> Option<HeadTrackerStatus> {
     if matches!(state, HelperState::Off | HelperState::Missing) {
         return None;
     }
+    // Surrounding whitespace is no part of a name or a message, and a text
+    // with nothing else is none: a blank device name is no name (the
+    // engine compares names to tell devices apart).
     let text = |key: &str| {
         json.get(key)
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.chars().take(MAX_TEXT_CHARS).collect::<String>())
     };
     Some(HeadTrackerStatus {
@@ -74,8 +80,9 @@ fn parse_status(rest: &str) -> Option<HeadTrackerStatus> {
         battery: json
             .get("battery")
             .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite())
-            .map(|v| v as f32),
+            .filter(|v| (0.0..=100.0).contains(v))
+            // `-0.0` passes the bound: shown as 0, not "-0".
+            .map(|v| v.abs() as f32),
         message: text("message"),
     })
 }
@@ -136,6 +143,67 @@ mod tests {
         };
         assert_eq!(minimal.state, HelperState::Scanning);
         assert_eq!(minimal.device, None);
+    }
+
+    /// The battery is a percentage: anything that is not a number from 0 to
+    /// 100 (negative, above 100, beyond an `f32`'s range, a string, null)
+    /// reads as unknown, and the rest of the status is kept; `-0` is 0.
+    #[test]
+    fn a_battery_outside_0_to_100_is_unknown() {
+        for (battery, expected) in [
+            ("0", Some(0.0)),
+            ("100", Some(100.0)),
+            ("42.5", Some(42.5)),
+            ("-0.0", Some(0.0)),
+            ("-1", None),
+            ("100.5", None),
+            ("1e300", None),
+            ("-1e300", None),
+            (r#""80""#, None),
+            ("null", None),
+        ] {
+            let line = format!(r#"S {{"state":"receiving","device":"x","battery":{battery}}}"#);
+            let HelperLine::Status(status) = parse_line(&line) else {
+                panic!("{line:?} refused");
+            };
+            assert_eq!(status.battery, expected, "{line:?}");
+            assert!(status.battery.is_none_or(f32::is_sign_positive), "{line:?}");
+            assert_eq!(status.device.as_deref(), Some("x"), "{line:?}");
+        }
+    }
+
+    /// A device name or a message is read without its surrounding
+    /// whitespace, and one that is blank (empty, spaces, tabs, a line
+    /// ending) reads as absent, as `null` and a missing key do: every way of
+    /// naming no device names none.
+    #[test]
+    fn a_blank_device_name_or_message_is_absent() {
+        for blank in [
+            r#""""#,
+            r#"" ""#,
+            r#""  ""#,
+            r#""\t""#,
+            r#"" \r\n ""#,
+            "null",
+        ] {
+            let line = format!(r#"S {{"state":"receiving","device":{blank},"message":{blank}}}"#);
+            let HelperLine::Status(status) = parse_line(&line) else {
+                panic!("{line:?} refused");
+            };
+            assert_eq!(status.device, None, "{line:?}");
+            assert_eq!(status.message, None, "{line:?}");
+        }
+        let HelperLine::Status(missing) = parse_line(r#"S {"state":"receiving"}"#) else {
+            panic!("refused");
+        };
+        assert_eq!((missing.device, missing.message), (None, None));
+        let HelperLine::Status(padded) =
+            parse_line(r#"S {"state":"receiving","device":" Nx 1234 ","message":" ok "}"#)
+        else {
+            panic!("refused");
+        };
+        assert_eq!(padded.device.as_deref(), Some("Nx 1234"));
+        assert_eq!(padded.message.as_deref(), Some("ok"));
     }
 
     #[test]

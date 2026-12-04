@@ -697,11 +697,8 @@ mod tests {
     /// refusal or read failure.
     #[test]
     fn the_walk_checks_the_file_its_folder_and_every_ancestor() {
-        let dir = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("orender-tracker-protection-walk");
+        let scratch = super::super::ScratchDir::new("orender-tracker-protection-walk");
+        let dir = scratch.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("helper");
         std::fs::write(&file, b"").unwrap();
@@ -761,7 +758,6 @@ mod tests {
             })
             .is_err()
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A link in the installation folder to an executable elsewhere is
@@ -769,12 +765,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_to_a_file_elsewhere_is_refused() {
-        let root = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("orender-tracker-protection-link");
-        let _ = std::fs::remove_dir_all(&root);
+        let scratch = super::super::ScratchDir::new("orender-tracker-protection-link");
+        let root = scratch.path().to_path_buf();
         let (install, elsewhere) = (root.join("install"), root.join("elsewhere"));
         std::fs::create_dir_all(&install).unwrap();
         std::fs::create_dir_all(&elsewhere).unwrap();
@@ -801,6 +793,5 @@ mod tests {
             local_sibling(&alias.join("omniphony-tracker")).unwrap(),
             helper.canonicalize().unwrap()
         );
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -968,7 +968,7 @@
   "help.speaker.name": "Le nom de l'enceinte dans le layout. Le mapping de canaux par nom et le routage direct retrouvent les enceintes par ce nom : utilisez les libellés standard (L, R, C, Ls…) quand ils s'appliquent.",
   "help.twoDSources.surroundPlacement": "Placement de la paire surround (Ls/Rs) d'un flux 4.x/5.x : sur les côtés (environ ±90°) ou à l'arrière (environ ±135°). En Arrière, un surround routé en direct va vers une enceinte arrière si le layout en a une. Les flux qui ont déjà des canaux arrière (7.x) ne sont pas concernés.",
   "help.log.level": "Quantité de messages que le renderer envoie dans ce journal, des seules erreurs jusqu'à tous les messages de débogage. Change la verbosité du renderer lui-même, pas seulement l'affichage.",
-  "help.binaural.pose": "L'orientation de la tête rapportée par le tracker, en direct : lacet, tangage et roulis en degrés. En lecture seule : sert à vérifier la calibration.",
+  "help.binaural.pose": "L'orientation de la tête qu'utilise le rendu : lacet, tangage et roulis en degrés. Elle suit le tracker tant qu'il envoie des poses, sinon une orientation réglée à la main, et vaut 0 / 0 / 0 quand rien n'a tourné la tête. En lecture seule.",
   "help.objectTestPeriod": "Durée d'un tour complet, en secondes. Lent pour suivre le panning de près, rapide pour entendre le cercle comme une trajectoire.",
   "objectTest.radius": "Rayon",
   "objectTest.radiusOff": "arrêt",
