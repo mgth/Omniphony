@@ -566,12 +566,12 @@ pub struct HeadTrackingConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub sony_port: Option<i64>,
-    /// Written only in the handoff of an unsaved state to the next engine
-    /// instance, never by a Save: a source was chosen and not saved yet
-    /// (`HeadTracking::source_chosen`), so the Save to come replaces a
-    /// stored source this build does not know.
+    /// The live source where `source` alone does not tell it: carried by a
+    /// config that hands the live state over (the sidecar of an unsaved
+    /// state, the effective config of a command line), never written to the
+    /// permanent file ([`Config::save`] drops it). See [`LiveSourceMark`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_chosen: Option<bool>,
+    pub live_source: Option<LiveSourceMark>,
     /// OSC address carrying the head orientation. Empty/None → tracking disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_address: Option<String>,
@@ -594,8 +594,8 @@ pub struct HeadTrackingConfig {
     /// how one sensor sits on the head, so each source keeps its own, and
     /// the two keys above are the OSC source's. A name this build does not
     /// know is kept as written.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub sensors: std::collections::BTreeMap<String, SensorFrameConfig>,
+    #[serde(default, skip_serializing_if = "SensorFrames::is_empty")]
+    pub sensors: SensorFrames,
     /// Exponential orientation smoothing in [0, 0.999]: 0 = instant, higher =
     /// smoother/laggier. Absent → the tracker default.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -609,6 +609,18 @@ pub struct HeadTrackingConfig {
     pub extra: Mapping,
 }
 
+/// What the tracking source option hands over besides the stored `source`
+/// ([`HeadTrackingConfig::live_source`]): the source in use, which is not
+/// the stored one while that holds a value this build does not know, and
+/// whether it was chosen and not saved yet, so that the Save to come
+/// replaces such a value.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
+pub struct LiveSourceMark {
+    pub source: String,
+    #[serde(default)]
+    pub chosen: bool,
+}
+
 /// One sensor's recenter reference and axis calibration
 /// ([`HeadTrackingConfig::sensors`]).
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
@@ -620,6 +632,120 @@ pub struct SensorFrameConfig {
     /// See `Config::extra` — preserve unknown keys through round-trips.
     #[serde(flatten, default, skip_serializing_if = "Mapping::is_empty")]
     pub extra: Mapping,
+}
+
+/// [`HeadTrackingConfig::sensors`]: the frames of the sources this build
+/// has, decoded, and every other entry as the YAML wrote it. Only a name
+/// this build knows says what its value is: another's may have any shape
+/// (a newer build's), and must neither be read as a frame nor fail the
+/// file it sits in.
+#[derive(Debug, Default, Clone)]
+pub struct SensorFrames {
+    known: std::collections::BTreeMap<String, SensorFrameConfig>,
+    /// In the order of the file.
+    opaque: Mapping,
+    /// What the key held where it was no map at all (a newer build's shape
+    /// of it, or a mistake): kept for as long as no frame of ours has to be
+    /// written in its place.
+    not_a_map: Option<serde_yaml_ng::Value>,
+}
+
+impl SensorFrames {
+    /// Whether `name` is a sensor of this build: a helper source (the OSC
+    /// source's frame is in the keys above the map).
+    fn is_ours(name: &str) -> bool {
+        name != "osc" && crate::binaural::HeadTrackingSource::ALL.contains(&name)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.known.is_empty() && self.opaque.is_empty() && self.not_a_map.is_none()
+    }
+
+    /// Whether the map has an entry `name`, decoded or not.
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.known.contains_key(name) || self.opaque.contains_key(name)
+    }
+}
+
+impl<'de> Deserialize<'de> for SensorFrames {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        use serde::de::{self, MapAccess, SeqAccess, value};
+        use serde_yaml_ng::Value;
+        struct Frames;
+        fn kept<E>(value: Value) -> Result<SensorFrames, E> {
+            Ok(SensorFrames {
+                not_a_map: Some(value),
+                ..SensorFrames::default()
+            })
+        }
+        impl<'de> de::Visitor<'de> for Frames {
+            type Value = SensorFrames;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a map of sensors")
+            }
+            // Entry by entry, so that a name written twice is the last one
+            // written, as it is for a key of a struct, and no error.
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<SensorFrames, A::Error> {
+                let mut frames = SensorFrames::default();
+                while let Some((key, value)) = map.next_entry::<Value, Value>()? {
+                    match key.as_str().filter(|name| SensorFrames::is_ours(name)) {
+                        Some(name) => {
+                            let frame =
+                                serde_yaml_ng::from_value(value).map_err(de::Error::custom)?;
+                            frames.known.insert(name.to_owned(), frame);
+                        }
+                        None => {
+                            frames.opaque.insert(key, value);
+                        }
+                    }
+                }
+                Ok(frames)
+            }
+            fn visit_unit<E>(self) -> Result<SensorFrames, E> {
+                Ok(SensorFrames::default())
+            }
+            fn visit_none<E>(self) -> Result<SensorFrames, E> {
+                Ok(SensorFrames::default())
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<SensorFrames, E> {
+                kept(v.into())
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<SensorFrames, E> {
+                kept(v.into())
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<SensorFrames, E> {
+                kept(v.into())
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<SensorFrames, E> {
+                kept(v.into())
+            }
+            fn visit_str<E>(self, v: &str) -> Result<SensorFrames, E> {
+                kept(v.into())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<SensorFrames, A::Error> {
+                kept(Value::deserialize(value::SeqAccessDeserializer::new(seq))?)
+            }
+        }
+        de.deserialize_any(Frames)
+    }
+}
+
+impl Serialize for SensorFrames {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        // Nothing of ours to write: what was there stays as it was.
+        if let (Some(value), true) = (&self.not_a_map, self.known.is_empty()) {
+            return value.serialize(ser);
+        }
+        let mut map = ser.serialize_map(Some(self.known.len() + self.opaque.len()))?;
+        for (name, frame) in &self.known {
+            map.serialize_entry(name, frame)?;
+        }
+        for (key, value) in &self.opaque {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
 }
 
 /// A port as the YAML gives it, whatever its shape: an integer, a number
@@ -688,12 +814,26 @@ fn lenient_port<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, 
 }
 
 impl HeadTrackingConfig {
+    /// Make the stored source the one in use, for a config that is a copy
+    /// of the live state and not the file the state was read from (a
+    /// profile created from what plays). Where a mark tells the live source
+    /// ([`live_source`](Self::live_source): the stored key holds a value
+    /// this build does not know, or a choice not saved yet), the key takes
+    /// it and the mark, spent, goes. Without a mark the key already tells
+    /// it.
+    pub fn settle_live_source(&mut self) {
+        if let Some(mark) = self.live_source.take() {
+            self.source = (mark.source != "osc").then_some(mark.source);
+        }
+    }
+
     /// The stored reference and calibration of `source`'s sensor.
     pub fn frame_quats(&self, source: &str) -> (Option<[f32; 4]>, Option<[f32; 4]>) {
         if source == "osc" {
             return (self.reference_quat, self.axes_quat);
         }
         self.sensors
+            .known
             .get(source)
             .map_or((None, None), |s| (s.reference_quat, s.axes_quat))
     }
@@ -707,18 +847,19 @@ impl HeadTrackingConfig {
         if source == "osc" {
             return (&mut self.reference_quat, &mut self.axes_quat);
         }
-        let sensor = self.sensors.entry(source.to_owned()).or_default();
+        // A name this build does not have keeps what the file says under
+        // it, whatever that is: its frame is not ours to write, and what is
+        // returned for it is stored nowhere.
+        let sensor = self.sensors.known.entry(source.to_owned()).or_default();
         (&mut sensor.reference_quat, &mut sensor.axes_quat)
     }
 
     /// Drop the sensors of this build's sources that hold nothing, to keep
     /// the YAML clean. Another name is not ours to remove.
     pub fn prune_sensors(&mut self) {
-        self.sensors.retain(|name, s| {
-            !crate::binaural::HeadTrackingSource::ALL.contains(&name.as_str())
-                || s.reference_quat.is_some()
-                || s.axes_quat.is_some()
-                || !s.extra.is_empty()
+        self.sensors.known.retain(|name, s| {
+            SensorFrames::is_ours(name)
+                && (s.reference_quat.is_some() || s.axes_quat.is_some() || !s.extra.is_empty())
         });
     }
 }
@@ -1284,7 +1425,26 @@ impl Config {
     /// legacy file is migrated into the implicit `"default"` profile on its
     /// first save by a profiles-aware binary.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        replace_file(path, self.to_yaml()?.as_bytes(), true, || Ok(()))
+        // The permanent file: what only hands a live state over stays out.
+        let mut durable = self.clone();
+        durable.drop_handover_marks();
+        replace_file(path, durable.to_yaml()?.as_bytes(), true, || Ok(()))
+    }
+
+    /// Remove what a config carries only to hand a live state over
+    /// ([`HeadTrackingConfig::live_source`]), in the render block and in
+    /// every profile.
+    pub fn drop_handover_marks(&mut self) {
+        let renders = self.render.iter_mut().chain(self.profiles.values_mut());
+        for render in renders {
+            if let Some(ht) = render
+                .binaural
+                .as_mut()
+                .and_then(|b| b.head_tracking.as_mut())
+            {
+                ht.live_source = None;
+            }
+        }
     }
 
     /// [`Config::save`] without the `.bak` and without syncing the directory:
@@ -1300,6 +1460,17 @@ impl Config {
     fn to_yaml(&self) -> anyhow::Result<String> {
         let mut out = self.clone();
         out.schema_version = Some(CONFIG_SCHEMA_VERSION);
+        // A handover mark tells the live state, which is the render block's:
+        // a profile entry has none to tell, in any file.
+        let marks = out.profiles.values_mut().filter_map(|profile| {
+            profile
+                .binaural
+                .as_mut()
+                .and_then(|b| b.head_tracking.as_mut())
+        });
+        for ht in marks {
+            ht.live_source = None;
+        }
         out.sync_active_profile();
         Ok(serde_yaml_ng::to_string(&out)?)
     }
@@ -2050,6 +2221,84 @@ mod tests {
         plain.prune_sensors();
         let bare = serde_yaml_ng::to_string(&plain).unwrap();
         assert!(!bare.contains("sensors"), "{bare}");
+    }
+
+    /// Only a name this build has says what its entry is: any other is
+    /// kept as the file wrote it, whatever its shape, and fails nothing,
+    /// in an unused profile either.
+    #[test]
+    fn a_sensor_this_build_does_not_know_is_kept_as_written() {
+        let values = [
+            "device-812",
+            "812",
+            "true",
+            "~",
+            "[1, 2]",
+            "{reference_quat: front}",
+            "{reference_quat: [1, 0], axes_quat: 3}",
+            "{deep: {deeper: [1, {x: y}]}}",
+        ];
+        for value in values {
+            for name in ["future", "osc", "NX", "7"] {
+                let yaml = format!(
+                    "sensors:\n  nx:\n    reference_quat: [0.5, 0.5, 0.5, 0.5]\n  {name}: {value}\n"
+                );
+                let mut ht: HeadTrackingConfig = serde_yaml_ng::from_str(&yaml).expect(&yaml);
+                assert_eq!(ht.frame_quats("nx").0, Some([0.5; 4]), "{yaml}");
+                assert_eq!(ht.frame_quats(name), (None, None), "{yaml}");
+                // Written through, untouched by the captures of our sensors.
+                *ht.frame_quats_mut("sony").1 = Some([0.5; 4]);
+                *ht.frame_quats_mut("nx").0 = None;
+                ht.prune_sensors();
+                let back = serde_yaml_ng::to_string(&ht).unwrap();
+                let read: serde_yaml_ng::Value = serde_yaml_ng::from_str(&back).unwrap();
+                let wrote: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).unwrap();
+                let key: serde_yaml_ng::Value = serde_yaml_ng::from_str(name).unwrap();
+                assert_eq!(read["sensors"][&key], wrote["sensors"][&key], "{back}");
+                assert!(read["sensors"].get("nx").is_none(), "{back}");
+                assert!(read["sensors"].get("sony").is_some(), "{back}");
+            }
+        }
+        // A whole config with one in a profile nobody uses loads and saves.
+        let yaml = "render:\n  binaural:\n    head_tracking:\n      osc_address: /rot\nprofiles:\n  spare:\n    binaural:\n      head_tracking:\n        sensors: {future: device-812}\n";
+        let config: Config = serde_yaml_ng::from_str(yaml).expect("loads");
+        let back = config.to_yaml().unwrap();
+        assert!(back.contains("future: device-812"), "{back}");
+        // One of ours keeps its shape: a frame that is none is an error,
+        // like any other key of the file read wrong.
+        assert!(serde_yaml_ng::from_str::<HeadTrackingConfig>("sensors: {nx: device}\n").is_err());
+
+        // A name written twice is its last entry, ours or not.
+        let twice = "sensors:\n  nx: {axes_quat: [1, 0, 0, 0]}\n  nx: {reference_quat: [0.5, 0.5, 0.5, 0.5]}\n  future: 1\n  future: 2\n";
+        let ht: HeadTrackingConfig = serde_yaml_ng::from_str(twice).expect(twice);
+        assert_eq!(ht.frame_quats("nx"), (Some([0.5; 4]), None));
+        let back = serde_yaml_ng::to_string(&ht).unwrap();
+        assert!(back.contains("future: 2"), "{back}");
+
+        // A key that is no map at all fails nothing either, and is kept
+        // until a frame of ours has to be written there.
+        for value in ["device-812", "[1, 2]", "812", "1.5", "true"] {
+            let yaml = format!("osc_address: /rot\nsensors: {value}\n");
+            let mut ht: HeadTrackingConfig = serde_yaml_ng::from_str(&yaml).expect(&yaml);
+            assert_eq!(ht.osc_address.as_deref(), Some("/rot"));
+            let _ = ht.frame_quats_mut("nx");
+            ht.prune_sensors();
+            let back = serde_yaml_ng::to_string(&ht).unwrap();
+            assert!(
+                back.contains(&format!("sensors: {value}")) || value.starts_with('['),
+                "{back}"
+            );
+            let read: serde_yaml_ng::Value = serde_yaml_ng::from_str(&back).unwrap();
+            let wrote: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).unwrap();
+            assert_eq!(read["sensors"], wrote["sensors"], "{back}");
+            *ht.frame_quats_mut("nx").0 = Some([0.5; 4]);
+            let back = serde_yaml_ng::to_string(&ht).unwrap();
+            assert!(back.contains("nx:"), "{back}");
+        }
+        for empty in ["sensors: ~\n", "sensors:\n", "sensors: {}\n"] {
+            let ht: HeadTrackingConfig = serde_yaml_ng::from_str(empty).expect(empty);
+            assert!(ht.sensors.is_empty(), "{empty}");
+        }
     }
 
     /// `helper_path` was removed (the helper is found where it is installed,
