@@ -1132,7 +1132,8 @@ mod tests {
             (Some("osc"), None),
             (Some("nx"), Some("nx")),
         ] {
-            let path = temp_config_path(&format!("head-source-handoff-{chosen:?}"));
+            let path =
+                temp_config_path(&format!("head-source-handoff-{}", chosen.unwrap_or("none")));
             std::fs::write(
                 &path,
                 "render:\n  binaural:\n    head_tracking:\n      source: future_tracker\n",
