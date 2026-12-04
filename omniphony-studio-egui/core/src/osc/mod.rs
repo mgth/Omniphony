@@ -301,6 +301,10 @@ pub enum Control {
         speaker_index: i32,
     },
     UnsubscribeGainTable,
+    /// Ask the renderer for its whole state now (`CONTROL_STATE_REFRESH`):
+    /// something this client waits for is settled by nothing else, and the
+    /// listener's own asking (`StateSync::refresh_due`) waits for a packet.
+    RefreshState,
 }
 
 pub type ControlTx = Sender<Control>;
@@ -426,7 +430,10 @@ fn listener_loop(
             Ok(Received::StreamClosed) => {
                 // The renderer went away, or the port was not an engine's:
                 // register again, which tries the stream again when allowed.
-                stats.registered.store(false, Ordering::Relaxed);
+                if stats.registered.swap(false, Ordering::Relaxed) {
+                    let _applying = stats.apply_gate.lock().unwrap();
+                    end_registration(&mut live.lock().unwrap());
+                }
                 repaint_pending = true;
                 if let Some(addr) = register {
                     register_with(&mut link, &backoff, &socket, addr, port, metering);
@@ -623,6 +630,17 @@ fn listener_loop(
                         );
                     }
                 }
+                Control::RefreshState => {
+                    if let Some(addr) = register {
+                        send_int(
+                            &mut link,
+                            &socket,
+                            addr,
+                            crate::osc_contract::CONTROL_STATE_REFRESH,
+                            i32::from(port),
+                        );
+                    }
+                }
                 Control::UnsubscribeGainTable => {
                     if let Some(addr) = register {
                         send_ints(
@@ -681,6 +699,10 @@ fn listener_loop(
                 {
                     log::warn!("[osc] heartbeat timeout, re-registering");
                     stats.registered.store(false, Ordering::Relaxed);
+                    {
+                        let _applying = stats.apply_gate.lock().unwrap();
+                        end_registration(&mut live.lock().unwrap());
+                    }
                     repaint_pending = true;
                     // A stream that stopped answering is dead too.
                     link.close();
@@ -722,6 +744,24 @@ fn accepts_sender(target: Option<SocketAddr>, sender: SocketAddr) -> bool {
 fn decode_datagram(datagram: &[u8]) -> Result<OscPacket, OscError> {
     crate::osc_contract::nesting::check(datagram).map_err(OscError::BadPacket)?;
     decoder::decode_udp(datagram).map(|(_, packet)| packet)
+}
+
+/// The registration ended (a goodbye, a renderer that no longer knows this
+/// client, a stream closed, no answer to the heartbeat): what was typed or
+/// chosen for it is for no one now, and what the fields show is not known to
+/// be what answers next until its snapshot is in, so commits and profile
+/// actions are held until then (`ProfileSettle`).
+fn end_registration(live: &mut Live) {
+    live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
+    live.profile_settle.await_values(Instant::now());
+    // What answers next says again what it speaks (another engine can take
+    // the port).
+    live.engine_revision = None;
+}
+
+#[cfg(test)]
+pub(crate) fn reset_connection_model_for_test(model: &mut Live) {
+    reset_connection_model(model);
 }
 
 fn apply_connection_reset(model: &mut Live, request: u64) {
@@ -767,6 +807,9 @@ fn reset_connection_model(model: &mut Live) {
     fresh.log = std::mem::take(&mut model.log);
     fresh.snapshot_epoch = model.snapshot_epoch.wrapping_add(1);
     fresh.layout_context_generation = model.layout_context_generation.wrapping_add(1);
+    // What the fields show from here on is not this renderer's until its
+    // snapshot is in.
+    fresh.profile_settle.await_values(Instant::now());
     fresh.pending_connection_request = model.pending_connection_request;
     fresh.queued_connection_request = model.queued_connection_request;
     *model = fresh;
@@ -819,7 +862,9 @@ fn handle_packet(
 fn handle_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut PacketOutcome) {
     stats.messages.fetch_add(1, Ordering::Relaxed);
     if m.addr == crate::osc_contract::STATE_SHUTDOWN {
-        stats.registered.store(false, Ordering::Relaxed);
+        if stats.registered.swap(false, Ordering::Relaxed) {
+            end_registration(live);
+        }
         // After the registration is dropped: the watchdog it wakes must find
         // the link down.
         stats.goodbye.heard(Instant::now());
@@ -869,6 +914,9 @@ fn handle_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut P
             // Remember whether this reply ends a registered episode, so the
             // loop logs the transition once and the retries at `debug`.
             out.lost_registration = stats.registered.swap(false, Ordering::Relaxed);
+            if out.lost_registration {
+                end_registration(live);
+            }
             out.reregister = true;
             out.change = out.change.max(Change::Snapshot);
             return;
@@ -1192,6 +1240,48 @@ mod nesting_tests {
 #[cfg(test)]
 mod connection_tests {
     use super::*;
+
+    /// A registration that ends (a goodbye, a renderer that no longer knows
+    /// this client) ends what was typed or chosen for it and holds commits
+    /// until the next one's snapshot. The listener's two other ends (a
+    /// stream closed, a heartbeat unanswered) call the same
+    /// `end_registration`.
+    #[test]
+    fn the_end_of_a_registration_ends_what_was_for_it() {
+        for end in [
+            crate::osc_contract::STATE_SHUTDOWN,
+            crate::osc_contract::HEARTBEAT_UNKNOWN,
+        ] {
+            let stats = OscStats::new();
+            *stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
+            let mut live = Live::new(crate::model::app_state::AppState::new(Vec::new()));
+            let handle = |live: &mut Live, addr: &str| {
+                handle_message(
+                    &OscMessage {
+                        addr: addr.into(),
+                        args: vec![],
+                    },
+                    live,
+                    &stats,
+                    &mut PacketOutcome::default(),
+                )
+            };
+            handle(&mut live, crate::osc_contract::HEARTBEAT_ACK);
+            live.engine_revision = Some(crate::osc_contract::CONTRACT_REVISION);
+            let context = live.layout_context_generation;
+            assert!(!live.profile_settle.waited());
+            handle(&mut live, end);
+            assert_ne!(live.layout_context_generation, context, "{end}");
+            // Held until the next registration's snapshot, which also says
+            // again what that renderer speaks.
+            assert!(live.profile_settle.values_awaited(), "{end}");
+            assert_eq!(live.engine_revision, None, "{end}");
+            // Said again while unregistered: nothing more ends.
+            let again = live.layout_context_generation;
+            handle(&mut live, end);
+            assert_eq!(live.layout_context_generation, again, "{end}");
+        }
+    }
 
     #[test]
     fn listener_shutdown_flushes_final_commands_and_releases_its_port() {

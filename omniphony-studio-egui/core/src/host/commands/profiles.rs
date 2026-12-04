@@ -6,7 +6,16 @@
 
 use super::OscControlMsg;
 use super::{SharedState, send_control};
+use crate::osc::dispatch::ProfileOp;
 use crate::osc_contract;
+
+/// A profile operation is about to be sent: drafts of the profile shown end,
+/// and fields and actions wait for its answer (`ProfileSettle`).
+fn asking(state: &SharedState, op: ProfileOp) {
+    let mut live = state.inner.lock().unwrap();
+    live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
+    live.profile_settle.asked(op, std::time::Instant::now());
+}
 
 /// Switch profiles. The renderer discards the outgoing profile's unsaved
 /// edits, unless `save_first`: then it saves them — the Save button — and
@@ -22,12 +31,9 @@ fn profile_switch_in_session(state: &SharedState, value: String, save_first: boo
     if name.is_empty() {
         return;
     }
-    {
-        let mut live = state.inner.lock().unwrap();
-        live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
-        if save_first {
-            live.save_requested = true;
-        }
+    asking(state, ProfileOp::Switch(name.clone()));
+    if save_first {
+        state.inner.lock().unwrap().save_requested = true;
     }
     let mut args = vec![rosc::OscType::String(name)];
     if save_first {
@@ -53,10 +59,7 @@ fn profile_create_in_session(state: &SharedState, value: String) {
     if name.is_empty() {
         return;
     }
-    {
-        let mut live = state.inner.lock().unwrap();
-        live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
-    }
+    asking(state, ProfileOp::Create(name.clone()));
     send_control(
         &state.osc_tx,
         OscControlMsg::SendString {
@@ -77,10 +80,7 @@ fn profile_delete_in_session(state: &SharedState, value: String) {
     if name.is_empty() {
         return;
     }
-    {
-        let mut live = state.inner.lock().unwrap();
-        live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
-    }
+    asking(state, ProfileOp::Delete(name.clone()));
     send_control(
         &state.osc_tx,
         OscControlMsg::SendString {
@@ -102,10 +102,13 @@ fn profile_rename_in_session(state: &SharedState, old: String, new: String) {
     if old.is_empty() || new.is_empty() {
         return;
     }
-    {
-        let mut live = state.inner.lock().unwrap();
-        live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
-    }
+    asking(
+        state,
+        ProfileOp::Rename {
+            old: old.clone(),
+            new: new.clone(),
+        },
+    );
     send_control(
         &state.osc_tx,
         OscControlMsg::SendArgs {
@@ -120,10 +123,13 @@ fn profile_rename_in_session(state: &SharedState, old: String, new: String) {
 pub struct Snapshot {
     pub active: Option<String>,
     pub names: Vec<String>,
-    /// The renderer holds unsaved edits, which a switch would discard.
+    /// A switch is to ask first: the renderer holds unsaved edits, which a
+    /// switch would discard, or has not said whether it does
+    /// ([`SaveState::Unknown`] is not read as clean).
     pub unsaved: bool,
-    /// An action would not be sent now (a connection being made): what is
-    /// being chosen or typed is kept, and confirmed once this is over.
+    /// An action would not be sent now (a connection being made, a profile
+    /// operation's answer or a profile's values waited for): what is being
+    /// chosen or typed is kept, and confirmed once this is over.
     pub busy: bool,
     /// The session and profile this was read under, in the same look at
     /// the model as the names: what the user opens from this picture (a
@@ -137,7 +143,7 @@ impl Snapshot {
         Self {
             active: app.active_profile.clone(),
             names: app.profile_names.clone(),
-            unsaved: false,
+            unsaved: SaveState::of(app) != SaveState::Clean,
             busy: false,
             owner: None,
         }
@@ -146,14 +152,35 @@ impl Snapshot {
     /// The read model with the renderer's unsaved state, which needs the
     /// connection as well as the model.
     pub fn read(state: &SharedState) -> Self {
-        let unsaved = super::engine::has_unsaved_edits(state);
         super::layout_io::DraftContext::read(state, |owner, live| Self {
-            unsaved,
             busy: live.pending_connection_request.is_some()
-                || live.queued_connection_request.is_some(),
+                || live.queued_connection_request.is_some()
+                || live.profile_settle.waited(),
             owner: Some(owner),
             ..Self::of(&live.app)
         })
+    }
+}
+
+/// What the renderer said of its unsaved edits, for the profile active now:
+/// its `config/saved` flag, which a profile announced with another name
+/// clears until that profile's own arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveState {
+    Clean,
+    Modified,
+    /// Not said yet (a profile just announced, a renderer just registered):
+    /// a switch asks first, as for [`SaveState::Modified`].
+    Unknown,
+}
+
+impl SaveState {
+    pub fn of(app: &crate::model::app_state::AppState) -> Self {
+        match app.config_saved {
+            Some(1) => Self::Clean,
+            Some(_) => Self::Modified,
+            None => Self::Unknown,
+        }
     }
 }
 
@@ -165,8 +192,12 @@ pub enum NameEditor {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Switch, discarding any unsaved edit of the outgoing profile.
+    /// Switch, chosen with no unsaved edit shown: refused at commit unless
+    /// the renderer still says it has none ([`SaveState::Clean`]).
     Switch(String),
+    /// Switch, discarding the unsaved edits of the outgoing profile, which
+    /// the user was asked about.
+    DiscardAndSwitch(String),
     /// Save the unsaved edits into the outgoing profile, then switch.
     SaveAndSwitch(String),
     Submit {
@@ -188,7 +219,11 @@ enum Resolved {
 fn resolve(action: Action, snapshot: &Snapshot) -> Option<Resolved> {
     let exists = |name: &str| snapshot.names.iter().any(|n| n == name);
     match action {
-        Action::Switch(name) => exists(&name).then_some(Resolved::Switch(name)),
+        // Chosen without asking: only while nothing would be lost.
+        Action::Switch(name) => {
+            (exists(&name) && !snapshot.unsaved).then_some(Resolved::Switch(name))
+        }
+        Action::DiscardAndSwitch(name) => exists(&name).then_some(Resolved::Switch(name)),
         Action::SaveAndSwitch(name) => exists(&name).then_some(Resolved::SaveAndSwitch(name)),
         Action::Submit { editor, name } => {
             let name = name.trim().to_owned();
@@ -238,7 +273,22 @@ pub fn apply_for(
 }
 
 fn apply_in_session(state: &SharedState, action: Action) {
-    let resolved = resolve(action, &Snapshot::of(&state.read().app));
+    let snapshot = Snapshot::of(&state.read().app);
+    if let Action::Switch(name) = &action
+        && snapshot.unsaved
+    {
+        let mut live = state.inner.lock().unwrap();
+        live.push_log(
+            "warn",
+            "studio",
+            format!(
+                "Profile not switched to '{name}': the renderer now has unsaved edits, \
+                 or has not said whether it has any"
+            ),
+        );
+        return;
+    }
+    let resolved = resolve(action, &snapshot);
     match resolved {
         Some(Resolved::Switch(name)) => profile_switch_in_session(state, name, false),
         Some(Resolved::SaveAndSwitch(name)) => profile_switch_in_session(state, name, true),
@@ -342,6 +392,7 @@ mod tests {
                 let mut live = state.inner.lock().unwrap();
                 live.app.active_profile = Some("A".into());
                 live.app.profile_names = vec!["A".into(), "B".into()];
+                live.app.config_saved = Some(1);
             }
             let owner = DraftContext::of(&state);
             // Another renderer session, whose active profile is also "A".
@@ -370,6 +421,7 @@ mod tests {
             let mut live = state.inner.lock().unwrap();
             live.app.active_profile = Some("A".into());
             live.app.profile_names = vec!["A".into(), "B".into()];
+            live.app.config_saved = Some(1);
         }
         apply(&state, Action::SaveAndSwitch("B".into()));
         let sent: Vec<_> = rx.try_iter().collect();
@@ -392,5 +444,73 @@ mod tests {
             panic!();
         };
         assert_eq!(args, vec![rosc::OscType::String("B".into())]);
+    }
+
+    /// A switch the user was not asked about goes out only while the
+    /// renderer says nothing would be lost: unsaved edits, or a flag not said
+    /// yet (a profile just announced clears the one of before), refuse it at
+    /// commit, and the panel asks first for both. The answer to that
+    /// question (save, or discard) goes out whatever the flag.
+    #[test]
+    fn a_switch_not_asked_about_needs_the_renderer_to_say_nothing_is_lost() {
+        use crate::osc::dispatch::apply_event;
+        use crate::osc::parser::OscEvent;
+        for (flag, expected) in [
+            (Some(1), SaveState::Clean),
+            (Some(0), SaveState::Modified),
+            (None, SaveState::Unknown),
+        ] {
+            let (state, rx) =
+                crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+            {
+                let mut live = state.inner.lock().unwrap();
+                live.app.active_profile = Some("A".into());
+                live.app.profile_names = vec!["A".into(), "B".into()];
+                live.app.config_saved = flag;
+                assert_eq!(SaveState::of(&live.app), expected);
+            }
+            let clean = expected == SaveState::Clean;
+            assert_eq!(Snapshot::read(&state).unsaved, !clean);
+            apply(&state, Action::Switch("B".into()));
+            assert_eq!(rx.try_iter().count(), usize::from(clean), "{expected:?}");
+            if !clean {
+                assert!(
+                    state
+                        .read()
+                        .log
+                        .iter()
+                        .any(|line| line.message.starts_with("Profile not switched to 'B'")),
+                    "{expected:?}"
+                );
+                apply(&state, Action::DiscardAndSwitch("B".into()));
+                assert_eq!(rx.try_iter().count(), 1, "{expected:?}");
+            }
+        }
+        // The flag is the active profile's: another one announced makes it
+        // unknown until its own arrives; the same one announced again does
+        // not.
+        let state = crate::host::commands::tests::state();
+        let announce = |active: &str| {
+            apply_event(
+                &mut state.inner.lock().unwrap(),
+                OscEvent::StateProfiles {
+                    value: format!(r#"{{"active":"{active}","names":["A","B"]}}"#),
+                },
+            );
+        };
+        announce("A");
+        apply_event(
+            &mut state.inner.lock().unwrap(),
+            OscEvent::StateConfigSaved { saved: true },
+        );
+        announce("A");
+        assert_eq!(SaveState::of(&state.read().app), SaveState::Clean);
+        announce("B");
+        assert_eq!(SaveState::of(&state.read().app), SaveState::Unknown);
+        apply_event(
+            &mut state.inner.lock().unwrap(),
+            OscEvent::StateConfigSaved { saved: false },
+        );
+        assert_eq!(SaveState::of(&state.read().app), SaveState::Modified);
     }
 }

@@ -131,6 +131,14 @@ pub struct Live {
     pub snapshot_epoch: u64,
     /// Layout imports must not outlive a transport reset or local profile intent.
     pub(crate) layout_context_generation: u64,
+    /// A profile operation asked for, or a profile announced, whose values
+    /// the model does not hold yet.
+    pub(crate) profile_settle: ProfileSettle,
+    /// The OSC contract revision of the renderer registered with, as its
+    /// own registration says it: its capabilities, or, for one that sends
+    /// none, the end of its snapshot (revision 0). `None` from a
+    /// registration's end or a connection made anew until then.
+    pub(crate) engine_revision: Option<u32>,
     /// Latest reserved DNS intent and latest reconnect not yet drained by the
     /// transport. Kept separately: a newer DNS failure must not make an older
     /// queued reconnect look complete to a native file picker.
@@ -617,6 +625,8 @@ impl Live {
             last_frame_reset: None,
             snapshot_epoch: 0,
             layout_context_generation: 0,
+            profile_settle: Default::default(),
+            engine_revision: None,
             pending_connection_request: None,
             queued_connection_request: None,
             started: Instant::now(),
@@ -717,6 +727,277 @@ fn non_empty(value: String) -> Option<String> {
         None
     } else {
         Some(value)
+    }
+}
+
+/// A profile operation sent to the renderer, as its answer is recognised:
+/// the renderer names no request in what it sends back, so an operation is
+/// answered by the announcement that shows what it asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileOp {
+    Switch(String),
+    Create(String),
+    Delete(String),
+    Rename { old: String, new: String },
+}
+
+impl Live {
+    /// Whether the renderer registered with counts its state (contract
+    /// revision 1 and later: it can be asked for it again), as its
+    /// registration said; `None` until that is known.
+    pub(crate) fn engine_counts_state(&self) -> Option<bool> {
+        self.engine_revision.map(|revision| revision >= 1)
+    }
+}
+
+impl ProfileOp {
+    /// Whether an announcement of `active` among `names` shows this
+    /// operation done.
+    fn done_in(&self, active: Option<&str>, names: &[String]) -> bool {
+        let has = |name: &str| names.iter().any(|n| n == name);
+        match self {
+            Self::Switch(name) => active == Some(name.as_str()),
+            Self::Create(name) => has(name),
+            Self::Delete(name) => !has(name),
+            Self::Rename { old, new } => has(new) && !has(old),
+        }
+    }
+}
+
+/// The stretch during which what is shown is not what a commit would land
+/// on, in two parts that hold back different things:
+///
+/// - operations asked here and not answered yet. The renderer runs them in
+///   order before anything sent after them, so until the last is answered
+///   neither a field's value nor an action on the profiles (a copy of "the
+///   current one") is about the profile shown;
+/// - the values of the profile shown, from its announcement (or a
+///   connection made anew) to the whole snapshot that brings them. The
+///   profile shown is the right one; only the fields are the one of
+///   before's. Actions on the profile itself are not held back.
+///
+/// An operation is answered by an announcement that shows it done
+/// ([`ProfileOp::done_in`]), or by the error the renderer broadcasts when
+/// it refuses that operation, named by its target. An announcement that
+/// shows neither (a snapshot repeating the profile of before, the second
+/// announcement of the operation before) leaves it outstanding.
+///
+/// Time releases nothing. What no answer settled within [`PATIENCE`]
+/// (a refusal the renderer only logs, a datagram lost), and a refusal that
+/// cannot be told to be about the oldest operation, are settled by asking
+/// the renderer for its state again: it handles what one client sends in
+/// order, so a whole snapshot it sends after that request shows every
+/// operation done or not, and ends the wait.
+///
+/// [`PATIENCE`]: ProfileSettle::PATIENCE
+#[derive(Default)]
+pub(crate) struct ProfileSettle {
+    due: std::collections::VecDeque<ProfileOp>,
+    values_due: bool,
+    /// When the wait is taken back to the renderer.
+    until: Option<std::time::Instant>,
+    /// The state was asked again: the next whole snapshot ends the wait.
+    reconciling: bool,
+}
+
+/// What the caller of a [`ProfileSettle`] method owes it.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Settle {
+    Nothing,
+    /// Ask the renderer for its state again (`StateSync::ask`).
+    Refresh,
+}
+
+impl ProfileSettle {
+    /// How long an answer or a snapshot is waited for before the renderer
+    /// is asked for its state again.
+    pub(crate) const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+
+    /// A profile operation was sent.
+    pub(crate) fn asked(&mut self, op: ProfileOp, now: std::time::Instant) {
+        self.due.push_back(op);
+        // A state asked for before this was sent says nothing of it.
+        self.reconciling = false;
+        self.until = Some(now + Self::PATIENCE);
+    }
+
+    /// Nothing can settle the wait: the renderer has no state to ask again
+    /// (older than the state generation). What it holds back is let go, as
+    /// the lesser harm.
+    pub(crate) fn give_up(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The values shown are not known to be the profile's (a connection
+    /// made anew, whose snapshot is still to come).
+    pub(crate) fn await_values(&mut self, now: std::time::Instant) {
+        self.values_due = true;
+        self.until = Some(now + Self::PATIENCE);
+    }
+
+    /// The renderer announced its profiles: the answer to the oldest
+    /// operation outstanding if it shows it done, and, when the active one
+    /// `changed`, values to wait for.
+    pub(crate) fn announced(
+        &mut self,
+        active: Option<&str>,
+        names: &[String],
+        changed: bool,
+        now: std::time::Instant,
+    ) {
+        if self.due.front().is_some_and(|op| op.done_in(active, names)) {
+            self.answered(now);
+        }
+        if changed {
+            self.await_values(now);
+        }
+    }
+
+    /// The oldest operation is answered: those behind it were sent with it
+    /// and the renderer only starts on them now (a switch loads a layout
+    /// and its filters), so their wait starts again.
+    fn answered(&mut self, now: std::time::Instant) {
+        self.due.pop_front();
+        if !self.due.is_empty() {
+            self.until = Some(now + Self::PATIENCE);
+        } else if !self.waited() {
+            self.until = None;
+        }
+    }
+
+    /// The renderer reported the error `message`. The refusal of the oldest
+    /// operation outstanding, by its kind and target, answers it. One that
+    /// names another of ours, or names none (the config could not be
+    /// written), says an answer went missing or cannot be attributed: the
+    /// state is asked again. Anything else (a failed Save, which is not
+    /// held back by an operation; another client's refusal) is not about
+    /// what is waited for here.
+    ///
+    /// A renderer that counts no state (`counts_state` false) cannot be
+    /// asked again: there any refusal of one of ours gives up every
+    /// operation outstanding, as the lesser harm (the wait would otherwise
+    /// have no end).
+    pub(crate) fn refused(
+        &mut self,
+        message: &str,
+        counts_state: bool,
+        now: std::time::Instant,
+    ) -> Settle {
+        if self.due.is_empty() {
+            return Settle::Nothing;
+        }
+        let Some(refusal) = Refusal::parse(message) else {
+            return Settle::Nothing;
+        };
+        if self.due.front().is_some_and(|op| refusal.is_of(op)) {
+            self.answered(now);
+            return Settle::Nothing;
+        }
+        if !(refusal.unnamed() || self.due.iter().any(|op| refusal.is_of(op))) {
+            return Settle::Nothing;
+        }
+        if counts_state {
+            return self.reconcile();
+        }
+        self.due.clear();
+        self.reconciling = false;
+        if !self.waited() {
+            self.until = None;
+        }
+        Settle::Nothing
+    }
+
+    /// Take the wait back to the renderer.
+    fn reconcile(&mut self) -> Settle {
+        self.reconciling = true;
+        self.until = None;
+        Settle::Refresh
+    }
+
+    /// The clock of the services: what was waited for long enough is asked
+    /// of the renderer again. Returns that, and until when the rest waits.
+    pub(crate) fn tick(&mut self, now: std::time::Instant) -> (Settle, Option<std::time::Instant>) {
+        if !self.waited() {
+            self.until = None;
+            return (Settle::Nothing, None);
+        }
+        match self.until {
+            Some(until) if now >= until => (self.reconcile(), None),
+            until => (Settle::Nothing, until),
+        }
+    }
+
+    /// A whole snapshot is in (every part of it, or one from a renderer
+    /// that counts none). Returns whether it brought values that were
+    /// waited for.
+    pub(crate) fn whole_snapshot(&mut self) -> bool {
+        if std::mem::take(&mut self.reconciling) {
+            // Sent after the request, which the renderer took after every
+            // operation before it: what it shows is what they came to.
+            self.due.clear();
+        }
+        let arrived = std::mem::take(&mut self.values_due);
+        if !self.waited() {
+            self.until = None;
+        }
+        arrived
+    }
+
+    /// Something is waited for: nothing typed into a field can be
+    /// committed. What draw code asks; no clock is read.
+    pub(crate) fn waited(&self) -> bool {
+        self.operations_waited() || self.values_due
+    }
+
+    /// Operations asked here are not answered yet.
+    pub(crate) fn operations_waited(&self) -> bool {
+        !self.due.is_empty()
+    }
+
+    /// The fields do not show the values of the profile shown yet.
+    #[cfg(test)]
+    pub(crate) fn values_awaited(&self) -> bool {
+        self.values_due
+    }
+}
+
+/// An error of the renderer's that refuses a profile operation
+/// (`orender_engine::osc::profiles`): "profile switch '…' refused: …",
+/// "profile switch '…' not done: …", "profile operation '…' refused: …",
+/// and, naming none, "profile operation failed to save config: …".
+struct Refusal<'a> {
+    switch: bool,
+    /// The first argument of the operation refused: the profile to switch
+    /// to, create or delete, or the one to rename.
+    target: Option<&'a str>,
+}
+
+impl<'a> Refusal<'a> {
+    fn parse(message: &'a str) -> Option<Self> {
+        let (switch, rest) = match message.strip_prefix("profile switch ") {
+            Some(rest) => (true, rest),
+            None => (false, message.strip_prefix("profile operation ")?),
+        };
+        let target = rest.strip_prefix('\'').and_then(|rest| {
+            ["' refused: ", "' not done: "]
+                .iter()
+                .filter_map(|end| rest.find(end))
+                .min()
+                .map(|end| &rest[..end])
+        });
+        Some(Self { switch, target })
+    }
+
+    fn unnamed(&self) -> bool {
+        self.target.is_none()
+    }
+
+    fn is_of(&self, op: &ProfileOp) -> bool {
+        let target = match op {
+            ProfileOp::Switch(name) | ProfileOp::Create(name) | ProfileOp::Delete(name) => name,
+            ProfileOp::Rename { old, .. } => old,
+        };
+        self.target == Some(target.as_str()) && (!self.switch || matches!(op, ProfileOp::Switch(_)))
     }
 }
 
@@ -990,6 +1271,9 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             };
             let changed = live.app.producer_capabilities.as_ref() != Some(&caps);
             live.app.producer_capabilities = Some(caps);
+            // The registration says what the renderer speaks: an engine
+            // that advertises no revision predates them (0).
+            live.engine_revision = live.app.engine_contract_revision();
             snapshot_if(changed)
         }
         OscEvent::StateSession { value } => {
@@ -1069,8 +1353,26 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             // same profile announced again is not.
             let before = live.app.active_profile.clone();
             let applied = apply_profiles_domain_state(&mut live.app, &value);
-            if live.app.active_profile != before {
+            let changed = live.app.active_profile != before;
+            if changed {
                 live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
+                // Whether the profile now active has unsaved edits is its
+                // own flag, which its snapshot brings: the one of before's
+                // says nothing of it.
+                live.app.config_saved = None;
+            }
+            // The renderer answers a profile operation with this message
+            // (a refusal it reports comes with an error, and one it cannot
+            // even read, a missing name, with nothing); the values of
+            // another profile follow it, in a snapshot.
+            if applied {
+                let app = &live.app;
+                live.profile_settle.announced(
+                    app.active_profile.as_deref(),
+                    &app.profile_names,
+                    changed,
+                    std::time::Instant::now(),
+                );
             }
             snapshot_if(applied)
         }
@@ -1092,6 +1394,15 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             Change::Scene
         }
         OscEvent::StateSnapshotComplete => {
+            // A renderer whose snapshot carried no capabilities predates
+            // contract revisions.
+            live.engine_revision.get_or_insert(0);
+            // Whole only: the last datagram of a snapshot that lost an
+            // earlier one says nothing of the values that one carried.
+            live.state_sync.on_snapshot_complete();
+            if !live.state_sync.is_stale() {
+                live.profile_settle.whole_snapshot();
+            }
             live.app.osc_snapshot_ready = true;
             Change::Snapshot
         }
@@ -1360,6 +1671,15 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             if let Some(text) = &message {
                 live.push_log("error", "config", text.clone());
                 live.save_requested = false;
+                // How the renderer refuses a profile operation.
+                let counts_state = live.engine_counts_state() != Some(false);
+                if live
+                    .profile_settle
+                    .refused(text, counts_state, std::time::Instant::now())
+                    == Settle::Refresh
+                {
+                    live.state_sync.ask();
+                }
             }
             live.app.save_error = message;
             Change::Snapshot
@@ -1794,5 +2114,161 @@ mod panel_event_tests {
         assert_eq!(apply_event(&mut l, state(false, false)), Change::Snapshot);
         assert_eq!(l.option_bool("synthetic_objects_enabled"), Some(false));
         assert_eq!(l.option_bool("decode_thread"), Some(false));
+    }
+}
+
+#[cfg(test)]
+mod profile_settle_tests {
+    /// Time releases nothing. A wait that lasts (the wait of the operation
+    /// behind the one answered starting when that one is) is taken back to
+    /// the renderer, and the whole snapshot it answers with ends it.
+    #[test]
+    fn a_wait_that_lasts_is_settled_by_the_renderers_state_not_by_time() {
+        use crate::osc::dispatch::{ProfileOp, ProfileSettle, Settle};
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let start = std::time::Instant::now();
+        let secs = std::time::Duration::from_secs;
+        // Create and switch, sent together; the create is answered late and
+        // the switch, which loads a layout, only starts then.
+        let mut settle = ProfileSettle::default();
+        assert_eq!(settle.tick(start), (Settle::Nothing, None));
+        settle.asked(ProfileOp::Create("C".into()), start);
+        settle.asked(ProfileOp::Switch("C".into()), start);
+        settle.announced(Some("A"), &names(&["A", "C"]), false, start + secs(2));
+        assert_eq!(
+            settle.tick(start + secs(4)),
+            (Settle::Nothing, Some(start + secs(5)))
+        );
+        // No answer: the state is asked again, once, and the switch is
+        // still held back however long that takes.
+        assert_eq!(settle.tick(start + secs(5)), (Settle::Refresh, None));
+        assert_eq!(settle.tick(start + secs(60)), (Settle::Nothing, None));
+        assert!(settle.operations_waited());
+        // Another operation asked meanwhile: a state asked for before it
+        // was sent says nothing of it, and its own wait starts.
+        let mut again = ProfileSettle::default();
+        again.asked(ProfileOp::Switch("B".into()), start);
+        assert_eq!(again.tick(start + secs(3)), (Settle::Refresh, None));
+        again.asked(ProfileOp::Create("C".into()), start + secs(4));
+        assert!(!again.whole_snapshot());
+        assert!(again.operations_waited());
+        assert_eq!(again.tick(start + secs(7)), (Settle::Refresh, None));
+        again.whole_snapshot();
+        assert!(!again.waited());
+        // The snapshot sent after the request shows what the switch came to.
+        assert!(!settle.whole_snapshot());
+        assert!(!settle.waited());
+
+        // The values of a profile announced: waited for, asked again when
+        // they do not come, and in only with a whole snapshot.
+        let mut settle = ProfileSettle::default();
+        settle.asked(ProfileOp::Switch("B".into()), start);
+        settle.announced(Some("B"), &names(&["A", "B"]), true, start);
+        assert!(!settle.operations_waited());
+        assert!(settle.values_awaited());
+        assert_eq!(settle.tick(start + secs(3)), (Settle::Refresh, None));
+        assert!(settle.values_awaited());
+        assert!(settle.whole_snapshot());
+        assert!(!settle.waited());
+        assert!(!settle.whole_snapshot());
+
+        // A snapshot that is not the answer to a request clears no
+        // operation: only the announcement that shows it done does.
+        let mut settle = ProfileSettle::default();
+        settle.asked(ProfileOp::Switch("B".into()), start);
+        assert!(!settle.whole_snapshot());
+        assert!(settle.operations_waited());
+    }
+
+    /// A refusal answers the operation it names, and only the oldest. One
+    /// that names another of ours, or none, says an answer went missing:
+    /// the state is asked again. Another client's is not ours to act on.
+    #[test]
+    fn a_refusal_answers_the_operation_it_names() {
+        use crate::osc::dispatch::{ProfileOp, ProfileSettle, Settle};
+        let now = std::time::Instant::now();
+        let asked = || {
+            let mut settle = ProfileSettle::default();
+            settle.asked(ProfileOp::Switch("B".into()), now);
+            settle.asked(ProfileOp::Create("C".into()), now);
+            settle
+        };
+        type Case = (&'static str, Settle, usize);
+        let cases: [Case; 9] = [
+            // The oldest, by each of the ways a switch is refused.
+            (
+                "profile switch 'B' refused: layout unavailable",
+                Settle::Nothing,
+                1,
+            ),
+            (
+                "profile switch 'B' not done: save failed: read-only",
+                Settle::Nothing,
+                1,
+            ),
+            (
+                "profile operation 'B' refused: config does not parse",
+                Settle::Nothing,
+                1,
+            ),
+            // Another client's switch, to another profile: not ours.
+            (
+                "profile switch 'D' refused: layout unavailable",
+                Settle::Nothing,
+                2,
+            ),
+            (
+                "profile operation 'D' refused: no such profile",
+                Settle::Nothing,
+                2,
+            ),
+            // Ours, but not the oldest: the answer to the oldest is missing.
+            ("profile operation 'C' refused: exists", Settle::Refresh, 2),
+            // Names none: whose it is cannot be told.
+            (
+                "profile operation failed to save config: read-only",
+                Settle::Refresh,
+                2,
+            ),
+            // Not about a profile operation at all.
+            ("config save failed: read-only", Settle::Nothing, 2),
+            ("profile", Settle::Nothing, 2),
+        ];
+        let with_c: Vec<String> = ["A", "B", "C"].into_iter().map(String::from).collect();
+        for (message, owed, left) in cases {
+            let mut settle = asked();
+            assert_eq!(settle.refused(message, true, now), owed, "{message}");
+            // What is left: the create alone is ended by its announcement,
+            // the switch in front of it is not.
+            settle.announced(Some("A"), &with_c, false, now);
+            assert_eq!(settle.operations_waited(), left == 2, "{message}");
+        }
+        // Counted exactly: a refusal of the oldest leaves the one behind it.
+        let mut settle = asked();
+        settle.refused("profile switch 'B' refused: layout unavailable", true, now);
+        assert!(settle.operations_waited());
+        settle.announced(Some("A"), &with_c, false, now);
+        assert!(!settle.operations_waited());
+        // Another client's refusal leaves both: the create's announcement
+        // alone does not end the wait, the switch being the oldest.
+        let mut settle = asked();
+        settle.refused("profile switch 'D' refused: layout unavailable", true, now);
+        settle.announced(Some("A"), &with_c, false, now);
+        assert!(settle.operations_waited());
+        // A switch refused as a switch is not the refusal of a create of
+        // that name.
+        let mut settle = ProfileSettle::default();
+        settle.asked(ProfileOp::Create("B".into()), now);
+        assert_eq!(
+            settle.refused("profile switch 'B' refused: layout unavailable", true, now),
+            Settle::Nothing
+        );
+        assert!(settle.operations_waited());
+        // Nothing asked: nothing owed, whatever is reported.
+        let mut settle = ProfileSettle::default();
+        assert_eq!(
+            settle.refused("profile operation failed to save config: x", true, now),
+            Settle::Nothing
+        );
     }
 }
