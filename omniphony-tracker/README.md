@@ -31,7 +31,7 @@ omniphony-tracker run --source nx|sony --output stdio|osc [options]
 |--------|---------|---------|
 | `--source nx\|sony` | (required) | which tracker to read |
 | `--output stdio\|osc` | `stdio` | line protocol on stdout, or OSC over UDP |
-| `--nx-address ADDR` | discover by name | nx: force the device by MAC address (on macOS: the peripheral UUID) |
+| `--nx-address ADDR` | discover by name | nx: force the device by MAC address (on macOS: the peripheral UUID `scan` shows) |
 | `--nx-name TEXT` | `nx tracker` | nx: substring of the advertised name (case-insensitive) |
 | `--nx-scan-secs N` | `10` | nx: length of each scan before retrying |
 | `--nx-rate HZ` | `50` | nx: notification rate requested from the tracker (useful 20–100) |
@@ -50,6 +50,26 @@ With `--output osc` the quaternion is sent as four floats `x y z w` on
 `--osc-address` (what `nxosc run --profile omniphony` did); press Enter to
 recenter (forward = current heading). Set the engine's head-tracking OSC
 address to the same value.
+
+Nx diagnostics (with the `nx` feature):
+
+```sh
+omniphony-tracker scan [--secs 5]       # list BLE devices, the tracker marked
+omniphony-tracker battery               # battery level
+omniphony-tracker gatt                  # full GATT table, read-only
+omniphony-tracker probe --rate 100      # write the start command, measure the rate
+omniphony-tracker probe --sweep 50:100:5
+omniphony-tracker kick [--no-rearm]     # try to revive a stalled stream
+```
+
+`battery`, `gatt`, `probe` and `kick` take `--address`, `--name` and
+`--scan-secs`. They work beside a running helper, on the link it holds, and
+leave that link up. A diagnostic whose link is lost while it reads or counts
+fails without a figure or a verdict; so does one whose tracker's services are
+not resolved within 10 s. `probe --stop` follows the stream until it falls
+quiet, so a stop obeyed some time after its acknowledgement is reported as a
+stop, with the delay; `kick` reports a rate that rose or fell between its two
+windows, and `no change` only within its margin. A sweep names 1 to 64 rates.
 
 ## stdio protocol (`--output stdio`)
 

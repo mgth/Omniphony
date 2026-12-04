@@ -31,6 +31,16 @@ pub fn device_address(p: &Peripheral) -> String {
     }
 }
 
+/// One entry of a BLE scan.
+#[derive(Clone, Debug)]
+pub struct ScannedDevice {
+    pub address: String,
+    pub name: Option<String>,
+    pub rssi: Option<i16>,
+    /// Whether the advertised name looks like an Nx tracker.
+    pub is_nx: bool,
+}
+
 /// How to locate the tracker.
 #[derive(Clone, Debug)]
 pub struct ConnectOptions {
@@ -263,6 +273,69 @@ impl Adapters {
     }
 }
 
+/// Every adapter there is, for a one-shot diagnostic (loops use [`Adapters`]).
+async fn all_adapters() -> Result<Vec<(String, Adapter)>, NxError> {
+    let listed = Adapters::listed(&Manager::new().await?).await?;
+    if listed.is_empty() {
+        return Err(NxError::NoAdapter);
+    }
+    Ok(listed)
+}
+
+/// Scan for `duration` on every adapter at once and return everything seen,
+/// Nx-trackers first. An adapter that cannot scan is reported and skipped;
+/// it is an error when none can.
+pub async fn scan(duration: Duration) -> Result<Vec<ScannedDevice>, NxError> {
+    let adapters = all_adapters().await?;
+    let scans = adapters
+        .iter()
+        .map(|(_, adapter)| scan_adapter(adapter, duration));
+    let mut out = Vec::new();
+    let mut scanned = false;
+    let mut failed = None;
+    for ((key, _), result) in adapters.iter().zip(futures::future::join_all(scans).await) {
+        match result {
+            Ok(devices) => {
+                scanned = true;
+                out.extend(devices);
+            }
+            Err(e) => {
+                warn!(adapter = %key, "scan failed: {e}");
+                failed = Some(e);
+            }
+        }
+    }
+    match failed {
+        Some(e) if !scanned => Err(e),
+        _ => Ok(merge_scans(out)),
+    }
+}
+
+/// One entry per address (the strongest sighting, an Nx if any sighting says
+/// so): Nx trackers first, then strongest signal first.
+fn merge_scans(mut devices: Vec<ScannedDevice>) -> Vec<ScannedDevice> {
+    devices.sort_by(|a, b| b.is_nx.cmp(&a.is_nx).then(b.rssi.cmp(&a.rssi)));
+    let mut seen = std::collections::HashSet::new();
+    devices.retain(|d| seen.insert(d.address.clone()));
+    devices
+}
+
+async fn scan_adapter(
+    adapter: &Adapter,
+    duration: Duration,
+) -> Result<Vec<ScannedDevice>, NxError> {
+    adapter.start_scan(ScanFilter::default()).await?;
+    let (held, ()) = tokio::join!(
+        held_by_system(adapter, None, duration),
+        tokio::time::sleep(duration)
+    );
+    // Before the discovery stops: BlueZ then forgets what only it had seen,
+    // and every signal strength.
+    let seen = sightings(adapter, &held).await;
+    stop_scan(adapter).await;
+    seen
+}
+
 /// How long the system is given to list the trackers it holds connected.
 const RETRIEVE_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -338,6 +411,45 @@ fn held_matches(props: Option<&PeripheralProperties>, wanted: &str) -> bool {
     wanted == DEFAULT_NAME || props.is_some_and(|props| name_matches(props, wanted))
 }
 
+/// The devices heard in the running discovery, or connected (`held`: those
+/// the discovery cannot hear, see [`held_by_system`]); not those BlueZ only
+/// remembers (elsewhere the list holds none).
+async fn sightings(adapter: &Adapter, held: &[Peripheral]) -> Result<Vec<ScannedDevice>, NxError> {
+    let mut out = Vec::new();
+    // Those held first, and once: the backends also add them to their list,
+    // where nothing says any more that they are connected Nx trackers.
+    let listed = without(adapter.peripherals().await?, held, |p| p.id());
+    for p in held {
+        out.push(ScannedDevice {
+            address: device_address(p),
+            name: properties(p).await.and_then(|props| props.local_name),
+            rssi: None,
+            is_nx: true,
+        });
+    }
+    for p in listed {
+        let (is_nx, name, rssi) = match properties(&p).await {
+            Some(props) => (
+                name_matches(&props, DEFAULT_NAME),
+                props.local_name,
+                props.rssi,
+            ),
+            None => (false, None, None),
+        };
+        let heard = rssi.is_some() || cfg!(any(windows, target_os = "macos"));
+        if !heard && !p.is_connected().await.unwrap_or(false) {
+            continue;
+        }
+        out.push(ScannedDevice {
+            address: device_address(&p),
+            name,
+            rssi,
+            is_nx,
+        });
+    }
+    Ok(out)
+}
+
 /// Whether the link to one device was lost since the watch began, even for
 /// a moment between two looks at its state: the adapter's disconnection
 /// events are followed. A link lost takes with it this process's
@@ -397,6 +509,104 @@ impl LinkWatch {
     pub fn made(&self) {
         self.lost.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// A diagnostic's connection to the tracker.
+pub struct Connection {
+    pub peripheral: Peripheral,
+    /// The link was brought up here, not found up (another process, such as
+    /// the engine's helper, may be using that one).
+    opened: bool,
+    watch: LinkWatch,
+}
+
+impl Connection {
+    /// Drop the link if this connection brought it up, and it is still that
+    /// link: one lost since and up again is another client's.
+    pub async fn close(&self) {
+        if self.opened
+            && !self.watch.lost()
+            && let Err(e) = self.peripheral.disconnect().await
+        {
+            debug!(%e, "disconnect failed");
+        }
+    }
+
+    /// An error once the link was lost, even if it is up again: what a
+    /// diagnostic read or counted across the loss says nothing about the
+    /// tracker ([`NxError::LinkLost`]).
+    pub async fn link_up(&self) -> Result<(), NxError> {
+        if self.watch.lost() {
+            return Err(NxError::LinkLost);
+        }
+        match self.peripheral.is_connected().await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(NxError::LinkLost),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// Locate the tracker, on whichever adapter reaches it, and bring up a
+/// connection with services discovered, WITHOUT subscribing or writing any
+/// command. Opens its own D-Bus session: for one-shot diagnostics, not loops.
+pub async fn connect_raw(opts: &ConnectOptions, stop: &Shutdown) -> Result<Connection, NxError> {
+    connect_any(opts, false, stop).await
+}
+
+/// As [`connect_raw`], also subscribed to `a015`: an adapter refused the
+/// subscription is passed over like one that cannot connect.
+pub async fn connect_subscribed(
+    opts: &ConnectOptions,
+    stop: &Shutdown,
+) -> Result<Connection, NxError> {
+    connect_any(opts, true, stop).await
+}
+
+async fn connect_any(
+    opts: &ConnectOptions,
+    subscribe: bool,
+    stop: &Shutdown,
+) -> Result<Connection, NxError> {
+    let mut error: Option<NxError> = None;
+    let mut note = |key: &str, e: NxError| {
+        info!(adapter = %key, "no connection through this adapter: {e}");
+        // A failure to reach a device says more than its absence from
+        // another adapter.
+        let absent = matches!(e, NxError::NotFound(_) | NxError::NotFoundAddress(_));
+        if error.is_none() || !absent {
+            error = Some(e);
+        }
+    };
+    for (key, adapter) in all_adapters().await? {
+        // Every matching device once, then the next adapter.
+        let mut tried = Vec::new();
+        loop {
+            let found = interruptible(stop, scan_for_match(&adapter, opts, &tried)).await;
+            let target = match found {
+                Ok(target) if tried.contains(&target.id()) => break,
+                Ok(target) => target,
+                Err(NxError::Interrupted) => {
+                    stop_scan(&adapter).await;
+                    return Err(NxError::Interrupted);
+                }
+                Err(e) => {
+                    note(&key, e);
+                    break;
+                }
+            };
+            tried.push(target.id());
+            match connect_to(&adapter, target, subscribe, stop).await {
+                Ok(connection) => return Ok(connection),
+                Err(NxError::Interrupted) => return Err(NxError::Interrupted),
+                Err(e) => note(&key, e),
+            }
+            if opts.address.is_some() {
+                break;
+            }
+        }
+    }
+    Err(error.unwrap_or(NxError::NoAdapter))
 }
 
 /// Run `work`, abandoning it with [`NxError::Interrupted`] once `stop` is
@@ -543,6 +753,55 @@ mod resolved {
                 Err(e) => tracing::debug!(%e, "device state unreadable, asking again"),
             }
             tokio::time::sleep(SERVICES_POLL).await;
+        }
+    }
+}
+
+/// One attempt at `target`: a single `connect()` (loops that wait for a
+/// sleeping tracker use [`wait_for_connection`]). A link it brought up is
+/// dropped if a later step fails or is interrupted, so that another adapter
+/// can find the device.
+async fn connect_to(
+    adapter: &Adapter,
+    target: Peripheral,
+    subscribe: bool,
+    stop: &Shutdown,
+) -> Result<Connection, NxError> {
+    let watch = LinkWatch::start(adapter, target.id()).await?;
+    let name = properties(&target).await.and_then(|p| p.local_name);
+    let address = device_address(&target);
+    let mut opened = false;
+    let result = interruptible(stop, async {
+        // The device may already be connected (the engine's helper streaming
+        // from it, a previous run that was killed before it could disconnect,
+        // or a wake-from-sleep). Re-issuing connect in that state yields a
+        // BlueZ "In Progress" error, so only connect if needed.
+        if target.is_connected().await.unwrap_or(false) {
+            info!(?name, %address, "tracker already connected — reusing link");
+        } else {
+            info!(?name, %address, "connecting to tracker");
+            request_connection(&target, &mut opened).await?;
+            watch.made();
+        }
+        discover(&target).await?;
+        if subscribe {
+            let notify = find_char(&target, uuids::CHAR_NOTIFY)
+                .ok_or(NxError::MissingCharacteristic("a015 (notify)"))?;
+            target.subscribe(&notify).await?;
+        }
+        Ok(())
+    })
+    .await;
+    let connection = Connection {
+        peripheral: target,
+        opened,
+        watch,
+    };
+    match result {
+        Ok(()) => Ok(connection),
+        Err(e) => {
+            connection.close().await;
+            Err(e)
         }
     }
 }
@@ -1044,6 +1303,23 @@ mod tests {
                 "{candidates:?} {tried:?} {settled} {expired}"
             );
         }
+    }
+
+    #[test]
+    fn scans_of_several_adapters_merge_by_address() {
+        let seen = |address: &str, rssi, is_nx| ScannedDevice {
+            address: address.into(),
+            name: None,
+            rssi: Some(rssi),
+            is_nx,
+        };
+        let merged = merge_scans(vec![
+            seen("A", -40, false),
+            seen("B", -80, true),
+            seen("B", -60, true),
+        ]);
+        let got: Vec<_> = merged.iter().map(|d| (&*d.address, d.rssi)).collect();
+        assert_eq!(got, [("B", Some(-60)), ("A", Some(-40))]);
     }
 
     #[test]

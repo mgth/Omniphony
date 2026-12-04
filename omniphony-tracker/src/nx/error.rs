@@ -29,6 +29,9 @@ pub enum NxError {
     #[error("reading the device's state from BlueZ failed: {0}")]
     Bus(String),
 
+    #[error("the link to the tracker was lost meanwhile: no result")]
+    LinkLost,
+
     #[error("the Bluetooth adapter was removed")]
     AdapterGone,
 

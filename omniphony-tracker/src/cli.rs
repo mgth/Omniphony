@@ -28,6 +28,24 @@ pub struct Cli {
 pub enum Command {
     /// Read a tracker and stream its orientation (stdio line protocol or OSC).
     Run(RunArgs),
+    /// List visible BLE devices (the Nx tracker is highlighted).
+    #[cfg(feature = "nx")]
+    Scan(ScanArgs),
+    /// Connect to the Nx tracker and print its battery level.
+    #[cfg(feature = "nx")]
+    Battery(NxDeviceArgs),
+    /// Connect (without sending start) and print the Nx tracker's full GATT
+    /// table, reading every readable characteristic.
+    #[cfg(feature = "nx")]
+    Gatt(NxDeviceArgs),
+    /// Write a command to the Nx `a011` characteristic and measure the
+    /// resulting `a015` notification rate.
+    #[cfg(feature = "nx")]
+    Probe(ProbeArgs),
+    /// Experimental: try to revive a stalled Nx stream over GATT (CCCD
+    /// re-subscribe) instead of a short button press.
+    #[cfg(feature = "nx")]
+    Kick(KickArgs),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -112,9 +130,82 @@ pub struct NxRunArgs {
     pub rate: u32,
 }
 
+#[cfg(feature = "nx")]
+#[derive(Args)]
+pub struct ScanArgs {
+    /// Scan duration in seconds.
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=MAX_SECS))]
+    pub secs: u64,
+}
+
+#[cfg(feature = "nx")]
+#[derive(Args)]
+pub struct NxDeviceArgs {
+    /// Force the device by address instead of discovering it by name: the MAC
+    /// address, or on macOS the peripheral UUID that `scan` shows.
+    #[arg(long)]
+    pub address: Option<String>,
+
+    /// Case-insensitive substring the advertised name must contain.
+    #[arg(long, default_value = "nx tracker")]
+    pub name: String,
+
+    /// How long to look for the device before giving up (seconds).
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=MAX_SECS))]
+    pub scan_secs: u64,
+}
+
+#[cfg(feature = "nx")]
+impl NxDeviceArgs {
+    pub fn connect_options(&self) -> crate::nx::ble::ConnectOptions {
+        crate::nx::ble::ConnectOptions {
+            address: self.address.clone(),
+            name_contains: self.name.clone(),
+            scan_secs: self.scan_secs,
+            rate_hz: 50, // unused: diagnostics connect without sending start
+        }
+    }
+}
+
+#[cfg(feature = "nx")]
+#[derive(Args)]
+pub struct ProbeArgs {
+    #[command(flatten)]
+    pub device: NxDeviceArgs,
+
+    /// Request streaming at this rate (Hz): writes `[rate u32 LE, 0x01]` to a011.
+    #[arg(long, conflicts_with_all = ["stop", "cmd"])]
+    pub rate: Option<u32>,
+
+    /// Write `[0x32,0,0,0,0x00]` (enable=0) and check the stream stops.
+    #[arg(long, conflicts_with_all = ["rate", "cmd"])]
+    pub stop: bool,
+
+    /// Write arbitrary bytes to a011, e.g. "32 00 00 00 01", "0x32,0x00" or
+    /// "3200000001". Bytes may be separated by spaces, commas or colons and
+    /// carry a `0x` prefix; any other character is rejected.
+    #[arg(long, conflicts_with_all = ["rate", "stop"], value_parser = parse_hex)]
+    pub cmd: Option<HexBytes>,
+
+    /// Sweep several rates on ONE connection: a comma list "50,60,70" or a
+    /// range "lo:hi:step" e.g. "50:100:5". Avoids reconnect churn.
+    #[arg(long, conflicts_with_all = ["rate", "stop", "cmd"])]
+    pub sweep: Option<String>,
+
+    /// Seconds to measure the a015 rate after each write.
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u64).range(1..=MAX_SECS))]
+    pub secs: u64,
+}
+
 /// Longest scan or measurement window (seconds): an hour, and no duration
 /// that overflows the clock.
 pub const MAX_SECS: u64 = 3600;
+
+/// A raw command for `probe --cmd`, validated at parse time so a typo never
+/// reaches the device.
+#[cfg(feature = "nx")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HexBytes(pub Vec<u8>);
 
 /// Parse an OSC send-rate cap: a positive, finite rate whose interval
 /// (`1 / rate` seconds) is a representable duration.
@@ -139,6 +230,58 @@ pub fn parse_smoothing(s: &str) -> Result<f32, String> {
         return Err(format!("the smoothing must be in [0, 1), not {s}"));
     }
     Ok(smoothing)
+}
+
+/// Parse a hex byte string. Separators are whitespace, `,` and `:`; each
+/// group may carry a `0x`/`0X` prefix and holds an even number of hex digits
+/// (e.g. "32 00 00 00 01", "0x32,0x00", "32:00", "3200000001"). Any other
+/// character is an error: silently dropping it would shorten the command.
+#[cfg(feature = "nx")]
+pub fn parse_hex(s: &str) -> Result<HexBytes, String> {
+    let mut bytes = Vec::new();
+    for group in s
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ':')
+        .filter(|g| !g.is_empty())
+    {
+        let digits = group
+            .strip_prefix("0x")
+            .or_else(|| group.strip_prefix("0X"))
+            .unwrap_or(group);
+        if let Some(bad) = digits.chars().find(|c| !c.is_ascii_hexdigit()) {
+            return Err(format!("invalid character {bad:?} in hex group {group:?}"));
+        }
+        if digits.is_empty() || digits.len() % 2 != 0 {
+            return Err(format!(
+                "hex group {group:?} must hold an even, non-zero number of hex digits"
+            ));
+        }
+        // Every char is an ASCII hex digit (checked above), so byte offsets
+        // are char boundaries and each pair parses.
+        for i in (0..digits.len()).step_by(2) {
+            bytes.push(u8::from_str_radix(&digits[i..i + 2], 16).expect("hex digits"));
+        }
+    }
+    if bytes.is_empty() {
+        return Err("hex command is empty (e.g. \"3200000001\")".into());
+    }
+    Ok(HexBytes(bytes))
+}
+
+#[cfg(feature = "nx")]
+#[derive(Args)]
+pub struct KickArgs {
+    #[command(flatten)]
+    pub device: NxDeviceArgs,
+
+    /// Seconds to measure before and after the re-arm.
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(1..=MAX_SECS))]
+    pub secs: u64,
+
+    /// Control mode: skip the re-arm and just measure a second window, to check
+    /// whether a degraded stream recovers on its own (so a self-recovery is not
+    /// mistaken for the re-arm working).
+    #[arg(long)]
+    pub no_rearm: bool,
 }
 
 /// Initialise `tracing` on stderr (stdout carries the protocol). `RUST_LOG`
@@ -206,8 +349,8 @@ mod tests {
     }
 
     #[test]
-    // `run` is the only subcommand.
-    #[allow(irrefutable_let_patterns)]
+    // Without the `nx` feature, `run` is the only subcommand.
+    #[cfg_attr(not(feature = "nx"), allow(irrefutable_let_patterns))]
     fn run_defaults() {
         let cli = Cli::try_parse_from(["omniphony-tracker", "run", "--source", "sony"]).unwrap();
         let Command::Run(args) = cli.command else {
@@ -220,6 +363,64 @@ mod tests {
         assert_eq!(args.osc_address, "/gamerotationvector");
         assert_eq!(args.nx.name, "nx tracker");
         assert_eq!(args.nx.rate, 50);
+    }
+
+    #[cfg(feature = "nx")]
+    #[test]
+    fn hex_commands_accept_documented_separators() {
+        let ok = |s: &str| parse_hex(s).unwrap().0;
+        assert_eq!(ok("32 00 00 00 01"), vec![0x32, 0, 0, 0, 1]);
+        assert_eq!(ok("3200000001"), vec![0x32, 0, 0, 0, 1]);
+        assert_eq!(ok("0x32,0x00"), vec![0x32, 0]);
+        assert_eq!(ok("0X32, 0xAb"), vec![0x32, 0xab]);
+        assert_eq!(ok("32:00:01"), vec![0x32, 0, 1]);
+        assert_eq!(ok(" 32\t01 "), vec![0x32, 1]);
+    }
+
+    #[cfg(feature = "nx")]
+    #[test]
+    fn hex_commands_reject_anything_else() {
+        for bad in [
+            "32GG01", "123", "", " , ", "0x", "32-00", "0x3", "x32", "32 0", "3é",
+        ] {
+            assert!(parse_hex(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[cfg(feature = "nx")]
+    #[test]
+    fn malformed_probe_cmd_fails_at_parse_time() {
+        assert!(Cli::try_parse_from(["omniphony-tracker", "probe", "--cmd", "32GG01"]).is_err());
+        let cli = Cli::try_parse_from(["omniphony-tracker", "probe", "--cmd", "32 01"]).unwrap();
+        let Command::Probe(args) = cli.command else {
+            panic!("expected probe")
+        };
+        assert_eq!(args.cmd, Some(HexBytes(vec![0x32, 1])));
+    }
+
+    /// Every duration is a positive number of seconds, bounded: none can
+    /// overflow the clock (a panic would leave the link up).
+    #[cfg(feature = "nx")]
+    #[test]
+    fn durations_are_bounded_at_parse_time() {
+        let commands: [&[&str]; 6] = [
+            &["scan", "--secs"],
+            &["probe", "--rate", "50", "--secs"],
+            &["kick", "--secs"],
+            &["battery", "--scan-secs"],
+            &["probe", "--stop", "--scan-secs"],
+            &["run", "--source", "nx", "--nx-scan-secs"],
+        ];
+        for command in commands {
+            let parse = |secs: &str| {
+                let args = ["omniphony-tracker"].iter().chain(command).copied();
+                Cli::try_parse_from(args.chain([secs])).is_ok()
+            };
+            assert!(parse("1") && parse("3600"), "{command:?}");
+            for bad in ["0", "3601", "18446744073709551615", "-1"] {
+                assert!(!parse(bad), "{command:?} {bad}");
+            }
+        }
     }
 
     /// The whole documented range is used as given, and nothing outside it

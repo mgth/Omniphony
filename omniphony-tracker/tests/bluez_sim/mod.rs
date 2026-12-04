@@ -45,8 +45,6 @@ const CONNECT_TIME: Duration = Duration::from_millis(100);
 const FRAME: Duration = Duration::from_millis(20);
 
 pub type Refusal = (&'static str, &'static str);
-// For the diagnostics' scenarios.
-#[allow(dead_code)]
 pub const AUTH_REJECTED: Refusal = (
     "org.bluez.Error.AuthenticationRejected",
     "Authentication Rejected",
