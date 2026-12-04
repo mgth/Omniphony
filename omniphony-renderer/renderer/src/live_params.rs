@@ -2812,9 +2812,15 @@ impl RendererControl {
         status: crate::binaural::HeadTrackerStatus,
         about: Option<&crate::binaural::HelperSpec>,
     ) {
+        // Recorded under the selection in force: the same status again
+        // after the helper was left and chosen again is one to record.
+        let selection = self.live.read().binaural.tracking.helper_selection;
         {
             let current = self.head_tracker_status.load();
-            if current.status == status && current.about.as_ref() == about {
+            if current.status == status
+                && current.about.as_ref() == about
+                && current.selection == selection
+            {
                 return;
             }
         }
@@ -2822,6 +2828,7 @@ impl RendererControl {
             .store(Arc::new(crate::binaural::HeadTrackerReport {
                 status,
                 about: about.cloned(),
+                selection,
             }));
         self.bump_live_state();
     }
@@ -3409,38 +3416,54 @@ mod helper_revision_tests {
     }
 
     /// A helper source left and chosen again is another selection: what was
-    /// reported for the first one is not about the second. Every way to
+    /// recorded for the first one (a device, a battery, a state) is not
+    /// shown for the second, until a status is recorded again. Every way to
     /// call for another helper counts, and nothing else does.
     #[test]
     fn a_helper_chosen_again_is_another_selection() {
-        use crate::binaural::{HeadTrackerReport, HeadTrackerStatus, HelperSpec, HelperState};
+        use crate::binaural::{HeadTrackerStatus, HelperSpec, HelperState};
         let control = crate::test_support::fixture_control();
         control.live.write().binaural.output_mode = super::OutputMode::Binaural;
         control.live.write().binaural.tracking.source = HeadTrackingSource::Sony;
         let spec = || HelperSpec::from_tracking(&control.live.read().binaural.tracking).unwrap();
-        let first = spec();
-        let report = HeadTrackerReport {
-            status: HeadTrackerStatus::engine(HelperState::Receiving, None),
-            about: Some(first.clone()),
+        let selection = || control.live.read().binaural.tracking.helper_selection;
+        let receiving = || HeadTrackerStatus {
+            state: HelperState::Receiving,
+            device: Some("Tracker".into()),
+            battery: Some(80.0),
+            message: None,
         };
+        let record = || control.set_head_tracker_status_about(receiving(), Some(&spec()));
         let shown = || {
             let live = control.live.read();
-            report.shown_for(&live.binaural.tracking, true).is_some()
+            let binaural = live.binaural.output_mode == super::OutputMode::Binaural;
+            control
+                .head_tracker_status()
+                .shown_for(&live.binaural.tracking, binaural)
+                .is_some()
         };
+        let first = spec();
+        record();
         assert!(shown());
 
         // Writes the helper does not depend on keep the selection.
+        let start = selection();
         control.live.write().binaural.tracking.smoothing = 0.5;
         control.live.write().binaural.tracking.helper_selection = 0;
         control.live.write().master_gain = 0.5;
-        assert_eq!(spec(), first);
+        assert_eq!(selection(), start);
         assert!(shown());
 
-        // Each round trip ends on the same options and another selection.
+        // Each round trip ends on the same options, which call for the same
+        // helper, and on another selection: the report of before is not
+        // shown again, and the same status recorded anew is.
         let trips: [(
             &dyn Fn(&mut super::LiveParams),
             &dyn Fn(&mut super::LiveParams),
         ); 4] = [
+            (&|l| l.binaural.tracking.sony_port = 5000, &|l| {
+                l.binaural.tracking.sony_port = crate::binaural::DEFAULT_SONY_PORT
+            }),
             (
                 &|l| l.binaural.tracking.source = HeadTrackingSource::Osc,
                 &|l| l.binaural.tracking.source = HeadTrackingSource::Sony,
@@ -3449,32 +3472,37 @@ mod helper_revision_tests {
                 &|l| l.binaural.tracking.source = HeadTrackingSource::Nx,
                 &|l| l.binaural.tracking.source = HeadTrackingSource::Sony,
             ),
-            (&|l| l.binaural.tracking.sony_port = 4251, &|l| {
-                l.binaural.tracking.sony_port = crate::binaural::DEFAULT_SONY_PORT
-            }),
             (
                 &|l| l.binaural.output_mode = super::OutputMode::SpeakerArray,
                 &|l| l.binaural.output_mode = super::OutputMode::Binaural,
             ),
         ];
-        let mut last = first.clone();
+        let mut last = start;
         for (i, (away, back)) in trips.iter().enumerate() {
             away(&mut control.live.write());
             assert!(!shown(), "away {i}");
             back(&mut control.live.write());
-            let now = spec();
-            assert_eq!((now.source, now.sony_port), (first.source, first.sony_port));
-            assert!(now.selection > last.selection, "trip {i}");
+            assert_eq!(spec(), first, "trip {i}");
+            assert!(selection() > last, "trip {i}");
             assert!(!shown(), "back {i}");
-            last = now;
+            let state = control.live_state_generation();
+            record();
+            assert!(shown(), "recorded again {i}");
+            assert!(control.live_state_generation() > state, "and broadcast {i}");
+            last = selection();
         }
+        // The same status under the same selection is recorded once.
+        let state = control.live_state_generation();
+        record();
+        assert_eq!(control.live_state_generation(), state);
         // Away and back within one write is no other helper.
         {
             let mut live = control.live.write();
             live.binaural.tracking.source = HeadTrackingSource::Nx;
             live.binaural.tracking.source = HeadTrackingSource::Sony;
         }
-        assert_eq!(spec(), last);
+        assert_eq!(selection(), last);
+        assert!(shown());
     }
 
     /// The helper sessions ended stay ended when the params are replaced

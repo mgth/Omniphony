@@ -262,11 +262,6 @@ pub struct HelperSpec {
     /// The Sony app's port; 0 for the other sources, so changing it does
     /// not restart a helper that does not use it.
     pub sony_port: u16,
-    /// Which selection of this helper it is
-    /// ([`HeadTracking::helper_selection`]): the same source and port chosen
-    /// again after another choice is another helper, whose status and poses
-    /// are not the ones of before.
-    pub selection: u64,
 }
 
 impl HelperSpec {
@@ -275,15 +270,12 @@ impl HelperSpec {
         tracking.source.uses_helper().then(|| Self {
             source: tracking.source,
             sony_port: Self::port_for(tracking),
-            selection: tracking.helper_selection,
         })
     }
 
     /// Whether `tracking` calls for this very spec (no allocation).
     pub fn matches(&self, tracking: &HeadTracking) -> bool {
-        self.source == tracking.source
-            && self.sony_port == Self::port_for(tracking)
-            && self.selection == tracking.helper_selection
+        self.source == tracking.source && self.sony_port == Self::port_for(tracking)
     }
 
     /// The port a helper for `tracking` is given: the Sony port for the
@@ -308,19 +300,25 @@ pub struct HeadTrackerReport {
     /// The helper `status` is about; `None` for one about no helper in
     /// particular (`off`, the engine failing to start its thread).
     pub about: Option<HelperSpec>,
+    /// Which selection of a helper the options called for when the status
+    /// was recorded ([`HeadTracking::helper_selection`]). The same source
+    /// and port chosen again after another choice is another selection: what
+    /// was recorded under the first one (a device, a battery level, a state)
+    /// is not shown for it, until a status is recorded again.
+    pub selection: u64,
 }
 
 impl HeadTrackerReport {
     /// The status to show while the options are `tracking` with the binaural
     /// output on (`binaural`): `off` unless they call for a helper and the
-    /// status is about that very helper (or about none in particular).
+    /// status is about that very helper, recorded under the selection in
+    /// force (or about none in particular).
     pub fn shown_for(&self, tracking: &HeadTracking, binaural: bool) -> Option<&HeadTrackerStatus> {
         let wanted = binaural
             && tracking.source.uses_helper()
-            && self
-                .about
-                .as_ref()
-                .is_none_or(|spec| spec.matches(tracking));
+            && self.about.as_ref().is_none_or(|spec| {
+                spec.matches(tracking) && self.selection == tracking.helper_selection
+            });
         wanted.then_some(&self.status)
     }
 }
@@ -392,9 +390,9 @@ pub struct HeadTracking {
     /// Counts the changes of the helper the options call for: its source,
     /// the port it reads, and whether one is wanted at all (a helper source
     /// with the binaural output). Kept by the live cell like the revision.
-    /// A status or a pose is of one selection ([`HelperSpec::selection`]),
-    /// so what a helper reported is not shown again when the same choice
-    /// comes back after another.
+    /// A status is recorded under one selection
+    /// ([`HeadTrackerReport::selection`]), so what a helper reported is not
+    /// shown again when the same choice comes back after another.
     pub helper_selection: u64,
     /// The oldest tracker-helper session whose poses are still taken
     /// ([`end_helper_sessions`](Self::end_helper_sessions)). Never lowered:
@@ -1086,6 +1084,7 @@ mod tests {
         let report = HeadTrackerReport {
             status: HeadTrackerStatus::engine(HelperState::Receiving, None),
             about: HelperSpec::from_tracking(&tracking),
+            selection: tracking.helper_selection,
         };
         assert!(report.shown_for(&tracking, true).is_some());
         assert!(report.shown_for(&tracking, false).is_none());
@@ -1109,6 +1108,7 @@ mod tests {
         let general = HeadTrackerReport {
             status: HeadTrackerStatus::engine(HelperState::Error, None),
             about: None,
+            selection: 0,
         };
         assert!(general.shown_for(&tracking, true).is_some());
     }
