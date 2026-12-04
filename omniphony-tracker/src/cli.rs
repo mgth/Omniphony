@@ -78,7 +78,7 @@ pub struct RunArgs {
     #[arg(long, default_value_t = 60.0, value_parser = parse_max_hz)]
     pub max_hz: f64,
 
-    /// osc: exponential smoothing in [0, 1): 0 = instant, higher = smoother/laggier.
+    /// osc: exponential smoothing in [0, 0.9999]: 0 = instant, higher = smoother/laggier.
     #[arg(long, default_value_t = 0.0, value_parser = parse_smoothing)]
     pub smoothing: f64,
 
@@ -129,14 +129,15 @@ pub fn parse_max_hz(s: &str) -> Result<f64, String> {
     Ok(hz)
 }
 
-/// Parse the OSC smoothing factor: a number in `[0, 1)`, used as given (in
-/// `f64`: an `f32` would round the factors closest to 1 up to 1).
+/// Parse the OSC smoothing factor: a number in `[0, MAX_SMOOTHING]`, used as
+/// given (in `f64`).
 pub fn parse_smoothing(s: &str) -> Result<f64, String> {
     let smoothing: f64 = s
         .parse()
         .map_err(|e| format!("{s:?} is not a number: {e}"))?;
-    if !(0.0..1.0).contains(&smoothing) {
-        return Err(format!("the smoothing must be in [0, 1), not {s}"));
+    let max = crate::output::MAX_SMOOTHING;
+    if !(0.0..=max).contains(&smoothing) {
+        return Err(format!("the smoothing must be in [0, {max}], not {s}"));
     }
     Ok(smoothing)
 }
@@ -231,7 +232,7 @@ mod tests {
         for (text, value) in [("0", 0.0), ("0.5", 0.5), ("0.99", 0.99), ("0.999", 0.999)] {
             assert_eq!(parse_smoothing(text), Ok(value), "{text}");
         }
-        assert_eq!(parse_smoothing("0.99999999"), Ok(0.999_999_99));
+        assert_eq!(parse_smoothing("0.9999"), Ok(0.9999));
         for bad in [
             "1",
             "1.5",
@@ -242,6 +243,9 @@ mod tests {
             "-inf",
             "",
             "x",
+            "0.99991",
+            "0.99999999",
+            "0.9999999999999999",
             "0.99999999999999999999",
         ] {
             assert!(parse_smoothing(bad).is_err(), "{bad:?}");

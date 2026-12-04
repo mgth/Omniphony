@@ -18,6 +18,13 @@ use crate::lines::{Kind, Lines};
 use crate::pose::{Orientation, nlerp};
 use crate::shutdown::Shutdown;
 
+/// Largest OSC smoothing factor. Each sample moves the output by
+/// `1 - smoothing` of the way: at this factor a turn already takes about
+/// ten thousand samples (a minute or more) to show, and a range that stops
+/// short of 1 keeps every accepted factor one whose steps the filter's `f64`
+/// state can add up.
+pub const MAX_SMOOTHING: f64 = 0.9999;
+
 /// No valid sample for this long = `stale`.
 pub const STALE_AFTER: Duration = Duration::from_secs(2);
 
@@ -110,6 +117,9 @@ struct OscSink {
     /// The latest orientation the rate cap held back: sent when the
     /// interval is over, also if no other sample comes.
     pending: Option<Orientation>,
+    /// The latest sample as received, while its stream lasts: the heading
+    /// a recenter takes, when Enter is pressed and not at the next sample.
+    latest_raw: Option<Orientation>,
     last_send: Option<Instant>,
 }
 
@@ -127,8 +137,8 @@ impl Output {
     pub fn osc(settings: &OscSettings, recenter: Arc<AtomicBool>) -> Result<Self> {
         validate_osc_address(&settings.address)?;
         ensure!(
-            (0.0..1.0).contains(&settings.smoothing),
-            "the smoothing must be in [0, 1), not {}",
+            (0.0..=MAX_SMOOTHING).contains(&settings.smoothing),
+            "the smoothing must be in [0, {MAX_SMOOTHING}], not {}",
             settings.smoothing
         );
         let resolved = settings
@@ -149,6 +159,13 @@ impl Output {
             (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
         };
         let socket = UdpSocket::bind(bind).context("binding UDP socket")?;
+        if target.is_ipv4() {
+            // A broadcast target is refused (`EACCES`) without it; any
+            // other target is unaffected.
+            socket
+                .set_broadcast(true)
+                .context("allowing broadcast on the UDP socket")?;
+        }
         if settings.recenter_on_start {
             recenter.store(true, Ordering::Relaxed);
         }
@@ -164,6 +181,7 @@ impl Output {
                 yaw_offset: 0.0,
                 smoothed: None,
                 pending: None,
+                latest_raw: None,
                 last_send: None,
             })),
             status: Status::default(),
@@ -198,10 +216,14 @@ impl Output {
             }
             Sink::Osc(osc) => {
                 if status.state != State::Receiving {
+                    // Enter pressed during the stream takes its last
+                    // sample, not the next stream's first.
+                    osc.recenter_if_asked();
                     // The stream is over: its filter and the pose it still
                     // owed are not the next one's.
                     osc.smoothed = None;
                     osc.pending = None;
+                    osc.latest_raw = None;
                 }
                 log_status(&status);
             }
@@ -229,10 +251,12 @@ impl Output {
         }
     }
 
-    /// The clock moved: send the pose the OSC rate cap held back, if its
-    /// interval is over. The source calls it between samples.
+    /// The clock moved: apply a recenter asked meanwhile, and send the pose
+    /// the OSC rate cap held back if its interval is over. The source calls
+    /// it between samples.
     pub fn tick(&mut self, now: Instant) {
         if let Sink::Osc(osc) = &mut self.sink {
+            osc.recenter_if_asked();
             osc.flush(now);
         }
     }
@@ -331,13 +355,44 @@ impl OscSink {
     /// Recenter and smooth one orientation, and send it, now or when the
     /// rate cap allows.
     fn send(&mut self, raw: Orientation, now: Instant) {
-        if self.recenter.swap(false, Ordering::Relaxed) {
-            self.yaw_offset = raw.yaw_deg;
-            self.smoothed = None;
-            info!(yaw_offset = self.yaw_offset, "recentered");
+        // Enter pressed before this sample took the heading of the one
+        // before (the head may have turned since); before the first sample
+        // of a stream, this one is the heading.
+        self.recenter_if_asked();
+        if self.latest_raw.is_none() && self.recenter.swap(false, Ordering::Relaxed) {
+            self.recenter_on(raw);
         }
+        self.latest_raw = Some(raw);
+        let out = self.shape(raw);
+        // The latest replaces one still held back: the receiver gets where
+        // the head is, not where it was.
+        self.pending = Some(out);
+        self.flush(now);
+    }
+
+    /// A recenter asked for (Enter) takes the latest sample of the current
+    /// stream as forward, and the pose due for sending becomes that sample,
+    /// recentered. Without a sample yet, it waits for the first one.
+    fn recenter_if_asked(&mut self) {
+        let Some(raw) = self.latest_raw else {
+            return;
+        };
+        if self.recenter.swap(false, Ordering::Relaxed) {
+            self.recenter_on(raw);
+            self.pending = Some(self.shape(raw));
+        }
+    }
+
+    fn recenter_on(&mut self, raw: Orientation) {
+        self.yaw_offset = raw.yaw_deg;
+        self.smoothed = None;
+        info!(yaw_offset = self.yaw_offset, "recentered");
+    }
+
+    /// One sample recentered, then smoothed.
+    fn shape(&mut self, raw: Orientation) -> Orientation {
         let centered = raw.with_yaw_offset(self.yaw_offset);
-        let out = if self.smoothing > 0.0 {
+        if self.smoothing > 0.0 {
             let target = centered.quat.map(f64::from);
             let next = match self.smoothed {
                 Some(prev) => nlerp(prev, target, 1.0 - self.smoothing),
@@ -348,11 +403,7 @@ impl OscSink {
             Orientation::from_quat(w, x, y, z)
         } else {
             centered
-        };
-        // The latest replaces one still held back: the receiver gets where
-        // the head is, not where it was.
-        self.pending = Some(out);
-        self.flush(now);
+        }
     }
 
     /// Send the pending orientation if the rate cap's interval is over.
@@ -680,17 +731,19 @@ mod tests {
         assert_eq!(received(&receiver), None);
     }
 
-    /// A smoothing factor so close to 1 that one step is below the wire's
-    /// precision still turns the head: the steps add up in the filter.
+    /// At the largest smoothing, a turn so small that each step is below
+    /// the wire's precision still turns the head: the steps add up in the
+    /// filter. Past that largest factor, the setting is refused.
     #[test]
     fn steps_too_small_for_the_wire_still_add_up() {
         let (receiver, target) = receiver();
-        let smoothing = f64::from(0.999_999_94_f32);
-        let mut out = Output::osc(&settings(&target, 1e6, smoothing), Default::default()).unwrap();
+        let mut out =
+            Output::osc(&settings(&target, 1e6, MAX_SMOOTHING), Default::default()).unwrap();
         out.update(|s| s.state = State::Receiving);
         let start = [0.5, 0.5, 0.5, 0.5];
-        // Ten degrees about the sensor's Z axis from `start`.
-        let turn = Orientation::from_quat(0.5, 0.5, 0.5, 0.5).with_yaw_offset(-10.0);
+        // A hundredth of a degree about the sensor's Z axis from `start`:
+        // each step is about 4e-9, below an `f32`'s 3e-8 around 0.5.
+        let turn = Orientation::from_quat(0.5, 0.5, 0.5, 0.5).with_yaw_offset(-0.01);
         let t = Instant::now();
         out.pose_at(start, t);
         assert_eq!(received(&receiver), Some(start));
@@ -703,6 +756,90 @@ mod tests {
         let moved = |q: [f32; 4]| q.iter().zip(start).map(|(a, b)| (a - b).abs()).sum::<f32>();
         assert!(moved(last) < moved(turn.xyzw()), "it overshot");
         // The whole documented range parses, and is used as given.
-        assert_eq!(crate::cli::parse_smoothing("0.99999999"), Ok(0.999_999_99));
+        assert_eq!(
+            crate::cli::parse_smoothing(&MAX_SMOOTHING.to_string()),
+            Ok(MAX_SMOOTHING)
+        );
+        for refused in [MAX_SMOOTHING.next_up(), 0.9999999999999999, 1.0, -1e-300] {
+            assert!(
+                Output::osc(&settings(&target, 60.0, refused), Default::default()).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    /// Enter takes the heading the head had when it was pressed, not the
+    /// one of the next sample: a turn made after it shows. The pose due for
+    /// sending is recentered at once, sent when the rate cap allows, with
+    /// no other sample needed. Before the first sample of a stream, Enter
+    /// waits for it.
+    #[test]
+    fn enter_takes_the_heading_of_its_moment() {
+        let (receiver, target) = receiver();
+        let recenter = Arc::new(AtomicBool::new(false));
+        let mut out = Output::osc(&settings(&target, 2.0, 0.0), Arc::clone(&recenter)).unwrap();
+        let ms = Duration::from_millis;
+        let yaw = |deg: f32| Orientation::from_quat(1.0, 0.0, 0.0, 0.0).with_yaw_offset(-deg);
+        let yaw_of = |xyzw: [f32; 4]| Orientation::from_xyzw(xyzw).yaw_deg;
+        let near = |got: f32, want: f32| (got - want).abs() < 1e-3;
+        let t = Instant::now();
+        out.update(|s| s.state = State::Receiving);
+
+        // Facing 90 degrees, Enter, then a turn to 120 degrees.
+        out.pose_at(yaw(90.0).xyzw(), t);
+        assert!(near(yaw_of(received(&receiver).unwrap()), 90.0));
+        recenter.store(true, Ordering::Relaxed);
+        out.tick(t + ms(10));
+        out.pose_at(yaw(120.0).xyzw(), t + ms(600));
+        let sent = yaw_of(received(&receiver).unwrap());
+        assert!(near(sent, 30.0), "the turn after Enter was lost: {sent}");
+
+        // A pose held back by the rate cap is recentered before it is sent,
+        // and sent without another sample.
+        out.pose_at(yaw(45.0).xyzw(), t + ms(700));
+        assert_eq!(received(&receiver), None, "sent inside the interval");
+        recenter.store(true, Ordering::Relaxed);
+        out.tick(t + ms(800));
+        assert_eq!(received(&receiver), None, "sent inside the interval");
+        out.tick(t + ms(1100));
+        let sent = yaw_of(received(&receiver).unwrap());
+        assert!(
+            near(sent, 0.0),
+            "the pending pose was not recentered: {sent}"
+        );
+
+        // Enter just before the stream ends takes its last sample (45
+        // degrees), not the next stream's first.
+        recenter.store(true, Ordering::Relaxed);
+        out.set_state(State::Stale, None);
+        out.update(|s| s.state = State::Receiving);
+        out.pose_at(yaw(55.0).xyzw(), t + ms(2000));
+        let sent = yaw_of(received(&receiver).unwrap());
+        assert!(near(sent, 10.0), "{sent}");
+
+        // Once the stream is over, Enter waits for the next one's first
+        // sample.
+        out.set_state(State::Stale, None);
+        recenter.store(true, Ordering::Relaxed);
+        out.tick(t + ms(5000));
+        assert_eq!(received(&receiver), None);
+        out.update(|s| s.state = State::Receiving);
+        out.pose_at(yaw(-60.0).xyzw(), t + ms(6000));
+        let sent = yaw_of(received(&receiver).unwrap());
+        assert!(near(sent, 0.0), "{sent}");
+    }
+
+    /// A broadcast target can be sent to.
+    #[test]
+    fn an_ipv4_target_may_be_a_broadcast_address() {
+        let out = Output::osc(
+            &settings("127.255.255.255:9", 60.0, 0.0),
+            Default::default(),
+        )
+        .unwrap();
+        let Sink::Osc(osc) = &out.sink else {
+            panic!("an OSC sink")
+        };
+        assert!(osc.socket.broadcast().unwrap());
     }
 }

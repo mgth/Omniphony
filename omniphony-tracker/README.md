@@ -38,7 +38,7 @@ omniphony-tracker run --source nx|sony --output stdio|osc [options]
 | `--osc-target HOST:PORT` | `127.0.0.1:9000` | osc: destination (a real port: `0` is refused) |
 | `--osc-address ADDR` | `/gamerotationvector` | osc: address (same for both sources): `/`-separated parts of printable ASCII, without space or `# * , ? [ ] { }` |
 | `--max-hz HZ` | `60` | osc: send-rate cap; the latest pose held back is sent when its interval is over |
-| `--smoothing S` | `0` | osc: exponential smoothing in [0, 1) |
+| `--smoothing S` | `0` | osc: exponential smoothing in [0, 0.9999] (each sample moves the output `1 - S` of the way) |
 | `--recenter-on-start` | off | osc: take the startup heading as forward |
 
 The nx options also accept the old `nxosc` spellings (`--address`, `--name`,
@@ -47,7 +47,9 @@ always go to stderr.
 
 With `--output osc` the quaternion is sent as four floats `x y z w` on
 `--osc-address` (what `nxosc run --profile omniphony` did); press Enter to
-recenter (forward = current heading). Set the engine's head-tracking OSC
+recenter (forward = the heading of the latest sample when Enter is pressed;
+before the first sample of a stream, that first sample). An IPv4 broadcast
+target (e.g. `192.168.1.255:9000`) is allowed. Set the engine's head-tracking OSC
 address to the same value. Only the newline counts on stdin, from a terminal
 or a pipe. Started in the background of a shell (`... &`), the helper keeps
 tracking and leaves the terminal alone; Enter works once it is brought to
@@ -86,10 +88,20 @@ stdout.
   battery percentage when the gauge answers sanely. `message` (string or
   null) is a human hint.
 
-Lifetime: the helper exits with code 0 as soon as its stdin reaches EOF (the
-engine keeps the write end of the child's stdin, so the helper dies with the
-engine even if the engine is killed), on SIGINT / SIGTERM / Ctrl-C, or when
-the reader of stdout is gone. On exit it releases the BLE link or the UDP
+Stdin and stdout are meant to be the pipes a supervisor creates for its
+child (`std::process::Stdio::piped()` or the like): byte pipes, blocking or,
+on Unix, nonblocking. Other kinds are not part of the contract: on Windows a
+pipe in `PIPE_NOWAIT` mode or in message mode, on any system a socket that
+must be watched for its peer's orderly close.
+
+Lifetime: **stdin reaching EOF is the signal the helper is guaranteed to
+follow**: it exits with code 0 (the engine keeps the write end of the
+child's stdin, so the helper dies with the engine even if the engine is
+killed). It also exits on SIGINT / SIGTERM / Ctrl-C, and when the reader of
+a stdout pipe is gone, at once even while idle. On a stdout that is a
+socket, a peer that leaves is noticed at the next write that fails, not
+before: a half-closed peer (a TCP FIN) is not taken as the end, so stdin's
+EOF is the lifetime signal there. On exit it releases the BLE link or the UDP
 socket; if that orderly shutdown has not finished within 1 s (e.g. a
 Bluetooth backend call that never returns), the process exits anyway, with
 the same code. A fatal error (port already bound, no Bluetooth adapter) is
@@ -97,9 +109,8 @@ reported as an `error` status followed by a non-zero exit; a stdout that
 cannot be written for another reason than a reader gone (a full disk) also
 ends the helper with a non-zero exit. Retrying is the caller's job.
 
-On Unix the pipes may be nonblocking (not on Windows, where a pipe in
-`PIPE_NOWAIT` mode is not supported): an empty stdin whose writer is alive is not an
-end, and a reader of stdout or stderr that pauses is waited for. While
+On Unix the pipes may be nonblocking: an empty stdin whose writer is alive
+is not an end, and a reader of stdout or stderr that pauses is waited for. While
 stdout is not read the helper keeps the newest lines (32): the oldest poses
 go first, then the statuses a later one replaced, and never the `stale` (or
 other non-`receiving` status) that separates two streams of poses.
@@ -115,9 +126,20 @@ fields that are not read included), has another version, or has a quaternion
 that is not four finite numbers with a non-degenerate norm; the quaternion is
 normalised and reordered to `x, y, z, w`. A `device` that is not a string is
 skipped like an unknown field: it never costs the pose. The socket binds
-`127.0.0.1` only, without `SO_REUSEADDR` (on Windows with
-`SO_EXCLUSIVEADDRUSE`), so a port held by another consumer, on the loopback
-or on every address, is a clear error rather than a silent share.
+`127.0.0.1` only, without `SO_REUSEADDR`, so a port held by another
+consumer, on the loopback or on every address, is a clear error rather than
+a silent share. On Windows, which would let a loopback bind take the traffic
+of a consumer listening on every address, the helper binds the loopback
+with `SO_EXCLUSIVEADDRUSE`, then looks in the system's table of UDP
+endpoints for an owner of the port on every address, and gives the port up
+if there is one. It never binds every address itself. A consumer that comes
+later may still listen on every address, but without the helper's loopback
+traffic.
+
+The `stale` boundary is judged on when the helper reads a datagram, not on
+when it arrived: a helper that was not scheduled for a while (suspended)
+may read a backlog from both sides of a silence as one stream (tracked in
+#924).
 
 ## Credits and license
 
