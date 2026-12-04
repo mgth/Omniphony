@@ -104,6 +104,9 @@ pub struct StudioSpike {
     /// The head tracker's helper setting: the Sony app's port, committed on
     /// Enter or blur.
     pub(crate) tracker_port_edit: crate::ui::text_draft::TextDraft,
+    /// The head-tracking source the rows above were last drawn for: a
+    /// field of another source's rows loses what was typed in it.
+    pub(crate) tracking_rows_source: Option<crate::model::binaural::TrackingSource>,
     /// The session and profile the drafts above were typed for.
     pub(crate) draft_scope:
         crate::ui::text_draft::DraftScope<crate::host::commands::layout_io::DraftContext>,
@@ -480,6 +483,7 @@ impl StudioSpike {
             speaker_name_edit: Default::default(),
             head_address_edit: Default::default(),
             tracker_port_edit: Default::default(),
+            tracking_rows_source: None,
             draft_scope: Default::default(),
             speaker_tab: Default::default(),
             speaker_test_mode: "toggle".to_owned(),
