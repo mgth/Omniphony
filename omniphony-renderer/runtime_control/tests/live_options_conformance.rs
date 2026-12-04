@@ -572,7 +572,7 @@ mod registry {
         };
         let control = fixture_control();
         let source = options::find("head_tracking_source").expect("registered");
-        control.live.write().binaural.tracking.unknown_source_kept = true;
+        control.live.write().binaural.tracking.stored_source_unknown = true;
         control.mark_clean();
         let applied = options::apply_to_control(&control, source, &RawOptionValue::Str("osc"))
             .expect("accepted");

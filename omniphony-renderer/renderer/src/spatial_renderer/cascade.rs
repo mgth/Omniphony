@@ -158,8 +158,9 @@ pub(super) fn reseed_interp_on_width_change(
 /// choice, else whether poses are expected: an OSC address configured, or a
 /// tracker helper that has sent one, `HeadTracking::tracks_listener`), a
 /// single one otherwise — the whole set's memory versus one orientation's.
-/// A helper source merely selected loads nothing more: no tracker may ever
-/// answer, and the choice is advertised as taking effect at once.
+/// A helper source merely selected changes nothing, more or less: no
+/// tracker may ever answer, and the choice is advertised as taking effect
+/// at once.
 pub(super) fn brir_load_options(b: &BinauralLiveParams) -> BrirLoadOptions {
     let tracked = b
         .brir

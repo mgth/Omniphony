@@ -699,6 +699,14 @@ impl Default for BinauralLiveParams {
 }
 
 impl BinauralLiveParams {
+    /// Set the head pose by hand (a client's orientation or quaternion):
+    /// the pose is then nobody's stream's, also when it equals the one a
+    /// stream left, and a change of sensor leaves it alone.
+    pub fn set_manual_pose(&mut self, pose: crate::binaural::HeadPose) {
+        self.head_pose = pose;
+        self.tracking.pose_from_stream = false;
+    }
+
     /// Whether the virtual-speaker path feeds the binaural stage: the
     /// `Cascaded` mode, or a BRIR source, which only knows its loudspeakers
     /// and so has everything panned onto them whatever the mode says.
@@ -2224,13 +2232,13 @@ pub fn note_tracking_writes(base: &LiveParams, draft: &mut LiveParams) {
     if refused || !base.binaural.tracking.same_sensor(&draft.binaural.tracking) {
         // The pose the sensor of before left is not the new one's, which may
         // never send any: the head goes back to the front, unless the pose
-        // in use was set by hand (or by this write). The same sensor read
-        // in another format keeps its pose: the next packet corrects it.
-        let tracked = base.binaural.tracking.last_pose == Some(base.binaural.head_pose);
-        if tracked && draft.binaural.head_pose == base.binaural.head_pose {
+        // in use was set by hand, before or in this write
+        // (`BinauralLiveParams::set_manual_pose`). The same sensor read in
+        // another format keeps its pose: the next packet corrects it.
+        if draft.binaural.tracking.pose_from_stream {
             draft.binaural.head_pose = crate::binaural::HeadPose::identity();
         }
-        draft.binaural.tracking.last_pose = None;
+        draft.binaural.tracking.pose_from_stream = false;
     }
     if refused || !base.binaural.tracking.same_stream(&draft.binaural.tracking) {
         draft.binaural.tracking.forget_samples();
@@ -3375,6 +3383,7 @@ mod helper_revision_tests {
     fn a_change_of_stream_forgets_the_samples_of_the_one_before() {
         use crate::binaural::{CalibrationStep, HeadPose, HeadTracking, HeadTrackingFormat};
         let control = crate::test_support::fixture_control();
+        control.live.write().binaural.tracking.address = Some("/first".into());
         let write = |f: &dyn Fn(&mut HeadTracking)| f(&mut control.live.write().binaural.tracking);
         let captured = || {
             let live = control.live.read();
@@ -3611,7 +3620,7 @@ mod helper_revision_tests {
             assert_eq!(pose(), turned.conjugate(), "change {i}");
             change(&mut control.live.write().binaural.tracking);
             assert_eq!(pose(), HeadPose::identity(), "change {i}");
-            assert_eq!(control.live.read().binaural.tracking.last_pose, None);
+            assert!(!control.live.read().binaural.tracking.pose_from_stream);
 
             // …one set by hand after it stays, and so does the one a write
             // sets along with the change.
@@ -3621,9 +3630,21 @@ mod helper_revision_tests {
                 ..HeadTracking::default()
             };
             feed();
-            control.live.write().binaural.head_pose = by_hand;
+            control.live.write().binaural.set_manual_pose(by_hand);
             change(&mut control.live.write().binaural.tracking);
             assert_eq!(pose(), by_hand, "by hand, change {i}");
+            // Also a pose set by hand that is the very one the stream left:
+            // who set it, not its value, tells.
+            control.live.write().binaural.tracking = HeadTracking {
+                address: Some("/rot".into()),
+                smoothing: 0.0,
+                ..HeadTracking::default()
+            };
+            feed();
+            let left = pose();
+            control.live.write().binaural.set_manual_pose(left);
+            change(&mut control.live.write().binaural.tracking);
+            assert_eq!(pose(), left, "by hand, the stream's value, change {i}");
             control.live.write().binaural.tracking = HeadTracking {
                 address: Some("/rot".into()),
                 smoothing: 0.0,
@@ -3633,7 +3654,7 @@ mod helper_revision_tests {
             {
                 let mut live = control.live.write();
                 change(&mut live.binaural.tracking);
-                live.binaural.head_pose = by_hand;
+                live.binaural.set_manual_pose(by_hand);
             }
             assert_eq!(pose(), by_hand, "same write, change {i}");
         }
@@ -3657,10 +3678,7 @@ mod helper_revision_tests {
         // stays, and only the samples of the format before are forgotten.
         control.live.write().binaural.tracking.format = HeadTrackingFormat::Euler;
         assert_eq!(control.live.read().binaural.head_pose, turned.conjugate());
-        assert_eq!(
-            control.live.read().binaural.tracking.last_pose,
-            Some(turned.conjugate())
-        );
+        assert!(control.live.read().binaural.tracking.pose_from_stream);
         // A stream that merely stops (its samples forgotten) still owns the
         // pose it left: the change of sensor that follows retires it.
         control.live.write().binaural.tracking.forget_samples();
@@ -3690,6 +3708,8 @@ mod helper_revision_tests {
         // The OSC source: its address, as before.
         control.live.write().binaural.tracking.address = Some("/rot".into());
         assert!(tracks());
+        // Without one, a helper source tracks once fed.
+        control.live.write().binaural.tracking.address = None;
         for source in [HeadTrackingSource::Nx, HeadTrackingSource::Sony] {
             control.live.write().binaural.tracking.source = source;
             assert!(!tracks(), "{source:?} selected");
@@ -3711,10 +3731,15 @@ mod helper_revision_tests {
         control.live.write().binaural.tracking.source = HeadTrackingSource::Sony;
         assert!(!tracks());
         // An OSC pose does not make a helper source tracked.
+        control.live.write().binaural.tracking.address = Some("/rot".into());
         control.live.write().binaural.tracking.source = HeadTrackingSource::Osc;
         feed();
+        control.live.write().binaural.tracking.address = None;
         control.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
         assert!(!tracks());
+        // A helper source not fed keeps what an OSC address calls for.
+        control.live.write().binaural.tracking.address = Some("/rot".into());
+        assert!(tracks(), "Nx over an OSC address");
     }
 
     /// The helper sessions ended stay ended when the params are replaced

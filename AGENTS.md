@@ -103,3 +103,23 @@ is accepted, and what would close it.
   commit every 15 minutes) or the 15-minute sweep runs; removing the relay
   is also a visible change the review would report. Closed by the same
   GitHub App, receiving review events directly.
+- **Command-line head-tracking source is not unsaved state** (accepted
+  2026-12-04, mgth/Omniphony#914, thread 4799929073). A source given with
+  `--head-tracking-source` drives the run but does not mark the config
+  unsaved at startup: the Studio shows "saved" while the engine uses
+  another source than `config.yaml`, and the next host starts from the
+  file. Accepted because every registry flag (`--head-tracking-sony-port`,
+  `--head-tracking-osc-address`, ...) behaves this way: a command-line
+  override is for that run, and a rule for the source alone would be the
+  one flag persisted differently. Closed by a change of
+  `docs/persistence-policy.md` making command-line overrides unsaved state,
+  for every flag, in its own pull request.
+- **One head-tracking sensor per source in the config** (accepted
+  2026-12-04, mgth/Omniphony#914, thread 4796822302). Live, recenter and
+  calibration frames are kept per sensor (source plus OSC address or Sony
+  port), but `config.yaml` stores one sensor per source: a frame learnt in
+  the session for another OSC address than the saved one is lost at the
+  next start, and that sensor starts from a neutral frame. Accepted because
+  a source uses one sensor at a time, the saved sensor's frame is kept, and
+  an unknown sensor never inherits a wrong frame. Closed by storing a table
+  of frames per sensor in `config.yaml`.

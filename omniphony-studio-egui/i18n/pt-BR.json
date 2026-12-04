@@ -968,7 +968,7 @@
   "help.speaker.name": "O nome do alto-falante no layout. O mapeamento de canais por nome e o roteamento direto encontram os alto-falantes por ele, então use os rótulos padrão (L, R, C, Ls…) quando se aplicarem.",
   "help.twoDSources.surroundPlacement": "Onde fica o par surround (Ls/Rs) de um fluxo 4.x/5.x: nas laterais (cerca de ±90°) ou atrás (cerca de ±135°). Com Traseiro, um surround roteado direto vai para um alto-falante traseiro se o layout tiver um. Fluxos que já têm canais traseiros (7.x) não são afetados.",
   "help.log.level": "Quanto o renderer relata neste log, de apenas erros até todas as mensagens de depuração. Altera a verbosidade do próprio renderer, não só o que é exibido.",
-  "help.binaural.pose": "A orientação da cabeça informada pelo tracker, ao vivo: guinada, arfagem e rolagem em graus. Somente leitura — serve para conferir a calibração.",
+  "help.binaural.pose": "A orientação da cabeça que o renderizador está usando: guinada, arfagem e rolagem em graus. Segue o tracker enquanto ele envia poses, senão uma orientação definida à mão, e vale 0 / 0 / 0 quando nada girou a cabeça. Somente leitura.",
   "help.objectTestPeriod": "Segundos para uma volta completa. Lento para acompanhar o pan de perto, rápido para ouvir o círculo como uma trajetória.",
   "objectTest.radius": "Raio",
   "objectTest.radiusOff": "desligado",

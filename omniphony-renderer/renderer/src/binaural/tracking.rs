@@ -343,17 +343,18 @@ impl std::ops::Deref for HeadTrackerReport {
 pub struct HeadTracking {
     /// Where poses come from (see [`HeadTrackingSource`]).
     pub source: HeadTrackingSource,
-    /// The config the params were seeded from names a source this build
-    /// does not know (a newer build's), read as the default, and no source
-    /// was chosen since. Choosing one, the default included, ends that, and
-    /// is then a change to save even where the live source reads the same.
-    pub unknown_source_kept: bool,
-    /// A source was chosen since the params were seeded from the config:
-    /// another one than the live source, or any one over a stored source
-    /// this build does not know. Until then a save leaves alone such a
-    /// source in the file, also one written there while the engine runs;
-    /// a choice replaces it. Handed over to the next engine instance with
-    /// the unsaved state.
+    /// The config last read or saved holds, as its source, a value this
+    /// build does not know (a newer build's), read as the default. A fact
+    /// about that file, not about the live state: it is what makes a choice
+    /// of the source a change to save even where the live source reads the
+    /// same ([`replaces_stored_source`](Self::replaces_stored_source)).
+    pub stored_source_unknown: bool,
+    /// A source was chosen and not saved yet: every source set (over OSC,
+    /// or on the command line), the live one sent again included. A save
+    /// writes the live source only then; otherwise it leaves a source this
+    /// build does not know in the file, also one written there while the
+    /// engine runs. Handed over to the next engine instance with the
+    /// unsaved state, and spent by the Save that writes it.
     pub source_chosen: bool,
     /// Counts the choices ([`source_chosen`](Self::source_chosen)), so that
     /// a Save takes back the one it wrote and no later one.
@@ -370,29 +371,32 @@ pub struct HeadTracking {
     pub smoothing: f32,
     /// Flip the applied rotation, for sensors whose motion comes out mirrored.
     pub invert: bool,
-    /// The recenter reference and the axis calibration of each source's
-    /// sensor ([`SensorFrame`]), by [`HeadTrackingSource::index`]. They
-    /// describe how one sensor sits on the head: the source in use reads
-    /// its own ([`reference`](Self::reference), [`axes`](Self::axes)), and
-    /// selecting another one neither applies them to that sensor nor loses
-    /// them.
-    pub frames: [SensorFrame; HeadTrackingSource::COUNT],
-    /// The source whose sensor supplied the last capture (a recenter, a
-    /// calibration step or reset): the one whose frame the immediate write
-    /// of that capture stores, whatever source is selected by the time the
-    /// write runs.
-    pub captured: HeadTrackingSource,
+    /// The recenter reference and the axis calibration of each sensor
+    /// captured from or read from the config ([`KnownFrames`]), by the
+    /// sensor's identity ([`SensorId`]: the source, and the OSC address or
+    /// the Sony port that tells its sensors apart). They describe how one
+    /// sensor sits on the head: the sensor in use reads its own
+    /// ([`frame`](Self::frame)), a sensor never captured from starts
+    /// neutral, and selecting another one, or none (tracking off), neither
+    /// applies a frame to it nor loses one.
+    pub frames: KnownFrames,
+    /// The sensor that supplied the last capture (a recenter, a calibration
+    /// step or reset): the one whose frame the immediate write of that
+    /// capture stores, and only into a config that names that very sensor,
+    /// whatever is selected by the time the write runs.
+    pub captured: Option<SensorId>,
     /// Last raw orientation received from the stream in use (captured as the
     /// reference on recenter); `None` until it sends one
     /// ([`forget_samples`](Self::forget_samples)).
     pub last_raw: Option<HeadPose>,
-    /// The pose a stream last gave the renderer ([`ingest`](Self::ingest)'s
-    /// result), `None` once a change of stream retired it. Tells a head
-    /// pose that is a stream's from one set by hand, which a change of
-    /// stream leaves alone (`live_params::note_tracking_writes`). Kept when
-    /// a stream merely stops (a helper session ending): the pose it left is
-    /// still its own.
-    pub last_pose: Option<HeadPose>,
+    /// The head pose in use is a stream's: [`ingest`](Self::ingest) sets
+    /// it, a pose set by hand clears it ([`set_manual_pose`]), whatever its
+    /// value, and so does a change of sensor, which retires the pose
+    /// (`live_params::note_tracking_writes`). Kept when a stream merely
+    /// stops (a helper session ending): the pose it left is still its own.
+    ///
+    /// [`set_manual_pose`]: crate::live_params::BinauralLiveParams::set_manual_pose
+    pub pose_from_stream: bool,
     /// A pose arrived from the helper selected, under the selection in
     /// force (`live_params::note_tracking_writes` clears it when another
     /// helper is called for). Until then a helper source tracks nothing:
@@ -436,6 +440,114 @@ pub struct SensorFrame {
     /// Identity until calibrated — the sensor's axes are then assumed to be
     /// the head's, which is only true for one way of strapping it on.
     pub axes: HeadPose,
+}
+
+/// Which sensor poses come from: the source, and what tells its sensors
+/// apart. Two OSC addresses are two sensors, and so are two Sony ports;
+/// the Nx source reads one.
+#[derive(Debug, Clone)]
+pub struct SensorId {
+    pub source: HeadTrackingSource,
+    key: SensorKey,
+}
+
+#[derive(Debug, Clone)]
+enum SensorKey {
+    /// The OSC address, trimmed when compared.
+    Address(Arc<str>),
+    Port(u16),
+    Device,
+}
+
+impl PartialEq for SensorId {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+            && match (&self.key, &other.key) {
+                (SensorKey::Address(a), SensorKey::Address(b)) => {
+                    Arc::ptr_eq(a, b) || a.trim() == b.trim()
+                }
+                (SensorKey::Port(a), SensorKey::Port(b)) => a == b,
+                (SensorKey::Device, SensorKey::Device) => true,
+                _ => false,
+            }
+    }
+}
+
+impl SensorId {
+    /// The sensor of `source` under these settings: `None` for the OSC
+    /// source without an address (no sensor at all).
+    pub fn of(source: HeadTrackingSource, address: Option<&str>, sony_port: u16) -> Option<Self> {
+        let key = match source {
+            HeadTrackingSource::Osc => {
+                let address = address.map(str::trim).filter(|a| !a.is_empty())?;
+                SensorKey::Address(address.into())
+            }
+            HeadTrackingSource::Sony => SensorKey::Port(sony_port),
+            HeadTrackingSource::Nx => SensorKey::Device,
+        };
+        Some(Self { source, key })
+    }
+
+    /// The OSC address that tells this sensor apart, if it is an OSC one.
+    pub fn address(&self) -> Option<&str> {
+        match &self.key {
+            SensorKey::Address(address) => Some(address.trim()),
+            _ => None,
+        }
+    }
+
+    /// [`of`](Self::of) sharing the live address instead of copying it.
+    fn of_live(
+        source: HeadTrackingSource,
+        address: &Option<Arc<str>>,
+        sony_port: u16,
+    ) -> Option<Self> {
+        let key = match source {
+            HeadTrackingSource::Osc => {
+                let address = address.as_ref().filter(|a| !a.trim().is_empty())?;
+                SensorKey::Address(Arc::clone(address))
+            }
+            HeadTrackingSource::Sony => SensorKey::Port(sony_port),
+            HeadTrackingSource::Nx => SensorKey::Device,
+        };
+        Some(Self { source, key })
+    }
+}
+
+/// The frames of the sensors captured from or read from the config, by
+/// sensor ([`HeadTracking::frames`]). Shared on copy: a write of the live
+/// params clones them whole, the render thread's rare ones included, and a
+/// clone must not allocate; a capture or a read copies the list on write.
+/// Bounded: past [`KnownFrames::MAX`] sensors the oldest entry goes.
+#[derive(Debug, Clone, Default)]
+pub struct KnownFrames(Arc<Vec<(SensorId, SensorFrame)>>);
+
+impl KnownFrames {
+    /// Sensors kept; one per OSC address and Sony port tried in a session.
+    pub const MAX: usize = 16;
+
+    /// The frame of `sensor`, if one was captured or read.
+    pub fn get(&self, sensor: &SensorId) -> Option<SensorFrame> {
+        self.0.iter().find(|(id, _)| id == sensor).map(|(_, f)| *f)
+    }
+
+    /// Record `frame` as `sensor`'s.
+    pub fn set(&mut self, sensor: SensorId, frame: SensorFrame) {
+        let list = Arc::make_mut(&mut self.0);
+        if let Some(entry) = list.iter_mut().find(|(id, _)| *id == sensor) {
+            entry.1 = frame;
+            return;
+        }
+        if list.len() >= Self::MAX {
+            list.remove(0);
+        }
+        list.push((sensor, frame));
+    }
+
+    /// Every sensor known, oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = &(SensorId, SensorFrame)> {
+        self.0.iter()
+    }
 }
 
 /// The three poses of an axis calibration, captured in order: looking
@@ -490,7 +602,7 @@ impl Default for HeadTracking {
     fn default() -> Self {
         Self {
             source: HeadTrackingSource::Osc,
-            unknown_source_kept: false,
+            stored_source_unknown: false,
             source_chosen: false,
             source_choices: 0,
             sony_port: DEFAULT_SONY_PORT,
@@ -498,10 +610,10 @@ impl Default for HeadTracking {
             format: HeadTrackingFormat::Auto,
             smoothing: 0.2,
             invert: false,
-            frames: [SensorFrame::default(); HeadTrackingSource::COUNT],
-            captured: HeadTrackingSource::Osc,
+            frames: KnownFrames::default(),
+            captured: None,
             last_raw: None,
-            last_pose: None,
+            pose_from_stream: false,
             helper_fed: false,
             last_packet: None,
             calibration: Calibration::default(),
@@ -526,7 +638,8 @@ const MAX_STEP_S: f32 = 0.25;
 /// the params to the next, by their text only where one was written.
 fn same_address(a: &Option<Arc<str>>, b: &Option<Arc<str>>) -> bool {
     match (a, b) {
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+        // Spaces aside, as a sensor's address is compared (`SensorId`).
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.trim() == b.trim(),
         (None, None) => true,
         _ => false,
     }
@@ -535,20 +648,66 @@ fn same_address(a: &Option<Arc<str>>, b: &Option<Arc<str>>) -> bool {
 /// Why a capture is refused before the first sample.
 const NO_SAMPLE: &str = "the head tracker has not sent a pose yet";
 
+/// Why a capture is refused with no sensor in use (the OSC source without
+/// an address). No sample is kept then, so [`NO_SAMPLE`] comes first.
+const NO_SENSOR: &str = "no head tracker is in use";
+
 impl HeadTracking {
+    /// Whether the next Save replaces the stored source with the live one
+    /// where the file holds a value this build does not know: a source was
+    /// chosen since the last Save.
+    pub fn replaces_stored_source(&self) -> bool {
+        self.source_chosen && self.stored_source_unknown
+    }
+
+    /// The sensor in use: `None` for the OSC source without an address.
+    pub fn sensor(&self) -> Option<SensorId> {
+        self.sensor_of(self.source)
+    }
+
+    /// The sensor `source` reads under these settings (its OSC address,
+    /// its Sony port), selected or not.
+    pub fn sensor_of(&self, source: HeadTrackingSource) -> Option<SensorId> {
+        SensorId::of_live(source, &self.address, self.sony_port)
+    }
+
+    /// The frame of the sensor in use; neutral for a sensor never captured
+    /// from, and for none.
+    pub fn frame(&self) -> SensorFrame {
+        self.sensor()
+            .and_then(|sensor| self.frames.get(&sensor))
+            .unwrap_or_default()
+    }
+
+    /// The frame of the sensor `source` reads under these settings,
+    /// selected or not; neutral where none is known.
+    pub fn frame_of(&self, source: HeadTrackingSource) -> SensorFrame {
+        self.sensor_of(source)
+            .and_then(|sensor| self.frames.get(&sensor))
+            .unwrap_or_default()
+    }
+
     /// The recenter reference of the sensor in use.
     pub fn reference(&self) -> HeadPose {
-        self.frames[self.source.index()].reference
+        self.frame().reference
     }
 
     /// The axis calibration of the sensor in use.
     pub fn axes(&self) -> HeadPose {
-        self.frames[self.source.index()].axes
+        self.frame().axes
     }
 
-    /// What was captured from the sensor in use.
-    pub fn frame_mut(&mut self) -> &mut SensorFrame {
-        &mut self.frames[self.source.index()]
+    /// Change the frame of the sensor in use, and record it as the one
+    /// captured from ([`captured`](Self::captured)). `None`, and nothing
+    /// changed, when no sensor is in use. What [`recenter`](Self::recenter)
+    /// and [`calibrate`](Self::calibrate) do with a sample.
+    pub fn capture(&mut self, change: impl FnOnce(&mut SensorFrame)) -> Option<()> {
+        let sensor = self.sensor()?;
+        let mut frame = self.frames.get(&sensor).unwrap_or_default();
+        change(&mut frame);
+        self.frames.set(sensor.clone(), frame);
+        self.captured = Some(sensor);
+        Some(())
     }
 
     /// Whether `addr` is the configured tracking address (non-empty match).
@@ -577,15 +736,21 @@ impl HeadTracking {
         }
     }
 
-    /// Whether poses are expected to turn the listener's head, which is
-    /// what the costly per-orientation data is kept for (the BRIR set): an
-    /// OSC address configured for the OSC source, or a helper source whose
-    /// helper has sent a pose. A helper source merely selected is not
-    /// enough: nothing may ever answer (no tracker, no helper).
+    /// Whether the costly per-orientation data (the BRIR set) is kept for
+    /// a head that turns: an OSC address configured, or a helper source
+    /// whose helper has sent a pose. A helper source merely selected calls
+    /// for nothing of its own, since nothing may ever answer (no tracker,
+    /// no helper), and changes nothing either: it keeps what the OSC
+    /// address calls for, so that choosing a source reloads no set until a
+    /// helper actually feeds poses.
     pub fn tracks_listener(&self) -> bool {
+        let osc = self
+            .address
+            .as_deref()
+            .is_some_and(|a| !a.trim().is_empty());
         match self.source {
-            HeadTrackingSource::Osc => self.in_use(),
-            _ => self.helper_fed,
+            HeadTrackingSource::Osc => osc,
+            _ => self.helper_fed || osc,
         }
     }
 
@@ -643,7 +808,7 @@ impl HeadTracking {
     /// instant of recenter (`raw == reference`) this is the identity.
     fn world_to_head(&self, raw: HeadPose) -> HeadPose {
         // The relative rotation since the recenter, in the sensor's frame…
-        let SensorFrame { reference, axes } = self.frames[self.source.index()];
+        let SensorFrame { reference, axes } = self.frame();
         let rel = if self.invert {
             reference.conjugate().mul(raw)
         } else {
@@ -661,8 +826,8 @@ impl HeadTracking {
     /// captured poses do not describe a turn / a nod.
     pub fn calibrate(&mut self, step: CalibrationStep) -> Result<bool, String> {
         if step == CalibrationStep::Reset {
-            self.captured = self.source;
-            self.frame_mut().axes = HeadPose::identity();
+            self.capture(|frame| frame.axes = HeadPose::identity())
+                .ok_or(NO_SENSOR)?;
             self.calibration = Calibration::default();
             return Ok(false);
         }
@@ -671,8 +836,8 @@ impl HeadTracking {
             CalibrationStep::Reset => unreachable!("handled above"),
             CalibrationStep::Front => {
                 // Looking ahead is also the recenter.
-                self.captured = self.source;
-                self.frame_mut().reference = raw;
+                self.capture(|frame| frame.reference = raw)
+                    .ok_or(NO_SENSOR)?;
                 self.calibration = Calibration {
                     front: Some(raw),
                     left: None,
@@ -724,8 +889,8 @@ impl HeadTracking {
                     up[2] * right[0] - up[0] * right[2],
                     up[0] * right[1] - up[1] * right[0],
                 ];
-                self.captured = self.source;
-                self.frame_mut().axes = HeadPose::from_rows(right, front_axis, up);
+                self.capture(|frame| frame.axes = HeadPose::from_rows(right, front_axis, up))
+                    .ok_or(NO_SENSOR)?;
                 self.calibration = Calibration::default();
                 Ok(true)
             }
@@ -757,9 +922,8 @@ impl HeadTracking {
             // First packet: behave as one reference interval.
             None => 1.0 / SMOOTHING_REFERENCE_HZ,
         };
-        let pose = current.nlerp(target, Self::step(self.smoothing, dt));
-        self.last_pose = Some(pose);
-        pose
+        self.pose_from_stream = true;
+        current.nlerp(target, Self::step(self.smoothing, dt))
     }
 
     /// Fraction of the way to the target to move after `dt` seconds:
@@ -779,9 +943,8 @@ impl HeadTracking {
     /// `Err` with the reason, and nothing changed, when the stream in use has
     /// sent none yet.
     pub fn recenter(&mut self) -> Result<(), &'static str> {
-        self.frame_mut().reference = self.last_raw.ok_or(NO_SAMPLE)?;
-        self.captured = self.source;
-        Ok(())
+        let raw = self.last_raw.ok_or(NO_SAMPLE)?;
+        self.capture(|frame| frame.reference = raw).ok_or(NO_SENSOR)
     }
 }
 
@@ -846,6 +1009,7 @@ mod tests {
     fn recenter_makes_current_orientation_forward() {
         let mut ht = HeadTracking {
             smoothing: 0.0,
+            address: Some("/rot".into()),
             ..Default::default()
         };
         // Look 40° right, recenter: the rendered pose must become identity.
@@ -860,6 +1024,7 @@ mod tests {
     fn smoothing_moves_only_partway() {
         let mut ht = HeadTracking {
             smoothing: 0.5,
+            address: Some("/rot".into()),
             ..Default::default()
         };
         let raw = HeadPose::from_euler_deg(90.0, 0.0, 0.0);
@@ -883,6 +1048,7 @@ mod tests {
         let raw_for = |head: HeadPose| head.mul(mount.conjugate()).normalized();
         let mut ht = HeadTracking {
             smoothing: 0.0,
+            address: Some("/rot".into()),
             ..Default::default()
         };
         let feed = |ht: &mut HeadTracking, head: HeadPose| {
@@ -907,6 +1073,7 @@ mod tests {
         // mount's axis: not a pure yaw of the rendered pose.
         let mut plain = HeadTracking {
             smoothing: 0.0,
+            address: Some("/rot".into()),
             ..Default::default()
         };
         feed(&mut plain, HeadPose::identity());
@@ -925,7 +1092,10 @@ mod tests {
     /// reason and leave the axes alone.
     #[test]
     fn calibration_refuses_bad_steps() {
-        let mut ht = HeadTracking::default();
+        let mut ht = HeadTracking {
+            address: Some("/rot".into()),
+            ..Default::default()
+        };
         // Before any sample: nothing to capture.
         assert!(ht.calibrate(CalibrationStep::Front).is_err());
         assert!(ht.recenter().is_err());
@@ -953,6 +1123,7 @@ mod tests {
         let run = |hz: u32| -> HeadPose {
             let mut ht = HeadTracking {
                 smoothing: 0.8,
+                address: Some("/rot".into()),
                 ..Default::default()
             };
             let t0 = Instant::now();
@@ -1064,7 +1235,10 @@ mod tests {
             }
         }
         // What was parsed is what a capture needs.
-        let mut ht = HeadTracking::default();
+        let mut ht = HeadTracking {
+            address: Some("/rot".into()),
+            ..Default::default()
+        };
         let raw = Quat.parse(&[0.0, 0.0, 0.0, 1.0]).unwrap();
         ht.ingest(raw, HeadPose::identity(), std::time::Instant::now());
         assert!(ht.recenter().is_ok());
@@ -1080,16 +1254,17 @@ mod tests {
         let axes = HeadPose::from_euler_deg(0.0, 0.0, 90.0);
         let mut ht = HeadTracking {
             smoothing: 0.0,
+            address: Some("/rot".into()),
             ..Default::default()
         };
         ht.ingest(turned, HeadPose::identity(), now());
         ht.recenter().unwrap();
-        ht.frame_mut().axes = axes;
+        ht.capture(|frame| frame.axes = axes).unwrap();
         let osc = SensorFrame {
             reference: turned,
             axes,
         };
-        assert_eq!(ht.frames[HeadTrackingSource::Osc.index()], osc);
+        assert_eq!(ht.frame_of(HeadTrackingSource::Osc), osc);
 
         // Another sensor starts neutral: its poses are not read through the
         // first one's frame.
@@ -1117,11 +1292,8 @@ mod tests {
         ht.ingest(other, HeadPose::identity(), now());
         ht.recenter().unwrap();
         assert_eq!(ht.reference(), other);
-        assert_eq!(ht.frames[HeadTrackingSource::Osc.index()], osc);
-        assert_eq!(
-            ht.frames[HeadTrackingSource::Nx.index()],
-            SensorFrame::default()
-        );
+        assert_eq!(ht.frame_of(HeadTrackingSource::Osc), osc);
+        assert_eq!(ht.frame_of(HeadTrackingSource::Nx), SensorFrame::default());
         ht.source = HeadTrackingSource::Osc;
         ht.forget_samples();
         ht.calibrate(CalibrationStep::Reset).unwrap();
@@ -1134,6 +1306,102 @@ mod tests {
             assert_eq!(source.index(), i);
             assert_eq!(HeadTrackingSource::ALL[i], source.as_str());
         }
+    }
+
+    /// A frame belongs to a sensor, not to a source: two OSC addresses or
+    /// two Sony ports are two sensors. However the selection travels
+    /// between them (tracking turned off in between, a batch of writes that
+    /// comes back where it started), each sensor reads its own frame and
+    /// never another's, and a capture is filed under the sensor that
+    /// supplied it.
+    #[test]
+    fn a_frame_follows_its_sensor_through_every_selection() {
+        use HeadTrackingSource::{Nx, Osc, Sony};
+        let now = std::time::Instant::now;
+        let turned = HeadPose::from_euler_deg(90.0, 0.0, 0.0);
+        let mut ht = HeadTracking {
+            smoothing: 0.0,
+            address: Some("/a".into()),
+            ..Default::default()
+        };
+        ht.ingest(turned, HeadPose::identity(), now());
+        ht.recenter().unwrap();
+        let a = ht.sensor().unwrap();
+        assert_eq!(ht.captured.as_ref(), Some(&a));
+
+        // Off, then another address: a sensor never captured from.
+        ht.address = None;
+        assert_eq!(ht.sensor(), None);
+        assert_eq!(ht.frame(), SensorFrame::default());
+        ht.address = Some("/b".into());
+        assert_eq!(ht.reference(), HeadPose::identity());
+        approx(
+            ht.ingest(HeadPose::identity(), HeadPose::identity(), now()),
+            HeadPose::identity(),
+        );
+        // /a → /b → /a: nothing of /a's is lost on the way.
+        ht.address = Some(" /a ".into());
+        assert_eq!(ht.reference(), turned, "the same address, spaces aside");
+
+        // The same for the ports of the Sony source.
+        ht.source = Sony;
+        ht.forget_samples();
+        ht.ingest(turned, HeadPose::identity(), now());
+        ht.calibrate(CalibrationStep::Front).unwrap();
+        let sony_4243 = ht.frame();
+        assert_eq!(sony_4243.reference, turned);
+        ht.sony_port = 5000;
+        assert_eq!(ht.frame(), SensorFrame::default());
+        ht.calibrate(CalibrationStep::Reset).unwrap();
+        assert_eq!(
+            ht.captured,
+            SensorId::of(Sony, None, 5000),
+            "a reset is the capture of the port in use"
+        );
+        ht.sony_port = DEFAULT_SONY_PORT;
+        assert_eq!(ht.frame(), sony_4243, "the reset left the other port alone");
+
+        // The one Nx sensor, and the OSC one untouched by all of it.
+        ht.source = Nx;
+        assert_eq!(ht.frame(), SensorFrame::default());
+        assert_eq!(ht.frame_of(Osc).reference, turned);
+
+        // No sensor, no capture: nothing is filed under none.
+        let mut off = HeadTracking {
+            last_raw: Some(turned),
+            ..HeadTracking::default()
+        };
+        assert!(off.recenter().is_err());
+        assert!(off.calibrate(CalibrationStep::Front).is_err());
+        assert!(off.calibrate(CalibrationStep::Reset).is_err());
+        assert_eq!(off.captured, None);
+        assert_eq!(off.frames.iter().count(), 0);
+    }
+
+    /// The frames kept stay bounded, the sensor in use's last.
+    #[test]
+    fn the_frames_kept_are_bounded() {
+        let mut frames = KnownFrames::default();
+        let frame = SensorFrame {
+            reference: HeadPose::from_euler_deg(10.0, 0.0, 0.0),
+            axes: HeadPose::identity(),
+        };
+        for port in 0..(KnownFrames::MAX as u16 + 4) {
+            frames.set(
+                SensorId::of(HeadTrackingSource::Sony, None, port).unwrap(),
+                frame,
+            );
+        }
+        assert_eq!(frames.iter().count(), KnownFrames::MAX);
+        let last = SensorId::of(HeadTrackingSource::Sony, None, KnownFrames::MAX as u16 + 3);
+        assert_eq!(frames.get(&last.unwrap()), Some(frame));
+        assert_eq!(
+            frames.get(&SensorId::of(HeadTrackingSource::Sony, None, 0).unwrap()),
+            None
+        );
+        // A copy shares the list.
+        let copy = frames.clone();
+        assert!(Arc::ptr_eq(&copy.0, &frames.0));
     }
 
     /// A status is about one selection of a helper: the same source and

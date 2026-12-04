@@ -4051,9 +4051,11 @@ fn the_speaker_path_is_silent_while_a_brir_sets_bands_are_installed() {
 
 /// The whole BRIR set (every measured head orientation) is kept resident
 /// when poses are expected, and one orientation otherwise. Selecting a
-/// tracker helper source expects none yet: the set grows when its helper
-/// sends a pose, not for a tracker that may never answer, so the choice of
-/// a source reloads nothing by itself. An explicit setting overrides.
+/// tracker helper source expects none of its own yet and keeps what the
+/// OSC address calls for: the set grows when its helper sends a pose, not
+/// for a tracker that may never answer, so the choice of a source reloads
+/// nothing by itself, with or without an address. An explicit setting
+/// overrides.
 #[test]
 fn a_helper_source_merely_selected_does_not_load_the_whole_brir_set() {
     use crate::binaural::brir::OrientationSelection;
@@ -4089,6 +4091,16 @@ fn a_helper_source_merely_selected_does_not_load_the_whole_brir_set() {
     assert!(!all());
     control.live.write().binaural.tracking.address = Some("/rot".into());
     assert!(all());
+    // With an address configured, a helper source not sending yet keeps
+    // the set the address calls for: no source switch reloads it.
+    for source in [
+        HeadTrackingSource::Nx,
+        HeadTrackingSource::Sony,
+        HeadTrackingSource::Osc,
+    ] {
+        control.live.write().binaural.tracking.source = source;
+        assert!(all(), "{source:?} over an OSC address");
+    }
     // The explicit setting wins either way.
     control.live.write().binaural.brir.head_tracking = Some(false);
     assert!(!all());
