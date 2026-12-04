@@ -363,3 +363,494 @@ fn exits_on_sigterm_while_the_source_is_blocked() {
     assert!(status.success(), "{status:?}");
     assert!(took < BLOCKED_EXIT_BOUND, "took {took:?}");
 }
+
+/// What a supervisor's pipes can do to the helper that the plain ones above
+/// do not: they may be nonblocking (the flag is the open file's, shared with
+/// the child), and standard output may be something that refuses writes.
+#[cfg(target_os = "linux")]
+mod pipes {
+    use super::*;
+    use std::fs::File;
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    /// A pipe, `(read end, write end)`.
+    fn pipe() -> (OwnedFd, OwnedFd) {
+        let mut fds = [0; 2];
+        // SAFETY: `pipe2` fills the two descriptors, owned from here.
+        unsafe {
+            assert_eq!(libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC), 0);
+            (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
+        }
+    }
+
+    fn set_nonblocking(fd: &OwnedFd) {
+        // SAFETY: flags of a descriptor this test owns.
+        unsafe {
+            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+            assert_eq!(
+                libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK),
+                0
+            );
+        }
+    }
+
+    fn sample(yaw_half_turns: f64) -> String {
+        let half = yaw_half_turns * std::f64::consts::FRAC_PI_2;
+        format!(
+            r#"{{"version":2,"quaternion":[{},0,0,{}]}}"#,
+            half.cos(),
+            half.sin()
+        )
+    }
+
+    /// Read lines from `stdout` until the `waiting` status, and return the
+    /// port it names.
+    fn listening_port(stdout: &mut BufReader<File>) -> u16 {
+        loop {
+            let mut line = String::new();
+            assert_ne!(stdout.read_line(&mut line).unwrap(), 0, "stdout ended");
+            if line.contains("\"waiting\"") {
+                let json: serde_json::Value = serde_json::from_str(&line[2..]).unwrap();
+                let message = json["message"].as_str().unwrap().to_owned();
+                return message.rsplit(':').next().unwrap().parse().unwrap();
+            }
+        }
+    }
+
+    fn still_running(child: &mut Child, during: Duration) {
+        let end = Instant::now() + during;
+        while Instant::now() < end {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("the helper exited ({status:?})");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn exit_of(child: &mut Child) -> ExitStatus {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("the helper did not exit in time");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// An empty nonblocking stdin whose writer is alive is not an end: the
+    /// helper keeps running, and still exits when the writer goes.
+    #[test]
+    fn an_idle_nonblocking_stdin_is_watched_until_it_closes() {
+        let (stdin, keep) = pipe();
+        set_nonblocking(&stdin);
+        let mut child = Command::new(BIN)
+            .args(["run", "--output", "stdio", "--source", "sony"])
+            .args(["--sony-port", "0"])
+            .stdin(Stdio::from(stdin))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn helper");
+        let mut stdout = BufReader::new(File::from(OwnedFd::from(child.stdout.take().unwrap())));
+        listening_port(&mut stdout);
+        still_running(&mut child, Duration::from_millis(600));
+        // Bytes sent are ignored, not taken for an end either.
+        File::from(keep.try_clone().unwrap())
+            .write_all(b"ignored\n")
+            .unwrap();
+        still_running(&mut child, Duration::from_millis(300));
+        drop(keep);
+        let status = exit_of(&mut child);
+        assert!(status.success(), "{status:?}");
+    }
+
+    /// A reader that pauses on a nonblocking stdout fills the pipe: the
+    /// helper waits, keeps the newest lines, and goes on whole lines later
+    /// (a write the pipe took part of is finished, not started over).
+    #[test]
+    fn a_paused_reader_of_a_nonblocking_stdout_is_waited_for() {
+        let (read, write) = pipe();
+        set_nonblocking(&write);
+        // SAFETY: shrinks the pipe this test owns (to one page), so that a
+        // few hundred lines fill it.
+        unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+        let mut child = Command::new(BIN)
+            .args(["run", "--output", "stdio", "--source", "sony"])
+            .args(["--sony-port", "0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(write))
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn helper");
+        let _stdin = child.stdin.take();
+        let mut stdout = BufReader::new(File::from(read));
+        let port = listening_port(&mut stdout);
+        let feed = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = (Ipv4Addr::LOCALHOST, port);
+
+        // The reader pauses: far more lines than the pipe holds.
+        for n in 0..3000 {
+            feed.send_to(sample(f64::from(n % 7) / 10.0).as_bytes(), target)
+                .unwrap();
+            if n % 100 == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        still_running(&mut child, Duration::from_millis(400));
+
+        // It reads again: whole lines only, and the stream goes on, up to a
+        // pose sent after the pause.
+        let marker = "P 0 0 1 0";
+        let (tx, lines) = channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        let mut seen = 0;
+        loop {
+            feed.send_to(br#"{"version":2,"quaternion":[0,0,0,1]}"#, target)
+                .unwrap();
+            let Ok(line) = lines.recv_timeout(Duration::from_millis(50)) else {
+                assert!(Instant::now() < deadline, "no pose after the pause");
+                continue;
+            };
+            seen += 1;
+            match line.split_at(2) {
+                ("P ", rest) => {
+                    let values: Vec<f32> = rest
+                        .split(' ')
+                        .map(|v| v.parse().unwrap_or_else(|_| panic!("torn line {line:?}")))
+                        .collect();
+                    assert_eq!(values.len(), 4, "torn line {line:?}");
+                }
+                ("S ", json) => {
+                    serde_json::from_str::<serde_json::Value>(json)
+                        .unwrap_or_else(|_| panic!("torn line {line:?}"));
+                }
+                _ => panic!("torn line {line:?}"),
+            }
+            if line == marker {
+                break;
+            }
+        }
+        assert!(seen > 10, "only {seen} lines survived the pause");
+        still_running(&mut child, Duration::from_millis(100));
+    }
+
+    /// A stdout that refuses every write is no reader that left: the
+    /// helper fails, it does not report an orderly end.
+    #[test]
+    fn a_stdout_that_cannot_be_written_is_a_failure() {
+        let full = File::options().write(true).open("/dev/full").unwrap();
+        let mut child = Command::new(BIN)
+            .args(["run", "--output", "stdio", "--source", "sony"])
+            .args(["--sony-port", "0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(full))
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn helper");
+        let _stdin = child.stdin.take();
+        let status = exit_of(&mut child);
+        assert!(!status.success(), "{status:?}");
+        let mut log = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut log)
+            .unwrap();
+        assert!(log.contains("cannot write to stdout"), "{log}");
+
+        // Also when a shutdown was already asked for (stdin at its end
+        // from the start): the failure of the last writes still decides.
+        for _ in 0..20 {
+            let full = File::options().write(true).open("/dev/full").unwrap();
+            let mut child = Command::new(BIN)
+                .args(["run", "--output", "stdio", "--source", "sony"])
+                .args(["--sony-port", "0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(full))
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn helper");
+            let status = exit_of(&mut child);
+            assert!(!status.success(), "{status:?}");
+        }
+    }
+
+    /// Ends the process when the test does, however it ends.
+    struct Killed(Child);
+
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// `--output osc` with the helper's log on a pipe: the port it listens
+    /// on, read from the log.
+    fn osc_helper(stdin: Stdio, target: &str, max_hz: &str) -> (Killed, u16) {
+        let child = Command::new(BIN)
+            .args(["run", "--output", "osc", "--source", "sony"])
+            .args(["--sony-port", "0", "--osc-address", "/pose"])
+            .args(["--osc-target", target, "--max-hz", max_hz])
+            .stdin(stdin)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn helper");
+        let mut child = Killed(child);
+        let mut log = BufReader::new(child.0.stderr.take().unwrap());
+        let port = loop {
+            let mut line = String::new();
+            assert_ne!(log.read_line(&mut line).unwrap(), 0, "the log ended");
+            if let Some(port) = listening_in(&line) {
+                break port;
+            }
+        };
+        // Keep draining the log, so the helper never waits on it.
+        std::thread::spawn(move || std::io::copy(&mut log, &mut std::io::sink()));
+        (child, port)
+    }
+
+    /// The port in the helper's "listening ... on 127.0.0.1:PORT" log line.
+    fn listening_in(line: &str) -> Option<u16> {
+        let rest = line.split("JSON on 127.0.0.1:").nth(1)?;
+        rest.trim_end_matches(|c: char| !c.is_ascii_digit())
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    }
+
+    /// The next OSC quaternion `(x, y, z, w)` the receiver gets.
+    fn next_pose(receiver: &UdpSocket) -> Option<[f32; 4]> {
+        let mut buf = [0_u8; 256];
+        let (len, _) = receiver.recv_from(&mut buf).ok()?;
+        // `/pose\0\0\0,ffff\0\0\0` then four big-endian floats.
+        let floats = &buf[len - 16..len];
+        let mut pose = [0.0; 4];
+        for (value, bytes) in pose.iter_mut().zip(floats.chunks(4)) {
+            *value = f32::from_be_bytes(bytes.try_into().unwrap());
+        }
+        Some(pose)
+    }
+
+    fn receiver() -> (UdpSocket, String) {
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let target = receiver.local_addr().unwrap().to_string();
+        (receiver, target)
+    }
+
+    /// Send `json` until a pose comes back, and return the last one of the
+    /// burst.
+    fn pose_for(feed: &UdpSocket, port: u16, receiver: &UdpSocket, json: &str) -> [f32; 4] {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            feed.send_to(json.as_bytes(), (Ipv4Addr::LOCALHOST, port))
+                .unwrap();
+            if let Some(mut pose) = next_pose(receiver) {
+                while let Some(later) = next_pose(receiver) {
+                    pose = later;
+                }
+                return pose;
+            }
+            assert!(Instant::now() < deadline, "no OSC pose in time");
+        }
+    }
+
+    /// Only the newline counts on the recenter input: megabytes without
+    /// one, and bytes that are no text, neither grow the helper's memory
+    /// line nor end the reader, and Enter still recenters after them.
+    #[test]
+    fn enter_recenters_after_any_bytes_on_stdin() {
+        let (receiver, target) = receiver();
+        let (mut child, port) = osc_helper(Stdio::piped(), &target, "1000");
+        let mut stdin = child.0.stdin.take().unwrap();
+        let feed = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let turned = sample(1.0); // 90 degrees of yaw
+        let before = pose_for(&feed, port, &receiver, &turned);
+        assert!(before[2].abs() > 0.7, "{before:?}");
+
+        // No newline: nothing recenters, whatever the bytes and their length.
+        stdin.write_all(&vec![b'x'; 2 << 20]).unwrap();
+        stdin.write_all(b"\xff\xfe\xc3").unwrap();
+        stdin.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let same = pose_for(&feed, port, &receiver, &turned);
+        assert!(same[2].abs() > 0.7, "recentered without Enter: {same:?}");
+
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let pose = pose_for(&feed, port, &receiver, &turned);
+            if pose[2].abs() < 1e-3 && pose[3].abs() > 0.999 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Enter did not recenter: {pose:?}"
+            );
+        }
+    }
+
+    /// The receive loop wakes for a pose the rate cap holds back: the last
+    /// sample of a burst reaches the receiver when its interval is over,
+    /// with no other sample to bring it.
+    #[test]
+    fn the_last_pose_of_a_burst_is_sent_without_another_sample() {
+        let (receiver, target) = receiver();
+        let (mut child, port) = osc_helper(Stdio::piped(), &target, "2");
+        let _stdin = child.0.stdin.take();
+        let feed = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let to = (Ipv4Addr::LOCALHOST, port);
+        feed.send_to(sample(0.0).as_bytes(), to).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        let first = loop {
+            if let Some(pose) = next_pose(&receiver) {
+                break pose;
+            }
+            assert!(Instant::now() < deadline, "no first pose");
+        };
+        assert!(first[2].abs() < 1e-3, "{first:?}");
+        // Inside the half-second interval, then silence.
+        feed.send_to(sample(1.0).as_bytes(), to).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        let held = loop {
+            if let Some(pose) = next_pose(&receiver) {
+                break pose;
+            }
+            assert!(Instant::now() < deadline, "the held pose never came");
+        };
+        assert!(held[2].abs() > 0.7, "{held:?}");
+        // Once.
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(next_pose(&receiver), None);
+    }
+
+    /// Started with `&` from a job-controlling shell, the helper is in the
+    /// background of the terminal its stdin is: it must keep tracking, not
+    /// be stopped by its own read of that terminal.
+    #[test]
+    fn a_background_job_of_a_shell_keeps_tracking() {
+        use std::os::unix::process::CommandExt as _;
+        let (mut master, slave) = {
+            let (mut master, mut slave) = (0, 0);
+            // SAFETY: `openpty` fills the two descriptors, owned from here.
+            unsafe {
+                let opened = libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+                assert_eq!(opened, 0);
+                (
+                    File::from(OwnedFd::from_raw_fd(master)),
+                    OwnedFd::from_raw_fd(slave),
+                )
+            }
+        };
+        let (receiver, target) = receiver();
+        let script = format!(
+            "set -m; '{BIN}' run --output osc --source sony --sony-port 0 \
+             --osc-address /pose --osc-target {target} --max-hz 1000 & \
+             echo \"helper pid $!\"; wait"
+        );
+        let terminal = || Stdio::from(slave.try_clone().unwrap());
+        let mut shell = Command::new("sh");
+        shell
+            .args(["-c", &script])
+            .stdin(terminal())
+            .stdout(terminal())
+            .stderr(terminal());
+        // SAFETY: async-signal-safe calls only, between fork and exec: a
+        // session of its own, whose controlling terminal is the pty.
+        unsafe {
+            shell.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let shell = shell.spawn().expect("spawn sh");
+        drop(slave);
+
+        // What the terminal shows: the helper's pid, then its log.
+        let (tx, shown) = channel();
+        std::thread::spawn(move || {
+            let mut buf = [0_u8; 1024];
+            let mut text = String::new();
+            while let Ok(read) = master.read(&mut buf) {
+                if read == 0 {
+                    break;
+                }
+                text.push_str(&String::from_utf8_lossy(&buf[..read]));
+                while let Some(end) = text.find('\n') {
+                    let line: String = text.drain(..=end).collect();
+                    if tx.send(line).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        // The shell is ended with the test; the helper, a job of its own
+        // process group, by its pid.
+        let mut shell = Killed(shell);
+        struct Kill(Option<i32>);
+        impl Drop for Kill {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0 {
+                    // SAFETY: ends the helper this test started.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
+        }
+        let mut helper = Kill(None);
+        let deadline = Instant::now() + TIMEOUT;
+        let port = loop {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let line = shown
+                .recv_timeout(wait)
+                .expect("the helper never said where it listens");
+            if let Some(pid) = line.trim().strip_prefix("helper pid ") {
+                helper.0 = pid.parse().ok();
+            }
+            if let Some(port) = listening_in(&line) {
+                break port;
+            }
+        };
+        let pid = helper.0.expect("the shell printed the helper's pid");
+
+        let feed = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let pose = pose_for(&feed, port, &receiver, &sample(1.0));
+        assert!(pose[2].abs() > 0.7, "{pose:?}");
+        // Still tracking a while later, and not stopped.
+        std::thread::sleep(Duration::from_millis(700));
+        pose_for(&feed, port, &receiver, &sample(0.0));
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let state = stat.rsplit(')').next().unwrap().trim_start();
+        assert!(!state.starts_with('T'), "the helper is stopped: {stat}");
+
+        drop(helper);
+        let _ = shell.0.kill();
+    }
+}

@@ -5,7 +5,6 @@
 //! - `P <x> <y> <z> <w>`: unit quaternion in the tracker's own sensor frame.
 //! - `S <json>`: status object, emitted on every change (never per sample).
 
-use std::io::Write as _;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +14,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use tracing::{info, warn};
 
-use crate::lines::Lines;
+use crate::lines::{Kind, Lines};
 use crate::pose::{Orientation, nlerp};
 use crate::shutdown::Shutdown;
 
@@ -82,7 +81,7 @@ pub struct OscSettings {
     pub target: String,
     pub address: String,
     pub max_hz: f64,
-    pub smoothing: f32,
+    pub smoothing: f64,
     pub recenter_on_start: bool,
 }
 
@@ -102,10 +101,15 @@ struct OscSink {
     target: SocketAddr,
     address: String,
     min_interval: Duration,
-    smoothing: f32,
+    smoothing: f64,
     recenter: Arc<AtomicBool>,
     yaw_offset: f32,
-    smoothed: Option<[f32; 4]>,
+    /// The filter's state, kept at a precision the steps of a factor close
+    /// to 1 do not round away (the wire's `f32` would freeze it).
+    smoothed: Option<[f64; 4]>,
+    /// The latest orientation the rate cap held back: sent when the
+    /// interval is over, also if no other sample comes.
+    pending: Option<Orientation>,
     last_send: Option<Instant>,
 }
 
@@ -133,6 +137,12 @@ impl Output {
             .with_context(|| format!("resolving OSC target {}", settings.target))?;
         let target = preferred_target(resolved)
             .with_context(|| format!("no socket address resolved for {}", settings.target))?;
+        // Port 0 is "any port" to a bind; nothing can be sent to it.
+        ensure!(
+            target.port() != 0,
+            "the OSC target {} has no port to send to (port 0)",
+            settings.target
+        );
         let bind: SocketAddr = if target.is_ipv4() {
             ([0, 0, 0, 0], 0).into()
         } else {
@@ -153,6 +163,7 @@ impl Output {
                 recenter,
                 yaw_offset: 0.0,
                 smoothed: None,
+                pending: None,
                 last_send: None,
             })),
             status: Status::default(),
@@ -175,10 +186,22 @@ impl Output {
         }
         let status = self.status.clone();
         match &mut self.sink {
-            Sink::Stdio(lines) => lines.push((status_line(&status) + "\n").into(), false),
+            Sink::Stdio(lines) => {
+                // Every state but `receiving` ends a stream of poses: the
+                // reader must see one between two streams (`lines::Kind`).
+                let kind = if status.state == State::Receiving {
+                    Kind::State
+                } else {
+                    Kind::Boundary
+                };
+                lines.push((status_line(&status) + "\n").into(), kind);
+            }
             Sink::Osc(osc) => {
                 if status.state != State::Receiving {
+                    // The stream is over: its filter and the pose it still
+                    // owed are not the next one's.
                     osc.smoothed = None;
+                    osc.pending = None;
                 }
                 log_status(&status);
             }
@@ -196,9 +219,35 @@ impl Output {
 
     /// One valid sample, `(x, y, z, w)` in the sensor frame.
     pub fn pose(&mut self, xyzw: [f32; 4]) {
+        self.pose_at(xyzw, Instant::now());
+    }
+
+    fn pose_at(&mut self, xyzw: [f32; 4], now: Instant) {
         match &mut self.sink {
-            Sink::Stdio(lines) => lines.push((pose_line(xyzw) + "\n").into(), true),
-            Sink::Osc(osc) => osc.send(Orientation::from_xyzw(xyzw)),
+            Sink::Stdio(lines) => lines.push((pose_line(xyzw) + "\n").into(), Kind::Sample),
+            Sink::Osc(osc) => osc.send(Orientation::from_xyzw(xyzw), now),
+        }
+    }
+
+    /// The clock moved: send the pose the OSC rate cap held back, if its
+    /// interval is over. The source calls it between samples.
+    pub fn tick(&mut self, now: Instant) {
+        if let Sink::Osc(osc) = &mut self.sink {
+            osc.flush(now);
+        }
+    }
+
+    /// How long from `now` until a held-back pose may be sent: how soon the
+    /// source should call [`tick`](Self::tick) again. `None` when nothing
+    /// waits.
+    pub fn pending_due(&self, now: Instant) -> Option<Duration> {
+        match &self.sink {
+            Sink::Stdio(_) => None,
+            Sink::Osc(osc) => osc.pending.map(|_| {
+                osc.last_send.map_or(Duration::ZERO, |sent| {
+                    osc.min_interval.saturating_sub(now.duration_since(sent))
+                })
+            }),
         }
     }
 }
@@ -234,16 +283,22 @@ const STDOUT_LINES: usize = 32;
 const STDOUT_DRAIN: Duration = Duration::from_millis(250);
 
 fn stdout_lines(shutdown: Shutdown) -> Result<Lines> {
-    let write = |line: &[u8]| {
-        let mut out = std::io::stdout().lock();
-        out.write_all(line)?;
-        out.flush()
-    };
+    // A reader that pauses (a full pipe, nonblocking or not) is waited for
+    // on this thread, the queue dropping the oldest poses meanwhile; only a
+    // stream that will take nothing more ends the writing.
+    let write = |line: &[u8]| crate::pipe::write_all(crate::pipe::Stream::Stdout, line);
     Lines::spawn("stdout", STDOUT_LINES, write, move |e| {
-        // The reader is gone (engine exited): nothing left to serve.
-        if !shutdown.requested() {
-            warn!("stdout closed ({e}) — shutting down");
-            shutdown.request();
+        if crate::pipe::reader_is_gone(&e) {
+            // The reader is gone (engine exited): nothing left to serve.
+            if !shutdown.requested() {
+                warn!("stdout closed ({e}) — shutting down");
+                shutdown.request();
+            }
+        } else {
+            // The protocol cannot be written (a full disk, a device that
+            // refuses it): a failure, not an orderly end.
+            tracing::error!("cannot write to stdout: {e}");
+            shutdown.fail();
         }
     })
     .context("starting the output thread")
@@ -273,8 +328,9 @@ fn log_status(s: &Status) {
 }
 
 impl OscSink {
-    /// Recenter, smooth, rate-limit and send one orientation.
-    fn send(&mut self, raw: Orientation) {
+    /// Recenter and smooth one orientation, and send it, now or when the
+    /// rate cap allows.
+    fn send(&mut self, raw: Orientation, now: Instant) {
         if self.recenter.swap(false, Ordering::Relaxed) {
             self.yaw_offset = raw.yaw_deg;
             self.smoothed = None;
@@ -282,30 +338,43 @@ impl OscSink {
         }
         let centered = raw.with_yaw_offset(self.yaw_offset);
         let out = if self.smoothing > 0.0 {
+            let target = centered.quat.map(f64::from);
             let next = match self.smoothed {
-                Some(prev) => nlerp(prev, centered.quat, 1.0 - self.smoothing),
-                None => centered.quat,
+                Some(prev) => nlerp(prev, target, 1.0 - self.smoothing),
+                None => target,
             };
             self.smoothed = Some(next);
-            Orientation::from_quat(next[0], next[1], next[2], next[3])
+            let [w, x, y, z] = next.map(|v| v as f32);
+            Orientation::from_quat(w, x, y, z)
         } else {
             centered
         };
+        // The latest replaces one still held back: the receiver gets where
+        // the head is, not where it was.
+        self.pending = Some(out);
+        self.flush(now);
+    }
 
-        if self
+    /// Send the pending orientation if the rate cap's interval is over.
+    fn flush(&mut self, now: Instant) {
+        let due = self
             .last_send
-            .is_none_or(|t| t.elapsed() >= self.min_interval)
-        {
-            self.last_send = Some(Instant::now());
-            let message = osc_message(&self.address, out.xyzw());
-            match rosc::encoder::encode(&rosc::OscPacket::Message(message)) {
-                Ok(bytes) => {
-                    if let Err(e) = self.socket.send_to(&bytes, self.target) {
-                        warn!("OSC send failed: {e}");
-                    }
+            .is_none_or(|sent| now.duration_since(sent) >= self.min_interval);
+        if !due {
+            return;
+        }
+        let Some(out) = self.pending.take() else {
+            return;
+        };
+        self.last_send = Some(now);
+        let message = osc_message(&self.address, out.xyzw());
+        match rosc::encoder::encode(&rosc::OscPacket::Message(message)) {
+            Ok(bytes) => {
+                if let Err(e) = self.socket.send_to(&bytes, self.target) {
+                    warn!("OSC send failed: {e}");
                 }
-                Err(e) => warn!("OSC encode failed: {e}"),
             }
+            Err(e) => warn!("OSC encode failed: {e}"),
         }
     }
 }
@@ -319,12 +388,17 @@ pub fn osc_message(address: &str, xyzw: [f32; 4]) -> rosc::OscMessage {
     }
 }
 
+/// The address must name one OSC method: `/`-separated parts of printable
+/// ASCII, without the characters the OSC address patterns reserve
+/// (`rosc`'s validator, the one a receiver built on it dispatches with).
+/// A conforming receiver could not route anything else to the method asked.
 fn validate_osc_address(address: &str) -> Result<()> {
-    ensure!(
-        address.starts_with('/') && !address.chars().any(|c| c.is_whitespace() || c == '\0'),
-        "OSC address must start with / and contain no whitespace or NUL: {address:?}"
-    );
     ensure!(address.len() <= 1024, "OSC address is too long");
+    ensure!(
+        rosc::address::verify_address(address).is_ok(),
+        "{address:?} is not an OSC address: it must start with / and each part \
+         be printable ASCII without space or any of # * , / ? [ ] {{ }}"
+    );
     Ok(())
 }
 
@@ -470,8 +544,165 @@ mod tests {
 
     #[test]
     fn osc_address_is_validated() {
-        assert!(validate_osc_address("/gamerotationvector").is_ok());
-        assert!(validate_osc_address("gamerotationvector").is_err());
-        assert!(validate_osc_address("/a b").is_err());
+        for good in ["/gamerotationvector", "/a/b", "/head-1/pose_2", "/a.b"] {
+            assert!(validate_osc_address(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "gamerotationvector",
+            "",
+            "/",
+            "/a b",
+            "/a/",
+            "//a",
+            "/t\u{ea}te",
+            "/pose#1",
+            "/pose*",
+            "/a?",
+            "/a,b",
+            "/a[0]",
+            "/a{b}",
+            "/a\0",
+            "/a\tb",
+        ] {
+            assert!(validate_osc_address(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_osc_address(&format!("/{}", "a".repeat(1023))).is_ok());
+        assert!(validate_osc_address(&format!("/{}", "a".repeat(1024))).is_err());
+        // Refused at setup, before anything is sent.
+        let mut settings = settings("127.0.0.1:9", 60.0, 0.0);
+        settings.address = "/pose#1".into();
+        assert!(Output::osc(&settings, Default::default()).is_err());
+    }
+
+    fn settings(target: &str, max_hz: f64, smoothing: f64) -> OscSettings {
+        OscSettings {
+            target: target.into(),
+            address: "/pose".into(),
+            max_hz,
+            smoothing,
+            recenter_on_start: false,
+        }
+    }
+
+    fn receiver() -> (UdpSocket, String) {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let target = receiver.local_addr().unwrap().to_string();
+        (receiver, target)
+    }
+
+    /// The next quaternion received, `(x, y, z, w)`; `None` when nothing
+    /// comes.
+    fn received(receiver: &UdpSocket) -> Option<[f32; 4]> {
+        let mut buf = [0_u8; 256];
+        let (len, _) = receiver.recv_from(&mut buf).ok()?;
+        let (_, rosc::OscPacket::Message(m)) = rosc::decoder::decode_udp(&buf[..len]).unwrap()
+        else {
+            panic!("expected a message")
+        };
+        let floats: Vec<f32> = m
+            .args
+            .iter()
+            .map(|a| match a {
+                rosc::OscType::Float(f) => *f,
+                _ => f32::NAN,
+            })
+            .collect();
+        Some(floats.try_into().unwrap())
+    }
+
+    #[test]
+    fn a_target_without_a_port_is_refused() {
+        for target in ["127.0.0.1:0", "[::1]:0", "localhost:0"] {
+            let error = Output::osc(&settings(target, 60.0, 0.0), Default::default())
+                .err()
+                .unwrap_or_else(|| panic!("{target} was accepted"));
+            assert!(format!("{error:#}").contains("port 0"), "{error:#}");
+        }
+        assert!(Output::osc(&settings("127.0.0.1:9", 60.0, 0.0), Default::default()).is_ok());
+    }
+
+    /// The rate cap holds a pose back, it does not lose it: the latest one
+    /// is sent when the interval is over, with no other sample to trigger
+    /// it, a recenter asked meanwhile included. A stream that ended owes
+    /// nothing.
+    #[test]
+    fn the_latest_pose_held_back_is_sent_when_the_interval_is_over() {
+        let (receiver, target) = receiver();
+        let recenter = Arc::new(AtomicBool::new(false));
+        let mut out = Output::osc(&settings(&target, 2.0, 0.0), Arc::clone(&recenter)).unwrap();
+        let ms = Duration::from_millis;
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let turned = [0.0, 0.0, h, h]; // 90 degrees of yaw
+        let front = [0.0, 0.0, 0.0, 1.0];
+        let near =
+            |got: [f32; 4], want: [f32; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5);
+        let t = Instant::now();
+        out.update(|s| s.state = State::Receiving);
+        out.pose_at(turned, t);
+        assert!(near(received(&receiver).unwrap(), turned));
+        assert_eq!(out.pending_due(t), None);
+
+        // Enter, then one more sample inside the interval.
+        recenter.store(true, Ordering::Relaxed);
+        out.pose_at(turned, t + ms(100));
+        assert_eq!(out.pending_due(t + ms(100)), Some(ms(400)));
+        out.tick(t + ms(499));
+        assert_eq!(received(&receiver), None, "sent before its interval");
+        out.tick(t + ms(500));
+        assert!(
+            near(received(&receiver).unwrap(), front),
+            "the recentered pose"
+        );
+        assert_eq!(out.pending_due(t + ms(500)), None);
+        out.tick(t + ms(2000));
+        assert_eq!(received(&receiver), None, "sent twice");
+
+        // The last movement of a burst is the one sent.
+        out.pose_at(front, t + ms(1000));
+        received(&receiver).unwrap();
+        out.pose_at(front, t + ms(1100));
+        out.pose_at(turned, t + ms(1200));
+        out.tick(t + ms(1500));
+        // (Recentered on `turned`: it reads as the front, `front` as a
+        // quarter turn the other way.)
+        let last = received(&receiver).unwrap();
+        assert!(near(last, front), "{last:?}");
+
+        // A stream that ended owes nothing to the next one.
+        out.pose_at(front, t + ms(1600));
+        assert!(out.pending_due(t + ms(1600)).is_some());
+        out.set_state(State::Stale, None);
+        assert_eq!(out.pending_due(t + ms(1600)), None);
+        out.tick(t + ms(5000));
+        assert_eq!(received(&receiver), None);
+    }
+
+    /// A smoothing factor so close to 1 that one step is below the wire's
+    /// precision still turns the head: the steps add up in the filter.
+    #[test]
+    fn steps_too_small_for_the_wire_still_add_up() {
+        let (receiver, target) = receiver();
+        let smoothing = f64::from(0.999_999_94_f32);
+        let mut out = Output::osc(&settings(&target, 1e6, smoothing), Default::default()).unwrap();
+        out.update(|s| s.state = State::Receiving);
+        let start = [0.5, 0.5, 0.5, 0.5];
+        // Ten degrees about the sensor's Z axis from `start`.
+        let turn = Orientation::from_quat(0.5, 0.5, 0.5, 0.5).with_yaw_offset(-10.0);
+        let t = Instant::now();
+        out.pose_at(start, t);
+        assert_eq!(received(&receiver), Some(start));
+        let mut last = start;
+        for n in 1..=20_000_u32 {
+            out.pose_at(turn.xyzw(), t + Duration::from_millis(u64::from(n)));
+            last = received(&receiver).unwrap();
+        }
+        assert_ne!(last, start, "the orientation froze");
+        let moved = |q: [f32; 4]| q.iter().zip(start).map(|(a, b)| (a - b).abs()).sum::<f32>();
+        assert!(moved(last) < moved(turn.xyzw()), "it overshot");
+        // The whole documented range parses, and is used as given.
+        assert_eq!(crate::cli::parse_smoothing("0.99999999"), Ok(0.999_999_99));
     }
 }

@@ -371,7 +371,12 @@ where
     let mut last_link_check = connected_at;
 
     while !shutdown.requested() {
-        match tokio::time::timeout(TICK, stream.next()).await {
+        // Woken for a pose the OSC rate cap holds back, like the Sony loop:
+        // the last one of a burst is sent when its interval is over.
+        let wait = out
+            .pending_due(Instant::now())
+            .map_or(TICK, |due| due.max(Duration::from_millis(1)).min(TICK));
+        match tokio::time::timeout(wait, stream.next()).await {
             Ok(Some(frame)) => match decode::decode(&frame.bytes) {
                 Ok(o) => {
                     if idle_logged.take().is_some() {
@@ -396,6 +401,7 @@ where
             }
             Err(_) => {}
         }
+        out.tick(Instant::now());
         // Lost, even if another client has it up again since: the
         // subscription went with the link.
         if watch.lost() {

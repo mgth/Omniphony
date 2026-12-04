@@ -1,9 +1,11 @@
 # omniphony-tracker
 
-A small helper that reads a head tracker and outputs head orientation. The
-Omniphony engine starts it as a child process and reads its stdout, so the
-Bluetooth stack is never linked into the engine. It also works on its own as
-an OSC sender.
+A small helper that reads a head tracker and outputs head orientation. It is
+made to run as a child process of the Omniphony engine, which reads its
+stdout (the protocol below), so the Bluetooth stack is never linked into the
+engine. That integration is not in this release: the engine does not start
+the helper yet, and no package ships it. What works today is the standalone
+use, as an OSC sender (`--output osc`), built from this directory.
 
 Sources:
 
@@ -36,9 +38,9 @@ omniphony-tracker run --source nx|sony --output stdio|osc [options]
 | `--nx-scan-secs N` | `10` | nx: length of each scan before retrying |
 | `--nx-rate HZ` | `50` | nx: notification rate requested from the tracker (useful 20–100) |
 | `--sony-port PORT` | `4243` | sony: UDP port on 127.0.0.1 (`0` = any free port) |
-| `--osc-target HOST:PORT` | `127.0.0.1:9000` | osc: destination |
-| `--osc-address ADDR` | `/gamerotationvector` | osc: address (same for both sources) |
-| `--max-hz HZ` | `60` | osc: send-rate cap |
+| `--osc-target HOST:PORT` | `127.0.0.1:9000` | osc: destination (a real port: `0` is refused) |
+| `--osc-address ADDR` | `/gamerotationvector` | osc: address (same for both sources): `/`-separated parts of printable ASCII, without space or `# * , ? [ ] { }` |
+| `--max-hz HZ` | `60` | osc: send-rate cap; the latest pose held back is sent when its interval is over |
 | `--smoothing S` | `0` | osc: exponential smoothing in [0, 1) |
 | `--recenter-on-start` | off | osc: take the startup heading as forward |
 
@@ -49,7 +51,10 @@ always go to stderr.
 With `--output osc` the quaternion is sent as four floats `x y z w` on
 `--osc-address` (what `nxosc run --profile omniphony` did); press Enter to
 recenter (forward = current heading). Set the engine's head-tracking OSC
-address to the same value.
+address to the same value. Only the newline counts on stdin, from a terminal
+or a pipe. Started in the background of a shell (`... &`), the helper keeps
+tracking and leaves the terminal alone; Enter works once it is brought to
+the foreground (`fg`).
 
 Nx diagnostics (with the `nx` feature):
 
@@ -107,11 +112,20 @@ stdout.
 Lifetime: the helper exits with code 0 as soon as its stdin reaches EOF (the
 engine keeps the write end of the child's stdin, so the helper dies with the
 engine even if the engine is killed), on SIGINT / SIGTERM / Ctrl-C, or when
-stdout is closed. On exit it releases the BLE link or the UDP socket; if that
-orderly shutdown has not finished within 1 s (e.g. a Bluetooth backend call
-that never returns), the process exits anyway, still with code 0. A fatal
-error (port already bound, no Bluetooth adapter) is reported as an `error`
-status followed by a non-zero exit; retrying is the caller's job.
+the reader of stdout is gone. On exit it releases the BLE link or the UDP
+socket; if that orderly shutdown has not finished within 1 s (e.g. a
+Bluetooth backend call that never returns), the process exits anyway, with
+the same code. A fatal error (port already bound, no Bluetooth adapter) is
+reported as an `error` status followed by a non-zero exit; a stdout that
+cannot be written for another reason than a reader gone (a full disk) also
+ends the helper with a non-zero exit. Retrying is the caller's job.
+
+On Unix the pipes may be nonblocking (not on Windows, where a pipe in
+`PIPE_NOWAIT` mode is not supported): an empty stdin whose writer is alive is not an
+end, and a reader of stdout or stderr that pauses is waited for. While
+stdout is not read the helper keeps the newest lines (32): the oldest poses
+go first, then the statuses a later one replaced, and never the `stale` (or
+other non-`receiving` status) that separates two streams of poses.
 
 ## Sources in detail
 
@@ -133,11 +147,14 @@ batteries; the status message says so.
 
 Datagrams are JSON with schema `version` 2: `quaternion` = `[w, x, y, z]`,
 optional `device` string, unknown fields ignored. A datagram is rejected when
-it is over 8192 bytes, is not valid JSON, has another version, or has a
-quaternion that is not four finite numbers with a non-degenerate norm; the
-quaternion is normalised and reordered to `x, y, z, w`. The socket binds
-`127.0.0.1` only, without `SO_REUSEADDR`, so a port held by another consumer
-is a clear error rather than a silent share.
+it is over 8192 bytes, is not valid UTF-8 or not valid JSON (anywhere, the
+fields that are not read included), has another version, or has a quaternion
+that is not four finite numbers with a non-degenerate norm; the quaternion is
+normalised and reordered to `x, y, z, w`. A `device` that is not a string is
+skipped like an unknown field: it never costs the pose. The socket binds
+`127.0.0.1` only, without `SO_REUSEADDR` (on Windows with
+`SO_EXCLUSIVEADDRUSE`), so a port held by another consumer, on the loopback
+or on every address, is a clear error rather than a silent share.
 
 ## Credits and license
 
