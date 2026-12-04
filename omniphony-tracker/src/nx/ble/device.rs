@@ -36,7 +36,13 @@ pub fn device_address(p: &Peripheral) -> String {
 pub struct ScannedDevice {
     pub address: String,
     pub name: Option<String>,
+    /// The signal strength last heard, if the stack reports one: its absence
+    /// says nothing about a connection (CoreBluetooth records a discovery
+    /// without one).
     pub rssi: Option<i16>,
+    /// A connection to it is confirmed: the system holds it, or the stack
+    /// says it is up.
+    pub connected: bool,
     /// Whether the advertised name looks like an Nx tracker.
     pub is_nx: bool,
 }
@@ -312,11 +318,20 @@ pub async fn scan(duration: Duration) -> Result<Vec<ScannedDevice>, NxError> {
 }
 
 /// One entry per address (the strongest sighting, an Nx if any sighting says
-/// so): Nx trackers first, then strongest signal first.
+/// so, connected if any adapter holds it): Nx trackers first, then strongest
+/// signal first.
 fn merge_scans(mut devices: Vec<ScannedDevice>) -> Vec<ScannedDevice> {
+    let connected: std::collections::HashSet<String> = devices
+        .iter()
+        .filter(|d| d.connected)
+        .map(|d| d.address.clone())
+        .collect();
     devices.sort_by(|a, b| b.is_nx.cmp(&a.is_nx).then(b.rssi.cmp(&a.rssi)));
     let mut seen = std::collections::HashSet::new();
     devices.retain(|d| seen.insert(d.address.clone()));
+    for d in &mut devices {
+        d.connected = connected.contains(&d.address);
+    }
     devices
 }
 
@@ -424,6 +439,8 @@ async fn sightings(adapter: &Adapter, held: &[Peripheral]) -> Result<Vec<Scanned
             address: device_address(p),
             name: properties(p).await.and_then(|props| props.local_name),
             rssi: None,
+            // The system lists these because it holds them connected.
+            connected: true,
             is_nx: true,
         });
     }
@@ -436,14 +453,16 @@ async fn sightings(adapter: &Adapter, held: &[Peripheral]) -> Result<Vec<Scanned
             ),
             None => (false, None, None),
         };
+        let connected = p.is_connected().await.unwrap_or(false);
         let heard = rssi.is_some() || cfg!(any(windows, target_os = "macos"));
-        if !heard && !p.is_connected().await.unwrap_or(false) {
+        if !heard && !connected {
             continue;
         }
         out.push(ScannedDevice {
             address: device_address(&p),
             name,
             rssi,
+            connected,
             is_nx,
         });
     }
@@ -1311,6 +1330,7 @@ mod tests {
             address: address.into(),
             name: None,
             rssi: Some(rssi),
+            connected: false,
             is_nx,
         };
         let merged = merge_scans(vec![
@@ -1320,6 +1340,30 @@ mod tests {
         ]);
         let got: Vec<_> = merged.iter().map(|d| (&*d.address, d.rssi)).collect();
         assert_eq!(got, [("B", Some(-60)), ("A", Some(-40))]);
+    }
+
+    /// A device one adapter holds connected stays connected in the merge,
+    /// whichever sighting gave the strongest signal.
+    #[test]
+    fn a_merged_scan_keeps_a_connection_any_adapter_saw() {
+        let seen = |rssi: Option<i16>, connected| ScannedDevice {
+            address: "A".into(),
+            name: None,
+            rssi,
+            connected,
+            is_nx: true,
+        };
+        for sightings in [
+            vec![seen(Some(-40), false), seen(None, true)],
+            vec![seen(None, true), seen(Some(-40), false)],
+        ] {
+            let merged = merge_scans(sightings);
+            assert_eq!(merged.len(), 1);
+            assert!(merged[0].connected);
+            assert_eq!(merged[0].rssi, Some(-40));
+        }
+        let alone = merge_scans(vec![seen(None, false)]);
+        assert!(!alone[0].connected, "no signal is not a connection");
     }
 
     #[test]

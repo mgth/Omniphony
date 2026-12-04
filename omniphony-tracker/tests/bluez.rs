@@ -572,6 +572,48 @@ fn a_rate_is_measured_over_the_window_asked_for() {
     }
 }
 
+/// Nor does a slow answer about the link stretch the window, or let frames
+/// from after it into the count: the link is asked about beside the count.
+#[test]
+fn a_rate_is_not_stretched_by_a_slow_link_check() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.connected = true;
+        d.streaming = true;
+    });
+    for command in [
+        &["probe", "--rate", "50", "--secs", "1"][..],
+        &["probe", "--cmd", "3200000001", "--secs", "1"],
+        &["probe", "--sweep", "50", "--secs", "1"],
+    ] {
+        // A few frames into the window, every read of the device's state
+        // takes 1.4 s: a window that waited for it would last some 1.6 s and
+        // count what came meanwhile, or divide 50 frames by it.
+        sim.edit("hci0", 1, |d| {
+            d.frames_sent = 0;
+            d.slow_reads_after = Some((10, Duration::from_millis(1400)));
+        });
+        let text = assert_ok(&sim, command);
+        let line = text
+            .lines()
+            .find(|l| l.contains(" Hz"))
+            .unwrap_or_else(|| panic!("no rate in {text}"));
+        let hz: f64 = line
+            .split_once(" Hz")
+            .and_then(|(head, _)| head.rsplit_once("-> ")?.1.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no rate in {text}"));
+        let frames: u64 = line
+            .split_once('(')
+            .and_then(|(_, tail)| tail.split_once(" frames")?.0.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no count in {text}"));
+        assert!((40.0..=56.0).contains(&hz), "{command:?}: {hz} Hz\n{text}");
+        assert!(
+            (40..=56).contains(&frames),
+            "{command:?}: {frames} frames\n{text}"
+        );
+    }
+}
+
 /// While a tracker is looked for, the status names none: not the one that
 /// was followed before, nor its battery.
 #[test]

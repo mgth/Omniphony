@@ -299,20 +299,31 @@ fn print_scan(devices: &[nx::ble::ScannedDevice]) -> std::io::Result<()> {
     }
     writeln!(out, "{:<20} {:>5}  {:<28}", "ADDRESS", "RSSI", "NAME")?;
     for d in devices {
-        // One without a signal strength is listed because it is connected.
-        let rssi = d
-            .rssi
-            .map(|r| r.to_string())
-            .unwrap_or_else(|| "link".into());
         let name = d.name.clone().unwrap_or_else(|| "(unknown)".into());
         let marker = if d.is_nx { "  <-- Nx tracker" } else { "" };
         writeln!(
             out,
             "{:<20} {:>5}  {:<28} {}",
-            d.address, rssi, name, marker
+            d.address,
+            scan_signal(d.rssi, d.connected),
+            name,
+            marker
         )?;
     }
     Ok(())
+}
+
+/// The RSSI column of `scan`: the signal strength when the stack reports
+/// one, `link` for a connection that is confirmed and has none, and `?` for
+/// a device heard without one. A missing signal strength alone says nothing
+/// about a connection.
+#[cfg(feature = "nx")]
+fn scan_signal(rssi: Option<i16>, connected: bool) -> String {
+    match (rssi, connected) {
+        (Some(r), _) => r.to_string(),
+        (None, true) => "link".into(),
+        (None, false) => "?".into(),
+    }
 }
 
 /// Parse a `probe --sweep` spec: a comma list ("50,60,70") or a range
@@ -359,6 +370,16 @@ const MAX_SWEEP: usize = 64;
 #[cfg(all(test, feature = "nx"))]
 mod tests {
     use super::*;
+
+    /// `link` only for a confirmed connection: a device heard without a
+    /// signal strength (CoreBluetooth records such discoveries) is not one.
+    #[test]
+    fn scan_prints_link_only_for_a_confirmed_connection() {
+        assert_eq!(scan_signal(Some(-50), false), "-50");
+        assert_eq!(scan_signal(Some(-50), true), "-50");
+        assert_eq!(scan_signal(None, true), "link");
+        assert_eq!(scan_signal(None, false), "?");
+    }
 
     #[test]
     fn rate_lists_and_ranges() {

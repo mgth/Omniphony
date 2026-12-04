@@ -103,6 +103,9 @@ pub struct Device {
     pub lose_link_after: Option<u64>,
     /// From this many frames sent on, the pose period is this one.
     pub slow_after: Option<(u64, Duration)>,
+    /// From this many frames sent on, reading the device's properties (as
+    /// asking whether it is connected does) takes this long.
+    pub slow_reads_after: Option<(u64, Duration)>,
     pub frames_sent: u64,
     pub streaming: bool,
     notifying: HashSet<String>,
@@ -631,7 +634,14 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
     }
     if rest.len() == 1 {
         if is_get {
-            return get(device_props(&a, device, discovering));
+            let reply = get(device_props(&a, device, discovering));
+            return match device.slow_reads_after {
+                Some((n, slow)) if device.frames_sent >= n => {
+                    state.delayed.push((Instant::now() + slow, reply?));
+                    None
+                }
+                _ => reply,
+            };
         }
         match member.as_str() {
             "Connect" => {

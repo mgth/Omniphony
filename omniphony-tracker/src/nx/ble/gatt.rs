@@ -180,7 +180,8 @@ async fn probe_on(c: &Connection, action: ProbeAction, secs: u64) -> Result<(), 
         };
         // A lost link ends the measurement, and the steps left of a sweep.
         let (counted, _) = count(c, s.as_mut(), window, None).await?;
-        let hz = counted.frames as f64 / start.elapsed().as_secs_f64().max(1e-9);
+        let window = counted.ended.saturating_duration_since(start);
+        let hz = counted.frames as f64 / window.as_secs_f64().max(1e-9);
         match acknowledged {
             Some(written) => written?,
             None => {
@@ -210,12 +211,14 @@ const QUIET: Duration = Duration::from_millis(500);
 const LINK_CHECK: Duration = Duration::from_millis(250);
 
 /// The frames of one measurement.
-#[derive(Default)]
 struct Counted {
     frames: u64,
     /// Size of the last one.
     last_len: usize,
     last_at: Option<Instant>,
+    /// When the measurement ended: before the link was validated, which
+    /// takes what the Bluetooth stack takes and belongs to no window.
+    ended: Instant,
 }
 
 /// Count the frames of `s` until `until` completes, and say what it gave; or,
@@ -225,22 +228,36 @@ struct Counted {
 /// the loss and not the tracker: it is an error ([`NxError::LinkLost`]), and
 /// the link is asked about while the measurement runs, so that a long window
 /// ends with it.
+///
+/// Invariant: the window is `until` and nothing else. The link is asked
+/// about beside the count, never in its way: a slow answer neither holds the
+/// frames back nor pushes the end of the window, and the final check comes
+/// after [`Counted::ended`] is taken.
 async fn count<T>(
     c: &Connection,
     mut s: Pin<&mut impl Stream<Item = Frame>>,
     until: impl Future<Output = T>,
     quiet: Option<Duration>,
 ) -> Result<(Counted, Option<T>), NxError> {
-    let link_up = || c.link_up();
+    use futures::future::FusedFuture as _;
     tokio::pin!(until);
     let silence = tokio::time::sleep(quiet.unwrap_or_default());
     tokio::pin!(silence);
     let mut check = tokio::time::interval(LINK_CHECK);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut counted = Counted::default();
-    loop {
-        // Frames first: what is already queued when a timer is also due (a
-        // link check took a while) was sent before it, and counts.
+    // One check at a time, polled beside the count. The first one starts at
+    // once, as the interval's first tick would have.
+    let checking = c.link_up().fuse();
+    tokio::pin!(checking);
+    let mut counted = Counted {
+        frames: 0,
+        last_len: 0,
+        last_at: None,
+        ended: Instant::now(),
+    };
+    let out = loop {
+        // Frames first: what is already queued when a timer is also due was
+        // sent before it, and counts.
         tokio::select! {
             biased;
             frame = s.next() => match frame {
@@ -254,17 +271,19 @@ async fn count<T>(
                 }
                 None => return Err(NxError::LinkLost),
             },
-            out = &mut until => {
-                link_up().await?;
-                return Ok((counted, Some(out)));
+            out = &mut until => break Some(out),
+            _ = &mut silence, if quiet.is_some() => break None,
+            up = &mut checking, if !checking.is_terminated() => up?,
+            _ = check.tick(), if checking.is_terminated() => {
+                checking.set(c.link_up().fuse());
             }
-            _ = &mut silence, if quiet.is_some() => {
-                link_up().await?;
-                return Ok((counted, None));
-            }
-            _ = check.tick() => link_up().await?,
         }
-    }
+    };
+    counted.ended = Instant::now();
+    // A check still pending started before the end; a new one covers the
+    // whole window (the link's watch remembers any loss since it began).
+    c.link_up().await?;
+    Ok((counted, out))
 }
 
 /// What a stop command did to the stream, from the frames counted in the
@@ -303,7 +322,7 @@ async fn probe_stop(
     );
     let (until_ack, written) = count(c, s.as_mut(), write, None).await?;
     written.expect("no quiet limit")?;
-    let acknowledged = Instant::now();
+    let acknowledged = until_ack.ended;
     let (trailing, never_quiet) = count(c, s.as_mut(), sleep(window + QUIET), Some(QUIET)).await?;
     let quiet = never_quiet.is_none();
     let (during, after) = if quiet {

@@ -75,6 +75,10 @@ not resolved within 10 s. `probe --stop` follows the stream until it falls
 quiet, so a stop obeyed some time after its acknowledgement is reported as a
 stop, with the delay; `kick` reports a rate that rose or fell between its two
 windows, and `no change` only within its margin. A sweep names 1 to 64 rates.
+A rate is the frames counted in the `--secs` window divided by that window:
+checking the link runs beside the count and adds to neither. In `scan`'s RSSI
+column, `link` is a confirmed connection that reports no signal strength, and
+`?` a device heard without one.
 
 ## stdio protocol (`--output stdio`)
 
