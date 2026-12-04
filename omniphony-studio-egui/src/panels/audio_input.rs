@@ -135,7 +135,7 @@ impl StudioSpike {
                             &bridges.single_path,
                             t("input.autoDetect"),
                         ) {
-                            input::set_render_bridge_path(&self.host, path);
+                            self.commit_draft(|host| input::set_render_bridge_path(host, path));
                         }
                     }
                 }
@@ -175,7 +175,7 @@ impl StudioSpike {
                                 &node,
                                 "omniphony",
                             ) {
-                                input::set_live_input_node(&self.host, node);
+                                self.commit_draft(|host| input::set_live_input_node(host, node));
                             }
                             if let Some(description) = text_row(
                                 ui,
@@ -186,7 +186,9 @@ impl StudioSpike {
                                 &description,
                                 "Omniphony Bridge Input",
                             ) {
-                                input::set_live_input_description(&self.host, description);
+                                self.commit_draft(|host| {
+                                    input::set_live_input_description(host, description)
+                                });
                             }
                             // A carrier sink: its switch, then the channels
                             // it gates.
@@ -228,7 +230,7 @@ impl StudioSpike {
                                 &pipe,
                                 t("input.autoDetect"),
                             ) {
-                                input::set_orender_input_pipe(&self.host, path);
+                                self.commit_draft(|host| input::set_orender_input_pipe(host, path));
                             }
                         });
                     }
@@ -344,8 +346,13 @@ impl StudioSpike {
                 }
                 widgets::note(ui, t("input.bridges.applyNote"));
             });
-        if let Some(action) = action {
-            bridges::apply(&self.host, action);
+        match action {
+            // A typed path is of the session it was typed for.
+            Some(action @ Action::Add(_)) => {
+                self.commit_draft(|host| bridges::apply(host, action));
+            }
+            Some(action) => bridges::apply(&self.host, action),
+            None => {}
         }
         if browse {
             self.pick_files(

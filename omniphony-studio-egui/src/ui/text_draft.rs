@@ -21,6 +21,12 @@ impl<C> Default for DraftScope<C> {
 }
 
 impl<C> DraftScope<C> {
+    /// The context the drafts alive were typed in: the one a commit is
+    /// validated against.
+    pub fn context(&self) -> Option<&C> {
+        self.context.as_ref()
+    }
+
     /// Whether the context was left since the last call, taking the current
     /// one (`now`) if so. Asked once a frame, before the fields are drawn.
     pub fn left(&mut self, is_current: impl FnOnce(&C) -> bool, now: impl FnOnce() -> C) -> bool {
@@ -35,11 +41,28 @@ impl<C> DraftScope<C> {
 #[derive(Default)]
 pub struct TextDraft {
     target: Option<Id>,
+    /// Advanced by each [`discard`](Self::discard): part of the widget's
+    /// identity, so the field shown after one is another widget to egui.
+    generation: u64,
+    /// The widget a discard left behind, whose egui state is dropped the
+    /// next time the field is shown.
+    retired: Option<Id>,
     last_frame: Option<u64>,
     text: String,
     original: String,
     active: bool,
+    /// Something was typed since the text was last taken from the source.
+    edited: bool,
     invalid: bool,
+}
+
+/// How a draft is finished.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Finish {
+    /// Enter or leaving the field commits.
+    BlurOrEnter,
+    /// Enter commits; leaving the field abandons the edit.
+    EnterOnly,
 }
 
 /// Forget what the text field `id` could undo or redo: egui keeps that
@@ -53,12 +76,33 @@ pub fn forget_edit_history(ctx: &egui::Context, id: Id) {
 }
 
 impl TextDraft {
-    /// A structural action invalidates the entity this text belonged to:
-    /// its draft, and what Undo would bring back of it.
+    /// A structural action invalidates the entity this text belonged to.
+    /// The field shown next is another widget to egui (its identity carries
+    /// the draft's generation): the focus, the selection, an input-method
+    /// composition in progress and the undo history all stay with the one
+    /// of before, so nothing typed or being composed for the old entity can
+    /// land in the new one.
     pub fn discard(&mut self) {
+        if let Some(id) = self.target.take() {
+            self.retired.get_or_insert(id);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.forget();
+    }
+
+    /// Drop the draft, the widget staying the same one (it was disabled or
+    /// hidden: egui already took its focus).
+    fn forget(&mut self) {
         self.target = None;
         self.active = false;
+        self.edited = false;
         self.invalid = false;
+    }
+
+    /// The identity of the field's widget for `key`, as [`show`](Self::show)
+    /// gives it: to focus it from outside.
+    pub fn widget_id(&self, ui: &Ui, key: impl std::hash::Hash + std::fmt::Debug) -> Id {
+        ui.make_persistent_id((key, self.generation))
     }
 
     /// `key` identifies the edited entity, not its current text. Changing it
@@ -73,10 +117,56 @@ impl TextDraft {
         width: f32,
         allow_empty: bool,
     ) -> Option<String> {
+        self.show_as(
+            ui,
+            key,
+            source,
+            hint,
+            width,
+            allow_empty,
+            Finish::BlurOrEnter,
+            None,
+        )
+    }
+
+    /// A field that only Enter commits: leaving it abandons what was typed,
+    /// and it shows the source again. Empty text is committed as such.
+    pub fn show_enter_only(
+        &mut self,
+        ui: &mut Ui,
+        key: impl std::hash::Hash + std::fmt::Debug,
+        source: &str,
+        width: f32,
+        font: egui::FontId,
+    ) -> Option<String> {
+        self.show_as(
+            ui,
+            key,
+            source,
+            "",
+            width,
+            true,
+            Finish::EnterOnly,
+            Some(font),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_as(
+        &mut self,
+        ui: &mut Ui,
+        key: impl std::hash::Hash + std::fmt::Debug,
+        source: &str,
+        hint: &str,
+        width: f32,
+        allow_empty: bool,
+        finish: Finish,
+        font: Option<egui::FontId>,
+    ) -> Option<String> {
         if !ui.is_enabled() {
             // Disabling a text edit surrenders focus. It is not a user commit
             // (e.g. disconnect or a frozen layout while text was being typed).
-            self.discard();
+            self.forget();
             self.reset(source);
         }
         let frame = ui.ctx().cumulative_frame_nr();
@@ -84,10 +174,15 @@ impl TextDraft {
             .last_frame
             .is_some_and(|last| frame > last.saturating_add(1))
         {
-            self.discard();
+            self.forget();
         }
         self.last_frame = Some(frame);
-        let id = ui.make_persistent_id(key);
+        if let Some(retired) = self.retired.take() {
+            // The widget of before a discard is not shown again: its state
+            // (history, selection, composition) goes with it.
+            ui.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(retired));
+        }
+        let id = self.widget_id(ui, key);
         if self.target != Some(id) {
             // Taken up anew (first shown, after a discard, or in place of
             // another field this draft served): whatever history egui holds
@@ -97,13 +192,23 @@ impl TextDraft {
             self.reset(source);
         } else if !self.active {
             self.reset(source);
+        } else if !self.edited && self.original != source {
+            // Focused and nothing typed: the field still shows the source,
+            // which changed underneath (the values of a profile arrive after
+            // its announcement). What is edited from here, and what Undo
+            // goes back to, is the value shown now, not the one of before.
+            forget_edit_history(ui.ctx(), id);
+            self.reset(source);
+            self.active = true;
         }
-        let response = ui.add(
-            TextEdit::singleline(&mut self.text)
-                .id(id)
-                .desired_width(width)
-                .hint_text(hint),
-        );
+        let mut edit = TextEdit::singleline(&mut self.text)
+            .id(id)
+            .desired_width(width)
+            .hint_text(hint);
+        if let Some(font) = font {
+            edit = edit.font(font);
+        }
+        let response = ui.add(edit);
         if (response.has_focus() || response.lost_focus())
             && ui.input(|i| i.key_pressed(Key::Escape))
         {
@@ -116,7 +221,15 @@ impl TextDraft {
         }
         self.active |= response.has_focus() || response.changed();
         if response.changed() {
+            self.edited = true;
             self.invalid = false;
+        }
+        if finish == Finish::EnterOnly
+            && response.lost_focus()
+            && !ui.input(|i| i.key_pressed(Key::Enter))
+        {
+            self.reset(source);
+            return None;
         }
         let mut committed = None;
         if response.lost_focus() && self.active {
@@ -130,6 +243,7 @@ impl TextDraft {
                     committed = Some(value.to_owned());
                 }
                 self.active = false;
+                self.edited = false;
                 self.invalid = false;
             }
         }
@@ -149,6 +263,7 @@ impl TextDraft {
             self.original.push_str(source);
         }
         self.active = false;
+        self.edited = false;
         self.invalid = false;
     }
 }
@@ -187,7 +302,7 @@ mod tests {
             },
             |ui| {
                 if focus {
-                    let id = ui.make_persistent_id(target);
+                    let id = draft.widget_id(ui, target);
                     ui.memory_mut(|m| m.request_focus(id));
                 }
                 commit = draft.show(ui, target, source, "", 170.0, false);
@@ -237,7 +352,7 @@ mod tests {
                         return;
                     }
                     if frame == 0 {
-                        let id = ui.make_persistent_id("speaker");
+                        let id = draft.widget_id(ui, "speaker");
                         ui.memory_mut(|m| m.request_focus(id));
                     }
                     if draft
@@ -344,7 +459,7 @@ mod tests {
             };
             let mut output = ctx.run_ui(input, |ui| {
                 if focus {
-                    let id = ui.make_persistent_id(1usize);
+                    let id = draft.widget_id(ui, 1usize);
                     ui.memory_mut(|m| m.request_focus(id));
                 }
                 commit = draft.show(ui, 1usize, source, "", 170.0, false);
@@ -408,6 +523,199 @@ mod tests {
         step(&mut fresh, "1234", false, vec![]);
         step(&mut fresh, "1234", false, vec![undo()]);
         assert_eq!(fresh.text, "1234", "Undo brought back another draft's text");
+    }
+
+    /// A discard leaves the old widget behind: what the keyboard or an
+    /// input method still delivers for it (a composition begun under the
+    /// profile of before, then its commit and Enter) reaches no field.
+    #[test]
+    fn a_composition_begun_before_a_discard_never_lands_in_the_field_after_it() {
+        let ctx = egui::Context::default();
+        let mut draft = TextDraft::default();
+        frame(&ctx, &mut draft, 1, "/a/out", true, vec![]);
+        let compose = vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "ni".into(),
+            active_range_chars: None,
+        })];
+        frame(&ctx, &mut draft, 1, "/a/out", false, compose);
+        let before = {
+            let mut id = None;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                id = Some(draft.widget_id(ui, 1usize));
+                draft.show(ui, 1usize, "/a/out", "", 170.0, false);
+            });
+            output.textures_delta.clear();
+            id.unwrap()
+        };
+        assert!(ctx.memory(|m| m.has_focus(before)));
+
+        draft.discard();
+        let late = vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("你".into())),
+            egui::Event::Text("x".into()),
+            key(Key::Enter),
+        ];
+        assert_eq!(frame(&ctx, &mut draft, 1, "/b/out", false, late), None);
+        assert_eq!(draft.text, "/b/out");
+        let mut after = None;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            after = Some(draft.widget_id(ui, 1usize));
+            draft.show(ui, 1usize, "/b/out", "", 170.0, false);
+        });
+        output.textures_delta.clear();
+        let after = after.unwrap();
+        assert_ne!(after, before);
+        assert!(!ctx.memory(|m| m.has_focus(after)));
+        assert!(!ctx.memory(|m| m.has_focus(before)));
+        assert!(TextEdit::load_state(&ctx, before).is_none());
+        assert_eq!(draft.text, "/b/out");
+    }
+
+    /// A focused field nobody typed in still shows its source: a value that
+    /// arrives after the field was taken up (a profile's values follow its
+    /// announcement) replaces the one of before, Enter commits nothing, and
+    /// what is typed from there is undone back to the new value.
+    #[test]
+    fn a_focused_field_nobody_typed_in_follows_its_source() {
+        let ctx = egui::Context::default();
+        let mut draft = TextDraft::default();
+        let mut time = 0.0;
+        let mut step = |draft: &mut TextDraft, source: &str, focus, events| {
+            time += 2.0;
+            let mut commit = None;
+            let input = egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                if focus {
+                    let id = draft.widget_id(ui, 1usize);
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
+                commit = draft.show(ui, 1usize, source, "", 170.0, false);
+            });
+            output.textures_delta.clear();
+            commit
+        };
+        step(&mut draft, "/a/out", true, vec![]);
+        step(&mut draft, "/a/out", false, vec![]);
+        // B's value arrives while the field is focused and untouched.
+        step(&mut draft, "/b/out", false, vec![]);
+        assert_eq!(draft.text, "/b/out");
+        step(
+            &mut draft,
+            "/b/out",
+            false,
+            vec![egui::Event::Text("X".into())],
+        );
+        step(&mut draft, "/b/out", false, vec![]);
+        assert!(draft.text.contains('X'));
+        // Typed in: an echo no longer replaces it.
+        step(&mut draft, "/c/out", false, vec![]);
+        assert!(draft.text.contains('X'));
+        let undo = egui::Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        for _ in 0..3 {
+            step(&mut draft, "/c/out", false, vec![undo.clone()]);
+        }
+        assert_eq!(draft.text, "/b/out", "Undo went back past the value shown");
+
+        // Untouched, Enter commits nothing, whatever the source did.
+        let mut draft = TextDraft::default();
+        step(&mut draft, "44100", true, vec![]);
+        step(&mut draft, "96000", false, vec![]);
+        assert_eq!(
+            step(&mut draft, "96000", false, vec![key(Key::Enter)]),
+            None
+        );
+        assert_eq!(draft.text, "96000");
+    }
+
+    /// The field only Enter commits (the sample rate): leaving it abandons
+    /// the edit, Enter on a value nobody changed commits nothing, and a
+    /// discard is another widget as for the other drafts.
+    #[test]
+    fn an_enter_only_field_commits_an_edit_on_enter_and_nothing_else() {
+        let ctx = egui::Context::default();
+        let mut draft = TextDraft::default();
+        let step = |draft: &mut TextDraft, source: &str, focus: bool, events| {
+            let mut commit = None;
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                if focus {
+                    let id = draft.widget_id(ui, "rate");
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
+                commit = draft.show_enter_only(
+                    ui,
+                    "rate",
+                    source,
+                    90.0,
+                    egui::FontId::proportional(12.0),
+                );
+            });
+            output.textures_delta.clear();
+            commit
+        };
+        // Enter, nothing changed: nothing applied.
+        step(&mut draft, "44100", true, vec![]);
+        assert_eq!(
+            step(&mut draft, "44100", false, vec![key(Key::Enter)]),
+            None
+        );
+        // The profile of after reports another rate before anything is
+        // typed: Enter still applies nothing, and not the rate of before.
+        step(&mut draft, "44100", true, vec![]);
+        step(&mut draft, "96000", false, vec![]);
+        assert_eq!(
+            step(&mut draft, "96000", false, vec![key(Key::Enter)]),
+            None
+        );
+        assert_eq!(draft.text, "96000");
+        // Typed then left: abandoned.
+        step(&mut draft, "96000", true, vec![]);
+        step(
+            &mut draft,
+            "96000",
+            false,
+            vec![egui::Event::Text("1".into())],
+        );
+        assert_eq!(step(&mut draft, "96000", false, vec![key(Key::Tab)]), None);
+        step(&mut draft, "96000", false, vec![]);
+        assert_eq!(draft.text, "96000");
+        // Typed then Enter: applied.
+        step(&mut draft, "96000", true, vec![]);
+        step(
+            &mut draft,
+            "96000",
+            false,
+            vec![egui::Event::Text("1".into())],
+        );
+        let applied = step(&mut draft, "96000", false, vec![key(Key::Enter)]);
+        assert!(applied.is_some_and(|text| text.contains('1')));
+        // Typed, then the context ends: Enter applies nothing.
+        step(&mut draft, "96000", true, vec![]);
+        step(
+            &mut draft,
+            "96000",
+            false,
+            vec![egui::Event::Text("7".into())],
+        );
+        draft.discard();
+        assert_eq!(
+            step(&mut draft, "48000", false, vec![key(Key::Enter)]),
+            None
+        );
+        assert_eq!(draft.text, "48000");
     }
 
     #[test]
