@@ -725,22 +725,42 @@ fn a_link_left_up_is_released_before_another_tracker() {
 /// reached and not held): that was not the connection asked for.
 #[test]
 fn a_pending_connection_whose_cancel_fails_is_cancelled_on_exit() {
-    for flickered in [false, true] {
+    // A flicker before the exit, or with the refusal of the cancel itself.
+    for (before, with_refusal) in [(false, false), (true, false), (false, true)] {
         let sim = Sim::new(&["hci0"]);
         sim.device("hci0", 1, |d| {
             d.awake = false;
             d.refuse_disconnect = 1;
+            d.flicker_on_refusal = with_refusal;
         });
         let helper = Helper::start(&sim, &[]);
         wait(10 * SECOND, || sim.connecting("hci0", 1)).expect("connection pending");
-        if flickered {
+        if before {
             sim.edit("hci0", 1, |d| d.flicker = true);
             std::thread::sleep(SECOND / 2);
         }
         helper.stop();
         let log = sim.log();
-        assert!(!sim.connecting("hci0", 1), "flickered {flickered}\n{log}");
+        let case = format!("flicker before {before}, with the refusal {with_refusal}");
+        assert!(!sim.connecting("hci0", 1), "{case}\n{log}");
     }
+}
+
+/// An exit during a release that stalls (here after a refused subscription)
+/// does not wait for it past the shutdown grace: the exit's own release
+/// asks again, and the link goes.
+#[test]
+fn an_exit_during_a_stalled_release_still_drops_the_link() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.refuse_notify = u32::MAX;
+        d.ignore_disconnect = 1;
+    });
+    let helper = Helper::start(&sim, &[]);
+    wait(10 * SECOND, || sim.calls("Disconnect hci0/01") == 1).expect("a release");
+    helper.stop();
+    assert!(!sim.connected("hci0", 1), "{}", sim.log());
+    assert_eq!(sim.calls("Disconnect hci0/01"), 2, "{}", sim.log());
 }
 
 /// On exit every link made here is released at once: one whose Disconnect

@@ -60,6 +60,23 @@ impl std::str::FromStr for DeviceAddress {
         if !s.chars().all(allowed) {
             return Err(invalid());
         }
+        // A MAC address: six bytes of two digits, with colons or without.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let bytes: Vec<&str> = if s.contains(':') {
+                s.split(':').collect()
+            } else {
+                vec![s]
+            };
+            let two_digits = |b: &&str| b.len() == 2 && b.bytes().all(|c| c.is_ascii_hexdigit());
+            let well_formed = match bytes.as_slice() {
+                [compact] => compact.len() == 12 && compact.bytes().all(|c| c.is_ascii_hexdigit()),
+                bytes => bytes.len() == 6 && bytes.iter().all(two_digits),
+            };
+            if !well_formed {
+                return Err(invalid());
+            }
+        }
         s.parse().map(Self).map_err(|_| invalid())
     }
 }
@@ -1103,6 +1120,8 @@ mod tests {
             "a€aaaaaaaa",
             "+a+b+c+d+e+f",
             "+a:+b:+c:+d:+e:+f",
+            "a:b:c:d:e:f",
+            "0aa:bb:cc:dd:ee:ff",
         ] {
             assert!(
                 matches!(
