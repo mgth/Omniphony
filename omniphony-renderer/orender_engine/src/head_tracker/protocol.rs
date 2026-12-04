@@ -5,7 +5,8 @@
 //!   recenter, axis calibration and smoothing, as for an OSC pose.
 //! - `S <json>`: the helper's status, `{"state": "starting" | "scanning" |
 //!   "connecting" | "waiting" | "receiving" | "stale" | "error", "device":
-//!   string|null, "battery": number|null, "message": string|null}`.
+//!   string|null, "battery": number|null, "message": string|null}`, the
+//!   battery a percentage: a value outside 0 to 100 reads as unknown.
 //!
 //! Anything else is ignored, so the helper may print a banner, and a later
 //! helper may add line kinds without breaking an older engine.
@@ -74,8 +75,9 @@ fn parse_status(rest: &str) -> Option<HeadTrackerStatus> {
         battery: json
             .get("battery")
             .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite())
-            .map(|v| v as f32),
+            .filter(|v| (0.0..=100.0).contains(v))
+            // `-0.0` passes the bound: shown as 0, not "-0".
+            .map(|v| v.abs() as f32),
         message: text("message"),
     })
 }
@@ -136,6 +138,33 @@ mod tests {
         };
         assert_eq!(minimal.state, HelperState::Scanning);
         assert_eq!(minimal.device, None);
+    }
+
+    /// The battery is a percentage: anything that is not a number from 0 to
+    /// 100 (negative, above 100, beyond an `f32`'s range, a string, null)
+    /// reads as unknown, and the rest of the status is kept; `-0` is 0.
+    #[test]
+    fn a_battery_outside_0_to_100_is_unknown() {
+        for (battery, expected) in [
+            ("0", Some(0.0)),
+            ("100", Some(100.0)),
+            ("42.5", Some(42.5)),
+            ("-0.0", Some(0.0)),
+            ("-1", None),
+            ("100.5", None),
+            ("1e300", None),
+            ("-1e300", None),
+            (r#""80""#, None),
+            ("null", None),
+        ] {
+            let line = format!(r#"S {{"state":"receiving","device":"x","battery":{battery}}}"#);
+            let HelperLine::Status(status) = parse_line(&line) else {
+                panic!("{line:?} refused");
+            };
+            assert_eq!(status.battery, expected, "{line:?}");
+            assert!(status.battery.is_none_or(f32::is_sign_positive), "{line:?}");
+            assert_eq!(status.device.as_deref(), Some("x"), "{line:?}");
+        }
     }
 
     #[test]

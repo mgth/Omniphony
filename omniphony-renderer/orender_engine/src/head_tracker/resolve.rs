@@ -50,6 +50,12 @@
 //! canonical path that was checked. The switch is read here, at every
 //! start.
 //!
+//! Only the Windows service sets it: no other way the product runs gives
+//! the engine more privileges than the users who can reach it. The Linux
+//! unit (`packaging/systemd/omniphony-renderer.service`) is a user unit, and
+//! `orender`, a player or Studio otherwise runs as the user who started it,
+//! whose environment already decides what that user runs.
+//!
 //! The search only looks in absolute directories: a bare library name in
 //! `$ORENDER_LIBRARY`, one the loader searches for, or a relative `PATH`
 //! entry, never makes it look in the working directory. The file found is
@@ -294,6 +300,10 @@ fn module_path() -> Option<PathBuf> {
 /// supervisor, kept for the next track's engine), and unloading the library
 /// would unmap the code they resume in. A no-op for a host that links the
 /// engine into its executable. Returns whether the module is pinned.
+///
+/// Nothing calls it in this revision: the helper supervisor, which keeps
+/// such a thread, calls it once before starting it (next part of the
+/// series). It sits here with the other questions to the dynamic loader.
 #[cfg(unix)]
 pub fn pin_module() -> bool {
     let addr = pin_module as fn() -> bool as *const libc::c_void;
@@ -620,11 +630,8 @@ mod tests {
     /// is the status, naming why. Outside service mode nothing is checked.
     #[test]
     fn service_mode_launches_only_a_helper_the_check_accepts() {
-        let dir = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("orender-tracker-resolve-service-checked");
+        let scratch = super::super::ScratchDir::new("orender-tracker-resolve-service-checked");
+        let dir = scratch.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let installed = dir.join(helper_file_name());
         std::fs::write(&installed, b"").unwrap();
@@ -673,11 +680,8 @@ mod tests {
     /// The ignored override is said, found or not, accepted or refused.
     #[test]
     fn service_mode_reports_an_ignored_override() {
-        let dir = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("orender-tracker-resolve-service-found");
+        let scratch = super::super::ScratchDir::new("orender-tracker-resolve-service-found");
+        let dir = scratch.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let installed = dir.join(helper_file_name());
         std::fs::write(&installed, b"").unwrap();
@@ -732,11 +736,8 @@ mod tests {
     #[test]
     fn the_file_found_is_returned_absolute() {
         let cwd = std::env::current_dir().unwrap();
-        let dir = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("orender-tracker-resolve-relative");
+        let scratch = super::super::ScratchDir::new("orender-tracker-resolve-relative");
+        let dir = scratch.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(helper_file_name());
         std::fs::write(&file, b"").unwrap();
@@ -749,7 +750,6 @@ mod tests {
             found.path.canonicalize().unwrap(),
             file.canonicalize().unwrap()
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `path` relative to `base` (both absolute, `path` inside a sibling or
@@ -774,12 +774,8 @@ mod tests {
     #[test]
     fn the_search_skips_files_that_cannot_run() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("orender-tracker-resolve-not-executable");
-        let _ = std::fs::remove_dir_all(&root);
+        let scratch = super::super::ScratchDir::new("orender-tracker-resolve-not-executable");
+        let root = scratch.path().to_path_buf();
         let (exe_dir, bin) = (root.join("exe"), root.join("bin"));
         std::fs::create_dir_all(&exe_dir).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
@@ -812,7 +808,6 @@ mod tests {
         ]);
         let explicit = resolve_in(Some(exe_dir), None, &env, false).unwrap();
         assert_eq!(explicit.path, stray);
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -829,12 +824,8 @@ mod tests {
     /// without `$ORENDER_LIBRARY`.
     #[test]
     fn the_helper_beside_the_loaded_engine_module_is_found() {
-        let root = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("orender-tracker-resolve-module");
-        let _ = std::fs::remove_dir_all(&root);
+        let scratch = super::super::ScratchDir::new("orender-tracker-resolve-module");
+        let root = scratch.path().to_path_buf();
         let (exe_dir, module_dir) = (root.join("player"), root.join("archive"));
         std::fs::create_dir_all(&exe_dir).unwrap();
         std::fs::create_dir_all(&module_dir).unwrap();
@@ -849,7 +840,6 @@ mod tests {
         let found = resolve_in(Some(exe_dir.clone()), Some(module_dir), &env, false).unwrap();
         assert_eq!(found.path, helper);
         assert!(resolve_in(Some(exe_dir), None, &env, false).is_err());
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// The file mapped at this code's address, the fallback for a module
@@ -861,10 +851,9 @@ mod tests {
         // Another mapped file whose name is not UTF-8 does not get in the
         // way of the lookup.
         use std::os::unix::ffi::OsStrExt;
-        let odd = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
+        let scratch = super::super::ScratchDir::new("orender-tracker-maps");
+        let odd = scratch
+            .path()
             .join(std::ffi::OsStr::from_bytes(b"orender-tracker-maps-\xff"));
         std::fs::write(&odd, [0u8; 4096]).unwrap();
         let file = std::fs::File::open(&odd).unwrap();
@@ -884,7 +873,7 @@ mod tests {
         let mapped = mapped_module_path().expect("this code is mapped from a file");
         // SAFETY: the mapping made above, 4096 bytes.
         unsafe { libc::munmap(map, 4096) };
-        std::fs::remove_file(&odd).unwrap();
+        drop(file);
         assert!(mapped.is_absolute(), "{}", mapped.display());
         assert_eq!(
             mapped.canonicalize().unwrap(),
