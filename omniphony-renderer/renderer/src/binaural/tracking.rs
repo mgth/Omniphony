@@ -401,7 +401,7 @@ pub struct HeadTracking {
 }
 
 /// How one sensor sits on the head, as captured from its own poses.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SensorFrame {
     /// Orientation captured at the last recenter — defines "looking forward".
     pub reference: HeadPose,
@@ -410,15 +410,6 @@ pub struct SensorFrame {
     /// Identity until calibrated — the sensor's axes are then assumed to be
     /// the head's, which is only true for one way of strapping it on.
     pub axes: HeadPose,
-}
-
-impl Default for SensorFrame {
-    fn default() -> Self {
-        Self {
-            reference: HeadPose::identity(),
-            axes: HeadPose::identity(),
-        }
-    }
 }
 
 /// The three poses of an axis calibration, captured in order: looking

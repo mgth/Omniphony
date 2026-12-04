@@ -3457,10 +3457,8 @@ mod helper_revision_tests {
         // Each round trip ends on the same options, which call for the same
         // helper, and on another selection: the report of before is not
         // shown again, and the same status recorded anew is.
-        let trips: [(
-            &dyn Fn(&mut super::LiveParams),
-            &dyn Fn(&mut super::LiveParams),
-        ); 4] = [
+        type Write<'a> = &'a dyn Fn(&mut super::LiveParams);
+        let trips: [(Write, Write); 4] = [
             (&|l| l.binaural.tracking.sony_port = 5000, &|l| {
                 l.binaural.tracking.sony_port = crate::binaural::DEFAULT_SONY_PORT
             }),
