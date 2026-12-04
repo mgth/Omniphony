@@ -9,12 +9,22 @@ use super::{SharedState, send_control};
 use crate::osc::dispatch::ProfileOp;
 use crate::osc_contract;
 
-/// A profile operation is about to be sent: drafts of the profile shown end,
-/// and fields and actions wait for its answer (`ProfileSettle`).
-fn asking(state: &SharedState, op: ProfileOp) {
-    let mut live = state.inner.lock().unwrap();
-    live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
-    live.profile_settle.asked(op, std::time::Instant::now());
+/// Send a profile operation: drafts of the profile shown end, and fields and
+/// actions wait for its answer (`ProfileSettle`). Recorded and queued under
+/// the model's lock, so that a state refresh the services' clock queues for
+/// the wait is behind it on the control channel, never ahead.
+fn asking(state: &SharedState, op: ProfileOp, msg: OscControlMsg, save_first: bool) {
+    {
+        let mut live = state.inner.lock().unwrap();
+        live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
+        live.profile_settle.asked(op, std::time::Instant::now());
+        if save_first {
+            live.save_requested = true;
+        }
+        send_control(&state.osc_tx, msg);
+    }
+    // The services' clock keeps the wait's deadline.
+    (state.waker)();
 }
 
 /// Switch profiles. The renderer discards the outgoing profile's unsaved
@@ -31,20 +41,18 @@ fn profile_switch_in_session(state: &SharedState, value: String, save_first: boo
     if name.is_empty() {
         return;
     }
-    asking(state, ProfileOp::Switch(name.clone()));
-    if save_first {
-        state.inner.lock().unwrap().save_requested = true;
-    }
-    let mut args = vec![rosc::OscType::String(name)];
+    let mut args = vec![rosc::OscType::String(name.clone())];
     if save_first {
         args.push(rosc::OscType::String("save".into()));
     }
-    send_control(
-        &state.osc_tx,
+    asking(
+        state,
+        ProfileOp::Switch(name),
         OscControlMsg::SendArgs {
             address: osc_contract::CONTROL_PROFILE_SWITCH.to_string(),
             args,
         },
+        save_first,
     );
 }
 
@@ -59,13 +67,14 @@ fn profile_create_in_session(state: &SharedState, value: String) {
     if name.is_empty() {
         return;
     }
-    asking(state, ProfileOp::Create(name.clone()));
-    send_control(
-        &state.osc_tx,
+    asking(
+        state,
+        ProfileOp::Create(name.clone()),
         OscControlMsg::SendString {
             address: osc_contract::CONTROL_PROFILE_CREATE.to_string(),
             value: name,
         },
+        false,
     );
 }
 
@@ -80,13 +89,14 @@ fn profile_delete_in_session(state: &SharedState, value: String) {
     if name.is_empty() {
         return;
     }
-    asking(state, ProfileOp::Delete(name.clone()));
-    send_control(
-        &state.osc_tx,
+    asking(
+        state,
+        ProfileOp::Delete(name.clone()),
         OscControlMsg::SendString {
             address: osc_contract::CONTROL_PROFILE_DELETE.to_string(),
             value: name,
         },
+        false,
     );
 }
 
@@ -108,13 +118,11 @@ fn profile_rename_in_session(state: &SharedState, old: String, new: String) {
             old: old.clone(),
             new: new.clone(),
         },
-    );
-    send_control(
-        &state.osc_tx,
         OscControlMsg::SendArgs {
             address: osc_contract::CONTROL_PROFILE_RENAME.to_string(),
             args: vec![rosc::OscType::String(old), rosc::OscType::String(new)],
         },
+        false,
     );
 }
 
@@ -268,8 +276,23 @@ pub fn apply_for(
     action: Action,
 ) -> bool {
     owner
-        .commit(state, || apply_in_session(state, action))
-        .is_some()
+        .commit(state, || {
+            // Profile actions wait for the renderer's values with or
+            // without a registration: the save flag a switch checks comes
+            // with them (`Snapshot::busy` says the same to the panel).
+            let waited = state.inner.lock().unwrap().profile_settle.waited();
+            if waited {
+                state.inner.lock().unwrap().push_log(
+                    "warn",
+                    "studio",
+                    "Profile action not taken: the renderer's state is still awaited",
+                );
+            } else {
+                apply_in_session(state, action);
+            }
+            !waited
+        })
+        .is_some_and(|taken| taken)
 }
 
 fn apply_in_session(state: &SharedState, action: Action) {

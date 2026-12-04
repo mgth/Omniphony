@@ -504,7 +504,8 @@ impl StudioSpike {
     ) {
         self.backend_path_edits.forget_retired(ui.ctx());
         // A path is typed only over the value of the profile shown, where
-        // it could be committed: not while a connection is being made.
+        // it could be committed: not while a connection is being made or
+        // the renderer's values are awaited.
         let context_current =
             crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
         let salt = target.salt();

@@ -36,11 +36,13 @@ pub fn tick(state: &SharedState, now: Instant) -> Tick {
             next: None,
         };
     }
+    // Asked again by the listener until a whole snapshot comes. Queued
+    // now, not at the next packet (an idle renderer sends one every few
+    // seconds only), and under the model's lock: behind every operation
+    // recorded before, which `profiles` queues under that lock too.
     live.state_sync.ask();
-    drop(live);
-    // Now, not at the next packet: an idle renderer sends one every few
-    // seconds only.
     let _ = state.osc_tx.send(crate::osc::Control::RefreshState);
+    drop(live);
     Tick {
         changed: false,
         next: None,

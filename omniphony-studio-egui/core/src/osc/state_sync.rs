@@ -131,6 +131,12 @@ impl StateSync {
         }
     }
 
+    /// Whether this registration has sent a state generation (contract
+    /// revision 1 and later), whole or in part.
+    pub fn seen_generation(&self) -> bool {
+        self.held.is_some()
+    }
+
     pub fn is_stale(&self) -> bool {
         self.stale
     }

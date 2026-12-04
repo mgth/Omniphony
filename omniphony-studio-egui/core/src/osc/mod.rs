@@ -478,7 +478,8 @@ fn listener_loop(
                             // acks), so a lost reply is asked again soon.
                             outcome.refresh = model.state_sync.refresh_due(Instant::now());
                         }
-                        // A state update went missing: the snapshot again,
+                        // A state update went missing, or a wait asked for
+                        // the state (`StateSync::ask`): the snapshot again,
                         // and nothing else.
                         if outcome.refresh
                             && let Some(addr) = register
@@ -755,8 +756,9 @@ fn end_registration(live: &mut Live) {
     live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
     live.profile_settle.await_values(Instant::now());
     // What answers next says again what it speaks (another engine can take
-    // the port).
+    // the port), and counts its state from its own snapshot.
     live.engine_revision = None;
+    live.state_sync = Default::default();
 }
 
 #[cfg(test)]

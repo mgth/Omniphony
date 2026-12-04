@@ -772,9 +772,15 @@ impl ProfileOp {
 ///   neither a field's value nor an action on the profiles (a copy of "the
 ///   current one") is about the profile shown;
 /// - the values of the profile shown, from its announcement (or a
-///   connection made anew) to the whole snapshot that brings them. The
+///   registration made anew) to the whole snapshot that brings them. The
 ///   profile shown is the right one; only the fields are the one of
-///   before's. Actions on the profile itself are not held back.
+///   before's. Profile actions are held back too: the save flag a switch
+///   checks is the profile's own, and comes with those values.
+///
+/// While no registration exists, the values' wait holds profile actions
+/// but not the fields: there is no renderer for a field to be committed
+/// over, and what is typed goes to the next one's session check
+/// (`DraftContext`).
 ///
 /// An operation is answered by an announcement that shows it done
 /// ([`ProfileOp::done_in`]), or by the error the renderer broadcasts when
@@ -787,7 +793,11 @@ impl ProfileOp {
 /// cannot be told to be about the oldest operation, are settled by asking
 /// the renderer for its state again: it handles what one client sends in
 /// order, so a whole snapshot it sends after that request shows every
-/// operation done or not, and ends the wait.
+/// operation done or not, and ends the wait. The request is queued by the
+/// services' clock on the control channel, behind every operation recorded
+/// before it (an operation is recorded and queued under one lock): a
+/// refresh sent ahead of an operation would answer with a state from
+/// before it.
 ///
 /// [`PATIENCE`]: ProfileSettle::PATIENCE
 #[derive(Default)]
@@ -845,7 +855,9 @@ impl ProfileSettle {
         changed: bool,
         now: std::time::Instant,
     ) {
-        if self.due.front().is_some_and(|op| op.done_in(active, names)) {
+        // One announcement can show several done (a create and the switch
+        // to it).
+        while self.due.front().is_some_and(|op| op.done_in(active, names)) {
             self.answered(now);
         }
         if changed {
@@ -897,7 +909,10 @@ impl ProfileSettle {
             return Settle::Nothing;
         }
         if counts_state {
-            return self.reconcile();
+            // Due now: the services' clock asks, on the control channel,
+            // behind what was queued before.
+            self.until = Some(now);
+            return Settle::Refresh;
         }
         self.due.clear();
         self.reconciling = false;
@@ -955,7 +970,6 @@ impl ProfileSettle {
     }
 
     /// The fields do not show the values of the profile shown yet.
-    #[cfg(test)]
     pub(crate) fn values_awaited(&self) -> bool {
         self.values_due
     }
@@ -1394,9 +1408,13 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             Change::Scene
         }
         OscEvent::StateSnapshotComplete => {
-            // A renderer whose snapshot carried no capabilities predates
-            // contract revisions.
-            live.engine_revision.get_or_insert(0);
+            // A renderer whose snapshot carried no capabilities, and no
+            // state generation either, predates contract revisions. One that
+            // counts its state may have lost the part that carried them: its
+            // refreshed snapshot says.
+            if live.engine_revision.is_none() && !live.state_sync.seen_generation() {
+                live.engine_revision = Some(0);
+            }
             // Whole only: the last datagram of a snapshot that lost an
             // earlier one says nothing of the values that one carried.
             live.state_sync.on_snapshot_complete();
@@ -1672,14 +1690,11 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
                 live.push_log("error", "config", text.clone());
                 live.save_requested = false;
                 // How the renderer refuses a profile operation.
+                // A refusal that cannot be attributed makes the wait due: the
+                // services' clock asks for the state, behind what was queued.
                 let counts_state = live.engine_counts_state() != Some(false);
-                if live
-                    .profile_settle
-                    .refused(text, counts_state, std::time::Instant::now())
-                    == Settle::Refresh
-                {
-                    live.state_sync.ask();
-                }
+                live.profile_settle
+                    .refused(text, counts_state, std::time::Instant::now());
             }
             live.app.save_error = message;
             Change::Snapshot
