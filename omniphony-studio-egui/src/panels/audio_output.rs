@@ -75,8 +75,8 @@ impl StudioSpike {
                 // the file rows while a file is what is being written, with
                 // the backend select that leads back to a device.
                 let advanced = self.advanced;
-                // Not while a profile's values are awaited: the settings go
-                // out as one document made of the values held.
+                // Not while a connection is being made: the settings go out
+                // as one document, which would be refused then.
                 let settled =
                     crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
                 ui.add_enabled_ui(ready && settled, |ui| {
@@ -86,6 +86,8 @@ impl StudioSpike {
                     if file_backend {
                         self.file_rows(ui, &audio);
                     } else {
+                        // The choice of a named pipe is of the file rows.
+                        self.audio_pipe_wanted = false;
                         self.device_row(ui, &audio, &devices, ready);
                     }
                     if advanced {
@@ -204,7 +206,16 @@ impl StudioSpike {
             .audio_output_file
             .clone()
             .unwrap_or_else(|| "-".into());
-        let mut named_pipe = file != "-";
+        // A renderer that has no file says so again at any moment (an echo
+        // of another setting): the choice made here is not closed by it
+        // while its path is being typed.
+        let reported = file != "-" && !file.is_empty();
+        if reported {
+            // The renderer has a file: its report is what the switch shows
+            // from here, also when the file goes away later.
+            self.audio_pipe_wanted = false;
+        }
+        let mut named_pipe = file != "-" || self.audio_pipe_wanted;
         if widgets::switch_row_help(
             ui,
             t("audio.namedPipe"),
@@ -217,9 +228,16 @@ impl StudioSpike {
             if named_pipe {
                 // Restore the path the switch remembered, if there is one.
                 let path = self.audio_pipe_path.clone();
-                self.commit_draft(|host| audio::set_output_file(host, path));
+                // With no path to restore, nothing is sent: the field is
+                // what was asked for, kept until a path is typed.
+                let typed_next = path.is_empty();
+                self.audio_pipe_wanted =
+                    self.commit_draft(|host| audio::set_output_file(host, path)) && typed_next;
             } else if self.commit_draft(|host| audio::set_output_file(host, "-".to_owned())) {
-                self.audio_pipe_path = file.clone();
+                self.audio_pipe_wanted = false;
+                if reported {
+                    self.audio_pipe_path = file.clone();
+                }
             }
         }
         if named_pipe {
@@ -236,10 +254,14 @@ impl StudioSpike {
                 });
             if let Some(path) = path {
                 let remembered = (!path.is_empty()).then(|| path.clone());
-                if self.commit_draft(|host| audio::set_output_file(host, path))
-                    && let Some(path) = remembered
-                {
-                    self.audio_pipe_path = path;
+                if self.commit_draft(|host| audio::set_output_file(host, path)) {
+                    // A path committed: from here the renderer's own
+                    // report says whether there is a file. An empty one
+                    // is sent nowhere, and the field stays.
+                    self.audio_pipe_wanted = remembered.is_none();
+                    if let Some(path) = remembered {
+                        self.audio_pipe_path = path;
+                    }
                 }
             }
         }

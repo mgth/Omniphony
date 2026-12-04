@@ -53,21 +53,15 @@ pub fn import_layout_from_path(
 
 /// The renderer session and profile that text being typed belongs to: a draft
 /// typed under one is never committed to another. A connection asked for, a
-/// session that changed (a reconnection included) and a profile operation
-/// each end it, and so does, for text typed over a field's value, the
-/// arrival of the values of a profile just announced; echoes and ordinary
-/// snapshots do not. Unlike a [`SessionToken`], one taken while a connection
+/// session that changed (a reconnection included), a profile operation asked
+/// here and another profile announced each end it; echoes and snapshots do
+/// not. Unlike a [`SessionToken`], one taken while a connection
 /// is pending is usable: text can be typed then.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftContext {
     request: u64,
     epoch: u64,
     context_generation: u64,
-    /// The values the fields showed (`Live::values_generation`): text typed
-    /// over the values of the profile of before is not for the one whose
-    /// values then arrive. Not part of the identity an action on the
-    /// profiles is checked against.
-    values_generation: u64,
     profile: Option<String>,
 }
 impl DraftContext {
@@ -83,7 +77,6 @@ impl DraftContext {
             request: u64::MAX - n,
             epoch: u64::MAX,
             context_generation: u64::MAX,
-            values_generation: u64::MAX,
             profile: None,
         }
     }
@@ -103,7 +96,6 @@ impl DraftContext {
                 .connection_epoch
                 .load(std::sync::atomic::Ordering::Relaxed),
             context_generation: live.layout_context_generation,
-            values_generation: live.values_generation,
             profile: live.app.active_profile.clone(),
         };
         read(context, &live)
@@ -121,51 +113,23 @@ impl DraftContext {
     /// is the way for those), or taking or checking a context or a
     /// [`SessionToken`].
     ///
-    /// Refused too between a profile operation asked here and the
-    /// renderer's answer, and between the announcement of another profile
-    /// and the snapshot of its values: the fields show the profile of
-    /// before meanwhile (`ProfileSettle`). A refusal is said in the log.
+    /// A refusal is said in the log.
     ///
     /// What it cannot see is a change another client asked for that the
     /// renderer has made and not yet announced: the renderer is the one to
     /// refuse a command then.
+    ///
+    /// It does not wait for anything: a profile operation asked here and not
+    /// answered yet, or the values of a profile announced before its
+    /// snapshot, are the transport's to settle (#922), as is a command
+    /// already queued when the renderer changes profile.
     pub fn commit<R>(&self, state: &SharedState, work: impl FnOnce() -> R) -> Option<R> {
-        self.commit_checked(state, true, work)
-    }
-
-    /// [`commit`](Self::commit) for an action on the profiles themselves (a
-    /// switch, a name) or bound to the session and profile only (a document
-    /// of the renderer's): it does not depend on the values shown, so it is
-    /// neither held back while those of a profile just announced are
-    /// awaited nor ended by their arrival. It is held back like any commit
-    /// while a profile operation asked here is not answered: the renderer
-    /// would run it after that operation, on another profile than the one
-    /// shown (a copy of "the current profile" made of the next one).
-    pub(crate) fn commit_action<R>(
-        &self,
-        state: &SharedState,
-        work: impl FnOnce() -> R,
-    ) -> Option<R> {
-        self.commit_checked(state, false, work)
-    }
-
-    fn commit_checked<R>(
-        &self,
-        state: &SharedState,
-        values_shown: bool,
-        work: impl FnOnce() -> R,
-    ) -> Option<R> {
         let request = state.connection_request.lock().unwrap();
         let _applying = state.stats.apply_gate.lock().unwrap();
         {
             let mut live = state.inner.lock().unwrap();
-            let now = std::time::Instant::now();
             if live.pending_connection_request.is_some()
                 || live.queued_connection_request.is_some()
-                || live.profile_settle.operations_outstanding(now)
-                || (values_shown
-                    && (live.profile_settle.values_awaited(now)
-                        || live.values_generation != self.values_generation))
                 || *request != self.request
                 || state
                     .stats
@@ -189,19 +153,8 @@ impl DraftContext {
     }
 
     /// Whether drafts typed under it still belong to the session and profile
-    /// shown, and to the values shown (no allocation: asked every frame).
+    /// shown (no allocation: asked every frame).
     pub fn is_current(&self, state: &SharedState) -> bool {
-        self.still(state, true)
-    }
-
-    /// Whether the session and the profile are still the ones it was taken
-    /// under, whatever became of the values shown: what was chosen for the
-    /// profile itself (a name being typed, a confirmation) lives as long.
-    pub fn identity_is_current(&self, state: &SharedState) -> bool {
-        self.still(state, false)
-    }
-
-    fn still(&self, state: &SharedState, values: bool) -> bool {
         let request = state.connection_request.lock().unwrap();
         let live = state.inner.lock().unwrap();
         *request == self.request
@@ -211,41 +164,26 @@ impl DraftContext {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 == self.epoch
             && live.layout_context_generation == self.context_generation
-            && (!values || live.values_generation == self.values_generation)
             && live.app.active_profile == self.profile
     }
 
     /// Whether a field's text could be committed now: no connection being
-    /// made, no profile operation unanswered, the values shown being those
-    /// of the profile shown. A field that cannot be committed is not to be
-    /// typed into (no allocation and no clock: asked every frame; a wait
-    /// given up is ended by `services::profile_settle`, which wakes the
-    /// view).
+    /// made. A field that cannot be committed is not to be typed into (no
+    /// allocation and no clock: asked every frame).
     pub fn fields_settled(state: &SharedState) -> bool {
         let live = state.inner.lock().unwrap();
-        live.pending_connection_request.is_none()
-            && live.queued_connection_request.is_none()
-            && !live.profile_settle.waited()
-    }
-
-    /// Whether an action on the profiles could be sent now: the same, less
-    /// the values, which an action does not depend on.
-    pub fn actions_settled(state: &SharedState) -> bool {
-        let live = state.inner.lock().unwrap();
-        live.pending_connection_request.is_none()
-            && live.queued_connection_request.is_none()
-            && !live.profile_settle.operations_waited()
+        live.pending_connection_request.is_none() && live.queued_connection_request.is_none()
     }
 }
 
 /// Run `work` for something bound to the session and profile `owner` was
 /// taken under and not to a field's value (a document of the renderer's
-/// being saved): refused when either changed, while a connection is being
-/// made, and while a profile operation asked here is unanswered. The rules
+/// being saved): refused when either changed and while a connection is being
+/// made. The rules
 /// of [`DraftContext::commit`] about what `work` may do apply. Returns
 /// whether it ran.
 pub fn commit_for_profile(state: &SharedState, owner: &DraftContext, work: impl FnOnce()) -> bool {
-    owner.commit_action(state, work).is_some()
+    owner.commit(state, work).is_some()
 }
 
 /// Identity captured when the user starts choosing a layout. A late file read
@@ -256,35 +194,15 @@ pub struct SessionToken {
     request: u64,
     epoch: u64,
     context_generation: u64,
-    /// For a choice made from the values shown (a row of a list, a speaker
-    /// by its place): the `Live::values_generation` it was made under.
-    values_generation: Option<u64>,
     profile: Option<String>,
 }
 impl SessionToken {
     pub fn new(state: &SharedState) -> Self {
-        Self::taken(state, false)
-    }
-
-    /// A token for a choice that is about the values shown, not only the
-    /// session and profile: which speaker of the layout a file is for, the
-    /// list a path is appended to. Not usable when taken while the values
-    /// of the profile shown are still awaited (what is shown is the profile
-    /// of before's), and ended by their arrival.
-    pub fn for_values(state: &SharedState) -> Self {
-        Self::taken(state, true)
-    }
-
-    fn taken(state: &SharedState, values: bool) -> Self {
         let request = *state.connection_request.lock().unwrap();
         let live = state.inner.lock().unwrap();
         Self {
             eligible: live.pending_connection_request.is_none()
-                && live.queued_connection_request.is_none()
-                // No clock: this is asked from a click, in draw code. A
-                // wait given up is ended by `services::profile_settle`.
-                && !(values && live.profile_settle.waited()),
-            values_generation: values.then_some(live.values_generation),
+                && live.queued_connection_request.is_none(),
             request,
             epoch: state
                 .stats
@@ -310,23 +228,7 @@ impl SessionToken {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 == self.epoch
             && live.layout_context_generation == self.context_generation
-            && self.values_still(&live)
             && live.app.active_profile == self.profile
-    }
-
-    /// Whether the choice can be made at all: not while a connection is
-    /// being made, nor, for one made from the values shown, while those of
-    /// the profile shown are awaited. Asked before a dialog is opened.
-    pub fn usable(&self) -> bool {
-        self.eligible
-    }
-
-    /// The values the choice was made from are still the ones shown.
-    fn values_still(&self, live: &crate::osc::dispatch::Live) -> bool {
-        // An announcement that makes values awaited also moves the layout
-        // context, which ends the token by itself.
-        self.values_generation
-            .is_none_or(|generation| generation == live.values_generation)
     }
 
     /// Keep validation and queuing a session-bound action in one connection
@@ -344,12 +246,6 @@ impl SessionToken {
             if !self.eligible
                 || live.pending_connection_request.is_some()
                 || live.queued_connection_request.is_some()
-                // A profile operation asked here and not answered: the
-                // renderer would run this after it, on another profile.
-                || live
-                    .profile_settle
-                    .operations_outstanding(std::time::Instant::now())
-                || !self.values_still(&live)
                 || *request != self.request
                 || state
                     .stats
@@ -387,9 +283,6 @@ impl SessionToken {
         if !self.eligible
             || live.pending_connection_request.is_some()
             || live.queued_connection_request.is_some()
-            || live
-                .profile_settle
-                .operations_outstanding(std::time::Instant::now())
             || *request != self.request
             || state
                 .stats
@@ -661,48 +554,47 @@ mod tests {
         }
     }
 
-    /// The file was chosen for the speaker shown at a place: it is not set
-    /// on another one found there, whichever list is the one shown.
-    #[test]
-    fn a_filter_is_set_on_the_speaker_it_was_chosen_for_in_the_list_shown() {
-        use crate::host::commands::speakers::speaker_correction_filter_for;
-        let (state, rx) =
-            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
-        state.inner.lock().unwrap().app.brir_speakers = Some(vec![speaker("L"), speaker("R")]);
-        assert!(!speaker_correction_filter_for(
-            &state,
-            1,
-            "L",
-            "/f.wav".into()
-        ));
-        assert!(!speaker_correction_filter_for(
-            &state,
-            2,
-            "R",
-            "/f.wav".into()
-        ));
-        assert_eq!(rx.try_iter().count(), 0);
-        assert!(speaker_correction_filter_for(
-            &state,
-            1,
-            "R",
-            "/f.wav".into()
-        ));
-        assert!(rx.try_iter().count() > 0);
+    fn shown_speakers(state: &SharedState, speakers: Vec<Speaker>) {
+        let mut live = state.inner.lock().unwrap();
+        live.app.layouts = vec![Layout {
+            key: "shown".into(),
+            name: "Shown".into(),
+            speakers,
+            radius_m: 1.0,
+        }];
+        live.app.selected_layout_key = Some("shown".into());
     }
 
-    /// A name typed over a speaker is not given to another one found at
-    /// its place.
+    /// An edit addressed by a place is for the speaker that was shown
+    /// there: a file chosen or removed, a name typed, are not given to
+    /// another one found at that place, nor to a list become read-only.
     #[test]
-    fn a_name_is_given_to_the_speaker_it_was_typed_over() {
-        use crate::host::commands::speakers::rename_speaker_shown;
+    fn an_edit_by_place_is_for_the_speaker_that_was_shown_there() {
+        use crate::host::commands::speakers::{
+            rename_speaker_shown, speaker_correction_filter_for,
+        };
         let (state, rx) =
             crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
-        state.inner.lock().unwrap().app.brir_speakers = Some(vec![speaker("Sub")]);
+        shown_speakers(&state, vec![speaker("Sub"), speaker("R")]);
+        let file = || Some("/f.wav".to_owned());
+        assert!(!speaker_correction_filter_for(&state, 0, "Left", file()));
+        assert!(!speaker_correction_filter_for(&state, 0, "Left", None));
+        assert!(!speaker_correction_filter_for(&state, 2, "R", file()));
         assert!(!rename_speaker_shown(&state, 0, "Left", "Leftx".into()));
         assert_eq!(rx.try_iter().count(), 0);
+
+        assert!(speaker_correction_filter_for(&state, 1, "R", file()));
+        assert!(speaker_correction_filter_for(&state, 1, "R", None));
         assert!(rename_speaker_shown(&state, 0, "Sub", "Subx".into()));
         assert!(rx.try_iter().count() > 0);
+
+        // The same speaker at the same place, in a list that is no longer
+        // to be edited (a BRIR's own layout is shown).
+        state.inner.lock().unwrap().app.brir_speakers = Some(vec![speaker("Sub"), speaker("R")]);
+        assert!(!speaker_correction_filter_for(&state, 1, "R", file()));
+        assert!(!speaker_correction_filter_for(&state, 1, "R", None));
+        assert!(!rename_speaker_shown(&state, 0, "Sub", "Subx".into()));
+        assert_eq!(rx.try_iter().count(), 0);
     }
 
     fn fixture_layout() -> Layout {
@@ -921,264 +813,9 @@ mod tests {
         assert!(state.stats.apply_gate.try_lock().is_ok());
     }
 
-    /// Between a profile's announcement and the snapshot of its values the
-    /// fields show the profile of before: nothing typed is committed then,
-    /// and what was typed over those values ends with their arrival. The
-    /// same between a profile operation asked here and its answer. An
-    /// action on the profiles themselves is not held back.
-    #[test]
-    fn no_draft_is_committed_until_the_values_of_the_profile_announced_are_shown() {
-        let state = super::super::tests::state();
-        shown(&state, "A");
-        announce(&state, "B");
-        let typed_early = DraftContext::of(&state);
-        assert!(typed_early.is_current(&state));
-        assert!(typed_early.commit(&state, || ()).is_none());
-        assert!(typed_early.commit_action(&state, || ()).is_some());
-        snapshot_complete(&state);
-        assert!(!typed_early.is_current(&state), "typed over A's values");
-        assert!(typed_early.commit(&state, || ()).is_none());
-        let context = DraftContext::of(&state);
-        assert!(context.commit(&state, || ()).is_some());
-        // An ordinary snapshot (a refresh) ends nothing.
-        snapshot_complete(&state);
-        assert!(context.is_current(&state));
-
-        // Asked here: held from the request to the renderer's answer. The
-        // profile of before announced again (the snapshot of something
-        // else) is no answer; the one asked for is.
-        super::super::profiles::control_profile_switch(&state, "A".into(), false);
-        let context = DraftContext::of(&state);
-        assert!(context.commit(&state, || ()).is_none());
-        shown(&state, "B");
-        assert!(context.commit(&state, || ()).is_none(), "not answered");
-        assert!(context.commit_action(&state, || ()).is_none());
-        shown(&state, "A");
-        assert!(DraftContext::of(&state).commit(&state, || ()).is_some());
-
-        // A refusal is the renderer's error, then the profiles unchanged.
-        super::super::profiles::control_profile_switch(&state, "B".into(), false);
-        let context = DraftContext::of(&state);
-        assert!(context.commit(&state, || ()).is_none());
-        crate::osc::dispatch::apply_event(
-            &mut state.inner.lock().unwrap(),
-            crate::osc::parser::OscEvent::StateConfigSaveError {
-                message: "profile switch 'B' refused".into(),
-            },
-        );
-        announce(&state, "A");
-        assert!(context.is_current(&state));
-        assert!(context.commit(&state, || ()).is_some());
-
-        // A refusal is said in the log, once per refused commit.
-        let logged = || {
-            let live = state.inner.lock().unwrap();
-            live.log
-                .iter()
-                .filter(|entry| entry.message.contains("Edit not applied"))
-                .count()
-        };
-        let before = logged();
-        announce(&state, "B");
-        assert!(DraftContext::of(&state).commit(&state, || ()).is_none());
-        assert_eq!(logged(), before + 1);
-    }
-
-    /// An answer or a snapshot that never comes does not refuse commits
-    /// for ever, and an operation given up is not taken for the one a later
-    /// announcement answers.
-    #[test]
-    fn the_wait_starts_again_for_the_operation_behind_the_one_answered() {
-        use crate::osc::dispatch::{ProfileOp, ProfileSettle};
-        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        let start = std::time::Instant::now();
-        let secs = std::time::Duration::from_secs;
-        // Create and switch, sent together; the create is answered late and
-        // the switch, which loads a layout, only starts then.
-        let mut settle = ProfileSettle::default();
-        settle.asked(ProfileOp::Create("C".into()), start);
-        settle.asked(ProfileOp::Switch("C".into()), start);
-        settle.announced(Some("A"), &names(&["A", "C"]), false, start + secs(2));
-        assert!(settle.operations_outstanding(start + secs(4)));
-        assert_eq!(settle.tick(start + secs(4)), (false, Some(start + secs(5))));
-        assert_eq!(settle.tick(start + secs(5)), (true, None));
-        assert!(!settle.operations_outstanding(start + secs(5)));
-    }
-
-    #[test]
-    fn the_wait_for_a_profiles_values_is_bounded() {
-        use crate::osc::dispatch::{ProfileOp, ProfileSettle};
-        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        let start = std::time::Instant::now();
-        let later = start + std::time::Duration::from_secs(60);
-        let mut settle = ProfileSettle::default();
-        assert!(!settle.pending(start));
-        settle.asked(ProfileOp::Switch("B".into()), start);
-        assert!(settle.operations_outstanding(start));
-        assert!(!settle.pending(later));
-        settle.announced(Some("B"), &names(&["A", "B"]), true, start);
-        assert!(!settle.operations_outstanding(start));
-        assert!(settle.values_awaited(start));
-        assert!(!settle.pending(later));
-        assert!(settle.values_arrived());
-        assert!(!settle.pending(start));
-        assert!(!settle.values_arrived());
-        // Given up, then another asked: the old one is not in its way.
-        settle.asked(ProfileOp::Switch("Z".into()), start);
-        settle.asked(ProfileOp::Create("C".into()), later);
-        settle.announced(Some("B"), &names(&["A", "B", "C"]), false, later);
-        assert!(!settle.pending(later));
-    }
-
-    /// Each operation is answered by the announcement that shows it done,
-    /// in the order asked: the renderer announces a successful operation
-    /// twice (alone, then in its snapshot), and neither that repeat nor a
-    /// snapshot of something else answers the operation that follows.
-    #[test]
-    fn a_profile_reply_answers_the_operation_it_shows_done() {
-        use crate::osc::dispatch::{ProfileOp, ProfileSettle};
-        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        let now = std::time::Instant::now();
-        // Create C from A, then switch to it.
-        let mut settle = ProfileSettle::default();
-        settle.asked(ProfileOp::Create("C".into()), now);
-        settle.asked(ProfileOp::Switch("C".into()), now);
-        let with_c = names(&["A", "B", "C"]);
-        settle.announced(Some("A"), &names(&["A", "B"]), false, now);
-        assert!(settle.operations_outstanding(now), "a snapshot of before");
-        settle.announced(Some("A"), &with_c, false, now);
-        settle.announced(Some("A"), &with_c, false, now);
-        assert!(settle.operations_outstanding(now), "the switch is not done");
-        assert!(!settle.values_awaited(now));
-        settle.announced(Some("C"), &with_c, true, now);
-        assert!(!settle.operations_outstanding(now));
-        assert!(settle.values_awaited(now));
-
-        // Each kind, by what it asked for.
-        let cases: [(ProfileOp, Option<&str>, Vec<String>, bool); 8] = [
-            (
-                ProfileOp::Switch("B".into()),
-                Some("A"),
-                names(&["A", "B"]),
-                false,
-            ),
-            (
-                ProfileOp::Switch("B".into()),
-                Some("B"),
-                names(&["A", "B"]),
-                true,
-            ),
-            (
-                ProfileOp::Create("C".into()),
-                Some("A"),
-                names(&["A", "B"]),
-                false,
-            ),
-            (
-                ProfileOp::Create("C".into()),
-                Some("A"),
-                with_c.clone(),
-                true,
-            ),
-            (
-                ProfileOp::Delete("B".into()),
-                Some("A"),
-                names(&["A", "B"]),
-                false,
-            ),
-            (
-                ProfileOp::Delete("B".into()),
-                Some("A"),
-                names(&["A"]),
-                true,
-            ),
-            (
-                ProfileOp::Rename {
-                    old: "A".into(),
-                    new: "D".into(),
-                },
-                Some("A"),
-                names(&["A", "B"]),
-                false,
-            ),
-            (
-                ProfileOp::Rename {
-                    old: "A".into(),
-                    new: "D".into(),
-                },
-                Some("D"),
-                names(&["D", "B"]),
-                true,
-            ),
-        ];
-        for (i, (op, active, list, answered)) in cases.into_iter().enumerate() {
-            let mut settle = ProfileSettle::default();
-            settle.asked(op, now);
-            settle.announced(active, &list, false, now);
-            assert_eq!(!settle.operations_outstanding(now), answered, "case {i}");
-        }
-        // A refusal answers the oldest only.
-        let mut settle = ProfileSettle::default();
-        settle.asked(ProfileOp::Switch("gone".into()), now);
-        settle.asked(ProfileOp::Create("C".into()), now);
-        // An error about something else (the Save button is not held back,
-        // and another client's save can fail) answers nothing.
-        settle.refused("config save failed: read-only", now);
-        settle.announced(Some("A"), &with_c, false, now);
-        assert!(
-            settle.operations_outstanding(now),
-            "the switch is still due"
-        );
-        settle.refused("profile switch 'gone' refused: no such layout", now);
-        settle.announced(Some("A"), &names(&["A", "B"]), false, now);
-        assert!(settle.operations_outstanding(now));
-        settle.announced(Some("A"), &with_c, false, now);
-        assert!(!settle.operations_outstanding(now));
-    }
-
-    /// While an operation asked here is unanswered, nothing that would run
-    /// after it on the renderer is sent: a field's text, an action on the
-    /// profiles (a copy of "the current one"), a file chosen. What was
-    /// chosen for the profile announced, before its values came, outlives
-    /// their arrival; only text typed over the old values ends there.
-    #[test]
-    fn a_pending_switch_holds_actions_and_arriving_values_end_only_typed_text() {
-        let state = super::super::tests::state();
-        shown(&state, "A");
-        super::super::profiles::control_profile_switch(&state, "B".into(), false);
-        let context = DraftContext::of(&state);
-        let token = SessionToken::new(&state);
-        assert!(context.commit(&state, || ()).is_none());
-        assert!(context.commit_action(&state, || ()).is_none());
-        assert!(token.with_current(&state, || ()).is_none());
-        assert!(!DraftContext::fields_settled(&state));
-
-        // B is announced: the rename and the file choice opened from here
-        // are B's.
-        announce(&state, "B");
-        let chosen = DraftContext::of(&state);
-        let picked = SessionToken::new(&state);
-        assert!(!DraftContext::fields_settled(&state));
-        assert!(chosen.commit(&state, || ()).is_none(), "A's values shown");
-        assert!(chosen.commit_action(&state, || ()).is_some());
-        snapshot_complete(&state);
-        assert!(DraftContext::fields_settled(&state));
-        assert!(!chosen.is_current(&state));
-        assert!(chosen.identity_is_current(&state));
-        assert!(chosen.commit(&state, || ()).is_none());
-        assert!(chosen.commit_action(&state, || ()).is_some());
-        assert!(picked.is_current(&state));
-        assert!(picked.with_current(&state, || ()).is_some());
-        // What was taken under A is over.
-        assert!(!context.identity_is_current(&state));
-        assert!(context.commit_action(&state, || ()).is_none());
-        assert!(token.with_current(&state, || ()).is_none());
-    }
-
     /// A document of the renderer's is saved to the session and profile it
     /// was opened from, or not at all: the same profile name on another
-    /// renderer, another profile, a switch not answered yet. The arrival of
-    /// the profile's own values is not a change of destination.
+    /// renderer, another profile, a switch asked here.
     #[test]
     fn a_document_is_saved_only_to_the_renderer_and_profile_it_was_opened_from() {
         type Change = fn(&SharedState);
@@ -1206,7 +843,7 @@ mod tests {
                 shown(s, "B");
                 shown(s, "A");
             }),
-            ("a switch not answered", |s| {
+            ("a switch asked here", |s| {
                 super::super::profiles::control_profile_switch(s, "B".into(), false)
             }),
         ];
@@ -1222,9 +859,8 @@ mod tests {
         }
         let (state, rx) =
             crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
-        announce(&state, "A");
+        shown(&state, "A");
         let owner = DraftContext::of(&state);
-        snapshot_complete(&state);
         assert!(put(&state, &owner));
         assert_eq!(rx.try_iter().count(), 1);
     }
@@ -1248,28 +884,6 @@ mod tests {
             &mut state.inner.lock().unwrap(),
             crate::osc::parser::OscEvent::StateProfiles { value },
         );
-    }
-
-    /// A choice made from the values shown (a speaker by its place, a row
-    /// of a list) is not made while the values of the profile shown are
-    /// awaited, and does not outlive their arrival; a choice about the
-    /// profile itself does.
-    #[test]
-    fn a_choice_made_from_the_values_shown_waits_for_them_and_ends_with_them() {
-        let state = super::super::tests::state();
-        shown(&state, "A");
-        announce(&state, "B");
-        let early = SessionToken::for_values(&state);
-        let about_the_profile = SessionToken::new(&state);
-        assert!(!early.is_current(&state));
-        assert!(early.with_current(&state, || ()).is_none());
-        snapshot_complete(&state);
-        assert!(early.with_current(&state, || ()).is_none(), "made from A's");
-        assert!(about_the_profile.with_current(&state, || ()).is_some());
-        let made_from_b = SessionToken::for_values(&state);
-        // An ordinary snapshot is the same values, refreshed.
-        snapshot_complete(&state);
-        assert!(made_from_b.with_current(&state, || ()).is_some());
     }
 
     #[test]

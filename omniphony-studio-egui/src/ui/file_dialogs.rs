@@ -65,27 +65,9 @@ impl StudioSpike {
         } else {
             Box::pin(async move { dialog.pick_file().await.map(|file| vec![file]) })
         };
-        // A row of a list, a speaker by its place: chosen from the values
-        // shown, and no longer meant once others are.
-        let session = if matches!(purpose, Purpose::Bridge | Purpose::CorrectionFilter { .. }) {
-            SessionToken::for_values(&self.host)
-        } else {
-            SessionToken::new(&self.host)
-        };
-        // Not begun at all from values that are not the profile's yet.
-        if matches!(purpose, Purpose::Bridge | Purpose::CorrectionFilter { .. })
-            && !session.usable()
-        {
-            self.log(
-                "warn",
-                "files",
-                "File choice not opened: the renderer connection or profile is changing",
-            );
-            return;
-        }
         self.file_picker = Some(PendingPicker {
             purpose,
-            session,
+            session: SessionToken::new(&self.host),
             future,
         });
         ctx.request_repaint();
@@ -152,7 +134,10 @@ impl StudioSpike {
                         ),
                         Purpose::CorrectionFilter { speaker, name } => {
                             return crate::host::commands::speakers::speaker_correction_filter_for(
-                                &self.host, speaker, &name, path,
+                                &self.host,
+                                speaker,
+                                &name,
+                                Some(path),
                             );
                         }
                         _ => {}
