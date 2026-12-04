@@ -68,11 +68,18 @@ pub fn decode(bytes: &[u8]) -> Result<Sample, &'static str> {
     if wire.quaternion.iter().any(|v| !v.is_finite()) {
         return Err("quaternion must contain finite numbers");
     }
-    let norm = wire.quaternion.iter().fold(0.0_f64, |n, v| n.hypot(*v));
-    if !norm.is_finite() || norm < 1e-9 {
+    // Scaled by the largest component first: the norm of finite components
+    // near `f64::MAX` would overflow, and the orientation is still defined.
+    let scale = wire.quaternion.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let scaled = wire
+        .quaternion
+        .map(|v| if scale > 0.0 { v / scale } else { v });
+    let unit_norm = scaled.iter().fold(0.0_f64, |n, v| n.hypot(*v));
+    // `scale * unit_norm` may overflow to infinity: that is no degeneracy.
+    if scale * unit_norm < 1e-9 {
         return Err("degenerate quaternion");
     }
-    let [w, x, y, z] = wire.quaternion.map(|v| (v / norm) as f32);
+    let [w, x, y, z] = scaled.map(|v| (v / unit_norm) as f32);
     let device = wire
         .device
         .map(|raw| raw.get())
@@ -98,22 +105,89 @@ fn bind_loopback(port: u16) -> std::io::Result<UdpSocket> {
     UdpSocket::bind((Ipv4Addr::LOCALHOST, port))
 }
 
-/// Windows lets a default bind to a specific address succeed while another
-/// socket of the same user holds the port on the wildcard address, and then
-/// takes the loopback traffic from it. `SO_EXCLUSIVEADDRUSE`, set before the
-/// bind, makes that a conflict (`WSAEADDRINUSE`) like any other owner of the
-/// port, and keeps a later socket from doing the same to this one. `std`
-/// binds as it creates the socket, so this one is made by hand.
+/// Windows (same user, "enhanced socket security") lets a bind to a
+/// specific address succeed while another socket holds the port on the
+/// wildcard address, `SO_EXCLUSIVEADDRUSE` or not, and that bind then takes
+/// the loopback traffic from the wildcard owner. So the loopback is claimed
+/// first, with `SO_EXCLUSIVEADDRUSE` (a wildcard listener that comes later
+/// may bind, but without the loopback: the helper's traffic stays its own),
+/// and then the system's table of UDP endpoints is read: a wildcard owner of
+/// the port, one that came before or in between, makes the port occupied.
+/// Nothing is bound on the wildcard address, which a firewall would ask
+/// about. Port 0 (any free port) needs no check: the system picks a port
+/// nobody holds.
 #[cfg(windows)]
 fn bind_loopback(port: u16) -> std::io::Result<UdpSocket> {
+    use windows_sys::Win32::Networking::WinSock::WSAEADDRINUSE;
+    // `std` starts Winsock with the first socket it makes.
+    drop(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?);
+    let socket = bind_exclusive(Ipv4Addr::LOCALHOST, port)?;
+    if port != 0 && wildcard_owner(port)? {
+        return Err(std::io::Error::from_raw_os_error(WSAEADDRINUSE));
+    }
+    Ok(socket)
+}
+
+/// Whether a socket holds UDP `0.0.0.0:port` (`GetExtendedUdpTable`).
+#[cfg(windows)]
+fn wildcard_owner(port: u16) -> std::io::Result<bool> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedUdpTable, UDP_TABLE_OWNER_PID,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    // `MIB_UDPTABLE_OWNER_PID`: a count, then rows of three `u32` (address
+    // and port in network order, owner's pid), read as `u32`s.
+    let mut size: u32 = 0;
+    let mut table: Vec<u32> = Vec::new();
+    // The table may grow between the call that sizes it and the next.
+    for _ in 0..8 {
+        table.resize((size as usize).div_ceil(4), 0);
+        let data = if table.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            table.as_mut_ptr().cast()
+        };
+        // SAFETY: `data` is null with `size` 0, or `size` writable bytes.
+        let status = unsafe {
+            GetExtendedUdpTable(
+                data,
+                &mut size,
+                0,
+                u32::from(AF_INET),
+                UDP_TABLE_OWNER_PID,
+                0,
+            )
+        };
+        match status {
+            NO_ERROR => {
+                let Some((&count, rows)) = table.split_first() else {
+                    return Ok(false);
+                };
+                return Ok(rows
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .take(count as usize)
+                    .any(|row| row[0] == 0 && u16::from_be(row[1] as u16) == port));
+            }
+            ERROR_INSUFFICIENT_BUFFER => {}
+            error => return Err(std::io::Error::from_raw_os_error(error as i32)),
+        }
+    }
+    Err(std::io::Error::other("the UDP endpoint table kept growing"))
+}
+
+/// A UDP socket bound to `ip:port` with `SO_EXCLUSIVEADDRUSE` set before the
+/// bind. `std` binds as it creates the socket, so this one is made by hand.
+#[cfg(windows)]
+fn bind_exclusive(ip: Ipv4Addr, port: u16) -> std::io::Result<UdpSocket> {
     use std::os::windows::io::FromRawSocket as _;
     use windows_sys::Win32::Networking::WinSock::{
         AF_INET, IN_ADDR, IN_ADDR_0, INVALID_SOCKET, IPPROTO_UDP, SO_EXCLUSIVEADDRUSE, SOCK_DGRAM,
         SOCKADDR, SOCKADDR_IN, SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
         WSAGetLastError, WSASocketW, bind, setsockopt,
     };
-    // `std` starts Winsock with the first socket it makes.
-    drop(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?);
     let last_error = || std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
     // SAFETY: plain Winsock calls on a socket this function owns; the
     // option value and the address are valid for the lengths given.
@@ -147,7 +221,7 @@ fn bind_loopback(port: u16) -> std::io::Result<UdpSocket> {
             sin_port: port.to_be(),
             sin_addr: IN_ADDR {
                 S_un: IN_ADDR_0 {
-                    S_addr: u32::from(Ipv4Addr::LOCALHOST).to_be(),
+                    S_addr: u32::from(ip).to_be(),
                 },
             },
             sin_zero: [0; 8],
@@ -411,6 +485,18 @@ mod tests {
         let s = decode(br#"{"version":2,"quaternion":[1e-6,0,0,0]}"#).unwrap();
         assert_eq!(s.xyzw, [0.0, 0.0, 0.0, 1.0]);
         rejected(br#"{"version":2,"quaternion":[1e-10,0,0,0]}"#);
+        rejected(br#"{"version":2,"quaternion":[1e-300,1e-300,0,0]}"#);
+    }
+
+    /// Finite components too large for their norm to be computed directly
+    /// are an orientation like any other.
+    #[test]
+    fn huge_but_finite_quaternion_is_normalised() {
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let s = decode(br#"{"version":2,"quaternion":[1.5e308,1.5e308,0,0]}"#).unwrap();
+        assert_eq!(s.xyzw, [h, 0.0, 0.0, h]);
+        let s = decode(br#"{"version":2,"quaternion":[1e308,1e308,1e308,-1e308]}"#).unwrap();
+        assert_eq!(s.xyzw, [0.5, 0.5, -0.5, 0.5]);
     }
 
     #[test]
@@ -440,7 +526,9 @@ mod tests {
 
     /// A consumer that listens on every address owns the port too: the
     /// helper must not take its loopback traffic (Windows would let a
-    /// default bind do so), and nobody takes the helper's afterwards.
+    /// specific-address bind do so), and a wildcard listener that comes
+    /// after the helper does not take the helper's (Windows lets it bind,
+    /// without the loopback; elsewhere it cannot bind at all).
     #[test]
     fn a_port_held_on_the_wildcard_address_is_occupied() {
         let owner = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
@@ -450,11 +538,36 @@ mod tests {
         let mine = bind(port).unwrap();
         assert!(mine.local_addr().unwrap().ip().is_loopback());
         assert!(UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_err());
-        #[cfg(windows)]
-        assert!(
-            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_err(),
-            "a wildcard bind took the port from the helper"
-        );
+
+        let late = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).ok();
+        let source = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        source
+            .send_to(b"to the helper", (Ipv4Addr::LOCALHOST, port))
+            .unwrap();
+        let mut buf = [0_u8; 64];
+        let (len, _) = mine.recv_from(&mut buf).expect("the helper got nothing");
+        assert_eq!(&buf[..len], b"to the helper");
+        if let Some(late) = late {
+            late.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            assert!(
+                late.recv_from(&mut buf).is_err(),
+                "a later wildcard listener took the helper's traffic"
+            );
+        }
+    }
+
+    /// The endpoint table finds a wildcard owner, and only that.
+    #[cfg(windows)]
+    #[test]
+    fn the_endpoint_table_shows_a_wildcard_owner() {
+        let owner = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = owner.local_addr().unwrap().port();
+        assert!(wildcard_owner(port).unwrap());
+        drop(owner);
+        let loopback = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = loopback.local_addr().unwrap().port();
+        assert!(!wildcard_owner(port).unwrap());
     }
 
     /// The stream's rules on a clock the test holds: the name kept while it

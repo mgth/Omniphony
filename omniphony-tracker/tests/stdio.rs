@@ -11,6 +11,16 @@ use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_omniphony-tracker");
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// The log level the tests read the helper's log at, whatever `RUST_LOG`
+/// the test run inherits: some tests wait for an info line, or assert one.
+const LOG_FILTER: &str = "info";
+
+/// The helper, with a known log filter.
+fn helper_command() -> Command {
+    let mut command = Command::new(BIN);
+    command.env("RUST_LOG", LOG_FILTER);
+    command
+}
 
 struct Helper {
     child: Child,
@@ -25,7 +35,7 @@ impl Helper {
 
     /// Spawn `run --output stdio` with extra arguments.
     fn spawn_with(args: &[&str]) -> Self {
-        let mut child = Command::new(BIN)
+        let mut child = helper_command()
             .args(["run", "--output", "stdio"])
             .args(args)
             .stdin(Stdio::piped())
@@ -116,7 +126,7 @@ fn exits_on_stdin_eof() {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn exits_when_stdout_closes_while_idle() {
-    let mut child = Command::new(BIN)
+    let mut child = helper_command()
         .args([
             "run",
             "--output",
@@ -448,7 +458,7 @@ mod pipes {
     fn an_idle_nonblocking_stdin_is_watched_until_it_closes() {
         let (stdin, keep) = pipe();
         set_nonblocking(&stdin);
-        let mut child = Command::new(BIN)
+        let mut child = helper_command()
             .args(["run", "--output", "stdio", "--source", "sony"])
             .args(["--sony-port", "0"])
             .stdin(Stdio::from(stdin))
@@ -479,7 +489,7 @@ mod pipes {
         // SAFETY: shrinks the pipe this test owns (to one page), so that a
         // few hundred lines fill it.
         unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
-        let mut child = Command::new(BIN)
+        let mut child = helper_command()
             .args(["run", "--output", "stdio", "--source", "sony"])
             .args(["--sony-port", "0"])
             .stdin(Stdio::piped())
@@ -552,7 +562,7 @@ mod pipes {
     #[test]
     fn a_stdout_that_cannot_be_written_is_a_failure() {
         let full = File::options().write(true).open("/dev/full").unwrap();
-        let mut child = Command::new(BIN)
+        let mut child = helper_command()
             .args(["run", "--output", "stdio", "--source", "sony"])
             .args(["--sony-port", "0"])
             .stdin(Stdio::piped())
@@ -576,7 +586,7 @@ mod pipes {
         // from the start): the failure of the last writes still decides.
         for _ in 0..20 {
             let full = File::options().write(true).open("/dev/full").unwrap();
-            let mut child = Command::new(BIN)
+            let mut child = helper_command()
                 .args(["run", "--output", "stdio", "--source", "sony"])
                 .args(["--sony-port", "0"])
                 .stdin(Stdio::null())
@@ -602,7 +612,7 @@ mod pipes {
     /// `--output osc` with the helper's log on a pipe: the port it listens
     /// on, read from the log.
     fn osc_helper(stdin: Stdio, target: &str, max_hz: &str) -> (Killed, u16) {
-        let child = Command::new(BIN)
+        let child = helper_command()
             .args(["run", "--output", "osc", "--source", "sony"])
             .args(["--sony-port", "0", "--osc-address", "/pose"])
             .args(["--osc-target", target, "--max-hz", max_hz])
@@ -612,16 +622,26 @@ mod pipes {
             .spawn()
             .expect("spawn helper");
         let mut child = Killed(child);
-        let mut log = BufReader::new(child.0.stderr.take().unwrap());
+        let log = BufReader::new(child.0.stderr.take().unwrap());
+        // Read on a thread of its own, which keeps draining the log after,
+        // so the helper never waits on it; the wait for the port is bounded.
+        let (tx, lines) = channel();
+        std::thread::spawn(move || {
+            for line in log.lines() {
+                let Ok(line) = line else { break };
+                let _ = tx.send(line);
+            }
+        });
+        let deadline = Instant::now() + TIMEOUT;
         let port = loop {
-            let mut line = String::new();
-            assert_ne!(log.read_line(&mut line).unwrap(), 0, "the log ended");
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let line = lines
+                .recv_timeout(wait)
+                .expect("the helper never said where it listens");
             if let Some(port) = listening_in(&line) {
                 break port;
             }
         };
-        // Keep draining the log, so the helper never waits on it.
-        std::thread::spawn(move || std::io::copy(&mut log, &mut std::io::sink()));
         (child, port)
     }
 
@@ -777,6 +797,7 @@ mod pipes {
         let terminal = || Stdio::from(slave.try_clone().unwrap());
         let mut shell = Command::new("sh");
         shell
+            .env("RUST_LOG", LOG_FILTER)
             .args(["-c", &script])
             .stdin(terminal())
             .stdout(terminal())
