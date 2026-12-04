@@ -41,7 +41,6 @@ pub fn save_live_config(
     // A deliberate save supersedes any pending live-handoff overlay.
     commit_config(&path, &config)?;
     control.mark_clean();
-
     Ok(SaveLiveConfigResult {
         path,
         restart_required: false,
@@ -231,6 +230,14 @@ pub fn save_live_config_to_path(
 ) -> Result<()> {
     let mut config = renderer::config::Config::load_or_default(base_path);
     store_live_into_config(control, host, &mut config);
+    // A tracking source chosen and not saved yet stays one for the next
+    // instance: its Save replaces a stored source this build does not know,
+    // as this instance's would have.
+    if control.live.read().binaural.tracking.source_chosen
+        && let Some(render) = config.render.as_mut()
+    {
+        head_tracking_config(render).source_chosen = Some(true);
+    }
     // The next instance reads `config_status` from the file, which the user
     // may have fixed meanwhile: tell it this state is still the fallback.
     config.live_from_parse_error =
@@ -306,10 +313,14 @@ pub fn store_live_into_config(
     bin.ear_mutes = Some([live.binaural.ears[0].muted, live.binaural.ears[1].muted]);
     let tracking = &live.binaural.tracking;
     let ht = bin.head_tracking.get_or_insert_with(Default::default);
-    let identity = renderer::binaural::HeadPose::identity();
-    ht.reference_quat =
-        (tracking.reference != identity).then(|| tracking.reference.to_quat_array());
-    ht.axes_quat = (tracking.axes != identity).then(|| tracking.axes.to_quat_array());
+    // Each source's sensor has its own.
+    for source in renderer::binaural::HeadTrackingSource::EACH {
+        let frame = tracking.frames[source.index()];
+        let (reference, axes) = ht.frame_quats_mut(source.as_str());
+        *reference = non_identity_quat(frame.reference);
+        *axes = non_identity_quat(frame.axes);
+    }
+    ht.prune_sensors();
 
     // barycenter / experimental_distance params now live in the generic param bag
     // (`render.backend_params`, written below), so drop the legacy dedicated keys
@@ -381,9 +392,17 @@ impl PersistOp {
     /// an engine rebuild (mpv track change) and a restart.
     pub const HEAD_CENTER: Self = Self {
         what: "head recenter",
+        // Every sensor's, each under its own name: the one recentered is
+        // the source that was live at the capture, which may no longer be
+        // (a change of source right after), and the file may name yet
+        // another (a choice not saved).
         store: PersistStore::Live(|render, live| {
             let ht = head_tracking_config(render);
-            ht.reference_quat = non_identity_quat(live.binaural.tracking.reference);
+            for source in renderer::binaural::HeadTrackingSource::EACH {
+                let frame = live.binaural.tracking.frames[source.index()];
+                *ht.frame_quats_mut(source.as_str()).0 = non_identity_quat(frame.reference);
+            }
+            ht.prune_sensors();
         }),
     };
 
@@ -392,7 +411,11 @@ impl PersistOp {
         what: "head axes",
         store: PersistStore::Live(|render, live| {
             let ht = head_tracking_config(render);
-            ht.axes_quat = non_identity_quat(live.binaural.tracking.axes);
+            for source in renderer::binaural::HeadTrackingSource::EACH {
+                let frame = live.binaural.tracking.frames[source.index()];
+                *ht.frame_quats_mut(source.as_str()).1 = non_identity_quat(frame.axes);
+            }
+            ht.prune_sensors();
         }),
     };
 
@@ -968,7 +991,7 @@ mod tests {
 
         let control = crate::test_support::fixture_control();
         let reference = [0.5, 0.5, 0.5, 0.5];
-        control.live.write().binaural.tracking.reference =
+        control.live.write().binaural.tracking.frame_mut().reference =
             renderer::binaural::HeadPose::from_quat_array(reference);
         control.set_config_path(path.clone());
         persist_ops(&control, &[PersistOp::HEAD_CENTER]);
@@ -997,7 +1020,8 @@ mod tests {
         );
 
         // Recentering back to identity drops the key entirely.
-        control.live.write().binaural.tracking.reference = renderer::binaural::HeadPose::identity();
+        control.live.write().binaural.tracking.frame_mut().reference =
+            renderer::binaural::HeadPose::identity();
         persist_ops(&control, &[PersistOp::HEAD_CENTER]);
         let cfg = renderer::config::Config::load_or_default(&path);
         let ht = cfg
@@ -1009,6 +1033,145 @@ mod tests {
         assert_eq!(ht.reference_quat, None, "identity should omit the key");
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A recenter and a calibration are written at once to the sensor that
+    /// supplied the capture, the live source's, while the file may still name
+    /// another source (a choice not saved yet): the other sensors' captures
+    /// stay as they were, in the file and at the Save.
+    #[test]
+    fn head_captures_are_written_to_the_sensor_that_supplied_them() {
+        use renderer::binaural::{HeadPose, HeadTrackingSource};
+        let path = temp_config_path("head-sensors");
+        std::fs::write(
+            &path,
+            "render:\n  binaural:\n    head_tracking:\n      osc_address: /rot\n      reference_quat: [0.5, 0.5, 0.5, 0.5]\n      sensors:\n        sony:\n          axes_quat: [0.0, 1.0, 0.0, 0.0]\n",
+        )
+        .unwrap();
+        let osc = [0.5, 0.5, 0.5, 0.5];
+        let sony = [0.0, 1.0, 0.0, 0.0];
+        let nx = [0.0, 0.0, 1.0, 0.0];
+        let load = || {
+            renderer::config::Config::load_or_default(&path)
+                .render
+                .and_then(|r| r.binaural)
+                .and_then(|b| b.head_tracking)
+                .expect("head_tracking present")
+        };
+
+        let control = crate::test_support::fixture_control();
+        control.set_config_path(path.clone());
+        {
+            // As seeded from the file, then Nx chosen and not saved.
+            let mut live = control.live.write();
+            let tracking = &mut live.binaural.tracking;
+            tracking.frames[HeadTrackingSource::Osc.index()].reference =
+                HeadPose::from_quat_array(osc);
+            tracking.frames[HeadTrackingSource::Sony.index()].axes =
+                HeadPose::from_quat_array(sony);
+            tracking.source = HeadTrackingSource::Nx;
+            tracking.frame_mut().reference = HeadPose::from_quat_array(nx);
+            tracking.frame_mut().axes = HeadPose::from_quat_array(sony);
+        }
+        persist_ops(&control, &[PersistOp::HEAD_CENTER]);
+        let ht = load();
+        assert_eq!(ht.source, None, "the choice waits for the Save");
+        assert_eq!(ht.frame_quats("nx"), (Some(nx), None));
+        assert_eq!(ht.frame_quats("osc"), (Some(osc), None));
+        assert_eq!(ht.frame_quats("sony"), (None, Some(sony)));
+        persist_ops(&control, &[PersistOp::HEAD_AXES]);
+        let ht = load();
+        assert_eq!(ht.frame_quats("nx"), (Some(nx), Some(sony)));
+        assert_eq!(ht.frame_quats("osc"), (Some(osc), None));
+
+        // Back to identity: the keys go, and the emptied sensor with them.
+        control.live.write().binaural.tracking.frames[HeadTrackingSource::Nx.index()] =
+            Default::default();
+        persist_ops(&control, &[PersistOp::HEAD_CENTER, PersistOp::HEAD_AXES]);
+        let ht = load();
+        assert!(!ht.sensors.contains_key("nx"));
+        assert_eq!(ht.frame_quats("sony"), (None, Some(sony)));
+
+        // The Save writes every sensor's, under its own name.
+        control.live.write().binaural.tracking.frame_mut().reference =
+            HeadPose::from_quat_array(nx);
+        let mut config = renderer::config::Config::load_or_default(&path);
+        store_live_into_config(&control, None, &mut config);
+        let ht = config
+            .render
+            .and_then(|r| r.binaural)
+            .and_then(|b| b.head_tracking)
+            .unwrap();
+        assert_eq!(ht.source.as_deref(), Some("nx"));
+        assert_eq!(ht.frame_quats("nx"), (Some(nx), None));
+        assert_eq!(ht.frame_quats("osc"), (Some(osc), None));
+        assert_eq!(ht.frame_quats("sony"), (None, Some(sony)));
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A source chosen over a stored one this build does not know, and not
+    /// saved before the engine is rebuilt (a track change), is still a
+    /// choice for the next instance: its Save replaces the stored value.
+    /// Without a choice the value goes through the handoff untouched.
+    #[test]
+    fn a_source_choice_survives_the_handoff_to_the_next_instance() {
+        use renderer::config::{Config, live_sidecar_path};
+        use renderer::options::{OptionEnv, RawOptionValue, find, seed_live_from_config};
+        let source_of = |config: &Config| {
+            config
+                .render
+                .as_ref()
+                .and_then(|r| r.binaural.as_ref())
+                .and_then(|b| b.head_tracking.as_ref())
+                .and_then(|h| h.source.clone())
+        };
+        let spec = find("head_tracking_source").unwrap();
+        for (chosen, saved) in [
+            (None, Some("future_tracker")),
+            (Some("osc"), None),
+            (Some("nx"), Some("nx")),
+        ] {
+            let path = temp_config_path(&format!("head-source-handoff-{chosen:?}"));
+            std::fs::write(
+                &path,
+                "render:\n  binaural:\n    head_tracking:\n      source: future_tracker\n",
+            )
+            .unwrap();
+            let sidecar = live_sidecar_path(&path);
+
+            // The instance that takes the choice, then hands over.
+            let before = crate::test_support::fixture_control();
+            let env = OptionEnv::of(&before);
+            let base = Config::load_or_default(&path);
+            seed_live_from_config(
+                &mut before.live.write(),
+                base.render.as_ref().unwrap(),
+                &env,
+            );
+            if let Some(chosen) = chosen {
+                (spec.set)(&mut before.live.write(), &RawOptionValue::Str(chosen), &env).unwrap();
+            }
+            save_live_config_to_path(&before, None, &path, &sidecar).unwrap();
+
+            // The next one seeds from what was handed over, and saves.
+            let after = crate::test_support::fixture_control();
+            let env = OptionEnv::of(&after);
+            let handed = Config::load_or_default(&sidecar);
+            seed_live_from_config(
+                &mut after.live.write(),
+                handed.render.as_ref().unwrap(),
+                &env,
+            );
+            let mut config = Config::load_or_default(&path);
+            store_live_into_config(&after, None, &mut config);
+            assert_eq!(source_of(&config).as_deref(), saved, "{chosen:?}");
+            // The mark is the handoff's only: a Save never writes it.
+            let text = serde_yaml_ng::to_string(&config).unwrap();
+            assert!(!text.contains("source_chosen"), "{text}");
+
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
     }
 
     #[test]

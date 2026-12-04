@@ -421,7 +421,7 @@ pub fn build_renderer_state_json(
                 // Three-pose axis calibration: 0 idle, 1 = turn left next,
                 // 2 = look up next; and whether axes are calibrated at all.
                 "calibrationStep": live.binaural.tracking.calibration.step(),
-                "axesCalibrated": live.binaural.tracking.axes
+                "axesCalibrated": live.binaural.tracking.axes()
                     != renderer::binaural::HeadPose::identity()
             }
         }

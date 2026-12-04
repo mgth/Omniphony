@@ -341,6 +341,25 @@ takes poses from it; OSC poses on the configured address are then ignored,
 and the address and format are left as they are, for when `osc` comes back.
 See `omniphony-renderer/BINAURAL.md`.
 
+> **Not active on this revision.** The engine does not launch, find or
+> supervise the helper yet: that lands with the rest of the series. What a
+> client can rely on now: `source` and `sony_port` are taken, published under
+> `binaural.tracking` and saved; while `nx` or `sony` is selected, OSC poses
+> are ignored and no tracker pose arrives (the manual pose addresses below
+> still work), so a recenter or a calibration capture (`front`, `left`,
+> `up`) is refused for want of one; `binaural.tracking.helper.state` stays
+> `off`.
+> No `starting`, `missing` or other helper state is published, so a client
+> must not wait for one. The helper behaviour described below (a change of
+> source or port (re)starting it, the states it reports) is the contract the
+> series implements.
+
+The recenter reference and the axis calibration belong to the sensor they
+were captured from: each source keeps its own, and selecting another source
+starts from that source's (neutral until captured). In `config.yaml` the OSC
+source's are `head_tracking.reference_quat` / `axes_quat`, the helper
+sources' are under `head_tracking.sensors.<source>`.
+
 | Address | Args | Meaning |
 |---|---|---|
 | `/control/head/orientation` | f×3 (euler °) | Set head pose directly (yaw, pitch, roll). Transient, like the tracker feed. |

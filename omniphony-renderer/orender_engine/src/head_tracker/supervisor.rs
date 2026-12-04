@@ -316,10 +316,14 @@ fn show_inherited(control: &RendererControl, state: &State, spec: Option<&Helper
 }
 
 /// Record that engine `id` wants `spec` (`None`: no helper). If it is the
-/// active engine and that is another helper, the running one's status is
-/// no longer its own: it shows what it inherits for `spec` at once.
+/// active engine, it shows what it inherits for `spec` at once: for another
+/// helper, the running one's status is no longer its own; for the same one
+/// asked for again after another choice (the helper kept running: no frame
+/// was rendered in between), the status is recorded again, under the
+/// selection now in force (`HeadTrackerReport::selection`), or it would
+/// stay hidden until the helper next reports.
 fn set_request_locked(state: &mut State, id: u64, spec: Option<HelperSpec>) {
-    if let Some(sink) = state.sinks.last().filter(|s| s.id == id && s.spec != spec) {
+    if let Some(sink) = state.sinks.last().filter(|s| s.id == id) {
         show_inherited(&sink.control, state, spec.as_ref());
     }
     if let Some(sink) = state.sinks.iter_mut().find(|s| s.id == id) {
@@ -355,10 +359,10 @@ fn refresh_requests(state: &mut State) {
             (revision, spec)
         };
         sink.applied = Some(revision);
-        if sink.spec != spec {
-            let id = sink.id;
-            set_request_locked(state, id, spec);
-        }
+        // Also for the same spec: the options left it and came back, and
+        // the status is to be recorded under the selection now in force.
+        let id = sink.id;
+        set_request_locked(state, id, spec);
     }
 }
 
