@@ -39,12 +39,14 @@ pub struct Sample {
 }
 
 #[derive(Deserialize)]
-struct Wire {
+struct Wire<'a> {
     version: u32,
     quaternion: [f64; 4],
-    // A non-string device must not cost the pose: read it loosely.
-    #[serde(default)]
-    device: Option<serde_json::Value>,
+    // Optional metadata must not cost the pose: whatever JSON value it is,
+    // it is skipped as an unknown field's would be (no number is ranged, no
+    // nesting followed), and decoded only when it is a string.
+    #[serde(default, borrow)]
+    device: Option<&'a serde_json::value::RawValue>,
 }
 
 /// Validate and decode one datagram. The error says why it was rejected.
@@ -56,7 +58,10 @@ pub fn decode(bytes: &[u8]) -> Result<Sample, &'static str> {
     if bytes.trim_ascii_start().first() != Some(&b'{') {
         return Err("invalid telemetry JSON (expected an object)");
     }
-    let wire: Wire = serde_json::from_slice(bytes).map_err(|_| "invalid telemetry JSON")?;
+    // The whole datagram, not only the fields read: serde skips the others
+    // without looking at their encoding.
+    let text = std::str::from_utf8(bytes).map_err(|_| "telemetry is not valid UTF-8")?;
+    let wire: Wire = serde_json::from_str(text).map_err(|_| "invalid telemetry JSON")?;
     if wire.version != 2 {
         return Err("unsupported telemetry version (expected 2)");
     }
@@ -68,10 +73,12 @@ pub fn decode(bytes: &[u8]) -> Result<Sample, &'static str> {
         return Err("degenerate quaternion");
     }
     let [w, x, y, z] = wire.quaternion.map(|v| (v / norm) as f32);
-    let device = match wire.device {
-        Some(serde_json::Value::String(s)) => Some(s.chars().take(MAX_DEVICE_CHARS).collect()),
-        _ => None,
-    };
+    let device = wire
+        .device
+        .map(|raw| raw.get())
+        .filter(|raw| raw.starts_with('"'))
+        .and_then(|raw| serde_json::from_str::<String>(raw).ok())
+        .map(|name| name.chars().take(MAX_DEVICE_CHARS).collect());
     Ok(Sample {
         xyzw: [x, y, z, w],
         device,
@@ -81,9 +88,80 @@ pub fn decode(bytes: &[u8]) -> Result<Sample, &'static str> {
 /// Bind the loopback input. No `SO_REUSEADDR`: if another consumer owns the
 /// port, fail clearly rather than share or steal it.
 pub fn bind(port: u16) -> std::io::Result<UdpSocket> {
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, port))?;
+    let socket = bind_loopback(port)?;
     socket.set_read_timeout(Some(POLL))?;
     Ok(socket)
+}
+
+#[cfg(not(windows))]
+fn bind_loopback(port: u16) -> std::io::Result<UdpSocket> {
+    UdpSocket::bind((Ipv4Addr::LOCALHOST, port))
+}
+
+/// Windows lets a default bind to a specific address succeed while another
+/// socket of the same user holds the port on the wildcard address, and then
+/// takes the loopback traffic from it. `SO_EXCLUSIVEADDRUSE`, set before the
+/// bind, makes that a conflict (`WSAEADDRINUSE`) like any other owner of the
+/// port, and keeps a later socket from doing the same to this one. `std`
+/// binds as it creates the socket, so this one is made by hand.
+#[cfg(windows)]
+fn bind_loopback(port: u16) -> std::io::Result<UdpSocket> {
+    use std::os::windows::io::FromRawSocket as _;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, IN_ADDR, IN_ADDR_0, INVALID_SOCKET, IPPROTO_UDP, SO_EXCLUSIVEADDRUSE, SOCK_DGRAM,
+        SOCKADDR, SOCKADDR_IN, SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
+        WSAGetLastError, WSASocketW, bind, setsockopt,
+    };
+    // `std` starts Winsock with the first socket it makes.
+    drop(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?);
+    let last_error = || std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+    // SAFETY: plain Winsock calls on a socket this function owns; the
+    // option value and the address are valid for the lengths given.
+    unsafe {
+        let raw = WSASocketW(
+            AF_INET as i32,
+            SOCK_DGRAM,
+            IPPROTO_UDP,
+            std::ptr::null(),
+            0,
+            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+        );
+        if raw == INVALID_SOCKET {
+            return Err(last_error());
+        }
+        // Owned from here: closed on every return.
+        let socket = UdpSocket::from_raw_socket(raw as _);
+        let exclusive: i32 = 1;
+        if setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            (&raw const exclusive).cast(),
+            std::mem::size_of::<i32>() as i32,
+        ) != 0
+        {
+            return Err(last_error());
+        }
+        let address = SOCKADDR_IN {
+            sin_family: AF_INET,
+            sin_port: port.to_be(),
+            sin_addr: IN_ADDR {
+                S_un: IN_ADDR_0 {
+                    S_addr: u32::from(Ipv4Addr::LOCALHOST).to_be(),
+                },
+            },
+            sin_zero: [0; 8],
+        };
+        if bind(
+            raw,
+            (&raw const address).cast::<SOCKADDR>(),
+            std::mem::size_of::<SOCKADDR_IN>() as i32,
+        ) != 0
+        {
+            return Err(last_error());
+        }
+        Ok(socket)
+    }
 }
 
 /// Receive until shutdown. Returns `Err` only for fatal errors (port in use,
@@ -108,7 +186,19 @@ pub fn run(port: u16, out: &mut Output, shutdown: &Shutdown) -> Result<()> {
         }
     };
 
+    let mut timeout = POLL;
     while !shutdown.requested() {
+        // A pose the OSC rate cap holds back is due before the next poll:
+        // wake for it.
+        let wait = out
+            .pending_due(Instant::now())
+            .map_or(POLL, |due| due.clamp(Duration::from_millis(1), POLL));
+        if wait != timeout {
+            socket
+                .set_read_timeout(Some(wait))
+                .context("setting the receive timeout")?;
+            timeout = wait;
+        }
         match socket.recv_from(&mut buf) {
             Ok((len, _)) => match decode(&buf[..len]) {
                 Ok(sample) => stream.sample(sample, Instant::now(), out),
@@ -119,7 +209,9 @@ pub fn run(port: u16, out: &mut Output, shutdown: &Shutdown) -> Result<()> {
             Err(e) if e.raw_os_error() == Some(WSAEMSGSIZE) => note_invalid("datagram too large"),
             Err(e) => return Err(e).context("receiving Sony Head Tracker telemetry"),
         }
-        stream.tick(Instant::now(), out);
+        let now = Instant::now();
+        stream.tick(now, out);
+        out.tick(now);
     }
     Ok(())
 }
@@ -226,6 +318,50 @@ mod tests {
         assert_eq!(s.device, None);
         let s = decode(br#"{"version":2,"quaternion":[1,0,0,0],"device":null}"#).unwrap();
         assert_eq!(s.device, None);
+        // Whatever valid JSON the device is, the pose is kept, as it is
+        // when the same value sits in a field nobody reads.
+        let deep = format!("{}{}", "[".repeat(1000), "]".repeat(1000));
+        for value in [
+            "1e400",
+            "-1e400",
+            "1.5",
+            "true",
+            "[]",
+            "{\"a\":[1,{}]}",
+            &deep,
+        ] {
+            for field in ["device", "other"] {
+                let json = format!(r#"{{"version":2,"{field}":{value},"quaternion":[1,0,0,0]}}"#);
+                let s = decode(json.as_bytes())
+                    .unwrap_or_else(|why| panic!("{field} = {:.40}: {why}", value));
+                assert_eq!(s.xyzw, [0.0, 0.0, 0.0, 1.0]);
+                assert_eq!(s.device, None);
+            }
+        }
+        // An escaped name is decoded, and still bounded.
+        let s =
+            decode(br#"{"version":2,"quaternion":[1,0,0,0],"device":"WH \u00e9 \"x\""}"#).unwrap();
+        assert_eq!(s.device.as_deref(), Some("WH \u{e9} \"x\""));
+    }
+
+    /// Bytes that are not UTF-8 make no sample wherever they are: in a
+    /// field that is read, in one that is not, in a key, between values.
+    #[test]
+    fn a_datagram_that_is_not_utf8_is_rejected_whole() {
+        let cases: [&[u8]; 5] = [
+            b"{\"version\":2,\"quaternion\":[1,0,0,0],\"other\":\"\xff\"}",
+            b"{\"version\":2,\"quaternion\":[1,0,0,0],\"device\":\"\xc3\"}",
+            b"{\"version\":2,\"quaternion\":[1,0,0,0],\"k\xfe\":1}",
+            b"{\"other\":\"\xed\xa0\x80\",\"version\":2,\"quaternion\":[1,0,0,0]}",
+            b"{\"version\":2,\"quaternion\":[1,0,0,0]}\xff",
+        ];
+        for bytes in cases {
+            rejected(bytes);
+        }
+        // The same fields in valid UTF-8 are a sample.
+        assert!(
+            decode("{\"version\":2,\"quaternion\":[1,0,0,0],\"other\":\"é\"}".as_bytes()).is_ok()
+        );
     }
 
     #[test]
@@ -300,6 +436,25 @@ mod tests {
         // Dropping the socket really releases the port.
         drop(socket);
         let _reclaimed = bind(addr.port()).unwrap();
+    }
+
+    /// A consumer that listens on every address owns the port too: the
+    /// helper must not take its loopback traffic (Windows would let a
+    /// default bind do so), and nobody takes the helper's afterwards.
+    #[test]
+    fn a_port_held_on_the_wildcard_address_is_occupied() {
+        let owner = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = owner.local_addr().unwrap().port();
+        assert!(bind(port).is_err(), "bound next to a wildcard owner");
+        drop(owner);
+        let mine = bind(port).unwrap();
+        assert!(mine.local_addr().unwrap().ip().is_loopback());
+        assert!(UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_err());
+        #[cfg(windows)]
+        assert!(
+            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_err(),
+            "a wildcard bind took the port from the helper"
+        );
     }
 
     /// The stream's rules on a clock the test holds: the name kept while it

@@ -1,6 +1,5 @@
 //! Command-line surface (clap) and logging setup.
 
-use std::io::Write as _;
 use std::sync::LazyLock;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -81,7 +80,7 @@ pub struct RunArgs {
 
     /// osc: exponential smoothing in [0, 1): 0 = instant, higher = smoother/laggier.
     #[arg(long, default_value_t = 0.0, value_parser = parse_smoothing)]
-    pub smoothing: f32,
+    pub smoothing: f64,
 
     /// osc: capture the startup orientation as "forward" immediately
     /// (yaw about the sensor's Z axis).
@@ -130,9 +129,10 @@ pub fn parse_max_hz(s: &str) -> Result<f64, String> {
     Ok(hz)
 }
 
-/// Parse the OSC smoothing factor: a number in `[0, 1)`, used as given.
-pub fn parse_smoothing(s: &str) -> Result<f32, String> {
-    let smoothing: f32 = s
+/// Parse the OSC smoothing factor: a number in `[0, 1)`, used as given (in
+/// `f64`: an `f32` would round the factors closest to 1 up to 1).
+pub fn parse_smoothing(s: &str) -> Result<f64, String> {
+    let smoothing: f64 = s
         .parse()
         .map_err(|e| format!("{s:?} is not a number: {e}"))?;
     if !(0.0..1.0).contains(&smoothing) {
@@ -168,7 +168,9 @@ const LOG_DRAIN: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The log's lines; `None` inside when their thread cannot be started.
 static LOG: LazyLock<Option<Lines>> = LazyLock::new(|| {
-    let write = |line: &[u8]| std::io::stderr().write_all(line);
+    // A reader that pauses is waited for (the queue drops the oldest lines
+    // meanwhile), so logging resumes when it reads again.
+    let write = |line: &[u8]| crate::pipe::write_all(crate::pipe::Stream::Stderr, line);
     Lines::spawn("log", LOG_LINES, write, |_| {}).ok()
 });
 
@@ -178,7 +180,7 @@ struct LogWriter;
 impl std::io::Write for LogWriter {
     fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
         if let Some(log) = &*LOG {
-            log.push(line.to_vec(), true);
+            log.push(line.to_vec(), crate::lines::Kind::Sample);
         }
         Ok(line.len())
     }
@@ -229,7 +231,19 @@ mod tests {
         for (text, value) in [("0", 0.0), ("0.5", 0.5), ("0.99", 0.99), ("0.999", 0.999)] {
             assert_eq!(parse_smoothing(text), Ok(value), "{text}");
         }
-        for bad in ["1", "1.5", "-0.1", "NaN", "nan", "inf", "-inf", "", "x"] {
+        assert_eq!(parse_smoothing("0.99999999"), Ok(0.999_999_99));
+        for bad in [
+            "1",
+            "1.5",
+            "-0.1",
+            "NaN",
+            "nan",
+            "inf",
+            "-inf",
+            "",
+            "x",
+            "0.99999999999999999999",
+        ] {
             assert!(parse_smoothing(bad).is_err(), "{bad:?}");
         }
         let args = [

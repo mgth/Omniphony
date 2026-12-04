@@ -1,19 +1,20 @@
 //! `omniphony-tracker`: reads a head tracker and outputs head orientation.
 //!
-//! The engine launches it as a child process with `--output stdio` (so the
-//! Bluetooth stack is never linked into the engine) and reads the line
-//! protocol described in `README.md`. `--output osc` is for standalone use.
+//! Made to run as a child process of the engine with `--output stdio` (so
+//! the Bluetooth stack is never linked into the engine), which reads the
+//! line protocol described in `README.md`. `--output osc` is for standalone
+//! use.
 
 mod cli;
 mod lines;
 #[cfg(feature = "nx")]
 mod nx;
 mod output;
+mod pipe;
 mod pose;
 mod shutdown;
 mod sony;
 
-use std::io::BufRead as _;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -88,14 +89,19 @@ fn run(args: RunArgs) -> ExitCode {
     };
     out.update(|_| {}); // `starting`
 
-    match run_source(&args, &mut out, &shutdown) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            let message = format!("{e:#}");
-            error!("{message}");
-            out.set_state(State::Error, Some(message));
-            ExitCode::FAILURE
-        }
+    let ran = run_source(&args, &mut out, &shutdown);
+    if let Err(e) = &ran {
+        let message = format!("{e:#}");
+        error!("{message}");
+        out.set_state(State::Error, Some(message));
+    }
+    // The last lines are written here: a failure to write them is known
+    // only after it, and decides the exit code like an earlier one.
+    drop(out);
+    if ran.is_err() || shutdown.failed() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
@@ -132,15 +138,62 @@ fn run_source(args: &RunArgs, out: &mut Output, shutdown: &Shutdown) -> Result<(
 
 /// Background thread for `--output osc`: each line on stdin requests a
 /// recenter. EOF only stops the reader (standalone runs may have no stdin).
+///
+/// Only the newline matters, so the input is scanned in fixed chunks: a
+/// line of any length costs no memory, and bytes that are no text do not
+/// end the reader.
+///
+/// Started from a job-controlling shell with `&`, the helper is in the
+/// background of a terminal: reading it would stop the whole process
+/// (`SIGTTIN`), tracking included, and so would logging to it when the
+/// terminal is set to stop background output (`SIGTTOU`, `stty tostop`).
+/// Both signals are ignored: the read then fails instead, and the reader
+/// tries again later (Enter works once the helper is brought to the
+/// foreground); the log is written. A pipe is read as before.
 fn spawn_recenter_reader(flag: Arc<AtomicBool>) {
+    #[cfg(unix)]
+    // SAFETY: sets two signals' disposition to "ignore", before the thread
+    // that reads the terminal exists.
+    unsafe {
+        libc::signal(libc::SIGTTIN, libc::SIG_IGN);
+        libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+    }
     let _ = std::thread::Builder::new()
         .name("recenter-stdin".into())
         .spawn(move || {
-            for line in std::io::stdin().lock().lines() {
-                match line {
-                    Ok(_) => flag.store(true, Ordering::Relaxed),
+            let mut chunk = [0_u8; 256];
+            loop {
+                match pipe::read_stdin(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        if chunk[..read].contains(&b'\n') {
+                            flag.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    Err(e) if background_terminal_read(&e) => {
+                        std::thread::sleep(BACKGROUND_RETRY);
+                    }
                     Err(_) => break,
                 }
             }
         });
+}
+
+/// How often a helper in the background of its terminal looks whether it
+/// may read it now.
+const BACKGROUND_RETRY: Duration = Duration::from_millis(500);
+
+/// Whether a read of stdin failed because it is a terminal this process is
+/// in the background of (`EIO`, with `SIGTTIN` ignored).
+fn background_terminal_read(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: `isatty` only queries descriptor 0.
+        error.raw_os_error() == Some(libc::EIO) && unsafe { libc::isatty(libc::STDIN_FILENO) } == 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
 }
