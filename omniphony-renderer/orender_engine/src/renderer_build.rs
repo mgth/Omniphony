@@ -572,13 +572,16 @@ pub fn seed_control_from_render_config(
                     }
                 }
                 if let Some(ht) = bin.head_tracking.as_ref() {
-                    if let Some(q) = ht.reference_quat {
-                        live.binaural.tracking.reference =
-                            renderer::binaural::HeadPose::from_quat_array(q);
-                    }
-                    if let Some(q) = ht.axes_quat {
-                        live.binaural.tracking.axes =
-                            renderer::binaural::HeadPose::from_quat_array(q);
+                    // Each source's sensor has its own.
+                    for source in renderer::binaural::HeadTrackingSource::EACH {
+                        let (reference, axes) = ht.frame_quats(source.as_str());
+                        let frame = &mut live.binaural.tracking.frames[source.index()];
+                        if let Some(q) = reference {
+                            frame.reference = renderer::binaural::HeadPose::from_quat_array(q);
+                        }
+                        if let Some(q) = axes {
+                            frame.axes = renderer::binaural::HeadPose::from_quat_array(q);
+                        }
                     }
                 }
             }
