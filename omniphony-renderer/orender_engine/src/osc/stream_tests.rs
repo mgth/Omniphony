@@ -9,7 +9,9 @@ use renderer::test_support::fixture_control;
 use rosc::{OscMessage, OscPacket, OscType};
 use runtime_control::osc_contract;
 
-use super::test_support::{SERIAL, listening_sender};
+use super::test_support::{
+    SERIAL, free_port, listen_on_both, listening_sender, listening_sender_on,
+};
 use runtime_control::osc_contract::stream::{MAX_PACKET, read_frame};
 
 struct Client {
@@ -80,6 +82,77 @@ fn flatten(packet: OscPacket, out: &mut impl FnMut(OscMessage)) {
 
 fn position(messages: &[OscMessage], addr: &str) -> Option<usize> {
     messages.iter().position(|m| m.addr == addr)
+}
+
+/// A port number whose TCP side is held by `holder` while its UDP side was
+/// free a moment ago: what `free_port` hands out when a loopback connection
+/// elsewhere uses that number as its ephemeral end.
+fn port_taken_on_tcp_only() -> (std::net::TcpListener, u16) {
+    for _ in 0..64 {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        if std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok() {
+            return (holder, port);
+        }
+    }
+    panic!("no TCP port whose UDP twin is free");
+}
+
+/// With its TCP port held elsewhere the listener still binds the datagram
+/// port and runs, but says that it has no stream transport.
+#[test]
+fn a_listener_whose_stream_port_is_taken_reports_datagrams_only() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let control = fixture_control();
+    let mut sender = super::test_support::test_sender();
+    sender.attach_renderer_control(std::sync::Arc::clone(&control));
+    // The UDP side can be taken between the probe and the bind: try again.
+    for _ in 0..8 {
+        let (holder, port) = port_taken_on_tcp_only();
+        sender.start_listener(port, false).unwrap();
+        if !sender.is_listening() {
+            continue;
+        }
+        assert!(
+            !sender.stream_bound_at_start(),
+            "the stream port {port} is held by another socket"
+        );
+        drop(holder);
+        // A restart brings the stream transport back, on the same port once
+        // its holder is gone. That port, like the fallbacks from `free_port`
+        // (free on UDP only), can be taken by another test meanwhile: retry
+        // until one is free on both, and fail if none is.
+        let restarted = listen_on_both(
+            &mut sender,
+            std::iter::once(port).chain(std::iter::repeat_with(free_port).take(8)),
+        );
+        assert!(
+            restarted.is_some(),
+            "a restart on a port free on both transports binds them both"
+        );
+        drop(sender);
+        return;
+    }
+    panic!("the datagram port was never free");
+}
+
+/// The test helper never hands out a datagram-only listener: a stream client
+/// can always connect to the port it returns (the 2026-12-04 CI flake).
+#[test]
+fn the_test_helper_skips_a_port_whose_stream_side_is_taken() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let control = fixture_control();
+    let (_holder, taken) = port_taken_on_tcp_only();
+    let (sender, port) = listening_sender_on(
+        &control,
+        std::iter::once(taken).chain(std::iter::repeat_with(free_port).take(8)),
+    );
+    assert_ne!(port, taken, "the datagram-only port is skipped");
+    assert!(sender.stream_bound_at_start());
+    let mut client = Client::connect(port);
+    client.send(osc_contract::SYNC, vec![]);
+    assert!(client.until(osc_contract::SYNC_ACK).is_some());
+    drop(sender);
 }
 
 /// A stream client registers like a datagram client and gets the snapshot,
