@@ -572,14 +572,7 @@ pub fn seed_control_from_render_config(
                     }
                 }
                 if let Some(ht) = bin.head_tracking.as_ref() {
-                    if let Some(q) = ht.reference_quat {
-                        live.binaural.tracking.reference =
-                            renderer::binaural::HeadPose::from_quat_array(q);
-                    }
-                    if let Some(q) = ht.axes_quat {
-                        live.binaural.tracking.axes =
-                            renderer::binaural::HeadPose::from_quat_array(q);
-                    }
+                    seed_stored_frames(&mut live, ht, false, |_| false);
                 }
             }
         }
@@ -592,6 +585,101 @@ pub fn seed_control_from_render_config(
         control.bump_geometry_generation();
     }
     requires_rebuild || model_changed
+}
+
+/// Apply the recenter references and axis calibrations `ht` stores, each
+/// to the sensor that names it (its OSC address, its Sony port). With
+/// `keep_learnt`, a sensor the table already has a frame for keeps it.
+fn seed_stored_frames(
+    live: &mut renderer::live_params::LiveParams,
+    ht: &renderer::config::HeadTrackingConfig,
+    keep_learnt: bool,
+    skip: impl Fn(&renderer::binaural::SensorId) -> bool,
+) {
+    for source in renderer::binaural::HeadTrackingSource::EACH {
+        let (reference, axes) = ht.frame_quats(source.as_str());
+        if reference.is_none() && axes.is_none() {
+            continue;
+        }
+        let Some(sensor) = renderer::options::stored_sensor(ht, source) else {
+            continue;
+        };
+        if skip(&sensor) || keep_learnt && live.binaural.tracking.frames.get(&sensor).is_some() {
+            continue;
+        }
+        let pose = |q: Option<[f32; 4]>| {
+            q.map_or_else(
+                renderer::binaural::HeadPose::identity,
+                renderer::binaural::HeadPose::from_quat_array,
+            )
+        };
+        let frame = renderer::binaural::SensorFrame {
+            reference: pose(reference),
+            axes: pose(axes),
+        };
+        if !live.binaural.tracking.frames.set(sensor.clone(), frame) {
+            log::warn!(
+                "head tracking: the frame stored for {sensor:?} is not applied: \
+                 {} sensors are calibrated in this session already",
+                renderer::binaural::KnownFrames::MAX
+            );
+        }
+    }
+}
+
+fn head_tracking_of(
+    render: Option<&renderer::config::RenderConfig>,
+) -> Option<&renderer::config::HeadTrackingConfig> {
+    render
+        .and_then(|r| r.binaural.as_ref())
+        .and_then(|b| b.head_tracking.as_ref())
+}
+
+/// After a boot whose config `running` is not the file as saved
+/// (command-line flags, a live-handoff sidecar): the frames the saved
+/// profile `permanent` holds, under the sensors that profile names, so
+/// selecting one of those sensors again finds its calibration. A sensor
+/// `running` names is its own, neutral included (a reset is stored as no
+/// frame): the file's frame for it is not applied, nor for a sensor the
+/// table has a frame for already.
+pub fn seed_permanent_frames(
+    control: &RendererControl,
+    permanent: Option<&renderer::config::RenderConfig>,
+    running: Option<&renderer::config::RenderConfig>,
+) {
+    let Some(ht) = head_tracking_of(permanent) else {
+        return;
+    };
+    // A config without head tracking names the default sensors.
+    let default = renderer::config::HeadTrackingConfig::default();
+    let running = head_tracking_of(running).unwrap_or(&default);
+    let named: Vec<renderer::binaural::SensorId> = renderer::binaural::HeadTrackingSource::EACH
+        .into_iter()
+        .filter_map(|source| renderer::options::stored_sensor(running, source))
+        .collect();
+    seed_stored_frames(&mut control.live.write(), ht, true, |sensor| {
+        named.contains(sensor)
+    });
+}
+
+/// [`seed_permanent_frames`] from the file at `path` as saved (read without
+/// any live-handoff sidecar), for a host running `profile` on `running`.
+/// Every way a host comes up on a config that may not be the file (a start,
+/// a decoder-less start, a standby resume adopting a handoff) calls it once
+/// the running config is seeded.
+pub fn seed_saved_frames(
+    control: &RendererControl,
+    path: &std::path::Path,
+    profile: &str,
+    running: Option<&RenderConfig>,
+) {
+    // Read quietly: a file that fails to parse is reported by the caller.
+    let saved = renderer::config::Config::load(path).ok();
+    seed_permanent_frames(
+        control,
+        saved.as_ref().and_then(|c| c.profile_render(profile)),
+        running,
+    );
 }
 
 /// Seed the host-runtime live state (monitoring cadences, ramp mode, declared
@@ -745,6 +833,11 @@ pub fn seed_host_state(control: &RendererControl, seed: &HostStateSeed<'_>) {
     let (meter_hz, diag_hz) = seed.cadence_defaults_hz;
     control.set_cadence_defaults_hz(meter_hz, diag_hz);
     seed_runtime_state_from_render_config(control, seed.render_cfg);
+    if let Some(path) = seed.config_path
+        && let Some(profile) = renderer::config::running_profile_name(path)
+    {
+        seed_saved_frames(control, path, &profile, seed.render_cfg);
+    }
 }
 
 /// Re-apply a render config to a RUNNING engine — the live profile switch
@@ -1184,6 +1277,78 @@ mod tests {
             let switched = renderer::options::options_json(&switched.live.read());
             assert_eq!(booted, switched, "{name}");
         }
+    }
+
+    /// A config applied to the running engine brings each sensor's recenter
+    /// reference and calibration with its options: the OSC sensor's are
+    /// those of the address the config names, also when that address is
+    /// another one than the profile before had (whose captures do not carry
+    /// over), and a config without any starts neutral.
+    #[test]
+    fn a_profile_switch_brings_each_sensors_captures_with_its_address() {
+        use renderer::binaural::{HeadPose, HeadTrackingSource, SensorFrame};
+        let config = |yaml: &str| -> RenderConfig { serde_yaml_ng::from_str(yaml).unwrap() };
+        let first = config(
+            "binaural:\n  head_tracking:\n    osc_address: /first\n    reference_quat: [0.5, 0.5, 0.5, 0.5]\n    sensors:\n      nx:\n        axes_quat: [0.0, 1.0, 0.0, 0.0]\n",
+        );
+        let second = config(
+            "binaural:\n  head_tracking:\n    osc_address: /second\n    axes_quat: [0.0, 0.0, 1.0, 0.0]\n",
+        );
+        let bare = config("binaural:\n  head_tracking:\n    osc_address: /third\n");
+        let pose = HeadPose::from_quat_array;
+        let renderer = built_with(None);
+        let control = renderer.renderer_control();
+        let frame =
+            |source: HeadTrackingSource| control.live.read().binaural.tracking.frame_of(source);
+
+        apply_render_config_live(&control, &first).expect("first");
+        assert_eq!(
+            frame(HeadTrackingSource::Osc),
+            SensorFrame {
+                reference: pose([0.5, 0.5, 0.5, 0.5]),
+                axes: HeadPose::identity(),
+            }
+        );
+        assert_eq!(
+            frame(HeadTrackingSource::Nx).axes,
+            pose([0.0, 1.0, 0.0, 0.0])
+        );
+        apply_render_config_live(&control, &second).expect("second");
+        assert_eq!(
+            frame(HeadTrackingSource::Osc),
+            SensorFrame {
+                reference: HeadPose::identity(),
+                axes: pose([0.0, 0.0, 1.0, 0.0]),
+            }
+        );
+        assert_eq!(frame(HeadTrackingSource::Nx), SensorFrame::default());
+        apply_render_config_live(&control, &bare).expect("bare");
+        assert_eq!(frame(HeadTrackingSource::Osc), SensorFrame::default());
+        // Tracking off, its captures named by `osc_sensor`: filed under
+        // that address, applied when it is set again and to no other.
+        let off = config(
+            "binaural:\n  head_tracking:\n    osc_sensor: /first\n    reference_quat: [0.5, 0.5, 0.5, 0.5]\n",
+        );
+        apply_render_config_live(&control, &off).expect("off");
+        assert_eq!(control.live.read().binaural.tracking.address, None);
+        assert_eq!(frame(HeadTrackingSource::Osc), SensorFrame::default());
+        control.live.write().binaural.tracking.address = Some("/second".into());
+        assert_eq!(frame(HeadTrackingSource::Osc), SensorFrame::default());
+        control.live.write().binaural.tracking.address = Some("/first".into());
+        assert_eq!(
+            frame(HeadTrackingSource::Osc).reference,
+            pose([0.5, 0.5, 0.5, 0.5])
+        );
+        // And back: the first profile's own again.
+        apply_render_config_live(&control, &first).expect("first again");
+        assert_eq!(
+            frame(HeadTrackingSource::Osc).reference,
+            pose([0.5, 0.5, 0.5, 0.5])
+        );
+        assert_eq!(
+            control.live.read().binaural.tracking.address.as_deref(),
+            Some("/first")
+        );
     }
 
     /// The demonstration backend is for contributors: a release build (no

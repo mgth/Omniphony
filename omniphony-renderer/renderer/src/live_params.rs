@@ -591,9 +591,9 @@ impl Default for BinauralReverb {
 pub struct BrirLiveParams {
     /// Keep every measured head orientation resident (head tracking) rather
     /// than only the one nearest straight ahead. `None` follows the
-    /// head-tracking input: orientations are loaded when an OSC address is
-    /// configured, otherwise a single one — the memory difference is the
-    /// whole set versus one orientation of it.
+    /// head-tracking input: orientations are loaded when it is in use (an OSC
+    /// address configured, or a helper source), otherwise a single one — the
+    /// memory difference is the whole set versus one orientation of it.
     pub head_tracking: Option<bool>,
     /// Longest response kept, seconds (`0` = whole responses).
     pub max_length_s: f32,
@@ -699,6 +699,14 @@ impl Default for BinauralLiveParams {
 }
 
 impl BinauralLiveParams {
+    /// Set the head pose by hand (a client's orientation or quaternion):
+    /// the pose is then nobody's stream's, also when it equals the one a
+    /// stream left, and a change of sensor leaves it alone.
+    pub fn set_manual_pose(&mut self, pose: crate::binaural::HeadPose) {
+        self.head_pose = pose;
+        self.tracking.pose_from_stream = false;
+    }
+
     /// Whether the virtual-speaker path feeds the binaural stage: the
     /// `Cascaded` mode, or a BRIR source, which only knows its loudspeakers
     /// and so has everything panned onto them whatever the mode says.
@@ -1958,6 +1966,13 @@ pub struct RendererControl {
     /// BRIR stage's worker, read by the state snapshot.
     pub binaural_brir_status: ArcSwap<crate::binaural::BrirStatus>,
 
+    /// What the head-tracker helper last reported (or the engine's own
+    /// `off` / `missing`), with the helper it is about. Written by the
+    /// engine's tracker supervisor on the helper's status lines — never per
+    /// pose — and read by the snapshot, which shows it only under the
+    /// options of that helper.
+    pub head_tracker_status: ArcSwap<crate::binaural::HeadTrackerReport>,
+
     /// What the output correction stage last prepared: per output, the
     /// filter file, its length, or why it plays unfiltered. Written by the
     /// stage's worker, read by the state snapshot.
@@ -2168,6 +2183,68 @@ fn debug_assert_bumped_after_publish() {
     );
 }
 
+/// The live cell's publish hook ([`LiveCell::with_publish_hook`]): bump
+/// `binaural.tracking.helper_revision` when a write changes an option the
+/// tracker helper depends on — the source, the Sony port or the output
+/// mode — and keep it otherwise, whatever the writer left there. And forget
+/// the tracker's samples when a write changes the stream they come from
+/// (`HeadTracking::same_stream`) or a helper source's output mode, in the
+/// same publication, whichever path the option was written by.
+///
+/// Runs on the writer's thread. The comparison is the control side's: the
+/// render thread then compares one integer per frame. The render thread's
+/// own rare writes (a clipping frame folding into the master gain) run it
+/// too, after the clone of the whole params a write costs anyway.
+pub fn note_tracking_writes(base: &LiveParams, draft: &mut LiveParams) {
+    let (old, new) = (&base.binaural, &draft.binaural);
+    let changed = old.output_mode != new.output_mode
+        || old.tracking.source != new.tracking.source
+        || old.tracking.sony_port != new.tracking.sony_port;
+    // A helper source's poses are refused while the output is not binaural,
+    // so the sample from before is not its latest.
+    let refused = old.output_mode != new.output_mode && new.tracking.source.uses_helper();
+    // Which helper is called for, if any: another one is another selection,
+    // also when it is the one of before chosen again.
+    let wanted = |b: &BinauralLiveParams| {
+        (b.output_mode == OutputMode::Binaural && b.tracking.source.uses_helper()).then(|| {
+            (
+                b.tracking.source,
+                crate::binaural::HelperSpec::port_for(&b.tracking),
+            )
+        })
+    };
+    let reselected = wanted(old) != wanted(new);
+    draft.binaural.tracking.helper_revision =
+        base.binaural.tracking.helper_revision + u64::from(changed);
+    draft.binaural.tracking.helper_selection =
+        base.binaural.tracking.helper_selection + u64::from(reselected);
+    // The sessions ended stay ended, whatever replaced the params (a profile
+    // applied to the running engine starts from the defaults).
+    draft.binaural.tracking.helper_session = base
+        .binaural
+        .tracking
+        .helper_session
+        .max(draft.binaural.tracking.helper_session);
+    if reselected {
+        // Whatever fed the head came from the helper of before.
+        draft.binaural.tracking.helper_fed = false;
+    }
+    if refused || !base.binaural.tracking.same_sensor(&draft.binaural.tracking) {
+        // The pose the sensor of before left is not the new one's, which may
+        // never send any: the head goes back to the front, unless the pose
+        // in use was set by hand, before or in this write
+        // (`BinauralLiveParams::set_manual_pose`). The same sensor read in
+        // another format keeps its pose: the next packet corrects it.
+        if draft.binaural.tracking.pose_from_stream {
+            draft.binaural.head_pose = crate::binaural::HeadPose::identity();
+        }
+        draft.binaural.tracking.pose_from_stream = false;
+    }
+    if refused || !base.binaural.tracking.same_stream(&draft.binaural.tracking) {
+        draft.binaural.tracking.forget_samples();
+    }
+}
+
 impl RendererControl {
     /// Create a new `RendererControl` and wrap it in an `Arc`.
     ///
@@ -2183,7 +2260,7 @@ impl RendererControl {
     ) -> Arc<Self> {
         Arc::new(Self {
             measurement: crate::measurement::MeasurementControl::default(),
-            live: LiveCell::new(live),
+            live: LiveCell::with_publish_hook(live, note_tracking_writes),
             topology: ArcSwap::new(Arc::new(initial_topology)),
             editable_layout: Mutex::new(editable_layout),
             backend_rebuild_params: RwLock::new(backend_rebuild_params),
@@ -2192,6 +2269,9 @@ impl RendererControl {
             config_dirty: AtomicBool::new(false),
             binaural_hrir_status: ArcSwap::from_pointee(crate::binaural::HrirStatus::default()),
             binaural_brir_status: ArcSwap::from_pointee(crate::binaural::BrirStatus::default()),
+            head_tracker_status: ArcSwap::from_pointee(
+                crate::binaural::HeadTrackerReport::default(),
+            ),
             output_correction_status: ArcSwap::from_pointee(
                 crate::output_correction::OutputCorrectionStatus::default(),
             ),
@@ -2734,6 +2814,84 @@ impl RendererControl {
         self.bump_live_state();
     }
 
+    /// The head-tracker helper's last status and the helper it is about
+    /// (see the field). Derefs to the status.
+    pub fn head_tracker_status(&self) -> Arc<crate::binaural::HeadTrackerReport> {
+        self.head_tracker_status.load_full()
+    }
+
+    /// Record a head-tracker status about no helper in particular (`off`,
+    /// the engine's own failures) and get it broadcast, when it differs.
+    pub fn set_head_tracker_status(&self, status: crate::binaural::HeadTrackerStatus) {
+        let selection = self.live.read().binaural.tracking.helper_selection;
+        self.store_head_tracker_report(crate::binaural::HeadTrackerReport {
+            status,
+            about: None,
+            selection,
+        });
+    }
+
+    /// Record the status of the helper `about` names, as reported for the
+    /// selection `selection` — the value of
+    /// [`HeadTracking::helper_selection`](crate::binaural::HeadTracking::helper_selection)
+    /// its producer was started under, which it carries with each report —
+    /// and get it broadcast, only when it differs, so a helper repeating
+    /// itself costs nothing (the spec is cloned only then).
+    ///
+    /// A report that is not about what the options call for now is refused
+    /// (`false`) and replaces nothing: another helper's, or the same
+    /// helper's from before it was left and chosen again, delivered late.
+    pub fn set_head_tracker_status_about(
+        &self,
+        status: crate::binaural::HeadTrackerStatus,
+        about: &crate::binaural::HelperSpec,
+        selection: u64,
+    ) -> bool {
+        // Checked against the report it replaces, and again if another was
+        // recorded meanwhile: a change of the options followed by the
+        // engine's own status (about no helper) must not be overwritten by a
+        // report that was current when it arrived.
+        let mut replaced = self.head_tracker_status.load_full();
+        loop {
+            {
+                let live = self.live.read();
+                let tracking = &live.binaural.tracking;
+                let current = live.binaural.output_mode == OutputMode::Binaural
+                    && about.matches(tracking)
+                    && selection == tracking.helper_selection;
+                if !current {
+                    return false;
+                }
+            }
+            if replaced.status == status
+                && replaced.about.as_ref() == Some(about)
+                && replaced.selection == selection
+            {
+                return true;
+            }
+            let report = Arc::new(crate::binaural::HeadTrackerReport {
+                status: status.clone(),
+                about: Some(about.clone()),
+                selection,
+            });
+            let previous = self.head_tracker_status.compare_and_swap(&replaced, report);
+            if Arc::ptr_eq(&previous, &replaced) {
+                break;
+            }
+            replaced = Arc::clone(&previous);
+        }
+        self.bump_live_state();
+        true
+    }
+
+    fn store_head_tracker_report(&self, report: crate::binaural::HeadTrackerReport) {
+        if **self.head_tracker_status.load() == report {
+            return;
+        }
+        self.head_tracker_status.store(Arc::new(report));
+        self.bump_live_state();
+    }
+
     /// The last filter set the output correction stage prepared.
     pub fn output_correction_status(
         &self,
@@ -3212,5 +3370,411 @@ impl RendererControl {
 
     pub fn bridge_supported_drc_modes(&self) -> Vec<String> {
         self.bridge_supported_drc_modes.lock().clone()
+    }
+}
+
+#[cfg(test)]
+mod helper_revision_tests {
+    use crate::binaural::HeadTrackingSource;
+
+    /// Every way to change where poses come from drops the samples of the
+    /// stream before, and the other options keep them.
+    #[test]
+    fn a_change_of_stream_forgets_the_samples_of_the_one_before() {
+        use crate::binaural::{CalibrationStep, HeadPose, HeadTracking, HeadTrackingFormat};
+        let control = crate::test_support::fixture_control();
+        control.live.write().binaural.tracking.address = Some("/first".into());
+        let write = |f: &dyn Fn(&mut HeadTracking)| f(&mut control.live.write().binaural.tracking);
+        let captured = || {
+            let live = control.live.read();
+            let t = &live.binaural.tracking;
+            (t.last_raw.is_some(), t.calibration.step())
+        };
+        let feed = || {
+            write(&|t| {
+                t.ingest(
+                    HeadPose::from_euler_deg(90.0, 0.0, 0.0),
+                    HeadPose::identity(),
+                    std::time::Instant::now(),
+                );
+                t.calibrate(CalibrationStep::Front).unwrap();
+            });
+            assert_eq!(captured(), (true, 1));
+        };
+        let changes: [&dyn Fn(&mut HeadTracking); 5] = [
+            &|t| t.address = Some("/rot".into()),
+            &|t| t.format = HeadTrackingFormat::Euler,
+            &|t| t.source = HeadTrackingSource::Sony,
+            &|t| t.sony_port = 4251,
+            &|t| t.source = HeadTrackingSource::Nx,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            feed();
+            write(change);
+            assert_eq!(captured(), (false, 0), "change {i}");
+            let reference = control.live.read().binaural.tracking.reference();
+            write(&|t| assert!(t.recenter().is_err(), "change {i}"));
+            let live = control.live.read();
+            assert_eq!(live.binaural.tracking.reference(), reference, "change {i}");
+        }
+        // An unrelated write shares the address with the copy it started from.
+        let address = || {
+            control
+                .live
+                .read()
+                .binaural
+                .tracking
+                .address
+                .clone()
+                .unwrap()
+        };
+        let before = address();
+        control.live.write().master_gain = 0.25;
+        assert!(std::sync::Arc::ptr_eq(&before, &address()));
+        // The speakers and back: a helper's poses are refused in between.
+        feed();
+        control.live.write().binaural.output_mode = super::OutputMode::Binaural;
+        assert_eq!(captured(), (false, 0));
+        feed();
+        control.live.write().binaural.output_mode = super::OutputMode::SpeakerArray;
+        assert_eq!(captured(), (false, 0));
+        // Nx reads neither the port nor the OSC options.
+        feed();
+        write(&|t| {
+            t.sony_port = 4243;
+            t.address = None;
+            t.smoothing = 0.5;
+            t.invert = true;
+        });
+        assert_eq!(captured(), (true, 1));
+    }
+
+    /// Every published change of an option the tracker helper depends on
+    /// bumps the revision — a return to an earlier value included — and
+    /// nothing else does, whatever a writer puts in the field.
+    #[test]
+    fn the_helper_revision_counts_helper_option_writes() {
+        let control = crate::test_support::fixture_control();
+        let revision = || control.live.read().binaural.tracking.helper_revision;
+        let start = revision();
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Sony;
+        assert_eq!(revision(), start + 1);
+        control.live.write().binaural.tracking.sony_port = 4251;
+        control.live.write().binaural.output_mode = super::OutputMode::Binaural;
+        let after = revision();
+        assert!(after >= start + 2, "{after}");
+        control.live.write().binaural.tracking.sony_port = 4243;
+        assert_eq!(revision(), after + 1, "back to an earlier port is a change");
+        // Other options, and the field itself, move nothing.
+        control.live.write().binaural.tracking.smoothing = 0.5;
+        control.live.write().binaural.tracking.helper_revision = 0;
+        control.live.write().master_gain = 0.5;
+        assert_eq!(revision(), after + 1);
+        // Nor does a read-only guard.
+        drop(control.live.write());
+        assert_eq!(revision(), after + 1);
+    }
+
+    /// A helper source left and chosen again is another selection: what was
+    /// recorded for the first one (a device, a battery, a state) is not
+    /// shown for the second, and a report of the first delivered late is
+    /// refused. Every way to call for another helper counts, and nothing
+    /// else does.
+    #[test]
+    fn a_helper_chosen_again_is_another_selection() {
+        use crate::binaural::{HeadTrackerStatus, HelperSpec, HelperState};
+        let control = crate::test_support::fixture_control();
+        control.live.write().binaural.output_mode = super::OutputMode::Binaural;
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Sony;
+        let spec = || HelperSpec::from_tracking(&control.live.read().binaural.tracking).unwrap();
+        let selection = || control.live.read().binaural.tracking.helper_selection;
+        let receiving = |device: &str| HeadTrackerStatus {
+            state: HelperState::Receiving,
+            device: Some(device.into()),
+            battery: Some(80.0),
+            message: None,
+        };
+        let shown = || {
+            let live = control.live.read();
+            let binaural = live.binaural.output_mode == super::OutputMode::Binaural;
+            control
+                .head_tracker_status()
+                .shown_for(&live.binaural.tracking, binaural)
+                .and_then(|status| status.device.clone())
+        };
+        let first = spec();
+        let start = selection();
+        assert!(control.set_head_tracker_status_about(receiving("old"), &first, start));
+        assert_eq!(shown().as_deref(), Some("old"));
+
+        // Writes the helper does not depend on keep the selection.
+        control.live.write().binaural.tracking.smoothing = 0.5;
+        control.live.write().binaural.tracking.helper_selection = 0;
+        control.live.write().master_gain = 0.5;
+        assert_eq!(selection(), start);
+        assert_eq!(shown().as_deref(), Some("old"));
+
+        // Each round trip ends on the same options, which call for the same
+        // helper, and on another selection.
+        type Write<'a> = &'a dyn Fn(&mut super::LiveParams);
+        let trips: [(Write, Write); 4] = [
+            (&|l| l.binaural.tracking.sony_port = 5000, &|l| {
+                l.binaural.tracking.sony_port = crate::binaural::DEFAULT_SONY_PORT
+            }),
+            (
+                &|l| l.binaural.tracking.source = HeadTrackingSource::Osc,
+                &|l| l.binaural.tracking.source = HeadTrackingSource::Sony,
+            ),
+            (
+                &|l| l.binaural.tracking.source = HeadTrackingSource::Nx,
+                &|l| l.binaural.tracking.source = HeadTrackingSource::Sony,
+            ),
+            (
+                &|l| l.binaural.output_mode = super::OutputMode::SpeakerArray,
+                &|l| l.binaural.output_mode = super::OutputMode::Binaural,
+            ),
+        ];
+        let mut last = start;
+        for (i, (away, back)) in trips.iter().enumerate() {
+            away(&mut control.live.write());
+            assert_eq!(shown(), None, "away {i}");
+            // Its producer still reports while the options are elsewhere.
+            let state = control.live_state_generation();
+            assert!(!control.set_head_tracker_status_about(receiving("late"), &first, last));
+            back(&mut control.live.write());
+            assert_eq!(spec(), first, "trip {i}");
+            assert!(selection() > last, "trip {i}");
+            // The report of before is not shown again, and one held back
+            // from that selection is refused: it replaces nothing.
+            assert_eq!(shown(), None, "back {i}");
+            assert!(!control.set_head_tracker_status_about(receiving("late"), &first, last));
+            assert_eq!(shown(), None, "late {i}");
+            assert_eq!(control.live_state_generation(), state, "late {i}");
+            // The producer started for the new selection is taken.
+            last = selection();
+            assert!(control.set_head_tracker_status_about(receiving("new"), &first, last));
+            assert_eq!(shown().as_deref(), Some("new"), "trip {i}");
+            assert!(control.live_state_generation() > state, "broadcast {i}");
+        }
+        // The same status under the same selection is recorded once.
+        let state = control.live_state_generation();
+        assert!(control.set_head_tracker_status_about(receiving("new"), &first, last));
+        assert_eq!(control.live_state_generation(), state);
+        // Away and back within one write is no other helper.
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.source = HeadTrackingSource::Nx;
+            live.binaural.tracking.source = HeadTrackingSource::Sony;
+        }
+        assert_eq!(selection(), last);
+        assert_eq!(shown().as_deref(), Some("new"));
+
+        // Another helper's late report does not displace the current one's.
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
+        let nx = spec();
+        let now = selection();
+        assert!(control.set_head_tracker_status_about(receiving("nx"), &nx, now));
+        for stale in [last, now] {
+            assert!(!control.set_head_tracker_status_about(receiving("late"), &first, stale));
+        }
+        assert!(!control.set_head_tracker_status_about(receiving("late"), &nx, last));
+        assert_eq!(shown().as_deref(), Some("nx"));
+        // One about no helper in particular always is.
+        control.set_head_tracker_status(HeadTrackerStatus::engine(HelperState::Error, None));
+        assert_eq!(control.head_tracker_status().state, HelperState::Error);
+    }
+
+    /// A change of stream retires the pose the stream of before left: the
+    /// new one may never send any, and nothing else would bring the head
+    /// back. A pose set by hand is not the stream's, and stays.
+    #[test]
+    fn a_change_of_stream_retires_the_pose_of_the_one_before() {
+        use crate::binaural::{HeadPose, HeadTracking, HeadTrackingFormat};
+        let turned = HeadPose::from_euler_deg(90.0, 0.0, 0.0);
+        let by_hand = HeadPose::from_euler_deg(-30.0, 0.0, 0.0);
+        type Change<'a> = &'a dyn Fn(&mut HeadTracking);
+        let changes: [Change; 4] = [
+            &|t| t.source = HeadTrackingSource::Nx,
+            &|t| t.source = HeadTrackingSource::Sony,
+            &|t| t.address = Some("/other".into()),
+            &|t| t.address = None,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let control = crate::test_support::fixture_control();
+            let pose = || control.live.read().binaural.head_pose;
+            let feed = || {
+                let mut live = control.live.write();
+                let current = live.binaural.head_pose;
+                live.binaural.head_pose =
+                    live.binaural
+                        .tracking
+                        .ingest(turned, current, std::time::Instant::now());
+            };
+            {
+                let mut live = control.live.write();
+                live.binaural.tracking.address = Some("/rot".into());
+                live.binaural.tracking.smoothing = 0.0;
+            }
+            // The stream's pose goes with the stream…
+            feed();
+            assert_eq!(pose(), turned.conjugate(), "change {i}");
+            change(&mut control.live.write().binaural.tracking);
+            assert_eq!(pose(), HeadPose::identity(), "change {i}");
+            assert!(!control.live.read().binaural.tracking.pose_from_stream);
+
+            // …one set by hand after it stays, and so does the one a write
+            // sets along with the change.
+            control.live.write().binaural.tracking = HeadTracking {
+                address: Some("/rot".into()),
+                smoothing: 0.0,
+                ..HeadTracking::default()
+            };
+            feed();
+            control.live.write().binaural.set_manual_pose(by_hand);
+            change(&mut control.live.write().binaural.tracking);
+            assert_eq!(pose(), by_hand, "by hand, change {i}");
+            // Also a pose set by hand that is the very one the stream left:
+            // who set it, not its value, tells.
+            control.live.write().binaural.tracking = HeadTracking {
+                address: Some("/rot".into()),
+                smoothing: 0.0,
+                ..HeadTracking::default()
+            };
+            feed();
+            let left = pose();
+            control.live.write().binaural.set_manual_pose(left);
+            change(&mut control.live.write().binaural.tracking);
+            assert_eq!(pose(), left, "by hand, the stream's value, change {i}");
+            control.live.write().binaural.tracking = HeadTracking {
+                address: Some("/rot".into()),
+                smoothing: 0.0,
+                ..HeadTracking::default()
+            };
+            feed();
+            {
+                let mut live = control.live.write();
+                change(&mut live.binaural.tracking);
+                live.binaural.set_manual_pose(by_hand);
+            }
+            assert_eq!(pose(), by_hand, "same write, change {i}");
+        }
+        // What leaves the stream as it is leaves the pose.
+        let control = crate::test_support::fixture_control();
+        control.live.write().binaural.tracking.address = Some("/rot".into());
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.smoothing = 0.0;
+            let current = live.binaural.head_pose;
+            live.binaural.head_pose =
+                live.binaural
+                    .tracking
+                    .ingest(turned, current, std::time::Instant::now());
+        }
+        control.live.write().binaural.tracking.smoothing = 0.5;
+        control.live.write().binaural.tracking.invert = true;
+        control.live.write().master_gain = 0.5;
+        assert_eq!(control.live.read().binaural.head_pose, turned.conjugate());
+        // The same sensor read in another format is the same head: its pose
+        // stays, and only the samples of the format before are forgotten.
+        control.live.write().binaural.tracking.format = HeadTrackingFormat::Euler;
+        assert_eq!(control.live.read().binaural.head_pose, turned.conjugate());
+        assert!(control.live.read().binaural.tracking.pose_from_stream);
+        // A stream that merely stops (its samples forgotten) still owns the
+        // pose it left: the change of sensor that follows retires it.
+        control.live.write().binaural.tracking.forget_samples();
+        assert_eq!(control.live.read().binaural.head_pose, turned.conjugate());
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
+        assert_eq!(control.live.read().binaural.head_pose, HeadPose::identity());
+    }
+
+    /// A helper source tracks the listener once its helper has sent a pose
+    /// under the selection in force, not for being selected: the data kept
+    /// per head orientation is not loaded for a tracker that never answers.
+    #[test]
+    fn a_helper_source_tracks_once_its_helper_sent_a_pose() {
+        use crate::binaural::HeadPose;
+        let control = crate::test_support::fixture_control();
+        let tracks = || control.live.read().binaural.tracking.tracks_listener();
+        let feed = || {
+            let mut live = control.live.write();
+            live.binaural.tracking.ingest(
+                HeadPose::identity(),
+                HeadPose::identity(),
+                std::time::Instant::now(),
+            );
+        };
+        control.live.write().binaural.output_mode = super::OutputMode::Binaural;
+        assert!(!tracks(), "nothing configured");
+        // The OSC source: its address, as before.
+        control.live.write().binaural.tracking.address = Some("/rot".into());
+        assert!(tracks());
+        // Without one, a helper source tracks once fed.
+        control.live.write().binaural.tracking.address = None;
+        for source in [HeadTrackingSource::Nx, HeadTrackingSource::Sony] {
+            control.live.write().binaural.tracking.source = source;
+            assert!(!tracks(), "{source:?} selected");
+            feed();
+            assert!(tracks(), "{source:?} fed");
+            // A stream that stops and resumes is the same helper.
+            control.live.write().binaural.tracking.forget_samples();
+            assert!(tracks(), "{source:?} paused");
+        }
+        // Another helper, or the same one called for again, has not sent yet.
+        control.live.write().binaural.tracking.sony_port = 5000;
+        assert!(!tracks());
+        feed();
+        control.live.write().binaural.output_mode = super::OutputMode::SpeakerArray;
+        control.live.write().binaural.output_mode = super::OutputMode::Binaural;
+        assert!(!tracks());
+        feed();
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Osc;
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Sony;
+        assert!(!tracks());
+        // An OSC pose does not make a helper source tracked.
+        control.live.write().binaural.tracking.address = Some("/rot".into());
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Osc;
+        feed();
+        control.live.write().binaural.tracking.address = None;
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
+        assert!(!tracks());
+        // A helper source not fed keeps what an OSC address calls for.
+        control.live.write().binaural.tracking.address = Some("/rot".into());
+        assert!(tracks(), "Nx over an OSC address");
+    }
+
+    /// The helper sessions ended stay ended when the params are replaced
+    /// whole (a profile applied to the running engine starts from the
+    /// defaults): a pose of an ended session is not accepted again.
+    #[test]
+    fn the_ended_helper_sessions_survive_a_replacement_of_the_params() {
+        let control = crate::test_support::fixture_control();
+        let session = || control.live.read().binaural.tracking.helper_session;
+        control
+            .live
+            .write()
+            .binaural
+            .tracking
+            .end_helper_sessions(5);
+        assert_eq!(session(), 5);
+        *control.live.write() = super::LiveParams::default();
+        assert_eq!(session(), 5, "replaced by the defaults");
+        control.live.write().binaural.tracking = Default::default();
+        assert_eq!(session(), 5, "the tracking block replaced");
+        control.live.write().binaural.tracking.helper_session = 2;
+        assert_eq!(session(), 5, "never lowered");
+        control
+            .live
+            .write()
+            .binaural
+            .tracking
+            .end_helper_sessions(4);
+        assert_eq!(session(), 5, "a late call for an older session");
+        control
+            .live
+            .write()
+            .binaural
+            .tracking
+            .end_helper_sessions(6);
+        assert_eq!(session(), 6);
     }
 }

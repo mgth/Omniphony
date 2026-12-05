@@ -155,15 +155,17 @@ pub(super) fn reseed_interp_on_width_change(
 
 /// What the BRIR loader keeps resident for the live selection: every
 /// measured head orientation when the listener is tracked (an explicit
-/// choice, else whether a head-tracking OSC address is configured), a
+/// choice, else whether poses are expected: an OSC address configured, or a
+/// tracker helper that has sent one, `HeadTracking::tracks_listener`), a
 /// single one otherwise — the whole set's memory versus one orientation's.
+/// A helper source merely selected changes nothing, more or less: no
+/// tracker may ever answer, and the choice is advertised as taking effect
+/// at once.
 pub(super) fn brir_load_options(b: &BinauralLiveParams) -> BrirLoadOptions {
-    let tracked = b.brir.head_tracking.unwrap_or_else(|| {
-        b.tracking
-            .address
-            .as_deref()
-            .is_some_and(|a| !a.trim().is_empty())
-    });
+    let tracked = b
+        .brir
+        .head_tracking
+        .unwrap_or_else(|| b.tracking.tracks_listener());
     BrirLoadOptions {
         orientations: if tracked {
             OrientationSelection::All

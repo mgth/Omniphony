@@ -149,9 +149,20 @@ pub(crate) fn handle_profile_message(
         let mut live = config.clone();
         // Without the host amend, as a switch-in re-seeds: host-owned fields
         // (output device, live input, resampling, latency) only take effect
-        // at engine start, so the new profile keeps the file's.
-        runtime_control::persist::store_live_into_config(control, None, &mut live);
+        // at engine start, so the new profile keeps the file's. The sensor
+        // frames are the ones the listener hears, not the file's.
+        runtime_control::persist::store_live_copy_into_config(control, &mut live);
         let mut render = live.render.unwrap_or_default();
+        // A copy of what plays, tracking source included: the active
+        // profile may keep a stored source this build does not know, the
+        // new one says the source in use.
+        if let Some(ht) = render
+            .binaural
+            .as_mut()
+            .and_then(|b| b.head_tracking.as_mut())
+        {
+            ht.settle_live_source();
+        }
         // What the user hears includes the measured filters no Save has
         // written yet: the new profile gets files of its own, and the
         // active profile keeps them unsaved.
@@ -311,6 +322,14 @@ pub(crate) fn adopt_handoff_live_state(
     // the Save refusal keys on follows the state, as at boot.
     let status = renderer::config::live_load_status(&path, &config, restored);
     apply_switched_profile(&config, control, socket, clients, gaintable_cache);
+    // As at a start: the saved profile's frames for the sensors the adopted
+    // state does not name.
+    crate::renderer_build::seed_saved_frames(
+        control,
+        &path,
+        config.active_profile_name(),
+        config.render.as_ref(),
+    );
     control.set_config_status(Some(status.as_str().into()));
     if restored {
         // Sidecar state only ever lived in that file, so it is unsaved by
@@ -588,6 +607,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A standby resume adopting a handoff on another sensor keeps the saved
+    /// profile's frames for the sensor the file names, as a start does.
+    #[test]
+    fn a_standby_resume_keeps_the_saved_sensors_frames() {
+        use renderer::binaural::{HeadPose, HeadTrackingSource};
+        let dir =
+            std::env::temp_dir().join(format!("orender-resume-frames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let tracked = |yaml: &str| -> Config {
+            let mut config = config_with_layout("7.1.4");
+            config.render.as_mut().unwrap().binaural = Some(serde_yaml_ng::from_str(yaml).unwrap());
+            config
+        };
+        tracked("head_tracking:\n  osc_address: /first\n  axes_quat: [0.5, 0.5, 0.5, 0.5]\n")
+            .save(&path)
+            .unwrap();
+        tracked("head_tracking:\n  osc_address: /second\n")
+            .save_without_backup(&renderer::config::live_sidecar_path(&path))
+            .unwrap();
+
+        let control = fixture_control();
+        control.set_config_path(path.clone());
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        let gaintable_cache = Arc::new(GaintableCache::new());
+        adopt_handoff_live_state(&control, &socket, &clients, &gaintable_cache);
+
+        let frame = |address: &str| {
+            control.live.write().binaural.tracking.address = Some(address.into());
+            control
+                .live
+                .read()
+                .binaural
+                .tracking
+                .frame_of(HeadTrackingSource::Osc)
+        };
+        assert_eq!(frame("/second").axes, HeadPose::identity());
+        assert_eq!(frame("/first").axes, HeadPose::from_quat_array([0.5; 4]));
+
+        renderer::config::discard_live_sidecar(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A config holding two profiles, "a" (active) and "b", both 7.1.4 with
     /// every option at its default, and a control running "a" with one
     /// unsaved edit: surround placement set to `back`.
@@ -770,6 +834,109 @@ mod tests {
         assert!(saved_back(&path, "c"));
         assert!(!saved_back(&path, "a"));
         assert!(control.config_dirty.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The new profile is what plays, tracking source included, also where
+    /// the active profile's file holds a source this build does not know
+    /// (kept there) or the choice is not saved yet.
+    #[test]
+    fn create_stores_the_tracking_source_in_use() {
+        use renderer::binaural::HeadTrackingSource;
+        let source_of = |path: &std::path::Path, profile: &str| {
+            let config = Config::load_or_default(path);
+            let render = if profile == config.active_profile_name() {
+                config.render.clone().unwrap_or_default()
+            } else {
+                config.profiles[profile].clone()
+            };
+            render
+                .binaural
+                .and_then(|b| b.head_tracking)
+                .and_then(|h| h.source)
+        };
+        let on_disk = |path: &std::path::Path, source: &str| {
+            let mut config = Config::load_or_default(path);
+            let render = config.render.get_or_insert_with(Default::default);
+            render
+                .binaural
+                .get_or_insert_with(Default::default)
+                .head_tracking
+                .get_or_insert_with(Default::default)
+                .source = Some(source.to_owned());
+            config.save(path).unwrap();
+        };
+        // (live source, chosen since the load, what the file says meanwhile)
+        let cases = [
+            (HeadTrackingSource::Sony, false, Some("future_tracker")),
+            (HeadTrackingSource::Osc, false, Some("future_tracker")),
+            (HeadTrackingSource::Nx, true, Some("future_tracker")),
+            (HeadTrackingSource::Osc, true, Some("sony")),
+            (HeadTrackingSource::Sony, true, None),
+        ];
+        for (i, (live_source, chosen, file)) in cases.into_iter().enumerate() {
+            let (path, control) = two_profiles_with_an_unsaved_edit(&format!("create-source-{i}"));
+            if let Some(file) = file {
+                on_disk(&path, file);
+            }
+            {
+                let mut live = control.live.write();
+                live.binaural.tracking.source = live_source;
+                live.binaural.tracking.source_chosen = chosen;
+            }
+            run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["c"]);
+            let expected = live_source
+                .uses_helper()
+                .then(|| live_source.as_str().to_owned());
+            assert_eq!(source_of(&path, "c"), expected, "case {i}");
+            // The active profile's file is as it was.
+            assert_eq!(source_of(&path, "a").as_deref(), file, "case {i}");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("live_source"), "case {i}: {text}");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// The new profile hears what the listener hears: each sensor's frame
+    /// as the live state reads it, neutral included, also where the active
+    /// profile's file got a reference meanwhile (kept there).
+    #[test]
+    fn create_copies_the_live_sensor_frame_not_the_files() {
+        let frame_of = |path: &std::path::Path, profile: &str| {
+            let config = Config::load_or_default(path);
+            let render = if profile == config.active_profile_name() {
+                config.render.clone().unwrap_or_default()
+            } else {
+                config.profiles[profile].clone()
+            };
+            let ht = render
+                .binaural
+                .and_then(|b| b.head_tracking)
+                .unwrap_or_default();
+            (ht.osc_address.clone(), ht.frame_quats("osc"))
+        };
+        let turned = [0.0, 0.0, 0.0, 1.0];
+        let (path, control) = two_profiles_with_an_unsaved_edit("create-frame");
+        control.live.write().binaural.tracking.address = Some("/rot".into());
+        // The file of the active profile names the same sensor, with a
+        // reference the live state never read.
+        let mut config = Config::load_or_default(&path);
+        let ht = config
+            .render
+            .get_or_insert_with(Default::default)
+            .binaural
+            .get_or_insert_with(Default::default)
+            .head_tracking
+            .get_or_insert_with(Default::default);
+        ht.osc_address = Some("/rot".into());
+        ht.reference_quat = Some(turned);
+        config.save(&path).unwrap();
+        run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["c"]);
+        assert_eq!(frame_of(&path, "c"), (Some("/rot".into()), (None, None)));
+        assert_eq!(
+            frame_of(&path, "a"),
+            (Some("/rot".into()), (Some(turned), None))
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

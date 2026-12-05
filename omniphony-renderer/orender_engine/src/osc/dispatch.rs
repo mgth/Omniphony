@@ -352,8 +352,11 @@ fn apply_control_effects(
 ) -> ControlOutcome {
     // Persist before notifying, so a client reacting to the notification by
     // reading the config finds the change already there.
-    runtime_control::persist::persist_ops(control, &effects.persist);
-    if effects.mark_dirty {
+    let persisted = runtime_control::persist::persist_ops(control, &effects.persist);
+    // A capture the file has no place for yet (it names another sensor, or
+    // none) is unsaved: the Save is offered for it. A failed write is only
+    // logged, like any view write's.
+    if effects.mark_dirty || !persisted {
         notify_changed(control, host, socket, clients, effects.notify);
     } else if effects.publish_only {
         publish_changed(control, host, socket, clients, effects.notify);
@@ -1001,6 +1004,88 @@ mod notify_tests {
             .any(|m| m.addr == osc_contract::STATE_CONFIG_SAVED && m.args == [OscType::Int(0)])
     }
 
+    /// The pose a client shows is the one in use, also when no feed sends
+    /// any: a change of sensor that puts the head back to the front, and a
+    /// pose set by hand, reach it with the state they belong to.
+    #[test]
+    fn a_pose_no_feed_reports_reaches_the_clients_with_the_state() {
+        use renderer::binaural::HeadPose;
+        let pose_of = |messages: &[OscMessage]| {
+            let msg = messages
+                .iter()
+                .rev()
+                .find(|m| m.addr == osc_contract::STATE_HEAD_POSE)
+                .expect("the bundle carries /state/head_pose");
+            let c: Vec<f32> = msg
+                .args
+                .iter()
+                .map(|a| match a {
+                    OscType::Float(f) => *f,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(c.len(), 4, "{msg:?}");
+            HeadPose::from_quat(c[0], c[1], c[2], c[3])
+        };
+        let near = |a: HeadPose, b: HeadPose| {
+            (a.w - b.w).abs() < 1e-5
+                && (a.x - b.x).abs() < 1e-5
+                && (a.y - b.y).abs() < 1e-5
+                && (a.z - b.z).abs() < 1e-5
+        };
+        let control = fixture_control();
+        let wire = wire();
+        let turned = HeadPose::from_euler_deg(180.0, 0.0, 0.0);
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.address = Some("/rot".into());
+            live.binaural.tracking.smoothing = 0.0;
+        }
+        {
+            let mut live = control.live.write();
+            let current = live.binaural.head_pose;
+            live.binaural.head_pose =
+                live.binaural
+                    .tracking
+                    .ingest(turned, current, std::time::Instant::now());
+        }
+        let tracked = control.live.read().binaural.head_pose;
+        assert!(!near(tracked, HeadPose::identity()));
+        broadcast_live_state(&control, None, &wire.engine, &wire.clients);
+        assert!(near(pose_of(&received(&wire.bystander)), tracked));
+
+        // What a write publishes: at once, or with the bundle the OSC loop
+        // sends when the generation moved.
+        let published = |addr: &str, args: Vec<OscType>| {
+            let generation = control.live_state_generation();
+            send(&wire, &control, addr, args);
+            if control.live_state_generation() != generation {
+                broadcast_live_state(&control, None, &wire.engine, &wire.clients);
+            }
+            pose_of(&received(&wire.bystander))
+        };
+        // Another sensor, which sends nothing: the head is back to the
+        // front, and the clients are told.
+        let shown = published(
+            osc_contract::CONTROL_HEAD_TRACKING_SOURCE,
+            vec![OscType::String("nx".into())],
+        );
+        assert!(near(shown, HeadPose::identity()), "{shown:?}");
+        // A pose set by hand.
+        let shown = published(
+            osc_contract::CONTROL_HEAD_ORIENTATION,
+            vec![
+                OscType::Float(45.0),
+                OscType::Float(0.0),
+                OscType::Float(0.0),
+            ],
+        );
+        assert!(
+            near(shown, HeadPose::from_euler_deg(45.0, 0.0, 0.0)),
+            "{shown:?}"
+        );
+    }
+
     #[test]
     fn a_generator_param_write_reaches_the_other_clients() {
         let control = fixture_control();
@@ -1089,6 +1174,60 @@ mod notify_tests {
         );
         assert!(!saw_dirty(&received(&wire.bystander)));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A capture the immediate write cannot place (the file names no sensor,
+    /// or another one) is unsaved: the Save is offered for it. One the file
+    /// names is written at once, and leaves the config clean.
+    #[test]
+    fn a_capture_the_file_cannot_hold_yet_is_unsaved() {
+        use renderer::binaural::HeadPose;
+        let control = fixture_control();
+        let wire = wire();
+        let dir = std::env::temp_dir().join(format!(
+            "orender-dispatch-capture-unsaved-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        control.set_config_path(path.clone());
+        let recenter = |file: &str| {
+            std::fs::write(&path, file).unwrap();
+            control.mark_clean();
+            // The address first: a write that changes the sensor forgets
+            // the samples it holds.
+            control.live.write().binaural.tracking.address = Some("/only".into());
+            {
+                let mut live = control.live.write();
+                let current = live.binaural.head_pose;
+                live.binaural.head_pose = live.binaural.tracking.ingest(
+                    HeadPose::from_euler_deg(40.0, 0.0, 0.0),
+                    current,
+                    std::time::Instant::now(),
+                );
+            }
+            send(&wire, &control, osc_contract::CONTROL_HEAD_RECENTER, vec![]);
+            saw_dirty(&received(&wire.bystander))
+        };
+        assert!(recenter("render: {}\n"), "no sensor in the file");
+        assert!(
+            control
+                .config_dirty
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(recenter(
+            "render:\n  binaural:\n    head_tracking:\n      osc_address: /other\n"
+        ));
+        assert!(!recenter(
+            "render:\n  binaural:\n    head_tracking:\n      osc_address: /only\n"
+        ));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("reference_quat")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

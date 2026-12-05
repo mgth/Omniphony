@@ -134,7 +134,23 @@ pub fn build_renderer_state_json(
     // headphone render pans onto (`RendererControl::brir_layout`). Read
     // by the caller before it takes the live params' lock.
     brir_layout_error: Option<String>,
+    // The head-tracker helper's last status and the helper it is about
+    // (`RendererControl::head_tracker_status`).
+    head_tracker: &renderer::binaural::HeadTrackerReport,
 ) -> String {
+    // The helper's status only while the live params call for that very
+    // helper (its source, port and path, binaural output): switched to the
+    // OSC source, to another helper or to the speakers, the old helper is
+    // `off` from the option change on, though the engine only stops it at
+    // its next rendered frame — none while paused — and the new one has
+    // said nothing yet.
+    let helper_off = renderer::binaural::HeadTrackerStatus::default();
+    let head_tracker = head_tracker
+        .shown_for(
+            &live.binaural.tracking,
+            live.binaural.output_mode == renderer::live_params::OutputMode::Binaural,
+        )
+        .unwrap_or(&helper_off);
     let effective_backend = active_topology.backend.backend_id();
     let effective_evaluation_mode = active_topology.backend.evaluation_mode().as_str();
     // The spread addresses write the "vbap" param bag, not the live fields, so
@@ -386,14 +402,26 @@ pub fn build_renderer_state_json(
                 "z": live.binaural.head_pose.z
             },
             "tracking": {
-                "address": live.binaural.tracking.address,
+                // Where poses come from (`osc`, `nx`, `sony`); the OSC
+                // address and format below are kept whatever it is.
+                "source": live.binaural.tracking.source.as_str(),
+                "sonyPort": live.binaural.tracking.sony_port,
+                // The tracker helper the engine runs for a hardware source:
+                // `off` when none runs, `missing` when it was not found.
+                "helper": {
+                    "state": head_tracker.state.as_str(),
+                    "device": head_tracker.device,
+                    "battery": head_tracker.battery,
+                    "message": head_tracker.message,
+                },
+                "address": live.binaural.tracking.address.as_deref(),
                 "format": live.binaural.tracking.format.as_str(),
                 "smoothing": live.binaural.tracking.smoothing,
                 "invert": live.binaural.tracking.invert,
                 // Three-pose axis calibration: 0 idle, 1 = turn left next,
                 // 2 = look up next; and whether axes are calibrated at all.
                 "calibrationStep": live.binaural.tracking.calibration.step(),
-                "axesCalibrated": live.binaural.tracking.axes
+                "axesCalibrated": live.binaural.tracking.axes()
                     != renderer::binaural::HeadPose::identity()
             }
         }
@@ -806,6 +834,7 @@ pub fn build_live_state_bundle_with_host(
         &control.binaural_hrir_status(),
         &control.binaural_brir_status(),
         brir_layout_error,
+        &control.head_tracker_status(),
     );
 
     let mut messages = vec![
@@ -831,6 +860,22 @@ pub fn build_live_state_bundle_with_host(
         OscPacket::Message(OscMessage {
             addr: crate::osc_contract::STATE_RENDERER.to_string(),
             args: vec![OscType::String(renderer_state_json)],
+        }),
+        OscPacket::Message(OscMessage {
+            // The pose in use, with the state it belongs to. The dedicated
+            // channel only speaks while a feed sends poses: one that a
+            // change of sensor put back to the front, or that was set by
+            // hand or moved by a recenter, has no later packet to tell it.
+            addr: crate::osc_contract::STATE_HEAD_POSE.to_string(),
+            args: [
+                live.binaural.head_pose.w,
+                live.binaural.head_pose.x,
+                live.binaural.head_pose.y,
+                live.binaural.head_pose.z,
+            ]
+            .into_iter()
+            .map(OscType::Float)
+            .collect(),
         }),
         OscPacket::Message(OscMessage {
             addr: crate::osc_contract::STATE_LAYOUT.to_string(),

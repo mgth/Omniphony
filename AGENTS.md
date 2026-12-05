@@ -177,3 +177,88 @@ is accepted, and what would close it.
   device's command format, and a longer `--secs` settles the doubt. Closed
   by a verdict based on the measured cadence, saying "inconclusive" when
   the observation is too short.
+- **Command-line head-tracking source is not unsaved state** (accepted
+  2026-12-04, mgth/Omniphony#914, thread 4799929073). A source given with
+  `--head-tracking-source` drives the run but does not mark the config
+  unsaved at startup: the Studio shows "saved" while the engine uses
+  another source than `config.yaml`, and the next host starts from the
+  file. Accepted because every registry flag (`--head-tracking-sony-port`,
+  `--head-tracking-osc-address`, ...) behaves this way: a command-line
+  override is for that run, and a rule for the source alone would be the
+  one flag persisted differently. Closed by a change of
+  `docs/persistence-policy.md` making command-line overrides unsaved state,
+  for every flag, in its own pull request.
+- **One head-tracking sensor per source in the config** (accepted
+  2026-12-04, mgth/Omniphony#914, thread 4796822302). Live, recenter and
+  calibration frames are kept per sensor (source plus OSC address or Sony
+  port), but `config.yaml` stores one sensor per source: a frame learnt in
+  the session for another OSC address than the saved one is lost at the
+  next start, and that sensor starts from a neutral frame. Accepted because
+  a source uses one sensor at a time, the saved sensor's frame is kept, and
+  an unknown sensor never inherits a wrong frame. Closed by storing a table
+  of frames per sensor in `config.yaml`.
+- **Unknown YAML keys: integers beyond 64 bits, and tagged or mapping keys
+  of single-entry mappings** (accepted 2026-12-05, mgth/Omniphony#914,
+  thread 4798376930). Covers exactly two shapes, under any key of
+  `config.yaml` this build does not model (`sensors` entries included): an
+  integer that does not fit in 64 bits fails the load of the whole file;
+  and a mapping with a single entry, nested in a value (in a sequence
+  too), whose key is tagged (`{!tag key: ...}`, `{? !tag [1] : x}`) or is
+  itself a single-entry mapping, tagged or not (`{? {a: 1} : x}`), fails
+  every save. Both fail loudly: the load falls back with
+  `config_status = parse_error` and refuses a Save, a save reports its
+  error; neither loses data silently. Not covered: any shape that loads or
+  saves wrongly without an error, any other YAML shape (the same keys in a
+  mapping with more entries, an untagged sequence or an untagged
+  multi-entry mapping used as a key all save), or a modelled key. Accepted
+  because both come from the serde `flatten` mechanism and the YAML
+  emitter, on `main` for the whole config, not from head tracking, and no
+  file Omniphony writes contains them. Closed by mgth/Omniphony#932,
+  replacing that mechanism.
+- **Live writes target the profile active on disk, not the running one**
+  (accepted 2026-12-05, mgth/Omniphony#914, thread 4796822313). When an
+  instance runs profile A while `config.yaml` names another profile B as
+  active (the file switched under it, or a handoff for A restored over a
+  file now on B), its live writes go to B: Save (`/control/save_config`,
+  Studio's Save) writes the running state into B's `render`, overwriting
+  B's values, leaves A's entry as it was, and marks the state saved; the
+  handoff (at quit or on yielding to another instance) labels A's unsaved
+  state as B; and a recenter or calibration step, written at once, writes
+  A's frame into B's slot for that source. Covers only that mismatch
+  between the running profile and the file's active one. Not covered: any
+  write while the two match, a profile switch or profile operation, or
+  `--save-config` with no handoff pending (it writes the profile its loaded
+  config names active). Accepted because Save and the handoff behave so on
+  `main`, the mismatch needs the file's active profile to change under a
+  running instance, and binding live writes to the running profile is a
+  persistence-policy change of its own. Closed by the pull request fixing
+  mgth/Omniphony#935, stacked on mgth/Omniphony#914.
+- **A handoff's copy of unmodelled entries wins over later file edits**
+  (accepted 2026-12-05, mgth/Omniphony#914, thread 4798376930). A
+  `--save-config` that consumes a pending live-handoff sidecar writes the
+  sidecar's copy of the entries this build does not model (seen with opaque
+  `head_tracking.sensors` entries and a port-only save): an entry added to
+  `config.yaml` between the handoff and that save is deleted, one removed
+  is restored, and one edited is reverted, without an error. Covers only
+  entries this build does not model, edited in the file between a handoff
+  and the `--save-config` that consumes its sidecar (at most the sidecar's
+  10-minute lifetime). Not covered: a modelled key, a save with no handoff
+  in between, or a save that starts from the current file (Studio's Save,
+  a profile operation, a capture write). Accepted because the sidecar is a
+  whole snapshot of the state that ran on `main`, and the window is short.
+  Closed by mgth/Omniphony#936, merging unmodelled entries from the current
+  file.
+- **Head-tracking OSC address changes the resident BRIR set unadvertised**
+  (accepted 2026-12-05, mgth/Omniphony#914, thread 4806991950). With
+  `brir_head_tracking` on `auto`, setting or clearing
+  `/control/head/tracking/address` loads or drops every measured
+  orientation but the front one (1 ↔ all, hundreds of MB for a large set)
+  under any source, a helper source whose helper has sent no pose
+  included, while the registry declares the `head_tracking` group's effect,
+  `none`. Covers only that option and that residency change, as documented
+  in `docs/osc-control-contract.md` and `BINAURAL.md`. Not covered: a
+  change of source reloading the set (it must not), or any other option
+  advertising less than it does. Accepted because the behaviour is
+  documented and keeps a source switch free of reloads; the registry
+  effect stays `none` until the follow-up. Closed by mgth/Omniphony#933,
+  a per-option conditional effect, to land before the embedded target.
