@@ -765,6 +765,25 @@ mod pipes {
         }
     }
 
+    /// The slowest rate cap the helper accepts (an interval the clock
+    /// cannot add to a time) sends the first pose and then keeps running,
+    /// holding the next ones back.
+    #[test]
+    fn the_slowest_accepted_rate_cap_keeps_running() {
+        let (receiver, target) = receiver();
+        let (mut child, port) = osc_helper(Stdio::piped(), &target, "1e-19");
+        let _stdin = child.0.stdin.take();
+        let feed = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        pose_for(&feed, port, &receiver, &sample(0.0));
+        for _ in 0..5 {
+            feed.send_to(sample(1.0).as_bytes(), (Ipv4Addr::LOCALHOST, port))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        still_running(&mut child.0, Duration::from_millis(700));
+        assert_eq!(next_pose(&receiver), None, "sent inside the interval");
+    }
+
     /// Only the newline counts on the recenter input: megabytes without
     /// one, and bytes that are no text, neither grow the helper's memory
     /// line nor end the reader, and Enter still recenters after them.

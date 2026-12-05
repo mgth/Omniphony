@@ -319,10 +319,7 @@ impl Output {
     pub fn pending_due(&self, now: Instant) -> Option<Duration> {
         match &self.sink {
             Sink::Stdio(_) => None,
-            Sink::Osc(osc) => osc.pending.map(|_| {
-                osc.next_send()
-                    .map_or(Duration::ZERO, |next| next.saturating_duration_since(now))
-            }),
+            Sink::Osc(osc) => osc.pending.map(|_| osc.until_next_send(now)),
         }
     }
 }
@@ -486,15 +483,26 @@ impl OscSink {
         }
     }
 
-    /// When the next send may go: the rate cap's interval after the last
-    /// one; `None` before the first.
-    fn next_send(&self) -> Option<Instant> {
-        self.last_send.map(|sent| sent + self.min_interval)
+    /// How long from `now` until the next send may go: the rest of the
+    /// rate cap's interval since the last one (zero before the first).
+    ///
+    /// Counted in durations, never as an `Instant`: the interval is the
+    /// user's, and one that `Duration` holds (a cap of 1e-19 Hz) would
+    /// overflow the clock added to a time. The last send may also be later
+    /// than `now` (it is when the send was done; `now` is the sample's).
+    fn until_next_send(&self, now: Instant) -> Duration {
+        let Some(sent) = self.last_send else {
+            return Duration::ZERO;
+        };
+        match sent.checked_duration_since(now) {
+            Some(ahead) => self.min_interval.saturating_add(ahead),
+            None => self.min_interval.saturating_sub(now.duration_since(sent)),
+        }
     }
 
     /// Send the pending orientation if the rate cap's interval is over.
     fn flush(&mut self, now: Instant) {
-        if self.next_send().is_some_and(|next| now < next) {
+        if !self.until_next_send(now).is_zero() {
             return;
         }
         let Some(out) = self.pending.take() else {
@@ -1036,6 +1044,39 @@ mod tests {
             let sent = yaw_of(received(&on_start_rx).unwrap());
             assert!(near(sent, 0.0), "pitch {pitch}, at start: {sent}");
         }
+    }
+
+    /// Any rate cap the setting accepts, down to an interval the clock
+    /// cannot add to a time, holds a pose back without overflowing: the
+    /// first pose is sent, the next one waits, and nothing panics.
+    #[test]
+    fn the_slowest_accepted_rate_cap_does_not_overflow_the_clock() {
+        // 6e-20 Hz is close to the slowest cap accepted (an interval of
+        // about 1.7e19 s, near `Duration::MAX`); slower ones are refused at
+        // setup.
+        for max_hz in [1e-19, 6e-20, 1e-12] {
+            let interval = min_interval(max_hz).expect("an accepted cap");
+            let (receiver, target) = receiver();
+            let mut out = Output::osc(&settings(&target, max_hz, 0.0), Default::default()).unwrap();
+            let t = later();
+            out.update(|s| s.state = State::Receiving);
+            out.pose_at([0.0, 0.0, 0.0, 1.0], t);
+            assert!(received(&receiver).is_some(), "{max_hz}: first pose");
+            out.tick(t + Duration::from_secs(1));
+            out.pose_at([0.0, 0.0, 1.0, 0.0], t + Duration::from_secs(2));
+            out.tick(t + Duration::from_secs(3));
+            assert_eq!(
+                received(&receiver),
+                None,
+                "{max_hz}: sent inside the interval"
+            );
+            let due = out.pending_due(t + Duration::from_secs(3)).unwrap();
+            assert!(
+                due > Duration::from_secs(3600),
+                "{max_hz} ({interval:?}): due in {due:?}"
+            );
+        }
+        assert!(min_interval(5e-20).is_err(), "past `Duration::MAX`");
     }
 
     /// The rate cap's interval runs from when a send was done: a send that
