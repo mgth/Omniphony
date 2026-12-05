@@ -359,12 +359,17 @@ were captured from: the source, and for the OSC source its address (spaces
 aside), for the `sony` source its port. Selecting another sensor, or none
 (tracking off), applies none of them to it: a sensor never captured from is
 neutral, and one selected again (`/a` → `/b` → `/a`, also in one batch, or
-with tracking off in between) gets its own back. A running engine keeps
-the frames of 16 sensors: past that, a recenter or calibration step of a
-17th is refused with an error, and a profile switch or rebuild that reads
-a 17th sensor's frame from the file applies none to it and logs a warning
-(no frame learnt is dropped; a restart starts the list again from the
-file). In `config.yaml` the file
+with tracking off in between) gets its own back. The engine keeps the
+frames of the running profile in one table of 16 sensors: past that, a
+recenter or calibration step of a 17th is refused with an error, and a
+rebuild that reads a 17th sensor's frame from the file applies none to it
+and logs a warning (no frame learnt is dropped). A profile switch starts
+a fresh table from the incoming profile's file entries: its calibrated
+sensors are applied, and the frames the outgoing profile's table held are
+not carried over. An engine start builds a fresh table from the config it runs
+(the file, with any command-line flags or the handed-over state applied),
+then adds the frames the file's entry for that profile keeps for the
+sensors that config does not name. In `config.yaml` the file
 keeps one sensor per source, the one it names: the OSC source's are
 `head_tracking.reference_quat` / `axes_quat`, for `osc_address` (or, while
 tracking is off, for the address `osc_sensor` names), the helper sources'
