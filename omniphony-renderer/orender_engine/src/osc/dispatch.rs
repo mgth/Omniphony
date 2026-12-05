@@ -17,6 +17,7 @@ use runtime_control::osc::{
 };
 use runtime_control::osc::{
     parse_bool_arg, parse_f32_arg, parse_nonnegative_u32_arg, parse_positive_u32_arg,
+    parse_string_arg,
 };
 use runtime_control::osc_contract;
 
@@ -163,7 +164,7 @@ pub(crate) static ENGINE_COMMANDS: &[Command<EngineHandler>] = &[
 /// renderer: see [`super::hrtf_upload`] for the transfer and how it ends.
 /// What is refused is logged, as it always was, and changes nothing.
 fn hrtf_upload_begin(d: &mut Dispatch) -> ControlOutcome {
-    let name = str_arg(d.msg, 0).unwrap_or_default();
+    let name = parse_string_arg(d.msg.args.first()).unwrap_or_default();
     let total = match d.msg.args.get(1) {
         Some(OscType::Int(total)) => i64::from(*total),
         _ => 0,
@@ -209,13 +210,14 @@ fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
     };
     let mut effects = ControlEffects::default();
     match d.hrtf_upload.end(d.src, chunks) {
-        End::Complete { name, data } => {
+        End::Complete { name, segments } => {
             let dir = renderer::config::default_config_path()
                 .and_then(|p| p.parent().map(|d| d.join("hrtf")))
                 .unwrap_or_else(|| PathBuf::from("hrtf"));
-            let file = dir.join(&name);
-            match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&file, &data)) {
-                Ok(()) => {
+            match write_hrtf_file(&dir, &name, &segments) {
+                Ok(file) => {
+                    // The copy in memory goes before the engine loads the file.
+                    drop(segments);
                     let path = file.to_string_lossy().into_owned();
                     let source = renderer::binaural::HrirSource::Sofa(path.clone());
                     let mut live = d.control.live.write();
@@ -253,10 +255,26 @@ fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
     )
 }
 
-/// Drop the upload nobody will finish: none of it accepted for
-/// [`hrtf_upload::IDLE_TIMEOUT`], or its owner's stream connection closed.
-/// The listener runs this when its queue is empty.
-pub(crate) fn expire_hrtf_upload(upload: &mut HrtfUpload<Peer>) {
+/// Write a received upload, in order, as `dir/name`.
+fn write_hrtf_file(dir: &Path, name: &str, segments: &[Vec<u8>]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(name);
+    let mut file = std::fs::File::create(&path)?;
+    for segment in segments {
+        file.write_all(segment)?;
+    }
+    Ok(path)
+}
+
+/// The listener's look at the upload before each wait for a packet, `busy`
+/// being what it spent on everything else since the last wait ended: drop the
+/// upload nobody will finish — the listener waited
+/// [`hrtf_upload::IDLE_TIMEOUT`] without a chunk of it, or its owner's stream
+/// connection closed. Run on every turn of the loop, not only when the queue
+/// is empty: other clients' traffic must not keep a dead upload alive.
+pub(crate) fn hrtf_upload_idle_pass(upload: &mut HrtfUpload<Peer>, busy: std::time::Duration) {
+    upload.listener_was_busy(busy);
     if let Some(expired) = upload.expire(std::time::Instant::now(), Peer::is_closed) {
         let why = match expired.why {
             hrtf_upload::Expiry::Idle => "nothing received for too long",
@@ -1010,7 +1028,11 @@ mod hrtf_upload_tests {
         engine.chunk(&other, 1, b"XXXX");
         engine.chunk(&other, 9, b"XXXX");
         engine.end(&other, 2);
-        assert_eq!(engine.upload.held_bytes(), 4, "the owner's transfer stands");
+        assert_eq!(
+            engine.upload.received_bytes(),
+            4,
+            "the owner's transfer stands"
+        );
 
         // A negative count never matches: how a sender gives a transfer up,
         // even one whose every byte arrived.
@@ -1048,7 +1070,7 @@ mod hrtf_upload_tests {
             vec![OscType::Int(-1), OscType::Blob(vec![0; 4])],
         );
         assert!(engine.upload.is_open());
-        assert_eq!(engine.upload.held_bytes(), 0);
+        assert_eq!(engine.upload.received_bytes(), 0);
     }
 
     /// A stream client that disconnects mid-upload: the listener's next idle
@@ -1060,7 +1082,7 @@ mod hrtf_upload_tests {
         let (owner, _client) = stream();
         engine.begin(&owner, "set.sofa", 8);
         engine.chunk(&owner, 0, b"0123");
-        expire_hrtf_upload(&mut engine.upload);
+        hrtf_upload_idle_pass(&mut engine.upload, std::time::Duration::ZERO);
         assert!(
             engine.upload.is_open(),
             "a live connection keeps its transfer"
@@ -1070,13 +1092,76 @@ mod hrtf_upload_tests {
             unreachable!()
         };
         connection.close();
-        expire_hrtf_upload(&mut engine.upload);
+        hrtf_upload_idle_pass(&mut engine.upload, std::time::Duration::ZERO);
         assert!(!engine.upload.is_open());
 
         let owner = datagram(40004);
         engine.begin(&owner, "set.sofa", 8);
-        expire_hrtf_upload(&mut engine.upload);
+        hrtf_upload_idle_pass(&mut engine.upload, std::time::Duration::ZERO);
         assert!(engine.upload.is_open());
+    }
+
+    /// A Studio on this machine starts on datagrams and moves to its stream
+    /// connection when it is up (`upload_chunks_follow_the_link` on its side):
+    /// the transfer follows it, and another machine's messages do not pass
+    /// for it.
+    #[test]
+    fn a_transfer_follows_the_studio_onto_its_stream_connection() {
+        let mut engine = Engine::new();
+        let (stream, _client) = stream();
+        let datagrams = datagram(40005);
+        let elsewhere = Peer::Udp(([192, 0, 2, 7], 40005).into());
+
+        engine.begin(&elsewhere, "set.sofa", 8);
+        engine.chunk(&stream, 0, b"0123");
+        assert_eq!(engine.upload.received_bytes(), 0, "another host's transfer");
+
+        engine.begin(&datagrams, "set.sofa", 8);
+        engine.chunk(&datagrams, 0, b"0123");
+        engine.chunk(&stream, 1, b"4567");
+        assert_eq!(engine.upload.received_bytes(), 8);
+        // Now the connection's: its closing drops it.
+        let Peer::Tcp(connection) = &stream else {
+            unreachable!()
+        };
+        connection.close();
+        hrtf_upload_idle_pass(&mut engine.upload, std::time::Duration::ZERO);
+        assert!(!engine.upload.is_open());
+    }
+
+    /// The idle pass credits the listener's busy time before it reads the
+    /// clock: an upload whose chunks waited behind a slow message survives
+    /// it, and one nothing came for is dropped.
+    #[test]
+    fn the_idle_pass_drops_an_idle_upload_and_spares_a_delayed_one() {
+        let mut engine = Engine::new();
+        let owner = datagram(40006);
+        let long_ago = std::time::Instant::now()
+            .checked_sub(hrtf_upload::IDLE_TIMEOUT * 2)
+            .expect("the clock is older than a minute");
+        engine.upload.begin(owner.clone(), "set.sofa", 8, long_ago);
+        hrtf_upload_idle_pass(&mut engine.upload, hrtf_upload::IDLE_TIMEOUT * 2);
+        assert!(
+            engine.upload.is_open(),
+            "the listener was busy all that time"
+        );
+
+        engine.upload.begin(owner, "set.sofa", 8, long_ago);
+        hrtf_upload_idle_pass(&mut engine.upload, std::time::Duration::ZERO);
+        assert!(!engine.upload.is_open());
+    }
+
+    #[test]
+    fn a_received_file_is_written_in_order() {
+        let dir = std::env::temp_dir().join(format!("orender-hrtf-upload-{}", std::process::id()));
+        let segments = vec![b"0123".to_vec(), b"4567".to_vec(), b"89".to_vec()];
+        let path = write_hrtf_file(&dir.join("hrtf"), "set.sofa", &segments).unwrap();
+        assert_eq!(path, dir.join("hrtf").join("set.sofa"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
+        // A second upload of the same name replaces the file.
+        write_hrtf_file(&dir.join("hrtf"), "set.sofa", &segments[..1]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
