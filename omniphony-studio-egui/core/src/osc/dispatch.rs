@@ -139,6 +139,9 @@ pub struct Live {
     /// A rename stopped being followed since the name field last asked:
     /// the speaker at its place became another one.
     pub(crate) speaker_rename_ended: bool,
+    /// Advanced each time the renderer's messages put another speaker at
+    /// the place followed: what a choice in progress for it is bound to.
+    pub(crate) speaker_row_epoch: u64,
     /// Latest reserved DNS intent and latest reconnect not yet drained by the
     /// transport. Kept separately: a newer DNS failure must not make an older
     /// queued reconnect look complete to a native file picker.
@@ -632,6 +635,7 @@ impl Live {
             edit_refusal_logged: None,
             speaker_rename: None,
             speaker_rename_ended: false,
+            speaker_row_epoch: 0,
             pending_connection_request: None,
             queued_connection_request: None,
             started: Instant::now(),

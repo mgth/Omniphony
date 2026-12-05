@@ -633,7 +633,12 @@ impl StudioSpike {
             ),
             other => other.to_owned(),
         };
-        self.commit_draft(|host| cmd::control_hrir_source(host, value));
+        if !self.commit_draft(|host| cmd::control_hrir_source(host, value)) {
+            // Refused: the parameters shown go back to the renderer's, also
+            // when it reports the very ones it reported before, so the
+            // choice that was not sent is not sent with the next edit.
+            self.hrir_params_seen = None;
+        }
     }
 
     fn distance_block(&mut self, ui: &mut Ui, doc: Option<&serde_json::Value>, path: BinauralPath) {
