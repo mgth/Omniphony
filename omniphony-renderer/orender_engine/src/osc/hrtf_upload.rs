@@ -12,9 +12,11 @@
 //!   overruns the announced size, or its owner begins again (a valid `begin`
 //!   replaces it, a refused one drops it);
 //! - another peer begins a transfer: the newer one wins;
-//! - the listener waited [`IDLE_TIMEOUT`] without accepting anything of it, or
-//!   its owner's stream connection closed ([`HrtfUpload::expire`], which the
-//!   listener runs before each wait for a packet);
+//! - the listener waited [`IDLE_TIMEOUT`] without accepting anything of it
+//!   (checked before each wait for a packet), or its owner's stream
+//!   connection closed (checked when the queue is empty, so that what the
+//!   connection sent before closing is dispatched first):
+//!   [`HrtfUpload::expire`];
 //! - the listener ends (the slot is the listener thread's, dropped with it).
 //!
 //! Only the owner's messages touch a transfer: a chunk or an `end` from anyone
@@ -24,6 +26,14 @@
 //! began over datagrams and moved to its stream connection mid-upload keeps
 //! its transfer, on the condition that what it sends is exactly what the
 //! transfer expects next.
+//!
+//! Known limits, which only a transfer id on the wire would lift (a contract
+//! change): the other link is recognised by its address, so a second client
+//! *on the owner's machine* whose stream sends exactly the expected next
+//! chunk passes for the owner; a stale chunk of the owner's own replaced
+//! transfer cannot be told from a bad chunk of its new one, which is then
+//! dropped rather than filled with it; and a transfer does not survive its
+//! owner's stream connection.
 //!
 //! The buffer follows what was received, not what `begin` announced: a `begin`
 //! reserves nothing, and the bytes are kept in segments of [`SEGMENT_BYTES`],
@@ -49,10 +59,11 @@ pub(crate) const SEGMENT_BYTES: usize = 1 << 20;
 
 /// Who sends an upload control.
 pub(crate) trait Sender: PartialEq + Clone {
-    /// `self` is the client that owns a transfer as `owner`, on another link:
-    /// a stream connection from the address `owner` sent datagrams from. The
-    /// Studio starts on datagrams and moves to the stream once it connects,
-    /// possibly mid-upload.
+    /// `self` may be the client that owns a transfer as `owner`, on another
+    /// link: a stream connection from the address `owner` sent datagrams
+    /// from. The Studio starts on datagrams and moves to the stream once it
+    /// connects, possibly mid-upload. The address is all there is to go by:
+    /// any stream from the owner's machine qualifies.
     fn continues(&self, owner: &Self) -> bool;
 }
 
@@ -328,35 +339,34 @@ impl<O: Sender> HrtfUpload<O> {
 mod tests {
     use super::*;
 
-    /// A sender: a client, on its datagram socket or on its stream.
+    /// A sender as the engine knows one: a datagram socket or a stream
+    /// connection (`link`), on a machine (`host`). As for `Peer`, the host is
+    /// all that relates two links.
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Who {
-        client: u8,
+        host: u8,
+        link: u8,
         stream: bool,
     }
 
     impl Sender for Who {
         fn continues(&self, owner: &Self) -> bool {
-            self.client == owner.client && self.stream && !owner.stream
+            self.host == owner.host && self.stream && !owner.stream
         }
     }
 
-    const A: Who = Who {
-        client: 1,
-        stream: false,
-    };
-    const B: Who = Who {
-        client: 2,
-        stream: false,
-    };
-    const A_STREAM: Who = Who {
-        client: 1,
-        stream: true,
-    };
-    const B_STREAM: Who = Who {
-        client: 2,
-        stream: true,
-    };
+    const fn who(host: u8, link: u8, stream: bool) -> Who {
+        Who { host, link, stream }
+    }
+
+    /// Two clients on two machines, each with its datagram socket and its
+    /// stream; and a second client on A's machine.
+    const A: Who = who(1, 1, false);
+    const A_STREAM: Who = who(1, 2, true);
+    const B: Who = who(2, 1, false);
+    const B_STREAM: Who = who(2, 2, true);
+    const A_NEIGHBOUR: Who = who(1, 3, false);
+    const A_NEIGHBOUR_STREAM: Who = who(1, 4, true);
 
     fn nobody_gone(_: &Who) -> bool {
         false
@@ -763,7 +773,8 @@ mod tests {
 
     /// The other link takes a transfer over only with exactly what it expects
     /// next. Anything else from it — and anything at all from another
-    /// client's stream — is ignored and drops nothing.
+    /// machine's stream, or from another datagram socket of the owner's
+    /// machine — is ignored and drops nothing.
     #[test]
     fn only_the_expected_next_message_moves_a_transfer_to_the_other_link() {
         let now = Instant::now();
@@ -774,6 +785,8 @@ mod tests {
         assert_eq!(slot.end(&A_STREAM, 0), End::Ignored);
         assert_eq!(slot.chunk(&B_STREAM, 1, &[9; 4], now), Chunk::Ignored);
         assert_eq!(slot.end(&B_STREAM, 1), End::Ignored);
+        assert_eq!(slot.chunk(&A_NEIGHBOUR, 1, &[9; 4], now), Chunk::Ignored);
+        assert_eq!(slot.end(&A_NEIGHBOUR, 1), End::Ignored);
         assert_eq!(slot.received_bytes(), 4);
         // Still the datagram socket's.
         assert_eq!(slot.chunk(&A, 1, &[1; 4], now), Chunk::Accepted);
@@ -783,6 +796,41 @@ mod tests {
         let mut slot = open(A_STREAM, 12, 1, now);
         assert_eq!(slot.chunk(&A, 1, &[1; 4], now), Chunk::Ignored);
         assert_eq!(slot.end(&A, 1), End::Ignored);
+        assert_eq!(slot.received_bytes(), 4);
+    }
+
+    /// The known limit of going by the address: a second client on the
+    /// owner's machine is ignored like any other, except when its stream
+    /// sends exactly the chunk a datagram-owned transfer expects next, which
+    /// passes for the owner's. Pinned here so that it changes knowingly (a
+    /// transfer id on the wire would lift it).
+    #[test]
+    fn a_neighbour_of_the_owner_is_ignored_except_as_its_exact_continuation() {
+        let now = Instant::now();
+        let mut slot = open(A, 12, 1, now);
+        assert_eq!(
+            slot.chunk(&A_NEIGHBOUR_STREAM, 0, &[9; 4], now),
+            Chunk::Ignored
+        );
+        assert_eq!(
+            slot.chunk(&A_NEIGHBOUR_STREAM, 5, &[9; 4], now),
+            Chunk::Ignored
+        );
+        assert_eq!(slot.end(&A_NEIGHBOUR_STREAM, 5), End::Ignored);
+        assert_eq!(slot.received_bytes(), 4);
+        assert_eq!(
+            slot.chunk(&A_NEIGHBOUR_STREAM, 1, &[9; 4], now),
+            Chunk::Accepted
+        );
+
+        // A stream-owned transfer has no such opening: nothing of a
+        // neighbour reaches it.
+        let mut slot = open(A_STREAM, 12, 1, now);
+        assert_eq!(
+            slot.chunk(&A_NEIGHBOUR_STREAM, 1, &[9; 4], now),
+            Chunk::Ignored
+        );
+        assert_eq!(slot.chunk(&A_NEIGHBOUR, 1, &[9; 4], now), Chunk::Ignored);
         assert_eq!(slot.received_bytes(), 4);
     }
 }

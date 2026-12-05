@@ -33,6 +33,7 @@ pub use self::telemetry::MeterTimings;
 use self::client_registry::OscClientRegistry;
 use self::dispatch::{
     ControlOutcome, RealtimeSeqState, handle_control_message, hrtf_upload_idle_pass,
+    hrtf_upload_owner_pass,
 };
 use self::export::{broadcast_live_state, send_live_state_to};
 use self::gaintable::GaintableCache;
@@ -849,7 +850,12 @@ impl OscSender {
                             );
                         }
                     }
-                    hrtf_upload_idle_pass(&mut hrtf_upload, busy_since.elapsed());
+                    let now = std::time::Instant::now();
+                    hrtf_upload_idle_pass(
+                        &mut hrtf_upload,
+                        now.saturating_duration_since(busy_since),
+                        now,
+                    );
                     let received = inbound.recv_timeout(Duration::from_millis(200));
                     busy_since = std::time::Instant::now();
                     match received {
@@ -1027,7 +1033,11 @@ impl OscSender {
                                 }
                             }
                         }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        // Nothing queued: whatever a closed connection
+                        // sent has been dispatched.
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            hrtf_upload_owner_pass(&mut hrtf_upload, busy_since);
+                        }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }

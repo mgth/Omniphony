@@ -242,7 +242,8 @@ fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
             ));
         }
         End::Ignored => {
-            effects.log_message = Some("hrtf upload end without an open upload".to_string());
+            effects.log_message =
+                Some("hrtf upload end ignored: its sender has no upload open".to_string());
         }
     }
     apply_control_effects(
@@ -269,13 +270,28 @@ fn write_hrtf_file(dir: &Path, name: &str, segments: &[Vec<u8>]) -> std::io::Res
 
 /// The listener's look at the upload before each wait for a packet, `busy`
 /// being what it spent on everything else since the last wait ended: drop the
-/// upload nobody will finish — the listener waited
-/// [`hrtf_upload::IDLE_TIMEOUT`] without a chunk of it, or its owner's stream
-/// connection closed. Run on every turn of the loop, not only when the queue
-/// is empty: other clients' traffic must not keep a dead upload alive.
-pub(crate) fn hrtf_upload_idle_pass(upload: &mut HrtfUpload<Peer>, busy: std::time::Duration) {
+/// upload it waited [`hrtf_upload::IDLE_TIMEOUT`] for a chunk of. Run on every
+/// turn of the loop, so other clients' traffic does not keep a dead upload
+/// alive (short of a listener so loaded that it never waits at all).
+pub(crate) fn hrtf_upload_idle_pass(
+    upload: &mut HrtfUpload<Peer>,
+    busy: std::time::Duration,
+    now: std::time::Instant,
+) {
     upload.listener_was_busy(busy);
-    if let Some(expired) = upload.expire(std::time::Instant::now(), Peer::is_closed) {
+    log_expired_upload(upload.expire(now, |_| false));
+}
+
+/// The listener's queue is empty: drop the upload whose owner's stream
+/// connection closed. Only then, because a connection's reader closes it
+/// after queueing everything it read — a client that sends its whole upload
+/// and hangs up has it dispatched first.
+pub(crate) fn hrtf_upload_owner_pass(upload: &mut HrtfUpload<Peer>, now: std::time::Instant) {
+    log_expired_upload(upload.expire(now, Peer::is_closed));
+}
+
+fn log_expired_upload(expired: Option<hrtf_upload::Expired>) {
+    if let Some(expired) = expired {
         let why = match expired.why {
             hrtf_upload::Expiry::Idle => "nothing received for too long",
             hrtf_upload::Expiry::OwnerGone => "its client disconnected",
@@ -1073,16 +1089,19 @@ mod hrtf_upload_tests {
         assert_eq!(engine.upload.received_bytes(), 0);
     }
 
-    /// A stream client that disconnects mid-upload: the listener's next idle
-    /// pass drops the transfer, without waiting for the idle time. A datagram
-    /// peer has no connection to lose and is left to the idle time.
+    /// A stream client that disconnects mid-upload: the listener's next pass
+    /// with an empty queue drops the transfer, without waiting for the idle
+    /// time — and not before, since what the client sent before hanging up
+    /// may still be queued. A datagram peer has no connection to lose and is
+    /// left to the idle time.
     #[test]
-    fn a_closed_connection_drops_its_transfer_on_the_next_idle_pass() {
+    fn a_closed_connection_drops_its_transfer_once_the_queue_is_empty() {
         let mut engine = Engine::new();
+        let now = std::time::Instant::now();
         let (owner, _client) = stream();
         engine.begin(&owner, "set.sofa", 8);
         engine.chunk(&owner, 0, b"0123");
-        hrtf_upload_idle_pass(&mut engine.upload, std::time::Duration::ZERO);
+        hrtf_upload_owner_pass(&mut engine.upload, now);
         assert!(
             engine.upload.is_open(),
             "a live connection keeps its transfer"
@@ -1092,12 +1111,17 @@ mod hrtf_upload_tests {
             unreachable!()
         };
         connection.close();
-        hrtf_upload_idle_pass(&mut engine.upload, std::time::Duration::ZERO);
+        // Packets still queued: the per-turn pass leaves it, and the rest of
+        // what the client sent is taken.
+        hrtf_upload_idle_pass(&mut engine.upload, std::time::Duration::ZERO, now);
+        engine.chunk(&owner, 1, b"4567");
+        assert_eq!(engine.upload.received_bytes(), 8);
+        hrtf_upload_owner_pass(&mut engine.upload, now);
         assert!(!engine.upload.is_open());
 
         let owner = datagram(40004);
         engine.begin(&owner, "set.sofa", 8);
-        hrtf_upload_idle_pass(&mut engine.upload, std::time::Duration::ZERO);
+        hrtf_upload_owner_pass(&mut engine.upload, now);
         assert!(engine.upload.is_open());
     }
 
@@ -1125,29 +1149,29 @@ mod hrtf_upload_tests {
             unreachable!()
         };
         connection.close();
-        hrtf_upload_idle_pass(&mut engine.upload, std::time::Duration::ZERO);
+        hrtf_upload_owner_pass(&mut engine.upload, std::time::Instant::now());
         assert!(!engine.upload.is_open());
     }
 
-    /// The idle pass credits the listener's busy time before it reads the
-    /// clock: an upload whose chunks waited behind a slow message survives
-    /// it, and one nothing came for is dropped.
+    /// The idle pass credits the listener's busy time before it compares
+    /// the clock: an upload whose chunks waited behind a slow message
+    /// survives it, and one the listener waited for in vain is dropped.
     #[test]
     fn the_idle_pass_drops_an_idle_upload_and_spares_a_delayed_one() {
         let mut engine = Engine::new();
         let owner = datagram(40006);
-        let long_ago = std::time::Instant::now()
-            .checked_sub(hrtf_upload::IDLE_TIMEOUT * 2)
-            .expect("the clock is older than a minute");
-        engine.upload.begin(owner.clone(), "set.sofa", 8, long_ago);
-        hrtf_upload_idle_pass(&mut engine.upload, hrtf_upload::IDLE_TIMEOUT * 2);
+        let long = hrtf_upload::IDLE_TIMEOUT * 2;
+        let later = std::time::Instant::now() + long;
+
+        engine.begin(&owner, "set.sofa", 8);
+        hrtf_upload_idle_pass(&mut engine.upload, long, later);
         assert!(
             engine.upload.is_open(),
             "the listener was busy all that time"
         );
 
-        engine.upload.begin(owner, "set.sofa", 8, long_ago);
-        hrtf_upload_idle_pass(&mut engine.upload, std::time::Duration::ZERO);
+        engine.begin(&owner, "set.sofa", 8);
+        hrtf_upload_idle_pass(&mut engine.upload, std::time::Duration::ZERO, later);
         assert!(!engine.upload.is_open());
     }
 
