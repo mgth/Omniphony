@@ -200,7 +200,14 @@ impl ProfilePanel {
                         .show_ui(ui, |ui| {
                             for name in names {
                                 let selected = active.as_deref() == Some(name.as_str());
-                                if ui.selectable_label(selected, name).clicked() && !selected {
+                                // By its name: a press on one released on
+                                // the name that took its place is no click.
+                                let clicked = ui
+                                    .push_id(name, |ui| {
+                                        ui.selectable_label(selected, name).clicked()
+                                    })
+                                    .inner;
+                                if clicked && !selected {
                                     picked = Some(name.clone());
                                 }
                             }

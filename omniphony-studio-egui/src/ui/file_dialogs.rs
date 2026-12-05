@@ -79,6 +79,13 @@ impl StudioSpike {
         if !matches!(purpose, Purpose::Sofa) && !session.is_current(&self.host) {
             return;
         }
+        // Nor for a path of this machine that a renderer on another could
+        // not open: a script's content travels, the others are paths.
+        if !matches!(purpose, Purpose::Sofa | Purpose::Script { .. })
+            && !crate::host::commands::app::renderer_is_local(&self.host)
+        {
+            return;
+        }
         let mut dialog = rfd::AsyncFileDialog::new();
         if !extensions.is_empty() {
             let exts: Vec<&str> = extensions.iter().map(String::as_str).collect();
