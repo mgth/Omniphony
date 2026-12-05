@@ -259,7 +259,7 @@ impl StudioSpike {
                         .truncate()
                         .show_ui(ui, |ui| {
                             for (id, label) in &options {
-                                ui.selectable_value(&mut chosen, id.clone(), label);
+                                widgets::option_value(ui, &mut chosen, id, label);
                             }
                         })
                 });

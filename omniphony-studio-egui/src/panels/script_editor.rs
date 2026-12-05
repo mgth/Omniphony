@@ -453,6 +453,7 @@ impl StudioSpike {
         };
         let (backend, key) = (editor.backend.clone(), editor.key.clone());
         let renderer_is_local = crate::host::commands::app::renderer_is_local(&self.host);
+        let can_browse = self.picker_opens(editor.owner.as_ref(), false);
         let files: Vec<String> = {
             let live = self.host.read();
             live.backend_files
@@ -516,7 +517,12 @@ impl StudioSpike {
                     .width(140.0)
                     .show_ui(ui, |ui| {
                         for name in &files {
-                            if ui.selectable_label(false, name).clicked() {
+                            // By its name: a press on one released on the
+                            // file that took its place is no click.
+                            let clicked = ui
+                                .push_id(name, |ui| ui.selectable_label(false, name).clicked())
+                                .inner;
+                            if clicked {
                                 open = Some(name.clone());
                             }
                         }
@@ -531,7 +537,11 @@ impl StudioSpike {
                         .desired_width(160.0)
                         .hint_text(t("backend.file.editor.filenamePlaceholder")),
                 );
-                if renderer_is_local && ui.button(t("backend.file.browse")).clicked() {
+                if renderer_is_local
+                    && ui
+                        .add_enabled(can_browse, egui::Button::new(t("backend.file.browse")))
+                        .clicked()
+                {
                     action = Some(Action::Browse);
                 }
                 if ui.button(t("backend.file.editor.new")).clicked() {
