@@ -528,9 +528,13 @@ fn listener_loop(
             Ok(Received::StreamClosed) => {
                 // The renderer went away, or the port was not an engine's:
                 // register again, which tries the stream again when allowed.
-                if stats.registered.swap(false, Ordering::Relaxed) {
+                // Under the gate from the flag on: a commit sees the
+                // registration ended only together with its context.
+                {
                     let _applying = stats.apply_gate.lock();
-                    end_registration(&mut live.lock().unwrap());
+                    if stats.registered.swap(false, Ordering::Relaxed) {
+                        end_registration(&mut live.lock().unwrap());
+                    }
                 }
                 repaint_pending = true;
                 if let Some(addr) = register {
@@ -800,9 +804,10 @@ fn listener_loop(
                     && now.duration_since(last_ack) >= HEARTBEAT_TIMEOUT
                 {
                     log::warn!("[osc] heartbeat timeout, re-registering");
-                    stats.registered.store(false, Ordering::Relaxed);
                     {
+                        // As above: the flag and the context end together.
                         let _applying = stats.apply_gate.lock();
+                        stats.registered.store(false, Ordering::Relaxed);
                         end_registration(&mut live.lock().unwrap());
                     }
                     repaint_pending = true;

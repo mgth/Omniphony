@@ -310,7 +310,15 @@ pub fn upload_to_renderer(
                 },
             )
         })
-        .ok_or(ENDED)?;
+        // Refused under the same session and profile: the renderer's
+        // answer or values are still awaited. Not a change, and said so.
+        .ok_or_else(|| {
+            if owner.is_current(state) {
+                "not uploaded: the renderer was busy; try again".to_owned()
+            } else {
+                ENDED.to_owned()
+            }
+        })?;
     let mut ended = false;
     let window = &state.stats.send_window;
     let seq = send_upload_chunks(
