@@ -938,7 +938,9 @@ impl StudioSpike {
             },
         );
         if chosen_source != source {
-            cmd::control_head_tracking_source(&self.host, chosen_source);
+            // A choice made over the source shown: only for the session and
+            // profile it was made under, like the panel's other option menus.
+            self.commit_draft(|host| cmd::control_head_tracking_source(host, chosen_source));
         }
 
         // Typed where it can be committed: not while a connection is being
