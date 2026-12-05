@@ -352,8 +352,10 @@ fn apply_control_effects(
 ) -> ControlOutcome {
     // Persist before notifying, so a client reacting to the notification by
     // reading the config finds the change already there.
-    runtime_control::persist::persist_ops(control, &effects.persist);
-    if effects.mark_dirty {
+    let persisted = runtime_control::persist::persist_ops(control, &effects.persist);
+    // A value the write could not place (a capture of a sensor the file does
+    // not name, a failed write) is unsaved: the Save is offered for it.
+    if effects.mark_dirty || !persisted {
         notify_changed(control, host, socket, clients, effects.notify);
     } else if effects.publish_only {
         publish_changed(control, host, socket, clients, effects.notify);
@@ -1171,6 +1173,60 @@ mod notify_tests {
         );
         assert!(!saw_dirty(&received(&wire.bystander)));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A capture the immediate write cannot place (the file names no sensor,
+    /// or another one) is unsaved: the Save is offered for it. One the file
+    /// names is written at once, and leaves the config clean.
+    #[test]
+    fn a_capture_the_file_cannot_hold_yet_is_unsaved() {
+        use renderer::binaural::HeadPose;
+        let control = fixture_control();
+        let wire = wire();
+        let dir = std::env::temp_dir().join(format!(
+            "orender-dispatch-capture-unsaved-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        control.set_config_path(path.clone());
+        let recenter = |file: &str| {
+            std::fs::write(&path, file).unwrap();
+            control.mark_clean();
+            // The address first: a write that changes the sensor forgets
+            // the samples it holds.
+            control.live.write().binaural.tracking.address = Some("/only".into());
+            {
+                let mut live = control.live.write();
+                let current = live.binaural.head_pose;
+                live.binaural.head_pose = live.binaural.tracking.ingest(
+                    HeadPose::from_euler_deg(40.0, 0.0, 0.0),
+                    current,
+                    std::time::Instant::now(),
+                );
+            }
+            send(&wire, &control, osc_contract::CONTROL_HEAD_RECENTER, vec![]);
+            saw_dirty(&received(&wire.bystander))
+        };
+        assert!(recenter("render: {}\n"), "no sensor in the file");
+        assert!(
+            control
+                .config_dirty
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(recenter(
+            "render:\n  binaural:\n    head_tracking:\n      osc_address: /other\n"
+        ));
+        assert!(!recenter(
+            "render:\n  binaural:\n    head_tracking:\n      osc_address: /only\n"
+        ));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("reference_quat")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
