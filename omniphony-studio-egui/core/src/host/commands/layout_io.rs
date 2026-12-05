@@ -183,6 +183,22 @@ impl DraftContext {
             && live.app.active_profile == self.profile
     }
 
+    /// Whether the renderer it was taken on is still the one connected
+    /// to, whatever its profile became, and no other is being connected
+    /// to: what is sent now reaches the renderer it was taken on.
+    pub fn same_renderer(&self, state: &SharedState) -> bool {
+        let request = state.connection_request.lock().unwrap();
+        let live = state.inner.lock().unwrap();
+        live.pending_connection_request.is_none()
+            && live.queued_connection_request.is_none()
+            && *request == self.request
+            && state
+                .stats
+                .connection_epoch
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == self.epoch
+    }
+
     /// Whether a field's text could be committed now: no connection being
     /// made, and nothing waited for (a profile operation's answer, a
     /// profile's values while registered: [`fields_wait`]). A field that cannot be committed is not to be
@@ -648,6 +664,66 @@ mod tests {
         message("Leftx");
         assert_eq!(name_field(&state, 0, "Leftx"), ("Leftx".into(), true));
         assert_eq!(name_field(&state, 0, "Leftx"), ("Leftx".into(), false));
+    }
+
+    /// The speaker shown is followed from the moment its field is drawn:
+    /// one that left the place between two frames, before anything was
+    /// submitted, takes the text being typed with it, and a file being
+    /// chosen for it is not given to the speaker of the same name that
+    /// took the place.
+    #[test]
+    fn a_speaker_that_left_its_place_takes_its_draft_and_its_choice_with_it() {
+        use crate::host::commands::speakers::{
+            name_field, speaker_correction_filter_chosen, speaker_row,
+        };
+        let (state, rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        let message = |name: &str| {
+            shown_speakers(&state, vec![speaker(name)]);
+            state.inner.lock().unwrap().follow_speaker_rename();
+        };
+        let file = || "/f.wav".to_owned();
+        shown_speakers(&state, vec![speaker("Left")]);
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), false));
+        let row = speaker_row(&state);
+        // The same layout said again changes nothing.
+        message("Left");
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), false));
+        assert!(speaker_correction_filter_chosen(
+            &state,
+            0,
+            "Left",
+            row,
+            file()
+        ));
+        assert_eq!(rx.try_iter().count(), 1);
+        // Another speaker, then one of the same name, no frame between.
+        message("Sub");
+        message("Left");
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), true));
+        assert!(!speaker_correction_filter_chosen(
+            &state,
+            0,
+            "Left",
+            row,
+            file()
+        ));
+        assert_eq!(rx.try_iter().count(), 0);
+    }
+
+    /// The names followed for a speaker are bounded, whatever is asked
+    /// and never answered.
+    #[test]
+    fn the_names_followed_for_a_speaker_are_bounded() {
+        use crate::host::commands::speakers::rename_speaker_shown;
+        let (state, _rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        shown_speakers(&state, vec![speaker("Left")]);
+        for n in 0..32 {
+            assert!(rename_speaker_shown(&state, 0, "Left", format!("L{n}")));
+        }
+        let live = state.inner.lock().unwrap();
+        assert_eq!(live.speaker_rename.as_ref().map(|r| r.2.len()), Some(8));
     }
 
     /// An edit addressed by a place is for the speaker that was shown

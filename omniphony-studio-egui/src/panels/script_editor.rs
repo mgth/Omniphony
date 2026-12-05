@@ -386,7 +386,12 @@ impl StudioSpike {
             ..Default::default()
         });
         self.script_name_field.replace();
-        crate::host::commands::render::backend_file_list(&self.host, backend.to_owned());
+        // The list and the document are asked of the row's owner together,
+        // or neither: an editor opened while the connection changes says
+        // so and shows nothing.
+        self.commit_draft(|host| {
+            crate::host::commands::render::backend_file_list(host, backend.to_owned())
+        });
         self.request_backend_file(None);
     }
 
