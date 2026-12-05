@@ -109,6 +109,9 @@ pub struct StudioSpike {
     /// The context changed: the pointer gesture in progress is forgotten
     /// before the next input is read.
     pub(crate) forget_gesture: bool,
+    /// The frame's hold on the picture: nothing the renderer sends is
+    /// applied between the frame's input and its last draw.
+    frame_hold: crate::host::frame_hold::FrameHold,
     /// The session and profile the drafts above were typed for.
     pub(crate) draft_scope:
         crate::ui::text_draft::DraftScope<crate::host::commands::layout_io::DraftContext>,
@@ -487,6 +490,7 @@ impl StudioSpike {
             draft_scope: Default::default(),
             speaker_renamed: None,
             forget_gesture: false,
+            frame_hold: Default::default(),
             speaker_tab: Default::default(),
             speaker_test_mode: "toggle".to_owned(),
             speaker_test_isolation: "test_only".to_owned(),
@@ -1092,6 +1096,19 @@ impl StudioSpike {
         self.gizmo_drag = None;
         self.object_test_drag = None;
         self.source_bounds_grab = None;
+        // What a gesture left on screen goes with it: a position held for
+        // the editor while the renderer answers, and a room being dragged,
+        // whose dimensions are the profile of before's. The form is read
+        // again from the model shown now.
+        self.speaker_edit_pin = None;
+        self.channel_edit_pin = None;
+        self.room_editing = false;
+        self.room_edit = None;
+        // Values dragged and not applied yet, and a list shown reordered
+        // while the renderer answers.
+        self.latency_target_edit = None;
+        self.sync_edits = [None; 2];
+        self.speaker_move_pending = None;
         self.forget_gesture = true;
         // A name being typed and a confirmation left open are not the
         // frame's: they keep the owner they were opened under, which may be
@@ -1125,36 +1142,9 @@ impl StudioSpike {
             .and_then(|typed_in| typed_in.commit(&self.host, || work(&self.host)))
             .is_some()
     }
-}
 
-impl eframe::App for StudioSpike {
-    /// Before egui reads the frame's input: a pointer pressed on the picture
-    /// of one session or profile and released on another's is not a click
-    /// on whatever took its place (a device, a profile name, a button of
-    /// the same place). The press is forgotten with the context it was
-    /// made in, and so are the button events that came with the change;
-    /// the release then clicks nothing.
-    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        self.discard_drafts_of_another_context();
-        if std::mem::take(&mut self.forget_gesture) {
-            crate::ui::text_draft::forget_gesture(ctx, raw_input);
-        }
-    }
-
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // A change that landed since the hook is taken here, before the
-        // fields are drawn; its gesture is forgotten by the next hook.
-        self.discard_drafts_of_another_context();
-        self.guard_unsaved_quit(ctx);
-        self.poll_file_picker(ctx);
-        self.poll_sofa_job();
-        if self.layout_transfer.poll(ctx, &self.host) {
-            self.speaker_name_edit.discard();
-            self.selection.speaker = None;
-        }
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// The frame: the scene, the overlays, and what follows from them.
+    fn draw_frame(&mut self, ui: &mut egui::Ui) {
         self.frame_stats.tick();
         ui.input(|i| {
             self.input_events += i.events.len() as u32;
@@ -1190,10 +1180,63 @@ impl eframe::App for StudioSpike {
         self.persist_prefs();
         self.maybe_print_stats();
     }
+}
+
+/// A frame that ends by unwinding still gives the picture back: the
+/// listener, which the fields dropped next wait for, is not left waiting
+/// for a frame that will not end.
+impl Drop for StudioSpike {
+    fn drop(&mut self) {
+        self.host.release_picture();
+    }
+}
+
+impl eframe::App for StudioSpike {
+    /// Before egui reads the frame's input. From here to the frame's last
+    /// draw the listener applies nothing (`frame_hold`): the session, the
+    /// profile and the values the input is read against are the ones drawn
+    /// and the ones the frame's commands are queued for. What changed
+    /// between two frames is seen here: a pointer pressed on the picture
+    /// of one session or profile and released on another's is not a click
+    /// on whatever took its place (a device, a profile name, a button of
+    /// the same place). The press is forgotten with the context it was
+    /// made in, and so are the button events that came with the change;
+    /// the release then clicks nothing.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // The root window's frames only: they are the ones `logic` and
+        // `ui` end.
+        if raw_input.viewport_id == egui::ViewportId::ROOT {
+            self.frame_hold.begin(&self.host, raw_input.time);
+        }
+        self.discard_drafts_of_another_context();
+        if std::mem::take(&mut self.forget_gesture) {
+            crate::ui::text_draft::forget_gesture(ctx, raw_input);
+        }
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.guard_unsaved_quit(ctx);
+        self.poll_file_picker(ctx);
+        self.poll_sofa_job();
+        if self.layout_transfer.poll(ctx, &self.host) {
+            self.speaker_name_edit.discard();
+            self.selection.speaker = None;
+        }
+        // Hidden, eframe draws nothing after this.
+        self.frame_hold
+            .after_logic(&self.host, ctx.input(|input| input.time));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw_frame(ui);
+        self.frame_hold
+            .after_draw(&self.host, ui.ctx().will_discard());
+    }
 
     /// `beforeunload`: a test left playing would outlive the window, so the
     /// renderer is told to stop before this host goes away.
     fn on_exit(&mut self) {
+        self.host.release_picture();
         self.services.stop_audio_operations(&self.host);
         if let Some(synthetic) = &mut self.synthetic {
             synthetic.shutdown();

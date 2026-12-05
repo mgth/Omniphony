@@ -221,20 +221,14 @@ impl StudioSpike {
             // when the renderer answers with the name asked for: what is
             // typed next, and Undo, are not lost to that answer. Any other
             // name at this place is another speaker.
-            let identity = match &mut self.speaker_renamed {
-                Some((at, opened_on, names)) if *at == index && names.contains(&speaker.id) => {
-                    // Answered: the names of before are no longer this
-                    // speaker's, and another one showing them is another.
-                    if names.last() == Some(&speaker.id) {
-                        names.drain(..names.len() - 1);
-                    }
-                    opened_on.clone()
-                }
-                _ => {
-                    self.speaker_renamed = None;
-                    speaker.id.clone()
-                }
-            };
+            let (identity, another) =
+                name_field_identity(&mut self.speaker_renamed, index, &speaker.id);
+            if another {
+                // Whatever was being typed was for the speaker of before,
+                // even when this one shows the name the field was opened
+                // on.
+                self.speaker_name_edit.discard();
+            }
             let name = widgets::label_row_help(ui, t("common.name"), "help.speaker.name", |ui| {
                 ui.add_enabled_ui(settled, |ui| {
                     self.speaker_name_edit.show(
@@ -461,6 +455,7 @@ impl StudioSpike {
         let settled = crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
         // The file chosen is a path of this machine.
         let local = crate::host::commands::app::renderer_is_local(&self.host);
+        let can_pick = self.frame_picker_opens(true);
         Group::new(t("outputCorrection.enabled"))
             .help("help.outputCorrection.enabled")
             .actions(|ui| {
@@ -477,7 +472,7 @@ impl StudioSpike {
                             name.as_deref().unwrap_or(t("speaker.correction.none")),
                             "help.outputCorrection.enabled",
                             &[
-                                (t("speaker.correction.choose"), settled && local),
+                                (t("speaker.correction.choose"), can_pick),
                                 (t("speaker.correction.remove"), has_filter && settled),
                             ],
                         )
@@ -1049,9 +1044,85 @@ fn select_row(
     (chosen != current).then_some(chosen)
 }
 
+/// The identity of the name field for the speaker shown at `index` under
+/// the name `shown`, and whether it is another speaker than the one a
+/// rename was following. `renamed` is the rename in progress: the place,
+/// the name the field was opened on, and the names the speaker may show
+/// while the renderer answers. The field keeps the identity it was opened
+/// under along that sequence only; a name outside it at this place is
+/// another speaker's, even the very name the field was opened on (a layout
+/// replaced meanwhile may hold one).
+fn name_field_identity(
+    renamed: &mut Option<(usize, String, Vec<String>)>,
+    index: usize,
+    shown: &str,
+) -> (String, bool) {
+    match renamed {
+        Some((at, opened_on, names)) if *at == index && names.iter().any(|n| n == shown) => {
+            // Answered: the names of before are no longer this speaker's,
+            // and another one showing them is another.
+            if names.last().map(String::as_str) == Some(shown) {
+                names.drain(..names.len() - 1);
+            }
+            (opened_on.clone(), false)
+        }
+        _ => (shown.to_owned(), renamed.take().is_some()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{aligned_delays_ms, distances_from_delays};
+    use super::{aligned_delays_ms, distances_from_delays, name_field_identity};
+
+    /// The name field stays the same one along a rename (the name it was
+    /// opened on, the one asked, the answer) and nowhere else: a speaker
+    /// showing the name the field was opened on, once the rename was
+    /// answered, is another speaker, and what was being typed is not its.
+    #[test]
+    fn the_name_field_follows_its_rename_and_no_other_speaker() {
+        let mut renamed = Some((
+            0,
+            "Left".to_owned(),
+            vec!["Left".to_owned(), "Leftx".into()],
+        ));
+        // Not answered yet, then answered: the same field.
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Left"),
+            ("Left".into(), false)
+        );
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Leftx"),
+            ("Left".into(), false)
+        );
+        // A layout replaced meanwhile holds its own Left at this place.
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Left"),
+            ("Left".into(), true)
+        );
+        assert_eq!(renamed, None);
+        // No rename in progress: nothing to end.
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Left"),
+            ("Left".into(), false)
+        );
+
+        // Any other name at the place, and the same name at another place.
+        let chain = || {
+            Some((
+                0,
+                "Left".to_owned(),
+                vec!["Left".to_owned(), "Leftx".into()],
+            ))
+        };
+        assert_eq!(
+            name_field_identity(&mut chain(), 0, "Sub"),
+            ("Sub".into(), true)
+        );
+        assert_eq!(
+            name_field_identity(&mut chain(), 1, "Leftx"),
+            ("Leftx".into(), true)
+        );
+    }
 
     #[test]
     fn nearer_speakers_wait_for_the_farthest() {

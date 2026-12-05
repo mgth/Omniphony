@@ -288,6 +288,7 @@ impl StudioSpike {
         // The whole list is sent, made of the one shown: not edited while a
         // connection is being made, when it would be refused.
         let settled = crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+        let can_pick = self.frame_picker_opens(true);
         let mut group = Group::new(t("input.bridges")).help("help.input.bridges");
         if list.restart_pending {
             group = group.status(t("input.bridges.pending"), theme::WARN);
@@ -297,13 +298,15 @@ impl StudioSpike {
                 // The file chosen is appended to the list shown: not while
                 // a connection is being made, when it would be refused.
                 browse = ui
-                    .add_enabled(local && settled, egui::Button::new(t("input.bridges.add")))
+                    .add_enabled(can_pick, egui::Button::new(t("input.bridges.add")))
                     .on_hover_text(t("input.bridges.addTitle"))
-                    .on_disabled_hover_text(t(if local {
-                        "input.bridges.addConnecting"
+                    .on_disabled_hover_text(if !local {
+                        t("input.bridges.addRemote")
+                    } else if !settled {
+                        t("input.bridges.addConnecting")
                     } else {
-                        "input.bridges.addRemote"
-                    }))
+                        ""
+                    })
                     .clicked();
             })
             .show(ui, |ui| {

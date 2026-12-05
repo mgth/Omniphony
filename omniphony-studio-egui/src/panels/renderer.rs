@@ -438,7 +438,7 @@ impl StudioSpike {
                             .truncate()
                             .show_ui(ui, |ui| {
                                 for (id, label) in &backends {
-                                    ui.selectable_value(&mut chosen, id.clone(), label);
+                                    widgets::option_value(ui, &mut chosen, id, label);
                                 }
                             })
                     });
@@ -601,7 +601,7 @@ impl StudioSpike {
                             .truncate()
                             .show_ui(ui, |ui| {
                                 for (v, l) in &options {
-                                    ui.selectable_value(&mut chosen, v.clone(), l);
+                                    widgets::option_value(ui, &mut chosen, v, l);
                                 }
                             })
                     });
@@ -638,6 +638,7 @@ impl StudioSpike {
                 // then; the editor works either way, because it moves the
                 // bytes rather than the path.
                 let local = crate::host::commands::app::renderer_is_local(&self.host);
+                let can_pick = self.frame_picker_opens(true);
                 let mut browse = false;
                 let mut edit = false;
                 let epoch = self
@@ -646,12 +647,21 @@ impl StudioSpike {
                     .load(std::sync::atomic::Ordering::Relaxed);
                 ui.add_enabled_ui(context_current, |ui| {
                     widgets::label_row_help(ui, &label, help, |ui| {
-                        if editable {
-                            edit = ui.button(t("backend.file.edit")).clicked();
-                        }
-                        if local {
-                            browse = ui.button(t("backend.file.browse")).clicked();
-                        }
+                        // Of this backend's file: a press released after
+                        // another key took the row opens nothing.
+                        ui.push_id(("backend-file-actions", backend, key), |ui| {
+                            if editable {
+                                edit = ui.button(t("backend.file.edit")).clicked();
+                            }
+                            if local {
+                                browse = ui
+                                    .add_enabled(
+                                        can_pick,
+                                        egui::Button::new(t("backend.file.browse")),
+                                    )
+                                    .clicked();
+                            }
+                        });
                         let generation = self.backend_path_edits.generation;
                         let field = ("backend-file", backend, key, epoch, generation);
                         let draft = self.backend_path_edits.field(
@@ -909,9 +919,10 @@ impl StudioSpike {
                             .truncate()
                             .show_ui(ui, |ui| {
                                 for mode in &allowed {
-                                    ui.selectable_value(
+                                    widgets::option_value(
+                                        ui,
                                         &mut chosen,
-                                        mode.clone(),
+                                        mode,
                                         evaluation_label(mode),
                                     );
                                 }

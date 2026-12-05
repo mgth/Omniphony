@@ -17,19 +17,36 @@ use omniphony_geometry::f64 as geometry;
 #[serde(rename_all = "camelCase")]
 struct AudioDomainState {
     output_devices: Option<Vec<OutputDeviceOption>>,
-    output_device: Option<String>,
+    /// The device asked for; null is the renderer's default, said so.
+    #[serde(default, deserialize_with = "said")]
+    output_device: Option<Option<String>>,
     output_device_effective: Option<String>,
     output_host: Option<String>,
     output_backend: Option<String>,
     output_file: Option<String>,
     output_file_format: Option<String>,
-    sample_rate: Option<u32>,
+    /// The rate asked for; null is the device's own, said so.
+    #[serde(default, deserialize_with = "said")]
+    sample_rate: Option<Option<u32>>,
     sample_format: Option<String>,
     error: Option<String>,
     latency_target_ms: Option<u32>,
     /// The latency held in place of the target when the stream needs more;
     /// absent or null while the target holds.
     latency_target_held_ms: Option<f64>,
+}
+
+/// A field that was said, null included: `None` only when the document
+/// has no such field. The audio document the Studio sends next is built
+/// from the device and the rate it holds, so a renderer saying "the
+/// default device" or "the native rate" must replace what another profile
+/// left there, where a field left out leaves it.
+fn said<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
 }
 
 #[derive(serde::Deserialize)]
@@ -430,7 +447,7 @@ pub fn apply_audio_domain_state(s: &mut AppState, value: &str) -> bool {
         s.set_audio_output_devices(devices);
     }
     if let Some(output_device) = parsed.output_device {
-        s.set_audio_requested_output_device(&output_device);
+        s.set_audio_requested_output_device(output_device.as_deref().unwrap_or_default());
     }
     if let Some(output_device_effective) = parsed.output_device_effective {
         s.set_audio_effective_output_device(&output_device_effective);
@@ -448,7 +465,7 @@ pub fn apply_audio_domain_state(s: &mut AppState, value: &str) -> bool {
         s.set_audio_output_file_format(Some(output_file_format));
     }
     if let Some(sample_rate) = parsed.sample_rate {
-        s.set_audio_sample_rate_value(sample_rate);
+        s.set_audio_sample_rate_value(sample_rate.unwrap_or(0));
     }
     if let Some(sample_format) = parsed.sample_format {
         s.set_audio_sample_format(sample_format);
@@ -1485,6 +1502,37 @@ mod audio_domain_tests {
             r#"{"sampleRate": 48000}"#
         ));
         assert_eq!(state.audio.audio_output_host.as_deref(), Some("ASIO"));
+    }
+
+    /// A device or a rate the renderer says is none (its default device,
+    /// the device's own rate) replaces the one held, which may be another
+    /// profile's: the next audio document is built from both. A document
+    /// that does not mention them leaves them.
+    #[test]
+    fn a_null_device_or_rate_clears_the_one_held() {
+        let mut state = AppState::default();
+        assert!(apply_audio_domain_state(
+            &mut state,
+            r#"{"outputDevice": "hw:A", "sampleRate": 44100}"#
+        ));
+        assert!(apply_audio_domain_state(
+            &mut state,
+            r#"{"outputHost": "ALSA"}"#
+        ));
+        assert_eq!(state.audio.audio_output_device.as_deref(), Some("hw:A"));
+        assert_eq!(state.audio.audio_sample_rate, Some(44100));
+        assert!(apply_audio_domain_state(
+            &mut state,
+            r#"{"outputDevice": null, "sampleRate": 96000}"#
+        ));
+        assert_eq!(state.audio.audio_output_device, None);
+        assert_eq!(state.audio.audio_sample_rate, Some(96000));
+        assert!(apply_audio_domain_state(
+            &mut state,
+            r#"{"outputDevice": "hw:B", "sampleRate": null}"#
+        ));
+        assert_eq!(state.audio.audio_output_device.as_deref(), Some("hw:B"));
+        assert_eq!(state.audio.audio_sample_rate, None);
     }
 
     /// The latency the renderer holds in place of the target follows every

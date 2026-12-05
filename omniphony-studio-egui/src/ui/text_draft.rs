@@ -57,6 +57,10 @@ pub struct TextDraft {
     /// Something was typed since the text was last taken from the source.
     edited: bool,
     invalid: bool,
+    /// The value this field last committed, until the source shows it (or
+    /// anything else): the renderer's answer to it is this field's own
+    /// edit coming back, not a value from elsewhere.
+    submitted: Option<String>,
 }
 
 /// How a draft is finished.
@@ -125,6 +129,7 @@ impl TextDraft {
         self.active = false;
         self.edited = false;
         self.invalid = false;
+        self.submitted = None;
     }
 
     /// The identity of the field's widget for `key`, as [`show`](Self::show)
@@ -221,15 +226,22 @@ impl TextDraft {
             // under this identity is of text this draft never showed.
             forget_edit_history(ui.ctx(), id);
             self.target = Some(id);
+            self.submitted = None;
             self.reset(source);
         } else if !self.active {
+            self.acknowledged(source);
             self.reset(source);
         } else if !self.edited && self.original != source {
             // Focused and nothing typed: the field still shows the source,
             // which changed underneath (the values of a profile arrive after
             // its announcement). What is edited from here, and what Undo
             // goes back to, is the value shown now, not the one of before.
-            forget_edit_history(ui.ctx(), id);
+            // Unless the change is the answer to what this very field
+            // committed: the history is then the user's own, and Undo
+            // still goes back to the value of before the edit.
+            if !self.acknowledged(source) {
+                forget_edit_history(ui.ctx(), id);
+            }
             self.reset(source);
             self.active = true;
         }
@@ -276,6 +288,7 @@ impl TextDraft {
                 // meanwhile.
                 if value != source.trim() && (self.edited || value != self.original.trim()) {
                     committed = Some(value.to_owned());
+                    self.submitted = Some(value.to_owned());
                 }
                 self.active = false;
                 self.edited = false;
@@ -286,6 +299,15 @@ impl TextDraft {
             ui.colored_label(super::theme::ERROR, crate::i18n::t("common.valueRequired"));
         }
         committed
+    }
+
+    /// Whether a source that moved shows the value this field committed.
+    /// Any move ends the wait: the answer came, or something else did.
+    fn acknowledged(&mut self, source: &str) -> bool {
+        if self.original == source {
+            return false;
+        }
+        self.submitted.take().as_deref() == Some(source.trim())
     }
 
     fn reset(&mut self, source: &str) {
@@ -768,6 +790,78 @@ mod tests {
             None
         );
         assert_eq!(draft.text, "96000");
+    }
+
+    /// A field refocused before the renderer answered what it committed
+    /// keeps its history when the answer comes: Undo goes back to the
+    /// value of before the edit, and Enter sends it. A value from
+    /// elsewhere, under the same focus, still starts the history anew.
+    #[test]
+    fn undo_survives_the_answer_to_the_field_s_own_commit() {
+        let ctx = egui::Context::default();
+        let mut draft = TextDraft::default();
+        let mut time = 0.0;
+        let mut step = |draft: &mut TextDraft, source: &str, focus, events| {
+            time += 2.0;
+            let mut commit = None;
+            let input = egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                if focus {
+                    let id = draft.widget_id(ui, 1usize);
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
+                commit = draft.show(ui, 1usize, source, "", 170.0, false);
+            });
+            output.textures_delta.clear();
+            commit
+        };
+        let undo = || egui::Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let typed = |text: &str| vec![egui::Event::Text(text.into())];
+        for own_answer in [true, false] {
+            let mut draft_ = std::mem::take(&mut draft);
+            draft_.discard();
+            let draft = &mut draft_;
+            step(draft, "Left", true, vec![]);
+            step(draft, "Left", false, vec![]);
+            step(draft, "Left", false, typed("x"));
+            step(draft, "Left", false, vec![]);
+            assert_eq!(
+                step(draft, "Left", false, vec![key(Key::Enter)]),
+                Some("Leftx".to_owned())
+            );
+            // Refocused before the answer, nothing typed.
+            step(draft, "Left", true, vec![]);
+            step(draft, "Left", false, vec![]);
+            let answer = if own_answer { "Leftx" } else { "Sub" };
+            step(draft, answer, false, vec![]);
+            step(draft, answer, false, vec![]);
+            assert_eq!(draft.text, answer);
+            for _ in 0..4 {
+                step(draft, answer, false, vec![undo()]);
+            }
+            if own_answer {
+                assert_eq!(draft.text, "Left", "Undo lost to the field's own answer");
+                assert_eq!(
+                    step(draft, answer, false, vec![key(Key::Enter)]),
+                    Some("Left".to_owned())
+                );
+            } else {
+                assert_eq!(
+                    draft.text, "Sub",
+                    "Undo went back past a value from elsewhere"
+                );
+            }
+        }
     }
 
     /// The field only Enter commits (the sample rate): leaving it abandons
