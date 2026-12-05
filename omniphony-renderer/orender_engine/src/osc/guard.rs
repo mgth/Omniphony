@@ -45,6 +45,28 @@ const IMMEDIATELY: OscTime = OscTime {
 /// small enough to be sent whatever the request's size.
 const QUOTED_ADDRESS_MAX: usize = 64;
 
+/// Ask the CLI for a restart from config, which discards the live state.
+/// The profile generation moves first: a guarded bundle arriving before the
+/// restart is refused as stale rather than applied and then lost. Every
+/// restart from config the dispatch thread asks for goes through here.
+pub(crate) fn request_restart_from_config(control: &renderer::live_params::RendererControl) {
+    control.set_profiles_info(control.profiles_info());
+    sys::shutdown::request_restart_from_config();
+}
+
+/// Whether the engine is about to end what any guard validated: a restart
+/// from config or a standby pending, or a shutdown in a host that acts on
+/// one. An embedded host leaves a quit's shutdown flag set and goes on
+/// running (its player owns the lifecycle), so there the flag ends nothing.
+pub(crate) fn ending(
+    restart_pending: bool,
+    standby_pending: bool,
+    shutdown_requested: bool,
+    restartable: bool,
+) -> bool {
+    restart_pending || standby_pending || (shutdown_requested && restartable)
+}
+
 /// Whether `bundle` goes to the guard: it holds a guard anywhere, at any
 /// depth. A guard that does not open it is refused there, before anything
 /// in the bundle (head tracking included) is applied.
@@ -180,7 +202,8 @@ fn guardable(address: &str) -> bool {
 
 /// A control after which what the guard validated may no longer hold: a
 /// profile operation (it moves the generation, and a refused switch leaves
-/// the old profile active), a reload, or the engine's own lifecycle. Edits
+/// the old profile active), a reload, a save (a new bridge restarts the
+/// engine), or the engine's own lifecycle. Edits
 /// placed after one would land on whatever it left; so it may only be last.
 fn ends_what_is_guarded(address: &str) -> bool {
     [
@@ -189,6 +212,8 @@ fn ends_what_is_guarded(address: &str) -> bool {
         osc_contract::CONTROL_PROFILE_DELETE,
         osc_contract::CONTROL_PROFILE_RENAME,
         osc_contract::CONTROL_RELOAD_CONFIG,
+        // A save may change the bridge, which restarts the engine.
+        osc_contract::CONTROL_SAVE_CONFIG,
         osc_contract::CONTROL_RESTART,
         osc_contract::CONTROL_QUIT,
         osc_contract::CONTROL_YIELD_PORT,
@@ -351,6 +376,11 @@ mod tests {
                 message(osc_contract::CONTROL_RELOAD_CONFIG, vec![]),
                 edit(),
             ]),
+            bundle(vec![
+                guard(7, 3),
+                message(osc_contract::CONTROL_SAVE_CONFIG, vec![]),
+                edit(),
+            ]),
         ];
         for malformed in cases {
             // Stale as well: malformed is said first.
@@ -370,6 +400,18 @@ mod tests {
         );
         assert!(!holds_guard(&bundle(vec![edit()])));
         assert!(!holds_guard(&bundle(vec![])));
+    }
+
+    /// What ends every guard: a pending restart or standby anywhere; a
+    /// shutdown request only where the host acts on it (the CLI), not in an
+    /// embedded host, which keeps running after a quit's flag is set.
+    #[test]
+    fn only_what_ends_the_engine_ends_its_guards() {
+        assert!(!ending(false, false, false, true));
+        assert!(ending(true, false, false, true));
+        assert!(ending(false, true, false, false));
+        assert!(ending(false, false, true, true));
+        assert!(!ending(false, false, true, false));
     }
 
     /// A refusal quotes at most a bounded part of the offending address, so

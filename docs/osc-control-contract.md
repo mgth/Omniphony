@@ -178,14 +178,16 @@ carries what a client needs to notice either. The contract crate's
   either has moved, or the engine is about to restart, stand by or stop, it
   applies none of them and answers the sender only with `control_error
   [/omniphony/control/guard, stale_destination, message]`. A guarded bundle
-  is applied on receipt: it carries the immediate timetag or one not later
-  than the engine's clock. It is refused whole with `invalid_arguments`,
+  is applied on receipt: a client sends it with the immediate timetag (a
+  dated one later than the engine's clock, a client's "now" a little ahead
+  included, is refused). It is refused whole with `invalid_arguments`,
   before its guard is compared, when it did not decode whole, when its guard
   does not open it or does not carry two ints, when its timetag is in the
   future, when it holds anything but `/omniphony/control/…` controls (a
   nested bundle, another guard, `state/refresh`, a measurement request), or
   when a control that changes what the guard validated (a profile operation,
-  `reload_config`, `restart`, `quit`, `yield_port`, `resume`) is followed by
+  `reload_config`, `save_config`, which restarts the engine when the bridge
+  changed, `restart`, `quit`, `yield_port`, `resume`) is followed by
   another. A bundle holding a guard anywhere but first is refused the same
   way, nothing in it applied. A guard sent alone is refused as
   `invalid_arguments`, whatever the engine is doing. The profile generation

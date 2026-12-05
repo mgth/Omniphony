@@ -215,12 +215,7 @@ pub(crate) fn handle_control_message(
             RuntimeCommand::ReloadConfig => {
                 log::info!("OSC reload_config requested");
                 if sys::shutdown::is_restartable() {
-                    // The restart from config discards the live state. Move
-                    // the profile generation now, so that a guarded bundle
-                    // arriving before the restart is refused as stale rather
-                    // than applied and then lost.
-                    control.set_profiles_info(control.profiles_info());
-                    sys::shutdown::request_restart_from_config();
+                    super::guard::request_restart_from_config(control);
                 } else {
                     super::profiles::reload_config_in_place(
                         control,

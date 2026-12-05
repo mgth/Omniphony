@@ -657,8 +657,9 @@ live_input:
             assert!(cli_state.remove(*addr).is_some(), "{addr} not published");
             embedded_state.remove(*addr);
         }
-        // The profiles view names its engine instance, which is each
-        // engine's own: compared without it, once both publish one.
+        // The profiles view names its engine instance, each engine's own
+        // (0 until its OSC listener starts, as here): compared without it,
+        // once both are seen to publish one.
         for (host, state) in [("cli", &mut cli_state), ("embedded", &mut embedded_state)] {
             let profiles = state
                 .get_mut(runtime_control::osc_contract::STATE_PROFILES)

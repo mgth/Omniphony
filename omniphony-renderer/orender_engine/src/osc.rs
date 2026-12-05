@@ -492,6 +492,45 @@ impl WarnLimiter {
 /// path of a lone control and of each control of a guarded bundle. While a
 /// measurement session owns the renderer (`measuring`), none is applied. A
 /// guard alone, outside a bundle, guards nothing and is refused.
+/// A control refused before it reaches its handler. A lone guard is
+/// malformed whatever the engine is doing: said first, so a client is not
+/// told to retry what can never be valid.
+fn refused_before_dispatch(addr: &str, measuring: bool) -> Option<ControlOutcome> {
+    if addr == osc_contract::CONTROL_GUARD {
+        Some(ControlOutcome::Invalid(
+            "a guard opens a bundle; sent alone it guards nothing".into(),
+        ))
+    } else if measuring {
+        Some(ControlOutcome::NotAllowed(
+            "a measurement session owns the renderer; end it before changing settings".into(),
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod refused_before_dispatch_tests {
+    use super::*;
+
+    /// A lone guard is invalid, a measurement running or not; other
+    /// controls are refused only while one runs.
+    #[test]
+    fn a_lone_guard_is_invalid_before_the_measurement_lock() {
+        for measuring in [false, true] {
+            assert!(matches!(
+                refused_before_dispatch(osc_contract::CONTROL_GUARD, measuring),
+                Some(ControlOutcome::Invalid(_))
+            ));
+        }
+        assert!(refused_before_dispatch(osc_contract::CONTROL_ROOM_RATIO_REAR, false).is_none());
+        assert!(matches!(
+            refused_before_dispatch(osc_contract::CONTROL_ROOM_RATIO_REAR, true),
+            Some(ControlOutcome::NotAllowed(_))
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_control(
     msg: &OscMessage,
@@ -505,14 +544,8 @@ fn apply_control(
     gaintable_cache: &Arc<GaintableCache>,
     control_errors: &mut WarnLimiter,
 ) {
-    // A lone guard is malformed whatever the engine is doing: said first, so
-    // a client is not told to retry what can never be valid.
-    let outcome = if msg.addr == osc_contract::CONTROL_GUARD {
-        ControlOutcome::Invalid("a guard opens a bundle; sent alone it guards nothing".into())
-    } else if measuring {
-        ControlOutcome::NotAllowed(
-            "a measurement session owns the renderer; end it before changing settings".into(),
-        )
+    let outcome = if let Some(refused) = refused_before_dispatch(&msg.addr, measuring) {
+        refused
     } else {
         handle_control_message(
             msg,
@@ -1025,9 +1058,12 @@ impl OscSender {
                                         let current = guard::Current {
                                             instance_epoch,
                                             profile_generation: ctrl.profile_generation(),
-                                            ending: sys::ShutdownHandle::is_restart_from_config_requested()
-                                                || sys::shutdown::is_standby_requested()
-                                                || sys::ShutdownHandle::is_requested(),
+                                            ending: guard::ending(
+                                                sys::ShutdownHandle::is_restart_from_config_requested(),
+                                                sys::shutdown::is_standby_requested(),
+                                                sys::ShutdownHandle::is_requested(),
+                                                sys::shutdown::is_restartable(),
+                                            ),
                                             // A clock that cannot be read
                                             // takes every dated bundle as
                                             // future: only immediate ones
