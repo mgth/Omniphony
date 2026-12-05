@@ -689,6 +689,9 @@ impl Engine {
         // Client-visible profiles view (active name + list), applied to the
         // control below once it exists; see docs/config-profiles.md.
         let profiles_info = loaded_cfg.as_ref().map(Config::profiles_info);
+        let running_profile = loaded_cfg
+            .as_ref()
+            .map(|c| c.active_profile_name().to_string());
         let mut render_cfg = loaded_cfg.and_then(|c| c.render);
 
         let layout = if let Some(p) = speaker_layout_path {
@@ -780,6 +783,18 @@ impl Engine {
         // returns None and gets serialised verbatim.
         if let Some(path) = config_yaml_path {
             control.set_config_path(path.to_path_buf());
+            // The saved profile's frames, under its own sensors: a flag or a
+            // handoff that names another sensor must not cost that profile
+            // its calibration for the rest of the session.
+            if let Some(name) = running_profile.as_deref() {
+                // Read quietly: a file that fails to parse is reported below.
+                let permanent = Config::load(path).ok();
+                crate::renderer_build::seed_permanent_frames(
+                    &control,
+                    permanent.as_ref().and_then(|p| p.profile_render(name)),
+                    render_cfg.as_ref(),
+                );
+            }
             // Diagnose whether that path actually loaded or silently fell back
             // to defaults — `render_cfg` above can't tell us, since
             // `load_or_default` collapses missing/parse-error into defaults.

@@ -572,34 +572,7 @@ pub fn seed_control_from_render_config(
                     }
                 }
                 if let Some(ht) = bin.head_tracking.as_ref() {
-                    // Each source's sensor has its own, kept next to what
-                    // names that sensor (its OSC address, its Sony port).
-                    for source in renderer::binaural::HeadTrackingSource::EACH {
-                        let (reference, axes) = ht.frame_quats(source.as_str());
-                        if reference.is_none() && axes.is_none() {
-                            continue;
-                        }
-                        let Some(sensor) = renderer::options::stored_sensor(ht, source) else {
-                            continue;
-                        };
-                        let pose = |q: Option<[f32; 4]>| {
-                            q.map_or_else(
-                                renderer::binaural::HeadPose::identity,
-                                renderer::binaural::HeadPose::from_quat_array,
-                            )
-                        };
-                        let frame = renderer::binaural::SensorFrame {
-                            reference: pose(reference),
-                            axes: pose(axes),
-                        };
-                        if !live.binaural.tracking.frames.set(sensor.clone(), frame) {
-                            log::warn!(
-                                "head tracking: the frame stored for {sensor:?} is not applied: \
-                                 {} sensors are calibrated in this session already",
-                                renderer::binaural::KnownFrames::MAX
-                            );
-                        }
-                    }
+                    seed_stored_frames(&mut live, ht, false, |_| false);
                 }
             }
         }
@@ -612,6 +585,81 @@ pub fn seed_control_from_render_config(
         control.bump_geometry_generation();
     }
     requires_rebuild || model_changed
+}
+
+/// Apply the recenter references and axis calibrations `ht` stores, each
+/// to the sensor that names it (its OSC address, its Sony port). With
+/// `keep_learnt`, a sensor the table already has a frame for keeps it.
+fn seed_stored_frames(
+    live: &mut renderer::live_params::LiveParams,
+    ht: &renderer::config::HeadTrackingConfig,
+    keep_learnt: bool,
+    skip: impl Fn(&renderer::binaural::SensorId) -> bool,
+) {
+    for source in renderer::binaural::HeadTrackingSource::EACH {
+        let (reference, axes) = ht.frame_quats(source.as_str());
+        if reference.is_none() && axes.is_none() {
+            continue;
+        }
+        let Some(sensor) = renderer::options::stored_sensor(ht, source) else {
+            continue;
+        };
+        if skip(&sensor) || keep_learnt && live.binaural.tracking.frames.get(&sensor).is_some() {
+            continue;
+        }
+        let pose = |q: Option<[f32; 4]>| {
+            q.map_or_else(
+                renderer::binaural::HeadPose::identity,
+                renderer::binaural::HeadPose::from_quat_array,
+            )
+        };
+        let frame = renderer::binaural::SensorFrame {
+            reference: pose(reference),
+            axes: pose(axes),
+        };
+        if !live.binaural.tracking.frames.set(sensor.clone(), frame) {
+            log::warn!(
+                "head tracking: the frame stored for {sensor:?} is not applied: \
+                 {} sensors are calibrated in this session already",
+                renderer::binaural::KnownFrames::MAX
+            );
+        }
+    }
+}
+
+fn head_tracking_of(
+    render: Option<&renderer::config::RenderConfig>,
+) -> Option<&renderer::config::HeadTrackingConfig> {
+    render
+        .and_then(|r| r.binaural.as_ref())
+        .and_then(|b| b.head_tracking.as_ref())
+}
+
+/// After a boot whose config `running` is not the file as saved
+/// (command-line flags, a live-handoff sidecar): the frames the saved
+/// profile `permanent` holds, under the sensors that profile names, so
+/// selecting one of those sensors again finds its calibration. A sensor
+/// `running` names is its own, neutral included (a reset is stored as no
+/// frame): the file's frame for it is not applied, nor for a sensor the
+/// table has a frame for already.
+pub fn seed_permanent_frames(
+    control: &RendererControl,
+    permanent: Option<&renderer::config::RenderConfig>,
+    running: Option<&renderer::config::RenderConfig>,
+) {
+    let Some(ht) = head_tracking_of(permanent) else {
+        return;
+    };
+    // A config without head tracking names the default sensors.
+    let default = renderer::config::HeadTrackingConfig::default();
+    let running = head_tracking_of(running).unwrap_or(&default);
+    let named: Vec<renderer::binaural::SensorId> = renderer::binaural::HeadTrackingSource::EACH
+        .into_iter()
+        .filter_map(|source| renderer::options::stored_sensor(running, source))
+        .collect();
+    seed_stored_frames(&mut control.live.write(), ht, true, |sensor| {
+        named.contains(sensor)
+    });
 }
 
 /// Seed the host-runtime live state (monitoring cadences, ramp mode, declared
