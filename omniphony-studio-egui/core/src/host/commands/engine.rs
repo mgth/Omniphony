@@ -378,8 +378,11 @@ pub fn switch_placement_to_manual(state: &SharedState, family: Family) {
     };
     // Entries first, then the mode: the plan flips once, with the entries
     // already in place.
-    set_placement_layout(state, family, payload);
-    set_placement_mode(state, family, Some(PlacementMode::Manual));
+    // One group, refused whole when stale (`ControlTx::grouped`).
+    state.osc_tx.grouped(|| {
+        set_placement_layout(state, family, payload);
+        set_placement_mode(state, family, Some(PlacementMode::Manual));
+    });
 }
 
 /// A drag in flight moves the local copy only: the entries are a whole

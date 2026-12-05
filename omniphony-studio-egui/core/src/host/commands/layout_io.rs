@@ -117,14 +117,18 @@ impl DraftContext {
     ///
     /// What it cannot see is a change another client asked for that the
     /// renderer has made and not yet announced: the renderer is the one to
-    /// refuse a command then.
+    /// refuse a command then, and one that checks guards (contract revision
+    /// 12) does: what `work` queues leaves as one group, guarded for the
+    /// renderer instance and profile generation shown here
+    /// (`ControlTx::grouped`, `osc::guard`).
     ///
     /// It is refused as well while something is waited for
     /// (`ProfileSettle`): a profile operation asked here and not answered
     /// yet, or the values of a profile announced (or of a registration
     /// made anew) before the whole snapshot that brings them. A command
     /// already queued or in flight when the renderer changes profile is not
-    /// recalled: only the renderer can refuse it.
+    /// recalled: the renderer refuses it by its guard, or, older than
+    /// revision 12, applies it.
     pub fn commit<R>(&self, state: &SharedState, work: impl FnOnce() -> R) -> Option<R> {
         let _applying = state.stats.apply_gate.lock();
         let request = state.connection_request.lock().unwrap();
@@ -165,7 +169,7 @@ impl DraftContext {
                 return None;
             }
         }
-        Some(work())
+        Some(state.osc_tx.grouped(work))
     }
 
     /// Whether drafts typed under it still belong to the session and profile
@@ -330,7 +334,7 @@ impl SessionToken {
                 return None;
             }
         }
-        Some(work())
+        Some(state.osc_tx.grouped(work))
     }
 
     pub fn with_local_target<R>(&self, state: &SharedState, work: impl FnOnce() -> R) -> Option<R> {
@@ -387,7 +391,9 @@ impl SessionToken {
         drop(live);
         // Keep the connection-intent lock until both commands are queued, so
         // a concurrent reconnect cannot split the replacement and its apply.
-        super::speakers::apply_layout_document(state, payload);
+        state
+            .osc_tx
+            .grouped(|| super::speakers::apply_layout_document(state, payload));
         Ok(())
     }
 }
@@ -1253,6 +1259,63 @@ mod tests {
             crate::host::commands::profiles::Snapshot::read(state).busy
         );
         held
+    }
+
+    /// What a commit queues leaves as one group, issued under what the
+    /// commit validated: one guarded bundle, applied whole or not at all.
+    /// A session-bound action ([`SessionToken::with_current`]) is the same.
+    #[test]
+    fn a_commit_queues_one_group_under_the_owner_it_validated() {
+        use crate::osc::{Control, Issued, Owner};
+        let (state, sent) = super::super::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        registered(&state, true);
+        speaks(&state, Some(crate::osc_contract::CONTRACT_REVISION));
+        generation(&state, 1, true, 0, 1);
+        shown(&state, "A");
+        let a = Issued::Guarded(Owner {
+            instance_epoch: 7,
+            profile_generation: 3,
+        });
+        state.stats.issue.set(a, 0);
+        let send = |value: f32| {
+            crate::host::commands::send_control(
+                &state.osc_tx,
+                crate::host::commands::OscControlMsg::SendFloat {
+                    address: crate::osc_contract::CONTROL_ROOM_RATIO_REAR.to_string(),
+                    value,
+                },
+            )
+        };
+        let context = DraftContext::of(&state);
+        assert!(
+            context
+                .commit(&state, || {
+                    send(1.0);
+                    send(2.0);
+                })
+                .is_some()
+        );
+        let queued = sent.try_recv_queued().unwrap();
+        assert_eq!(queued.issued, a);
+        let Control::SendGroup { messages } = queued.control else {
+            panic!("one group: {:?}", queued.control);
+        };
+        assert_eq!(messages.len(), 2);
+        assert!(sent.try_recv_queued().is_err());
+
+        let token = SessionToken::new(&state);
+        assert!(
+            token
+                .with_current(&state, || {
+                    send(3.0);
+                    send(4.0);
+                })
+                .is_some()
+        );
+        assert!(matches!(
+            sent.try_recv_queued().unwrap().control,
+            Control::SendGroup { .. }
+        ));
     }
 
     /// Time releases nothing from a renderer that counts its state: past the

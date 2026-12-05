@@ -95,10 +95,14 @@ pub fn send_input_document(state: &SharedState, apply: bool) {
             }
         })
     };
-    control_input_config(state, payload);
-    if apply {
-        control_input_config_apply(state);
-    }
+    // The document and its apply: one group, refused whole when stale
+    // (`ControlTx::grouped`).
+    state.osc_tx.grouped(|| {
+        control_input_config(state, payload);
+        if apply {
+            control_input_config_apply(state);
+        }
+    });
 }
 
 /// The input mode: shown at once and sent, to take at the next Apply.
@@ -253,7 +257,7 @@ mod apply_tests {
         assert!(carrier_sink_offered(&state));
         assert_eq!(carrier_channels(&state), None);
 
-        let sent = |rx: &std::sync::mpsc::Receiver<crate::osc::Control>| {
+        let sent = |rx: &crate::osc::ControlRx| {
             rx.try_iter()
                 .filter_map(|control| match control {
                     crate::osc::Control::Send { address, args }

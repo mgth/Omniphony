@@ -14,16 +14,20 @@ use crate::osc_contract;
 /// updated to match so the scene does not wait for the echo.
 pub fn control_room_geometry(state: &SharedState, ratio: RoomRatio) {
     state.inner.lock().unwrap().app.room_ratio = ratio.clone();
-    control_layout_radius_m(state, ratio.scale_m as f32);
-    control_room_ratio_center_blend(state, ratio.center_blend as f32);
-    control_room_ratio(
-        state,
-        ratio.width as f32,
-        ratio.length as f32,
-        ratio.height as f32,
-    );
-    control_room_ratio_rear(state, ratio.rear as f32);
-    control_room_ratio_lower(state, ratio.lower as f32);
+    // One room: the five are one group, refused whole when stale
+    // (`ControlTx::grouped`).
+    state.osc_tx.grouped(|| {
+        control_layout_radius_m(state, ratio.scale_m as f32);
+        control_room_ratio_center_blend(state, ratio.center_blend as f32);
+        control_room_ratio(
+            state,
+            ratio.width as f32,
+            ratio.length as f32,
+            ratio.height as f32,
+        );
+        control_room_ratio_rear(state, ratio.rear as f32);
+        control_room_ratio_lower(state, ratio.lower as f32);
+    });
 }
 
 /// The scene follows the room form while it is being dragged, and the renderer
@@ -107,9 +111,13 @@ pub fn control_layout_config_apply(state: &SharedState) {
 /// that always go together when a whole layout changes (an import applied, a
 /// speaker added).
 pub fn apply_layout_document(state: &SharedState, payload: serde_json::Value) {
-    control_layout_config(state, payload);
-    super::render::mark_recompute_pending(state);
-    control_layout_config_apply(state);
+    // The document and its apply are one edit: applied together, or not at
+    // all (`ControlTx::grouped`).
+    state.osc_tx.grouped(|| {
+        control_layout_config(state, payload);
+        super::render::mark_recompute_pending(state);
+        control_layout_config_apply(state);
+    });
 }
 
 pub fn control_speakers_config(state: &SharedState, payload: serde_json::Value) {
