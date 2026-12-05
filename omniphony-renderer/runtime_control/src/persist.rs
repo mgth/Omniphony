@@ -254,7 +254,10 @@ pub fn save_live_config_to_path(
     out_path: &std::path::Path,
 ) -> Result<()> {
     let mut config = renderer::config::Config::load_or_default(base_path);
-    store_live_into_config(control, host, &mut config);
+    // A copy of what plays, which the next instance starts from: each
+    // sensor's frame as the live state reads it, not what the file got
+    // meanwhile.
+    store_live(control, host, &mut config, false);
     // The next instance reads `config_status` from the file, which the user
     // may have fixed meanwhile: tell it this state is still the fallback.
     config.live_from_parse_error =
@@ -273,6 +276,29 @@ pub fn store_live_into_config(
     control: &Arc<RendererControl>,
     host: Option<&dyn HostControlHandler>,
     config: &mut renderer::config::Config,
+) {
+    store_live(control, host, config, true);
+}
+
+/// [`store_live_into_config`] for a new config that copies what plays (a
+/// profile created from the live state; the handoff sidecar does the same):
+/// each sensor's frame is the one the live state reads, neutral included,
+/// never what `config` held for it.
+pub fn store_live_copy_into_config(
+    control: &Arc<RendererControl>,
+    config: &mut renderer::config::Config,
+) {
+    store_live(control, None, config, false);
+}
+
+/// `keep_unread_frames`: whether a sensor the live state never captured
+/// nor read keeps the frame `config` holds for it (an update of the file
+/// the state came from), or reads neutral like it does live (a copy).
+fn store_live(
+    control: &Arc<RendererControl>,
+    host: Option<&dyn HostControlHandler>,
+    config: &mut renderer::config::Config,
+    keep_unread_frames: bool,
 ) {
     let live = control.live.read();
     let render = config.render.get_or_insert_with(Default::default);
@@ -357,7 +383,7 @@ pub fn store_live_into_config(
             continue;
         };
         let known = tracking.frames.get(&sensor);
-        if known.is_none() && Some(&sensor) == stored_sensors[i].as_ref() {
+        if keep_unread_frames && known.is_none() && Some(&sensor) == stored_sensors[i].as_ref() {
             continue;
         }
         let frame = known.unwrap_or_default();
@@ -961,6 +987,44 @@ mod tests {
         let (handed_over, _) = Config::load_or_default_with_live(&path);
         assert!(!handed_over.live_from_parse_error);
         renderer::config::discard_live_sidecar(&path);
+    }
+
+    /// The handoff carries what plays: a sensor whose live frame is neutral
+    /// hands over neutral, even where the file got a reference meanwhile
+    /// (which a Save would keep, the live state never having read it).
+    #[test]
+    fn a_handoff_carries_the_live_sensor_frame_not_the_files() {
+        use renderer::config::{Config, live_sidecar_path};
+        let path = temp_config_path("handoff-live-frame");
+        let sidecar = live_sidecar_path(&path);
+        let turned = [0.0, 0.0, 0.0, 1.0];
+        std::fs::write(
+            &path,
+            format!(
+                "render:\n  binaural:\n    head_tracking:\n      osc_address: /rot\n      reference_quat: {turned:?}\n"
+            ),
+        )
+        .unwrap();
+        let control = crate::test_support::fixture_control();
+        *control.config_path.lock() = Some(path.clone());
+        control.live.write().binaural.tracking.address = Some("/rot".into());
+        save_live_config_to_path(&control, None, &path, &sidecar).unwrap();
+        let ht = |config: &Config| {
+            config
+                .render
+                .as_ref()
+                .and_then(|r| r.binaural.as_ref())
+                .and_then(|b| b.head_tracking.as_ref())
+                .map(|ht| ht.frame_quats("osc"))
+        };
+        assert_eq!(ht(&Config::load_or_default(&sidecar)), Some((None, None)));
+        // The file is untouched, and a Save of the same state keeps its
+        // reference.
+        let mut saved = Config::load_or_default(&path);
+        store_live_into_config(&control, None, &mut saved);
+        assert_eq!(ht(&saved), Some((Some(turned), None)));
+        renderer::config::discard_live_sidecar(&path);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     fn temp_config_path(tag: &str) -> PathBuf {

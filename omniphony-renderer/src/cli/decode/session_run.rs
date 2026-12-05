@@ -91,6 +91,7 @@ fn maybe_save_effective_config(
     }
     let mut config = effective_to_config(&run.args, arg_sources, cli, Some(&run.config))?;
     config.keep_unchosen_source(&permanent);
+    config.keep_inactive_profiles(&permanent);
     config.save(&path)?;
     log::info!("Config written to: {}", path.display());
     Ok(true)

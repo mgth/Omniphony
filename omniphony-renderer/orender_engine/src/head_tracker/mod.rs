@@ -86,13 +86,20 @@ pub use supervisor::{
 /// valid pose. Bumping it per packet — even throttled — kept the entire
 /// state bundle rebroadcasting for as long as the tracker ran, and every
 /// idle client re-applied an unchanged snapshot.
-pub fn ingest_osc_pose(ctrl: &RendererControl, addr: &str, values: &[f32]) -> bool {
+///
+/// `parse` decodes the message's arguments in the given format (the one in
+/// force inside the write section); `None` refuses the message.
+pub fn ingest_osc_pose(
+    ctrl: &RendererControl,
+    addr: &str,
+    parse: impl FnOnce(renderer::binaural::HeadTrackingFormat) -> Option<HeadPose>,
+) -> bool {
     let resumed = {
         let mut live = ctrl.live.write();
         if !live.binaural.tracking.accepts_osc(addr) {
             return false;
         }
-        let Some(raw) = live.binaural.tracking.format.parse(values) else {
+        let Some(raw) = parse(live.binaural.tracking.format) else {
             return false;
         };
         ingest_into(&mut live, raw)
@@ -314,7 +321,7 @@ mod tests {
         let values = [0.0, 0.0, 0.0, 1.0];
         let osc = |control: &RendererControl| {
             let before = control.live_state_generation();
-            assert!(ingest_osc_pose(control, "/head", &values));
+            assert!(ingest_osc_pose(control, "/head", |format| format.parse(&values)));
             control.live_state_generation() != before
         };
         assert!(osc(&a), "the first pose starts a's stream");

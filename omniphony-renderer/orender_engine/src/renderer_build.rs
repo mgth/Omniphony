@@ -592,7 +592,13 @@ pub fn seed_control_from_render_config(
                             reference: pose(reference),
                             axes: pose(axes),
                         };
-                        live.binaural.tracking.frames.set(sensor, frame);
+                        if !live.binaural.tracking.frames.set(sensor.clone(), frame) {
+                            log::warn!(
+                                "head tracking: the frame stored for {sensor:?} is not applied: \
+                                 {} sensors are calibrated in this session already",
+                                renderer::binaural::KnownFrames::MAX
+                            );
+                        }
                     }
                 }
             }
