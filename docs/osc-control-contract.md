@@ -649,7 +649,7 @@ snapshot, but none commits the user's unsaved edits
 |---|---|---|
 | `/control/profile/switch` | name s, mode s? | Switch to a profile (refused if its layout file is missing). The outgoing profile's unsaved edits are discarded, unless `mode` is `"save"`: then they are saved into it first (the full Save), and a failed save cancels the switch. |
 | `/control/profile/create` | name s | Create a profile from the current state, unsaved edits included (the tracking source is the one in use, also where the active profile stores one this build does not know); the active profile's file and unsaved state are untouched. |
-| `/control/profile/delete` | name s | Delete a profile. Unsaved edits stay pending. |
+| `/control/profile/delete` | name s | Delete a profile; refused for the active one (the profile this engine runs, and the one the file has active). Unsaved edits stay pending. |
 | `/control/profile/rename` | old s, new s | Rename a profile. Unsaved edits stay pending. |
 
 ### Layout
@@ -785,7 +785,7 @@ and heatmap configuration.
 | `/control/option` | s key, value | Generic setter for any declared live option — see [Live options](#live-options). |
 | `/control/options` | (s key, value)… | Grouped setter: several declared live options applied at once, one rebuild and one notification — see [Live options](#live-options). |
 | `/control/options/apply` | s group | Apply a group of declared options (a `staged` group's staged values; a `live` group is acknowledged) — see [Live options](#live-options). |
-| `/control/save_config` | — | Persist the current config. |
+| `/control/save_config` | — | Persist the current config, into the profile this engine runs (`/state/profiles` `active`), whichever profile the file has active (`docs/persistence-policy.md`). |
 | `/control/reload_config` | — | Discard the live state (including a handoff sidecar) and reload config from disk. The CLI renderer restarts its pipeline; an embedded (mpv) renderer re-applies the config in place — layout, live params, active profile — while host-owned fields (output device, live input, bridge path) wait for the next engine start. |
 | `/control/restart` | — | Restart the render pipeline keeping the unsaved live state, which comes back unsaved (it rides the live-handoff sidecar). For a change only a restart applies, such as a new bridge. CLI renderer only; an embedded renderer ignores it. |
 | `/control/quit` | — | Shut the engine down. |

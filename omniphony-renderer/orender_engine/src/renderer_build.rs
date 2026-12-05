@@ -825,8 +825,14 @@ pub fn seed_host_state(control: &RendererControl, seed: &HostStateSeed<'_>) {
                 .to_string(),
         ));
         // Client-visible profiles view (active name + list); see
-        // docs/config-profiles.md.
-        control.set_profiles_info(renderer::config::Config::load_or_default(path).profiles_info());
+        // docs/config-profiles.md. The active one is the profile this host
+        // runs, the handed-over state's when it restored one, which every
+        // later write lands in.
+        let file = renderer::config::Config::load_or_default(path);
+        control.set_profiles_info(match renderer::config::running_profile_name(path) {
+            Some(running) => file.profiles_info_running(&running),
+            None => file.profiles_info(),
+        });
     }
     // Declared before the seed, which falls back to it; a later profile
     // switch, which replays the same seed, falls back to it too.
@@ -1511,5 +1517,49 @@ mod tests {
         record_bridge_paths(&control, &host, &config);
         assert_eq!(control.bridge_paths(), host);
         assert!(dirty());
+    }
+
+    /// A host that restored a live handoff runs the handed-over profile,
+    /// which the file may no longer have active: the view it publishes, and
+    /// every write it makes, name that one.
+    #[test]
+    fn a_host_runs_the_profile_of_the_handoff_it_restored() {
+        use renderer::config::Config;
+        let dir = std::env::temp_dir().join(format!(
+            "orender-seed-running-profile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, "active_profile: b\nrender: {}\nprofiles:\n  a: {}\n").unwrap();
+        let seeded = |path: &std::path::Path| {
+            let renderer = test_renderer();
+            let control = renderer.renderer_control();
+            let (config, _) = Config::load_or_default_with_live(path);
+            seed_host_state(
+                &control,
+                &HostStateSeed {
+                    config_path: Some(path),
+                    render_cfg: config.render.as_ref(),
+                    requested_bridge_paths: &[],
+                    cadence_defaults_hz: (10.0, 10.0),
+                },
+            );
+            control
+        };
+        assert_eq!(seeded(&path).running_profile().as_deref(), Some("b"));
+
+        std::fs::write(
+            renderer::config::live_sidecar_path(&path),
+            "active_profile: a\nrender: {}\n",
+        )
+        .unwrap();
+        let control = seeded(&path);
+        assert_eq!(control.running_profile().as_deref(), Some("a"));
+        assert_eq!(control.profiles_info().names, ["a", "b"]);
+
+        renderer::config::discard_live_sidecar(&path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
