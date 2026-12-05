@@ -112,7 +112,8 @@ that is the profile it runs.
   runs, and saves, the same profile.
 - **A targeted view write** (recenter, calibration, the cadences) goes to the
   running profile's section, and never makes one: where the file has no such
-  profile, the value stays in the live state and the Save writes it. A
+  profile, the value stays in the live state, marked unsaved, and the Save
+  writes it. A
   pending sidecar is amended only when it is that profile's.
 - **Profile operations** are about the running profile: switching to it is
   the no-op, the profile the file has active is a target like any other,

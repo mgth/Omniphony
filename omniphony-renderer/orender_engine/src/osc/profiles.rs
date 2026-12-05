@@ -1266,4 +1266,55 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
+
+    /// The review's case (#914, thread 4796822313): a handoff for A with a
+    /// chosen Nx source over a file active on B, which stores a source this
+    /// build does not know. `switch [C, "save"]` writes Nx into A and
+    /// leaves B's source alone; `switch [B]` switches.
+    #[test]
+    fn save_and_switch_writes_the_chosen_source_into_the_running_profile() {
+        use renderer::binaural::HeadTrackingSource;
+        let source_of = |path: &std::path::Path, profile: &str| {
+            Config::load(path)
+                .unwrap()
+                .profile_render(profile)
+                .and_then(|r| r.binaural.clone())
+                .and_then(|b| b.head_tracking)
+                .and_then(|h| h.source)
+        };
+        for target in ["c", "b"] {
+            let (path, control) = running_a_over_a_file_on_b(&format!("switch-source-{target}"));
+            let mut config = Config::load(&path).unwrap();
+            config
+                .render
+                .as_mut()
+                .unwrap()
+                .binaural
+                .get_or_insert_with(Default::default)
+                .head_tracking
+                .get_or_insert_with(Default::default)
+                .source = Some("future_b".into());
+            config.save(&path).unwrap();
+            {
+                let mut live = control.live.write();
+                live.binaural.tracking.source = HeadTrackingSource::Nx;
+                live.binaural.tracking.source_chosen = true;
+            }
+            if target == "c" {
+                run(
+                    &control,
+                    osc_contract::CONTROL_PROFILE_SWITCH,
+                    &["c", "save"],
+                );
+                assert_eq!(source_of(&path, "a").as_deref(), Some("nx"));
+            } else {
+                run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
+                assert_eq!(source_of(&path, "a"), None, "no save asked");
+            }
+            assert_eq!(source_of(&path, "b").as_deref(), Some("future_b"));
+            assert_eq!(control.running_profile().as_deref(), Some(target));
+            assert_eq!(Config::load(&path).unwrap().active_profile_name(), target);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
 }
