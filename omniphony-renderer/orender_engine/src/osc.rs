@@ -407,9 +407,13 @@ pub struct OscSender {
     /// (port re-acquired) from one that failed because the port is still held, so
     /// it can re-arm standby instead of running portless (which strands Studio).
     listener_bound: bool,
-    /// Whether the running listener also holds the stream transport (TCP,
+    /// Whether the last `start_listener` also bound the stream transport (TCP,
     /// loopback) on the same port number. `start_listener` runs on datagrams
-    /// alone when that bind fails, and still reports `listener_bound`.
+    /// alone when that bind fails, and still reports `listener_bound`. A
+    /// startup result only: a same-process successor that reclaims the port
+    /// stops the acceptor without touching it. Read by the tests, which need
+    /// a listener that took both ports.
+    #[cfg_attr(not(test), allow(dead_code))]
     stream_bound: bool,
     /// Set by `resume` so the listener it starts adopts the live state the
     /// departing host handed off in the sidecar. Only a resume takes over from
@@ -1167,10 +1171,13 @@ impl OscSender {
         self.listener_bound
     }
 
-    /// Whether the running listener also accepts stream (TCP) clients. `false`
-    /// while [`is_listening`](Self::is_listening) is `true` means the stream
-    /// port was held by someone else: the engine serves datagram clients only.
-    pub fn is_stream_listening(&self) -> bool {
+    /// Whether the last `start_listener` bound both transports. `false` with
+    /// a bound datagram port means the stream bind failed (typically: the
+    /// port was held by someone else) and the listener started on datagrams
+    /// only. Not a live status: a
+    /// same-process successor reclaiming the port does not clear it.
+    #[cfg(test)]
+    pub(crate) fn stream_bound_at_start(&self) -> bool {
         self.listener_bound && self.stream_bound
     }
 
@@ -1527,14 +1534,25 @@ mod test_support {
     ) -> (OscSender, u16) {
         let mut sender = test_sender();
         sender.attach_renderer_control(Arc::clone(control));
+        let port = listen_on_both(&mut sender, ports)
+            .expect("no port free on both transports for the test listener");
+        (sender, port)
+    }
+
+    /// (Re)start `sender`'s listener on the first of `ports` where it binds
+    /// both transports, and return that port; `None` once they run out.
+    pub(super) fn listen_on_both(
+        sender: &mut OscSender,
+        ports: impl IntoIterator<Item = u16>,
+    ) -> Option<u16> {
         for port in ports {
-            // A second call stops the listener the first one started.
+            // Each call stops the listener the previous one started.
             sender.start_listener(port, false).unwrap();
-            if sender.is_listening() && sender.is_stream_listening() {
-                return (sender, port);
+            if sender.is_listening() && sender.stream_bound_at_start() {
+                return Some(port);
             }
         }
-        panic!("no port free on both transports for the test listener");
+        None
     }
 }
 
