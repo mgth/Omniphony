@@ -215,6 +215,39 @@ is accepted, and what would close it.
   emitter, on `main` for the whole config, not from head tracking, and no
   file Omniphony writes contains them. Closed by mgth/Omniphony#932,
   replacing that mechanism.
+- **Live writes target the profile active on disk, not the running one**
+  (accepted 2026-12-05, mgth/Omniphony#914, thread 4796822313). When an
+  instance runs profile A while `config.yaml` names another profile B as
+  active (the file switched under it, or a handoff for A restored over a
+  file now on B), its live writes go to B: Save (`/control/save_config`,
+  Studio's Save) writes the running state into B's `render`, overwriting
+  B's values, leaves A's entry as it was, and marks the state saved; the
+  handoff (at quit or on yielding to another instance) labels A's unsaved
+  state as B; and a recenter or calibration step, written at once, writes
+  A's frame into B's slot for that source. Covers only that mismatch
+  between the running profile and the file's active one. Not covered: any
+  write while the two match, a profile switch or profile operation, or
+  `--save-config` with no handoff pending (it writes the profile its loaded
+  config names active). Accepted because Save and the handoff behave so on
+  `main`, the mismatch needs the file's active profile to change under a
+  running instance, and binding live writes to the running profile is a
+  persistence-policy change of its own. Closed by the pull request fixing
+  mgth/Omniphony#935, stacked on mgth/Omniphony#914.
+- **A handoff's copy of unmodelled entries wins over later file edits**
+  (accepted 2026-12-05, mgth/Omniphony#914, thread 4798376930). A
+  `--save-config` that consumes a pending live-handoff sidecar writes the
+  sidecar's copy of the entries this build does not model (seen with opaque
+  `head_tracking.sensors` entries and a port-only save): an entry added to
+  `config.yaml` between the handoff and that save is deleted, one removed
+  is restored, and one edited is reverted, without an error. Covers only
+  entries this build does not model, edited in the file between a handoff
+  and the `--save-config` that consumes its sidecar (at most the sidecar's
+  10-minute lifetime). Not covered: a modelled key, a save with no handoff
+  in between, or a save that starts from the current file (Studio's Save,
+  a profile operation, a capture write). Accepted because the sidecar is a
+  whole snapshot of the state that ran on `main`, and the window is short.
+  Closed by mgth/Omniphony#936, merging unmodelled entries from the current
+  file.
 - **Head-tracking OSC address changes the resident BRIR set unadvertised**
   (accepted 2026-12-05, mgth/Omniphony#914, thread 4806991950). With
   `brir_head_tracking` on `auto`, setting or clearing
