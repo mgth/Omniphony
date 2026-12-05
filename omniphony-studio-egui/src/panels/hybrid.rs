@@ -117,7 +117,9 @@ impl StudioSpike {
             external,
             &inner,
         ) {
-            render::control_hybrid_external_backend(&self.host, chosen);
+            // The choice of the renderer and profile shown, not of one a
+            // reconnection is replacing.
+            self.commit_draft(|host| render::control_hybrid_external_backend(host, chosen));
         }
         if let Some(chosen) = backend_row(
             ui,
@@ -127,7 +129,9 @@ impl StudioSpike {
             internal,
             &inner,
         ) {
-            render::control_hybrid_internal_backend(&self.host, chosen);
+            // The choice of the renderer and profile shown, not of one a
+            // reconnection is replacing.
+            self.commit_draft(|host| render::control_hybrid_internal_backend(host, chosen));
         }
         let metric = hybrid
             .metric
@@ -150,7 +154,9 @@ impl StudioSpike {
                 ),
             ],
         ) {
-            render::control_hybrid_metric(&self.host, chosen);
+            // The choice of the renderer and profile shown, not of one a
+            // reconnection is replacing.
+            self.commit_draft(|host| render::control_hybrid_metric(host, chosen));
         }
         let mut smoothing = hybrid.curve_smoothing.unwrap_or(0.0) as f32;
         if widgets::value_slider_help(

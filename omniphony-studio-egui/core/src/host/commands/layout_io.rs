@@ -141,11 +141,20 @@ impl DraftContext {
             {
                 // The field already went back to the renderer's value: say
                 // why what was typed is not there.
-                live.push_log(
-                    "warn",
-                    "studio",
-                    "Edit not applied: the renderer connection or profile was changing",
-                );
+                // Once a second at most: a slider dragged meanwhile is
+                // refused every frame.
+                let now = std::time::Instant::now();
+                if live
+                    .edit_refusal_logged
+                    .is_none_or(|at| now.duration_since(at) >= std::time::Duration::from_secs(1))
+                {
+                    live.edit_refusal_logged = Some(now);
+                    live.push_log(
+                        "warn",
+                        "studio",
+                        "Edit not applied: the renderer connection or profile was changing",
+                    );
+                }
                 return None;
             }
         }
@@ -579,6 +588,34 @@ mod tests {
             radius_m: 1.0,
         }];
         live.app.selected_layout_key = Some("shown".into());
+    }
+
+    /// A rename is followed message by message: its answer, then a layout
+    /// replaced with its own speaker of the first name at the same place,
+    /// both applied between two frames, end it. The field drawn next is
+    /// another speaker's, though it shows a name of the sequence.
+    #[test]
+    fn a_layout_replaced_between_two_frames_ends_the_rename() {
+        use crate::host::commands::speakers::{name_field, rename_speaker_shown};
+        let (state, _rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        let message = |name: &str| {
+            shown_speakers(&state, vec![speaker(name)]);
+            state.inner.lock().unwrap().follow_speaker_rename();
+        };
+        shown_speakers(&state, vec![speaker("Left")]);
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), false));
+        assert!(rename_speaker_shown(&state, 0, "Left", "Leftx".into()));
+        // Drawn before any answer, then after the answer: the same field.
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), false));
+        message("Leftx");
+        assert_eq!(name_field(&state, 0, "Leftx"), ("Left".into(), false));
+        // The answer and the replacement, no frame between them.
+        assert!(rename_speaker_shown(&state, 0, "Leftx", "Leftz".into()));
+        message("Leftz");
+        message("Leftx");
+        assert_eq!(name_field(&state, 0, "Leftx"), ("Leftx".into(), true));
+        assert_eq!(name_field(&state, 0, "Leftx"), ("Leftx".into(), false));
     }
 
     /// An edit addressed by a place is for the speaker that was shown

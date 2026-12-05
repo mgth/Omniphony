@@ -266,16 +266,93 @@ pub fn control_speaker_spatialize(state: &SharedState, id: i32, spatialize: i32)
 
 /// Rename the speaker at `index` of the speakers shown, if it is still the
 /// one named `was`, over which the name was typed (see `shown_speaker_is`).
-/// Returns whether it was.
+/// Returns whether it was. The rename is followed from here (see
+/// [`name_field`]).
 pub fn rename_speaker_shown(state: &SharedState, index: usize, was: &str, name: String) -> bool {
     let same = shown_speaker_is(state, index, was);
     if same {
+        {
+            let mut live = state.inner.lock().unwrap();
+            let (opened_on, mut names) = match live.speaker_rename.take() {
+                Some((at, opened_on, names)) if at == index => (opened_on, names),
+                _ => (was.to_owned(), vec![was.to_owned()]),
+            };
+            names.push(name.clone());
+            live.speaker_rename = Some((index, opened_on, names));
+        }
         apply_layout_document(
             state,
             serde_json::json!({ "speakerEdits": [{ "id": index, "name": name }] }),
         );
     }
     same
+}
+
+/// The identity of the name field for the speaker shown at `index` under
+/// the name `shown`, and whether it is another speaker than the one a
+/// rename was following: what was being typed is then not its. The rename
+/// is followed as each message of the renderer is applied, not as frames
+/// are drawn, so a speaker that took the place between two frames is
+/// another one even when it shows a name of the sequence.
+pub fn name_field(state: &SharedState, index: usize, shown: &str) -> (String, bool) {
+    let mut live = state.inner.lock().unwrap();
+    let ended = std::mem::take(&mut live.speaker_rename_ended);
+    let (identity, another) = name_field_identity(&mut live.speaker_rename, index, shown);
+    (identity, another || ended)
+}
+
+/// No rename is followed any more (the session or the profile changed).
+pub fn forget_rename(state: &SharedState) {
+    let mut live = state.inner.lock().unwrap();
+    live.speaker_rename = None;
+    live.speaker_rename_ended = false;
+}
+
+impl crate::osc::dispatch::Live {
+    /// After a message of the renderer was applied: the speaker a rename
+    /// follows still shows a name of its sequence, or the rename ended
+    /// there, whatever a later message puts at its place.
+    pub(crate) fn follow_speaker_rename(&mut self) {
+        // On every message while a rename is followed: no allocation.
+        let Some((index, opened_on, mut names)) = self.speaker_rename.take() else {
+            return;
+        };
+        let shown = self.selected_speakers().get(index).map(|s| s.id.as_str());
+        match shown.and_then(|shown| names.iter().position(|name| name == shown)) {
+            Some(at) => {
+                names.drain(..at);
+                self.speaker_rename = Some((index, opened_on, names));
+            }
+            None => self.speaker_rename_ended = true,
+        }
+    }
+}
+
+/// The identity of the name field for the speaker shown at `index` under
+/// the name `shown`, and whether it is another speaker than the one a
+/// rename was following. `renamed` is the rename in progress: the place,
+/// the name the field was opened on, and the names the speaker may show
+/// while the renderer answers. The field keeps the identity it was opened
+/// under along that sequence only; a name outside it at this place is
+/// another speaker's, even the very name the field was opened on (a layout
+/// replaced meanwhile may hold one).
+pub(crate) fn name_field_identity(
+    renamed: &mut Option<crate::osc::dispatch::SpeakerRename>,
+    index: usize,
+    shown: &str,
+) -> (String, bool) {
+    match renamed {
+        Some((at, opened_on, names)) if *at == index && names.iter().any(|n| n == shown) => {
+            // Answered up to this name: the names of before it are no
+            // longer this speaker's, and another one showing them is
+            // another. The ones asked for after it are still to come.
+            if let Some(at) = names.iter().position(|name| name == shown) {
+                names.drain(..at);
+            }
+            (opened_on.clone(), false)
+        }
+        _ => (shown.to_owned(), renamed.take().is_some()),
+    }
 }
 
 pub fn control_speaker_name(state: &SharedState, id: i32, name: String) {
@@ -375,4 +452,83 @@ pub fn control_speakers_move(state: &SharedState, from: i32, to: i32) {
         serde_json::json!({ "moveSpeaker": { "from": from.max(0), "to": to.max(0) } }),
     );
     control_speakers_apply(state);
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::name_field_identity;
+
+    /// The name field stays the same one along a rename (the name it was
+    /// opened on, the one asked, the answer) and nowhere else: a speaker
+    /// showing the name the field was opened on, once the rename was
+    /// answered, is another speaker, and what was being typed is not its.
+    #[test]
+    fn the_name_field_follows_its_rename_and_no_other_speaker() {
+        let mut renamed = Some((
+            0,
+            "Left".to_owned(),
+            vec!["Left".to_owned(), "Leftx".into()],
+        ));
+        // Not answered yet, then answered: the same field.
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Left"),
+            ("Left".into(), false)
+        );
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Leftx"),
+            ("Left".into(), false)
+        );
+        // A layout replaced meanwhile holds its own Left at this place.
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Left"),
+            ("Left".into(), true)
+        );
+        assert_eq!(renamed, None);
+        // No rename in progress: nothing to end.
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Left"),
+            ("Left".into(), false)
+        );
+
+        // Two renames asked before either answer: the first answer retires
+        // the name of before it, the second the first.
+        let mut renamed = Some((
+            0,
+            "Left".to_owned(),
+            vec!["Left".to_owned(), "Leftx".into(), "Leftz".into()],
+        ));
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Leftx"),
+            ("Left".into(), false)
+        );
+        assert_eq!(
+            name_field_identity(&mut renamed.clone(), 0, "Left"),
+            ("Left".into(), true)
+        );
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Leftz"),
+            ("Left".into(), false)
+        );
+        assert_eq!(
+            name_field_identity(&mut renamed.clone(), 0, "Leftx"),
+            ("Leftx".into(), true)
+        );
+
+        // Any other name at the place, and the same name at another place.
+        let chain = || {
+            Some((
+                0,
+                "Left".to_owned(),
+                vec!["Left".to_owned(), "Leftx".into()],
+            ))
+        };
+        assert_eq!(
+            name_field_identity(&mut chain(), 0, "Sub"),
+            ("Sub".into(), true)
+        );
+        assert_eq!(
+            name_field_identity(&mut chain(), 1, "Leftx"),
+            ("Leftx".into(), true)
+        );
+    }
 }

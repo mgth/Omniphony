@@ -391,6 +391,7 @@ impl StudioSpike {
                     t("input.bridges.pathHint"),
                 );
                 if let Some(path) = added {
+                    self.input_edits.bridge.committed_an_action();
                     action = Some((Action::Add(path), false));
                 }
                 widgets::note(ui, t("input.bridges.applyNote"));

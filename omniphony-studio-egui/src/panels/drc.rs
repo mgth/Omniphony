@@ -104,7 +104,9 @@ impl StudioSpike {
                     )
                 });
             if chosen != mode {
-                engine::control_drc_mode(&self.host, chosen);
+                // The choice of the renderer and profile shown, not of one a
+                // reconnection is replacing.
+                self.commit_draft(|host| engine::control_drc_mode(host, chosen));
             }
             if weight_changed {
                 engine::control_drc_weight(&self.host, (percent / 100.0) as f32);

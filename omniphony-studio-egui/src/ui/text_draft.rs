@@ -63,6 +63,10 @@ pub struct TextDraft {
     submitted: std::collections::VecDeque<String>,
 }
 
+/// How many committed values a field waits an answer for; the oldest is
+/// given up beyond.
+const SUBMITTED_MAX: usize = 8;
+
 /// How a draft is finished.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Finish {
@@ -92,19 +96,37 @@ pub fn forget_gesture(ctx: &egui::Context, raw_input: &mut egui::RawInput) {
     });
     egui::Popup::close_all(ctx);
     // Nor is what came with the change: a button, a key (Tab then Space
-    // would focus and activate in one frame) or an assistive action, all
-    // aimed at the picture of before.
+    // would focus and activate in one frame), text (for a field a Tab of
+    // before hands the focus to) or an assistive action, all aimed at the
+    // picture of before.
     raw_input.events.retain(|event| {
         !matches!(
             event,
             egui::Event::PointerButton { .. }
                 | egui::Event::Key { pressed: true, .. }
+                | egui::Event::Text(_)
+                | egui::Event::Paste(_)
+                | egui::Event::Ime(_)
                 | egui::Event::AccessKitActionRequest(_)
         )
     });
     if let Some(at) = at {
         raw_input.events.insert(0, egui::Event::PointerMoved(at));
     }
+}
+
+/// Give up the keyboard focus, inside the frame that follows
+/// [`forget_gesture`]: at its start, because egui applies there a focus
+/// change asked the frame before (Shift+Tab under the picture of before),
+/// which giving it up ahead of the frame does not cancel; and at its end,
+/// because a Tab of before hands the focus to the first control drawn. No
+/// control then holds a focus it was not given on the picture shown.
+pub fn forget_focus(ctx: &egui::Context) {
+    ctx.memory_mut(|memory| {
+        if let Some(focused) = memory.focused() {
+            memory.surrender_focus(focused);
+        }
+    });
 }
 
 /// Forget what the text field `id` could undo or redo: egui keeps that
@@ -306,6 +328,11 @@ impl TextDraft {
                 // meanwhile.
                 if value != source.trim() && (self.edited || value != self.original.trim()) {
                     committed = Some(value.to_owned());
+                    // Bounded: a write that is refused, or one the
+                    // source never shows, gets no answer to retire it.
+                    if self.submitted.len() >= SUBMITTED_MAX {
+                        self.submitted.pop_front();
+                    }
                     self.submitted.push_back(value.to_owned());
                 }
                 self.active = false;
@@ -317,6 +344,12 @@ impl TextDraft {
             ui.colored_label(super::theme::ERROR, crate::i18n::t("common.valueRequired"));
         }
         committed
+    }
+
+    /// What was just committed is an action (a path to add to a list), not
+    /// a value the source will show: there is no answer to wait for.
+    pub fn committed_an_action(&mut self) {
+        self.submitted.clear();
     }
 
     /// Whether a source that moved shows a value this field committed.
@@ -533,6 +566,74 @@ mod tests {
         }
     }
 
+    /// A focus change asked under the picture of before (Shift+Tab, which
+    /// egui applies a frame later) does not survive the change either: the
+    /// control it named is not focused on the picture of after, and Space
+    /// activates nothing.
+    #[test]
+    fn a_focus_change_still_to_come_is_forgotten_with_the_gesture() {
+        fn run(ctx: &egui::Context, input: egui::RawInput, focus: bool, forget: bool) -> bool {
+            let mut clicked = false;
+            let mut output = ctx.run_ui(input, |ui| {
+                if forget {
+                    forget_focus(ui.ctx());
+                }
+                clicked |= ui.button("Edit").clicked();
+                let second = ui.button("Remove");
+                if focus {
+                    second.request_focus();
+                }
+                clicked |= second.clicked();
+                if forget {
+                    forget_focus(ui.ctx());
+                }
+            });
+            output.textures_delta.clear();
+            clicked
+        }
+        let events = |events| egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let back = || egui::Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        for forget in [false, true] {
+            let ctx = egui::Context::default();
+            run(&ctx, events(vec![]), true, false);
+            run(&ctx, events(vec![]), false, false);
+            // Asked under the picture of before, applied by the next frame.
+            assert!(!run(&ctx, events(vec![back()]), false, false));
+            let mut changed = events(vec![]);
+            if forget {
+                forget_gesture(&ctx, &mut changed);
+            }
+            assert!(!run(&ctx, changed, false, forget));
+            assert_eq!(
+                run(&ctx, events(vec![key(Key::Space)]), false, false),
+                !forget
+            );
+        }
+    }
+
+    /// A field whose commits get no answer does not keep them all.
+    #[test]
+    fn the_commits_awaited_are_bounded() {
+        let ctx = egui::Context::default();
+        let mut draft = TextDraft::default();
+        let typed = |text: &str| vec![egui::Event::Text(text.into())];
+        for _ in 0..3 * SUBMITTED_MAX {
+            frame(&ctx, &mut draft, 0, "", true, vec![]);
+            frame(&ctx, &mut draft, 0, "", false, typed("x"));
+            assert!(frame(&ctx, &mut draft, 0, "", false, vec![key(Key::Enter)]).is_some());
+        }
+        assert_eq!(draft.submitted.len(), SUBMITTED_MAX);
+    }
+
     /// Two values committed before either answer: each answer is the
     /// field's own, in order; a value from elsewhere ends the wait for all.
     #[test]
@@ -551,6 +652,11 @@ mod tests {
         // The later answer alone answers the earlier one too.
         let mut draft = waiting();
         assert!(draft.acknowledged("Leftz"));
+        assert!(draft.submitted.is_empty());
+        // An action has no answer to wait for; a value has one, but not
+        // without bound.
+        let mut draft = waiting();
+        draft.committed_an_action();
         assert!(draft.submitted.is_empty());
         // Another value: neither is waited for any more.
         let mut draft = waiting();

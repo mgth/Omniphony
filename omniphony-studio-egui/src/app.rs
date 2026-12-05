@@ -105,10 +105,12 @@ pub struct StudioSpike {
     /// the field was opened on, and the names the speaker may show while
     /// the renderer answers (the one it had, the ones asked for since). The field stays the
     /// same one when the renderer answers with the new name.
-    pub(crate) speaker_renamed: Option<(usize, String, Vec<String>)>,
     /// The context changed: the pointer gesture in progress is forgotten
     /// before the next input is read.
     pub(crate) forget_gesture: bool,
+    /// The frame being drawn follows a forgotten gesture: no control keeps
+    /// or takes the keyboard focus in it.
+    pub(crate) forget_focus: bool,
     /// The frame's hold on the picture: nothing the renderer sends is
     /// applied between the frame's input and its last draw.
     frame_hold: crate::host::frame_hold::FrameHold,
@@ -488,8 +490,8 @@ impl StudioSpike {
             speaker_name_edit: Default::default(),
             head_address_edit: Default::default(),
             draft_scope: Default::default(),
-            speaker_renamed: None,
             forget_gesture: false,
+            forget_focus: false,
             frame_hold: Default::default(),
             speaker_tab: Default::default(),
             speaker_test_mode: "toggle".to_owned(),
@@ -1078,7 +1080,7 @@ impl StudioSpike {
         // of before.
         self.audio_pipe_path.clear();
         self.audio_pipe_wanted = false;
-        self.speaker_renamed = None;
+        crate::host::commands::speakers::forget_rename(&self.host);
         // A question asked about the profile of before is not answered for
         // this one: it is asked again from the picture shown now. A quit
         // already chosen goes on; one still being asked is held back again.
@@ -1211,10 +1213,15 @@ impl eframe::App for StudioSpike {
         self.discard_drafts_of_another_context();
         if std::mem::take(&mut self.forget_gesture) {
             crate::ui::text_draft::forget_gesture(ctx, raw_input);
+            // And the focus egui gives inside the frame that follows.
+            self.forget_focus = true;
         }
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.forget_focus {
+            crate::ui::text_draft::forget_focus(ctx);
+        }
         self.guard_unsaved_quit(ctx);
         self.poll_file_picker(ctx);
         self.poll_sofa_job();
@@ -1229,6 +1236,11 @@ impl eframe::App for StudioSpike {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw_frame(ui);
+        if self.forget_focus {
+            crate::ui::text_draft::forget_focus(ui.ctx());
+            // A pass drawn again starts from the same memory.
+            self.forget_focus = ui.ctx().will_discard();
+        }
         self.frame_hold
             .after_draw(&self.host, ui.ctx().will_discard());
     }
