@@ -47,7 +47,55 @@ pub fn reader_is_gone(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected
-    )
+    ) || windows_pipe_reader_gone(error)
+}
+
+/// Windows: the codes a pipe write gets once its reader is gone. `std`
+/// reads the first two as `BrokenPipe`; the third (a named pipe whose
+/// server end disconnected) it leaves uncategorised.
+#[cfg(windows)]
+fn windows_pipe_reader_gone(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED,
+    };
+    error.raw_os_error().is_some_and(|code| {
+        [ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED]
+            .into_iter()
+            .any(|gone| i64::from(code) == i64::from(gone))
+    })
+}
+
+#[cfg(not(windows))]
+fn windows_pipe_reader_gone(_error: &io::Error) -> bool {
+    false
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::reader_is_gone;
+    use std::io;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_DISK_FULL, ERROR_NO_DATA,
+        ERROR_PIPE_NOT_CONNECTED,
+    };
+
+    /// Every way a Windows pipe write says its reader left is a departure
+    /// (an orderly end); a write that cannot be done is not.
+    #[test]
+    fn a_disconnected_pipe_is_a_reader_gone() {
+        for gone in [ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED] {
+            assert!(
+                reader_is_gone(&io::Error::from_raw_os_error(gone as i32)),
+                "{gone}"
+            );
+        }
+        for failure in [ERROR_DISK_FULL, ERROR_ACCESS_DENIED] {
+            assert!(
+                !reader_is_gone(&io::Error::from_raw_os_error(failure as i32)),
+                "{failure}"
+            );
+        }
+    }
 }
 
 /// Which standard stream to write.

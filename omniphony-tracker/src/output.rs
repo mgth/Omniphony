@@ -7,12 +7,12 @@
 
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::lines::{Kind, Lines};
 use crate::pose::{Orientation, nlerp};
@@ -34,6 +34,55 @@ pub const STALE_AFTER: Duration = Duration::from_secs(2);
 /// even when the sample comes before the clock was next looked at.
 pub fn resumes(last: Option<Instant>, now: Instant) -> bool {
     last.is_some_and(|last| now.duration_since(last) >= STALE_AFTER)
+}
+
+/// A request to recenter (Enter, or `--recenter-on-start`) and when it was
+/// made: a request made after a stream went silent is the next stream's,
+/// even when the helper notices the silence later.
+pub struct Recenter {
+    epoch: Instant,
+    /// Nanoseconds from `epoch` to the latest request, plus one; 0 = none.
+    asked: AtomicU64,
+}
+
+impl Default for Recenter {
+    fn default() -> Self {
+        Self {
+            epoch: Instant::now(),
+            asked: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Recenter {
+    /// Ask now.
+    pub fn ask(&self) {
+        self.ask_at(Instant::now());
+    }
+
+    fn ask_at(&self, at: Instant) {
+        self.asked.store(self.code(at), Ordering::Relaxed);
+    }
+
+    fn code(&self, at: Instant) -> u64 {
+        let nanos = at.saturating_duration_since(self.epoch).as_nanos();
+        u64::try_from(nanos).unwrap_or(u64::MAX - 1) + 1
+    }
+
+    /// When the request still open was made.
+    fn asked(&self) -> Option<Instant> {
+        match self.asked.load(Ordering::Relaxed) {
+            0 => None,
+            code => Some(self.epoch + Duration::from_nanos(code - 1)),
+        }
+    }
+
+    /// Close the request made `at`, unless a newer one replaced it.
+    fn done(&self, at: Instant) {
+        let _ = self
+            .asked
+            .compare_exchange(self.code(at), 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -109,7 +158,7 @@ struct OscSink {
     address: String,
     min_interval: Duration,
     smoothing: f64,
-    recenter: Arc<AtomicBool>,
+    recenter: Arc<Recenter>,
     yaw_offset: f32,
     /// The filter's state, kept at a precision the steps of a factor close
     /// to 1 do not round away (the wire's `f32` would freeze it).
@@ -120,6 +169,8 @@ struct OscSink {
     /// The latest sample as received, while its stream lasts: the heading
     /// a recenter takes, when Enter is pressed and not at the next sample.
     latest_raw: Option<Orientation>,
+    /// When `latest_raw` came.
+    latest_at: Option<Instant>,
     last_send: Option<Instant>,
 }
 
@@ -132,9 +183,9 @@ impl Output {
         })
     }
 
-    /// `recenter` is raised (by the caller's stdin reader) to set "forward =
+    /// `recenter` is asked (by the caller's stdin reader) to set "forward =
     /// current heading".
-    pub fn osc(settings: &OscSettings, recenter: Arc<AtomicBool>) -> Result<Self> {
+    pub fn osc(settings: &OscSettings, recenter: Arc<Recenter>) -> Result<Self> {
         validate_osc_address(&settings.address)?;
         ensure!(
             (0.0..=MAX_SMOOTHING).contains(&settings.smoothing),
@@ -167,7 +218,7 @@ impl Output {
                 .context("allowing broadcast on the UDP socket")?;
         }
         if settings.recenter_on_start {
-            recenter.store(true, Ordering::Relaxed);
+            recenter.ask();
         }
         info!(%target, address = %settings.address, "OSC output ready (x y z w floats)");
         Ok(Self {
@@ -182,6 +233,7 @@ impl Output {
                 smoothed: None,
                 pending: None,
                 latest_raw: None,
+                latest_at: None,
                 last_send: None,
             })),
             status: Status::default(),
@@ -217,13 +269,15 @@ impl Output {
             Sink::Osc(osc) => {
                 if status.state != State::Receiving {
                     // Enter pressed during the stream takes its last
-                    // sample, not the next stream's first.
+                    // sample, not the next stream's first; pressed after
+                    // the stream went silent, it waits for the next one.
                     osc.recenter_if_asked();
                     // The stream is over: its filter and the pose it still
                     // owed are not the next one's.
                     osc.smoothed = None;
                     osc.pending = None;
                     osc.latest_raw = None;
+                    osc.latest_at = None;
                 }
                 log_status(&status);
             }
@@ -239,12 +293,10 @@ impl Output {
         });
     }
 
-    /// One valid sample, `(x, y, z, w)` in the sensor frame.
-    pub fn pose(&mut self, xyzw: [f32; 4]) {
-        self.pose_at(xyzw, Instant::now());
-    }
-
-    fn pose_at(&mut self, xyzw: [f32; 4], now: Instant) {
+    /// One valid sample, `(x, y, z, w)` in the sensor frame, that came
+    /// `now`: the same instant the source judges its stream's silence on,
+    /// so a recenter is judged against the same boundary.
+    pub fn pose_at(&mut self, xyzw: [f32; 4], now: Instant) {
         match &mut self.sink {
             Sink::Stdio(lines) => lines.push((pose_line(xyzw) + "\n").into(), Kind::Sample),
             Sink::Osc(osc) => osc.send(Orientation::from_xyzw(xyzw), now),
@@ -267,21 +319,27 @@ impl Output {
     pub fn pending_due(&self, now: Instant) -> Option<Duration> {
         match &self.sink {
             Sink::Stdio(_) => None,
-            Sink::Osc(osc) => osc.pending.map(|_| {
-                osc.last_send.map_or(Duration::ZERO, |sent| {
-                    osc.min_interval.saturating_sub(now.duration_since(sent))
-                })
-            }),
+            Sink::Osc(osc) => osc.pending.map(|_| osc.until_next_send(now)),
         }
     }
 }
 
 /// The address to send to among those a target resolved to: the first IPv4
 /// one, else the first. The engine listens on IPv4, and `localhost` usually
-/// resolves to `::1` first.
+/// resolves to `::1` first. An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`)
+/// is that IPv4 address: it is sent to from an IPv4 socket (with broadcast
+/// allowed), which every system can do, where an IPv6 socket may not reach
+/// it (Windows) nor be allowed a broadcast.
 fn preferred_target(resolved: impl IntoIterator<Item = SocketAddr>) -> Option<SocketAddr> {
     let mut first = None;
     for addr in resolved {
+        let addr = match addr {
+            SocketAddr::V6(v6) => v6
+                .ip()
+                .to_ipv4_mapped()
+                .map_or(addr, |v4| SocketAddr::from((v4, v6.port()))),
+            v4 => v4,
+        };
         if addr.is_ipv4() {
             return Some(addr);
         }
@@ -356,13 +414,17 @@ impl OscSink {
     /// rate cap allows.
     fn send(&mut self, raw: Orientation, now: Instant) {
         // Enter pressed before this sample took the heading of the one
-        // before (the head may have turned since); before the first sample
-        // of a stream, this one is the heading.
+        // before (the head may have turned since). One that sample could
+        // not serve (none yet, a request made once its stream went silent,
+        // a vertical head) takes this one, if it has a heading.
         self.recenter_if_asked();
-        if self.latest_raw.is_none() && self.recenter.swap(false, Ordering::Relaxed) {
-            self.recenter_on(raw);
+        if let Some(asked) = self.recenter.asked()
+            && self.recenter_on(raw)
+        {
+            self.recenter.done(asked);
         }
         self.latest_raw = Some(raw);
+        self.latest_at = Some(now);
         let out = self.shape(raw);
         // The latest replaces one still held back: the receiver gets where
         // the head is, not where it was.
@@ -372,21 +434,36 @@ impl OscSink {
 
     /// A recenter asked for (Enter) takes the latest sample of the current
     /// stream as forward, and the pose due for sending becomes that sample,
-    /// recentered. Without a sample yet, it waits for the first one.
+    /// recentered. It waits (for the next sample) when there is no sample
+    /// yet, when it was asked [`STALE_AFTER`] or more after that sample (the
+    /// stream was over by then, whenever the helper notices), or when that
+    /// sample has no heading (a vertical head).
     fn recenter_if_asked(&mut self) {
-        let Some(raw) = self.latest_raw else {
+        let (Some(raw), Some(at), Some(asked)) =
+            (self.latest_raw, self.latest_at, self.recenter.asked())
+        else {
             return;
         };
-        if self.recenter.swap(false, Ordering::Relaxed) {
-            self.recenter_on(raw);
+        if asked.saturating_duration_since(at) >= STALE_AFTER {
+            return;
+        }
+        if self.recenter_on(raw) {
+            self.recenter.done(asked);
             self.pending = Some(self.shape(raw));
         }
     }
 
-    fn recenter_on(&mut self, raw: Orientation) {
-        self.yaw_offset = raw.yaw_deg;
+    /// Take `raw`'s heading as forward; `false` (nothing changed) when it
+    /// has none.
+    fn recenter_on(&mut self, raw: Orientation) -> bool {
+        let Some(heading) = raw.heading_deg() else {
+            debug!(pitch = raw.pitch_deg, "no heading to recenter on: waiting");
+            return false;
+        };
+        self.yaw_offset = heading;
         self.smoothed = None;
         info!(yaw_offset = self.yaw_offset, "recentered");
+        true
     }
 
     /// One sample recentered, then smoothed.
@@ -406,18 +483,31 @@ impl OscSink {
         }
     }
 
+    /// How long from `now` until the next send may go: the rest of the
+    /// rate cap's interval since the last one (zero before the first).
+    ///
+    /// Counted in durations, never as an `Instant`: the interval is the
+    /// user's, and one that `Duration` holds (a cap of 1e-19 Hz) would
+    /// overflow the clock added to a time. The last send may also be later
+    /// than `now` (it is when the send was done; `now` is the sample's).
+    fn until_next_send(&self, now: Instant) -> Duration {
+        let Some(sent) = self.last_send else {
+            return Duration::ZERO;
+        };
+        match sent.checked_duration_since(now) {
+            Some(ahead) => self.min_interval.saturating_add(ahead),
+            None => self.min_interval.saturating_sub(now.duration_since(sent)),
+        }
+    }
+
     /// Send the pending orientation if the rate cap's interval is over.
     fn flush(&mut self, now: Instant) {
-        let due = self
-            .last_send
-            .is_none_or(|sent| now.duration_since(sent) >= self.min_interval);
-        if !due {
+        if !self.until_next_send(now).is_zero() {
             return;
         }
         let Some(out) = self.pending.take() else {
             return;
         };
-        self.last_send = Some(now);
         let message = osc_message(&self.address, out.xyzw());
         match rosc::encoder::encode(&rosc::OscPacket::Message(message)) {
             Ok(bytes) => {
@@ -427,6 +517,12 @@ impl OscSink {
             }
             Err(e) => warn!("OSC encode failed: {e}"),
         }
+        // The interval runs from when the send was done, not from the
+        // sample's time: a send that was late (the thread not scheduled, a
+        // slow socket) must not let the next one follow at once. `now` is
+        // never later than the clock in use; it can be in tests, which set
+        // their own times.
+        self.last_send = Some(now.max(Instant::now()));
     }
 }
 
@@ -459,7 +555,7 @@ mod tests {
 
     #[test]
     fn a_sample_resumes_a_stream_from_the_stale_delay_on() {
-        let t = Instant::now();
+        let t = later();
         assert!(!resumes(None, t), "the first sample resumes nothing");
         assert!(!resumes(
             Some(t),
@@ -551,8 +647,8 @@ mod tests {
             smoothing: 0.0,
             recenter_on_start: false,
         };
-        let mut out = Output::osc(&settings, Arc::new(AtomicBool::new(false))).unwrap();
-        out.pose([0.0, 0.0, 0.0, 1.0]);
+        let mut out = Output::osc(&settings, Default::default()).unwrap();
+        out.pose_at([0.0, 0.0, 0.0, 1.0], Instant::now());
         let mut buf = [0_u8; 256];
         let (len, _) = receiver.recv_from(&mut buf).unwrap();
         let (_, pkt) = rosc::decoder::decode_udp(&buf[..len]).unwrap();
@@ -572,6 +668,37 @@ mod tests {
         assert_eq!(preferred_target([v4, v6]), Some(v4));
         assert_eq!(preferred_target([v6, other_v6]), Some(v6));
         assert_eq!(preferred_target([]), None);
+        // An IPv4-mapped address is its IPv4 address, wherever it comes.
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:9000".parse().unwrap();
+        assert_eq!(preferred_target([mapped]), Some(v4));
+        assert_eq!(preferred_target([v6, mapped]), Some(v4));
+    }
+
+    /// A target written as an IPv4-mapped IPv6 address is reached over
+    /// IPv4: a pose arrives at an IPv4 receiver, and a mapped broadcast
+    /// address may be sent to.
+    #[test]
+    fn an_ipv4_mapped_target_is_sent_to_over_ipv4() {
+        let (receiver, _) = receiver();
+        let port = receiver.local_addr().unwrap().port();
+        let mut out = Output::osc(
+            &settings(&format!("[::ffff:127.0.0.1]:{port}"), 1000.0, 0.0),
+            Default::default(),
+        )
+        .unwrap();
+        out.pose_at([0.0, 0.0, 0.0, 1.0], Instant::now());
+        assert_eq!(received(&receiver), Some([0.0, 0.0, 0.0, 1.0]));
+
+        let out = Output::osc(
+            &settings("[::ffff:127.255.255.255]:9", 60.0, 0.0),
+            Default::default(),
+        )
+        .unwrap();
+        let Sink::Osc(osc) = &out.sink else {
+            panic!("an OSC sink")
+        };
+        assert!(osc.target.is_ipv4(), "{}", osc.target);
+        assert!(osc.socket.broadcast().unwrap());
     }
 
     #[test]
@@ -623,6 +750,13 @@ mod tests {
         let mut settings = settings("127.0.0.1:9", 60.0, 0.0);
         settings.address = "/pose#1".into();
         assert!(Output::osc(&settings, Default::default()).is_err());
+    }
+
+    /// A base time for tests that set their own times: ahead of the clock
+    /// for the whole test, so that a time the sink takes from the clock
+    /// (when a send was done) never overtakes the test's own.
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
     }
 
     fn settings(target: &str, max_hz: f64, smoothing: f64) -> OscSettings {
@@ -682,7 +816,7 @@ mod tests {
     #[test]
     fn the_latest_pose_held_back_is_sent_when_the_interval_is_over() {
         let (receiver, target) = receiver();
-        let recenter = Arc::new(AtomicBool::new(false));
+        let recenter = Arc::new(Recenter::default());
         let mut out = Output::osc(&settings(&target, 2.0, 0.0), Arc::clone(&recenter)).unwrap();
         let ms = Duration::from_millis;
         let h = std::f32::consts::FRAC_1_SQRT_2;
@@ -690,14 +824,14 @@ mod tests {
         let front = [0.0, 0.0, 0.0, 1.0];
         let near =
             |got: [f32; 4], want: [f32; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5);
-        let t = Instant::now();
+        let t = later();
         out.update(|s| s.state = State::Receiving);
         out.pose_at(turned, t);
         assert!(near(received(&receiver).unwrap(), turned));
         assert_eq!(out.pending_due(t), None);
 
         // Enter, then one more sample inside the interval.
-        recenter.store(true, Ordering::Relaxed);
+        recenter.ask_at(t + ms(50));
         out.pose_at(turned, t + ms(100));
         assert_eq!(out.pending_due(t + ms(100)), Some(ms(400)));
         out.tick(t + ms(499));
@@ -744,7 +878,7 @@ mod tests {
         // A hundredth of a degree about the sensor's Z axis from `start`:
         // each step is about 4e-9, below an `f32`'s 3e-8 around 0.5.
         let turn = Orientation::from_quat(0.5, 0.5, 0.5, 0.5).with_yaw_offset(-0.01);
-        let t = Instant::now();
+        let t = later();
         out.pose_at(start, t);
         assert_eq!(received(&receiver), Some(start));
         let mut last = start;
@@ -776,19 +910,19 @@ mod tests {
     #[test]
     fn enter_takes_the_heading_of_its_moment() {
         let (receiver, target) = receiver();
-        let recenter = Arc::new(AtomicBool::new(false));
+        let recenter = Arc::new(Recenter::default());
         let mut out = Output::osc(&settings(&target, 2.0, 0.0), Arc::clone(&recenter)).unwrap();
         let ms = Duration::from_millis;
         let yaw = |deg: f32| Orientation::from_quat(1.0, 0.0, 0.0, 0.0).with_yaw_offset(-deg);
         let yaw_of = |xyzw: [f32; 4]| Orientation::from_xyzw(xyzw).yaw_deg;
         let near = |got: f32, want: f32| (got - want).abs() < 1e-3;
-        let t = Instant::now();
+        let t = later();
         out.update(|s| s.state = State::Receiving);
 
         // Facing 90 degrees, Enter, then a turn to 120 degrees.
         out.pose_at(yaw(90.0).xyzw(), t);
         assert!(near(yaw_of(received(&receiver).unwrap()), 90.0));
-        recenter.store(true, Ordering::Relaxed);
+        recenter.ask_at(t + ms(5));
         out.tick(t + ms(10));
         out.pose_at(yaw(120.0).xyzw(), t + ms(600));
         let sent = yaw_of(received(&receiver).unwrap());
@@ -798,7 +932,7 @@ mod tests {
         // and sent without another sample.
         out.pose_at(yaw(45.0).xyzw(), t + ms(700));
         assert_eq!(received(&receiver), None, "sent inside the interval");
-        recenter.store(true, Ordering::Relaxed);
+        recenter.ask_at(t + ms(750));
         out.tick(t + ms(800));
         assert_eq!(received(&receiver), None, "sent inside the interval");
         out.tick(t + ms(1100));
@@ -810,7 +944,7 @@ mod tests {
 
         // Enter just before the stream ends takes its last sample (45
         // degrees), not the next stream's first.
-        recenter.store(true, Ordering::Relaxed);
+        recenter.ask_at(t + ms(2690));
         out.set_state(State::Stale, None);
         out.update(|s| s.state = State::Receiving);
         out.pose_at(yaw(55.0).xyzw(), t + ms(2000));
@@ -820,13 +954,152 @@ mod tests {
         // Once the stream is over, Enter waits for the next one's first
         // sample.
         out.set_state(State::Stale, None);
-        recenter.store(true, Ordering::Relaxed);
+        recenter.ask_at(t + ms(4000));
         out.tick(t + ms(5000));
         assert_eq!(received(&receiver), None);
         out.update(|s| s.state = State::Receiving);
         out.pose_at(yaw(-60.0).xyzw(), t + ms(6000));
         let sent = yaw_of(received(&receiver).unwrap());
         assert!(near(sent, 0.0), "{sent}");
+    }
+
+    /// Enter pressed once the stream went silent ([`STALE_AFTER`] after its
+    /// last sample) is the next stream's, also when the helper notices the
+    /// silence only later (its clock or its state): the next stream's first
+    /// sample is forward.
+    #[test]
+    fn enter_after_the_silence_waits_for_the_next_stream() {
+        let (receiver, target) = receiver();
+        let recenter = Arc::new(Recenter::default());
+        let mut out = Output::osc(&settings(&target, 1000.0, 0.0), Arc::clone(&recenter)).unwrap();
+        let ms = Duration::from_millis;
+        let yaw = |deg: f32| Orientation::from_quat(1.0, 0.0, 0.0, 0.0).with_yaw_offset(-deg);
+        let yaw_of = |xyzw: [f32; 4]| Orientation::from_xyzw(xyzw).yaw_deg;
+        let near = |got: f32, want: f32| (got - want).abs() < 1e-3;
+        let t = later();
+        out.update(|s| s.state = State::Receiving);
+        out.pose_at(yaw(90.0).xyzw(), t);
+        received(&receiver).unwrap();
+        // Pressed 2.01 s after the last sample; the silence is noticed at
+        // 2.08 s, by the clock, then by the state.
+        recenter.ask_at(t + STALE_AFTER + ms(10));
+        out.tick(t + ms(2080));
+        out.set_state(State::Stale, None);
+        out.update(|s| s.state = State::Receiving);
+        out.pose_at(yaw(120.0).xyzw(), t + ms(3000));
+        let sent = yaw_of(received(&receiver).unwrap());
+        assert!(near(sent, 0.0), "the old stream took it: {sent}");
+
+        // The same when the next sample comes before the silence was
+        // noticed at all.
+        recenter.ask_at(t + ms(3000) + STALE_AFTER);
+        out.pose_at(yaw(150.0).xyzw(), t + ms(5500));
+        let sent = yaw_of(received(&receiver).unwrap());
+        assert!(near(sent, 0.0), "the old stream took it: {sent}");
+    }
+
+    /// A head straight up or down has no heading: a recenter asked then
+    /// waits for a sample that has one, instead of taking a yaw that is
+    /// rounding noise (it read as 180 degrees). The same for a recenter
+    /// asked at start.
+    #[test]
+    fn a_vertical_head_defers_the_recenter() {
+        let pitched = |yaw: f32, pitch: f32| {
+            let half = pitch.to_radians() * 0.5;
+            Orientation::from_quat(half.cos(), half.sin(), 0.0, 0.0).with_yaw_offset(-yaw)
+        };
+        let yaw_of = |xyzw: [f32; 4]| Orientation::from_xyzw(xyzw).yaw_deg;
+        let near = |got: f32, want: f32| (got - want).abs() < 1e-2;
+        let ms = Duration::from_millis;
+        for pitch in [90.0, -90.0] {
+            let (asked, target) = receiver();
+            let recenter = Arc::new(Recenter::default());
+            let mut out =
+                Output::osc(&settings(&target, 1000.0, 0.0), Arc::clone(&recenter)).unwrap();
+            let t = later();
+            out.update(|s| s.state = State::Receiving);
+            out.pose_at(pitched(0.0, 0.0).xyzw(), t);
+            received(&asked).unwrap();
+            out.pose_at(pitched(0.0, pitch).xyzw(), t + ms(10));
+            received(&asked).unwrap();
+            recenter.ask_at(t + ms(15));
+            out.tick(t + ms(20));
+            // Upright again, turned 40 degrees: that is forward now.
+            out.pose_at(pitched(40.0, 0.0).xyzw(), t + ms(30));
+            let sent = yaw_of(received(&asked).unwrap());
+            assert!(near(sent, 0.0), "pitch {pitch}: {sent}");
+            out.pose_at(pitched(70.0, 0.0).xyzw(), t + ms(40));
+            let sent = yaw_of(received(&asked).unwrap());
+            assert!(near(sent, 30.0), "pitch {pitch}: {sent}");
+
+            // At start, with the first samples vertical.
+            let (on_start_rx, target) = receiver();
+            let mut on_start = settings(&target, 1000.0, 0.0);
+            on_start.recenter_on_start = true;
+            let mut out = Output::osc(&on_start, Default::default()).unwrap();
+            out.update(|s| s.state = State::Receiving);
+            out.pose_at(pitched(25.0, pitch).xyzw(), t);
+            received(&on_start_rx).unwrap();
+            out.pose_at(pitched(-50.0, 0.0).xyzw(), t + ms(10));
+            let sent = yaw_of(received(&on_start_rx).unwrap());
+            assert!(near(sent, 0.0), "pitch {pitch}, at start: {sent}");
+        }
+    }
+
+    /// Any rate cap the setting accepts, down to an interval the clock
+    /// cannot add to a time, holds a pose back without overflowing: the
+    /// first pose is sent, the next one waits, and nothing panics.
+    #[test]
+    fn the_slowest_accepted_rate_cap_does_not_overflow_the_clock() {
+        // 6e-20 Hz is close to the slowest cap accepted (an interval of
+        // about 1.7e19 s, near `Duration::MAX`); slower ones are refused at
+        // setup.
+        for max_hz in [1e-19, 6e-20, 1e-12] {
+            let interval = min_interval(max_hz).expect("an accepted cap");
+            let (receiver, target) = receiver();
+            let mut out = Output::osc(&settings(&target, max_hz, 0.0), Default::default()).unwrap();
+            let t = later();
+            out.update(|s| s.state = State::Receiving);
+            out.pose_at([0.0, 0.0, 0.0, 1.0], t);
+            assert!(received(&receiver).is_some(), "{max_hz}: first pose");
+            out.tick(t + Duration::from_secs(1));
+            out.pose_at([0.0, 0.0, 1.0, 0.0], t + Duration::from_secs(2));
+            out.tick(t + Duration::from_secs(3));
+            assert_eq!(
+                received(&receiver),
+                None,
+                "{max_hz}: sent inside the interval"
+            );
+            let due = out.pending_due(t + Duration::from_secs(3)).unwrap();
+            assert!(
+                due > Duration::from_secs(3600),
+                "{max_hz} ({interval:?}): due in {due:?}"
+            );
+        }
+        assert!(min_interval(5e-20).is_err(), "past `Duration::MAX`");
+    }
+
+    /// The rate cap's interval runs from when a send was done: a send that
+    /// left late (its sample was read 350 ms before) does not let the next
+    /// sample follow it at once, though the samples are an interval apart.
+    #[test]
+    fn the_interval_runs_from_the_late_send() {
+        let (receiver, target) = receiver();
+        let mut out = Output::osc(&settings(&target, 5.0, 0.0), Default::default()).unwrap();
+        let ms = Duration::from_millis;
+        let read = Instant::now().checked_sub(ms(350)).unwrap();
+        out.update(|s| s.state = State::Receiving);
+        out.pose_at([0.0, 0.0, 0.0, 1.0], read);
+        assert!(received(&receiver).is_some());
+        // 250 ms after the first sample, 200 ms being the interval: still
+        // inside it, counted from the send.
+        out.pose_at([0.0, 0.0, 1.0, 0.0], read + ms(250));
+        assert_eq!(received(&receiver), None, "sent inside the interval");
+        let due = out.pending_due(read + ms(250)).unwrap();
+        assert!(due >= ms(250), "due in {due:?}");
+        // And it is sent once that interval is over.
+        out.tick(Instant::now() + due);
+        assert_eq!(received(&receiver), Some([0.0, 0.0, 1.0, 0.0]));
     }
 
     /// A broadcast target can be sent to.

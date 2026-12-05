@@ -36,7 +36,10 @@ clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 rosc = "0.11"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+# `float_roundtrip`: a number parses to the same `f64` however it is
+# written (trailing zeros, exponent), so a sender's formatting cannot move a
+# sample across a validity limit.
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
