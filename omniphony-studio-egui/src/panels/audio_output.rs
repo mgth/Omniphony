@@ -182,11 +182,16 @@ impl StudioSpike {
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut chosen, String::new(), default_label);
                             for device in devices {
-                                ui.selectable_value(
-                                    &mut chosen,
-                                    device.value.clone(),
-                                    &device.label,
-                                );
+                                // By its value: a press on one released on
+                                // the device that took its place is no
+                                // click.
+                                ui.push_id(&device.value, |ui| {
+                                    ui.selectable_value(
+                                        &mut chosen,
+                                        device.value.clone(),
+                                        &device.label,
+                                    );
+                                });
                             }
                         })
                 })
@@ -246,7 +251,15 @@ impl StudioSpike {
                 });
             if let Some(path) = path {
                 let (remembered, wanted) = pipe_after_commit(&path);
-                if self.commit_draft(|host| audio::set_output_file(host, path)) {
+                // A cleared field is no file: said to the renderer as the
+                // standard output, or its next report would bring the path
+                // back.
+                let sent = if remembered.is_empty() {
+                    "-".to_owned()
+                } else {
+                    path
+                };
+                if self.commit_draft(|host| audio::set_output_file(host, sent)) {
                     // A path committed: from here the renderer's own
                     // report says whether there is a file. An empty one
                     // is sent nowhere, and the field stays.

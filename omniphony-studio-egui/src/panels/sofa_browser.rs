@@ -84,6 +84,9 @@ pub struct SofaBrowser {
     pub busy: bool,
     pub job: Option<Receiver<Job>>,
     pub download: Option<Arc<Download>>,
+    /// The session and profile the download was asked under: the file is
+    /// made the active HRTF for those, or only kept in the cache.
+    pub download_owner: Option<crate::host::commands::layout_io::DraftContext>,
     /// Going online is agreed to once, and the agreement lasts the session.
     pub online_consent: bool,
     /// Remote path of the active file, so the entry stays marked while
@@ -674,6 +677,7 @@ impl StudioSpike {
         if let Some(browser) = &mut self.sofa_browser {
             browser.status(format!("Downloading {name} ({})…", entry.size), false);
             browser.download = Some(download.clone());
+            browser.download_owner = self.draft_scope.context().cloned();
         }
         let job_name = name.clone();
         let job_remote = remote.clone();
@@ -813,16 +817,35 @@ impl StudioSpike {
                 remote,
                 result,
             } => {
-                if let Some(browser) = &mut self.sofa_browser {
+                let owner = self.sofa_browser.as_mut().and_then(|browser| {
                     browser.download = None;
-                }
+                    browser.download_owner.take()
+                });
                 match result {
                     Ok((path, meta)) => {
-                        self.activate_sofa(&path);
+                        // Made active for the session and profile it was
+                        // downloaded under; under another, the file stays
+                        // in the cache, to be chosen there.
+                        let source = format!("sofa:{}", path.display());
+                        let activated = owner.is_some_and(|owner| {
+                            self.commit_for_profile(&owner, |host| {
+                                crate::host::commands::binaural::control_hrir_source(host, source);
+                            })
+                        });
                         let (label, warn) = license_label(&meta.license);
                         if let Some(browser) = &mut self.sofa_browser {
-                            browser.active_remote = remote;
-                            browser.status(format!("✓ Active: {name} — ⚖ {label}"), warn);
+                            if activated {
+                                browser.active_remote = remote;
+                                browser.status(format!("✓ Active: {name} — ⚖ {label}"), warn);
+                            } else {
+                                browser.status(
+                                    format!(
+                                        "✓ Downloaded {name} — ⚖ {label}. Not activated: the \
+                                         profile changed meanwhile."
+                                    ),
+                                    warn,
+                                );
+                            }
                         }
                     }
                     Err(error) => {

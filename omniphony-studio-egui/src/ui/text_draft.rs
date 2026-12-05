@@ -68,6 +68,23 @@ enum Finish {
     EnterOnly,
 }
 
+/// Forget the pointer gesture in progress: a press made on the picture of
+/// one session or profile is not completed on another's. Called before
+/// egui reads `raw_input`, whose own button events are of the same
+/// gesture and go with it; the release that follows clicks nothing, and a
+/// drag ends where it was. The pointer stays where it is (hover, wheel).
+pub fn forget_gesture(ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    let at = ctx.input(|input| input.pointer.latest_pos());
+    ctx.input_mut(|input| input.pointer = Default::default());
+    ctx.stop_dragging();
+    raw_input
+        .events
+        .retain(|event| !matches!(event, egui::Event::PointerButton { .. }));
+    if let Some(at) = at {
+        raw_input.events.insert(0, egui::Event::PointerMoved(at));
+    }
+}
+
 /// Forget what the text field `id` could undo or redo: egui keeps that
 /// history by widget identity, so text typed for another entity would come
 /// back into a field that now shows something else.
@@ -254,7 +271,10 @@ impl TextDraft {
             } else {
                 // An untouched field must not overwrite an external update.
                 // Nor should an echo of this same value send it a second time.
-                if value != self.original.trim() && value != source.trim() {
+                // What was typed is committed also when it spells the value
+                // the field was opened on, if the source moved away from it
+                // meanwhile.
+                if value != source.trim() && (self.edited || value != self.original.trim()) {
                     committed = Some(value.to_owned());
                 }
                 self.active = false;
@@ -325,6 +345,104 @@ mod tests {
         );
         output.textures_delta.clear();
         commit
+    }
+
+    /// A press forgotten (the session or profile changed under it) is not
+    /// a click when released, on the same place and the same widget; the
+    /// next whole gesture is one.
+    #[test]
+    fn a_press_forgotten_is_no_click_when_released() {
+        fn run(ctx: &egui::Context, events: Vec<egui::Event>, rect: &mut egui::Rect) -> bool {
+            let mut clicked = false;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 100.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = ui.button("Device");
+                    *rect = response.rect;
+                    clicked = response.clicked();
+                },
+            );
+            output.textures_delta.clear();
+            clicked
+        }
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        for forget in [false, true] {
+            let ctx = egui::Context::default();
+            let mut rect = egui::Rect::NOTHING;
+            assert!(!run(&ctx, vec![], &mut rect));
+            let at = rect.center();
+            assert!(!run(&ctx, vec![egui::Event::PointerMoved(at)], &mut rect));
+            assert!(!run(&ctx, vec![button(at, true)], &mut rect));
+            let mut released = egui::RawInput {
+                events: vec![button(at, false)],
+                ..Default::default()
+            };
+            if forget {
+                forget_gesture(&ctx, &mut released);
+                // The pointer is still where it was.
+                assert_eq!(released.events, vec![egui::Event::PointerMoved(at)]);
+            }
+            assert_eq!(run(&ctx, released.events, &mut rect), !forget);
+            if forget {
+                // The physical release, read by the next frame, clicks
+                // nothing either; nor does a press that came with the
+                // change, released later.
+                assert!(!run(&ctx, vec![button(at, false)], &mut rect));
+                let mut pressed = egui::RawInput {
+                    events: vec![button(at, true)],
+                    ..Default::default()
+                };
+                forget_gesture(&ctx, &mut pressed);
+                assert!(!run(&ctx, pressed.events, &mut rect));
+                assert!(!run(&ctx, vec![button(at, false)], &mut rect));
+            }
+            // A gesture made whole afterwards is a click again.
+            assert!(!run(&ctx, vec![button(at, true)], &mut rect));
+            assert!(run(&ctx, vec![button(at, false)], &mut rect));
+        }
+    }
+
+    /// What was typed is committed when the source moved away meanwhile,
+    /// also when it spells the value the field was opened on; untouched,
+    /// the field sends nothing.
+    #[test]
+    fn typing_back_the_opening_value_commits_once_the_source_moved() {
+        let ctx = egui::Context::default();
+        let mut draft = TextDraft::default();
+        assert!(frame(&ctx, &mut draft, 0, "48000", true, vec![]).is_none());
+        let typed = |text: &str| vec![egui::Event::Text(text.into())];
+        assert!(frame(&ctx, &mut draft, 0, "48000", false, typed("0")).is_none());
+        assert!(
+            frame(
+                &ctx,
+                &mut draft,
+                0,
+                "96000",
+                false,
+                vec![key(Key::Backspace)]
+            )
+            .is_none()
+        );
+        assert_eq!(
+            frame(&ctx, &mut draft, 0, "96000", false, vec![key(Key::Enter)]),
+            Some("48000".to_owned())
+        );
+        // Untouched: Enter over a source that moved sends nothing.
+        let mut draft = TextDraft::default();
+        assert!(frame(&ctx, &mut draft, 1, "48000", true, vec![]).is_none());
+        assert!(frame(&ctx, &mut draft, 1, "96000", false, vec![key(Key::Enter)]).is_none());
     }
 
     #[test]
