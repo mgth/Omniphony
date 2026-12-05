@@ -455,13 +455,14 @@ pub fn apply_audio_domain_state(s: &mut AppState, value: &str) -> bool {
     if let Some(devices) = parsed.output_devices {
         s.set_audio_output_devices(devices);
     }
-    // Stated as null is stated: the value of before (another profile's)
-    // does not stay in its place.
+    // A field said null is cleared, as one said empty is: what the next
+    // audio document and the form are built from must not keep another
+    // profile's value. A field left out is left alone.
     if let Some(output_device) = parsed.output_device {
         s.set_audio_requested_output_device(output_device.as_deref().unwrap_or_default());
     }
-    if let Some(output_device_effective) = parsed.output_device_effective {
-        s.set_audio_effective_output_device(output_device_effective.as_deref().unwrap_or_default());
+    if let Some(effective) = parsed.output_device_effective {
+        s.set_audio_effective_output_device(effective.as_deref().unwrap_or_default());
     }
     if let Some(output_host) = parsed.output_host {
         s.set_audio_output_host(output_host.as_deref().unwrap_or_default());
@@ -488,8 +489,13 @@ pub fn apply_audio_domain_state(s: &mut AppState, value: &str) -> bool {
         s.set_audio_error(error.as_deref().unwrap_or_default());
     }
     if let Some(latency_target_ms) = parsed.latency_target_ms {
-        s.latency.latency_target_ms = latency_target_ms.map(i64::from);
-        s.latency.latency_requested_ms = latency_target_ms.map(i64::from);
+        // What was asked for; the target in effect is the engine's own
+        // word (its scalar), which a null here does not take away.
+        let target = latency_target_ms.map(i64::from);
+        if target.is_some() {
+            s.latency.latency_target_ms = target;
+        }
+        s.latency.latency_requested_ms = target;
     }
     // Every document says it: one without the field means the target holds.
     s.latency.latency_held_ms = parsed.latency_target_held_ms.map(|ms| ms.round() as i64);
@@ -1526,8 +1532,10 @@ mod audio_domain_tests {
         assert_eq!(audio.audio_output_file_format, None);
         assert_eq!(audio.audio_error, None);
         assert_eq!(audio.audio_sample_format, None);
-        assert_eq!(state.latency.latency_target_ms, None);
+        // What was asked for goes; the target in effect is the engine's own
+        // word (its scalar), which a null here does not take away.
         assert_eq!(state.latency.latency_requested_ms, None);
+        assert_eq!(state.latency.latency_target_ms, Some(40));
     }
 
     /// The output host the engine names reaches the model, and an empty
@@ -1586,6 +1594,59 @@ mod audio_domain_tests {
         ));
         assert_eq!(state.audio.audio_output_device.as_deref(), Some("hw:B"));
         assert_eq!(state.audio.audio_sample_rate, None);
+    }
+
+    /// The same for every other value of the audio state that can be
+    /// none: the latency target the next document carries, the file
+    /// output's backend, path and format, the device in effect, the host,
+    /// the sample format and the error.
+    #[test]
+    fn every_nullable_audio_field_is_cleared_by_null_and_kept_when_left_out() {
+        let mut state = AppState::default();
+        let full = r#"{"outputDeviceEffective": "hw:A", "outputHost": "ALSA",
+            "outputBackend": "file", "outputFile": "/a/out.wav",
+            "outputFileFormat": "wav", "sampleFormat": "f32", "error": "busy",
+            "latencyTargetMs": 870}"#;
+        let filled = |state: &AppState| {
+            (
+                state.audio.audio_output_device_effective.is_some(),
+                state.audio.audio_output_host.is_some(),
+                state.audio.audio_output_backend.is_some(),
+                state.audio.audio_output_file.is_some(),
+                state.audio.audio_output_file_format.is_some(),
+                state.audio.audio_sample_format.is_some(),
+                state.audio.audio_error.is_some(),
+                state.latency.latency_requested_ms.is_some(),
+            )
+        };
+        assert!(apply_audio_domain_state(&mut state, full));
+        assert_eq!(
+            filled(&state),
+            (true, true, true, true, true, true, true, true)
+        );
+        // Left out: kept.
+        assert!(apply_audio_domain_state(
+            &mut state,
+            r#"{"sampleRate": 48000}"#
+        ));
+        assert_eq!(
+            filled(&state),
+            (true, true, true, true, true, true, true, true)
+        );
+        // Said null: cleared, each of them.
+        assert!(apply_audio_domain_state(
+            &mut state,
+            r#"{"outputDeviceEffective": null, "outputHost": null,
+                "outputBackend": null, "outputFile": null,
+                "outputFileFormat": null, "sampleFormat": null,
+                "error": null, "latencyTargetMs": null}"#
+        ));
+        assert_eq!(
+            filled(&state),
+            (false, false, false, false, false, false, false, false)
+        );
+        // The target in effect is the engine's to say.
+        assert_eq!(state.latency.latency_target_ms, Some(870));
     }
 
     /// The latency the renderer holds in place of the target follows every

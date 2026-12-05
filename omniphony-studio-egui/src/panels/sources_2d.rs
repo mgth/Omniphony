@@ -414,7 +414,9 @@ impl StudioSpike {
                 });
             });
         if run {
-            engine::clear_placement_layout(&self.host, family);
+            // For the profile the question was asked about, and not behind
+            // a reconnection.
+            self.commit_draft(|host| engine::clear_placement_layout(host, family));
         }
         if run || cancel || modal.should_close() {
             self.placement_reset_confirm = None;

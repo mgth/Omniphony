@@ -761,10 +761,19 @@ impl StudioSpike {
 
     /// Tell the renderer to use this file, and mark it active.
     fn activate_sofa(&mut self, path: &Path) {
-        crate::host::commands::binaural::control_hrir_source(
-            &self.host,
-            format!("sofa:{}", path.display()),
-        );
+        // The choice of the profile shown, and not behind a reconnection.
+        let activated = self.commit_draft(|host| {
+            crate::host::commands::binaural::control_hrir_source(
+                host,
+                format!("sofa:{}", path.display()),
+            );
+        });
+        if !activated && let Some(browser) = &mut self.sofa_browser {
+            browser.status(
+                "Not activated: the renderer connection or profile is changing.",
+                true,
+            );
+        }
     }
 
     pub(crate) fn poll_sofa_job(&mut self) {
