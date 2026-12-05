@@ -331,7 +331,7 @@ mod reconnect_tests {
     #[test]
     fn slow_initial_resolution_cannot_replace_a_newer_manual_target() {
         let mut state = crate::host::commands::tests::state();
-        let (tx, commands) = std::sync::mpsc::channel();
+        let (tx, commands) = crate::osc::control_channel(state.stats.issue.clone());
         state.osc_tx = tx;
         let state = std::sync::Arc::new(state);
         let request = begin_connection(&state);
@@ -357,7 +357,7 @@ mod reconnect_tests {
     fn reconnect_stops_an_active_burst_before_switching_even_to_same_target() {
         for destination in ["127.0.0.1", "127.0.0.2"] {
             let mut state = crate::host::commands::tests::state();
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = crate::osc::control_channel(state.stats.issue.clone());
             state.osc_tx = tx;
             *state.stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
             crate::host::services::speaker_test::start(

@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn shutdown_sends_stop_before_joining_a_blocked_watchdog() {
         let mut state = crate::host::commands::tests::state();
-        let (tx, commands) = std::sync::mpsc::channel();
+        let (tx, commands) = crate::osc::control_channel(state.stats.issue.clone());
         state.osc_tx = tx;
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let mut runtime = ServiceRuntime {

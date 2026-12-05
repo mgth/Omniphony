@@ -22,6 +22,17 @@ use crate::osc::dispatch::Settle;
 
 pub fn tick(state: &SharedState, now: Instant) -> Tick {
     let mut live = state.inner.lock().unwrap();
+    // The second half of a two-step profile action, whose first the
+    // renderer has just announced done.
+    if let Some((op, issued)) = live.profile_settle.take_ready() {
+        drop(live);
+        crate::host::commands::profiles::follow_up(state, op, issued);
+        // Its own wait starts now: come back for its deadline.
+        return Tick {
+            changed: true,
+            next: Some(now),
+        };
+    }
     let (settle, next) = live.profile_settle.tick(now);
     if settle == Settle::Nothing {
         return Tick {

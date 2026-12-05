@@ -139,6 +139,18 @@ pub struct Live {
     /// none, the end of its snapshot (revision 0). `None` from a
     /// registration's end or a connection made anew until then.
     pub(crate) engine_revision: Option<u32>,
+    /// The pair of the last `/state/profiles`, when it carried one: what a
+    /// guarded bundle is validated for (`guard`).
+    pub(crate) guard_owner: Option<super::guard::Owner>,
+    /// What a command issued now is issued under: see [`Self::settle_issue`].
+    /// The listener publishes it to `OscStats::issue`.
+    pub(crate) issued: super::guard::Issued,
+    /// Which model this is, counting the ones made anew
+    /// (`reset_connection_model`): see [`super::guard::Issued`].
+    pub(crate) session: u32,
+    /// Whether what answers has said what it speaks in the registration in
+    /// course: nothing is sent before (`guard::route`).
+    pub(crate) said: bool,
     /// Latest reserved DNS intent and latest reconnect not yet drained by the
     /// transport. Kept separately: a newer DNS failure must not make an older
     /// queued reconnect look complete to a native file picker.
@@ -627,6 +639,10 @@ impl Live {
             layout_context_generation: 0,
             profile_settle: Default::default(),
             engine_revision: None,
+            guard_owner: None,
+            issued: Default::default(),
+            session: 0,
+            said: false,
             pending_connection_request: None,
             queued_connection_request: None,
             started: Instant::now(),
@@ -748,6 +764,29 @@ impl Live {
     pub(crate) fn engine_counts_state(&self) -> Option<bool> {
         self.engine_revision.map(|revision| revision >= 1)
     }
+
+    /// What a command issued now is issued under, from what the renderer
+    /// said of itself: called wherever the revision or the pair changes.
+    ///
+    /// - A revision below the guard's: plain.
+    /// - A pair known: guarded for it. A pair says revision 12 on its own,
+    ///   so it counts before the capabilities arrive.
+    /// - A revision that checks guards whose pair is not in yet: unknown,
+    ///   and what is issued meanwhile is held, never sent plain.
+    /// - Neither known: what it was. A registration that ended
+    ///   (`end_registration`) leaves the model and the fields showing that
+    ///   renderer's values, so what is issued meanwhile is issued for it; a
+    ///   model made anew starts unknown.
+    pub(crate) fn settle_issue(&mut self) {
+        use super::guard::{GUARD_REVISION, Issued};
+        let session = self.session;
+        self.issued = match (self.engine_revision, self.guard_owner) {
+            (Some(revision), _) if revision < GUARD_REVISION => Issued::Plain { session },
+            (_, Some(owner)) => Issued::Guarded(owner),
+            (Some(_), None) => Issued::Unknown { session },
+            (None, None) => self.issued,
+        };
+    }
 }
 
 impl ProfileOp {
@@ -808,6 +847,14 @@ pub(crate) struct ProfileSettle {
     until: Option<std::time::Instant>,
     /// The state was asked again: the next whole snapshot ends the wait.
     reconciling: bool,
+    /// The second half of a two-step action (a create then the switch to
+    /// it, a switch then a delete), and the operation it follows: sent once
+    /// that one is announced done. A renderer that checks guards takes one
+    /// profile operation per guard, and each moves the generation.
+    then: Option<(ProfileOp, ProfileOp)>,
+    /// A second half whose first is announced done, and what the
+    /// announcement makes it issued under: the services' clock sends it.
+    ready: Option<(ProfileOp, super::guard::Issued)>,
 }
 
 /// What the caller of a [`ProfileSettle`] method owes it.
@@ -829,6 +876,51 @@ impl ProfileSettle {
         // A state asked for before this was sent says nothing of it.
         self.reconciling = false;
         self.until = Some(now + Self::PATIENCE);
+    }
+
+    /// [`Self::asked`], for the first half of a two-step action: `then`
+    /// is sent when `op` is announced done, and not at all otherwise.
+    pub(crate) fn asked_then(&mut self, op: ProfileOp, then: ProfileOp, now: std::time::Instant) {
+        self.then = Some((op.clone(), then));
+        self.asked(op, now);
+    }
+
+    /// The second half now due, once: its first was announced done.
+    pub(crate) fn take_ready(&mut self) -> Option<(ProfileOp, super::guard::Issued)> {
+        let ready = self.ready.take();
+        if ready.is_some() && !self.waited() {
+            self.until = None;
+        }
+        ready
+    }
+
+    /// A guarded bundle of this client was refused as stale: an operation
+    /// outstanding may be the one, and nothing will announce it. A second
+    /// half whose first is not announced yet is given up, and the state is
+    /// asked again now. One whose first half was announced stays: the
+    /// refusal is then of an edit the first half itself made stale.
+    pub(crate) fn guard_refused(&mut self, now: std::time::Instant) {
+        if self.operations_waited() {
+            self.forget_second_half();
+            self.until = Some(now);
+        }
+    }
+
+    /// The registration ended: the values shown are awaited again, and a
+    /// second half is given up. What answers next may be another instance,
+    /// whose announcement would show the first half "done" by its names
+    /// alone.
+    pub(crate) fn registration_ended(&mut self, now: std::time::Instant) {
+        self.forget_second_half();
+        self.ready = None;
+        self.await_values(now);
+    }
+
+    /// The first half was refused, or can no longer be told done.
+    fn forget_second_half(&mut self) {
+        if self.then.take().is_some() {
+            log::warn!("[osc] a two-step profile action was left at its first step");
+        }
     }
 
     /// Nothing can settle the wait: the renderer has no state to ask again
@@ -853,15 +945,25 @@ impl ProfileSettle {
         active: Option<&str>,
         names: &[String],
         changed: bool,
+        issued: super::guard::Issued,
         now: std::time::Instant,
     ) {
         // One announcement can show several done (a create and the switch
         // to it).
-        while self.due.front().is_some_and(|op| op.done_in(active, names)) {
+        while let Some(done) = self.due.front().filter(|op| op.done_in(active, names)) {
+            if self.then.as_ref().is_some_and(|(first, _)| first == done) {
+                // Its second half is for the state this announcement
+                // shows, and goes with that state's guard.
+                self.ready = self.then.take().map(|(_, then)| (then, issued));
+            }
             self.answered(now);
         }
         if changed {
             self.await_values(now);
+        }
+        if self.ready.is_some() {
+            // Due now: the services' clock sends it.
+            self.until = Some(now);
         }
     }
 
@@ -902,6 +1004,13 @@ impl ProfileSettle {
             return Settle::Nothing;
         };
         if self.due.front().is_some_and(|op| refusal.is_of(op)) {
+            if self
+                .then
+                .as_ref()
+                .is_some_and(|(first, _)| Some(first) == self.due.front())
+            {
+                self.forget_second_half();
+            }
             self.answered(now);
             return Settle::Nothing;
         }
@@ -915,6 +1024,7 @@ impl ProfileSettle {
             return Settle::Refresh;
         }
         self.due.clear();
+        self.forget_second_half();
         self.reconciling = false;
         if !self.waited() {
             self.until = None;
@@ -950,6 +1060,7 @@ impl ProfileSettle {
             // Sent after the request, which the renderer took after every
             // operation before it: what it shows is what they came to.
             self.due.clear();
+            self.forget_second_half();
         }
         let arrived = std::mem::take(&mut self.values_due);
         if !self.waited() {
@@ -966,7 +1077,7 @@ impl ProfileSettle {
 
     /// Operations asked here are not answered yet.
     pub(crate) fn operations_waited(&self) -> bool {
-        !self.due.is_empty()
+        !self.due.is_empty() || self.then.is_some() || self.ready.is_some()
     }
 
     /// The fields do not show the values of the profile shown yet.
@@ -1288,6 +1399,8 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             // The registration says what the renderer speaks: an engine
             // that advertises no revision predates them (0).
             live.engine_revision = live.app.engine_contract_revision();
+            live.said = true;
+            live.settle_issue();
             snapshot_if(changed)
         }
         OscEvent::StateSession { value } => {
@@ -1361,6 +1474,18 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             snapshot_if(apply_monitoring_domain_state(&mut live.app, &value))
         }
         OscEvent::StateProfiles { value } => {
+            // The profiles name the instance they are of. One that is not
+            // the instance acknowledged before is another engine on the
+            // port, which the next acknowledgement would only say later:
+            // what is shown is not its picture, and nothing may be stamped
+            // with its pair over the picture of the one before.
+            let owner = super::guard::Owner::from_profiles_json(&value);
+            if let (Some(owner), Some(acknowledged)) = (owner, live.app.producer_epoch)
+                && owner.instance_epoch != acknowledged
+            {
+                super::reset_connection_model(live);
+                live.app.producer_epoch = Some(owner.instance_epoch);
+            }
             // Another profile announced is another context for what is being
             // typed or chosen, also when the one of before is announced
             // again before anything looked (A, B, A between two frames). The
@@ -1380,11 +1505,17 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             // even read, a missing name, with nothing); the values of
             // another profile follow it, in a snapshot.
             if applied {
+                // The owner of what is shown from here on: the pair this
+                // announcement carries, or none (an engine that checks no
+                // guard).
+                live.guard_owner = owner;
+                live.settle_issue();
                 let app = &live.app;
                 live.profile_settle.announced(
                     app.active_profile.as_deref(),
                     &app.profile_names,
                     changed,
+                    live.issued,
                     std::time::Instant::now(),
                 );
             }
@@ -1414,6 +1545,8 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             // refreshed snapshot says.
             if live.engine_revision.is_none() && !live.state_sync.seen_generation() {
                 live.engine_revision = Some(0);
+                live.said = true;
+                live.settle_issue();
             }
             // Whole only: the last datagram of a snapshot that lost an
             // earlier one says nothing of the values that one carried.
@@ -1449,6 +1582,27 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
                 *a == address && *c == code && now.duration_since(*at) < CONTROL_ERROR_REPEAT
             });
             live.last_control_error = Some((address.clone(), code.clone(), now));
+            if code == super::guard::ERROR_STALE_DESTINATION {
+                // A guarded bundle arrived after the renderer or its
+                // profile changed: none of it was applied. What the fields
+                // show since (the edit, applied here ahead of the answer)
+                // is not what the renderer has: ask for its state. For
+                // every refusal; only the line in the log is said once.
+                live.state_sync.ask();
+                live.profile_settle.guard_refused(now);
+                if !repeated {
+                    log::warn!("[osc] edit not applied: {message} ({code})");
+                    live.push_log(
+                        "warn",
+                        "control",
+                        format!(
+                            "Edit not applied: the renderer or its profile changed before it \
+                             arrived ({message})"
+                        ),
+                    );
+                }
+                return Change::Snapshot;
+            }
             if repeated {
                 return Change::None;
             }
@@ -2149,7 +2303,13 @@ mod profile_settle_tests {
         assert_eq!(settle.tick(start), (Settle::Nothing, None));
         settle.asked(ProfileOp::Create("C".into()), start);
         settle.asked(ProfileOp::Switch("C".into()), start);
-        settle.announced(Some("A"), &names(&["A", "C"]), false, start + secs(2));
+        settle.announced(
+            Some("A"),
+            &names(&["A", "C"]),
+            false,
+            Default::default(),
+            start + secs(2),
+        );
         assert_eq!(
             settle.tick(start + secs(4)),
             (Settle::Nothing, Some(start + secs(5)))
@@ -2178,7 +2338,13 @@ mod profile_settle_tests {
         // they do not come, and in only with a whole snapshot.
         let mut settle = ProfileSettle::default();
         settle.asked(ProfileOp::Switch("B".into()), start);
-        settle.announced(Some("B"), &names(&["A", "B"]), true, start);
+        settle.announced(
+            Some("B"),
+            &names(&["A", "B"]),
+            true,
+            Default::default(),
+            start,
+        );
         assert!(!settle.operations_waited());
         assert!(settle.values_awaited());
         assert_eq!(settle.tick(start + secs(3)), (Settle::Refresh, None));
@@ -2255,20 +2421,20 @@ mod profile_settle_tests {
             assert_eq!(settle.refused(message, true, now), owed, "{message}");
             // What is left: the create alone is ended by its announcement,
             // the switch in front of it is not.
-            settle.announced(Some("A"), &with_c, false, now);
+            settle.announced(Some("A"), &with_c, false, Default::default(), now);
             assert_eq!(settle.operations_waited(), left == 2, "{message}");
         }
         // Counted exactly: a refusal of the oldest leaves the one behind it.
         let mut settle = asked();
         settle.refused("profile switch 'B' refused: layout unavailable", true, now);
         assert!(settle.operations_waited());
-        settle.announced(Some("A"), &with_c, false, now);
+        settle.announced(Some("A"), &with_c, false, Default::default(), now);
         assert!(!settle.operations_waited());
         // Another client's refusal leaves both: the create's announcement
         // alone does not end the wait, the switch being the oldest.
         let mut settle = asked();
         settle.refused("profile switch 'D' refused: layout unavailable", true, now);
-        settle.announced(Some("A"), &with_c, false, now);
+        settle.announced(Some("A"), &with_c, false, Default::default(), now);
         assert!(settle.operations_waited());
         // A switch refused as a switch is not the refusal of a create of
         // that name.

@@ -13,6 +13,9 @@
 
 pub mod apply;
 pub mod dispatch;
+pub mod guard;
+#[cfg(test)]
+mod guarded_send_tests;
 mod link;
 #[allow(dead_code)]
 pub mod parser;
@@ -21,7 +24,6 @@ pub mod state_sync;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +31,8 @@ use rosc::{OscBundle, OscError, OscMessage, OscPacket, OscTime, OscType, decoder
 
 use crate::host::runtime::{StopToken, Worker};
 use dispatch::{Change, Live, apply_event};
+use guard::{Bundler, Route};
+pub use guard::{ControlRx, ControlTx, IssueCell, Issued, Owner, Queued, control_channel};
 use link::{Backoff, Link, Received};
 use parser::{CoordinateFormat, HeartbeatResponse, is_heartbeat_address, parse_osc_message};
 use playout::{Offer, Playout};
@@ -106,6 +110,10 @@ pub struct OscStats {
     /// connection request's, never under either. A frontend also holds it
     /// for the length of a frame ([`ApplyGate::hold_frame`]).
     pub apply_gate: ApplyGate,
+    /// What a command queued now is issued under (`guard`): the listener
+    /// writes it with the model, under the gate, so a frame that holds the
+    /// gate stamps its commands with the owner of the picture it drew.
+    pub issue: Arc<IssueCell>,
 }
 
 /// The gate between the listener applying what the renderer sent and
@@ -329,6 +337,7 @@ impl OscStats {
             send_window: SendWindow::default(),
             goodbye: Goodbye::default(),
             apply_gate: ApplyGate::default(),
+            issue: Arc::default(),
         })
     }
 
@@ -373,6 +382,12 @@ pub enum Control {
         address: String,
         args: Vec<OscType>,
     },
+    /// Several messages to the registered renderer that belong together
+    /// (one commit: [`ControlTx::grouped`]): one guarded bundle when the
+    /// renderer checks guards, the messages in order otherwise.
+    SendGroup {
+        messages: Vec<OscMessage>,
+    },
     /// [`Control::Send`] for a chunk of a large transfer whose `bytes` were
     /// reserved in [`OscStats::send_window`]: released once handled.
     SendCounted {
@@ -404,8 +419,6 @@ pub enum Control {
     /// listener's own asking (`StateSync::refresh_due`) waits for a packet.
     RefreshState,
 }
-
-pub type ControlTx = Sender<Control>;
 
 /// Resolve a `host:port` spec to the renderer's address.
 ///
@@ -460,7 +473,7 @@ pub fn spawn_listener(
     let port = socket.local_addr()?.port();
     socket.set_read_timeout(Some(READ_TIMEOUT))?;
     stats.listen_port.store(u64::from(port), Ordering::Relaxed);
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = control_channel(stats.issue.clone());
     let worker = Worker::spawn("osc-listener", move |stop| {
         listener_loop(
             socket,
@@ -488,7 +501,7 @@ fn listener_loop(
     register: Option<SocketAddr>,
     metering: bool,
     playout_sync: bool,
-    control: Receiver<Control>,
+    control: ControlRx,
     stop: StopToken,
 ) {
     let mut buf = vec![0u8; RECV_BUF];
@@ -510,6 +523,9 @@ fn listener_loop(
     // serves one, datagrams otherwise (see `link`).
     let mut link = Link::Datagram;
     let mut backoff = Backoff::default();
+    let mut bundler = Bundler::default();
+    // Commands issued before what answers said what it is (`Route::Held`).
+    let mut held: std::collections::VecDeque<(Instant, Queued)> = std::collections::VecDeque::new();
     let mut next_tcp_probe = Instant::now() + TCP_PROBE_INTERVAL;
 
     if let Some(addr) = register {
@@ -582,6 +598,7 @@ fn listener_loop(
                             // packets keep coming (meters, the heartbeat
                             // acks), so a lost reply is asked again soon.
                             outcome.refresh = model.state_sync.refresh_due(Instant::now());
+                            publish_issue(&stats, &model);
                         }
                         // A state update went missing, or a wait asked for
                         // the state (`StateSync::ask`): the snapshot again,
@@ -642,6 +659,7 @@ fn listener_loop(
                     handle_message(&m, &mut model, &stats, &mut outcome);
                 });
                 model.playout_delay = playout.delay(now);
+                publish_issue(&stats, &model);
             }
             if outcome.change != Change::None {
                 repaint_pending = true;
@@ -672,7 +690,36 @@ fn listener_loop(
         // Drain the control channel. `Reconnect` works without a target;
         // everything else needs one and is dropped otherwise (the host does
         // the same: no socket target, no send).
-        while let Ok(msg) = control.try_recv() {
+        // What was held, now that what answers may have said what it is;
+        // before anything queued since, which was issued after it.
+        for _ in 0..held.len() {
+            let Some((since, queued)) = held.pop_front() else {
+                break;
+            };
+            if since.elapsed() > HELD_FOR {
+                // Asked of a renderer that was not there: not done, later,
+                // to whichever comes.
+                give_up(queued, &stats);
+                continue;
+            }
+            if let Some(still) =
+                send_queued(&mut link, &socket, register, &mut bundler, &stats, queued)
+            {
+                held.push_back((since, still));
+            }
+        }
+        while let Ok(queued) = control.try_recv_queued() {
+            let msg = match queued.control {
+                Control::Send { .. } | Control::SendGroup { .. } | Control::SendCounted { .. } => {
+                    if let Some(kept) =
+                        send_queued(&mut link, &socket, register, &mut bundler, &stats, queued)
+                    {
+                        hold(&mut held, kept, &stats);
+                    }
+                    continue;
+                }
+                other => other,
+            };
             match msg {
                 Control::Reconnect { target, request } => {
                     register = Some(target);
@@ -687,6 +734,7 @@ fn listener_loop(
                         let _applying = stats.apply_gate.lock();
                         let mut model = live.lock().unwrap();
                         apply_connection_reset(&mut model, request);
+                        publish_issue(&stats, &model);
                     }
                     repaint_pending = true;
                     // Another renderer: its own stream, if it serves one.
@@ -707,21 +755,8 @@ fn listener_loop(
                     }
                 }
                 Control::SetPlayoutSync { enabled } => playout.set_enabled(enabled),
-                Control::Send { address, args } => {
-                    if let Some(addr) = register {
-                        send_args(&mut link, &socket, addr, &address, args);
-                    }
-                }
-                Control::SendCounted {
-                    address,
-                    args,
-                    bytes,
-                } => {
-                    if let Some(addr) = register {
-                        send_args(&mut link, &socket, addr, &address, args);
-                    }
-                    stats.send_window.release(bytes);
-                }
+                // Sent above.
+                Control::Send { .. } | Control::SendGroup { .. } | Control::SendCounted { .. } => {}
                 Control::SubscribeGainTable {
                     have_version,
                     speaker_index,
@@ -860,10 +895,11 @@ fn decode_datagram(datagram: &[u8]) -> Result<OscPacket, OscError> {
 /// actions are held until then (`ProfileSettle`).
 fn end_registration(live: &mut Live) {
     live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
-    live.profile_settle.await_values(Instant::now());
+    live.profile_settle.registration_ended(Instant::now());
     // What answers next says again what it speaks (another engine can take
     // the port), and counts its state from its own snapshot.
     live.engine_revision = None;
+    live.said = false;
     live.state_sync = Default::default();
 }
 
@@ -879,7 +915,7 @@ fn apply_connection_reset(model: &mut Live, request: u64) {
     }
 }
 
-fn reset_connection_model(model: &mut Live) {
+pub(super) fn reset_connection_model(model: &mut Live) {
     // Keep local choices and logs. Every measurement, test run and fetched
     // schema belongs to the old producer.
     model.app.reset_runtime_state();
@@ -915,6 +951,12 @@ fn reset_connection_model(model: &mut Live) {
     fresh.log = std::mem::take(&mut model.log);
     fresh.snapshot_epoch = model.snapshot_epoch.wrapping_add(1);
     fresh.layout_context_generation = model.layout_context_generation.wrapping_add(1);
+    // Another model: what was issued for the one of before, and could not
+    // be guarded, is not for what this one will show (`guard::route`).
+    fresh.session = model.session.wrapping_add(1);
+    fresh.issued = Issued::Unknown {
+        session: fresh.session,
+    };
     // What the fields show from here on is not this renderer's until its
     // snapshot is in.
     fresh.profile_settle.await_values(Instant::now());
@@ -1131,6 +1173,153 @@ fn send_args(link: &mut Link, socket: &UdpSocket, to: SocketAddr, addr: &str, ar
         }
         Err(e) => log::warn!("[osc] encode {addr} failed: {e:?}"),
     }
+}
+
+/// The largest OSC packet a datagram carries (a UDP payload over IPv4).
+const MAX_DATAGRAM: usize = 65_507;
+
+/// Commands kept while what answers has not said what it is. Past it the
+/// oldest is given up: a renderer that never says is not owed a backlog.
+const HELD_MAX: usize = 256;
+
+/// How long a command is kept for a renderer that has not said what it is:
+/// the time of a registration and its snapshot, not of a renderer being
+/// started. Past it the command is given up, as one sent to a closed port
+/// always was.
+const HELD_FOR: Duration = Duration::from_secs(5);
+
+/// What a command issued now is issued under, from the model: written
+/// where the model changed, under the gate. Only when it moved: this runs
+/// for every packet.
+fn publish_issue(stats: &OscStats, model: &Live) {
+    let now = (model.issued, model.session, model.said);
+    if stats.issue.now() != now {
+        stats.issue.publish(now.0, now.1, now.2);
+    }
+}
+
+/// Keep `queued` for later, giving up the oldest past [`HELD_MAX`].
+fn hold(
+    held: &mut std::collections::VecDeque<(Instant, Queued)>,
+    queued: Queued,
+    stats: &OscStats,
+) {
+    if held.len() >= HELD_MAX
+        && let Some((_, oldest)) = held.pop_front()
+    {
+        give_up(oldest, stats);
+    }
+    held.push_back((Instant::now(), queued));
+}
+
+/// A held command is not sent after all.
+fn give_up(queued: Queued, stats: &OscStats) {
+    log::warn!("[osc] a command was given up: the renderer has not said what it is");
+    if let Control::SendCounted { bytes, .. } = queued.control {
+        stats.send_window.release(bytes);
+    }
+}
+
+/// Send what a command queued (`Send`, `SendGroup`, `SendCounted`): the one
+/// place a command of the Studio becomes bytes for the renderer. Issued
+/// under an engine that checks guards, it leaves as guarded bundles
+/// carrying the owner of its issue, whatever is registered with now, and
+/// never as a plain message (`guard::route`). Returns it when it is to be
+/// kept for later: what answers has not said what it is.
+///
+/// Without a target it is dropped, as it always was.
+fn send_queued(
+    link: &mut Link,
+    socket: &UdpSocket,
+    to: Option<SocketAddr>,
+    bundler: &mut Bundler,
+    stats: &OscStats,
+    queued: Queued,
+) -> Option<Queued> {
+    let (now, session, said) = stats.issue.now();
+    let issued = match &queued.control {
+        Control::Send { address, .. } => guard::stamp_for(address, queued.issued, now),
+        _ => queued.issued,
+    };
+    let route = match to {
+        Some(_) => guard::route(issued, now, session, said),
+        None => Route::Dropped,
+    };
+    if route == Route::Held {
+        return Some(queued);
+    }
+    let mut counted = 0;
+    if let Some(to) = to {
+        match route {
+            Route::Guarded(owner) => {
+                let limit = if link.is_stream() {
+                    crate::osc_contract::stream::MAX_PACKET
+                } else {
+                    MAX_DATAGRAM
+                };
+                let emit = |bytes: &[u8]| {
+                    if let Err(e) = link.send(socket, to, bytes) {
+                        log::warn!("[osc] send of a guarded bundle to {to} failed: {e}");
+                    }
+                };
+                match queued.control {
+                    Control::Send { address, args } => {
+                        let message = OscMessage {
+                            addr: address,
+                            args,
+                        };
+                        bundler.send(owner, [message], limit, emit);
+                    }
+                    Control::SendCounted {
+                        address,
+                        args,
+                        bytes,
+                    } => {
+                        counted = bytes;
+                        let message = OscMessage {
+                            addr: address,
+                            args,
+                        };
+                        bundler.send(owner, [message], limit, emit);
+                    }
+                    Control::SendGroup { messages } => bundler.send(owner, messages, limit, emit),
+                    _ => {}
+                }
+            }
+            Route::Plain => match queued.control {
+                Control::Send { address, args } => send_args(link, socket, to, &address, args),
+                Control::SendCounted {
+                    address,
+                    args,
+                    bytes,
+                } => {
+                    counted = bytes;
+                    send_args(link, socket, to, &address, args);
+                }
+                Control::SendGroup { messages } => {
+                    for OscMessage { addr, args } in messages {
+                        send_args(link, socket, to, &addr, args);
+                    }
+                }
+                _ => {}
+            },
+            Route::Dropped | Route::Held => {
+                if let Control::SendCounted { bytes, .. } = &queued.control {
+                    counted = *bytes;
+                }
+                log::warn!(
+                    "[osc] a command was not sent: the renderer registered with now is not \
+                     the one it was issued for"
+                );
+            }
+        }
+    } else if let Control::SendCounted { bytes, .. } = &queued.control {
+        counted = *bytes;
+    }
+    if counted > 0 {
+        stats.send_window.release(counted);
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1401,10 +1590,14 @@ mod connection_tests {
             let live = Arc::new(Mutex::new(Live::new(
                 crate::model::app_state::AppState::new(Vec::new()),
             )));
+            let stats = OscStats::new();
+            // An older renderer, which has said so: its commands go plain,
+            // without waiting for it to say what it is.
+            stats.issue.set(Issued::Plain { session: 0 }, 0);
             let (port, tx, mut worker) = spawn_listener(
                 live.clone(),
                 Arc::new(|| {}),
-                OscStats::new(),
+                stats,
                 ListenerConfig {
                     listen_port: 0,
                     register: Some(renderer.local_addr().unwrap()),
@@ -1841,55 +2034,83 @@ mod send_size_tests {
         assert_eq!(send_buffer(&socket), before);
     }
 
+    /// The largest put leaves the socket plain, to an older renderer, and
+    /// in its guarded bundle, to one that checks guards: the guard's 64
+    /// bytes still fit the datagram.
     #[test]
     fn a_maximum_size_backend_file_put_leaves_the_listener_socket() {
-        let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
-        renderer
-            .set_read_timeout(Some(Duration::from_secs(2)))
+        let owner = Owner {
+            instance_epoch: 7,
+            profile_generation: 3,
+        };
+        for issued in [Issued::Plain { session: 0 }, Issued::Guarded(owner)] {
+            let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
+            renderer
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let live = Arc::new(Mutex::new(Live::new(
+                crate::model::app_state::AppState::new(Vec::new()),
+            )));
+            let stats = OscStats::new();
+            // The renderer has said what it is.
+            stats.issue.set(issued, 0);
+            let (_, tx, mut worker) = spawn_listener(
+                live,
+                Arc::new(|| {}),
+                stats,
+                ListenerConfig {
+                    listen_port: 0,
+                    register: Some(renderer.local_addr().unwrap()),
+                    metering: false,
+                    playout_sync: true,
+                },
+            )
             .unwrap();
-        let live = Arc::new(Mutex::new(Live::new(
-            crate::model::app_state::AppState::new(Vec::new()),
-        )));
-        let (_, tx, mut worker) = spawn_listener(
-            live,
-            Arc::new(|| {}),
-            OscStats::new(),
-            ListenerConfig {
-                listen_port: 0,
-                register: Some(renderer.local_addr().unwrap()),
-                metering: false,
-                playout_sync: true,
-            },
-        )
-        .unwrap();
-        let content = "x".repeat(LARGEST_BACKEND_FILE);
-        tx.send(Control::Send {
-            address: crate::osc_contract::CONTROL_BACKEND_FILE_PUT.into(),
-            args: vec![
-                OscType::String("script".into()),
-                OscType::String("file".into()),
-                OscType::String("big.lua".into()),
-                OscType::String(content.clone()),
-                OscType::String("request".into()),
-            ],
-        })
-        .unwrap();
-        // Shutting down sends what is still queued.
-        worker.shutdown();
+            let content = "x".repeat(LARGEST_BACKEND_FILE);
+            tx.send(Control::Send {
+                address: crate::osc_contract::CONTROL_BACKEND_FILE_PUT.into(),
+                args: vec![
+                    OscType::String("script".into()),
+                    OscType::String("file".into()),
+                    OscType::String("big.lua".into()),
+                    OscType::String(content.clone()),
+                    OscType::String("request".into()),
+                ],
+            })
+            .unwrap();
+            // Shutting down sends what is still queued.
+            worker.shutdown();
 
-        let mut buf = vec![0u8; RECV_BUF];
-        let mut sent = None;
-        // The registration messages come first.
-        while let Ok(len) = renderer.recv(&mut buf) {
-            if let Ok((_, OscPacket::Message(message))) = decoder::decode_udp(&buf[..len])
-                && message.addr == crate::osc_contract::CONTROL_BACKEND_FILE_PUT
-            {
-                sent = Some(message);
-                break;
+            let mut buf = vec![0u8; RECV_BUF];
+            let mut sent = None;
+            // The registration messages come first.
+            while let Ok(len) = renderer.recv(&mut buf) {
+                let message = match decoder::decode_udp(&buf[..len]) {
+                    Ok((_, OscPacket::Message(message))) => {
+                        assert!(
+                            matches!(issued, Issued::Plain { .. }) || {
+                                message.addr != crate::osc_contract::CONTROL_BACKEND_FILE_PUT
+                            }
+                        );
+                        message
+                    }
+                    Ok((_, OscPacket::Bundle(bundle))) => {
+                        assert_eq!(issued, Issued::Guarded(owner));
+                        match bundle.content.into_iter().nth(1) {
+                            Some(OscPacket::Message(message)) => message,
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                    Err(_) => continue,
+                };
+                if message.addr == crate::osc_contract::CONTROL_BACKEND_FILE_PUT {
+                    sent = Some(message);
+                    break;
+                }
             }
+            let sent = sent.expect("the put reaches the renderer");
+            assert_eq!(sent.args.get(3), Some(&OscType::String(content)));
         }
-        let sent = sent.expect("the put reaches the renderer");
-        assert_eq!(sent.args.get(3), Some(&OscType::String(content)));
     }
 
     #[test]
@@ -2117,6 +2338,8 @@ mod stream_link_tests {
             stats.registered.load(Ordering::Relaxed)
         });
 
+        // An older renderer, which has said so.
+        stats.issue.set(Issued::Plain { session: 0 }, 0);
         tx.send(Control::Send {
             address: "/test/over-the-stream".into(),
             args: vec![],

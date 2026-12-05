@@ -400,7 +400,7 @@ mod tests {
     }
 
     /// Everything sent so far, as address and string arguments.
-    fn sent(rx: &std::sync::mpsc::Receiver<crate::osc::Control>) -> Vec<(String, Vec<String>)> {
+    fn sent(rx: &crate::osc::ControlRx) -> Vec<(String, Vec<String>)> {
         rx.try_iter()
             .filter_map(|control| match control {
                 crate::osc::Control::Send { address, args } => Some((

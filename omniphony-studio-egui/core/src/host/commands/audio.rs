@@ -82,9 +82,13 @@ pub fn send_audio_document(state: &SharedState) {
                 .or(a.latency.latency_target_ms),
         })
     };
-    if control_audio_config(state, payload).is_some() {
-        control_audio_config_apply(state);
-    }
+    // The document and its apply: one group, refused whole when stale
+    // (`ControlTx::grouped`).
+    state.osc_tx.grouped(|| {
+        if control_audio_config(state, payload).is_some() {
+            control_audio_config_apply(state);
+        }
+    });
 }
 
 /// The output device; empty is the renderer's default.

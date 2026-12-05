@@ -117,7 +117,7 @@ mod tests {
     #[test]
     fn unrelated_snapshots_send_nothing_and_reconnection_sends_one_full_set() {
         let mut state = crate::host::commands::tests::state();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = crate::osc::control_channel(state.stats.issue.clone());
         state.osc_tx = tx;
         let mut service = MpvOverlay::default();
         set_overlay_prefs(&state, OverlayPrefs::default());
