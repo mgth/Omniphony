@@ -220,6 +220,27 @@ pub fn speaker_correction_filter_for(
     same
 }
 
+/// The same for a file chosen in a dialog opened while `row` was the
+/// state of the speaker's place ([`speaker_row`]): a speaker that left
+/// the place meanwhile is not given the file, even if another of the same
+/// name took it.
+pub fn speaker_correction_filter_chosen(
+    state: &SharedState,
+    index: usize,
+    name: &str,
+    row: u64,
+    path: String,
+) -> bool {
+    speaker_row(state) == row && speaker_correction_filter_for(state, index, name, Some(path))
+}
+
+/// What a choice made for the speaker shown in the editor is bound to: it
+/// changes each time the renderer's messages put another speaker at the
+/// place the editor follows (see [`name_field`]).
+pub fn speaker_row(state: &SharedState) -> u64 {
+    state.inner.lock().unwrap().speaker_row_epoch
+}
+
 /// Name speaker `id`'s room correction filter file, or remove it with
 /// `None`. The renderer loads it and reports how on `/state/speakers`; until
 /// then the speaker reads as pending.
@@ -277,6 +298,12 @@ pub fn rename_speaker_shown(state: &SharedState, index: usize, was: &str, name: 
                 Some((at, opened_on, names)) if at == index => (opened_on, names),
                 _ => (was.to_owned(), vec![was.to_owned()]),
             };
+            // Bounded: with more names asked than answered, the oldest is
+            // given up; a speaker still showing it is then another one to
+            // the field, which starts anew.
+            if names.len() >= RENAMES_FOLLOWED {
+                names.remove(0);
+            }
             names.push(name.clone());
             live.speaker_rename = Some((index, opened_on, names));
         }
@@ -298,8 +325,22 @@ pub fn name_field(state: &SharedState, index: usize, shown: &str) -> (String, bo
     let mut live = state.inner.lock().unwrap();
     let ended = std::mem::take(&mut live.speaker_rename_ended);
     let (identity, another) = name_field_identity(&mut live.speaker_rename, index, shown);
+    if another {
+        // The place followed is another one, or another speaker's: a
+        // choice in progress for the one of before is not for this one.
+        live.speaker_row_epoch += 1;
+    }
+    // The speaker shown is followed from the moment its field is drawn,
+    // not from its first rename: one that leaves the place before anything
+    // was submitted takes what was being typed with it.
+    if live.speaker_rename.is_none() {
+        live.speaker_rename = Some((index, shown.to_owned(), vec![shown.to_owned()]));
+    }
     (identity, another || ended)
 }
+
+/// How many names of a speaker are followed at once.
+const RENAMES_FOLLOWED: usize = 8;
 
 /// No rename is followed any more (the session or the profile changed).
 pub fn forget_rename(state: &SharedState) {
@@ -323,7 +364,10 @@ impl crate::osc::dispatch::Live {
                 names.drain(..at);
                 self.speaker_rename = Some((index, opened_on, names));
             }
-            None => self.speaker_rename_ended = true,
+            None => {
+                self.speaker_rename_ended = true;
+                self.speaker_row_epoch += 1;
+            }
         }
     }
 }

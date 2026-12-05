@@ -383,56 +383,61 @@ impl StudioSpike {
         let mut delete: Option<LocalSofa> = None;
         for file in &files {
             let is_active = active.as_deref() == Some(file.path.as_path());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    let name = if is_active {
-                        format!("🎧 {}  ✓ active", file.name)
-                    } else {
-                        format!("🎧 {}", file.name)
-                    };
-                    if ui
-                        .add(
-                            egui::Label::new(RichText::new(name).size(theme::FONT_SIZE).color(
-                                if is_active {
-                                    theme::ACCENT
-                                } else {
-                                    theme::TEXT
-                                },
-                            ))
-                            .selectable(false)
-                            .sense(Sense::click()),
-                        )
-                        .clicked()
-                        && !busy
-                    {
-                        activate = Some(file.path.clone());
-                    }
-                    license_line(ui, &file.meta);
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("🗑"))
-                        .on_hover_text("Delete this cached file")
-                        .clicked()
-                    {
-                        delete = Some(file.clone());
-                    }
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("⇪"))
-                        .on_hover_text(
-                            "Send to the renderer over OSC and activate there (for a renderer \
+            // Of the file, not of its place in the list: a press on one row,
+            // released after the list was read again, is no click on the
+            // file that took the place.
+            ui.push_id(&file.path, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        let name = if is_active {
+                            format!("🎧 {}  ✓ active", file.name)
+                        } else {
+                            format!("🎧 {}", file.name)
+                        };
+                        if ui
+                            .add(
+                                egui::Label::new(RichText::new(name).size(theme::FONT_SIZE).color(
+                                    if is_active {
+                                        theme::ACCENT
+                                    } else {
+                                        theme::TEXT
+                                    },
+                                ))
+                                .selectable(false)
+                                .sense(Sense::click()),
+                            )
+                            .clicked()
+                            && !busy
+                        {
+                            activate = Some(file.path.clone());
+                        }
+                        license_line(ui, &file.meta);
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("🗑"))
+                            .on_hover_text("Delete this cached file")
+                            .clicked()
+                        {
+                            delete = Some(file.clone());
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("⇪"))
+                            .on_hover_text(
+                                "Send to the renderer over OSC and activate there (for a renderer \
                              on another machine)",
-                        )
-                        .clicked()
-                    {
-                        upload = Some(file.clone());
-                    }
-                    ui.label(
-                        RichText::new(&file.size)
-                            .size(theme::FONT_SIZE_SMALL)
-                            .color(theme::TEXT_MUTED),
-                    );
-                });
+                            )
+                            .clicked()
+                        {
+                            upload = Some(file.clone());
+                        }
+                        ui.label(
+                            RichText::new(&file.size)
+                                .size(theme::FONT_SIZE_SMALL)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+                })
             });
         }
         if let Some(path) = activate {
@@ -484,44 +489,47 @@ impl StudioSpike {
         }
         for entry in &entries {
             let is_active = !entry.dir && format!("{path}{}", entry.href) == active_remote;
-            ui.horizontal(|ui| {
-                let label = if entry.dir {
-                    format!("📁 {}/", entry.name)
-                } else if is_active {
-                    format!("🎧 {}  ✓ active", entry.name)
-                } else {
-                    format!("🎧 {}", entry.name)
-                };
-                if ui
-                    .add(
-                        egui::Label::new(RichText::new(label).size(theme::FONT_SIZE).color(
-                            if is_active {
-                                theme::ACCENT
-                            } else {
-                                theme::TEXT
-                            },
-                        ))
-                        .selectable(false)
-                        .sense(Sense::click()),
-                    )
-                    .clicked()
-                    && !busy
-                {
-                    if entry.dir {
-                        go = Some(format!("{path}{}", entry.href));
+            // Of the entry, not of its place (see the cached files).
+            ui.push_id((path.as_str(), entry.href.as_str()), |ui| {
+                ui.horizontal(|ui| {
+                    let label = if entry.dir {
+                        format!("📁 {}/", entry.name)
+                    } else if is_active {
+                        format!("🎧 {}  ✓ active", entry.name)
                     } else {
-                        download = Some(entry.clone());
+                        format!("🎧 {}", entry.name)
+                    };
+                    if ui
+                        .add(
+                            egui::Label::new(RichText::new(label).size(theme::FONT_SIZE).color(
+                                if is_active {
+                                    theme::ACCENT
+                                } else {
+                                    theme::TEXT
+                                },
+                            ))
+                            .selectable(false)
+                            .sense(Sense::click()),
+                        )
+                        .clicked()
+                        && !busy
+                    {
+                        if entry.dir {
+                            go = Some(format!("{path}{}", entry.href));
+                        } else {
+                            download = Some(entry.clone());
+                        }
                     }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !entry.dir {
-                        ui.label(
-                            RichText::new(&entry.size)
-                                .size(theme::FONT_SIZE_SMALL)
-                                .color(theme::TEXT_MUTED),
-                        );
-                    }
-                });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !entry.dir {
+                            ui.label(
+                                RichText::new(&entry.size)
+                                    .size(theme::FONT_SIZE_SMALL)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                    });
+                })
             });
         }
         if let Some(path) = go {

@@ -512,6 +512,7 @@ impl StudioSpike {
                 crate::ui::file_dialogs::Purpose::CorrectionFilter {
                     speaker: index,
                     name: speaker.id.clone(),
+                    row: speakers::speaker_row(&self.host),
                 },
                 &["wav".to_owned()],
             ),
