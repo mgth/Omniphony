@@ -84,6 +84,9 @@ pub struct SofaBrowser {
     pub busy: bool,
     pub job: Option<Receiver<Job>>,
     pub download: Option<Arc<Download>>,
+    /// The session and profile the download was asked under: the file is
+    /// made the active HRTF for those, or only kept in the cache.
+    pub download_owner: Option<crate::host::commands::layout_io::DraftContext>,
     /// Going online is agreed to once, and the agreement lasts the session.
     pub online_consent: bool,
     /// Remote path of the active file, so the entry stays marked while
@@ -380,56 +383,61 @@ impl StudioSpike {
         let mut delete: Option<LocalSofa> = None;
         for file in &files {
             let is_active = active.as_deref() == Some(file.path.as_path());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    let name = if is_active {
-                        format!("🎧 {}  ✓ active", file.name)
-                    } else {
-                        format!("🎧 {}", file.name)
-                    };
-                    if ui
-                        .add(
-                            egui::Label::new(RichText::new(name).size(theme::FONT_SIZE).color(
-                                if is_active {
-                                    theme::ACCENT
-                                } else {
-                                    theme::TEXT
-                                },
-                            ))
-                            .selectable(false)
-                            .sense(Sense::click()),
-                        )
-                        .clicked()
-                        && !busy
-                    {
-                        activate = Some(file.path.clone());
-                    }
-                    license_line(ui, &file.meta);
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("🗑"))
-                        .on_hover_text("Delete this cached file")
-                        .clicked()
-                    {
-                        delete = Some(file.clone());
-                    }
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("⇪"))
-                        .on_hover_text(
-                            "Send to the renderer over OSC and activate there (for a renderer \
+            // Of the file, not of its place in the list: a press on one row,
+            // released after the list was read again, is no click on the
+            // file that took the place.
+            ui.push_id(&file.path, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        let name = if is_active {
+                            format!("🎧 {}  ✓ active", file.name)
+                        } else {
+                            format!("🎧 {}", file.name)
+                        };
+                        if ui
+                            .add(
+                                egui::Label::new(RichText::new(name).size(theme::FONT_SIZE).color(
+                                    if is_active {
+                                        theme::ACCENT
+                                    } else {
+                                        theme::TEXT
+                                    },
+                                ))
+                                .selectable(false)
+                                .sense(Sense::click()),
+                            )
+                            .clicked()
+                            && !busy
+                        {
+                            activate = Some(file.path.clone());
+                        }
+                        license_line(ui, &file.meta);
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("🗑"))
+                            .on_hover_text("Delete this cached file")
+                            .clicked()
+                        {
+                            delete = Some(file.clone());
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("⇪"))
+                            .on_hover_text(
+                                "Send to the renderer over OSC and activate there (for a renderer \
                              on another machine)",
-                        )
-                        .clicked()
-                    {
-                        upload = Some(file.clone());
-                    }
-                    ui.label(
-                        RichText::new(&file.size)
-                            .size(theme::FONT_SIZE_SMALL)
-                            .color(theme::TEXT_MUTED),
-                    );
-                });
+                            )
+                            .clicked()
+                        {
+                            upload = Some(file.clone());
+                        }
+                        ui.label(
+                            RichText::new(&file.size)
+                                .size(theme::FONT_SIZE_SMALL)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+                })
             });
         }
         if let Some(path) = activate {
@@ -481,44 +489,47 @@ impl StudioSpike {
         }
         for entry in &entries {
             let is_active = !entry.dir && format!("{path}{}", entry.href) == active_remote;
-            ui.horizontal(|ui| {
-                let label = if entry.dir {
-                    format!("📁 {}/", entry.name)
-                } else if is_active {
-                    format!("🎧 {}  ✓ active", entry.name)
-                } else {
-                    format!("🎧 {}", entry.name)
-                };
-                if ui
-                    .add(
-                        egui::Label::new(RichText::new(label).size(theme::FONT_SIZE).color(
-                            if is_active {
-                                theme::ACCENT
-                            } else {
-                                theme::TEXT
-                            },
-                        ))
-                        .selectable(false)
-                        .sense(Sense::click()),
-                    )
-                    .clicked()
-                    && !busy
-                {
-                    if entry.dir {
-                        go = Some(format!("{path}{}", entry.href));
+            // Of the entry, not of its place (see the cached files).
+            ui.push_id((path.as_str(), entry.href.as_str()), |ui| {
+                ui.horizontal(|ui| {
+                    let label = if entry.dir {
+                        format!("📁 {}/", entry.name)
+                    } else if is_active {
+                        format!("🎧 {}  ✓ active", entry.name)
                     } else {
-                        download = Some(entry.clone());
+                        format!("🎧 {}", entry.name)
+                    };
+                    if ui
+                        .add(
+                            egui::Label::new(RichText::new(label).size(theme::FONT_SIZE).color(
+                                if is_active {
+                                    theme::ACCENT
+                                } else {
+                                    theme::TEXT
+                                },
+                            ))
+                            .selectable(false)
+                            .sense(Sense::click()),
+                        )
+                        .clicked()
+                        && !busy
+                    {
+                        if entry.dir {
+                            go = Some(format!("{path}{}", entry.href));
+                        } else {
+                            download = Some(entry.clone());
+                        }
                     }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !entry.dir {
-                        ui.label(
-                            RichText::new(&entry.size)
-                                .size(theme::FONT_SIZE_SMALL)
-                                .color(theme::TEXT_MUTED),
-                        );
-                    }
-                });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !entry.dir {
+                            ui.label(
+                                RichText::new(&entry.size)
+                                    .size(theme::FONT_SIZE_SMALL)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                    });
+                })
             });
         }
         if let Some(path) = go {
@@ -674,6 +685,7 @@ impl StudioSpike {
         if let Some(browser) = &mut self.sofa_browser {
             browser.status(format!("Downloading {name} ({})…", entry.size), false);
             browser.download = Some(download.clone());
+            browser.download_owner = self.draft_scope.context().cloned();
         }
         let job_name = name.clone();
         let job_remote = remote.clone();
@@ -703,12 +715,16 @@ impl StudioSpike {
         let path = file.path.clone();
         let name = file.name.clone();
         let host = self.host.clone();
+        // The upload activates the file: it is this frame's profile's.
+        let Some(owner) = self.draft_scope.context().cloned() else {
+            return;
+        };
         if let Some(browser) = &mut self.sofa_browser {
             browser.status(format!("Uploading {name} to the renderer…"), false);
         }
         self.start_sofa_job(move || Job::Uploaded {
             name,
-            result: sofa::upload_to_renderer(&host, &dir, &path),
+            result: sofa::upload_to_renderer(&host, &owner, &dir, &path),
         });
     }
 
@@ -753,10 +769,19 @@ impl StudioSpike {
 
     /// Tell the renderer to use this file, and mark it active.
     fn activate_sofa(&mut self, path: &Path) {
-        crate::host::commands::binaural::control_hrir_source(
-            &self.host,
-            format!("sofa:{}", path.display()),
-        );
+        // The choice of the profile shown, and not behind a reconnection.
+        let activated = self.commit_draft(|host| {
+            crate::host::commands::binaural::control_hrir_source(
+                host,
+                format!("sofa:{}", path.display()),
+            );
+        });
+        if !activated && let Some(browser) = &mut self.sofa_browser {
+            browser.status(
+                "Not activated: the renderer connection or profile is changing.",
+                true,
+            );
+        }
     }
 
     pub(crate) fn poll_sofa_job(&mut self) {
@@ -813,16 +838,35 @@ impl StudioSpike {
                 remote,
                 result,
             } => {
-                if let Some(browser) = &mut self.sofa_browser {
+                let owner = self.sofa_browser.as_mut().and_then(|browser| {
                     browser.download = None;
-                }
+                    browser.download_owner.take()
+                });
                 match result {
                     Ok((path, meta)) => {
-                        self.activate_sofa(&path);
+                        // Made active for the session and profile it was
+                        // downloaded under; under another, the file stays
+                        // in the cache, to be chosen there.
+                        let source = format!("sofa:{}", path.display());
+                        let activated = owner.is_some_and(|owner| {
+                            self.commit_for_profile(&owner, |host| {
+                                crate::host::commands::binaural::control_hrir_source(host, source);
+                            })
+                        });
                         let (label, warn) = license_label(&meta.license);
                         if let Some(browser) = &mut self.sofa_browser {
-                            browser.active_remote = remote;
-                            browser.status(format!("✓ Active: {name} — ⚖ {label}"), warn);
+                            if activated {
+                                browser.active_remote = remote;
+                                browser.status(format!("✓ Active: {name} — ⚖ {label}"), warn);
+                            } else {
+                                browser.status(
+                                    format!(
+                                        "✓ Downloaded {name} — ⚖ {label}. Not activated: the \
+                                         profile changed meanwhile."
+                                    ),
+                                    warn,
+                                );
+                            }
                         }
                     }
                     Err(error) => {

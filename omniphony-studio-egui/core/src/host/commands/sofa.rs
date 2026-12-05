@@ -272,7 +272,21 @@ pub fn import_local(dir: &Path, src: &Path) -> Result<PathBuf, String> {
 /// Takes the state rather than the channel: handing a `ControlTx` out to a
 /// caller is handing out the ability to send anything, which is the one thing
 /// the UI is not allowed to have.
-pub fn upload_to_renderer(state: &SharedState, dir: &Path, path: &Path) -> Result<u32, String> {
+///
+/// The upload ends by activating the file, so it is the choice of a
+/// profile: `owner` is the session and profile it was asked under. Nothing
+/// is begun and nothing is activated once they are no longer current: the
+/// beginning (the file read may have taken a while) and the end that
+/// activates are committed for the owner, and the chunks stop at the first
+/// one that finds it ended. A transfer left without its end activates
+/// nothing; the next one begins anew.
+pub fn upload_to_renderer(
+    state: &SharedState,
+    owner: &super::layout_io::DraftContext,
+    dir: &Path,
+    path: &Path,
+) -> Result<u32, String> {
+    const ENDED: &str = "not uploaded: the renderer connection or profile changed meanwhile";
     let tx = &state.osc_tx;
     if path.parent() != Some(dir) {
         return Err("upload source must be a cached file".into());
@@ -286,13 +300,35 @@ pub fn upload_to_renderer(state: &SharedState, dir: &Path, path: &Path) -> Resul
     if total == 0 || total > (1 << 30) {
         return Err(format!("bad file size: {total}"));
     }
-    send_control(
-        tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN.to_string(),
-            args: vec![OscType::String(name), OscType::Int(total as i32)],
-        },
-    );
+    owner
+        .commit(state, || {
+            send_control(
+                tx,
+                OscControlMsg::SendArgs {
+                    address: osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN.to_string(),
+                    args: vec![OscType::String(name), OscType::Int(total as i32)],
+                },
+            )
+        })
+        .ok_or(ENDED)?;
+    // A transfer begun and not finished is given up, so the renderer does
+    // not keep what it received: an `end` whose count cannot match makes
+    // it drop the transfer without activating the file. Told to the
+    // renderer the transfer was begun on only, if it is still the one
+    // connected to (its profile may have changed: the transfer is its
+    // all the same).
+    let give_up = || {
+        if owner.same_renderer(state) {
+            send_control(
+                tx,
+                OscControlMsg::SendArgs {
+                    address: osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END.to_string(),
+                    args: vec![OscType::Int(-1)],
+                },
+            );
+        }
+    };
+    let mut ended = false;
     let window = &state.stats.send_window;
     let seq = send_upload_chunks(
         &data,
@@ -308,6 +344,11 @@ pub fn upload_to_renderer(state: &SharedState, dir: &Path, path: &Path) -> Resul
             if !window.reserve(chunk.len(), UPLOAD_PATIENCE) {
                 return false;
             }
+            if !owner.is_current(state) {
+                window.release(chunk.len());
+                ended = true;
+                return false;
+            }
             send_control(
                 tx,
                 OscControlMsg::SendArgsCounted {
@@ -320,14 +361,27 @@ pub fn upload_to_renderer(state: &SharedState, dir: &Path, path: &Path) -> Resul
         },
         std::thread::sleep,
     )
-    .ok_or_else(|| "upload stalled: the renderer link stopped taking data".to_string())?;
-    send_control(
-        tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END.to_string(),
-            args: vec![OscType::Int(seq)],
-        },
-    );
+    .ok_or_else(|| {
+        give_up();
+        if ended {
+            ENDED.to_string()
+        } else {
+            "upload stalled: the renderer link stopped taking data".to_string()
+        }
+    })?;
+    let finished = owner.commit(state, || {
+        send_control(
+            tx,
+            OscControlMsg::SendArgs {
+                address: osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END.to_string(),
+                args: vec![OscType::Int(seq)],
+            },
+        )
+    });
+    if finished.is_none() {
+        give_up();
+        return Err(ENDED.to_string());
+    }
     Ok(seq as u32)
 }
 
@@ -500,7 +554,8 @@ mod tests {
         let uploader = {
             let state = state.clone();
             let dir = dir.path().to_path_buf();
-            std::thread::spawn(move || upload_to_renderer(&state, &dir, &file))
+            let owner = super::super::layout_io::DraftContext::of(&state);
+            std::thread::spawn(move || upload_to_renderer(&state, &owner, &dir, &file))
         };
 
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -535,6 +590,70 @@ mod tests {
         }
         assert_eq!(chunks, expected, "every chunk reached the listener");
         assert_eq!(uploader.join().unwrap(), Ok(chunks as u32));
+    }
+
+    /// An upload activates its file when it ends: one asked under a
+    /// profile sends nothing once the renderer shows another, whether the
+    /// change came before the transfer began (while the file was read) or
+    /// in the middle of it, where the end that activates is not sent.
+    #[test]
+    fn an_upload_is_for_the_profile_it_was_asked_under() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("small.sofa");
+        std::fs::write(&file, vec![7u8; 3 * UPLOAD_DATAGRAM_CHUNK]).unwrap();
+        let (state, rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        let addresses = |rx: &std::sync::mpsc::Receiver<crate::osc::Control>| {
+            rx.try_iter()
+                .filter_map(|control| match control {
+                    crate::osc::Control::Send { address, .. }
+                    | crate::osc::Control::SendCounted { address, .. } => Some(address),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        state.inner.lock().unwrap().app.active_profile = Some("A".into());
+        let owner = super::super::layout_io::DraftContext::of(&state);
+
+        state.inner.lock().unwrap().app.active_profile = Some("B".into());
+        assert!(upload_to_renderer(&state, &owner, dir.path(), &file).is_err());
+        assert!(addresses(&rx).is_empty(), "nothing begun under B");
+
+        // Back under A, and B announced while the first chunk waits for
+        // room in the listener's window.
+        state.inner.lock().unwrap().app.active_profile = Some("A".into());
+        let window = &state.stats.send_window;
+        assert!(window.reserve(crate::osc::SEND_WINDOW_BYTES, UPLOAD_PATIENCE));
+        let uploaded = std::thread::scope(|scope| {
+            let uploader = scope.spawn(|| upload_to_renderer(&state, &owner, dir.path(), &file));
+            let first = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the transfer begins");
+            assert!(matches!(first, crate::osc::Control::Send { .. }));
+            state.inner.lock().unwrap().app.active_profile = Some("B".into());
+            window.release(crate::osc::SEND_WINDOW_BYTES);
+            uploader.join().unwrap()
+        });
+        assert!(uploaded.is_err());
+        // No chunk under B, and the transfer begun is given up: an `end`
+        // that cannot match, to the same renderer, frees what it holds.
+        let given_up: Vec<_> = rx
+            .try_iter()
+            .filter_map(|control| match control {
+                crate::osc::Control::Send { address, args } => Some((address, args)),
+                crate::osc::Control::SendCounted { address, .. } => Some((address, vec![])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            given_up,
+            vec![(
+                osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END.to_string(),
+                vec![OscType::Int(-1)]
+            )]
+        );
+        // What the refused chunk had reserved was given back.
+        assert!(window.reserve(crate::osc::SEND_WINDOW_BYTES, UPLOAD_PATIENCE));
     }
 
     /// Datagram-sized chunks with a pause every 16 over UDP; large chunks over

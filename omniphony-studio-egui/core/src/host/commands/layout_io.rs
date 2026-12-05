@@ -51,6 +51,166 @@ pub fn import_layout_from_path(
     }))
 }
 
+/// The renderer session and profile that text being typed belongs to: a draft
+/// typed under one is never committed to another. A connection asked for, a
+/// session that changed (a reconnection included), a profile operation asked
+/// here and another profile announced each end it; echoes and snapshots do
+/// not. Unlike a [`SessionToken`], one taken while a connection
+/// is pending is usable: text can be typed then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftContext {
+    request: u64,
+    epoch: u64,
+    context_generation: u64,
+    profile: Option<String>,
+}
+impl DraftContext {
+    pub fn of(state: &SharedState) -> Self {
+        Self::read(state, |context, _| context)
+    }
+
+    /// A context of no session, the `n`th: equal to itself only and current
+    /// nowhere. For a frontend's tests, which have no host to take one of.
+    #[doc(hidden)]
+    pub fn detached(n: u64) -> Self {
+        Self {
+            request: u64::MAX - n,
+            epoch: u64::MAX,
+            context_generation: u64::MAX,
+            profile: None,
+        }
+    }
+
+    /// The context, and whatever `read` takes from the model in the same
+    /// look at it: a picture drawn from the one is owned by the other.
+    pub(crate) fn read<R>(
+        state: &SharedState,
+        read: impl FnOnce(Self, &crate::osc::dispatch::Live) -> R,
+    ) -> R {
+        let request = *state.connection_request.lock().unwrap();
+        let live = state.inner.lock().unwrap();
+        let context = Self {
+            request,
+            epoch: state
+                .stats
+                .connection_epoch
+                .load(std::sync::atomic::Ordering::Relaxed),
+            context_generation: live.layout_context_generation,
+            profile: live.app.active_profile.clone(),
+        };
+        read(context, &live)
+    }
+
+    /// Commit what was typed under it: `work` (the model writes and the
+    /// commands of the commit) runs only if the session and profile are
+    /// still the ones it was typed for, and no connection is being made.
+    /// Nothing can change them from the validation to the last command
+    /// `work` queues: the connection lock keeps a DNS worker from queuing a
+    /// reconnect, the listener's gate keeps a renderer message (another
+    /// profile, another session) from being applied. `work` must not ask for
+    /// anything that takes the connection lock itself, which is not
+    /// reentrant: a connection, a profile operation (`profiles::apply_for`
+    /// is the way for those), or taking or checking a context or a
+    /// [`SessionToken`].
+    ///
+    /// A refusal is said in the log.
+    ///
+    /// What it cannot see is a change another client asked for that the
+    /// renderer has made and not yet announced: the renderer is the one to
+    /// refuse a command then.
+    ///
+    /// It does not wait for anything: a profile operation asked here and not
+    /// answered yet, or the values of a profile announced before its
+    /// snapshot, are the transport's to settle (#922), as is a command
+    /// already queued when the renderer changes profile.
+    pub fn commit<R>(&self, state: &SharedState, work: impl FnOnce() -> R) -> Option<R> {
+        let _applying = state.stats.apply_gate.lock();
+        let request = state.connection_request.lock().unwrap();
+        {
+            let mut live = state.inner.lock().unwrap();
+            if live.pending_connection_request.is_some()
+                || live.queued_connection_request.is_some()
+                || *request != self.request
+                || state
+                    .stats
+                    .connection_epoch
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    != self.epoch
+                || live.layout_context_generation != self.context_generation
+                || live.app.active_profile != self.profile
+            {
+                // The field already went back to the renderer's value: say
+                // why what was typed is not there.
+                // Once a second at most: a slider dragged meanwhile is
+                // refused every frame.
+                let now = std::time::Instant::now();
+                if live
+                    .edit_refusal_logged
+                    .is_none_or(|at| now.duration_since(at) >= std::time::Duration::from_secs(1))
+                {
+                    live.edit_refusal_logged = Some(now);
+                    live.push_log(
+                        "warn",
+                        "studio",
+                        "Edit not applied: the renderer connection or profile was changing",
+                    );
+                }
+                return None;
+            }
+        }
+        Some(work())
+    }
+
+    /// Whether drafts typed under it still belong to the session and profile
+    /// shown (no allocation: asked every frame).
+    pub fn is_current(&self, state: &SharedState) -> bool {
+        let request = state.connection_request.lock().unwrap();
+        let live = state.inner.lock().unwrap();
+        *request == self.request
+            && state
+                .stats
+                .connection_epoch
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == self.epoch
+            && live.layout_context_generation == self.context_generation
+            && live.app.active_profile == self.profile
+    }
+
+    /// Whether the renderer it was taken on is still the one connected
+    /// to, whatever its profile became, and no other is being connected
+    /// to: what is sent now reaches the renderer it was taken on.
+    pub fn same_renderer(&self, state: &SharedState) -> bool {
+        let request = state.connection_request.lock().unwrap();
+        let live = state.inner.lock().unwrap();
+        live.pending_connection_request.is_none()
+            && live.queued_connection_request.is_none()
+            && *request == self.request
+            && state
+                .stats
+                .connection_epoch
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == self.epoch
+    }
+
+    /// Whether a field's text could be committed now: no connection being
+    /// made. A field that cannot be committed is not to be typed into (no
+    /// allocation and no clock: asked every frame).
+    pub fn fields_settled(state: &SharedState) -> bool {
+        let live = state.inner.lock().unwrap();
+        live.pending_connection_request.is_none() && live.queued_connection_request.is_none()
+    }
+}
+
+/// Run `work` for something bound to the session and profile `owner` was
+/// taken under and not to a field's value (a document of the renderer's
+/// being saved): refused when either changed and while a connection is being
+/// made. The rules
+/// of [`DraftContext::commit`] about what `work` may do apply. Returns
+/// whether it ran.
+pub fn commit_for_profile(state: &SharedState, owner: &DraftContext, work: impl FnOnce()) -> bool {
+    owner.commit(state, work).is_some()
+}
+
 /// Identity captured when the user starts choosing a layout. A late file read
 /// must not replace a different renderer session or profile.
 #[derive(Debug)]
@@ -78,6 +238,22 @@ impl SessionToken {
         }
     }
 
+    /// A token for a choice started from a picture drawn under `owner` (a
+    /// row's button): the session and profile are the ones that picture was
+    /// of, not the ones current when the choice starts, which can already
+    /// be another's.
+    pub fn of_owner(state: &SharedState, owner: &DraftContext) -> Self {
+        Self {
+            // Not one whose owner already ended: the choice would be
+            // refused once made, and is not to be started.
+            eligible: owner.is_current(state) && DraftContext::fields_settled(state),
+            request: owner.request,
+            epoch: owner.epoch,
+            context_generation: owner.context_generation,
+            profile: owner.profile.clone(),
+        }
+    }
+
     /// Whether a delayed UI choice still belongs to this renderer/profile.
     /// Commands revalidate on the application thread before queuing their work.
     pub fn is_current(&self, state: &SharedState) -> bool {
@@ -99,7 +275,12 @@ impl SessionToken {
     /// Keep validation and queuing a session-bound action in one connection
     /// critical section. In particular a DNS worker cannot enqueue Reconnect
     /// between a successful validation and the caller's control message.
+    ///
+    /// The listener's gate is held as well, as for a draft commit: a
+    /// renderer message announcing another profile or session is not
+    /// applied between the validation and the caller's last command.
     pub fn with_current<R>(&self, state: &SharedState, work: impl FnOnce() -> R) -> Option<R> {
+        let _applying = state.stats.apply_gate.lock();
         let request = state.connection_request.lock().unwrap();
         {
             let live = state.inner.lock().unwrap();
@@ -137,6 +318,7 @@ impl SessionToken {
     /// Runs on the application thread after the worker returns. Filesystem
     /// access is already finished; only validation/model/ordered commands remain.
     pub fn apply(self, state: &SharedState, mut layout: Layout) -> Result<(), String> {
+        let _applying = state.stats.apply_gate.lock();
         let request = state.connection_request.lock().unwrap();
         let mut live = state.inner.lock().unwrap();
         if !self.eligible
@@ -413,6 +595,137 @@ mod tests {
         }
     }
 
+    fn shown_speakers(state: &SharedState, speakers: Vec<Speaker>) {
+        let mut live = state.inner.lock().unwrap();
+        live.app.layouts = vec![Layout {
+            key: "shown".into(),
+            name: "Shown".into(),
+            speakers,
+            radius_m: 1.0,
+        }];
+        live.app.selected_layout_key = Some("shown".into());
+    }
+
+    /// A rename is followed message by message: its answer, then a layout
+    /// replaced with its own speaker of the first name at the same place,
+    /// both applied between two frames, end it. The field drawn next is
+    /// another speaker's, though it shows a name of the sequence.
+    #[test]
+    fn a_layout_replaced_between_two_frames_ends_the_rename() {
+        use crate::host::commands::speakers::{name_field, rename_speaker_shown};
+        let (state, _rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        let message = |name: &str| {
+            shown_speakers(&state, vec![speaker(name)]);
+            state.inner.lock().unwrap().follow_speaker_rename();
+        };
+        shown_speakers(&state, vec![speaker("Left")]);
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), false));
+        assert!(rename_speaker_shown(&state, 0, "Left", "Leftx".into()));
+        // Drawn before any answer, then after the answer: the same field.
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), false));
+        message("Leftx");
+        assert_eq!(name_field(&state, 0, "Leftx"), ("Left".into(), false));
+        // The answer and the replacement, no frame between them.
+        assert!(rename_speaker_shown(&state, 0, "Leftx", "Leftz".into()));
+        message("Leftz");
+        message("Leftx");
+        assert_eq!(name_field(&state, 0, "Leftx"), ("Leftx".into(), true));
+        assert_eq!(name_field(&state, 0, "Leftx"), ("Leftx".into(), false));
+    }
+
+    /// The speaker shown is followed from the moment its field is drawn:
+    /// one that left the place between two frames, before anything was
+    /// submitted, takes the text being typed with it, and a file being
+    /// chosen for it is not given to the speaker of the same name that
+    /// took the place.
+    #[test]
+    fn a_speaker_that_left_its_place_takes_its_draft_and_its_choice_with_it() {
+        use crate::host::commands::speakers::{
+            name_field, speaker_correction_filter_chosen, speaker_row,
+        };
+        let (state, rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        let message = |name: &str| {
+            shown_speakers(&state, vec![speaker(name)]);
+            state.inner.lock().unwrap().follow_speaker_rename();
+        };
+        let file = || "/f.wav".to_owned();
+        shown_speakers(&state, vec![speaker("Left")]);
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), false));
+        let row = speaker_row(&state);
+        // The same layout said again changes nothing.
+        message("Left");
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), false));
+        assert!(speaker_correction_filter_chosen(
+            &state,
+            0,
+            "Left",
+            row,
+            file()
+        ));
+        assert_eq!(rx.try_iter().count(), 1);
+        // Another speaker, then one of the same name, no frame between.
+        message("Sub");
+        message("Left");
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), true));
+        assert!(!speaker_correction_filter_chosen(
+            &state,
+            0,
+            "Left",
+            row,
+            file()
+        ));
+        assert_eq!(rx.try_iter().count(), 0);
+    }
+
+    /// The names followed for a speaker are bounded, whatever is asked
+    /// and never answered.
+    #[test]
+    fn the_names_followed_for_a_speaker_are_bounded() {
+        use crate::host::commands::speakers::rename_speaker_shown;
+        let (state, _rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        shown_speakers(&state, vec![speaker("Left")]);
+        for n in 0..32 {
+            assert!(rename_speaker_shown(&state, 0, "Left", format!("L{n}")));
+        }
+        let live = state.inner.lock().unwrap();
+        assert_eq!(live.speaker_rename.as_ref().map(|r| r.2.len()), Some(8));
+    }
+
+    /// An edit addressed by a place is for the speaker that was shown
+    /// there: a file chosen or removed, a name typed, are not given to
+    /// another one found at that place, nor to a list become read-only.
+    #[test]
+    fn an_edit_by_place_is_for_the_speaker_that_was_shown_there() {
+        use crate::host::commands::speakers::{
+            rename_speaker_shown, speaker_correction_filter_for,
+        };
+        let (state, rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        shown_speakers(&state, vec![speaker("Sub"), speaker("R")]);
+        let file = || Some("/f.wav".to_owned());
+        assert!(!speaker_correction_filter_for(&state, 0, "Left", file()));
+        assert!(!speaker_correction_filter_for(&state, 0, "Left", None));
+        assert!(!speaker_correction_filter_for(&state, 2, "R", file()));
+        assert!(!rename_speaker_shown(&state, 0, "Left", "Leftx".into()));
+        assert_eq!(rx.try_iter().count(), 0);
+
+        assert!(speaker_correction_filter_for(&state, 1, "R", file()));
+        assert!(speaker_correction_filter_for(&state, 1, "R", None));
+        assert!(rename_speaker_shown(&state, 0, "Sub", "Subx".into()));
+        assert!(rx.try_iter().count() > 0);
+
+        // The same speaker at the same place, in a list that is no longer
+        // to be edited (a BRIR's own layout is shown).
+        state.inner.lock().unwrap().app.brir_speakers = Some(vec![speaker("Sub"), speaker("R")]);
+        assert!(!speaker_correction_filter_for(&state, 1, "R", file()));
+        assert!(!speaker_correction_filter_for(&state, 1, "R", None));
+        assert!(!rename_speaker_shown(&state, 0, "Sub", "Subx".into()));
+        assert_eq!(rx.try_iter().count(), 0);
+    }
+
     fn fixture_layout() -> Layout {
         Layout {
             key: "test".into(),
@@ -503,6 +816,299 @@ mod tests {
                 .is_none()
         );
     }
+    /// Every way the session or the profile shown changes ends a draft's
+    /// context; what leaves them as they are does not.
+    #[test]
+    fn a_draft_context_ends_with_its_session_or_profile_only() {
+        type Change = fn(&SharedState);
+        let ends: [(&str, Change); 5] = [
+            ("another profile, by whoever switched", |s| {
+                s.inner.lock().unwrap().app.active_profile = Some("B".into())
+            }),
+            ("a switch asked here, before its echo", |s| {
+                super::super::profiles::control_profile_switch(s, "B".into(), false)
+            }),
+            ("the same profile loaded again", |s| {
+                super::super::profiles::control_profile_switch(s, "A".into(), false)
+            }),
+            ("another connection asked for", |s| {
+                super::super::app::begin_connection(s);
+            }),
+            ("another session", |s| {
+                let epoch = &s.stats.connection_epoch;
+                epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+        ];
+        for (what, change) in ends {
+            let state = super::super::tests::state();
+            state.inner.lock().unwrap().app.active_profile = Some("A".into());
+            let context = DraftContext::of(&state);
+            assert!(context.is_current(&state));
+            change(&state);
+            assert!(!context.is_current(&state), "{what}");
+            assert_ne!(DraftContext::of(&state), context, "{what}");
+        }
+
+        let state = super::super::tests::state();
+        state.inner.lock().unwrap().app.active_profile = Some("A".into());
+        let context = DraftContext::of(&state);
+        state.inner.lock().unwrap().snapshot_epoch += 1;
+        assert!(context.is_current(&state), "an echo");
+        // A connection asked for ends it; one taken while it pends holds.
+        super::super::app::begin_connection(&state);
+        assert!(!context.is_current(&state));
+        let pending = DraftContext::of(&state);
+        state.inner.lock().unwrap().snapshot_epoch += 1;
+        assert!(
+            pending.is_current(&state),
+            "typing while a connection pends"
+        );
+        assert!(
+            !SessionToken::new(&state).is_current(&state),
+            "where a token for an action is refused"
+        );
+    }
+    /// A commit is validated when it writes, not when the frame began:
+    /// whatever ended the context in between refuses it, and so does a
+    /// connection being made (a context taken while it pends is one to type
+    /// under, not to commit to: the destination is changing).
+    #[test]
+    fn a_commit_is_refused_once_its_context_ended_or_while_the_destination_changes() {
+        type Change = fn(&SharedState);
+        let ends: [(&str, Change); 7] = [
+            ("another profile announced", |s| announce(s, "B")),
+            ("B then A again, between two frames", |s| {
+                announce(s, "B");
+                announce(s, "A");
+            }),
+            ("a switch asked here", |s| {
+                super::super::profiles::control_profile_switch(s, "B".into(), false)
+            }),
+            ("another connection asked for", |s| {
+                super::super::app::begin_connection(s);
+            }),
+            ("a reconnect queued by a lookup that finished", |s| {
+                s.inner.lock().unwrap().queued_connection_request = Some(1)
+            }),
+            ("another session", |s| {
+                let epoch = &s.stats.connection_epoch;
+                epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+            ("the model of another producer", |s| {
+                let mut live = s.inner.lock().unwrap();
+                live.layout_context_generation += 1;
+            }),
+        ];
+        for (what, change) in ends {
+            let state = super::super::tests::state();
+            shown(&state, "A");
+            let context = DraftContext::of(&state);
+            assert_eq!(context.commit(&state, || 7), Some(7));
+            change(&state);
+            let mut ran = false;
+            assert_eq!(context.commit(&state, || ran = true), None, "{what}");
+            assert!(!ran, "{what}");
+        }
+        // The same profile announced again is the same context.
+        let state = super::super::tests::state();
+        shown(&state, "A");
+        let context = DraftContext::of(&state);
+        announce(&state, "A");
+        assert!(context.is_current(&state));
+        assert!(context.commit(&state, || ()).is_some());
+        // Typed while a connection pends: kept, and not committed.
+        super::super::app::begin_connection(&state);
+        let pending = DraftContext::of(&state);
+        assert!(pending.is_current(&state));
+        assert!(pending.commit(&state, || ()).is_none());
+    }
+
+    /// A choice started from a row is for the session and profile the row
+    /// was drawn under: with another profile announced before the choice
+    /// starts, a token taken then would be that other profile's.
+    #[test]
+    fn a_choice_started_from_a_picture_is_for_the_picture_s_owner() {
+        let state = super::super::tests::state();
+        shown(&state, "A");
+        let drawn_under = DraftContext::of(&state);
+        assert_eq!(
+            SessionToken::of_owner(&state, &drawn_under).with_current(&state, || 7),
+            Some(7)
+        );
+        announce(&state, "B");
+        let token = SessionToken::of_owner(&state, &drawn_under);
+        assert!(!token.is_current(&state));
+        assert_eq!(token.with_current(&state, || 7), None);
+        // Nor is one started while a connection is being made, also when
+        // the connection ends where it began.
+        let state = super::super::tests::state();
+        shown(&state, "A");
+        let drawn_under = DraftContext::of(&state);
+        state.inner.lock().unwrap().queued_connection_request = Some(1);
+        let token = SessionToken::of_owner(&state, &drawn_under);
+        state.inner.lock().unwrap().queued_connection_request = None;
+        assert_eq!(token.with_current(&state, || 7), None);
+    }
+
+    /// From the validation to the end of the commit, neither a lookup's
+    /// reconnect nor a renderer message can get in: the locks they need are
+    /// held.
+    #[test]
+    fn nothing_changes_the_context_while_a_commit_runs() {
+        let state = super::super::tests::state();
+        let context = DraftContext::of(&state);
+        let held = context.commit(&state, || {
+            (
+                state.connection_request.try_lock().is_err(),
+                // The listener is another thread, and waits; the commit's
+                // own thread may take the gate again.
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| state.stats.apply_gate.try_lock().is_none())
+                        .join()
+                        .unwrap()
+                }),
+                // The model itself is free: the commands lock it.
+                state.inner.try_lock().is_ok(),
+            )
+        });
+        assert_eq!(held, Some((true, true, true)));
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| assert!(state.stats.apply_gate.try_lock().is_some()))
+                .join()
+                .unwrap()
+        });
+    }
+
+    /// A frame that holds the gate commits without waiting for itself, and
+    /// the listener still waits until the frame gives the gate back: no
+    /// renderer message is applied between a frame's input and its last
+    /// command.
+    #[test]
+    fn a_frame_holds_the_gate_through_its_commits() {
+        let state = super::super::tests::state();
+        let free = |state: &SharedState| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| state.stats.apply_gate.try_lock().is_some())
+                    .join()
+                    .unwrap()
+            })
+        };
+        state.hold_picture();
+        state.hold_picture();
+        let context = DraftContext::of(&state);
+        assert_eq!(context.commit(&state, || free(&state)), Some(false));
+        let token = SessionToken::of_owner(&state, &context);
+        assert_eq!(token.with_current(&state, || ()), Some(()));
+        assert!(!free(&state), "a commit's end is not the frame's");
+        state.release_picture();
+        assert!(free(&state), "asked twice, the frame held it once");
+        state.release_picture();
+        assert!(free(&state));
+    }
+
+    /// What the listener applies waits for the frame, and goes through
+    /// once it ended.
+    #[test]
+    fn the_listener_waits_for_the_frame_to_end() {
+        let state = super::super::tests::state();
+        state.hold_picture();
+        let applied = std::sync::atomic::AtomicBool::new(false);
+        let reached = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                reached.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _applying = state.stats.apply_gate.lock();
+                state.inner.lock().unwrap().app.active_profile = Some("B".into());
+                applied.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let during = DraftContext::of(&state);
+            while !reached.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!applied.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(during.is_current(&state));
+            state.release_picture();
+        });
+        assert!(applied.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// A document of the renderer's is saved to the session and profile it
+    /// was opened from, or not at all: the same profile name on another
+    /// renderer, another profile, a switch asked here.
+    #[test]
+    fn a_document_is_saved_only_to_the_renderer_and_profile_it_was_opened_from() {
+        type Change = fn(&SharedState);
+        let put = |state: &SharedState, owner: &DraftContext| {
+            commit_for_profile(state, owner, || {
+                super::super::render::backend_file_put(
+                    state,
+                    "script".into(),
+                    "file".into(),
+                    "mine.lua".into(),
+                    "text".into(),
+                )
+            })
+        };
+        let elsewhere: [(&str, Change); 5] = [
+            ("another session, same profile name", |s| {
+                let epoch = &s.stats.connection_epoch;
+                epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+            ("another connection asked for", |s| {
+                super::super::app::begin_connection(s);
+            }),
+            ("another profile", |s| shown(s, "B")),
+            ("B then A again", |s| {
+                shown(s, "B");
+                shown(s, "A");
+            }),
+            ("a switch asked here", |s| {
+                super::super::profiles::control_profile_switch(s, "B".into(), false)
+            }),
+        ];
+        for (what, change) in elsewhere {
+            let (state, rx) =
+                crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+            shown(&state, "A");
+            let owner = DraftContext::of(&state);
+            change(&state);
+            let _ = rx.try_iter().count();
+            assert!(!put(&state, &owner), "{what}");
+            assert_eq!(rx.try_iter().count(), 0, "{what}");
+        }
+        let (state, rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        shown(&state, "A");
+        let owner = DraftContext::of(&state);
+        assert!(put(&state, &owner));
+        assert_eq!(rx.try_iter().count(), 1);
+    }
+
+    /// A profile announced, and its values received.
+    fn shown(state: &SharedState, active: &str) {
+        announce(state, active);
+        snapshot_complete(state);
+    }
+
+    fn snapshot_complete(state: &SharedState) {
+        crate::osc::dispatch::apply_event(
+            &mut state.inner.lock().unwrap(),
+            crate::osc::parser::OscEvent::StateSnapshotComplete,
+        );
+    }
+
+    fn announce(state: &SharedState, active: &str) {
+        let value = format!(r#"{{"active":"{active}","names":["A","B"]}}"#);
+        crate::osc::dispatch::apply_event(
+            &mut state.inner.lock().unwrap(),
+            crate::osc::parser::OscEvent::StateProfiles { value },
+        );
+    }
+
     #[test]
     fn ordinary_snapshot_changes_do_not_invalidate_a_native_file_choice() {
         let state = super::super::tests::state();

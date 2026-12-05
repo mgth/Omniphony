@@ -282,6 +282,202 @@ pub fn last_hrir_file(binaural: Option<&Value>, id: &str) -> Option<String> {
     Some(path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned())
 }
 
+/// Where the engine takes head poses from (`tracking.source`). The two
+/// hardware sources run the `omniphony-tracker` helper, which the engine
+/// launches itself; the OSC address and format are then ignored, and kept.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrackingSource {
+    /// An external program sends orientation to the configured address.
+    Osc,
+    /// A Waves Nx Head Tracker, over Bluetooth LE.
+    Nx,
+    /// The Sony Head Tracker app's local UDP feed.
+    Sony,
+}
+
+/// The Sony Head Tracker app's UDP port when the engine publishes none
+/// (`renderer::binaural::DEFAULT_SONY_PORT`).
+pub const DEFAULT_SONY_PORT: u16 = 4243;
+
+impl TrackingSource {
+    /// The entries offered, in order.
+    pub const ALL: [TrackingSource; 3] = [
+        TrackingSource::Osc,
+        TrackingSource::Nx,
+        TrackingSource::Sony,
+    ];
+
+    /// The value the control and the state carry.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TrackingSource::Osc => "osc",
+            TrackingSource::Nx => "nx",
+            TrackingSource::Sony => "sony",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.as_str().eq_ignore_ascii_case(code.trim()))
+    }
+
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            TrackingSource::Osc => "binaural.trackSource.osc",
+            TrackingSource::Nx => "binaural.trackSource.nx",
+            TrackingSource::Sony => "binaural.trackSource.sony",
+        }
+    }
+
+    /// The help the helper's status row opens; `None` for OSC, which has no
+    /// helper.
+    pub fn helper_help_key(self) -> Option<&'static str> {
+        match self {
+            TrackingSource::Osc => None,
+            TrackingSource::Nx => Some("help.binaural.trackerNx"),
+            TrackingSource::Sony => Some("help.binaural.trackerSony"),
+        }
+    }
+
+    /// Whether the engine runs the tracker helper for this source.
+    pub fn uses_helper(self) -> bool {
+        self != TrackingSource::Osc
+    }
+
+    /// Whether the connected engine takes this source: one from before the
+    /// helper sources publishes no source at all, and only knows OSC.
+    pub fn offered_by(self, binaural: Option<&Value>) -> bool {
+        self == TrackingSource::Osc || tracking_text(binaural, "source").is_some()
+    }
+
+    /// The source the document reports. An engine from before the helper
+    /// sources publishes none, and only knows OSC; a newer engine's source
+    /// this build does not know reads as OSC too.
+    pub fn from_state(binaural: Option<&Value>) -> Self {
+        tracking_text(binaural, "source")
+            .and_then(Self::from_code)
+            .unwrap_or(TrackingSource::Osc)
+    }
+}
+
+/// The helper's progress (`tracking.helper.state`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HelperState {
+    /// No helper runs (the OSC source, or the output is the speakers).
+    Off,
+    /// The helper executable was not found.
+    Missing,
+    Starting,
+    Scanning,
+    Connecting,
+    /// Connected, no pose yet.
+    Waiting,
+    Receiving,
+    /// Connected, but the poses stopped.
+    Stale,
+    Error,
+    /// A state a newer engine reports and this build does not know.
+    Unknown,
+}
+
+impl HelperState {
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "off" => HelperState::Off,
+            "missing" => HelperState::Missing,
+            "starting" => HelperState::Starting,
+            "scanning" => HelperState::Scanning,
+            "connecting" => HelperState::Connecting,
+            "waiting" => HelperState::Waiting,
+            "receiving" => HelperState::Receiving,
+            "stale" => HelperState::Stale,
+            "error" => HelperState::Error,
+            _ => HelperState::Unknown,
+        }
+    }
+
+    /// The label key; `None` for an unknown state, which shows its code.
+    pub fn i18n_key(self) -> Option<&'static str> {
+        Some(match self {
+            HelperState::Off => "binaural.trackerState.off",
+            HelperState::Missing => "binaural.trackerState.missing",
+            HelperState::Starting => "binaural.trackerState.starting",
+            HelperState::Scanning => "binaural.trackerState.scanning",
+            HelperState::Connecting => "binaural.trackerState.connecting",
+            HelperState::Waiting => "binaural.trackerState.waiting",
+            HelperState::Receiving => "binaural.trackerState.receiving",
+            HelperState::Stale => "binaural.trackerState.stale",
+            HelperState::Error => "binaural.trackerState.error",
+            HelperState::Unknown => return None,
+        })
+    }
+
+    /// A state the user has to act on: its message is a warning.
+    pub fn is_problem(self) -> bool {
+        matches!(self, HelperState::Missing | HelperState::Error)
+    }
+}
+
+/// The helper's status as the engine publishes it (`tracking.helper`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HelperStatus {
+    pub state: HelperState,
+    /// The state's code as received, shown when it is `Unknown`.
+    pub code: String,
+    /// The tracker's name, once connected.
+    pub device: Option<String>,
+    /// Battery level, in percent.
+    pub battery: Option<u8>,
+    /// The engine's or the helper's explanation, untranslated.
+    pub message: Option<String>,
+}
+
+impl HelperStatus {
+    /// An absent block (an engine from before the helper) reads as `off`.
+    pub fn from_state(binaural: Option<&Value>) -> Self {
+        let helper = binaural
+            .and_then(|b| b.get("tracking"))
+            .and_then(|t| t.get("helper"));
+        let field = |key: &str| {
+            helper
+                .and_then(|h| h.get(key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let code = field("state").unwrap_or_else(|| "off".to_owned());
+        let battery = helper
+            .and_then(|h| h.get("battery"))
+            .and_then(Value::as_f64)
+            .filter(|b| b.is_finite())
+            .map(|b| b.round().clamp(0.0, 100.0) as u8);
+        HelperStatus {
+            state: HelperState::from_code(&code),
+            code,
+            device: field("device"),
+            battery,
+            message: field("message"),
+        }
+    }
+}
+
+/// The Sony app's port the engine listens to (`tracking.sonyPort`).
+pub fn sony_port(binaural: Option<&Value>) -> u16 {
+    binaural
+        .and_then(|b| b.get("tracking"))
+        .and_then(|t| t.get("sonyPort"))
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p != 0)
+        .unwrap_or(DEFAULT_SONY_PORT)
+}
+
+fn tracking_text<'a>(binaural: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    text(binaural.and_then(|b| b.get("tracking")), key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,5 +911,69 @@ mod tests {
         let none = json!({ "hrtfSofaPathLast": "", "brirSofaPathLast": "" });
         assert_eq!(last_hrir_file(Some(&none), "sofa"), None);
         assert_eq!(last_hrir_file(None, BRIR), None);
+    }
+
+    /// An engine from before the helper sources publishes neither the source
+    /// nor the helper: OSC, helper off, the default port.
+    #[test]
+    fn an_engine_without_the_helper_reads_as_osc() {
+        let old = json!({ "tracking": { "address": "/x", "format": "auto" } });
+        for doc in [None, Some(&old)] {
+            assert_eq!(TrackingSource::from_state(doc), TrackingSource::Osc);
+            for source in TrackingSource::ALL {
+                assert_eq!(source.offered_by(doc), source == TrackingSource::Osc);
+            }
+            let status = HelperStatus::from_state(doc);
+            assert_eq!(status.state, HelperState::Off);
+            assert_eq!(
+                (status.device, status.battery, status.message),
+                (None, None, None)
+            );
+            assert_eq!(sony_port(doc), DEFAULT_SONY_PORT);
+        }
+        let newer = json!({ "tracking": { "source": "future" } });
+        assert_eq!(
+            TrackingSource::from_state(Some(&newer)),
+            TrackingSource::Osc
+        );
+        assert!(TrackingSource::Nx.offered_by(Some(&newer)));
+    }
+
+    #[test]
+    fn the_helper_status_is_read_as_published() {
+        let d = json!({ "tracking": {
+            "source": "sony", "sonyPort": 5000,
+            "helper": {
+                "state": "receiving", "device": "WH-1000XM5",
+                "battery": 79.6, "message": null,
+            },
+        }});
+        let doc = Some(&d);
+        assert_eq!(TrackingSource::from_state(doc), TrackingSource::Sony);
+        assert_eq!(sony_port(doc), 5000);
+        let status = HelperStatus::from_state(doc);
+        assert_eq!(status.state, HelperState::Receiving);
+        assert_eq!(status.device.as_deref(), Some("WH-1000XM5"));
+        assert_eq!(status.battery, Some(80));
+        assert_eq!(status.message, None);
+
+        let missing = json!({ "tracking": { "source": "nx", "helper": {
+            "state": "missing", "device": "", "battery": null,
+            "message": "omniphony-tracker not found",
+        }}});
+        let status = HelperStatus::from_state(Some(&missing));
+        assert_eq!(status.state, HelperState::Missing);
+        assert!(status.state.is_problem());
+        assert_eq!(status.device, None);
+        assert_eq!(
+            status.message.as_deref(),
+            Some("omniphony-tracker not found")
+        );
+
+        let unknown = json!({ "tracking": { "helper": { "state": "pairing" } } });
+        let status = HelperStatus::from_state(Some(&unknown));
+        assert_eq!(status.state, HelperState::Unknown);
+        assert_eq!(status.state.i18n_key(), None);
+        assert_eq!(status.code, "pairing");
     }
 }

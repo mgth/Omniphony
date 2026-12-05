@@ -13,12 +13,16 @@ use crate::app::StudioSpike;
 use crate::host::commands::SharedState;
 use crate::host::commands::binaural as cmd;
 use crate::i18n::{t, tf};
-use crate::model::binaural::{HRIR_SOURCES, OutputMode, hrir_source_offered, last_hrir_file};
+use crate::model::binaural::{
+    DEFAULT_SONY_PORT, HRIR_SOURCES, HelperState, HelperStatus, OutputMode, TrackingSource,
+    hrir_source_offered, last_hrir_file, sony_port,
+};
 use crate::ui::group::Group;
+use crate::ui::text_draft::TextDraft;
 use crate::ui::{theme, widgets};
 
 /// Which measured head orientations of a BRIR stay resident, as the
-/// renderer reports it (`auto` follows the head-tracking address).
+/// renderer reports it (`auto` follows whether head tracking is in use).
 const BRIR_TRACKING: &[(&str, &str)] = &[
     ("auto", "binaural.brirHeadTracking.auto"),
     ("on", "binaural.brirHeadTracking.on"),
@@ -180,6 +184,9 @@ impl StudioSpike {
         let mut chosen = source.clone();
         let mut browse = false;
         let mut browse_brir = false;
+        // A room response is chosen as a path of this machine.
+        let local = crate::host::commands::app::renderer_is_local(&self.host);
+        let can_pick = self.frame_picker_opens(true);
         Group::new("HRTF")
             .help("help.binaural.hrtf")
             .actions(|ui| {
@@ -192,10 +199,15 @@ impl StudioSpike {
                 if source == "brir" {
                     // A room response is a local file of the renderer's:
                     // the native picker, not the HRTF database browser.
-                    browse_brir = ui
-                        .button(t("backend.file.browse"))
-                        .on_hover_text(t("binaural.brirBrowseTitle"))
-                        .clicked();
+                    let button = ui
+                        .add_enabled(can_pick, egui::Button::new(t("backend.file.browse")))
+                        .on_hover_text(t("binaural.brirBrowseTitle"));
+                    browse_brir = if local {
+                        button
+                    } else {
+                        button.on_disabled_hover_text(t("files.pickRemote"))
+                    }
+                    .clicked();
                 }
                 widgets::bounded_combo(ui, 160.0, |ui, w| {
                     egui::ComboBox::from_id_salt("hrir-source")
@@ -562,14 +574,16 @@ impl StudioSpike {
             },
         );
         if chosen != tracking {
-            cmd::control_brir_head_tracking(
-                &self.host,
-                match chosen {
-                    "on" => Some(true),
-                    "off" => Some(false),
-                    _ => None,
-                },
-            );
+            self.commit_draft(|host| {
+                cmd::control_brir_head_tracking(
+                    host,
+                    match chosen {
+                        "on" => Some(true),
+                        "off" => Some(false),
+                        _ => None,
+                    },
+                )
+            });
         }
         let mut max_length = number(doc, &["brir", "maxLengthS"], 2.0) as f32;
         if widgets::value_slider_help(
@@ -619,7 +633,12 @@ impl StudioSpike {
             ),
             other => other.to_owned(),
         };
-        cmd::control_hrir_source(&self.host, value);
+        if !self.commit_draft(|host| cmd::control_hrir_source(host, value)) {
+            // Refused: the parameters shown go back to the renderer's, also
+            // when it reports the very ones it reported before, so the
+            // choice that was not sent is not sent with the next edit.
+            self.hrir_params_seen = None;
+        }
     }
 
     fn distance_block(&mut self, ui: &mut Ui, doc: Option<&serde_json::Value>, path: BinauralPath) {
@@ -897,52 +916,70 @@ impl StudioSpike {
             );
         }
 
-        let address = text(doc, &["tracking", "address"]).unwrap_or_default();
-        let edited = widgets::label_row_help(
-            ui,
-            t("binaural.oscAddressLabel"),
-            "help.binaural.oscAddress",
-            |ui| {
-                self.head_address_edit.show(
-                    ui,
-                    "tracking-address",
-                    &address,
-                    "/android/rotationvector",
-                    170.0,
-                    true,
-                )
-            },
-        );
-        if let Some(address) = edited {
-            cmd::control_head_tracking_address(&self.host, address);
-        }
-
-        let format = text(doc, &["tracking", "format"]).unwrap_or_else(|| "auto".to_owned());
-        let mut chosen = format.clone();
+        let source = TrackingSource::from_state(doc);
+        let mut chosen_source = source;
         widgets::label_row_help(
             ui,
-            t("binaural.trackFormatLabel"),
-            "help.binaural.trackFormat",
+            t("binaural.trackSourceLabel"),
+            "help.binaural.trackSource",
             |ui| {
-                widgets::bounded_combo(ui, 140.0, |ui, w| {
-                    egui::ComboBox::from_id_salt("track-format")
-                        .selected_text(t(TRACK_FORMATS
-                            .iter()
-                            .find(|(id, _)| *id == format)
-                            .map(|(_, key)| *key)
-                            .unwrap_or("common.auto")))
+                widgets::bounded_combo(ui, 170.0, |ui, w| {
+                    egui::ComboBox::from_id_salt("track-source")
+                        .selected_text(t(source.i18n_key()))
                         .width(w)
                         .truncate()
                         .show_ui(ui, |ui| {
-                            for (id, key) in TRACK_FORMATS {
-                                ui.selectable_value(&mut chosen, (*id).to_owned(), t(key));
+                            for option in TrackingSource::ALL {
+                                ui.add_enabled_ui(option.offered_by(doc), |ui| {
+                                    ui.selectable_value(
+                                        &mut chosen_source,
+                                        option,
+                                        t(option.i18n_key()),
+                                    );
+                                });
                             }
                         })
                 });
             },
         );
-        if chosen != format {
-            cmd::control_head_tracking_format(&self.host, chosen.clone());
+        if chosen_source != source {
+            // A choice made over the source shown: only for the session and
+            // profile it was made under, like the panel's other option menus.
+            self.commit_draft(|host| cmd::control_head_tracking_source(host, chosen_source));
+        }
+
+        // Typed where it can be committed: not while a connection is being
+        // made (what `commit_draft` would refuse).
+        let settled = crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+        let edits = tracking_source_rows(
+            ui,
+            source,
+            doc,
+            settled,
+            TrackingFields {
+                address: &mut self.head_address_edit,
+                port: &mut self.tracker_port_edit,
+                shown: &mut self.tracking_rows_source,
+            },
+        );
+        for edit in edits {
+            match edit {
+                // Text is only for the session and profile it was typed under,
+                // like every other draft.
+                TrackingEdit::Address(address) => {
+                    self.commit_draft(|host| cmd::control_head_tracking_address(host, address));
+                }
+                TrackingEdit::SonyPort(typed) => {
+                    // A value that is not a port is not sent; the field then
+                    // shows the engine's port again.
+                    self.commit_draft(|host| {
+                        let _ = cmd::control_head_tracking_sony_port(host, &typed);
+                    });
+                }
+                TrackingEdit::Format(format) => {
+                    self.commit_draft(|host| cmd::control_head_tracking_format(host, format));
+                }
+            }
         }
 
         let mut smoothing = number(doc, &["tracking", "smoothing"], 0.2) as f32;
@@ -985,6 +1022,190 @@ impl StudioSpike {
     }
 }
 
+/// One thing the head-tracking source's rows asked for in a frame.
+#[derive(Debug, PartialEq, Eq)]
+enum TrackingEdit {
+    /// The OSC address typed and committed (Enter or blur).
+    Address(String),
+    /// The OSC format chosen.
+    Format(String),
+    /// The Sony app's port typed and committed, as typed.
+    SonyPort(String),
+}
+
+/// The text fields of the tracking source's rows, and the source they were
+/// last drawn for.
+struct TrackingFields<'a> {
+    address: &'a mut TextDraft,
+    port: &'a mut TextDraft,
+    shown: &'a mut Option<TrackingSource>,
+}
+
+/// The rows the source reads, in the place of one another so the rows below
+/// move as little as possible: the OSC address and format (two rows), or the
+/// helper's status (two lines) and the Sony app's port. The engine keeps the
+/// OSC settings while a helper source is chosen.
+///
+/// Text is typed for the source shown: when another source is shown (chosen
+/// here, by another client or by a profile), what was typed in a field of
+/// the one before is dropped, with its edit history, and never committed
+/// once that source is shown again. The fields are disabled while
+/// `settled` is false: text typed then could not be committed.
+fn tracking_source_rows(
+    ui: &mut Ui,
+    source: TrackingSource,
+    doc: Option<&serde_json::Value>,
+    settled: bool,
+    fields: TrackingFields<'_>,
+) -> Vec<TrackingEdit> {
+    // Empty in almost every frame: no allocation then.
+    let mut edits = Vec::new();
+    if *fields.shown != Some(source) {
+        fields.address.discard();
+        fields.port.discard();
+        *fields.shown = Some(source);
+    }
+    let Some(help) = source.helper_help_key() else {
+        let address = text(doc, &["tracking", "address"]).unwrap_or_default();
+        let edited = widgets::label_row_help(
+            ui,
+            t("binaural.oscAddressLabel"),
+            "help.binaural.oscAddress",
+            |ui| {
+                ui.add_enabled_ui(settled, |ui| {
+                    fields.address.show(
+                        ui,
+                        "tracking-address",
+                        &address,
+                        "/android/rotationvector",
+                        170.0,
+                        true,
+                    )
+                })
+                .inner
+            },
+        );
+
+        let format = text(doc, &["tracking", "format"]).unwrap_or_else(|| "auto".to_owned());
+        let mut chosen = format.clone();
+        widgets::label_row_help(
+            ui,
+            t("binaural.trackFormatLabel"),
+            "help.binaural.trackFormat",
+            |ui| {
+                widgets::bounded_combo(ui, 140.0, |ui, w| {
+                    egui::ComboBox::from_id_salt("track-format")
+                        .selected_text(t(TRACK_FORMATS
+                            .iter()
+                            .find(|(id, _)| *id == format)
+                            .map(|(_, key)| *key)
+                            .unwrap_or("common.auto")))
+                        .width(w)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for (id, key) in TRACK_FORMATS {
+                                ui.selectable_value(&mut chosen, (*id).to_owned(), t(key));
+                            }
+                        })
+                });
+            },
+        );
+        edits.extend(edited.map(TrackingEdit::Address));
+        if chosen != format {
+            edits.push(TrackingEdit::Format(chosen));
+        }
+        return edits;
+    };
+
+    tracker_status(ui, &HelperStatus::from_state(doc), help);
+    if source != TrackingSource::Sony {
+        return edits;
+    }
+    let port = sony_port(doc).to_string();
+    let typed = widgets::label_row_help(
+        ui,
+        t("binaural.trackSonyPortLabel"),
+        "help.binaural.trackSonyPort",
+        |ui| {
+            ui.add_enabled_ui(settled, |ui| {
+                fields.port.show(
+                    ui,
+                    "tracker-sony-port",
+                    &port,
+                    &DEFAULT_SONY_PORT.to_string(),
+                    64.0,
+                    false,
+                )
+            })
+            .inner
+        },
+    );
+    edits.extend(typed.map(TrackingEdit::SonyPort));
+    edits
+}
+
+/// The tracker helper's status, in two lines that keep their height
+/// whatever they hold: the state with its dot, opening `help`, and under it
+/// the device, its battery and the engine's message, cut to one line (the
+/// whole on hover) and kept blank when there is nothing to say.
+fn tracker_status(ui: &mut Ui, status: &HelperStatus, help: &str) {
+    let state = match status.state.i18n_key() {
+        Some(key) => t(key).to_owned(),
+        None => status.code.clone(),
+    };
+    let colour = match status.state {
+        HelperState::Receiving => theme::OK,
+        HelperState::Starting
+        | HelperState::Scanning
+        | HelperState::Connecting
+        | HelperState::Waiting => theme::ACCENT,
+        HelperState::Stale => theme::WARN,
+        HelperState::Missing | HelperState::Error => theme::ERROR,
+        HelperState::Off | HelperState::Unknown => theme::TEXT_DIM,
+    };
+    widgets::label_row_help(ui, t("binaural.trackerStatusLabel"), help, |ui| {
+        // Right to left: the text at the edge, its dot before it.
+        ui.add(egui::Label::new(state).truncate());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 4.0, colour);
+    });
+
+    let battery = status.battery.map(|percent| {
+        tf(
+            "binaural.trackerBattery",
+            &[("percent", &percent.to_string())],
+        )
+    });
+    let detail = [
+        status.device.as_deref(),
+        battery.as_deref(),
+        status.message.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let detail_colour = if status.state.is_problem() && status.message.is_some() {
+        theme::WARN
+    } else {
+        theme::TEXT_MUTED
+    };
+    // A space holds the line's height while it is empty.
+    let line = if detail.is_empty() {
+        " ".to_owned()
+    } else {
+        detail
+    };
+    ui.add(
+        egui::Label::new(
+            RichText::new(line)
+                .size(theme::FONT_SIZE_SMALL)
+                .color(detail_colour),
+        )
+        .truncate(),
+    );
+}
+
 /// The readout's angles, from the rendered quaternion: the inverse of the
 /// renderer's `HeadPose::from_euler_deg`, which composes yaw about Z, then
 /// pitch about X, then roll about Y (q = qz·qx·qy).
@@ -1010,6 +1231,258 @@ fn euler_degrees(w: f32, x: f32, y: f32, z: f32) -> (f32, f32, f32) {
         (r21.atan2(r11), 0.0)
     };
     (yaw.to_degrees(), pitch.to_degrees(), roll.to_degrees())
+}
+
+#[cfg(test)]
+mod tracking_rows_tests {
+    use super::*;
+
+    /// The tracking rows' fields, kept across frames as the app keeps them.
+    #[derive(Default)]
+    struct Fields {
+        address: TextDraft,
+        port: TextDraft,
+        shown: Option<TrackingSource>,
+    }
+
+    struct Harness {
+        ctx: egui::Context,
+        fields: Fields,
+        time: f64,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                fields: Fields::default(),
+                time: 0.0,
+            }
+        }
+
+        /// One frame of the rows for `source`, a couple of seconds after the
+        /// one before (egui keeps an undo point per pause in the typing).
+        fn frame(
+            &mut self,
+            source: TrackingSource,
+            settled: bool,
+            events: Vec<egui::Event>,
+        ) -> Vec<TrackingEdit> {
+            self.passes(&[source], settled, events)
+        }
+
+        /// One frame drawn in as many passes as `sources` holds, the rows of
+        /// `sources[n]` in pass `n`: the renderer's document is read anew in
+        /// each pass, and egui runs another one when a widget asks for it.
+        fn passes(
+            &mut self,
+            sources: &[TrackingSource],
+            settled: bool,
+            events: Vec<egui::Event>,
+        ) -> Vec<TrackingEdit> {
+            self.time += 2.0;
+            let input = egui::RawInput {
+                time: Some(self.time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let fields = &mut self.fields;
+            let mut edits = Vec::new();
+            let mut output = self.ctx.run_ui(input, |ui| {
+                let pass = ui.ctx().current_pass_index();
+                let source = sources[pass.min(sources.len() - 1)];
+                if pass + 1 < sources.len() {
+                    ui.ctx().request_discard("the test's next pass");
+                }
+                let doc = serde_json::json!({
+                    "tracking": {
+                        "source": source.as_str(),
+                        "address": "/a",
+                        "format": "auto",
+                        "sonyPort": 4243,
+                    },
+                });
+                edits.extend(tracking_source_rows(
+                    ui,
+                    source,
+                    Some(&doc),
+                    settled,
+                    TrackingFields {
+                        address: &mut fields.address,
+                        port: &mut fields.port,
+                        shown: &mut fields.shown,
+                    },
+                ));
+            });
+            output.textures_delta.clear();
+            edits
+        }
+
+        /// Focus the field `draft` shows now, for the next frame.
+        fn focus(&self, draft: fn(&Fields) -> &TextDraft) {
+            let id = draft(&self.fields)
+                .widgets()
+                .next()
+                .expect("the field was shown");
+            self.ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
+    fn port_field(f: &Fields) -> &TextDraft {
+        &f.port
+    }
+
+    fn address_field(f: &Fields) -> &TextDraft {
+        &f.address
+    }
+
+    /// The text field `source`'s rows show.
+    fn field_of(source: TrackingSource) -> fn(&Fields) -> &TextDraft {
+        if source == TrackingSource::Sony {
+            port_field
+        } else {
+            address_field
+        }
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }
+    }
+
+    fn undo() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }
+    }
+
+    fn typed(text: &str) -> egui::Event {
+        egui::Event::Text(text.into())
+    }
+
+    /// Type `text` in the field `draft` shows, under `source`.
+    fn type_in(
+        h: &mut Harness,
+        source: TrackingSource,
+        draft: fn(&Fields) -> &TextDraft,
+        text: &str,
+    ) {
+        h.focus(draft);
+        assert!(h.frame(source, true, vec![]).is_empty());
+        assert!(h.frame(source, true, vec![typed(text)]).is_empty());
+        assert!(h.frame(source, true, vec![]).is_empty());
+    }
+
+    /// The control: what is typed under the source shown is committed.
+    #[test]
+    fn text_typed_for_the_source_shown_is_committed() {
+        let mut h = Harness::new();
+        h.frame(TrackingSource::Sony, true, vec![]);
+        type_in(&mut h, TrackingSource::Sony, port_field, "5");
+        assert_eq!(
+            h.frame(TrackingSource::Sony, true, vec![key(egui::Key::Enter)]),
+            [TrackingEdit::SonyPort("42435".into())]
+        );
+
+        let mut h = Harness::new();
+        h.frame(TrackingSource::Osc, true, vec![]);
+        type_in(&mut h, TrackingSource::Osc, address_field, "b");
+        assert_eq!(
+            h.frame(TrackingSource::Osc, true, vec![key(egui::Key::Enter)]),
+            [TrackingEdit::Address("/ab".into())]
+        );
+    }
+
+    /// Another source shown, for a single frame or a single pass of one,
+    /// ends what was typed in the fields of the one before: neither Enter
+    /// nor Undo then Enter, in the field shown again, commits it. (A field
+    /// missing from a whole frame already loses its draft in `TextDraft`; a
+    /// source shown in one pass only leaves no such gap.)
+    #[test]
+    fn a_draft_of_a_source_no_longer_shown_is_never_committed() {
+        for (source, other, multi_pass) in [
+            (TrackingSource::Sony, TrackingSource::Nx, false),
+            (TrackingSource::Sony, TrackingSource::Osc, false),
+            (TrackingSource::Osc, TrackingSource::Sony, false),
+            (TrackingSource::Osc, TrackingSource::Nx, false),
+            (TrackingSource::Sony, TrackingSource::Nx, true),
+            (TrackingSource::Osc, TrackingSource::Sony, true),
+        ] {
+            let draft = field_of(source);
+            let mut h = Harness::new();
+            h.frame(source, true, vec![]);
+            type_in(&mut h, source, draft, "9");
+            if multi_pass {
+                // The document changes between two passes of one frame:
+                // the field is drawn in every frame, never missing one.
+                assert!(h.passes(&[source, other], true, vec![]).is_empty());
+            } else {
+                // Another client, a profile or this panel's choice shows
+                // another source for one frame, then this one again.
+                assert!(h.frame(other, true, vec![]).is_empty());
+            }
+            assert!(h.frame(source, true, vec![]).is_empty());
+            assert!(
+                h.frame(source, true, vec![key(egui::Key::Enter)])
+                    .is_empty(),
+                "{source:?} → {other:?} (multi-pass {multi_pass}): Enter committed the old draft"
+            );
+            // Focused again, Enter alone: whatever egui says of the focus
+            // the old widget lost, nothing typed before is left to commit.
+            h.focus(draft);
+            assert!(h.frame(source, true, vec![]).is_empty());
+            assert!(
+                h.frame(source, true, vec![key(egui::Key::Enter)])
+                    .is_empty(),
+                "{source:?} → {other:?} (multi-pass {multi_pass}): the refocused field committed the old draft"
+            );
+            h.focus(draft);
+            assert!(h.frame(source, true, vec![]).is_empty());
+            assert!(h.frame(source, true, vec![undo()]).is_empty());
+            assert!(
+                h.frame(source, true, vec![key(egui::Key::Enter)])
+                    .is_empty(),
+                "{source:?} → {other:?} (multi-pass {multi_pass}): Undo brought the old draft back"
+            );
+        }
+    }
+
+    /// While a commit would be refused the fields take no text, and what
+    /// was typed before is not committed once they are enabled again.
+    #[test]
+    fn the_fields_take_no_text_while_a_commit_would_be_refused() {
+        for source in [TrackingSource::Sony, TrackingSource::Osc] {
+            let draft = field_of(source);
+            let mut h = Harness::new();
+            h.frame(source, true, vec![]);
+            type_in(&mut h, source, draft, "7");
+            assert!(h.frame(source, false, vec![typed("8")]).is_empty());
+            assert!(
+                h.frame(source, false, vec![key(egui::Key::Enter)])
+                    .is_empty(),
+                "{source:?}: a disabled field committed"
+            );
+            assert!(h.frame(source, true, vec![]).is_empty());
+            assert!(
+                h.frame(source, true, vec![key(egui::Key::Enter)])
+                    .is_empty(),
+                "{source:?}: text typed before the hold was committed after it"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

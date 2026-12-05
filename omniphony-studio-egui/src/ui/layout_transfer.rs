@@ -63,14 +63,26 @@ impl LayoutTransfer {
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
-    pub fn import(&mut self, host: &Arc<SharedState>, presets: bool) {
+    /// Start an import for `owner`, the session and profile of the picture
+    /// the button was drawn in: the choice is applied to those or not at
+    /// all.
+    pub fn import(
+        &mut self,
+        host: &Arc<SharedState>,
+        presets: bool,
+        owner: &layout_io::DraftContext,
+    ) {
         if self.busy() {
+            return;
+        }
+        let request = SessionToken::of_owner(host, owner);
+        if !request.is_current(host) {
             return;
         }
         self.error = None;
         self.pending = Some(Pending::Directory {
             operation: Operation::Import {
-                request: SessionToken::new(host),
+                request,
                 remember: !presets,
             },
             result: layout_io::prepare_import(host, presets),

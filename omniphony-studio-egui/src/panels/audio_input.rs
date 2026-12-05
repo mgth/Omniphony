@@ -24,6 +24,20 @@ pub(crate) struct InputEdits {
     description: TextDraft,
 }
 
+impl InputEdits {
+    /// Drop what was typed and not committed (another session or profile).
+    pub(crate) fn discard(&mut self) {
+        for draft in [
+            &mut self.bridge,
+            &mut self.pipe,
+            &mut self.node,
+            &mut self.description,
+        ] {
+            draft.discard();
+        }
+    }
+}
+
 const MODES: &[(&str, &str)] = &[
     ("pipe_bridge", "input.mode.pipe_bridge"),
     ("pipewire", "input.mode.pipewire"),
@@ -112,7 +126,14 @@ impl StudioSpike {
                     Some(list) => self.bridge_list_group(ui, list, bridges.local),
                     // An engine that publishes no list: its single path.
                     None => {
-                        if let Some(path) = text_row(
+                        // Typed where it can be committed (see the bridge
+                        // list's own field).
+                        let settled =
+                            crate::host::commands::layout_io::DraftContext::fields_settled(
+                                &self.host,
+                            );
+                        let path = text_row_when(
+                            settled,
                             ui,
                             "bridge-path",
                             t("input.bridgeBinary"),
@@ -120,8 +141,12 @@ impl StudioSpike {
                             &mut self.input_edits.bridge,
                             &bridges.single_path,
                             t("input.autoDetect"),
-                        ) {
-                            input::set_render_bridge_path(&self.host, path);
+                        );
+                        if let Some(path) = path {
+                            // For an engine that still publishes no list.
+                            self.commit_draft(|host| {
+                                bridges::set_single_path(host, path);
+                            });
                         }
                     }
                 }
@@ -129,7 +154,11 @@ impl StudioSpike {
                 if !policy.input {
                     return;
                 }
-                ui.add_enabled_ui(policy.renderer_ready, |ui| {
+                // Not while a connection is being made: a document sent then
+                // would be refused (`DraftContext::commit`).
+                let settled =
+                    crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+                ui.add_enabled_ui(policy.renderer_ready && settled, |ui| {
                     let mut chosen = mode.clone();
                     widgets::label_row_help(ui, t("input.mode"), "help.input.mode", |ui| {
                         widgets::bounded_combo(ui, 150.0, |ui, w| {
@@ -144,8 +173,14 @@ impl StudioSpike {
                                 })
                         });
                     });
+                    // The input settings go out as one document, made of the
+                    // values held: through the drafts' guard, so that they
+                    // are not sent to another session or profile than the
+                    // one they were shown for. (Between another profile's
+                    // announcement and its values they are still the old
+                    // profile's: #922.)
                     if chosen != mode {
-                        input::set_input_mode(&self.host, chosen);
+                        self.commit_draft(|host| input::set_input_mode(host, chosen));
                     }
 
                     // The fields of the mode chosen, in a group of their own
@@ -161,7 +196,7 @@ impl StudioSpike {
                                 &node,
                                 "omniphony",
                             ) {
-                                input::set_live_input_node(&self.host, node);
+                                self.commit_draft(|host| input::set_live_input_node(host, node));
                             }
                             if let Some(description) = text_row(
                                 ui,
@@ -172,7 +207,9 @@ impl StudioSpike {
                                 &description,
                                 "Omniphony Bridge Input",
                             ) {
-                                input::set_live_input_description(&self.host, description);
+                                self.commit_draft(|host| {
+                                    input::set_live_input_description(host, description)
+                                });
                             }
                             // A carrier sink: its switch, then the channels
                             // it gates.
@@ -184,10 +221,10 @@ impl StudioSpike {
                                     "help.input.carrierChannels",
                                     &mut on,
                                 ) {
-                                    input::set_carrier_channels(
-                                        &self.host,
-                                        on.then_some(input::DEFAULT_CARRIER_CHANNELS),
-                                    );
+                                    let channels = on.then_some(input::DEFAULT_CARRIER_CHANNELS);
+                                    self.commit_draft(|host| {
+                                        input::set_carrier_channels(host, channels)
+                                    });
                                 }
                                 if let Some(mut channels) = carrier {
                                     widgets::label_row(ui, t("input.carrierChannels"), |ui| {
@@ -197,7 +234,9 @@ impl StudioSpike {
                                         if widgets::number_field(ui, widgets::FIELD_WIDTH, field)
                                             .changed()
                                         {
-                                            input::set_carrier_channels(&self.host, Some(channels));
+                                            self.commit_draft(|host| {
+                                                input::set_carrier_channels(host, Some(channels))
+                                            });
                                         }
                                     });
                                 }
@@ -214,7 +253,7 @@ impl StudioSpike {
                                 &pipe,
                                 t("input.autoDetect"),
                             ) {
-                                input::set_orender_input_pipe(&self.host, path);
+                                self.commit_draft(|host| input::set_orender_input_pipe(host, path));
                             }
                         });
                     }
@@ -225,7 +264,7 @@ impl StudioSpike {
                         t("input.apply")
                     };
                     if ui.button(label).clicked() {
-                        input::apply_input(&self.host);
+                        self.commit_draft(input::apply_input);
                     }
                 });
                 // Values staged some other way (another client, a script)
@@ -246,16 +285,28 @@ impl StudioSpike {
     fn bridge_list_group(&mut self, ui: &mut Ui, list: &bridges::BridgeList, local: bool) {
         let mut action = None;
         let mut browse = false;
+        // The whole list is sent, made of the one shown: not edited while a
+        // connection is being made, when it would be refused.
+        let settled = crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+        let can_pick = self.frame_picker_opens(true);
         let mut group = Group::new(t("input.bridges")).help("help.input.bridges");
         if list.restart_pending {
             group = group.status(t("input.bridges.pending"), theme::WARN);
         }
         group
             .actions(|ui| {
+                // The file chosen is appended to the list shown: not while
+                // a connection is being made, when it would be refused.
                 browse = ui
-                    .add_enabled(local, egui::Button::new(t("input.bridges.add")))
+                    .add_enabled(can_pick, egui::Button::new(t("input.bridges.add")))
                     .on_hover_text(t("input.bridges.addTitle"))
-                    .on_disabled_hover_text(t("input.bridges.addRemote"))
+                    .on_disabled_hover_text(if !local {
+                        t("input.bridges.addRemote")
+                    } else if !settled {
+                        t("input.bridges.addConnecting")
+                    } else {
+                        ""
+                    })
                     .clicked();
             })
             .show(ui, |ui| {
@@ -284,40 +335,53 @@ impl StudioSpike {
                             let Some(index) = row.position else {
                                 return;
                             };
-                            // Right to left: remove, then down, then up.
-                            if ui
-                                .button("✕")
-                                .on_hover_text(t("input.bridges.remove"))
-                                .clicked()
-                            {
-                                action = Some(Action::Remove(index));
-                            }
-                            if ui
-                                .add_enabled(index < last, egui::Button::new("⏷"))
-                                .on_hover_text(t("input.bridges.down"))
-                                .clicked()
-                            {
-                                action = Some(Action::Move {
-                                    from: index,
-                                    to: index + 1,
-                                });
-                            }
-                            if ui
-                                .add_enabled(index > 0, egui::Button::new("⏶"))
-                                .on_hover_text(t("input.bridges.up"))
-                                .clicked()
-                            {
-                                action = Some(Action::Move {
-                                    from: index,
-                                    to: index - 1,
-                                });
-                            }
+                            // A press belongs to the row of the list it
+                            // was made in: released after the list changed
+                            // (this row replaced, or the one a move would
+                            // change places with), it is no click.
+                            ui.push_id((&list.requested, index), |ui| {
+                                // Right to left: remove, then down, then up.
+                                if ui
+                                    .add_enabled(settled, egui::Button::new("✕"))
+                                    .on_hover_text(t("input.bridges.remove"))
+                                    .clicked()
+                                {
+                                    action = Some((Action::Remove(index), true));
+                                }
+                                if ui
+                                    .add_enabled(settled && index < last, egui::Button::new("⏷"))
+                                    .on_hover_text(t("input.bridges.down"))
+                                    .clicked()
+                                {
+                                    action = Some((
+                                        Action::Move {
+                                            from: index,
+                                            to: index + 1,
+                                        },
+                                        true,
+                                    ));
+                                }
+                                if ui
+                                    .add_enabled(settled && index > 0, egui::Button::new("⏶"))
+                                    .on_hover_text(t("input.bridges.up"))
+                                    .clicked()
+                                {
+                                    action = Some((
+                                        Action::Move {
+                                            from: index,
+                                            to: index - 1,
+                                        },
+                                        true,
+                                    ));
+                                }
+                            });
                         },
                     );
                 }
                 // A typed path: the picker's file is the Studio machine's,
                 // which is not the renderer's when it runs elsewhere.
-                if let Some(path) = text_row(
+                let added = text_row_when(
+                    settled,
                     ui,
                     "bridge-add",
                     t("input.bridges.addPath"),
@@ -325,13 +389,26 @@ impl StudioSpike {
                     &mut self.input_edits.bridge,
                     "",
                     t("input.bridges.pathHint"),
-                ) {
-                    action = Some(Action::Add(path));
+                );
+                if let Some(path) = added {
+                    self.input_edits.bridge.committed_an_action();
+                    action = Some((Action::Add(path), false));
                 }
                 widgets::note(ui, t("input.bridges.applyNote"));
             });
-        if let Some(action) = action {
-            bridges::apply(&self.host, action);
+        // The whole list is sent, made of the one shown: a typed path, a
+        // row removed or moved are of the session, profile and values they
+        // were chosen from.
+        // A row's edit is for the list the rows were drawn from: its
+        // indices name other bridges in any other.
+        if let Some((action, of_rows)) = action {
+            self.commit_draft(|host| {
+                if of_rows {
+                    bridges::apply_to_shown(host, action, &list.requested);
+                } else {
+                    bridges::apply(host, action);
+                }
+            });
         }
         if browse {
             self.pick_files(
@@ -395,7 +472,25 @@ fn text_row(
     source: &str,
     hint: &str,
 ) -> Option<String> {
+    text_row_when(true, ui, key, label, help, draft, source, hint)
+}
+
+/// The same, its field disabled unless `enabled` (the label and its help
+/// stay as they are): a field whose commit would be refused is not typed
+/// into.
+#[allow(clippy::too_many_arguments)]
+fn text_row_when(
+    enabled: bool,
+    ui: &mut Ui,
+    key: &str,
+    label: &str,
+    help: &str,
+    draft: &mut TextDraft,
+    source: &str,
+    hint: &str,
+) -> Option<String> {
     widgets::label_row_help(ui, label, help, |ui| {
-        draft.show(ui, key, source, hint, 170.0, true)
+        ui.add_enabled_ui(enabled, |ui| draft.show(ui, key, source, hint, 170.0, true))
+            .inner
     })
 }
