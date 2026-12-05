@@ -1967,18 +1967,19 @@ fn head_orientation(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Con
 fn head_quat(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffects> {
     let mut effects = ControlEffects::default();
     // Static head pose from a raw quaternion [w, x, y, z].
-    let Some([w, x, y, z]) = manual_pose_components(&msg.args, [1.0, 0.0, 0.0, 0.0]).filter(|q| {
-        // Normalizable: not all zero, and not so large its norm overflows.
-        let norm_sq = q.iter().map(|c| c * c).sum::<f32>();
-        norm_sq.is_finite() && norm_sq > 1e-12
-    }) else {
+    // Normalized like any quaternion the renderer reads
+    // (`HeadPose::from_quat`), but refused where that falls back to
+    // identity: a norm too small or not finite.
+    let pose = manual_pose_components(&msg.args, [1.0, 0.0, 0.0, 0.0])
+        .and_then(|[w, x, y, z]| renderer::binaural::HeadPose::try_from_quat(w, x, y, z));
+    let Some(pose) = pose else {
         return Some(ControlEffects::rejected(
-            "head/quat refused: [w, x, y, z] must be finite numbers, not all zero".to_string(),
+            "head/quat refused: [w, x, y, z] must be finite numbers with a normalizable norm"
+                .to_string(),
         ));
     };
     let mut live = ctx.renderer.live.write();
-    live.binaural
-        .set_manual_pose(renderer::binaural::HeadPose::from_quat(w, x, y, z));
+    live.binaural.set_manual_pose(pose);
     // A manual pose, like the tracker's, is transient: never saved.
     effects.publish_only = true;
     effects.log_message = Some("OSC: head/quat".to_string());
@@ -2368,6 +2369,14 @@ mod head_capture_tests {
         );
         assert!(head_quat(&msg, &ctx).unwrap().rejected.is_none());
         assert_eq!(state(), (HeadPose::from_quat(0.0, 0.0, 0.0, 1.0), false));
+        // Small but normalizable, as `HeadPose::from_quat` reads it: a half
+        // turn about Y.
+        let msg = message(
+            osc_contract::CONTROL_HEAD_QUAT,
+            vec![Float(0.0), Float(0.0), Float(1e-7), Float(0.0)],
+        );
+        assert!(head_quat(&msg, &ctx).unwrap().rejected.is_none());
+        assert_eq!(state().0, HeadPose::from_quat(0.0, 0.0, 1.0, 0.0));
     }
 
     /// After a switch to another source, neither a recenter nor a calibration

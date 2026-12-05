@@ -631,7 +631,7 @@ pub struct LiveSourceMark {
 
 /// One sensor's recenter reference and axis calibration
 /// ([`HeadTrackingConfig::sensors`]).
-#[derive(Debug, Default, Clone, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct SensorFrameConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference_quat: Option<[f32; 4]>,
@@ -640,6 +640,48 @@ pub struct SensorFrameConfig {
     /// See `Config::extra` — preserve unknown keys through round-trips.
     #[serde(flatten, default, skip_serializing_if = "Mapping::is_empty")]
     pub extra: Mapping,
+}
+
+impl<'de> Deserialize<'de> for SensorFrameConfig {
+    /// Only the exact, untagged names `reference_quat` and `axes_quat` with
+    /// an untagged value are the calibration fields: any other entry (a
+    /// tagged name such as `!future reference_quat`, a name that is no
+    /// string, a tagged value) is a newer build's and kept as the file
+    /// wrote it, never decoded. An empty frame (`nx:`) is a default one, and
+    /// a tag on the frame itself is read through, as the derived decoding
+    /// did.
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        use serde_yaml_ng::Value;
+        let mut value = Value::deserialize(de)?;
+        while let Value::Tagged(tagged) = value {
+            value = tagged.value;
+        }
+        let entries = match value {
+            Value::Mapping(entries) => entries,
+            Value::Null => return Ok(SensorFrameConfig::default()),
+            _ => return Err(D::Error::custom("a sensor frame must be a map")),
+        };
+        let mut frame = SensorFrameConfig::default();
+        for (key, value) in entries {
+            let field = match (&key, &value) {
+                (_, Value::Tagged(_)) => None,
+                (Value::String(name), _) if name == "reference_quat" => {
+                    Some(&mut frame.reference_quat)
+                }
+                (Value::String(name), _) if name == "axes_quat" => Some(&mut frame.axes_quat),
+                _ => None,
+            };
+            let Some(field) = field else {
+                frame.extra.insert(key, value);
+                continue;
+            };
+            *field = serde_yaml_ng::from_value(value).map_err(|e| {
+                D::Error::custom(format_args!("{}: {e}", key.as_str().unwrap_or_default()))
+            })?;
+        }
+        Ok(frame)
+    }
 }
 
 /// [`HeadTrackingConfig::sensors`]: the frames of the sources this build
@@ -1530,10 +1572,14 @@ impl Config {
     /// file's. The flags apply to the active profile alone, and a live-handoff
     /// sidecar's copies of the others are the file as it was when the
     /// instance before stopped, which nothing since has to undo (a profile
-    /// operation writes the file directly). The active profile's mirror is
-    /// realigned from `render` by the save.
+    /// operation writes the file directly). The file's own active profile is
+    /// its `render`, not the `profiles` mirror of it, which may be stale or
+    /// absent. The profile `self` runs is realigned from `render` by the
+    /// save.
     pub fn keep_inactive_profiles(&mut self, permanent: &Config) {
-        self.profiles = permanent.profiles.clone();
+        let mut permanent = permanent.clone();
+        permanent.sync_active_profile();
+        self.profiles = permanent.profiles;
     }
 
     /// Remove what a config carries only to hand a live state over
@@ -2283,6 +2329,29 @@ mod tests {
             .and_then(|ht| ht.source.as_deref());
         assert_eq!(b, Some("sony"), "{text}");
 
+        // The file's active profile B is kept from its `render`, whatever
+        // its mirror says (stale, or absent).
+        for mirror in [
+            "  b:\n    binaural:\n      head_tracking:\n        source: nx\n",
+            "",
+        ] {
+            let permanent = config(&format!(
+                "active_profile: b\nrender:\n  binaural:\n    head_tracking:\n      source: future_b\nprofiles:\n  a:\n    binaural:\n      head_tracking:\n        source: sony\n{mirror}"
+            ));
+            let mut effective = config(
+                "active_profile: a\nrender:\n  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  a: {}\n  b: {}\n",
+            );
+            effective.keep_unchosen_source(&permanent);
+            effective.keep_inactive_profiles(&permanent);
+            let text = effective.to_yaml().unwrap();
+            let saved: Config = serde_yaml_ng::from_str(&text).unwrap();
+            let b = saved.profiles.get("b").and_then(|r| r.binaural.as_ref());
+            let b = b
+                .and_then(|b| b.head_tracking.as_ref())
+                .and_then(|ht| ht.source.as_deref());
+            assert_eq!(b, Some("future_b"), "{text}");
+        }
+
         // A gone from the file: no other profile's source is taken for it.
         let permanent = config(
             "active_profile: b\nrender:\n  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  b:\n    binaural:\n      head_tracking:\n        source: sony\n",
@@ -2511,6 +2580,40 @@ mod tests {
         // One of ours keeps its shape: a frame that is none is an error,
         // like any other key of the file read wrong.
         assert!(serde_yaml_ng::from_str::<HeadTrackingConfig>("sensors: {nx: device}\n").is_err());
+
+        // Under one of ours, only the exact untagged field names are its
+        // frame: any other entry is a newer build's, kept and never read.
+        for entry in [
+            "later: !tag 3",
+            "7: x",
+            "!future reference_quat: [0, 1, 0, 0]",
+            "reference_quat: !future [0, 1, 0, 0]",
+            "reference_quat: !future {x: 1}",
+        ] {
+            let yaml =
+                format!("sensors:\n  nx:\n    axes_quat: [0.5, 0.5, 0.5, 0.5]\n    {entry}\n");
+            let ht: HeadTrackingConfig = serde_yaml_ng::from_str(&yaml).expect(&yaml);
+            assert_eq!(ht.frame_quats("nx"), (None, Some([0.5; 4])), "{yaml}");
+            if entry.starts_with('!') {
+                continue; // a tagged key nested in a value cannot be written
+            }
+            let back = serde_yaml_ng::to_string(&ht).unwrap();
+            let read: serde_yaml_ng::Value = serde_yaml_ng::from_str(&back).unwrap();
+            let wrote: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).unwrap();
+            assert_eq!(read, wrote, "{back}");
+        }
+        // An empty frame is a default one; a tag on the frame is read through.
+        for frame in ["", "~", "{}"] {
+            let yaml = format!("sensors:\n  nx: {frame}\n");
+            let ht: HeadTrackingConfig = serde_yaml_ng::from_str(&yaml).expect(&yaml);
+            assert_eq!(ht.frame_quats("nx"), (None, None), "{yaml}");
+        }
+        let tagged = "sensors:\n  nx: !frame {axes_quat: [0.5, 0.5, 0.5, 0.5]}\n";
+        let ht: HeadTrackingConfig = serde_yaml_ng::from_str(tagged).expect(tagged);
+        assert_eq!(ht.frame_quats("nx"), (None, Some([0.5; 4])));
+        // Our field read wrong stays an error.
+        let wrong = "sensors: {nx: {reference_quat: front}}\n";
+        assert!(serde_yaml_ng::from_str::<HeadTrackingConfig>(wrong).is_err());
 
         // A name written twice is its last entry, ours or not.
         let twice = "sensors:\n  nx: {axes_quat: [1, 0, 0, 0]}\n  nx: {reference_quat: [0.5, 0.5, 0.5, 0.5]}\n  future: 1\n  future: 2\n";
