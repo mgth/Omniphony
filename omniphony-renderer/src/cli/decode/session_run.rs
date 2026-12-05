@@ -657,6 +657,24 @@ live_input:
             assert!(cli_state.remove(*addr).is_some(), "{addr} not published");
             embedded_state.remove(*addr);
         }
+        // The profiles view names its engine instance, which is each
+        // engine's own: compared without it, once both publish one.
+        for (host, state) in [("cli", &mut cli_state), ("embedded", &mut embedded_state)] {
+            let profiles = state
+                .get_mut(runtime_control::osc_contract::STATE_PROFILES)
+                .and_then(|args| args.first_mut());
+            let Some(rosc::OscType::String(json)) = profiles else {
+                panic!("{host}: no profiles published");
+            };
+            let mut view: serde_json::Value = serde_json::from_str(json).expect("profiles JSON");
+            assert!(
+                view.as_object_mut()
+                    .and_then(|o| o.remove("instance_epoch"))
+                    .is_some(),
+                "{host}: {json}"
+            );
+            *json = view.to_string();
+        }
         let differing: std::collections::BTreeSet<_> = cli_state
             .keys()
             .chain(embedded_state.keys())

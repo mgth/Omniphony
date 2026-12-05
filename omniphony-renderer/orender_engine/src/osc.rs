@@ -505,12 +505,14 @@ fn apply_control(
     gaintable_cache: &Arc<GaintableCache>,
     control_errors: &mut WarnLimiter,
 ) {
-    let outcome = if measuring {
+    // A lone guard is malformed whatever the engine is doing: said first, so
+    // a client is not told to retry what can never be valid.
+    let outcome = if msg.addr == osc_contract::CONTROL_GUARD {
+        ControlOutcome::Invalid("a guard opens a bundle; sent alone it guards nothing".into())
+    } else if measuring {
         ControlOutcome::NotAllowed(
             "a measurement session owns the renderer; end it before changing settings".into(),
         )
-    } else if msg.addr == osc_contract::CONTROL_GUARD {
-        ControlOutcome::Invalid("a guard opens a bundle; sent alone it guards nothing".into())
     } else {
         handle_control_message(
             msg,
@@ -633,6 +635,9 @@ impl OscSender {
         let host_handler = self.host_handler.clone();
         let force_full_next = Arc::clone(&self.force_full_next);
         let instance_epoch = self.instance_epoch;
+        if let Some(ctrl) = &control {
+            ctrl.set_instance_epoch(instance_epoch);
+        }
         let stop = Arc::clone(&self.listener_stop);
 
         if let Some(handle) = self.listener_thread.lock().unwrap().take() {
@@ -1012,9 +1017,25 @@ impl OscSender {
                                 // generation they were validated for are
                                 // current. Checked here, in the thread that
                                 // also carries out profile operations.
-                                Ok((_, OscPacket::Bundle(bundle))) if guard::opens(&bundle) => {
+                                // Any bundle holding a guard comes here, a
+                                // misplaced one included: refused before
+                                // anything in it is applied.
+                                Ok((unconsumed, OscPacket::Bundle(bundle))) if guard::holds_guard(&bundle) => {
                                     if let Some(ref ctrl) = control {
-                                        match guard::check(&bundle, instance_epoch, ctrl.profile_generation()) {
+                                        let current = guard::Current {
+                                            instance_epoch,
+                                            profile_generation: ctrl.profile_generation(),
+                                            ending: sys::ShutdownHandle::is_restart_from_config_requested()
+                                                || sys::shutdown::is_standby_requested()
+                                                || sys::ShutdownHandle::is_requested(),
+                                            // A clock that cannot be read
+                                            // takes every dated bundle as
+                                            // future: only immediate ones
+                                            // pass.
+                                            now: rosc::OscTime::try_from(std::time::SystemTime::now())
+                                                .unwrap_or(rosc::OscTime { seconds: 0, fractional: 0 }),
+                                        };
+                                        match guard::check(&bundle, unconsumed, current) {
                                             Ok(controls) => {
                                                 let measuring = measurement.as_ref().is_some_and(|service| service.active());
                                                 for msg in controls {

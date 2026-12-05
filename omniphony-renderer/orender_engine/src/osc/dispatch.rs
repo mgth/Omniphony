@@ -1673,6 +1673,8 @@ mod notify_tests {
             serde_json::from_str(&runtime_control::snapshot::profiles_state_json(&control))
                 .unwrap();
         assert_eq!(profiles["generation"], serde_json::json!(generation as u32));
+        // With the instance it belongs to: the pair a guard carries.
+        assert_eq!(profiles["instance_epoch"], serde_json::json!(epoch));
 
         // Current: every control, in order.
         send(guarded(epoch, generation, vec![rear(2.5), rear(3.0)]));
@@ -1711,6 +1713,36 @@ mod notify_tests {
         send(guarded(epoch, generation, vec![rear(7.0)]));
         barrier(4);
         assert_eq!(applied(), 7.0);
+
+        // A guard that does not open its bundle: refused, and the controls
+        // before it, head tracking's included, are not applied.
+        send(rosc::OscPacket::Bundle(rosc::OscBundle {
+            timetag: rosc::OscTime {
+                seconds: 0,
+                fractional: 1,
+            },
+            content: vec![
+                rear(8.0),
+                message(
+                    osc_contract::CONTROL_GUARD,
+                    vec![OscType::Int(epoch), OscType::Int(generation)],
+                ),
+            ],
+        }));
+        refused(osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS);
+        barrier(5);
+        assert_eq!(applied(), 7.0);
+
+        // Cut short in its last control: none of it, the first included.
+        let whole =
+            rosc::encoder::encode(&guarded(epoch, generation, vec![rear(8.0), rear(9.0)])).unwrap();
+        for cut in [4, 8, 12] {
+            client
+                .send_to(&whole[..whole.len() - cut], ("127.0.0.1", port))
+                .unwrap();
+            barrier(6 + cut as i32);
+            assert_eq!(applied(), 7.0, "cut by {cut}");
+        }
 
         drop(sender);
     }

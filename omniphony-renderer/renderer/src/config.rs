@@ -1283,6 +1283,10 @@ impl Config {
             anyhow::bail!("profile name is empty");
         }
         if old == new {
+            // Nothing to rename, but only for a profile that exists.
+            if old != self.active_profile_name() && !self.profiles.contains_key(old) {
+                anyhow::bail!("unknown profile '{old}'");
+            }
             return Ok(());
         }
         if new == self.active_profile_name() || self.profiles.contains_key(new) {

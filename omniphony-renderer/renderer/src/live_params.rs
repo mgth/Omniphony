@@ -2135,6 +2135,11 @@ pub struct RendererControl {
     /// updated by the OSC profile operations; read by the state snapshot.
     /// Control-plane only, never touched on the audio path.
     profiles_info: Mutex<ProfilesInfo>,
+    /// The OSC listener's instance epoch (what its heartbeat acknowledgement
+    /// carries), published beside the profile generation so a client holds
+    /// the pair a `/control/guard` checks from one message. Control-plane
+    /// only.
+    instance_epoch: AtomicI32,
 
     /// Where the evaluation grid stands: the latest grid request, the hints
     /// the active bridge offers, the grid the speaker stage installed (see
@@ -2238,6 +2243,7 @@ impl RendererControl {
                     .to_string(),
             ),
             profiles_info: Mutex::new(ProfilesInfo::default()),
+            instance_epoch: AtomicI32::new(0),
             grid: Default::default(),
         })
     }
@@ -2250,6 +2256,15 @@ impl RendererControl {
         let mut current = self.profiles_info.lock();
         let generation = current.generation.wrapping_add(1);
         *current = ProfilesInfo { generation, ..info };
+    }
+
+    /// Set by the OSC listener when it starts: see the field.
+    pub fn set_instance_epoch(&self, epoch: i32) {
+        self.instance_epoch.store(epoch, Ordering::Relaxed);
+    }
+
+    pub fn instance_epoch(&self) -> i32 {
+        self.instance_epoch.load(Ordering::Relaxed)
     }
 
     /// The profiles view's generation alone, without cloning the names.

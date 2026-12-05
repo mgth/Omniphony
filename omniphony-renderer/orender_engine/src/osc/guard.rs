@@ -18,12 +18,41 @@
 //! one counter under the profiles' lock and allocates nothing until the
 //! refusal's message.
 
-use rosc::{OscBundle, OscMessage, OscPacket, OscType};
+use rosc::{OscBundle, OscMessage, OscPacket, OscTime, OscType};
 use runtime_control::osc_contract;
 
-/// Whether `bundle` is a guarded one: its first element is the guard.
-pub(crate) fn opens(bundle: &OscBundle) -> bool {
-    matches!(bundle.content.first(), Some(OscPacket::Message(m)) if m.addr == osc_contract::CONTROL_GUARD)
+/// What a guarded bundle is checked against, read by the dispatch thread
+/// when the bundle arrives.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Current {
+    pub instance_epoch: i32,
+    pub profile_generation: u32,
+    /// The engine is about to restart, stand by or stop: whatever a guard
+    /// validated ends with it, and no guard is current until the next
+    /// instance answers.
+    pub ending: bool,
+    /// The engine's clock, as an OSC timetag.
+    pub now: OscTime,
+}
+
+/// The OSC timetag that means "at once".
+const IMMEDIATELY: OscTime = OscTime {
+    seconds: 0,
+    fractional: 1,
+};
+
+/// How much of an offending address a refusal quotes: the refusal must stay
+/// small enough to be sent whatever the request's size.
+const QUOTED_ADDRESS_MAX: usize = 64;
+
+/// Whether `bundle` goes to the guard: it holds a guard anywhere, at any
+/// depth. A guard that does not open it is refused there, before anything
+/// in the bundle (head tracking included) is applied.
+pub(crate) fn holds_guard(bundle: &OscBundle) -> bool {
+    bundle.content.iter().any(|packet| match packet {
+        OscPacket::Message(m) => m.addr == osc_contract::CONTROL_GUARD,
+        OscPacket::Bundle(inner) => holds_guard(inner),
+    })
 }
 
 /// Why a guarded bundle is refused, whole.
@@ -34,35 +63,63 @@ pub(crate) struct Refusal {
     pub message: String,
 }
 
-/// Check a guarded bundle against the current engine instance and profile
-/// generation. `Ok` gives the controls to apply, in order; every one of them
-/// is a plain `/omniphony/control/…` message. A bundle that is not well
-/// formed is refused as invalid before its guard is compared, so that a
-/// stale one and a malformed one are told apart.
-pub(crate) fn check(
-    bundle: &OscBundle,
-    instance_epoch: i32,
-    profile_generation: u32,
-) -> Result<impl Iterator<Item = &OscMessage>, Refusal> {
+/// Check a guarded bundle against what is current. `unconsumed` is what the
+/// datagram or frame held after the bundle decoded: a bundle cut short
+/// decodes as its first elements, and none of them is applied. `Ok` gives
+/// the controls to apply, in order; every one of them is a plain
+/// `/omniphony/control/…` message, and only the last may end what the guard
+/// validated. A bundle that is not well formed is refused as invalid before
+/// its guard is compared, so that a stale one and a malformed one are told
+/// apart.
+pub(crate) fn check<'a>(
+    bundle: &'a OscBundle,
+    unconsumed: &[u8],
+    current: Current,
+) -> Result<impl Iterator<Item = &'a OscMessage>, Refusal> {
     let invalid = |message: String| Refusal {
         code: osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS,
         message,
     };
+    if !unconsumed.is_empty() {
+        return Err(invalid(format!(
+            "the guarded bundle did not decode whole ({} bytes left over)",
+            unconsumed.len()
+        )));
+    }
     let Some(OscPacket::Message(guard)) = bundle.content.first() else {
         return Err(invalid("a guarded bundle starts with its guard".into()));
     };
+    if guard.addr != osc_contract::CONTROL_GUARD {
+        return Err(invalid(
+            "a guard opens its bundle; found elsewhere it guards nothing".into(),
+        ));
+    }
     let [OscType::Int(epoch), OscType::Int(generation)] = guard.args[..] else {
         return Err(invalid(
             "the guard takes [instance_epoch (int), profile_generation (int)]".into(),
         ));
     };
-    for packet in &bundle.content[1..] {
+    if bundle.timetag != IMMEDIATELY && later(bundle.timetag, current.now) {
+        return Err(invalid(
+            "a guarded bundle is applied on receipt: a timetag in the future is refused".into(),
+        ));
+    }
+    let controls = &bundle.content[1..];
+    for (i, packet) in controls.iter().enumerate() {
         match packet {
-            OscPacket::Message(msg) if guardable(&msg.addr) => {}
+            OscPacket::Message(msg) if guardable(&msg.addr) => {
+                if ends_what_is_guarded(&msg.addr) && i + 1 != controls.len() {
+                    return Err(invalid(format!(
+                        "{} changes what the guard validated: only the bundle's last control \
+                         may",
+                        quoted(&msg.addr)
+                    )));
+                }
+            }
             OscPacket::Message(msg) => {
                 return Err(invalid(format!(
                     "{} cannot be guarded: a guarded bundle holds controls only",
-                    msg.addr
+                    quoted(&msg.addr)
                 )));
             }
             OscPacket::Bundle(_) => {
@@ -72,22 +129,44 @@ pub(crate) fn check(
     }
     // The generation is a u32 count carried in an OSC int: compared as the
     // same 32 bits.
-    if epoch != instance_epoch || generation != profile_generation as i32 {
+    let generation_now = current.profile_generation as i32;
+    if current.ending {
+        return Err(Refusal {
+            code: osc_contract::CONTROL_ERROR_STALE_DESTINATION,
+            message: "not applied: the engine is restarting or stopping".into(),
+        });
+    }
+    if epoch != current.instance_epoch || generation != generation_now {
         return Err(Refusal {
             code: osc_contract::CONTROL_ERROR_STALE_DESTINATION,
             message: format!(
                 "not applied: validated for engine {epoch} and profile generation \
-                 {generation}, the current ones are {instance_epoch} and {}",
-                profile_generation as i32
+                 {generation}, the current ones are {} and {generation_now}",
+                current.instance_epoch
             ),
         });
     }
-    Ok(bundle.content[1..]
-        .iter()
-        .filter_map(|packet| match packet {
-            OscPacket::Message(msg) => Some(msg),
-            OscPacket::Bundle(_) => None,
-        }))
+    Ok(controls.iter().filter_map(|packet| match packet {
+        OscPacket::Message(msg) => Some(msg),
+        OscPacket::Bundle(_) => None,
+    }))
+}
+
+/// Whether timetag `a` is later than `b`.
+fn later(a: OscTime, b: OscTime) -> bool {
+    (a.seconds, a.fractional) > (b.seconds, b.fractional)
+}
+
+/// At most [`QUOTED_ADDRESS_MAX`] bytes of `address`, cut on a character.
+fn quoted(address: &str) -> &str {
+    if address.len() <= QUOTED_ADDRESS_MAX {
+        return address;
+    }
+    let mut end = QUOTED_ADDRESS_MAX;
+    while !address.is_char_boundary(end) {
+        end -= 1;
+    }
+    &address[..end]
 }
 
 /// A control a guarded bundle may carry: one the dispatch thread applies as
@@ -99,9 +178,42 @@ fn guardable(address: &str) -> bool {
         && address != osc_contract::CONTROL_MEASUREMENT
 }
 
+/// A control after which what the guard validated may no longer hold: a
+/// profile operation (it moves the generation, and a refused switch leaves
+/// the old profile active), a reload, or the engine's own lifecycle. Edits
+/// placed after one would land on whatever it left; so it may only be last.
+fn ends_what_is_guarded(address: &str) -> bool {
+    [
+        osc_contract::CONTROL_PROFILE_SWITCH,
+        osc_contract::CONTROL_PROFILE_CREATE,
+        osc_contract::CONTROL_PROFILE_DELETE,
+        osc_contract::CONTROL_PROFILE_RENAME,
+        osc_contract::CONTROL_RELOAD_CONFIG,
+        osc_contract::CONTROL_RESTART,
+        osc_contract::CONTROL_QUIT,
+        osc_contract::CONTROL_YIELD_PORT,
+        osc_contract::CONTROL_RESUME,
+    ]
+    .contains(&address)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NOW: OscTime = OscTime {
+        seconds: 4_000_000_000,
+        fractional: 0,
+    };
+
+    fn current(instance_epoch: i32, profile_generation: u32) -> Current {
+        Current {
+            instance_epoch,
+            profile_generation,
+            ending: false,
+            now: NOW,
+        }
+    }
 
     fn message(addr: &str, args: Vec<OscType>) -> OscPacket {
         OscPacket::Message(OscMessage {
@@ -110,14 +222,12 @@ mod tests {
         })
     }
 
+    fn at(timetag: OscTime, content: Vec<OscPacket>) -> OscBundle {
+        OscBundle { timetag, content }
+    }
+
     fn bundle(content: Vec<OscPacket>) -> OscBundle {
-        OscBundle {
-            timetag: rosc::OscTime {
-                seconds: 0,
-                fractional: 1,
-            },
-            content,
-        }
+        at(IMMEDIATELY, content)
     }
 
     fn guard(epoch: i32, generation: i32) -> OscPacket {
@@ -127,106 +237,153 @@ mod tests {
         )
     }
 
-    /// What becomes of `bundle` checked against `epoch` and `generation`.
-    fn code(bundle: &OscBundle, epoch: i32, generation: u32) -> &'static str {
-        match check(bundle, epoch, generation) {
+    fn switch() -> OscPacket {
+        message(
+            osc_contract::CONTROL_PROFILE_SWITCH,
+            vec![OscType::String("b".into())],
+        )
+    }
+
+    fn edit() -> OscPacket {
+        message(
+            osc_contract::CONTROL_ROOM_RATIO_REAR,
+            vec![OscType::Float(2.0)],
+        )
+    }
+
+    /// What becomes of `bundle` checked against `current`.
+    fn code(bundle: &OscBundle, current: Current) -> &'static str {
+        match check(bundle, &[], current) {
             Ok(_) => "applied",
             Err(refusal) => refusal.code,
         }
     }
 
     /// Current guard: the controls after it, in order. A stale epoch or
-    /// generation: none, as stale. Generations past `i32::MAX` compare as the
-    /// int the client was sent.
+    /// generation, or an engine about to restart or stop: none, as stale.
+    /// Generations past `i32::MAX` compare as the int the client was sent.
     #[test]
     fn a_guard_lets_its_controls_through_only_while_current() {
-        let controls = vec![
-            guard(7, 3),
-            message(
-                osc_contract::CONTROL_PROFILE_SWITCH,
-                vec![OscType::String("b".into())],
-            ),
-            message(
-                osc_contract::CONTROL_PROFILE_DELETE,
-                vec![OscType::String("a".into())],
-            ),
-        ];
-        let current = bundle(controls.clone());
-        let applied: Vec<&str> = check(&current, 7, 3)
+        let controls = vec![guard(7, 3), edit(), switch()];
+        let current_bundle = bundle(controls.clone());
+        let applied: Vec<&str> = check(&current_bundle, &[], current(7, 3))
             .unwrap()
             .map(|m| m.addr.as_str())
             .collect();
         assert_eq!(
             applied,
             [
-                osc_contract::CONTROL_PROFILE_SWITCH,
-                osc_contract::CONTROL_PROFILE_DELETE
+                osc_contract::CONTROL_ROOM_RATIO_REAR,
+                osc_contract::CONTROL_PROFILE_SWITCH
             ]
         );
-        let stale = bundle(controls);
+        let stale = osc_contract::CONTROL_ERROR_STALE_DESTINATION;
+        assert_eq!(code(&current_bundle, current(8, 3)), stale);
+        assert_eq!(code(&current_bundle, current(7, 4)), stale);
+        let ending = Current {
+            ending: true,
+            ..current(7, 3)
+        };
+        assert_eq!(code(&current_bundle, ending), stale);
         assert_eq!(
-            code(&stale, 8, 3),
-            osc_contract::CONTROL_ERROR_STALE_DESTINATION
+            code(&bundle(vec![guard(7, -1)]), current(7, u32::MAX)),
+            "applied"
         );
+        // A timetag not in the future: applied, as an immediate one is.
         assert_eq!(
-            code(&stale, 7, 4),
-            osc_contract::CONTROL_ERROR_STALE_DESTINATION
+            code(&at(NOW, vec![guard(7, 3), edit()]), current(7, 3)),
+            "applied"
         );
-        assert_eq!(code(&bundle(vec![guard(7, -1)]), 7, u32::MAX), "applied");
     }
 
     /// A bundle that is not a well-formed guarded one is refused whole, as
-    /// invalid, before its guard is compared: arguments missing or of
-    /// another type, a nested bundle, something that is not a control, or a
-    /// request the listener answers apart.
+    /// invalid, before its guard is compared: one cut short, arguments
+    /// missing or of another type, a timetag in the future, a nested
+    /// bundle, something that is not a control, a request the listener
+    /// answers apart, a guard elsewhere than first, or a control that
+    /// changes what the guard validated followed by another.
     #[test]
     fn a_malformed_guarded_bundle_is_refused_whole() {
-        let switch = || {
-            message(
-                osc_contract::CONTROL_PROFILE_SWITCH,
-                vec![OscType::String("b".into())],
-            )
+        let later = OscTime {
+            seconds: NOW.seconds + 60,
+            fractional: 0,
         };
         let cases = [
-            vec![message(osc_contract::CONTROL_GUARD, vec![OscType::Int(7)])],
-            vec![message(
+            bundle(vec![message(
+                osc_contract::CONTROL_GUARD,
+                vec![OscType::Int(7)],
+            )]),
+            bundle(vec![message(
                 osc_contract::CONTROL_GUARD,
                 vec![OscType::Int(7), OscType::Float(3.0)],
-            )],
-            vec![
+            )]),
+            bundle(vec![
                 message(
                     osc_contract::CONTROL_GUARD,
                     vec![OscType::Int(7), OscType::Int(3), OscType::Int(0)],
                 ),
-                switch(),
-            ],
-            vec![
+                edit(),
+            ]),
+            at(later, vec![guard(7, 3), edit()]),
+            bundle(vec![
                 guard(7, 3),
-                switch(),
-                OscPacket::Bundle(bundle(vec![switch()])),
-            ],
-            vec![guard(7, 3), message(osc_contract::REGISTER, vec![])],
-            vec![guard(7, 3), guard(7, 3)],
-            vec![
+                edit(),
+                OscPacket::Bundle(bundle(vec![edit()])),
+            ]),
+            bundle(vec![guard(7, 3), message(osc_contract::REGISTER, vec![])]),
+            bundle(vec![guard(7, 3), guard(7, 3)]),
+            bundle(vec![edit(), guard(7, 3)]),
+            bundle(vec![
+                edit(),
+                OscPacket::Bundle(bundle(vec![guard(7, 3), edit()])),
+            ]),
+            bundle(vec![
                 guard(7, 3),
                 message(osc_contract::CONTROL_STATE_REFRESH, vec![]),
-            ],
-            vec![
+            ]),
+            bundle(vec![
                 guard(7, 3),
                 message(osc_contract::CONTROL_MEASUREMENT, vec![]),
-            ],
+            ]),
+            bundle(vec![guard(7, 3), switch(), edit()]),
+            bundle(vec![
+                guard(7, 3),
+                message(osc_contract::CONTROL_RELOAD_CONFIG, vec![]),
+                edit(),
+            ]),
         ];
-        for content in cases {
-            let malformed = bundle(content);
+        for malformed in cases {
             // Stale as well: malformed is said first.
             assert_eq!(
-                code(&malformed, 8, 4),
+                code(&malformed, current(8, 4)),
                 osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS,
                 "{malformed:?}"
             );
+            assert!(holds_guard(&malformed), "{malformed:?}");
         }
-        assert!(opens(&bundle(vec![guard(7, 3)])));
-        assert!(!opens(&bundle(vec![switch(), guard(7, 3)])));
-        assert!(!opens(&bundle(vec![])));
+        // Whole, but with bytes left over that did not decode.
+        let whole = bundle(vec![guard(7, 3), edit()]);
+        let cut = check(&whole, &[0; 44], current(7, 3));
+        assert_eq!(
+            cut.err().map(|r| r.code),
+            Some(osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS)
+        );
+        assert!(!holds_guard(&bundle(vec![edit()])));
+        assert!(!holds_guard(&bundle(vec![])));
+    }
+
+    /// A refusal quotes at most a bounded part of the offending address, so
+    /// it can be sent whatever the request's size.
+    #[test]
+    fn a_refusal_stays_small_whatever_the_address() {
+        let long = format!("/x{}", "é".repeat(40_000));
+        let refused = check(
+            &bundle(vec![guard(7, 3), message(&long, vec![])]),
+            &[],
+            current(7, 3),
+        )
+        .err()
+        .unwrap();
+        assert!(refused.message.len() < 200, "{}", refused.message.len());
     }
 }
