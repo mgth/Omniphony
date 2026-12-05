@@ -83,6 +83,14 @@ impl Peer {
         }
     }
 
+    /// The address the peer sends from.
+    pub(crate) fn ip(&self) -> std::net::IpAddr {
+        match self {
+            Self::Udp(addr) => addr.ip(),
+            Self::Tcp(peer) => peer.addr.ip(),
+        }
+    }
+
     /// A stream client's liveness is its connection, not a heartbeat.
     pub(crate) fn is_stream(&self) -> bool {
         matches!(self, Self::Tcp(_))

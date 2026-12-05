@@ -14,6 +14,7 @@ mod decode;
 mod dispatch;
 mod export;
 mod gaintable;
+mod hrtf_upload;
 mod inbound;
 mod measurement;
 mod metadata_emit;
@@ -30,7 +31,10 @@ mod transport;
 pub use self::telemetry::MeterTimings;
 
 use self::client_registry::OscClientRegistry;
-use self::dispatch::{ControlOutcome, RealtimeSeqState, handle_control_message};
+use self::dispatch::{
+    ControlOutcome, RealtimeSeqState, handle_control_message, hrtf_upload_idle_pass,
+    hrtf_upload_owner_pass,
+};
 use self::export::{broadcast_live_state, send_live_state_to};
 use self::gaintable::GaintableCache;
 use self::peer::Peer;
@@ -675,6 +679,12 @@ impl OscSender {
             .name("osc-listener".into())
             .spawn(move || {
                 let mut realtime_seq = RealtimeSeqState::default();
+                // The SOFA upload in progress, if any: this thread's, so it
+                // goes when the listener does (standby, shutdown).
+                let mut hrtf_upload = hrtf_upload::HrtfUpload::default();
+                // When the last wait for a packet ended: what the loop spends
+                // from there to the next wait is not the upload's idleness.
+                let mut busy_since = std::time::Instant::now();
                 let mut measurement = control.as_ref().map(|ctrl|
                     measurement::Service::new(Arc::clone(ctrl), instance_epoch, host_handler.clone()));
                 // Serialized gain table is cached here and shared with the
@@ -840,7 +850,15 @@ impl OscSender {
                             );
                         }
                     }
-                    match inbound.recv_timeout(Duration::from_millis(200)) {
+                    let now = std::time::Instant::now();
+                    hrtf_upload_idle_pass(
+                        &mut hrtf_upload,
+                        now.saturating_duration_since(busy_since),
+                        now,
+                    );
+                    let received = inbound.recv_timeout(Duration::from_millis(200));
+                    busy_since = std::time::Instant::now();
+                    match received {
                         Ok(inbound::Inbound { bytes, from }) => {
                             let src = &from;
                             let len = bytes.len();
@@ -971,6 +989,7 @@ impl OscSender {
                                             ctrl,
                                             host_handler.as_ref(),
                                             &mut realtime_seq,
+                                            &mut hrtf_upload,
                                             &socket,
                                             &clients,
                                             &gaintable_cache,
@@ -1014,7 +1033,11 @@ impl OscSender {
                                 }
                             }
                         }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        // Nothing queued: whatever a closed connection
+                        // sent has been dispatched.
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            hrtf_upload_owner_pass(&mut hrtf_upload, busy_since);
+                        }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }

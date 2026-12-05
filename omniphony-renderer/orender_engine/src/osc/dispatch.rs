@@ -17,12 +17,14 @@ use runtime_control::osc::{
 };
 use runtime_control::osc::{
     parse_bool_arg, parse_f32_arg, parse_nonnegative_u32_arg, parse_positive_u32_arg,
+    parse_string_arg,
 };
 use runtime_control::osc_contract;
 
 use super::client_registry::OscClientRegistry;
 use super::export::{broadcast_live_state, export_current_layout, save_live_config};
 use super::gaintable::GaintableCache;
+use super::hrtf_upload::{self, Begin, End, HrtfUpload};
 use super::peer::Peer;
 use super::recompute::trigger_layout_recompute;
 use super::transport::{
@@ -67,6 +69,7 @@ pub(crate) struct Dispatch<'a> {
     control: &'a Arc<RendererControl>,
     host: Option<&'a Arc<dyn HostControlHandler>>,
     realtime_seq: &'a mut RealtimeSeqState,
+    hrtf_upload: &'a mut HrtfUpload<Peer>,
     socket: &'a Arc<UdpSocket>,
     clients: &'a Arc<OscClientRegistry>,
     gaintable_cache: &'a Arc<GaintableCache>,
@@ -134,6 +137,18 @@ pub(crate) static ENGINE_COMMANDS: &[Command<EngineHandler>] = &[
     Command::exact(osc_contract::CONTROL_BACKEND_FILE_LIST, backend_file_list),
     Command::exact(osc_contract::CONTROL_BACKEND_FILE_PUT, backend_file_put),
     Command::exact(osc_contract::CONTROL_LAYOUT_EXPORT, layout_export),
+    Command::exact(
+        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
+        hrtf_upload_begin,
+    ),
+    Command::exact(
+        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK,
+        hrtf_upload_chunk,
+    ),
+    Command::exact(
+        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
+        hrtf_upload_end,
+    ),
     Command::any(
         &[
             osc_contract::CONTROL_PROFILE_SWITCH,
@@ -144,6 +159,151 @@ pub(crate) static ENGINE_COMMANDS: &[Command<EngineHandler>] = &[
         profile,
     ),
 ];
+
+/// SOFA upload, for a Studio that does not share a filesystem with the
+/// renderer: see [`super::hrtf_upload`] for the transfer and how it ends.
+/// What is refused is logged, as it always was, and changes nothing.
+fn hrtf_upload_begin(d: &mut Dispatch) -> ControlOutcome {
+    let name = parse_string_arg(d.msg.args.first()).unwrap_or_default();
+    let total = match d.msg.args.get(1) {
+        Some(OscType::Int(total)) => i64::from(*total),
+        _ => 0,
+    };
+    let now = std::time::Instant::now();
+    match d.hrtf_upload.begin(d.src.clone(), &name, total, now) {
+        Begin::Started {
+            name,
+            total,
+            replaced,
+        } => {
+            if let Some(replaced) = replaced {
+                log::warn!("hrtf upload of {replaced} dropped: replaced by a new upload");
+            }
+            log::info!("hrtf upload started: {name} ({total} bytes) from {}", d.src);
+        }
+        Begin::BadName { .. } => log::info!("hrtf upload rejected: bad name {name:?}"),
+        Begin::BadSize { .. } => log::info!("hrtf upload rejected: bad size {total}"),
+    }
+    ControlOutcome::Handled
+}
+
+fn hrtf_upload_chunk(d: &mut Dispatch) -> ControlOutcome {
+    let (Some(OscType::Int(seq)), Some(OscType::Blob(data))) =
+        (d.msg.args.first(), d.msg.args.get(1))
+    else {
+        return ControlOutcome::Handled;
+    };
+    let Ok(seq) = u32::try_from(*seq) else {
+        return ControlOutcome::Handled;
+    };
+    let now = std::time::Instant::now();
+    if d.hrtf_upload.chunk(d.src, seq, data, now) == hrtf_upload::Chunk::Aborted {
+        log::info!("hrtf upload aborted: chunk out of sequence or oversize");
+    }
+    ControlOutcome::Handled
+}
+
+fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
+    let chunks = match d.msg.args.first() {
+        Some(OscType::Int(chunks)) => u32::try_from(*chunks).unwrap_or(0),
+        _ => 0,
+    };
+    let mut effects = ControlEffects::default();
+    match d.hrtf_upload.end(d.src, chunks) {
+        End::Complete { name, segments } => {
+            let dir = renderer::config::default_config_path()
+                .and_then(|p| p.parent().map(|d| d.join("hrtf")))
+                .unwrap_or_else(|| PathBuf::from("hrtf"));
+            match write_hrtf_file(&dir, &name, &segments) {
+                Ok(file) => {
+                    // The copy in memory goes before the engine loads the file.
+                    drop(segments);
+                    let path = file.to_string_lossy().into_owned();
+                    let source = renderer::binaural::HrirSource::Sofa(path.clone());
+                    let mut live = d.control.live.write();
+                    renderer::options::remember_hrir_file(&mut live.binaural, &source);
+                    live.binaural.hrir_source = source;
+                    drop(live);
+                    effects.mark_dirty = true;
+                    effects.log_message = Some(format!("hrtf upload complete, activated: {path}"));
+                }
+                Err(e) => effects.log_message = Some(format!("hrtf upload write failed: {e}")),
+            }
+        }
+        End::Incomplete {
+            received,
+            total,
+            chunks,
+            expected_chunks,
+        } => {
+            effects.log_message = Some(format!(
+                "hrtf upload incomplete, dropped: {received}/{total} bytes, \
+                 {chunks}/{expected_chunks} chunks"
+            ));
+        }
+        End::Ignored => {
+            effects.log_message =
+                Some("hrtf upload end ignored: its sender has no upload open".to_string());
+        }
+    }
+    apply_control_effects(
+        effects,
+        d.control,
+        d.host,
+        d.socket,
+        d.clients,
+        d.gaintable_cache,
+    )
+}
+
+/// Write a received upload, in order, as `dir/name`.
+fn write_hrtf_file(dir: &Path, name: &str, segments: &[Vec<u8>]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(name);
+    let mut file = std::fs::File::create(&path)?;
+    for segment in segments {
+        file.write_all(segment)?;
+    }
+    Ok(path)
+}
+
+/// The listener's look at the upload before each wait for a packet, `busy`
+/// being what it spent on everything else since the last wait ended: drop the
+/// upload it waited [`hrtf_upload::IDLE_TIMEOUT`] for a chunk of. Run on every
+/// turn of the loop, so other clients' traffic does not keep a dead upload
+/// alive (short of a listener so loaded that it never waits at all).
+pub(crate) fn hrtf_upload_idle_pass(
+    upload: &mut HrtfUpload<Peer>,
+    busy: std::time::Duration,
+    now: std::time::Instant,
+) {
+    upload.listener_was_busy(busy);
+    log_expired_upload(upload.expire(now, |_| false));
+}
+
+/// The listener's queue is empty: drop the upload whose owner's stream
+/// connection closed. Only then, because a connection's reader closes it
+/// after queueing everything it read — a client that sends its whole upload
+/// and hangs up has it dispatched first.
+pub(crate) fn hrtf_upload_owner_pass(upload: &mut HrtfUpload<Peer>, now: std::time::Instant) {
+    log_expired_upload(upload.expire(now, Peer::is_closed));
+}
+
+fn log_expired_upload(expired: Option<hrtf_upload::Expired>) {
+    if let Some(expired) = expired {
+        let why = match expired.why {
+            hrtf_upload::Expiry::Idle => "nothing received for too long",
+            hrtf_upload::Expiry::OwnerGone => "its client disconnected",
+        };
+        log::warn!(
+            "hrtf upload of {} dropped at {}/{} bytes: {why}",
+            expired.name,
+            expired.received,
+            expired.total
+        );
+    }
+}
 
 /// Named config profiles: switch / create / delete / rename
 /// (docs/config-profiles.md). In the engine's table, so the profile
@@ -166,6 +326,7 @@ pub(crate) fn handle_control_message(
     control: &Arc<RendererControl>,
     host: Option<&Arc<dyn HostControlHandler>>,
     realtime_seq: &mut RealtimeSeqState,
+    hrtf_upload: &mut HrtfUpload<Peer>,
     socket: &Arc<UdpSocket>,
     clients: &Arc<OscClientRegistry>,
     gaintable_cache: &Arc<GaintableCache>,
@@ -191,6 +352,7 @@ pub(crate) fn handle_control_message(
             control,
             host,
             realtime_seq,
+            hrtf_upload,
             socket,
             clients,
             gaintable_cache,
@@ -782,6 +944,251 @@ mod backend_file_request_tests {
     }
 }
 
+/// The upload controls as the listener dispatches them: one slot kept across
+/// messages, the sender taken from the packet. The transfer itself is tested
+/// in `hrtf_upload`.
+#[cfg(test)]
+mod hrtf_upload_tests {
+    use super::*;
+    use crate::osc::peer::StreamPeer;
+    use renderer::test_support::fixture_control;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::Ordering;
+
+    struct Engine {
+        control: Arc<RendererControl>,
+        upload: HrtfUpload<Peer>,
+        socket: Arc<UdpSocket>,
+    }
+
+    impl Engine {
+        fn new() -> Self {
+            Self {
+                control: fixture_control(),
+                upload: HrtfUpload::default(),
+                socket: Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+            }
+        }
+
+        fn send(&mut self, from: &Peer, addr: &str, args: Vec<OscType>) {
+            let outcome = handle_control_message(
+                &OscMessage {
+                    addr: addr.to_string(),
+                    args,
+                },
+                from,
+                &self.control,
+                None,
+                &mut RealtimeSeqState::default(),
+                &mut self.upload,
+                &self.socket,
+                &Arc::new(OscClientRegistry::new(std::time::Duration::from_secs(60))),
+                &Arc::new(GaintableCache::new()),
+            );
+            assert_eq!(outcome, ControlOutcome::Handled, "{addr}");
+        }
+
+        fn begin(&mut self, from: &Peer, name: &str, total: i32) {
+            self.send(
+                from,
+                osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
+                vec![OscType::String(name.into()), OscType::Int(total)],
+            );
+        }
+
+        fn chunk(&mut self, from: &Peer, seq: i32, data: &[u8]) {
+            self.send(
+                from,
+                osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK,
+                vec![OscType::Int(seq), OscType::Blob(data.to_vec())],
+            );
+        }
+
+        fn end(&mut self, from: &Peer, chunks: i32) {
+            self.send(
+                from,
+                osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
+                vec![OscType::Int(chunks)],
+            );
+        }
+
+        /// Nothing was selected and no Save is owed.
+        fn assert_nothing_activated(&self, before: &renderer::binaural::HrirSource) {
+            assert_eq!(&self.control.live.read().binaural.hrir_source, before);
+            assert!(!self.control.config_dirty.load(Ordering::Relaxed));
+        }
+    }
+
+    fn datagram(port: u16) -> Peer {
+        Peer::Udp(([127, 0, 0, 1], port).into())
+    }
+
+    fn stream() -> (Peer, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, address) = listener.accept().unwrap();
+        (Peer::Tcp(StreamPeer::new(server, address)), client)
+    }
+
+    /// The transfer belongs to the peer that began it: another peer's chunks
+    /// and `end` are ignored, and the owner's `end` that does not match drops
+    /// it. Nothing is selected on the way.
+    #[test]
+    fn a_transfer_is_its_senders_and_a_mismatched_end_drops_it() {
+        let mut engine = Engine::new();
+        let before = engine.control.live.read().binaural.hrir_source.clone();
+        let (owner, other) = (datagram(40001), datagram(40002));
+
+        engine.begin(&owner, "set.sofa", 8);
+        engine.chunk(&owner, 0, b"0123");
+        engine.chunk(&other, 1, b"XXXX");
+        engine.chunk(&other, 9, b"XXXX");
+        engine.end(&other, 2);
+        assert_eq!(
+            engine.upload.received_bytes(),
+            4,
+            "the owner's transfer stands"
+        );
+
+        // A negative count never matches: how a sender gives a transfer up,
+        // even one whose every byte arrived.
+        engine.chunk(&owner, 1, b"4567");
+        engine.end(&owner, -1);
+        assert!(!engine.upload.is_open());
+        engine.assert_nothing_activated(&before);
+
+        // What follows a dropped transfer finds nothing to act on.
+        engine.chunk(&owner, 2, b"89ab");
+        engine.end(&owner, 2);
+        assert!(!engine.upload.is_open());
+        engine.assert_nothing_activated(&before);
+    }
+
+    /// Malformed controls open nothing and leave an open transfer usable.
+    #[test]
+    fn malformed_upload_controls_change_nothing() {
+        let mut engine = Engine::new();
+        let peer = datagram(40003);
+        let begin = osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN;
+        engine.send(&peer, begin, Vec::new());
+        engine.send(&peer, begin, vec![OscType::String("a.sofa".into())]);
+        engine.begin(&peer, "a.sofa", -5);
+        engine.begin(&peer, "../a.txt", 8);
+        assert!(!engine.upload.is_open());
+
+        engine.begin(&peer, "a.sofa", 8);
+        let chunk = osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK;
+        engine.send(&peer, chunk, Vec::new());
+        engine.send(&peer, chunk, vec![OscType::Int(0)]);
+        engine.send(
+            &peer,
+            chunk,
+            vec![OscType::Int(-1), OscType::Blob(vec![0; 4])],
+        );
+        assert!(engine.upload.is_open());
+        assert_eq!(engine.upload.received_bytes(), 0);
+    }
+
+    /// A stream client that disconnects mid-upload: the listener's next pass
+    /// with an empty queue drops the transfer, without waiting for the idle
+    /// time — and not before, since what the client sent before hanging up
+    /// may still be queued. A datagram peer has no connection to lose and is
+    /// left to the idle time.
+    #[test]
+    fn a_closed_connection_drops_its_transfer_once_the_queue_is_empty() {
+        let mut engine = Engine::new();
+        let now = std::time::Instant::now();
+        let (owner, _client) = stream();
+        engine.begin(&owner, "set.sofa", 8);
+        engine.chunk(&owner, 0, b"0123");
+        hrtf_upload_owner_pass(&mut engine.upload, now);
+        assert!(
+            engine.upload.is_open(),
+            "a live connection keeps its transfer"
+        );
+
+        let Peer::Tcp(connection) = &owner else {
+            unreachable!()
+        };
+        connection.close();
+        // Packets still queued: the per-turn pass leaves it, and the rest of
+        // what the client sent is taken.
+        hrtf_upload_idle_pass(&mut engine.upload, std::time::Duration::ZERO, now);
+        engine.chunk(&owner, 1, b"4567");
+        assert_eq!(engine.upload.received_bytes(), 8);
+        hrtf_upload_owner_pass(&mut engine.upload, now);
+        assert!(!engine.upload.is_open());
+
+        let owner = datagram(40004);
+        engine.begin(&owner, "set.sofa", 8);
+        hrtf_upload_owner_pass(&mut engine.upload, now);
+        assert!(engine.upload.is_open());
+    }
+
+    /// A Studio on this machine starts on datagrams and moves to its stream
+    /// connection when it is up (`upload_chunks_follow_the_link` on its side):
+    /// the transfer follows it, and another machine's messages do not pass
+    /// for it.
+    #[test]
+    fn a_transfer_follows_the_studio_onto_its_stream_connection() {
+        let mut engine = Engine::new();
+        let (stream, _client) = stream();
+        let datagrams = datagram(40005);
+        let elsewhere = Peer::Udp(([192, 0, 2, 7], 40005).into());
+
+        engine.begin(&elsewhere, "set.sofa", 8);
+        engine.chunk(&stream, 0, b"0123");
+        assert_eq!(engine.upload.received_bytes(), 0, "another host's transfer");
+
+        engine.begin(&datagrams, "set.sofa", 8);
+        engine.chunk(&datagrams, 0, b"0123");
+        engine.chunk(&stream, 1, b"4567");
+        assert_eq!(engine.upload.received_bytes(), 8);
+        // Now the connection's: its closing drops it.
+        let Peer::Tcp(connection) = &stream else {
+            unreachable!()
+        };
+        connection.close();
+        hrtf_upload_owner_pass(&mut engine.upload, std::time::Instant::now());
+        assert!(!engine.upload.is_open());
+    }
+
+    /// The idle pass credits the listener's busy time before it compares
+    /// the clock: an upload whose chunks waited behind a slow message
+    /// survives it, and one the listener waited for in vain is dropped.
+    #[test]
+    fn the_idle_pass_drops_an_idle_upload_and_spares_a_delayed_one() {
+        let mut engine = Engine::new();
+        let owner = datagram(40006);
+        let long = hrtf_upload::IDLE_TIMEOUT * 2;
+        let later = std::time::Instant::now() + long;
+
+        engine.begin(&owner, "set.sofa", 8);
+        hrtf_upload_idle_pass(&mut engine.upload, long, later);
+        assert!(
+            engine.upload.is_open(),
+            "the listener was busy all that time"
+        );
+
+        engine.begin(&owner, "set.sofa", 8);
+        hrtf_upload_idle_pass(&mut engine.upload, std::time::Duration::ZERO, later);
+        assert!(!engine.upload.is_open());
+    }
+
+    #[test]
+    fn a_received_file_is_written_in_order() {
+        let dir = std::env::temp_dir().join(format!("orender-hrtf-upload-{}", std::process::id()));
+        let segments = vec![b"0123".to_vec(), b"4567".to_vec(), b"89".to_vec()];
+        let path = write_hrtf_file(&dir.join("hrtf"), "set.sofa", &segments).unwrap();
+        assert_eq!(path, dir.join("hrtf").join("set.sofa"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
+        // A second upload of the same name replaces the file.
+        write_hrtf_file(&dir.join("hrtf"), "set.sofa", &segments[..1]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// Process-lifecycle controls from another machine (#680, step 4).
 #[cfg(test)]
 mod lifecycle_tests {
@@ -799,6 +1206,7 @@ mod lifecycle_tests {
             &fixture_control(),
             None,
             &mut RealtimeSeqState::default(),
+            &mut HrtfUpload::default(),
             &socket,
             &Arc::new(OscClientRegistry::new(std::time::Duration::from_secs(60))),
             &Arc::new(GaintableCache::new()),
@@ -891,6 +1299,7 @@ mod notify_tests {
             control,
             None,
             &mut RealtimeSeqState::default(),
+            &mut HrtfUpload::default(),
             &wire.engine,
             &wire.clients,
             &wire.gaintable_cache,
