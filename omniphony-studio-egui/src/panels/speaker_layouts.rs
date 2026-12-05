@@ -34,14 +34,19 @@ impl StudioSpike {
         // wrap instead, as the web's flex row does.
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!frozen && !self.layout_transfer.busy(), |ui| {
+                // A choice that would be refused once made is not started.
+                let can_choose = self.choice_opens(self.draft_scope.context());
                 if ui
-                    .button(t("config.presets"))
+                    .add_enabled(can_choose, egui::Button::new(t("config.presets")))
                     .on_hover_text(t("config.presetsHint"))
                     .clicked()
                 {
                     self.import_layout(true);
                 }
-                if ui.button(t("config.import")).clicked() {
+                if ui
+                    .add_enabled(can_choose, egui::Button::new(t("config.import")))
+                    .clicked()
+                {
                     self.import_layout(false);
                 }
                 // Choosing a layout is essential; editing one is not.

@@ -11,6 +11,7 @@ pub mod config;
 pub mod control;
 pub mod diagnostics;
 pub mod engine_deploy;
+pub mod frame_hold;
 pub mod json_store;
 pub mod mpv_bridge;
 pub mod peak_hold;

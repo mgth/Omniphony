@@ -707,12 +707,16 @@ impl StudioSpike {
         let path = file.path.clone();
         let name = file.name.clone();
         let host = self.host.clone();
+        // The upload activates the file: it is this frame's profile's.
+        let Some(owner) = self.draft_scope.context().cloned() else {
+            return;
+        };
         if let Some(browser) = &mut self.sofa_browser {
             browser.status(format!("Uploading {name} to the renderer…"), false);
         }
         self.start_sofa_job(move || Job::Uploaded {
             name,
-            result: sofa::upload_to_renderer(&host, &dir, &path),
+            result: sofa::upload_to_renderer(&host, &owner, &dir, &path),
         });
     }
 

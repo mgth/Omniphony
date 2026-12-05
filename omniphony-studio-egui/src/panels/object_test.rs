@@ -403,10 +403,9 @@ impl StudioSpike {
                 None => widgets::note(ui, t("objectTest.clipNone")),
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let local = crate::host::commands::app::renderer_is_local(&self.host);
                 if ui
                     .add_enabled(
-                        local && self.file_picker.is_none(),
+                        self.frame_picker_opens(true),
                         egui::Button::new(t("objectTest.clipChoose")),
                     )
                     .clicked()

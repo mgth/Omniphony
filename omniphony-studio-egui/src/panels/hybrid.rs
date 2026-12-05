@@ -386,9 +386,14 @@ fn backend_row(
                 .truncate()
                 .show_ui(ui, |ui| {
                     for (value, label) in options {
-                        if ui.selectable_label(value == current, label).clicked()
-                            && value != current
-                        {
+                        // By its value: a press on one released on the
+                        // option that took its place is no click.
+                        let clicked = ui
+                            .push_id(value, |ui| {
+                                ui.selectable_label(value == current, label).clicked()
+                            })
+                            .inner;
+                        if clicked && value != current {
                             chosen = Some(value.clone());
                         }
                     }

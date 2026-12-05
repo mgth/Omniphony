@@ -102,8 +102,106 @@ pub struct OscStats {
     /// arrival or out of the playout queue) or a reconnection, and by a
     /// session-bound commit from its validation to its last queued command
     /// (`DraftContext::commit`, `SessionToken::with_current`): the profile or the session cannot change
-    /// between the two. Taken before the model's lock, never under it.
-    pub apply_gate: Mutex<()>,
+    /// between the two. Taken before the model's lock and before the
+    /// connection request's, never under either. A frontend also holds it
+    /// for the length of a frame ([`ApplyGate::hold_frame`]).
+    pub apply_gate: ApplyGate,
+}
+
+/// The gate between the listener applying what the renderer sent and
+/// whoever needs the session and the profile to stay what they are
+/// meanwhile. One thread has it at a time and may take it again while it
+/// has it: a commit made during a frame that holds the gate does not wait
+/// for itself.
+#[derive(Default)]
+pub struct ApplyGate {
+    held: Mutex<GateHeld>,
+    freed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct GateHeld {
+    by: Option<std::thread::ThreadId>,
+    depth: usize,
+    /// Whether one of `depth` is a frame's hold, which no guard gives back.
+    frame: bool,
+}
+
+/// The gate, until dropped, on the thread that took it.
+pub struct ApplyGuard<'a>(&'a ApplyGate, std::marker::PhantomData<*const ()>);
+
+impl Drop for ApplyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.give_back(false);
+    }
+}
+
+impl ApplyGate {
+    /// Take the gate, waiting for another thread to be done with it.
+    pub fn lock(&self) -> ApplyGuard<'_> {
+        self.take(false);
+        ApplyGuard(self, std::marker::PhantomData)
+    }
+
+    /// The gate if no other thread has it.
+    pub fn try_lock(&self) -> Option<ApplyGuard<'_>> {
+        let me = std::thread::current().id();
+        let mut held = self.held.lock().unwrap();
+        if held.by.is_some_and(|by| by != me) {
+            return None;
+        }
+        held.by = Some(me);
+        held.depth += 1;
+        Some(ApplyGuard(self, std::marker::PhantomData))
+    }
+
+    /// Hold the gate for a frame: from before the frame reads its input to
+    /// after it drew, the listener applies nothing, so the picture a
+    /// gesture is read against, the one drawn and the one its commands are
+    /// queued for are the same. Held once however often it is asked; given
+    /// back by [`Self::release_frame`] on the same thread.
+    pub fn hold_frame(&self) {
+        self.take(true);
+    }
+
+    /// End the frame's hold, if this thread has one.
+    pub fn release_frame(&self) {
+        self.give_back(true);
+    }
+
+    fn take(&self, frame: bool) {
+        let me = std::thread::current().id();
+        let mut held = self.held.lock().unwrap();
+        while held.by.is_some_and(|by| by != me) {
+            held = self.freed.wait(held).unwrap();
+        }
+        if frame {
+            if held.by == Some(me) && held.frame {
+                return;
+            }
+            held.frame = true;
+        }
+        held.by = Some(me);
+        held.depth += 1;
+    }
+
+    fn give_back(&self, frame: bool) {
+        let mut held = self.held.lock().unwrap();
+        if held.by != Some(std::thread::current().id()) {
+            return;
+        }
+        if frame {
+            if !held.frame {
+                return;
+            }
+            held.frame = false;
+        }
+        held.depth -= 1;
+        if held.depth == 0 {
+            held.by = None;
+            self.freed.notify_all();
+        }
+    }
 }
 
 /// When the renderer last said goodbye (`STATE_SHUTDOWN`). A renderer that
@@ -230,7 +328,7 @@ impl OscStats {
             stream_link: AtomicBool::new(false),
             send_window: SendWindow::default(),
             goodbye: Goodbye::default(),
-            apply_gate: Mutex::new(()),
+            apply_gate: ApplyGate::default(),
         })
     }
 
@@ -431,7 +529,7 @@ fn listener_loop(
                 // The renderer went away, or the port was not an engine's:
                 // register again, which tries the stream again when allowed.
                 if stats.registered.swap(false, Ordering::Relaxed) {
-                    let _applying = stats.apply_gate.lock().unwrap();
+                    let _applying = stats.apply_gate.lock();
                     end_registration(&mut live.lock().unwrap());
                 }
                 repaint_pending = true;
@@ -458,8 +556,11 @@ fn listener_loop(
                 match decode_datagram(packet) {
                     Ok(packet) => {
                         let mut outcome = PacketOutcome::default();
+                        // When it arrived, not when a frame in progress
+                        // let it through.
+                        let arrived = Instant::now();
                         {
-                            let _applying = stats.apply_gate.lock().unwrap();
+                            let _applying = stats.apply_gate.lock();
                             let mut model = live.lock().unwrap();
                             handle_packet(
                                 &packet,
@@ -467,7 +568,7 @@ fn listener_loop(
                                 &stats,
                                 &mut outcome,
                                 &mut playout,
-                                Instant::now(),
+                                arrived,
                             );
                             if outcome.producer_changed {
                                 playout.reset();
@@ -531,7 +632,7 @@ fn listener_loop(
         if playout.next_due_in(now) == Some(Duration::ZERO) {
             let mut outcome = PacketOutcome::default();
             {
-                let _applying = stats.apply_gate.lock().unwrap();
+                let _applying = stats.apply_gate.lock();
                 let mut model = live.lock().unwrap();
                 playout.release_due(now, |m| {
                     handle_message(&m, &mut model, &stats, &mut outcome);
@@ -579,7 +680,7 @@ fn listener_loop(
                     last_snapshot_request = Instant::now();
                     playout.reset();
                     {
-                        let _applying = stats.apply_gate.lock().unwrap();
+                        let _applying = stats.apply_gate.lock();
                         let mut model = live.lock().unwrap();
                         apply_connection_reset(&mut model, request);
                     }
@@ -701,7 +802,7 @@ fn listener_loop(
                     log::warn!("[osc] heartbeat timeout, re-registering");
                     stats.registered.store(false, Ordering::Relaxed);
                     {
-                        let _applying = stats.apply_gate.lock().unwrap();
+                        let _applying = stats.apply_gate.lock();
                         end_registration(&mut live.lock().unwrap());
                     }
                     repaint_pending = true;

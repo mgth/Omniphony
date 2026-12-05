@@ -126,8 +126,8 @@ impl DraftContext {
     /// already queued or in flight when the renderer changes profile is not
     /// recalled: only the renderer can refuse it.
     pub fn commit<R>(&self, state: &SharedState, work: impl FnOnce() -> R) -> Option<R> {
+        let _applying = state.stats.apply_gate.lock();
         let request = state.connection_request.lock().unwrap();
-        let _applying = state.stats.apply_gate.lock().unwrap();
         {
             let mut live = state.inner.lock().unwrap();
             if live.pending_connection_request.is_some()
@@ -279,8 +279,8 @@ impl SessionToken {
     /// renderer message announcing another profile or session is not
     /// applied between the validation and the caller's last command.
     pub fn with_current<R>(&self, state: &SharedState, work: impl FnOnce() -> R) -> Option<R> {
+        let _applying = state.stats.apply_gate.lock();
         let request = state.connection_request.lock().unwrap();
-        let _applying = state.stats.apply_gate.lock().unwrap();
         {
             let live = state.inner.lock().unwrap();
             if !self.eligible
@@ -320,8 +320,8 @@ impl SessionToken {
     /// Runs on the application thread after the worker returns. Filesystem
     /// access is already finished; only validation/model/ordered commands remain.
     pub fn apply(self, state: &SharedState, mut layout: Layout) -> Result<(), String> {
+        let _applying = state.stats.apply_gate.lock();
         let request = state.connection_request.lock().unwrap();
-        let _applying = state.stats.apply_gate.lock().unwrap();
         let mut live = state.inner.lock().unwrap();
         if !self.eligible
             || live.pending_connection_request.is_some()
@@ -895,13 +895,80 @@ mod tests {
         let held = context.commit(&state, || {
             (
                 state.connection_request.try_lock().is_err(),
-                state.stats.apply_gate.try_lock().is_err(),
+                // The listener is another thread, and waits; the commit's
+                // own thread may take the gate again.
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| state.stats.apply_gate.try_lock().is_none())
+                        .join()
+                        .unwrap()
+                }),
                 // The model itself is free: the commands lock it.
                 state.inner.try_lock().is_ok(),
             )
         });
         assert_eq!(held, Some((true, true, true)));
-        assert!(state.stats.apply_gate.try_lock().is_ok());
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| assert!(state.stats.apply_gate.try_lock().is_some()))
+                .join()
+                .unwrap()
+        });
+    }
+
+    /// A frame that holds the gate commits without waiting for itself, and
+    /// the listener still waits until the frame gives the gate back: no
+    /// renderer message is applied between a frame's input and its last
+    /// command.
+    #[test]
+    fn a_frame_holds_the_gate_through_its_commits() {
+        let state = super::super::tests::state();
+        let free = |state: &SharedState| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| state.stats.apply_gate.try_lock().is_some())
+                    .join()
+                    .unwrap()
+            })
+        };
+        state.hold_picture();
+        state.hold_picture();
+        let context = DraftContext::of(&state);
+        assert_eq!(context.commit(&state, || free(&state)), Some(false));
+        let token = SessionToken::of_owner(&state, &context);
+        assert_eq!(token.with_current(&state, || ()), Some(()));
+        assert!(!free(&state), "a commit's end is not the frame's");
+        state.release_picture();
+        assert!(free(&state), "asked twice, the frame held it once");
+        state.release_picture();
+        assert!(free(&state));
+    }
+
+    /// What the listener applies waits for the frame, and goes through
+    /// once it ended.
+    #[test]
+    fn the_listener_waits_for_the_frame_to_end() {
+        let state = super::super::tests::state();
+        state.hold_picture();
+        let applied = std::sync::atomic::AtomicBool::new(false);
+        let reached = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                reached.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _applying = state.stats.apply_gate.lock();
+                state.inner.lock().unwrap().app.active_profile = Some("B".into());
+                applied.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let during = DraftContext::of(&state);
+            while !reached.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!applied.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(during.is_current(&state));
+            state.release_picture();
+        });
+        assert!(applied.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     /// A document of the renderer's is saved to the session and profile it
