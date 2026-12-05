@@ -70,7 +70,7 @@ pub fn collect(engine: &mut Engine, chunks: Vec<RenderedAudio>, into: &mut Block
 
 /// A fresh, empty directory under cargo's per-target scratch space: one per
 /// call, as the tests of a target run in parallel in one process.
-fn private_config_dir() -> PathBuf {
+pub fn private_config_dir() -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "engine-config-{}-{}",
