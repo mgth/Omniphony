@@ -358,6 +358,7 @@ pub(crate) const ERROR_MESSAGE_MAX: usize = 256;
 /// marked with `…`, `max` bytes at most in all.
 pub(crate) fn bounded(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
     const CUT: &str = "…";
+    debug_assert!(max >= CUT.len(), "a bound shorter than its marker");
     if text.len() <= max {
         return text.into();
     }
@@ -436,19 +437,32 @@ mod tests {
         (len, reply.args)
     }
 
+    /// Every control address the engine knows, families included, is
+    /// echoed whole when refused.
+    #[test]
+    fn every_known_control_address_fits_the_echo() {
+        for address in osc_contract::ALL_CONTROL {
+            assert!(address.len() <= ECHOED_ADDRESS_MAX, "{address}");
+        }
+    }
+
     /// A short address and message are echoed as sent; a long one, up to
     /// the largest a datagram holds, comes back cut and marked, and the
     /// refusal is still sent and small.
     #[test]
     fn a_control_error_echoes_a_bounded_address_and_message() {
-        let short = "/omniphony/control/nope";
+        let short = osc_contract::CONTROL_ROOM_RATIO_REAR;
         let (_, args) = control_error_for(short, "unknown control address");
         assert_eq!(args[0], OscType::String(short.into()));
         assert_eq!(args[2], OscType::String("unknown control address".into()));
 
         for size in [400, 65_000] {
             // Multi-byte characters, so a cut must find a boundary.
-            let long = format!("/omniphony/control/{}", "é".repeat(size / 2));
+            let long = format!(
+                "{}{}",
+                osc_contract::CONTROL_OBJECT_PREFIX,
+                "é".repeat(size / 2)
+            );
             let (len, args) = control_error_for(&long, &long);
             assert!(len < 1024, "{size}: a {len}-byte reply");
             let OscType::String(echoed) = &args[0] else {

@@ -136,7 +136,8 @@ carries what a client needs to notice either. The contract crate's
   count wraps; compare it for equality only.
 - **Control errors** — a control the engine does not apply is answered, to
   its sender only, with `/omniphony/state/control_error [address, code,
-  message]`. `code` is one of `unknown_address` (no handler knows it),
+  message]`. An `address` longer than 64 bytes comes back cut to 64, and a
+  `message` longer than 256 cut to 256, each ending in `…`. `code` is one of `unknown_address` (no handler knows it),
   `invalid_arguments` (its handler refused the arguments; a grouped
   `/control/options` write reports the pairs it dropped and applies the
   rest), `not_applied` (a catalogued address nothing on this engine took: its

@@ -62,6 +62,8 @@ pub(crate) fn handle_profile_message(
         return true;
     };
     let name = name.trim().to_string();
+    // As the client sent it, so bounded where a reply quotes it.
+    let shown = super::transport::bounded(&name, super::transport::ECHOED_ADDRESS_MAX);
     let Some(path) = control.config_path() else {
         log::warn!("OSC {addr}: no config path available");
         return true;
@@ -70,7 +72,7 @@ pub(crate) fn handle_profile_message(
     // A file that fails to parse is refused outright: every operation below
     // ends in a write, which would replace it with defaults.
     let refuse = |e: anyhow::Error| {
-        let message = format!("profile operation '{name}' refused: {e}");
+        let message = format!("profile operation '{shown}' refused: {e}");
         log::warn!("OSC {addr}: {message}");
         broadcast_string(
             socket,
@@ -101,7 +103,7 @@ pub(crate) fn handle_profile_message(
         // half-apply its params on the previous layout while reporting
         // success.
         if let Err(e) = resolve_profile_layout(config.profiles.get(&name)) {
-            let message = format!("profile switch '{name}' refused: {e}");
+            let message = format!("profile switch '{shown}' refused: {e}");
             log::warn!("OSC {addr}: {message}");
             broadcast_string(
                 socket,
@@ -126,7 +128,7 @@ pub(crate) fn handle_profile_message(
     if is_switch && matches!(msg.args.get(1), Some(OscType::String(mode)) if mode == "save") {
         broadcast_string(socket, clients, osc_contract::STATE_CONFIG_SAVE_ERROR, "");
         if let Err(e) = runtime_control::persist::save_live_config(control, host_ref) {
-            let message = format!("profile switch '{name}' not done: save failed: {e}");
+            let message = format!("profile switch '{shown}' not done: save failed: {e}");
             log::error!("OSC {addr}: {message}");
             broadcast_string(
                 socket,
@@ -690,6 +692,22 @@ mod tests {
                 "{addr}: {errors:?}"
             );
         }
+    }
+
+    /// A refusal broadcast to every client quotes the profile name the
+    /// client sent bounded, whatever its length.
+    #[test]
+    fn a_refusal_quotes_a_bounded_profile_name() {
+        let (path, control) = two_profiles_with_an_unsaved_edit("long-name");
+        std::fs::write(&path, "profiles: [ unterminated\n").unwrap();
+        let long = "é".repeat(20_000);
+        let errors = run(&control, osc_contract::CONTROL_PROFILE_CREATE, &[&long]);
+        assert!(!errors.is_empty());
+        for error in &errors {
+            assert!(!error.contains(&long[..200]), "{} bytes", error.len());
+            assert!(error.len() < 2_000, "{} bytes", error.len());
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// The engine came up on defaults because the file failed to parse, and
