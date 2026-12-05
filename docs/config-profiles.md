@@ -46,7 +46,12 @@ Design rules:
   and the `config.live.yaml` sidecar all keep operating on `config.render`
   exactly as before. That section *is* the active profile. Live OSC tweaks
   therefore persist into the active profile with **zero changes** to the
-  existing persistence machinery.
+  existing persistence machinery — as long as the profile the engine runs is
+  the one the file has active. When it is not (a live handoff restored over a
+  file switched meanwhile), the engine's writes go to the profile it runs,
+  under `profiles:`, and `render:` and `active_profile` stay the file's: see
+  "Which profile a write lands in" in
+  [persistence-policy.md](persistence-policy.md).
 - **`profiles:` mirrors every profile by name**, including the active one.
   `Config::save()` upserts `profiles[active_profile] = render` before
   serialising, so the mirror can never be more current than `render:` when
@@ -140,7 +145,7 @@ Primitive operations, composed by Studio:
 |--------------------------------------|----------------|--------|
 | `/omniphony/control/profile/switch`  | `s name`, `s "save"`? | switch as above |
 | `/omniphony/control/profile/create`  | `s name`       | live state → `profiles[name]` (no switch; the active profile's file untouched) |
-| `/omniphony/control/profile/delete`  | `s name`       | remove; refused for the active profile |
+| `/omniphony/control/profile/delete`  | `s name`       | remove; refused for the active profile (the one the engine runs, and the one the file has active) |
 | `/omniphony/control/profile/rename`  | `s old, s new` | rename key; follows `active_profile` if it was active |
 | `/omniphony/state/profiles`          | `s json`       | broadcast `{"active": …, "names": […]}` |
 

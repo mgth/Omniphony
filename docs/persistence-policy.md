@@ -87,6 +87,55 @@ edits: a switch discards them unless it carries `"save"` (the full Save first,
 no switch if it fails), create copies the live state into the new profile
 only, rename and delete leave them pending.
 
+### Which profile a write lands in
+
+An engine writes the profile it **runs**: the one the configuration its live
+state was last seeded from names active — the file at a start, a live-handoff
+sidecar it restored, the state it adopted on resuming from standby, a Reload,
+a profile switch. It publishes that name as the active one of
+`/state/profiles` (`RendererControl::running_profile`). The file can have
+another profile active by then: a handoff restored over a file that was
+switched or edited meanwhile. The profile the file has active, and that
+profile's `render`, are the file's: a running engine changes them only when
+that is the profile it runs.
+
+- **Save** (`/control/save_config`, a switch sent with `"save"`) writes the
+  whole live state into the running profile's section: `render` when the file
+  has that profile active, its `profiles` entry otherwise. A running profile
+  the file does not have is made, from what a new file starts from
+  (`render.osc: true`) and nothing of the file's active profile. A file that
+  does not exist (any more) has no active profile to leave alone: the write
+  that makes it makes the running profile its active one.
+- **The handoff sidecar** is the running profile's: it names that profile
+  active and holds the live state over that profile's section, with the
+  file's own active profile kept as a `profiles` entry, so the next instance
+  runs, and saves, the same profile.
+- **A targeted view write** (recenter, calibration, the cadences) goes to the
+  running profile's section, and never makes one: where the file has no such
+  profile, the value stays in the live state and the Save writes it. A
+  pending sidecar is amended only when it is that profile's.
+- **Profile operations** are about the running profile: switching to it is
+  the no-op, the profile the file has active is a target like any other,
+  create copies the live state over the running profile's section, a rename
+  of the running profile keeps it running under the new name, and it cannot
+  be deleted, and no other profile can be created under, or renamed to, its
+  name, also where the file does not have it yet. Create, rename and delete
+  leave the file's active profile where it is.
+
+What a Save keeps is therefore the running profile's content, not which
+profile the next start runs: a start reads the file's active profile, and a
+running profile saved under `profiles:` is there to switch to. The same goes
+for the machine-level input plumbing (`input_mode`, `input_pipe`,
+`live_input`, the bridge paths): saved into a profile the file does not have
+active, it is not what the next start reads, and a switch to that profile
+carries the outgoing `render`'s over it (`docs/config-profiles.md`).
+
+A control no host seeded (no profiles view set) runs no profile of its own:
+its writes follow the file's active one. Any write realigns the `profiles`
+mirror of the file's active profile with its `render`, as before.
+`--save-config` is not a live write: it saves the configuration the command
+line resolved, as the active profile of the file.
+
 A config read differently than it is written — one from before
 `render.evaluation_grid`, migrated when the bridges load
 (`docs/multi-bridge.md`) — is marked unsaved and left as it is on disk: the
@@ -198,6 +247,11 @@ Written rules drift; these fail the build instead:
   `PersistOp` (a write that bypasses Save) must be one of the view-state
   exceptions above, and only the Save handler, the profile operations and the
   shutdown handoff may call the whole-state writers.
+- `persist::tests::running_profile` (in `runtime_control`) and the profile
+  operation tests of `orender_engine` — with one profile running and another
+  active in the file, the Save, the handoff, each `PersistOp` and each
+  profile operation write the running profile and leave the other as it
+  was.
 - `live_options_conformance::every_option_dirties_on_a_change_and_only_then`
   — every registry option lights the Save button on a real change and never
   on a re-send of the current value.
