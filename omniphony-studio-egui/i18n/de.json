@@ -844,7 +844,7 @@
   "binaural.reverbSize": "Raumgröße (×)",
   "binaural.reverbBassDecay": "Bassabklingen (× RT60)",
   "binaural.reverbTrebleDecay": "Höhenabklingen (× RT60)",
-  "binaural.headTrackingTitle": "Kopfverfolgung (Sensors2OSC)",
+  "binaural.headTrackingTitle": "Kopfverfolgung",
   "binaural.recenter": "Zentrieren",
   "binaural.calibrateAxes": "Achsen kalibrieren",
   "binaural.calibratePromptLeft": "Kopf nach links drehen, dann erneut drücken.",
@@ -1042,5 +1042,14 @@
   "help.sourceBounds": "Eine Box, in der der Renderer Quellen hört. Ist sie aktiv, wird jede Quelle außerhalb stummgeschaltet: ein Objekt nach seiner Position, ein Bed-Kanal nach der seines Lautsprechers. Ziehen Sie eine Kante der Box im Grundriss oder in der Seitenansicht, um diese Seite zu verschieben, oder ziehen Sie innerhalb der Box, um sie ganz zu verschieben. Grau gezeichnete Quellen sind stumm. Eine Seite an der Wand begrenzt auf dieser Seite nichts.",
   "help.sourceBounds.enabled": "Schaltet jede Quelle außerhalb der Box stumm. Eine Kante zu verschieben oder eine Vorgabe zu wählen schaltet sie ein. Aus bleibt die Box erhalten, schaltet aber nichts stumm.",
   "help.sourceBounds.presets": "Höhen behält alles über der Bed-Ebene, Boden die Bed-Ebene und darunter; die Grenze liegt einen halben Schritt über Ohrhöhe, bei der feinsten Höhenauflösung eines Streams. Vorn und Hinten behalten die Hälften vor und hinter dem Hörer. Alle gibt jede Quelle zurück.",
-  "sourceBounds.rowExcluded": "Außerhalb der Quellgrenzen: nicht gerendert"
+  "sourceBounds.rowExcluded": "Außerhalb der Quellgrenzen: nicht gerendert",
+  "binaural.sony.title": "Sony-Kopfverfolgung",
+  "binaural.sony.connect": "Verbinden",
+  "binaural.sony.disconnect": "Trennen",
+  "binaural.sony.disconnected": "Sony-Eingang ausgeschaltet.",
+  "binaural.sony.waiting": "Warten auf UDP 127.0.0.1:4243.",
+  "binaural.sony.receiving": "Sony-Ausrichtung wird empfangen.",
+  "binaural.sony.stale": "Seit 2 Sekunden keine gültige Messung; letzte Pose bleibt erhalten.",
+  "binaural.sony.error": "Sony-Eingang konnte nicht geöffnet werden.",
+  "binaural.sony.help": "Sony Head Tracker separat starten. Python-Brücke und andere JSON-Empfänger vorher beenden. Nach dem Verbinden nach vorne schauen und zentrieren; bei Bedarf Achsen kalibrieren. Renderer-Einstellungen werden erst mit Speichern gesichert."
 }

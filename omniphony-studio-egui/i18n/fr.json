@@ -844,7 +844,7 @@
   "binaural.reverbSize": "Taille de la pièce (×)",
   "binaural.reverbBassDecay": "Décroissance des graves (× RT60)",
   "binaural.reverbTrebleDecay": "Décroissance des aigus (× RT60)",
-  "binaural.headTrackingTitle": "Suivi de tête (Sensors2OSC)",
+  "binaural.headTrackingTitle": "Suivi de tête",
   "binaural.recenter": "Recentrer",
   "binaural.calibrateAxes": "Calibrer les axes",
   "binaural.calibratePromptLeft": "Tournez la tête à gauche, puis appuyez de nouveau.",
@@ -1042,5 +1042,14 @@
   "help.sourceBounds": "Une boîte dans laquelle le moteur entend les sources. Active, elle coupe toute source hors d'elle : un objet selon sa position, un canal du bed selon celle de son haut-parleur. Faites glisser un bord de la boîte sur le plan ou le profil pour déplacer ce côté, ou glissez à l'intérieur pour la déplacer entière. Les sources dessinées en gris sont celles qui sont coupées. Un côté laissé contre le mur ne borne rien de ce côté.",
   "help.sourceBounds.enabled": "Coupe toute source hors de la boîte. Déplacer un bord ou choisir un préréglage l'active. Désactivée, la boîte est gardée mais ne coupe rien.",
   "help.sourceBounds.presets": "Hauteurs garde tout ce qui est au-dessus de la couche du bed, Sol la couche du bed et en dessous ; la limite est un demi-pas au-dessus du niveau des oreilles, à la résolution de hauteur la plus fine d'un flux. Avant et Arrière gardent les moitiés devant et derrière l'auditeur. Tout rend toutes les sources.",
-  "sourceBounds.rowExcluded": "Hors des bornes des sources : non rendu"
+  "sourceBounds.rowExcluded": "Hors des bornes des sources : non rendu",
+  "binaural.sony.title": "Suivi Sony",
+  "binaural.sony.connect": "Connecter",
+  "binaural.sony.disconnect": "Déconnecter",
+  "binaural.sony.disconnected": "Entrée Sony désactivée.",
+  "binaural.sony.waiting": "En attente sur UDP 127.0.0.1:4243.",
+  "binaural.sony.receiving": "Réception de l’orientation Sony.",
+  "binaural.sony.stale": "Aucun échantillon valide depuis 2 secondes ; dernière pose conservée.",
+  "binaural.sony.error": "Impossible d’ouvrir l’entrée Sony.",
+  "binaural.sony.help": "Lancez Sony Head Tracker séparément. Arrêtez le pont Python et les autres récepteurs JSON. Regardez devant vous puis recentrez ; calibrez les axes si nécessaire. Enregistrez les réglages du moteur avec Enregistrer."
 }

@@ -18,6 +18,7 @@ pub mod mpv_config;
 pub mod object_test;
 pub mod operations;
 pub mod overlay;
+pub mod sony_tracker;
 pub mod speaker_test;
 pub mod updates;
 pub mod virtual_bed;
@@ -53,6 +54,7 @@ impl Tick {
 #[derive(Default)]
 pub struct Services {
     pub meters: meters::Meters,
+    pub sony_tracker: sony_tracker::SonyTracker,
     pub speaker_test: speaker_test::SpeakerTest,
     pub gain_tables: interests::GainTables,
     pub idle_feed: interests::IdleFeed,
@@ -69,6 +71,7 @@ impl Services {
         let mut next: Option<Instant> = None;
         for tick in [
             self.meters.tick(state, now),
+            self.sony_tracker.tick(state, now),
             backend_files::tick(state, now),
             self.speaker_test.tick(state, now),
             self.gain_tables.tick(state, now),

@@ -844,7 +844,7 @@
   "binaural.reverbSize": "Room size (×)",
   "binaural.reverbBassDecay": "Bass decay (× RT60)",
   "binaural.reverbTrebleDecay": "Treble decay (× RT60)",
-  "binaural.headTrackingTitle": "Head tracking (Sensors2OSC)",
+  "binaural.headTrackingTitle": "Head tracking",
   "binaural.recenter": "Recenter",
   "binaural.calibrateAxes": "Calibrate axes",
   "binaural.calibratePromptLeft": "Turn your head left, then press again.",
@@ -1042,5 +1042,14 @@
   "help.sourceBounds": "A box the renderer hears sources in. While it is on, every source outside it is muted: an object by its position, a bed channel by its speaker's. Drag an edge of the box on the plan or the side view to move that side, or drag inside the box to move it whole. Sources drawn grey are the ones muted. A side left at the wall bounds nothing on that side.",
   "help.sourceBounds.enabled": "Mutes every source outside the box. Moving an edge or choosing a preset turns it on. Off, the box is kept but mutes nothing.",
   "help.sourceBounds.presets": "Heights keeps everything above the bed layer, Floor the bed layer and below; they split half a step above ear level, at the finest height a stream codes. Front and Rear keep the halves in front of and behind the listener. All gives every source back.",
-  "sourceBounds.rowExcluded": "Outside the source bounds: not rendered"
+  "sourceBounds.rowExcluded": "Outside the source bounds: not rendered",
+  "binaural.sony.title": "Sony tracking",
+  "binaural.sony.connect": "Connect",
+  "binaural.sony.disconnect": "Disconnect",
+  "binaural.sony.disconnected": "Sony input is off.",
+  "binaural.sony.waiting": "Waiting on UDP 127.0.0.1:4243.",
+  "binaural.sony.receiving": "Receiving Sony orientation.",
+  "binaural.sony.stale": "No valid sample for 2 seconds; last pose retained.",
+  "binaural.sony.error": "Could not open the Sony input.",
+  "binaural.sony.help": "Run Sony Head Tracker separately. Stop the Python bridge or other JSON consumers first. Face forward and recenter after connecting; calibrate axes if needed. Renderer tracking options are saved only with Save."
 }
