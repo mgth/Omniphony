@@ -747,13 +747,7 @@ impl Engine {
             // handoff that names another sensor must not cost that profile
             // its calibration for the rest of the session.
             if let Some(name) = running_profile.as_deref() {
-                // Read quietly: a file that fails to parse is reported below.
-                let permanent = Config::load(path).ok();
-                crate::renderer_build::seed_permanent_frames(
-                    &control,
-                    permanent.as_ref().and_then(|p| p.profile_render(name)),
-                    render_cfg.as_ref(),
-                );
+                crate::renderer_build::seed_saved_frames(&control, path, name, render_cfg.as_ref());
             }
             // Diagnose whether that path actually loaded or silently fell back
             // to defaults — `render_cfg` above can't tell us, since

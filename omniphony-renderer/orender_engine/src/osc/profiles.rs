@@ -322,6 +322,14 @@ pub(crate) fn adopt_handoff_live_state(
     // the Save refusal keys on follows the state, as at boot.
     let status = renderer::config::live_load_status(&path, &config, restored);
     apply_switched_profile(&config, control, socket, clients, gaintable_cache);
+    // As at a start: the saved profile's frames for the sensors the adopted
+    // state does not name.
+    crate::renderer_build::seed_saved_frames(
+        control,
+        &path,
+        config.active_profile_name(),
+        config.render.as_ref(),
+    );
     control.set_config_status(Some(status.as_str().into()));
     if restored {
         // Sidecar state only ever lived in that file, so it is unsaved by
@@ -594,6 +602,51 @@ mod tests {
             .unwrap();
         adopt_handoff_live_state(&control, &socket, &clients, &gaintable_cache);
         assert_eq!(control.config_status().as_deref(), Some("loaded"));
+
+        renderer::config::discard_live_sidecar(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A standby resume adopting a handoff on another sensor keeps the saved
+    /// profile's frames for the sensor the file names, as a start does.
+    #[test]
+    fn a_standby_resume_keeps_the_saved_sensors_frames() {
+        use renderer::binaural::{HeadPose, HeadTrackingSource};
+        let dir =
+            std::env::temp_dir().join(format!("orender-resume-frames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let tracked = |yaml: &str| -> Config {
+            let mut config = config_with_layout("7.1.4");
+            config.render.as_mut().unwrap().binaural = Some(serde_yaml_ng::from_str(yaml).unwrap());
+            config
+        };
+        tracked("head_tracking:\n  osc_address: /first\n  axes_quat: [0.5, 0.5, 0.5, 0.5]\n")
+            .save(&path)
+            .unwrap();
+        tracked("head_tracking:\n  osc_address: /second\n")
+            .save_without_backup(&renderer::config::live_sidecar_path(&path))
+            .unwrap();
+
+        let control = fixture_control();
+        control.set_config_path(path.clone());
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        let gaintable_cache = Arc::new(GaintableCache::new());
+        adopt_handoff_live_state(&control, &socket, &clients, &gaintable_cache);
+
+        let frame = |address: &str| {
+            control.live.write().binaural.tracking.address = Some(address.into());
+            control
+                .live
+                .read()
+                .binaural
+                .tracking
+                .frame_of(HeadTrackingSource::Osc)
+        };
+        assert_eq!(frame("/second").axes, HeadPose::identity());
+        assert_eq!(frame("/first").axes, HeadPose::from_quat_array([0.5; 4]));
 
         renderer::config::discard_live_sidecar(&path);
         let _ = std::fs::remove_dir_all(&dir);
