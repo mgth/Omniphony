@@ -364,6 +364,12 @@ pub struct HeadTracking {
     /// Shared, so that a copy of the params (the render thread's own rare
     /// writes make one) neither copies nor compares the text.
     pub address: Option<Arc<str>>,
+    /// While `address` is off: the address whose sensor the OSC frames
+    /// belong to (the config's `osc_sensor`, or the address turned off),
+    /// so that what this state writes into a config (a Save, a handoff, a
+    /// new profile) names that sensor, and its frames go with it. `None`
+    /// while `address` is set.
+    pub osc_sensor: Option<Arc<str>>,
     /// Value format of the payload.
     pub format: HeadTrackingFormat,
     /// Exponential smoothing in [0, 1): 0 = instant, higher = smoother/laggier.
@@ -608,6 +614,7 @@ impl Default for HeadTracking {
             source_choices: 0,
             sony_port: DEFAULT_SONY_PORT,
             address: None,
+            osc_sensor: None,
             format: HeadTrackingFormat::Auto,
             smoothing: 0.2,
             invert: false,
