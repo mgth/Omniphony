@@ -87,7 +87,7 @@ impl StudioSpike {
                             .truncate()
                             .show_ui(ui, |ui| {
                                 for option in &options {
-                                    ui.selectable_value(&mut chosen, option.clone(), option);
+                                    widgets::option_value(ui, &mut chosen, option, option);
                                 }
                             })
                     });
@@ -104,7 +104,9 @@ impl StudioSpike {
                     )
                 });
             if chosen != mode {
-                engine::control_drc_mode(&self.host, chosen);
+                // The choice of the renderer and profile shown, not of one a
+                // reconnection is replacing.
+                self.commit_draft(|host| engine::control_drc_mode(host, chosen));
             }
             if weight_changed {
                 engine::control_drc_weight(&self.host, (percent / 100.0) as f32);

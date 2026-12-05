@@ -260,6 +260,8 @@
   "input.bridges.add": "Añadir…",
   "input.bridges.addTitle": "Elegir una biblioteca de bridge de decodificación y añadirla a la lista",
   "input.bridges.addRemote": "El renderer se ejecuta en otra máquina: escribe abajo la ruta del bridge en esa máquina",
+  "input.bridges.addConnecting": "Se está estableciendo una conexión: la lista se podrá editar cuando termine",
+  "files.pickRemote": "El renderer se ejecuta en otra máquina: no se puede elegir para él un archivo de esta",
   "input.bridges.auto": "Ninguno configurado: el renderer carga todos los bridges que descubre. Añadir uno sustituye el descubrimiento.",
   "input.bridges.autoNone": "Ninguno configurado, y el descubrimiento automático no encontró ninguno: el renderer funciona sin decodificador.",
   "input.bridges.remove": "Quitar de la lista",

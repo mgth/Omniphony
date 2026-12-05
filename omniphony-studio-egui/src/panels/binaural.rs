@@ -180,6 +180,9 @@ impl StudioSpike {
         let mut chosen = source.clone();
         let mut browse = false;
         let mut browse_brir = false;
+        // A room response is chosen as a path of this machine.
+        let local = crate::host::commands::app::renderer_is_local(&self.host);
+        let can_pick = self.frame_picker_opens(true);
         Group::new("HRTF")
             .help("help.binaural.hrtf")
             .actions(|ui| {
@@ -192,10 +195,15 @@ impl StudioSpike {
                 if source == "brir" {
                     // A room response is a local file of the renderer's:
                     // the native picker, not the HRTF database browser.
-                    browse_brir = ui
-                        .button(t("backend.file.browse"))
-                        .on_hover_text(t("binaural.brirBrowseTitle"))
-                        .clicked();
+                    let button = ui
+                        .add_enabled(can_pick, egui::Button::new(t("backend.file.browse")))
+                        .on_hover_text(t("binaural.brirBrowseTitle"));
+                    browse_brir = if local {
+                        button
+                    } else {
+                        button.on_disabled_hover_text(t("files.pickRemote"))
+                    }
+                    .clicked();
                 }
                 widgets::bounded_combo(ui, 160.0, |ui, w| {
                     egui::ComboBox::from_id_salt("hrir-source")
@@ -562,14 +570,16 @@ impl StudioSpike {
             },
         );
         if chosen != tracking {
-            cmd::control_brir_head_tracking(
-                &self.host,
-                match chosen {
-                    "on" => Some(true),
-                    "off" => Some(false),
-                    _ => None,
-                },
-            );
+            self.commit_draft(|host| {
+                cmd::control_brir_head_tracking(
+                    host,
+                    match chosen {
+                        "on" => Some(true),
+                        "off" => Some(false),
+                        _ => None,
+                    },
+                )
+            });
         }
         let mut max_length = number(doc, &["brir", "maxLengthS"], 2.0) as f32;
         if widgets::value_slider_help(
@@ -619,7 +629,12 @@ impl StudioSpike {
             ),
             other => other.to_owned(),
         };
-        cmd::control_hrir_source(&self.host, value);
+        if !self.commit_draft(|host| cmd::control_hrir_source(host, value)) {
+            // Refused: the parameters shown go back to the renderer's, also
+            // when it reports the very ones it reported before, so the
+            // choice that was not sent is not sent with the next edit.
+            self.hrir_params_seen = None;
+        }
     }
 
     fn distance_block(&mut self, ui: &mut Ui, doc: Option<&serde_json::Value>, path: BinauralPath) {
@@ -903,18 +918,25 @@ impl StudioSpike {
             t("binaural.oscAddressLabel"),
             "help.binaural.oscAddress",
             |ui| {
-                self.head_address_edit.show(
-                    ui,
-                    "tracking-address",
-                    &address,
-                    "/android/rotationvector",
-                    170.0,
-                    true,
-                )
+                // Typed where it can be committed: not while a connection
+                // is being made.
+                let settled =
+                    crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+                ui.add_enabled_ui(settled, |ui| {
+                    self.head_address_edit.show(
+                        ui,
+                        "tracking-address",
+                        &address,
+                        "/android/rotationvector",
+                        170.0,
+                        true,
+                    )
+                })
+                .inner
             },
         );
         if let Some(address) = edited {
-            cmd::control_head_tracking_address(&self.host, address);
+            self.commit_draft(|host| cmd::control_head_tracking_address(host, address));
         }
 
         let format = text(doc, &["tracking", "format"]).unwrap_or_else(|| "auto".to_owned());
@@ -942,7 +964,7 @@ impl StudioSpike {
             },
         );
         if chosen != format {
-            cmd::control_head_tracking_format(&self.host, chosen.clone());
+            self.commit_draft(|host| cmd::control_head_tracking_format(host, chosen.clone()));
         }
 
         let mut smoothing = number(doc, &["tracking", "smoothing"], 0.2) as f32;

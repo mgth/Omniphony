@@ -207,6 +207,21 @@ impl SharedState {
     }
 
     /// Read the model. Writing it is a command's job.
+    /// Keep the picture still for a frame: until [`Self::release_picture`]
+    /// nothing the renderer sends is applied, so the session, the profile
+    /// and every value are, for the whole frame, the ones its input was
+    /// read against. For the thread that draws; asked again before it was
+    /// released, it is the same hold. Nothing the frame does may wait for
+    /// the listener.
+    pub fn hold_picture(&self) {
+        self.stats.apply_gate.hold_frame();
+    }
+
+    /// End the hold of [`Self::hold_picture`], if there is one.
+    pub fn release_picture(&self) {
+        self.stats.apply_gate.release_frame();
+    }
+
     pub fn read(&self) -> ModelRead<'_> {
         ModelRead(self.inner.lock().unwrap())
     }

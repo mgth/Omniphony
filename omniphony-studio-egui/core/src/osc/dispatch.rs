@@ -131,6 +131,17 @@ pub struct Live {
     pub snapshot_epoch: u64,
     /// Layout imports must not outlive a transport reset or local profile intent.
     pub(crate) layout_context_generation: u64,
+    /// When an edit refused for a connection or profile change was last
+    /// logged.
+    pub(crate) edit_refusal_logged: Option<std::time::Instant>,
+    /// The rename of a speaker being followed (`commands::speakers`).
+    pub(crate) speaker_rename: Option<SpeakerRename>,
+    /// A rename stopped being followed since the name field last asked:
+    /// the speaker at its place became another one.
+    pub(crate) speaker_rename_ended: bool,
+    /// Advanced each time the renderer's messages put another speaker at
+    /// the place followed: what a choice in progress for it is bound to.
+    pub(crate) speaker_row_epoch: u64,
     /// Latest reserved DNS intent and latest reconnect not yet drained by the
     /// transport. Kept separately: a newer DNS failure must not make an older
     /// queued reconnect look complete to a native file picker.
@@ -335,6 +346,10 @@ pub struct StagedGroup {
     /// `/state/host_options`).
     pub pending: bool,
 }
+
+/// A speaker's rename in progress: its place, the name its field was opened
+/// on, and the names it may show while the renderer answers.
+pub type SpeakerRename = (usize, String, Vec<String>);
 
 impl Live {
     /// The `staged` groups the schema declares, in schema order, each with
@@ -617,6 +632,10 @@ impl Live {
             last_frame_reset: None,
             snapshot_epoch: 0,
             layout_context_generation: 0,
+            edit_refusal_logged: None,
+            speaker_rename: None,
+            speaker_rename_ended: false,
+            speaker_row_epoch: 0,
             pending_connection_request: None,
             queued_connection_request: None,
             started: Instant::now(),
@@ -1063,7 +1082,16 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             snapshot_if(apply_monitoring_domain_state(&mut live.app, &value))
         }
         OscEvent::StateProfiles { value } => {
-            snapshot_if(apply_profiles_domain_state(&mut live.app, &value))
+            // Another profile announced is another context for what is being
+            // typed or chosen, also when the one of before is announced
+            // again before anything looked (A, B, A between two frames). The
+            // same profile announced again is not.
+            let before = live.app.active_profile.clone();
+            let applied = apply_profiles_domain_state(&mut live.app, &value);
+            if live.app.active_profile != before {
+                live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
+            }
+            snapshot_if(applied)
         }
         OscEvent::StateDebugSpeakerGaintableMeta { value } => {
             gaintable_on_meta(&value);

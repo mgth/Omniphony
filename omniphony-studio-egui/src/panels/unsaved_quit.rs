@@ -126,9 +126,17 @@ impl StudioSpike {
                         }),
                     );
                     if save.clicked() {
-                        self.unsaved_quit_error = None;
-                        engine::request_save_config(&self.host);
-                        self.unsaved_quit = UnsavedQuit::Saving;
+                        // For the renderer and profile the question was
+                        // asked about, and not behind a reconnection.
+                        if self.commit_draft(engine::request_save_config) {
+                            self.unsaved_quit_error = None;
+                            self.unsaved_quit = UnsavedQuit::Saving;
+                        } else {
+                            self.unsaved_quit_error = Some(
+                                "Not saved: the renderer connection or profile is changing."
+                                    .to_owned(),
+                            );
+                        }
                     }
                     if ui.button(t("unsaved.quitWithoutSaving")).clicked() {
                         self.unsaved_quit = UnsavedQuit::Confirmed;
@@ -151,7 +159,8 @@ impl StudioSpike {
         if engine::has_unsaved_edits(&self.host) {
             self.reload_confirm_open = true;
         } else {
-            engine::control_reload_config(&self.host);
+            // For the renderer shown, and not behind a reconnection.
+            self.commit_draft(engine::control_reload_config);
         }
     }
 
@@ -172,8 +181,11 @@ impl StudioSpike {
                 ui.add_space(theme::PANEL_GAP);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t("unsaved.reloadDiscard")).clicked() {
-                        engine::control_reload_config(&self.host);
-                        self.reload_confirm_open = false;
+                        // Refused (the connection is changing): the
+                        // question stays, to be answered again.
+                        if self.commit_draft(engine::control_reload_config) {
+                            self.reload_confirm_open = false;
+                        }
                     }
                     if ui.button(t("common.cancel")).clicked() {
                         self.reload_confirm_open = false;

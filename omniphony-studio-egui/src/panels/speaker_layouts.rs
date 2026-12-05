@@ -34,15 +34,20 @@ impl StudioSpike {
         // wrap instead, as the web's flex row does.
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!frozen && !self.layout_transfer.busy(), |ui| {
+                // A choice that would be refused once made is not started.
+                let can_choose = self.choice_opens(self.draft_scope.context());
                 if ui
-                    .button(t("config.presets"))
+                    .add_enabled(can_choose, egui::Button::new(t("config.presets")))
                     .on_hover_text(t("config.presetsHint"))
                     .clicked()
                 {
-                    self.layout_transfer.import(&self.host, true);
+                    self.import_layout(true);
                 }
-                if ui.button(t("config.import")).clicked() {
-                    self.layout_transfer.import(&self.host, false);
+                if ui
+                    .add_enabled(can_choose, egui::Button::new(t("config.import")))
+                    .clicked()
+                {
+                    self.import_layout(false);
                 }
                 // Choosing a layout is essential; editing one is not.
                 if self.advanced {
@@ -104,5 +109,14 @@ impl StudioSpike {
     /// One line into the log overlay.
     pub(crate) fn log(&self, level: &str, target: &str, message: impl Into<String>) {
         crate::host::commands::app::push_log(&self.host, level, target, message.into());
+    }
+}
+
+impl StudioSpike {
+    /// Import for the owner of the frame the button was drawn in.
+    fn import_layout(&mut self, presets: bool) {
+        if let Some(owner) = self.draft_scope.context() {
+            self.layout_transfer.import(&self.host, presets, owner);
+        }
     }
 }
