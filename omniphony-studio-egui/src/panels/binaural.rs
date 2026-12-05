@@ -574,14 +574,16 @@ impl StudioSpike {
             },
         );
         if chosen != tracking {
-            cmd::control_brir_head_tracking(
-                &self.host,
-                match chosen {
-                    "on" => Some(true),
-                    "off" => Some(false),
-                    _ => None,
-                },
-            );
+            self.commit_draft(|host| {
+                cmd::control_brir_head_tracking(
+                    host,
+                    match chosen {
+                        "on" => Some(true),
+                        "off" => Some(false),
+                        _ => None,
+                    },
+                )
+            });
         }
         let mut max_length = number(doc, &["brir", "maxLengthS"], 2.0) as f32;
         if widgets::value_slider_help(
@@ -631,7 +633,7 @@ impl StudioSpike {
             ),
             other => other.to_owned(),
         };
-        cmd::control_hrir_source(&self.host, value);
+        self.commit_draft(|host| cmd::control_hrir_source(host, value));
     }
 
     fn distance_block(&mut self, ui: &mut Ui, doc: Option<&serde_json::Value>, path: BinauralPath) {
@@ -968,7 +970,7 @@ impl StudioSpike {
                     });
                 }
                 TrackingEdit::Format(format) => {
-                    cmd::control_head_tracking_format(&self.host, format);
+                    self.commit_draft(|host| cmd::control_head_tracking_format(host, format));
                 }
             }
         }

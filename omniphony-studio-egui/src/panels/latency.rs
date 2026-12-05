@@ -135,7 +135,7 @@ impl StudioSpike {
             });
         });
         if chosen != clock {
-            resampling::set_source_clock(&self.host, &chosen);
+            self.commit_draft(|host| resampling::set_source_clock(host, &chosen));
         }
         for (index, (setting, label, help, speed, decimals, suffix)) in ROWS.into_iter().enumerate()
         {

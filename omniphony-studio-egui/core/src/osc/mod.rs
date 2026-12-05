@@ -49,6 +49,15 @@ const PLAYOUT_TICK: Duration = Duration::from_millis(4);
 /// While `osc_snapshot_ready` is false, re-register this often (host value).
 const SNAPSHOT_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 const RECV_BUF: usize = 65_536;
+/// How many packets wait for a frame to end before the listener waits with
+/// them: a frame lasts milliseconds, and what a renderer sends in that time
+/// is far below this.
+const WAITING_MAX: usize = 1024;
+/// The same in bytes received.
+const WAITING_BYTES_MAX: usize = 4 * 1024 * 1024;
+/// How long the listener waits for a frame to end before going on to the
+/// controls to send; it is woken when the frame ends.
+const GATE_PATIENCE: Duration = Duration::from_millis(2);
 /// While a local renderer is reached by datagrams, how often the stream is
 /// tried again: after a stream closed (the next one may already be up), and
 /// for an engine that came up with the stream after this client registered.
@@ -149,6 +158,22 @@ impl ApplyGate {
         let mut held = self.held.lock().unwrap();
         if held.by.is_some_and(|by| by != me) {
             return None;
+        }
+        held.by = Some(me);
+        held.depth += 1;
+        Some(ApplyGuard(self, std::marker::PhantomData))
+    }
+
+    /// The gate once no other thread has it, waiting `patience` at most:
+    /// woken when it is given back, so a short gap between two frames is
+    /// not slept through.
+    pub fn lock_within(&self, patience: Duration) -> Option<ApplyGuard<'_>> {
+        let me = std::thread::current().id();
+        let until = Instant::now() + patience;
+        let mut held = self.held.lock().unwrap();
+        while held.by.is_some_and(|by| by != me) {
+            let left = until.checked_duration_since(Instant::now())?;
+            held = self.freed.wait_timeout(held, left).unwrap().0;
         }
         held.by = Some(me);
         held.depth += 1;
@@ -497,6 +522,10 @@ fn listener_loop(
     // waits no longer than the window, so the last packet of a burst still gets
     // its frame when nothing follows it.
     let mut repaint_pending = false;
+    // What arrived while a frame held its picture, to apply in order once
+    // it ended.
+    let mut waiting: std::collections::VecDeque<(OscPacket, Instant, usize)> = Default::default();
+    let mut waiting_bytes = 0usize;
     let mut read_timeout = READ_TIMEOUT;
     let mut last_snapshot_request = Instant::now();
     let mut register = register;
@@ -547,70 +576,11 @@ fn listener_loop(
                     .last_packet_ms
                     .store(stats.start.elapsed().as_millis() as u64, Ordering::Relaxed);
                 match decode_datagram(packet) {
+                    // With when it arrived, not when a frame in progress
+                    // let it through.
                     Ok(packet) => {
-                        let mut outcome = PacketOutcome::default();
-                        // When it arrived, not when a frame in progress
-                        // let it through.
-                        let arrived = Instant::now();
-                        {
-                            let _applying = stats.apply_gate.lock();
-                            let mut model = live.lock().unwrap();
-                            handle_packet(
-                                &packet,
-                                &mut model,
-                                &stats,
-                                &mut outcome,
-                                &mut playout,
-                                arrived,
-                            );
-                            if outcome.producer_changed {
-                                playout.reset();
-                            }
-                            model.playout_delay = playout.delay(Instant::now());
-                            // Asked here, where the model is locked anyway:
-                            // packets keep coming (meters, the heartbeat
-                            // acks), so a lost reply is asked again soon.
-                            outcome.refresh = model.state_sync.refresh_due(Instant::now());
-                        }
-                        // A state update went missing: the snapshot again,
-                        // and nothing else.
-                        if outcome.refresh
-                            && let Some(addr) = register
-                        {
-                            log::debug!("[osc] state generation fell behind, asking for a refresh");
-                            send_int(
-                                &mut link,
-                                &socket,
-                                addr,
-                                crate::osc_contract::CONTROL_STATE_REFRESH,
-                                i32::from(port),
-                            );
-                        }
-                        if outcome.reregister
-                            && let Some(addr) = register
-                        {
-                            if outcome.lost_registration {
-                                // Once per episode, on the transition: the
-                                // unknown-client reply keeps arriving on the
-                                // renderer's own heartbeat cadence, so logging
-                                // every one of them at `warn` would repeat
-                                // indefinitely.
-                                log::warn!(
-                                    "[osc] renderer does not know this client; re-registering"
-                                );
-                            } else {
-                                log::debug!(
-                                    "[osc] renderer does not know this client; re-registering"
-                                );
-                            }
-                            register_with(&mut link, &backoff, &socket, addr, port, metering);
-                        }
-                        if outcome.ack {
-                            last_ack = Instant::now();
-                        }
-                        if outcome.change != Change::None {
-                            repaint_pending = true;
-                        }
+                        waiting_bytes += n;
+                        waiting.push_back((packet, Instant::now(), n));
                     }
                     Err(e) => log::debug!("[osc] undecodable packet ({n} bytes): {e:?}"),
                 }
@@ -618,13 +588,93 @@ fn listener_loop(
             Some(_) | None => {}
         }
 
+        // What arrived goes into the model, in order, unless a frame is
+        // holding its picture: it then waits here, and the listener goes
+        // on to what does not touch the model (the controls to send, a
+        // test's STOP among them, the heartbeat), instead of waiting with
+        // it. Beyond `WAITING_MAX` the listener waits for the frame.
+        while !waiting.is_empty() {
+            let applying = if waiting.len() >= WAITING_MAX || waiting_bytes >= WAITING_BYTES_MAX {
+                Some(stats.apply_gate.lock())
+            } else {
+                // Woken when the frame ends, and no longer than a control
+                // may wait to leave.
+                stats.apply_gate.lock_within(GATE_PATIENCE)
+            };
+            let Some(applying) = applying else { break };
+            let Some((packet, arrived, size)) = waiting.pop_front() else {
+                break;
+            };
+            waiting_bytes -= size;
+            let mut outcome = PacketOutcome::default();
+            {
+                let mut model = live.lock().unwrap();
+                handle_packet(
+                    &packet,
+                    &mut model,
+                    &stats,
+                    &mut outcome,
+                    &mut playout,
+                    arrived,
+                );
+                if outcome.producer_changed {
+                    playout.reset();
+                }
+                model.playout_delay = playout.delay(Instant::now());
+                // Asked here, where the model is locked anyway:
+                // packets keep coming (meters, the heartbeat
+                // acks), so a lost reply is asked again soon.
+                outcome.refresh = model.state_sync.refresh_due(Instant::now());
+            }
+            drop(applying);
+            // A state update went missing: the snapshot again,
+            // and nothing else.
+            if outcome.refresh
+                && let Some(addr) = register
+            {
+                log::debug!("[osc] state generation fell behind, asking for a refresh");
+                send_int(
+                    &mut link,
+                    &socket,
+                    addr,
+                    crate::osc_contract::CONTROL_STATE_REFRESH,
+                    i32::from(port),
+                );
+            }
+            if outcome.reregister
+                && let Some(addr) = register
+            {
+                if outcome.lost_registration {
+                    // Once per episode, on the transition: the
+                    // unknown-client reply keeps arriving on the
+                    // renderer's own heartbeat cadence, so logging
+                    // every one of them at `warn` would repeat
+                    // indefinitely.
+                    log::warn!("[osc] renderer does not know this client; re-registering");
+                } else {
+                    log::debug!("[osc] renderer does not know this client; re-registering");
+                }
+                register_with(&mut link, &backoff, &socket, addr, port, metering);
+            }
+            if outcome.ack {
+                last_ack = Instant::now();
+            }
+            if outcome.change != Change::None {
+                repaint_pending = true;
+            }
+        }
+
         // What the listener has now reached, out of the queue and into the
         // model.
         let now = Instant::now();
-        if playout.next_due_in(now) == Some(Duration::ZERO) {
+        // (Not ahead of what still waits, nor into a frame's picture: the
+        // next pass tries again.)
+        if playout.next_due_in(now) == Some(Duration::ZERO)
+            && waiting.is_empty()
+            && let Some(_applying) = stats.apply_gate.try_lock()
+        {
             let mut outcome = PacketOutcome::default();
             {
-                let _applying = stats.apply_gate.lock();
                 let mut model = live.lock().unwrap();
                 playout.release_due(now, |m| {
                     handle_message(&m, &mut model, &stats, &mut outcome);
@@ -650,6 +700,10 @@ fn listener_loop(
         if playout.next_due_in(Instant::now()).is_some() {
             wanted = wanted.min(PLAYOUT_TICK);
         }
+        // What waits is waited for on the gate, not on the socket.
+        if !waiting.is_empty() {
+            wanted = wanted.min(Duration::from_millis(1));
+        }
         if wanted != read_timeout {
             match socket.set_read_timeout(Some(wanted)) {
                 Ok(()) => read_timeout = wanted,
@@ -671,6 +725,9 @@ fn listener_loop(
                     last_ack = Instant::now();
                     last_snapshot_request = Instant::now();
                     playout.reset();
+                    // What still waits is the renderer of before's.
+                    waiting.clear();
+                    waiting_bytes = 0;
                     {
                         let _applying = stats.apply_gate.lock();
                         let mut model = live.lock().unwrap();
@@ -761,7 +818,10 @@ fn listener_loop(
             }
             // Until the renderer's state bundle has fully arrived, keep asking
             // for it (the host's `SNAPSHOT_REQUEST_INTERVAL`).
+            // (Not while what arrived still waits for a frame to end: the
+            // bundle may be there.)
             if now.duration_since(last_snapshot_request) >= SNAPSHOT_REQUEST_INTERVAL
+                && waiting.is_empty()
                 && !live.lock().unwrap().app.osc_snapshot_ready
             {
                 last_snapshot_request = now;
@@ -777,7 +837,9 @@ fn listener_loop(
                     "/omniphony/heartbeat",
                     i32::from(port),
                 );
+                // (An ack may be among what waits for a frame to end.)
                 if stats.registered.load(Ordering::Relaxed)
+                    && waiting.is_empty()
                     && now.duration_since(last_ack) >= HEARTBEAT_TIMEOUT
                 {
                     log::warn!("[osc] heartbeat timeout, re-registering");
@@ -918,6 +980,14 @@ fn handle_packet(
 }
 
 fn handle_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut PacketOutcome) {
+    apply_message(m, live, stats, out);
+    // Message by message: two of them between two frames are two states.
+    if live.speaker_rename.is_some() {
+        live.follow_speaker_rename();
+    }
+}
+
+fn apply_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut PacketOutcome) {
     stats.messages.fetch_add(1, Ordering::Relaxed);
     if m.addr == crate::osc_contract::STATE_SHUTDOWN {
         stats.registered.store(false, Ordering::Relaxed);
@@ -1336,6 +1406,74 @@ mod connection_tests {
             let rebound = UdpSocket::bind(("0.0.0.0", port)).unwrap();
             drop(rebound);
         }
+    }
+
+    /// A frame holding its picture holds what arrives, not what leaves: a
+    /// control queued meanwhile (a test's STOP at its deadline) is sent
+    /// while the packet that arrived first still waits, and that packet is
+    /// applied once the frame ended.
+    #[test]
+    fn controls_leave_while_a_frame_holds_what_arrived() {
+        let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        renderer
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let live = Arc::new(Mutex::new(Live::new(
+            crate::model::app_state::AppState::new(Vec::new()),
+        )));
+        let stats = OscStats::new();
+        let (port, tx, mut worker) = spawn_listener(
+            live.clone(),
+            Arc::new(|| {}),
+            stats.clone(),
+            ListenerConfig {
+                listen_port: 0,
+                register: Some(renderer.local_addr().unwrap()),
+                metering: false,
+                playout_sync: false,
+            },
+        )
+        .unwrap();
+        let target = || live.lock().unwrap().app.latency.latency_target_ms;
+        let until = |what: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !what() && started.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            what()
+        };
+        stats.apply_gate.hold_frame();
+        let packet = encoder::encode(&OscPacket::Message(OscMessage {
+            addr: "/omniphony/state/latency_target".into(),
+            args: vec![OscType::Float(333.0)],
+        }))
+        .unwrap();
+        renderer.send_to(&packet, ("127.0.0.1", port)).unwrap();
+        assert!(until(&|| stats.packets.load(Ordering::Relaxed) >= 1));
+        tx.send(Control::Send {
+            address: "/test/stop".into(),
+            args: vec![],
+        })
+        .unwrap();
+        let mut observed = false;
+        let mut buffer = [0; 2048];
+        // The registration messages precede it.
+        for _ in 0..8 {
+            let Ok((size, _)) = renderer.recv_from(&mut buffer) else {
+                break;
+            };
+            if let Ok((_, OscPacket::Message(message))) = decoder::decode_udp(&buffer[..size])
+                && message.addr == "/test/stop"
+            {
+                observed = true;
+                break;
+            }
+        }
+        assert!(observed, "the control waited for the frame");
+        assert_eq!(target(), None, "applied into the frame's picture");
+        stats.apply_gate.release_frame();
+        assert!(until(&|| target() == Some(333)));
+        worker.shutdown();
     }
 
     #[test]
