@@ -871,7 +871,7 @@ impl StudioSpike {
             ui,
             t("speaker.delayTools"),
             "help.speaker.delayTools",
-            &tools.map(|tool| (t(tool.label_key()), true)),
+            &tools.map(|tool| (t(tool.label_key()), self.commits_settled())),
         );
         if let Some(index) = clicked {
             self.delay_tool_confirm = Some(tools[index]);

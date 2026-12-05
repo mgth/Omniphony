@@ -105,7 +105,13 @@ impl StudioSpike {
                                     .color(theme::TEXT_MUTED),
                             );
                             ui.horizontal(|ui| {
-                                if ui.button(t("config.reload")).clicked() {
+                                if ui
+                                    .add_enabled(
+                                        self.commits_settled(),
+                                        egui::Button::new(t("config.reload")),
+                                    )
+                                    .clicked()
+                                {
                                     self.request_reload();
                                 }
                                 if !path.is_empty() {

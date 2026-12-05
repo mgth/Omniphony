@@ -768,11 +768,11 @@ impl StudioSpike {
                 format!("sofa:{}", path.display()),
             );
         });
-        if !activated && let Some(browser) = &mut self.sofa_browser {
-            browser.status(
-                "Not activated: the renderer connection or profile is changing.",
-                true,
-            );
+        if !activated {
+            let why = self.commit_refusal();
+            if let Some(browser) = &mut self.sofa_browser {
+                browser.status(format!("Not activated: {why}."), true);
+            }
         }
     }
 

@@ -221,7 +221,10 @@ impl StudioSpike {
                         } else {
                             t("placement.useGeneric")
                         };
-                        if ui.button(label).clicked() {
+                        if ui
+                            .add_enabled(self.commits_settled(), egui::Button::new(label))
+                            .clicked()
+                        {
                             self.placement_reset_confirm = Some(family);
                         }
                     });
