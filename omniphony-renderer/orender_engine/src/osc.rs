@@ -1240,30 +1240,53 @@ impl Drop for OscSender {
     }
 }
 
-/// The orientation components of a pose message: its leading numeric,
-/// finite arguments, at most the four a quaternion takes. The first
-/// argument that is not one ends them, so a component that is a string or
-/// not finite leaves too few for any format instead of letting the next
-/// number slide into its place; arguments after complete components
-/// (a sensor app's metadata) are ignored.
+/// The orientation components of a pose message: its leading numeric
+/// arguments, at most the four a quaternion takes. The first argument that
+/// is not a number ends them, so a component that is a string leaves too
+/// few for any format instead of letting the next number slide into its
+/// place; arguments after them (a sensor app's metadata) are ignored.
+/// Whether each is finite is for [`parse_pose`], which knows how many the
+/// format reads.
 ///
 /// Sensor apps pick their own tag for the same reading, so this goes through
 /// the shared parser rather than deciding again which tags count.
 fn collect_f32(args: &[rosc::OscType]) -> Vec<f32> {
     args.iter()
-        .map_while(|a| runtime_control::osc::parse_f32_arg(Some(a)).filter(|v| v.is_finite()))
+        .map_while(|a| runtime_control::osc::parse_f32_arg(Some(a)))
         .take(4)
         .collect()
 }
 
+/// The pose `format` reads from `components` ([`collect_f32`]). A component
+/// the format reads that is not finite refuses the message; one past them
+/// (a fourth number after Euler angles or a rotation vector) is metadata.
+/// `auto` and `quat` read four when there are four, so a fourth that is not
+/// finite refuses them, instead of `auto` falling back to the three before
+/// it as a rotation vector.
+fn parse_pose(
+    format: renderer::binaural::HeadTrackingFormat,
+    components: &[f32],
+) -> Option<renderer::binaural::HeadPose> {
+    use renderer::binaural::HeadTrackingFormat::{Euler, RotVec};
+    let read = match format {
+        Euler | RotVec => 3,
+        _ => 4,
+    };
+    let used = &components[..components.len().min(read)];
+    used.iter()
+        .all(|v| v.is_finite())
+        .then(|| format.parse(used))
+        .flatten()
+}
+
 #[cfg(test)]
 mod pose_argument_tests {
-    use super::collect_f32;
+    use super::{collect_f32, parse_pose};
     use renderer::binaural::HeadTrackingFormat;
     use rosc::OscType::{self, Double, Float, Int, String as Str};
 
     fn parse(format: HeadTrackingFormat, args: &[OscType]) -> bool {
-        format.parse(&collect_f32(args)).is_some()
+        parse_pose(format, &collect_f32(args)).is_some()
     }
 
     /// A component that is not a number, or not finite, refuses the
@@ -1303,6 +1326,29 @@ mod pose_argument_tests {
                 "{format:?}"
             );
         }
+        // A last component that is not finite refuses the message, also in
+        // `auto`, where the three numbers before it would otherwise read as
+        // a rotation vector.
+        for last in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for format in [Auto, Quat] {
+                assert!(
+                    !parse(format, &[Float(0.0), Float(0.0), Float(1.0), Float(last)]),
+                    "{format:?} {last}"
+                );
+            }
+        }
+        // A fourth number after Euler angles or a rotation vector is
+        // metadata, finite or not.
+        for last in [f32::NAN, f32::INFINITY] {
+            assert!(parse(
+                Euler,
+                &[Int(90), Float(0.0), Float(0.0), Float(last)]
+            ));
+            assert!(parse(
+                RotVec,
+                &[Float(0.1), Float(0.0), Float(0.0), Float(last)]
+            ));
+        }
         // Complete components, then metadata: read.
         let meta = Str("sensor-7".into());
         assert!(parse(
@@ -1331,6 +1377,40 @@ mod pose_argument_tests {
     }
 }
 
+#[cfg(test)]
+mod pose_packet_tests {
+    use super::apply_head_tracking_packet;
+    use rosc::{OscMessage, OscPacket, OscType::Float};
+
+    /// A pose message whose fourth number is not finite is refused in
+    /// `auto` before anything changes: the rendered pose and the last
+    /// sample stay those of the message before.
+    #[test]
+    fn a_non_finite_fourth_component_leaves_the_pose_as_it_was() {
+        let control = renderer::test_support::fixture_control();
+        control.live.write().binaural.tracking.address = Some("/rot".into());
+        let send = |args: Vec<f32>| {
+            let packet = OscPacket::Message(OscMessage {
+                addr: "/rot".into(),
+                args: args.into_iter().map(Float).collect(),
+            });
+            apply_head_tracking_packet(&packet, &control)
+        };
+        let state = || {
+            let live = control.live.read();
+            (live.binaural.head_pose, live.binaural.tracking.last_raw)
+        };
+        // A quarter turn about z, as a rotation vector (the quaternion's
+        // vector part, sin 45°): not the half turn `[0, 0, 1]` would read as.
+        assert!(send(vec![0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2]));
+        let before = state();
+        for last in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!send(vec![0.0, 0.0, 1.0, last]), "{last}");
+            assert_eq!(state(), before, "{last}");
+        }
+    }
+}
+
 /// Apply a head-tracking packet if its address matches the configured tracking
 /// address. Recurses into bundles (sensor apps often batch readings). Reads the
 /// config from the live params and writes them only on a match.
@@ -1346,7 +1426,7 @@ fn apply_head_tracking_packet(packet: &OscPacket, ctrl: &RendererControl) -> boo
                 live.binaural.tracking.format
             };
             let args = collect_f32(&msg.args);
-            if let Some(raw) = format.parse(&args) {
+            if let Some(raw) = parse_pose(format, &args) {
                 {
                     let mut live = ctrl.live.write();
                     let current = live.binaural.head_pose;
