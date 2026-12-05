@@ -103,6 +103,37 @@ is accepted, and what would close it.
   commit every 15 minutes) or the 15-minute sweep runs; removing the relay
   is also a visible change the review would report. Closed by the same
   GitHub App, receiving review events directly.
+- **Studio command in flight across a profile or session change** (accepted
+  2026-12-04, mgth/Omniphony#916). The Studio validates an edit against
+  the renderer session and profile it was made for when it queues the
+  command. A command already queued, sent, or waiting in the renderer's
+  input when the renderer changes profile, restarts, or is replaced by
+  another instance is still applied by whichever renderer and profile
+  receives it; this includes the second command of a switch-and-delete or
+  create-and-switch pair, and an edit addressed by a speaker's index when
+  the layout is replaced meanwhile. It was already so before #916, which
+  narrows the window and cannot close it: only the receiver knows what is
+  current when the command is applied. Accepted because it needs a profile
+  or session change within the delivery of one command, usually made by a
+  second client. Closed by a check in the engine: a profile generation
+  published with the profiles' state, and a guard opening a bundle that
+  makes the engine refuse the bundle's commands when the epoch or the
+  generation they were validated for is no longer current.
+- **Studio edit over renderer state not yet confirmed** (accepted
+  2026-12-04, mgth/Omniphony#916). The Studio lets an edit through on the
+  state it holds, which can be behind the renderer's: the values of a
+  profile just announced and not yet received, a snapshot older than one
+  already applied, a save flag or speaker permissions not yet published
+  for the new profile, a registration that ended without the Studio having
+  re-registered, a profile operation asked and not yet answered. #916
+  binds drafts and choices to the session and profile shown and does not
+  wait for the renderer's state. Accepted because the windows are those of
+  a profile change in progress and the edit is visible and undoable from
+  the Studio, save for a switch that discards unsaved edits it did not
+  know of. Closed by mgth/Omniphony#922 (state synchronisation in the
+  Studio: waits settled by confirmed state, older snapshots rejected, a
+  three-state save flag) and by the engine check above, which makes an
+  edit validated for another generation harmless.
 - **Command-line head-tracking source is not unsaved state** (accepted
   2026-12-04, mgth/Omniphony#914, thread 4799929073). A source given with
   `--head-tracking-source` drives the run but does not mark the config
