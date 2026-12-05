@@ -57,10 +57,10 @@ pub struct TextDraft {
     /// Something was typed since the text was last taken from the source.
     edited: bool,
     invalid: bool,
-    /// The value this field last committed, until the source shows it (or
-    /// anything else): the renderer's answer to it is this field's own
-    /// edit coming back, not a value from elsewhere.
-    submitted: Option<String>,
+    /// The values this field committed and the source has not shown yet,
+    /// in order: the renderer's answer to one is this field's own edit
+    /// coming back, not a value from elsewhere.
+    submitted: std::collections::VecDeque<String>,
 }
 
 /// How a draft is finished.
@@ -72,8 +72,9 @@ enum Finish {
     EnterOnly,
 }
 
-/// Forget the pointer gesture in progress: a press made on the picture of
-/// one session or profile is not completed on another's. Called before
+/// Forget the gesture in progress, of the pointer and of the keyboard: a
+/// press made on the picture of one session or profile is not completed on
+/// another's, and neither is a focus taken or a menu opened there. Called before
 /// egui reads `raw_input`, whose own button events are of the same
 /// gesture and go with it; the release that follows clicks nothing, and a
 /// drag ends where it was. The pointer stays where it is (hover, wheel).
@@ -81,9 +82,26 @@ pub fn forget_gesture(ctx: &egui::Context, raw_input: &mut egui::RawInput) {
     let at = ctx.input(|input| input.pointer.latest_pos());
     ctx.input_mut(|input| input.pointer = Default::default());
     ctx.stop_dragging();
-    raw_input
-        .events
-        .retain(|event| !matches!(event, egui::Event::PointerButton { .. }));
+    // The keyboard's gesture too: a control focused on the picture of
+    // before, or an option of a menu left open on it, is not activated by
+    // a key read on this one.
+    ctx.memory_mut(|memory| {
+        if let Some(focused) = memory.focused() {
+            memory.surrender_focus(focused);
+        }
+    });
+    egui::Popup::close_all(ctx);
+    // Nor is what came with the change: a button, a key (Tab then Space
+    // would focus and activate in one frame) or an assistive action, all
+    // aimed at the picture of before.
+    raw_input.events.retain(|event| {
+        !matches!(
+            event,
+            egui::Event::PointerButton { .. }
+                | egui::Event::Key { pressed: true, .. }
+                | egui::Event::AccessKitActionRequest(_)
+        )
+    });
     if let Some(at) = at {
         raw_input.events.insert(0, egui::Event::PointerMoved(at));
     }
@@ -129,7 +147,7 @@ impl TextDraft {
         self.active = false;
         self.edited = false;
         self.invalid = false;
-        self.submitted = None;
+        self.submitted.clear();
     }
 
     /// The identity of the field's widget for `key`, as [`show`](Self::show)
@@ -226,7 +244,7 @@ impl TextDraft {
             // under this identity is of text this draft never showed.
             forget_edit_history(ui.ctx(), id);
             self.target = Some(id);
-            self.submitted = None;
+            self.submitted.clear();
             self.reset(source);
         } else if !self.active {
             self.acknowledged(source);
@@ -288,7 +306,7 @@ impl TextDraft {
                 // meanwhile.
                 if value != source.trim() && (self.edited || value != self.original.trim()) {
                     committed = Some(value.to_owned());
-                    self.submitted = Some(value.to_owned());
+                    self.submitted.push_back(value.to_owned());
                 }
                 self.active = false;
                 self.edited = false;
@@ -301,13 +319,23 @@ impl TextDraft {
         committed
     }
 
-    /// Whether a source that moved shows the value this field committed.
-    /// Any move ends the wait: the answer came, or something else did.
+    /// Whether a source that moved shows a value this field committed.
+    /// The answer to one ends the wait for it and for the ones before it,
+    /// the later ones being still to come; any other value ends them all.
     fn acknowledged(&mut self, source: &str) -> bool {
         if self.original == source {
             return false;
         }
-        self.submitted.take().as_deref() == Some(source.trim())
+        match self.submitted.iter().position(|sent| sent == source.trim()) {
+            Some(at) => {
+                self.submitted.drain(..=at);
+                true
+            }
+            None => {
+                self.submitted.clear();
+                false
+            }
+        }
     }
 
     fn reset(&mut self, source: &str) {
@@ -434,6 +462,100 @@ mod tests {
             assert!(!run(&ctx, vec![button(at, true)], &mut rect));
             assert!(run(&ctx, vec![button(at, false)], &mut rect));
         }
+    }
+
+    /// The keyboard's gesture goes with the pointer's: a control focused
+    /// before is not activated by a key read after, and a menu opened
+    /// before offers nothing after.
+    #[test]
+    fn a_key_after_the_gesture_is_forgotten_activates_nothing() {
+        fn run(ctx: &egui::Context, input: egui::RawInput, focus: bool) -> (bool, egui::Rect) {
+            let mut clicked = false;
+            let mut menu = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 300.0),
+                    )),
+                    ..input
+                },
+                |ui| {
+                    let response = ui.button("Remove");
+                    if focus {
+                        response.request_focus();
+                    }
+                    clicked = response.clicked();
+                    menu = ui
+                        .menu_button("Device", |ui| ui.button("hw:A"))
+                        .response
+                        .rect;
+                },
+            );
+            output.textures_delta.clear();
+            (clicked, menu)
+        }
+        let events = |events| egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        for forget in [false, true] {
+            let ctx = egui::Context::default();
+            run(&ctx, events(vec![]), true);
+            run(&ctx, events(vec![]), false);
+            let mut space = events(vec![key(Key::Space)]);
+            if forget {
+                forget_gesture(&ctx, &mut space);
+            }
+            assert_eq!(run(&ctx, space, false).0, !forget);
+            // Nor does the key pressed next: the focus went with it.
+            assert_eq!(run(&ctx, events(vec![key(Key::Space)]), false).0, !forget);
+
+            // A menu opened by a whole click, then the change.
+            let (_, menu) = run(&ctx, events(vec![]), false);
+            let at = menu.center();
+            run(&ctx, events(vec![egui::Event::PointerMoved(at)]), false);
+            run(&ctx, events(vec![button(at, true)]), false);
+            run(&ctx, events(vec![button(at, false)]), false);
+            assert!(egui::Popup::is_any_open(&ctx));
+            let mut next = events(vec![]);
+            if forget {
+                forget_gesture(&ctx, &mut next);
+            }
+            run(&ctx, next, false);
+            assert_eq!(egui::Popup::is_any_open(&ctx), !forget);
+        }
+    }
+
+    /// Two values committed before either answer: each answer is the
+    /// field's own, in order; a value from elsewhere ends the wait for all.
+    #[test]
+    fn each_outstanding_commit_is_acknowledged_in_order() {
+        let waiting = || TextDraft {
+            original: "Left".to_owned(),
+            submitted: ["Leftx".to_owned(), "Leftz".to_owned()].into(),
+            ..Default::default()
+        };
+        let mut draft = waiting();
+        assert!(!draft.acknowledged("Left"));
+        assert!(draft.acknowledged("Leftx"));
+        draft.original = "Leftx".to_owned();
+        assert!(draft.acknowledged("Leftz"));
+        assert!(draft.submitted.is_empty());
+        // The later answer alone answers the earlier one too.
+        let mut draft = waiting();
+        assert!(draft.acknowledged("Leftz"));
+        assert!(draft.submitted.is_empty());
+        // Another value: neither is waited for any more.
+        let mut draft = waiting();
+        assert!(!draft.acknowledged("Sub"));
+        assert!(!draft.acknowledged("Leftx"));
     }
 
     /// What was typed is committed when the source moved away meanwhile,

@@ -909,71 +909,12 @@ impl StudioSpike {
                 });
             });
         if run {
-            self.run_delay_tool(tool);
+            // For the layout the question was asked about, and not behind
+            // a reconnection.
+            self.commit_draft(|host| run_delay_tool(host, tool));
         }
         if run || cancel || modal.should_close() {
             self.delay_tool_confirm = None;
-        }
-    }
-
-    fn run_delay_tool(&mut self, tool: DelayTool) {
-        let (speakers, frozen, scale_m) = {
-            let live = self.host.read();
-            (
-                live.selected_speakers().to_vec(),
-                live.app.speakers_read_only(),
-                live.app.room_ratio.scale_m.max(0.01),
-            )
-        };
-        if frozen || speakers.is_empty() {
-            return;
-        }
-        let distances_m: Vec<f64> = speakers
-            .iter()
-            .map(|s| s.distance_m.max(0.0) * scale_m)
-            .collect();
-        match tool {
-            DelayTool::CalcDelays => {
-                let edits: Vec<serde_json::Value> = aligned_delays_ms(&distances_m)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(id, delay_ms)| serde_json::json!({ "id": id, "delayMs": delay_ms }))
-                    .collect();
-                speakers::control_speakers_config(
-                    &self.host,
-                    serde_json::json!({ "speakerEdits": edits }),
-                );
-            }
-            DelayTool::DelayToDistance => {
-                let delays: Vec<f64> = speakers.iter().map(|s| s.delay_ms).collect();
-                let targets = distances_from_delays(&distances_m, &delays, scale_m);
-                // Along each speaker's own direction: its position scaled to
-                // the new distance, one layout edit for the lot.
-                let edits: Vec<serde_json::Value> = speakers
-                    .iter()
-                    .zip(targets)
-                    .enumerate()
-                    .map(|(id, (s, target))| {
-                        let norm = (s.x * s.x + s.y * s.y + s.z * s.z).sqrt();
-                        let dir = if norm > 1e-6 {
-                            [s.x / norm, s.y / norm, s.z / norm]
-                        } else {
-                            [1.0, 0.0, 0.0]
-                        };
-                        serde_json::json!({
-                            "id": id,
-                            "coordMode": "cartesian",
-                            "x": dir[0] * target,
-                            "y": dir[1] * target,
-                            "z": dir[2] * target,
-                        })
-                    })
-                    .collect();
-                speakers::apply_layout_document(
-                    &self.host,
-                    serde_json::json!({ "speakerEdits": edits }),
-                );
-            }
         }
     }
 
@@ -1044,6 +985,62 @@ fn select_row(
     (chosen != current).then_some(chosen)
 }
 
+/// Run a bulk delay tool on the speakers selected.
+fn run_delay_tool(host: &crate::host::commands::SharedState, tool: DelayTool) {
+    let (speakers, frozen, scale_m) = {
+        let live = host.read();
+        (
+            live.selected_speakers().to_vec(),
+            live.app.speakers_read_only(),
+            live.app.room_ratio.scale_m.max(0.01),
+        )
+    };
+    if frozen || speakers.is_empty() {
+        return;
+    }
+    let distances_m: Vec<f64> = speakers
+        .iter()
+        .map(|s| s.distance_m.max(0.0) * scale_m)
+        .collect();
+    match tool {
+        DelayTool::CalcDelays => {
+            let edits: Vec<serde_json::Value> = aligned_delays_ms(&distances_m)
+                .into_iter()
+                .enumerate()
+                .map(|(id, delay_ms)| serde_json::json!({ "id": id, "delayMs": delay_ms }))
+                .collect();
+            speakers::control_speakers_config(host, serde_json::json!({ "speakerEdits": edits }));
+        }
+        DelayTool::DelayToDistance => {
+            let delays: Vec<f64> = speakers.iter().map(|s| s.delay_ms).collect();
+            let targets = distances_from_delays(&distances_m, &delays, scale_m);
+            // Along each speaker's own direction: its position scaled to
+            // the new distance, one layout edit for the lot.
+            let edits: Vec<serde_json::Value> = speakers
+                .iter()
+                .zip(targets)
+                .enumerate()
+                .map(|(id, (s, target))| {
+                    let norm = (s.x * s.x + s.y * s.y + s.z * s.z).sqrt();
+                    let dir = if norm > 1e-6 {
+                        [s.x / norm, s.y / norm, s.z / norm]
+                    } else {
+                        [1.0, 0.0, 0.0]
+                    };
+                    serde_json::json!({
+                        "id": id,
+                        "coordMode": "cartesian",
+                        "x": dir[0] * target,
+                        "y": dir[1] * target,
+                        "z": dir[2] * target,
+                    })
+                })
+                .collect();
+            speakers::apply_layout_document(host, serde_json::json!({ "speakerEdits": edits }));
+        }
+    }
+}
+
 /// The identity of the name field for the speaker shown at `index` under
 /// the name `shown`, and whether it is another speaker than the one a
 /// rename was following. `renamed` is the rename in progress: the place,
@@ -1059,10 +1056,11 @@ fn name_field_identity(
 ) -> (String, bool) {
     match renamed {
         Some((at, opened_on, names)) if *at == index && names.iter().any(|n| n == shown) => {
-            // Answered: the names of before are no longer this speaker's,
-            // and another one showing them is another.
-            if names.last().map(String::as_str) == Some(shown) {
-                names.drain(..names.len() - 1);
+            // Answered up to this name: the names of before it are no
+            // longer this speaker's, and another one showing them is
+            // another. The ones asked for after it are still to come.
+            if let Some(at) = names.iter().position(|name| name == shown) {
+                names.drain(..at);
             }
             (opened_on.clone(), false)
         }
@@ -1104,6 +1102,30 @@ mod tests {
         assert_eq!(
             name_field_identity(&mut renamed, 0, "Left"),
             ("Left".into(), false)
+        );
+
+        // Two renames asked before either answer: the first answer retires
+        // the name of before it, the second the first.
+        let mut renamed = Some((
+            0,
+            "Left".to_owned(),
+            vec!["Left".to_owned(), "Leftx".into(), "Leftz".into()],
+        ));
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Leftx"),
+            ("Left".into(), false)
+        );
+        assert_eq!(
+            name_field_identity(&mut renamed.clone(), 0, "Left"),
+            ("Left".into(), true)
+        );
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Leftz"),
+            ("Left".into(), false)
+        );
+        assert_eq!(
+            name_field_identity(&mut renamed.clone(), 0, "Leftx"),
+            ("Leftx".into(), true)
         );
 
         // Any other name at the place, and the same name at another place.
