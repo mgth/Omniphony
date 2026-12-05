@@ -47,6 +47,18 @@ fn resolve_effective_decode_args(
     // first, through their rows; the args below are resolved from it.
     let mut render_cfg = config.render.clone().unwrap_or_default();
     crate::cli::options::store_given_values(&mut render_cfg, &arg_sources.option_values())?;
+    // A flag that selects another sensor than the loaded config's finds the
+    // saved profile's frames for it, when the file names that one.
+    if let Some(saved) = config_path
+        .as_deref()
+        .and_then(|p| renderer::config::Config::load(p).ok())
+    {
+        renderer::options::adopt_saved_frames(
+            &mut render_cfg,
+            config.render.as_ref(),
+            saved.profile_render(config.active_profile_name()),
+        );
+    }
 
     let mut effective = args.clone();
     merge_render_config(&render_cfg, &mut effective, arg_sources);
@@ -90,6 +102,13 @@ fn maybe_save_effective_config(
         );
     }
     let mut config = effective_to_config(&run.args, arg_sources, cli, Some(&run.config))?;
+    if let Some(render) = config.render.as_mut() {
+        renderer::options::adopt_saved_frames(
+            render,
+            run.config.render.as_ref(),
+            permanent.profile_render(run.config.active_profile_name()),
+        );
+    }
     config.keep_unchosen_source(&permanent);
     config.keep_inactive_profiles(&permanent);
     config.save(&path)?;
@@ -357,6 +376,62 @@ mod tests {
     /// input mode: the PipeWire sink under the configured name (orender's
     /// clock), or the input pipe (its writer's clock); and its latency,
     /// device and OSC server from what the run resolved.
+    /// A flag selecting the saved sensor back over a handed-over state on
+    /// another one: the run applies the file's frames for it, and
+    /// `--save-config` keeps them.
+    #[test]
+    fn a_flag_selecting_the_saved_sensor_back_keeps_its_frames() {
+        let dir =
+            std::env::temp_dir().join(format!("orender-cli-saved-frames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("config.yaml");
+        std::fs::write(
+            &path,
+            "render:\n  binaural:\n    head_tracking:\n      osc_address: /first\n      reference_quat: [0.5, 0.5, 0.5, 0.5]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            renderer::config::live_sidecar_path(&path),
+            "render:\n  binaural:\n    head_tracking:\n      osc_address: /second\n",
+        )
+        .unwrap();
+        let path_arg = path.display().to_string();
+        let parsed = ParsedCli::parse_from([
+            "orender",
+            "--config",
+            &path_arg,
+            "--save-config",
+            "render",
+            "--head-tracking-osc-address",
+            "/first",
+            "in.thd",
+        ])
+        .expect("parse render args");
+        let Commands::Render(args) = &parsed.cli.command else {
+            unreachable!("render subcommand")
+        };
+        let sources = parsed.render_sources();
+        let run = resolve_effective_decode_args(args, &parsed.cli, &sources).expect("resolved");
+        assert!(run.live_restored);
+        let frames = |render: &renderer::config::RenderConfig| {
+            render
+                .binaural
+                .as_ref()
+                .and_then(|b| b.head_tracking.as_ref())
+                .map(|ht| ht.frame_quats("osc"))
+        };
+        assert_eq!(frames(&run.render_cfg), Some((Some([0.5; 4]), None)));
+        assert!(maybe_save_effective_config(&parsed.cli, &run, &sources).expect("saved"));
+        let saved = renderer::config::Config::load(&path).unwrap();
+        assert_eq!(
+            frames(saved.render.as_ref().unwrap()),
+            Some((Some([0.5; 4]), None))
+        );
+        renderer::config::discard_live_sidecar(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_host_is_given_what_the_render_run_resolved() {
         use crate::cli::sync_host::Source;

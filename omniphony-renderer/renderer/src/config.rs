@@ -650,11 +650,12 @@ impl Serialize for SensorFrameConfig {
     fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let fields = [self.reference_quat, self.axes_quat];
+        // An exact, untagged string only: `as_str` looks through a tag, and
+        // `!future reference_quat` is another key.
         let held = |key: &serde_yaml_ng::Value| {
-            Self::FIELDS
-                .iter()
-                .zip(&fields)
-                .any(|(name, field)| field.is_some() && key.as_str() == Some(name))
+            Self::FIELDS.iter().zip(&fields).any(|(name, field)| {
+                field.is_some() && matches!(key, serde_yaml_ng::Value::String(k) if k == name)
+            })
         };
         let mut map = ser.serialize_map(None)?;
         for (name, field) in Self::FIELDS.iter().zip(&fields) {
@@ -1619,8 +1620,10 @@ impl Config {
     /// `self` runs is realigned from `render` by the save.
     pub fn keep_inactive_profiles(&mut self, permanent: &Config) {
         let mut permanent = permanent.clone();
-        // Named, or the implicit default next to other profiles: it runs.
-        if permanent.active_profile.is_some() || !permanent.profiles.is_empty() {
+        // The file's active profile runs (on the defaults without a
+        // `render`), named or the implicit default: kept unless `self` runs
+        // it, which the save realigns anyway.
+        if permanent.active_profile_name() != self.active_profile_name() {
             permanent.render.get_or_insert_with(Default::default);
         }
         permanent.sync_active_profile();
@@ -2086,6 +2089,18 @@ pub fn live_overlay_active(config_path: &Path) -> bool {
     LIVE_OVERLAY.lock().unwrap().contains_key(config_path)
 }
 
+/// The profile a host started on `config_path` runs: the handed-over
+/// state's while a live-handoff overlay is active, the file's otherwise;
+/// `None` when neither can be read.
+pub fn running_profile_name(config_path: &Path) -> Option<String> {
+    if let Some(cfg) = LIVE_OVERLAY.lock().unwrap().get(config_path) {
+        return Some(cfg.active_profile_name().to_string());
+    }
+    Config::load(config_path)
+        .ok()
+        .map(|cfg| cfg.active_profile_name().to_string())
+}
+
 /// The `config_status` a host booting on `config_path` publishes: the file's
 /// own [`Config::load_status`], unless the live state it restored from a
 /// handoff sidecar was the parse-error fallback of the previous instance
@@ -2405,6 +2420,8 @@ mod tests {
             // The implicit default, next to another profile.
             "profiles:\n  default:\n    binaural:\n      head_tracking:\n        source: nx\n  b: {}\n",
             "profiles:\n  b: {}\n",
+            // A file with nothing in it runs the implicit default too.
+            "{}\n",
         ] {
             let permanent = config(file);
             let b = if file.starts_with("active_profile") {
@@ -2696,6 +2713,13 @@ mod tests {
         assert_eq!(back.matches("axes_quat").count(), 1, "{back}");
         let read: HeadTrackingConfig = serde_yaml_ng::from_str(&back).expect(&back);
         assert_eq!(read.frame_quats("nx"), (Some([0.5; 4]), Some([0.5; 4])));
+        // A tagged name is another key: kept beside the field of that name.
+        let yaml = "sensors:\n  nx:\n    reference_quat: [0.5, 0.5, 0.5, 0.5]\n    !future reference_quat: x\n    axes_quat: [0.5, 0.5, 0.5, 0.5]\n    !future axes_quat: y\n";
+        let ht: HeadTrackingConfig = serde_yaml_ng::from_str(yaml).expect(yaml);
+        let back = serde_yaml_ng::to_string(&ht).unwrap();
+        let read: serde_yaml_ng::Value = serde_yaml_ng::from_str(&back).expect(&back);
+        let wrote: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(read, wrote, "{back}");
         // Our field read wrong stays an error.
         let wrong = "sensors: {nx: {reference_quat: front}}\n";
         assert!(serde_yaml_ng::from_str::<HeadTrackingConfig>(wrong).is_err());

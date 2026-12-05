@@ -662,6 +662,26 @@ pub fn seed_permanent_frames(
     });
 }
 
+/// [`seed_permanent_frames`] from the file at `path` as saved (read without
+/// any live-handoff sidecar), for a host running `profile` on `running`.
+/// Every way a host comes up on a config that may not be the file (a start,
+/// a decoder-less start, a standby resume adopting a handoff) calls it once
+/// the running config is seeded.
+pub fn seed_saved_frames(
+    control: &RendererControl,
+    path: &std::path::Path,
+    profile: &str,
+    running: Option<&RenderConfig>,
+) {
+    // Read quietly: a file that fails to parse is reported by the caller.
+    let saved = renderer::config::Config::load(path).ok();
+    seed_permanent_frames(
+        control,
+        saved.as_ref().and_then(|c| c.profile_render(profile)),
+        running,
+    );
+}
+
 /// Seed the host-runtime live state (monitoring cadences, ramp mode, declared
 /// options, DRC selection) from a render config. Shared by the embedded engine
 /// boot ([`crate::engine::Engine::from_paths`]) and the live profile switch;
@@ -813,6 +833,11 @@ pub fn seed_host_state(control: &RendererControl, seed: &HostStateSeed<'_>) {
     let (meter_hz, diag_hz) = seed.cadence_defaults_hz;
     control.set_cadence_defaults_hz(meter_hz, diag_hz);
     seed_runtime_state_from_render_config(control, seed.render_cfg);
+    if let Some(path) = seed.config_path
+        && let Some(profile) = renderer::config::running_profile_name(path)
+    {
+        seed_saved_frames(control, path, &profile, seed.render_cfg);
+    }
 }
 
 /// Re-apply a render config to a RUNNING engine — the live profile switch

@@ -875,6 +875,46 @@ pub fn stored_sensor(
     crate::binaural::SensorId::of(source, address, port)
 }
 
+/// After flags changed the sensor a source names in `render` (from the one
+/// `before` named): the frames the saved profile `saved` keeps for that
+/// sensor, when it is the one `saved` names. Changing the sensor cleared the
+/// frames of the one before, which say nothing about the new one; the file
+/// may (a handed-over state on another address, a flag selecting the saved
+/// one back). A sensor `saved` does not name stays neutral.
+pub fn adopt_saved_frames(
+    render: &mut RenderConfig,
+    before: Option<&RenderConfig>,
+    saved: Option<&RenderConfig>,
+) {
+    let Some(saved_ht) = saved.and_then(head_tracking_cfg) else {
+        return;
+    };
+    // A config without head tracking runs the default sensors (the Sony
+    // one on its default port): it names them, as at a start.
+    let default = crate::config::HeadTrackingConfig::default();
+    let named = |render: Option<&RenderConfig>| {
+        let ht = render.and_then(head_tracking_cfg).unwrap_or(&default);
+        crate::binaural::HeadTrackingSource::EACH.map(|source| stored_sensor(ht, source))
+    };
+    let before = named(before);
+    let after = named(Some(render));
+    let saved_sensors = named(saved);
+    for (i, source) in crate::binaural::HeadTrackingSource::EACH
+        .into_iter()
+        .enumerate()
+    {
+        if after[i].is_none() || after[i] == before[i] || after[i] != saved_sensors[i] {
+            continue;
+        }
+        let (reference, axes) = saved_ht.frame_quats(source.as_str());
+        let ht = head_tracking_cfg_mut(render);
+        let slots = ht.frame_quats_mut(source.as_str());
+        *slots.0 = reference;
+        *slots.1 = axes;
+        ht.prune_sensors();
+    }
+}
+
 /// [`stored_sensor`] of every source, by [`HeadTrackingSource::index`].
 ///
 /// [`HeadTrackingSource::index`]: crate::binaural::HeadTrackingSource::index
@@ -4427,5 +4467,44 @@ mod tests {
                 "{stored:?} marked {mark}"
             );
         }
+    }
+    /// A flag selecting another sensor than the loaded config's takes the
+    /// saved profile's frames for it when the file names that sensor, and
+    /// leaves it neutral otherwise.
+    #[test]
+    fn a_flag_selecting_the_saved_sensor_takes_its_saved_frames() {
+        let config = |yaml: &str| -> RenderConfig { serde_yaml_ng::from_str(yaml).unwrap() };
+        let saved = config(
+            "binaural:\n  head_tracking:\n    osc_address: /first\n    reference_quat: [0.5, 0.5, 0.5, 0.5]\n    sony_port: 5001\n    sensors:\n      sony:\n        axes_quat: [0.0, 1.0, 0.0, 0.0]\n",
+        );
+        let handed_over =
+            config("binaural:\n  head_tracking:\n    osc_address: /second\n    sony_port: 5002\n");
+        let ht = |r: &RenderConfig| r.binaural.clone().unwrap().head_tracking.unwrap();
+        // The flags select the saved sensors back.
+        let mut render =
+            config("binaural:\n  head_tracking:\n    osc_address: /first\n    sony_port: 5001\n");
+        adopt_saved_frames(&mut render, Some(&handed_over), Some(&saved));
+        assert_eq!(ht(&render).frame_quats("osc"), (Some([0.5; 4]), None));
+        assert_eq!(
+            ht(&render).frame_quats("sony"),
+            (None, Some([0.0, 1.0, 0.0, 0.0]))
+        );
+        // Another sensor than the saved one stays neutral.
+        let mut render = config("binaural:\n  head_tracking:\n    osc_address: /third\n");
+        adopt_saved_frames(&mut render, Some(&handed_over), Some(&saved));
+        assert_eq!(ht(&render).frame_quats("osc"), (None, None));
+        // A loaded config without head tracking runs the default Sony port:
+        // a flag on another option keeps its (neutral) frame.
+        let saved_default_port = config(
+            "binaural:\n  head_tracking:\n    sensors:\n      sony:\n        axes_quat: [0.0, 1.0, 0.0, 0.0]\n",
+        );
+        let mut render = config("binaural:\n  head_tracking:\n    osc_address: /x\n");
+        adopt_saved_frames(&mut render, Some(&config("{}")), Some(&saved_default_port));
+        assert_eq!(ht(&render).frame_quats("sony"), (None, None));
+        // No change of sensor: the loaded config's frames stand, neutral too.
+        let mut render = config("binaural:\n  head_tracking:\n    osc_address: /first\n");
+        let before = render.clone();
+        adopt_saved_frames(&mut render, Some(&before), Some(&saved));
+        assert_eq!(ht(&render).frame_quats("osc"), (None, None));
     }
 }
