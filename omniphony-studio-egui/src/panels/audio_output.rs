@@ -261,8 +261,8 @@ impl StudioSpike {
                 };
                 if self.commit_draft(|host| audio::set_output_file(host, sent)) {
                     // A path committed: from here the renderer's own
-                    // report says whether there is a file. An empty one
-                    // is sent nowhere, and the field stays.
+                    // report says whether there is a file. A cleared one
+                    // is sent as `-`, and the field stays asked for.
                     self.audio_pipe_wanted = wanted;
                     self.audio_pipe_path = remembered;
                 }

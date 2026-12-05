@@ -827,7 +827,13 @@ impl StudioSpike {
                         // downloaded under; under another, the file stays
                         // in the cache, to be chosen there.
                         let source = format!("sofa:{}", path.display());
+                        // Refused under the same profile: the renderer's
+                        // answer to a profile operation, or its values,
+                        // were still awaited, or a connection was being
+                        // made. Not a change of profile, and said so.
+                        let mut still_current = false;
                         let activated = owner.is_some_and(|owner| {
+                            still_current = owner.is_current(&self.host);
                             self.commit_for_profile(&owner, |host| {
                                 crate::host::commands::binaural::control_hrir_source(host, source);
                             })
@@ -838,10 +844,14 @@ impl StudioSpike {
                                 browser.active_remote = remote;
                                 browser.status(format!("✓ Active: {name} — ⚖ {label}"), warn);
                             } else {
+                                let why = if still_current {
+                                    "the renderer was busy; choose it from the cache"
+                                } else {
+                                    "the profile changed meanwhile"
+                                };
                                 browser.status(
                                     format!(
-                                        "✓ Downloaded {name} — ⚖ {label}. Not activated: the \
-                                         profile changed meanwhile."
+                                        "✓ Downloaded {name} — ⚖ {label}. Not activated: {why}."
                                     ),
                                     warn,
                                 );
