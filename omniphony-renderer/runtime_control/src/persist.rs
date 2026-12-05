@@ -514,8 +514,10 @@ pub struct PersistOp {
 /// Where a [`PersistOp`] reads the value it writes.
 #[derive(Debug, Clone, Copy)]
 pub enum PersistStore {
-    /// A field of the live parameters.
-    Live(fn(&mut RenderConfig, &LiveParams)),
+    /// A field of the live parameters. `false` when the value has no place
+    /// in the file yet (a capture of a sensor the file does not name): it
+    /// stays unsaved, for the Save.
+    Live(fn(&mut RenderConfig, &LiveParams) -> bool),
     /// A value `RendererControl` holds outside them (the cadence atomics).
     Control(fn(&mut RenderConfig, &RendererControl)),
 }
@@ -530,10 +532,15 @@ impl PersistOp {
         // may name yet another (a choice not saved), and what the file holds
         // for the other sensors is not this write's to touch.
         store: PersistStore::Live(|render, live| {
-            if let Some((ht, source, frame)) = captured_sensor_in(render, live) {
-                *ht.frame_quats_mut(source.as_str()).0 = non_identity_quat(frame.reference);
-                ht.prune_sensors();
-            }
+            let Some(placed) = captured_sensor_in(render, live) else {
+                return true;
+            };
+            let Some((ht, source, frame)) = placed else {
+                return false;
+            };
+            *ht.frame_quats_mut(source.as_str()).0 = non_identity_quat(frame.reference);
+            ht.prune_sensors();
+            true
         }),
     };
 
@@ -541,10 +548,15 @@ impl PersistOp {
     pub const HEAD_AXES: Self = Self {
         what: "head axes",
         store: PersistStore::Live(|render, live| {
-            if let Some((ht, source, frame)) = captured_sensor_in(render, live) {
-                *ht.frame_quats_mut(source.as_str()).1 = non_identity_quat(frame.axes);
-                ht.prune_sensors();
-            }
+            let Some(placed) = captured_sensor_in(render, live) else {
+                return true;
+            };
+            let Some((ht, source, frame)) = placed else {
+                return false;
+            };
+            *ht.frame_quats_mut(source.as_str()).1 = non_identity_quat(frame.axes);
+            ht.prune_sensors();
+            true
         }),
     };
 
@@ -566,28 +578,42 @@ impl PersistOp {
 }
 
 /// The sensor last captured from, where `render` keeps its captures, and
-/// its frame: only when the config names that very sensor (its OSC address,
-/// its Sony port). With another address or port set and not saved yet, or
-/// none in the file, the config's captures are another sensor's, or no
-/// one's: the new one's wait for the Save, which writes them with what
-/// names their sensor.
+/// its frame: `Some(Some(..))` only when the config names that very sensor
+/// (its OSC address, its Sony port). With another address or port set and
+/// not saved yet, or none in the file, the config's captures are another
+/// sensor's, or no one's: `Some(None)`, the new one's wait for the Save,
+/// which writes them with what names their sensor. `None`: nothing
+/// captured.
+#[allow(clippy::type_complexity)]
 fn captured_sensor_in<'a>(
     render: &'a mut RenderConfig,
     live: &LiveParams,
-) -> Option<(
-    &'a mut renderer::config::HeadTrackingConfig,
-    renderer::binaural::HeadTrackingSource,
-    renderer::binaural::SensorFrame,
-)> {
+) -> Option<
+    Option<(
+        &'a mut renderer::config::HeadTrackingConfig,
+        renderer::binaural::HeadTrackingSource,
+        renderer::binaural::SensorFrame,
+    )>,
+> {
     let tracking = &live.binaural.tracking;
     let sensor = tracking.captured.as_ref()?;
     let frame = tracking.frames.get(sensor)?;
-    let ht = head_tracking_config(render);
-    (renderer::options::stored_sensor(ht, sensor.source).as_ref() == Some(sensor)).then_some((
-        ht,
+    // Read before any section is created: a capture with no place leaves
+    // the config as it was.
+    // No section names the default sensors, as it does at boot.
+    let default = renderer::config::HeadTrackingConfig::default();
+    let named = renderer::options::stored_sensor(
+        render
+            .binaural
+            .as_ref()
+            .and_then(|b| b.head_tracking.as_ref())
+            .unwrap_or(&default),
         sensor.source,
-        frame,
-    ))
+    );
+    if named.as_ref() != Some(sensor) {
+        return Some(None);
+    }
+    Some(Some((head_tracking_config(render), sensor.source, frame)))
 }
 
 fn head_tracking_config(render: &mut RenderConfig) -> &mut renderer::config::HeadTrackingConfig {
@@ -606,26 +632,42 @@ fn non_identity_quat(pose: renderer::binaural::HeadPose) -> Option<[f32; 4]> {
 
 /// Perform targeted write-backs against the control's config file, if it has
 /// one. Best-effort: a failure is logged, never raised — the live change has
-/// already been applied, and the explicit Save still covers it.
-pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) {
+/// already been applied, and the explicit Save still covers it. `false` when
+/// a capture has no place in the file yet (it names another sensor, or
+/// none), or when the file has no section for the running profile (any
+/// write): the caller marks the change unsaved, so the Save that covers it is
+/// offered. A failed write is only logged, like any view write's.
+#[must_use]
+pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
     if ops.is_empty() {
-        return;
+        return true;
     }
     let Some(path) = control.config_path() else {
-        return;
+        return true;
     };
     let running = control.running_profile();
-    persist_render_fields_to_path(&path, running.as_deref(), |render| {
+    let running = running.as_deref();
+    let store = |render: &mut RenderConfig| {
         let live = control.live.read();
+        let mut placed = true;
         for op in ops {
-            match op.store {
+            placed &= match op.store {
                 PersistStore::Live(store) => store(render, &live),
-                PersistStore::Control(store) => store(render, control),
-            }
+                PersistStore::Control(store) => {
+                    store(render, control);
+                    true
+                }
+            };
         }
+        placed
+    };
+    let complete = write_render_fields(&path, running, store);
+    amend_overlay_of(&path, running, |render| {
+        store(render);
     });
     let what: Vec<&str> = ops.iter().map(|op| op.what).collect();
     log::debug!("persisted {} to {}", what.join(", "), path.display());
+    complete
 }
 
 /// Targeted config write: load the existing config, let `store` set *only*
@@ -637,8 +679,8 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) {
 /// ([`RendererControl::running_profile`]; `None` follows the file's active
 /// one): the fields go into that profile's section, `render` or its
 /// `profiles` entry. A file that has no such profile is left as it is — the
-/// value stays in the live state, and the Save, which makes the profile,
-/// writes it — while a file that does not exist is made, as that profile's
+/// value stays in the live state, unsaved, and the Save, which makes the
+/// profile, writes it — while a file that does not exist is made, as that profile's
 /// ([`running_profile_for_write`]). A pending overlay is amended only when
 /// it is that profile's.
 ///
@@ -652,30 +694,60 @@ pub fn persist_render_fields_to_path(
     running: Option<&str>,
     store: impl Fn(&mut RenderConfig),
 ) {
-    let written = renderer::config::Config::load_for_update(path).and_then(|mut config| {
-        own_a_missing_file(&mut config, path, running);
-        let name = running.unwrap_or(config.active_profile_name()).to_string();
-        let Some(render) = config.profile_render_mut(&name) else {
-            log::debug!(
-                "{} has no profile '{name}': the live change waits for the Save",
-                path.display()
-            );
-            return Ok(());
-        };
+    let _ = write_render_fields(path, running, |render| {
         store(render);
-        // No `.bak`: a view write must not rotate away the file as it was
-        // before the last Save, and it runs on the OSC thread.
-        config.save_without_backup(path)
+        true
     });
-    if let Err(e) = written {
-        log::warn!("failed to persist a live change to {}: {e}", path.display());
-    }
+    amend_overlay_of(path, running, store);
+}
+
+/// The overlay half of [`persist_render_fields_to_path`]: an overlay is one
+/// profile's unsaved state, in its `render`, and only the running
+/// profile's is amended.
+fn amend_overlay_of(path: &Path, running: Option<&str>, store: impl Fn(&mut RenderConfig)) {
     renderer::config::amend_live_overlay(path, |overlay| {
-        // An overlay is one profile's unsaved state, in its `render`.
         if running.is_none_or(|name| overlay.active_profile_name() == name) {
             store(overlay.render.get_or_insert_with(Default::default));
         }
     });
+}
+
+/// The file half of [`persist_render_fields_to_path`]: `false` when `store`
+/// left a value without a place in the file, or the file has no section for
+/// the running profile. A failed load or write is logged only: a file that
+/// cannot be loaded reads `true` (the Save is refused on it anyway), one
+/// that cannot be written keeps what `store` said.
+fn write_render_fields(
+    path: &Path,
+    running: Option<&str>,
+    store: impl Fn(&mut RenderConfig) -> bool,
+) -> bool {
+    let warn = |e: &dyn std::fmt::Display| {
+        log::warn!("failed to persist a live change to {}: {e}", path.display());
+    };
+    let mut config = match renderer::config::Config::load_for_update(path) {
+        Ok(config) => config,
+        Err(e) => {
+            warn(&e);
+            return true;
+        }
+    };
+    own_a_missing_file(&mut config, path, running);
+    let name = running.unwrap_or(config.active_profile_name()).to_string();
+    let Some(render) = config.profile_render_mut(&name) else {
+        log::debug!(
+            "{} has no profile '{name}': the live change waits for the Save",
+            path.display()
+        );
+        return false;
+    };
+    let placed = store(render);
+    // No `.bak`: a view write must not rotate away the file as it was
+    // before the last Save, and it runs on the OSC thread.
+    if let Err(e) = config.save_without_backup(path) {
+        warn(&e);
+    }
+    placed
 }
 
 #[cfg(test)]
@@ -1224,7 +1296,7 @@ mod tests {
                 .unwrap();
         }
         control.set_config_path(path.clone());
-        persist_ops(&control, &[PersistOp::HEAD_CENTER]);
+        let _ = persist_ops(&control, &[PersistOp::HEAD_CENTER]);
 
         // Written under binaural.head_tracking, the existing osc_address kept,
         // bridge_path preserved, and the pending sidecar amended.
@@ -1257,7 +1329,7 @@ mod tests {
             .tracking
             .capture(|f| f.reference = renderer::binaural::HeadPose::identity())
             .unwrap();
-        persist_ops(&control, &[PersistOp::HEAD_CENTER]);
+        let _ = persist_ops(&control, &[PersistOp::HEAD_CENTER]);
         let cfg = renderer::config::Config::load_or_default(&path);
         let ht = cfg
             .render
@@ -1316,7 +1388,7 @@ mod tests {
 
         // An OSC recenter, then a calibration reset: the OSC keys only.
         capture(&|t| t.recenter().unwrap());
-        persist_ops(&control, &[PersistOp::HEAD_CENTER]);
+        assert!(persist_ops(&control, &[PersistOp::HEAD_CENTER]), "placed");
         let ht = load();
         assert_eq!(
             ht.frame_quats("osc"),
@@ -1325,7 +1397,7 @@ mod tests {
         assert_ne!(ht.frame_quats("osc").0, Some(osc.0));
         assert_eq!(ht.frame_quats("nx"), (Some(on_disk.0), Some(on_disk.1)));
         capture(&|t| drop(t.calibrate(CalibrationStep::Reset)));
-        persist_ops(&control, &[PersistOp::HEAD_AXES]);
+        let _ = persist_ops(&control, &[PersistOp::HEAD_AXES]);
         let ht = load();
         assert_eq!(ht.frame_quats("osc").1, None);
         assert_eq!(ht.frame_quats("nx"), (Some(on_disk.0), Some(on_disk.1)));
@@ -1339,7 +1411,7 @@ mod tests {
         assert!(nx.0.is_some());
         control.live.write().binaural.tracking.source = HeadTrackingSource::Sony;
         let before = load();
-        persist_ops(&control, &[PersistOp::HEAD_CENTER]);
+        let _ = persist_ops(&control, &[PersistOp::HEAD_CENTER]);
         let ht = load();
         assert_eq!(ht.source, None, "the choice waits for the Save");
         assert_eq!(ht.frame_quats("nx"), (nx.0, Some(on_disk.1)));
@@ -1357,7 +1429,11 @@ mod tests {
         capture(&|t| t.recenter().unwrap());
         capture(&|t| drop(t.calibrate(CalibrationStep::Reset)));
         let before = load();
-        persist_ops(&control, &[PersistOp::HEAD_CENTER, PersistOp::HEAD_AXES]);
+        // Not placed: the caller marks the capture unsaved, for the Save.
+        assert!(!persist_ops(
+            &control,
+            &[PersistOp::HEAD_CENTER, PersistOp::HEAD_AXES]
+        ));
         let ht = load();
         assert_eq!(ht.osc_address.as_deref(), Some("/rot"));
         assert_eq!(ht.frame_quats("osc"), before.frame_quats("osc"));
@@ -1365,7 +1441,7 @@ mod tests {
         // Back on the file's address (with spaces around it): its own again.
         control.live.write().binaural.tracking.address = Some(" /rot ".into());
         capture(&|t| t.recenter().unwrap());
-        persist_ops(&control, &[PersistOp::HEAD_CENTER]);
+        let _ = persist_ops(&control, &[PersistOp::HEAD_CENTER]);
         assert_eq!(
             load().frame_quats("osc").0,
             frame(HeadTrackingSource::Osc).0
@@ -1381,7 +1457,7 @@ mod tests {
             .capture(|f| f.reference = HeadPose::identity())
             .unwrap();
         capture(&|t| drop(t.calibrate(CalibrationStep::Reset)));
-        persist_ops(&control, &[PersistOp::HEAD_CENTER, PersistOp::HEAD_AXES]);
+        let _ = persist_ops(&control, &[PersistOp::HEAD_CENTER, PersistOp::HEAD_AXES]);
         let ht = load();
         assert!(!ht.sensors.contains_key("nx"));
         assert_eq!(ht.frame_quats("sony"), (None, Some(on_disk.1)));
@@ -1587,7 +1663,7 @@ mod tests {
             live.binaural.tracking.sony_port = 5000;
         }
         feed(&|t| t.calibrate(CalibrationStep::Reset).map(drop).unwrap());
-        persist_ops(&control, &[PersistOp::HEAD_AXES]);
+        let _ = persist_ops(&control, &[PersistOp::HEAD_AXES]);
         untouched(stored());
 
         // A first OSC address, not saved: the file names none.
@@ -1597,7 +1673,7 @@ mod tests {
             live.binaural.tracking.address = Some("/a".into());
         }
         feed(&|t| t.recenter().unwrap());
-        persist_ops(&control, &[PersistOp::HEAD_CENTER]);
+        let _ = persist_ops(&control, &[PersistOp::HEAD_CENTER]);
         untouched(stored());
 
         // The Save writes both with what names their sensor.
@@ -1644,7 +1720,7 @@ mod tests {
             tracking.ingest(turned, HeadPose::identity(), std::time::Instant::now());
             tracking.recenter().unwrap();
         }
-        persist_ops(&control, &[PersistOp::HEAD_CENTER]);
+        let _ = persist_ops(&control, &[PersistOp::HEAD_CENTER]);
         let reference = stored().reference_quat;
         assert!(reference.is_some());
 
@@ -1676,6 +1752,160 @@ mod tests {
         control.live.write().binaural.tracking.address = None;
         save_live_config(&control, None).unwrap();
         assert_eq!(stored().reference_quat, Some([0.5; 4]));
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A view write the file refuses (it fails to parse) is only logged:
+    /// it reports nothing unsaved, and leaves the file as it was. A capture
+    /// with no place in the file creates no section for it either.
+    #[test]
+    fn only_a_capture_without_a_place_is_reported_unwritten() {
+        let path = temp_config_path("persist-refused");
+        let broken = "render: [not a mapping\n";
+        std::fs::write(&path, broken).unwrap();
+        let control = crate::test_support::fixture_control();
+        control.set_config_path(path.clone());
+        assert!(persist_ops(
+            &control,
+            &[PersistOp::METER_RATE, PersistOp::DIAG_RATE]
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+
+        std::fs::write(&path, "render: {}\n").unwrap();
+        {
+            let mut live = control.live.write();
+            let tracking = &mut live.binaural.tracking;
+            tracking.address = Some("/a".into());
+            let turned = renderer::binaural::HeadPose::from_euler_deg(90.0, 0.0, 0.0);
+            tracking.ingest(
+                turned,
+                renderer::binaural::HeadPose::identity(),
+                std::time::Instant::now(),
+            );
+            tracking.recenter().unwrap();
+        }
+        assert!(!persist_ops(&control, &[PersistOp::HEAD_CENTER]));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("head_tracking"), "{text}");
+
+        // No section names the default sensors: a capture from Nx has its
+        // place there.
+        {
+            let mut live = control.live.write();
+            let tracking = &mut live.binaural.tracking;
+            tracking.source = renderer::binaural::HeadTrackingSource::Nx;
+            tracking.address = None;
+            let turned = renderer::binaural::HeadPose::from_euler_deg(90.0, 0.0, 0.0);
+            tracking.ingest(
+                turned,
+                renderer::binaural::HeadPose::identity(),
+                std::time::Instant::now(),
+            );
+            tracking.recenter().unwrap();
+        }
+        assert!(persist_ops(&control, &[PersistOp::HEAD_CENTER]));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("nx"), "{text}");
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A copy of what plays with tracking over OSC turned off (the handoff
+    /// sidecar, a profile created from the live state) names the sensor the
+    /// running state was on and carries its frame, not the sensor the file
+    /// names meanwhile. The address read off a config is remembered the
+    /// same way.
+    #[test]
+    fn a_copy_with_tracking_off_keeps_the_running_osc_sensor() {
+        use renderer::binaural::HeadPose;
+        use renderer::options::{OptionEnv, RawOptionValue, find, seed_live_from_config};
+        let path = temp_config_path("head-off-copy");
+        let sidecar = path.with_file_name("live.yaml");
+        std::fs::write(
+            &path,
+            "render:\n  binaural:\n    head_tracking:\n      osc_sensor: /second\n      reference_quat: [0.5, 0.5, 0.5, 0.5]\n",
+        )
+        .unwrap();
+        let tracking_of = |config: renderer::config::Config| {
+            config
+                .render
+                .and_then(|r| r.binaural)
+                .and_then(|b| b.head_tracking)
+                .unwrap()
+        };
+        let control = crate::test_support::fixture_control();
+        control.set_config_path(path.clone());
+        let address = find("head_tracking_osc_address").unwrap();
+        let set = |raw: RawOptionValue| {
+            let env = OptionEnv::of(&control);
+            (address.set)(&mut control.live.write(), &raw, &env).unwrap();
+        };
+        set(RawOptionValue::Str("/first"));
+        let turned = HeadPose::from_euler_deg(90.0, 0.0, 0.0);
+        {
+            let mut live = control.live.write();
+            let tracking = &mut live.binaural.tracking;
+            tracking.ingest(turned, HeadPose::identity(), std::time::Instant::now());
+            tracking.recenter().unwrap();
+        }
+        set(RawOptionValue::Str(""));
+        assert_eq!(
+            control.live.read().binaural.tracking.osc_sensor.as_deref(),
+            Some("/first")
+        );
+
+        save_live_config_to_path(&control, None, &path, &sidecar).unwrap();
+        let mut created = renderer::config::Config::load_or_default(&path);
+        store_live_copy_into_config(&control, &mut created);
+        for (what, ht) in [
+            (
+                "handoff",
+                tracking_of(renderer::config::Config::load_or_default(&sidecar)),
+            ),
+            ("new profile", tracking_of(created)),
+        ] {
+            assert_eq!(ht.osc_address, None, "{what}");
+            assert_eq!(ht.osc_sensor.as_deref(), Some("/first"), "{what}");
+            let reference = ht.reference_quat.expect(what);
+            assert_ne!(reference, [0.5; 4], "{what}: /second's frame");
+        }
+
+        // An address only tried, never captured from nor read, turned off
+        // again: the frames are still /first's, and so is the sensor.
+        set(RawOptionValue::Str("/tried"));
+        set(RawOptionValue::Str(""));
+        assert_eq!(
+            control.live.read().binaural.tracking.osc_sensor.as_deref(),
+            Some("/first")
+        );
+        let mut created = renderer::config::Config::default();
+        store_live_copy_into_config(&control, &mut created);
+        let ht = tracking_of(created);
+        assert_eq!(ht.osc_sensor.as_deref(), Some("/first"));
+        assert!(ht.reference_quat.is_some(), "/first's frame carried");
+
+        // A config that names the sensor with tracking off is remembered
+        // as it, and one with an address on is not.
+        for (yaml, address, remembered) in [
+            ("osc_sensor: ' /seeded '", None, Some("/seeded")),
+            (
+                "osc_address: /on\n      osc_sensor: /seeded",
+                Some("/on"),
+                None,
+            ),
+        ] {
+            let text = format!("render:\n  binaural:\n    head_tracking:\n      {yaml}\n");
+            std::fs::write(&path, text).unwrap();
+            let config = renderer::config::Config::load_or_default(&path);
+            let mut live = control.live.write();
+            live.binaural.tracking.address = None;
+            let env = OptionEnv::of(&control);
+            seed_live_from_config(&mut live, config.render.as_ref().unwrap(), &env);
+            let tracking = &live.binaural.tracking;
+            assert_eq!(tracking.address.as_deref(), address, "{yaml}");
+            assert_eq!(tracking.osc_sensor.as_deref(), remembered, "{yaml}");
+        }
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -2216,7 +2446,7 @@ mod tests {
                     control.live.write().binaural.tracking.address = Some("/rot".into());
                     change(&control);
 
-                    persist_ops(&control, &[op]);
+                    assert!(persist_ops(&control, &[op]), "{}: placed", op.what);
 
                     let after = assert_b_untouched(&path, &before);
                     let a = after.profiles.get("a").expect("profile a");
@@ -2248,7 +2478,7 @@ mod tests {
                 control.live.write().binaural.tracking.address = Some("/rot".into());
                 change(&control);
 
-                persist_ops(&control, &[op]);
+                assert!(!persist_ops(&control, &[op]), "{}: unsaved", op.what);
                 assert_eq!(
                     std::fs::read_to_string(&path).unwrap(),
                     on_disk,
@@ -2282,7 +2512,7 @@ mod tests {
                     control.live.write().binaural.tracking.address = Some("/rot".into());
                     change(&control);
 
-                    persist_ops(&control, &[op]);
+                    assert!(persist_ops(&control, &[op]), "{}: placed", op.what);
 
                     let after = assert_b_untouched(&path, &before);
                     assert!(written(after.render.as_ref().unwrap()), "{}", op.what);
@@ -2334,7 +2564,7 @@ mod tests {
 
             let control = fresh();
             control.set_meter_rate_hz(7.0);
-            persist_ops(&control, &[PersistOp::METER_RATE]);
+            assert!(persist_ops(&control, &[PersistOp::METER_RATE]));
             let written = Config::load(&path).unwrap();
             assert_studio(&written, "targeted write");
             assert_eq!(written.render.as_ref().unwrap().meter_rate, Some(7.0));
