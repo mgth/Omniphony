@@ -522,7 +522,11 @@ fn report_control_outcome(
             "unknown control address".to_string(),
         ),
     };
-    limiter.report(format_args!("OSC: {addr} from {src}: {message}"));
+    limiter.report(format_args!(
+        "OSC: {} from {src}: {}",
+        transport::bounded(addr, transport::ECHOED_ADDRESS_MAX),
+        transport::bounded(&message, transport::ERROR_MESSAGE_MAX)
+    ));
     send_control_error(socket, src, addr, code, &message);
 }
 
