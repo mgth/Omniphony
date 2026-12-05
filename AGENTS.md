@@ -197,3 +197,31 @@ is accepted, and what would close it.
   a source uses one sensor at a time, the saved sensor's frame is kept, and
   an unknown sensor never inherits a wrong frame. Closed by storing a table
   of frames per sensor in `config.yaml`.
+- **Unknown YAML keys: integers beyond 64 bits and nested tagged mapping
+  keys** (accepted 2026-12-05, mgth/Omniphony#914, thread 4798376930).
+  Covers exactly two shapes, under any key of `config.yaml` this build does
+  not model (`sensors` entries included): an integer that does not fit in
+  64 bits fails the load of the whole file, and a tagged mapping key nested
+  in a value (`{!tag key: ...}` below the top of a value) fails every save.
+  Both fail loudly: the load falls back with `config_status = parse_error`
+  and refuses a Save, a save reports its error; neither loses data
+  silently. Not covered: any shape that loads or saves wrongly without an
+  error, any other YAML shape, or a modelled key. Accepted because both
+  come from the serde `flatten` mechanism and the YAML emitter, on `main`
+  for the whole config, not from head tracking, and no file Omniphony
+  writes contains them. Closed by mgth/Omniphony#932, replacing that
+  mechanism.
+- **Head-tracking OSC address changes the resident BRIR set unadvertised**
+  (accepted 2026-12-05, mgth/Omniphony#914, thread 4806991950). With
+  `brir_head_tracking` on `auto`, setting or clearing
+  `/control/head/tracking/address` loads or drops every measured
+  orientation but the front one (1 ↔ all, hundreds of MB for a large set)
+  under any source, a helper source whose helper has sent no pose
+  included, while the registry declares the `head_tracking` group's effect,
+  `none`. Covers only that option and that residency change, as documented
+  in `docs/osc-control-contract.md` and `BINAURAL.md`. Not covered: a
+  change of source reloading the set (it must not), or any other option
+  advertising less than it does. Accepted because the behaviour is
+  documented and keeps a source switch free of reloads; the registry
+  effect stays `none` until the follow-up. Closed by mgth/Omniphony#933,
+  a per-option conditional effect, to land before the embedded target.
