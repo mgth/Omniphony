@@ -960,10 +960,10 @@ runs. The engine is to find `omniphony-tracker` only where it is installed
 directory, then `PATH`), a developer pointing it at another build with the
 environment variable `ORENDER_TRACKER_HELPER` (the helper's full path),
 which only the user who launches the engine controls, and which `orender`
-running as a Windows service ignores. That lookup is not in this revision of
-the engine, which starts no helper and reads neither the directories nor
-the variable ([Head tracking](#head-tracking-binaural)); the addresses and
-keys are as described. An engine answers the old address
+running as a Windows service ignores. This revision of the engine has that
+lookup and starts no helper with what it finds yet
+([Head tracking](#head-tracking-binaural)); the addresses and keys are as
+described. An engine answers the old address
 like any address it does not know (`unknown_address`); a `helper_path` key
 left in `config.yaml` is kept as written and not read.
 
