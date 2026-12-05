@@ -6,7 +6,7 @@ bundles, which ship everything in one installer). The mpv package itself
 
 | Package            | Builds from                | License      | Installs |
 |--------------------|----------------------------|--------------|----------|
-| `orender`          | this repo (tag `v*`)       | GPL-3.0-only | `/usr/bin/orender`, `liborender.so*`, `orender.h`, `orender.pc`, layouts, the `omniphony-renderer` user service (not enabled) |
+| `orender`          | this repo (tag `v*`)       | GPL-3.0-only | `/usr/bin/orender`, `/usr/bin/omniphony-tracker` (head-tracker helper), `liborender.so*`, `orender.h`, `orender.pc`, layouts, the `omniphony-renderer` user service (not enabled) |
 | `omniphony-studio` | this repo (tag `v*`)       | GPL-3.0-only | Omniphony Studio, the native egui/wgpu UI (depends on `orender`) |
 | `harletty-bridge`  | its AUR repository only    | Apache-2.0   | `/usr/lib/orender/libharletty_{dolby,dts,iamf}_bridge.so`, one library per codec family (up to harletty 0.8.x: one `libharletty_bridge.so`, removed on upgrade) |
 
@@ -30,6 +30,7 @@ Dependency shape:
 
 ```
 /usr/bin/orender                    # CLI renderer
+/usr/bin/omniphony-tracker          # head-tracker helper the engine starts (bluez optional)
 /usr/lib/liborender.so.0.4.1        # real cdylib (DT_SONAME = liborender.so.0)
 /usr/lib/liborender.so.0            # → liborender.so.0.4.1
 /usr/lib/liborender.so              # → liborender.so.0      (dev/link symlink)

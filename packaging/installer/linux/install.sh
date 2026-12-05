@@ -13,7 +13,8 @@
 #   ~/.local/bin/                           mpv-omniphony, orender,
 #                                           omniphony-studio-egui (links)
 #   $XDG_DATA_HOME/omniphony/lib/           the engine library, where the player,
-#                                           Studio and orender look first; the
+#                                           Studio and orender look first, and
+#                                           its head-tracker helper; the
 #                                           decoder bridge goes there too
 #   $XDG_DATA_HOME/applications/, icons/    menu entries
 #   $XDG_CONFIG_HOME/systemd/user/          the unit, with --service
@@ -135,9 +136,14 @@ record "$root/studio/"
 put "$payload/mpv-omniphony.AppImage" "$root/mpv-omniphony.AppImage" 755
 
 # ── The engine library, in the folder every host searches before its own copy.
-# The same bytes Studio deploys there on its first start.
+# The same bytes Studio deploys there on its first start, the head-tracker
+# helper the engine starts included: that one must stay executable.
 for engine in "$payload/studio/engine/"*; do
-    put "$engine" "$lib/$(basename "$engine")" 644
+    case "$(basename "$engine")" in
+        omniphony-tracker) mode=755 ;;
+        *) mode=644 ;;
+    esac
+    put "$engine" "$lib/$(basename "$engine")" "$mode"
 done
 
 # ── Commands ────────────────────────────────────────────────────────────────

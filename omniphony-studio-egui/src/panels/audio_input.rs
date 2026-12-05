@@ -24,6 +24,20 @@ pub(crate) struct InputEdits {
     description: TextDraft,
 }
 
+impl InputEdits {
+    /// Drop what was typed and not committed (another session or profile).
+    pub(crate) fn discard(&mut self) {
+        for draft in [
+            &mut self.bridge,
+            &mut self.pipe,
+            &mut self.node,
+            &mut self.description,
+        ] {
+            draft.discard();
+        }
+    }
+}
+
 const MODES: &[(&str, &str)] = &[
     ("pipe_bridge", "input.mode.pipe_bridge"),
     ("pipewire", "input.mode.pipewire"),

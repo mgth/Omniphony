@@ -7,6 +7,8 @@
 #   omniphony-studio-egui/target/release/omniphony-studio-egui[.exe]
 #   omniphony-renderer/target/release/orender[.exe] and the engine library
 #   (cargo build --release --locked, then -p orender_ffi, in omniphony-renderer)
+#   omniphony-tracker/target/release/omniphony-tracker[.exe], the head-tracker
+#   helper (cargo build --release --locked, in omniphony-tracker)
 # and cargo-packager on PATH. The packager configuration is
 # [package.metadata.packager] in omniphony-studio-egui/Cargo.toml.
 #
@@ -17,6 +19,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 studio="$root/omniphony-studio-egui"
 renderer="$root/omniphony-renderer/target/release"
+tracker="$root/omniphony-tracker/target/release"
 release="$studio/target/release"
 out="$studio/target/packages"
 list="$out/list.txt"
@@ -45,6 +48,11 @@ cp "$renderer/orender$exe" "$release/orender$exe"
 rm -rf "$release/engine"
 mkdir -p "$release/engine"
 cp "$renderer/$lib_src" "$release/engine/$lib_name"
+# The head-tracker helper the engine starts: next to orender (a binary of the
+# package), and in engine/, which Studio deploys with the library to the
+# per-user engine directory where the player's engine looks for it.
+cp "$tracker/omniphony-tracker$exe" "$release/omniphony-tracker$exe"
+cp "$tracker/omniphony-tracker$exe" "$release/engine/omniphony-tracker$exe"
 
 rm -rf "$out"
 cd "$studio"
@@ -57,6 +65,12 @@ esac
 if [ "$os" = macos ]; then
   app="$(find "$out" -maxdepth 1 -name '*.app' -print -quit)"
   [ -n "$app" ] || { echo "no .app produced" >&2; exit 1; }
+  # The head-tracker helper's Bluetooth source: macOS attributes a child
+  # process's Bluetooth use to the app that started it, and refuses it
+  # without this key. Before signing, which seals Info.plist.
+  plist="$app/Contents/Info.plist"
+  bt_usage="Omniphony Studio uses Bluetooth to read a head tracker for binaural head tracking."
+  plutil -replace NSBluetoothAlwaysUsageDescription -string "$bt_usage" "$plist"
   # Ad-hoc signature of the whole bundle, without the hardened runtime
   # (cargo-packager would add it when it signs): the hardened runtime turns on
   # library validation, which stops orender from loading a bridge signed by
@@ -86,10 +100,12 @@ case "$os" in
   linux)
     tree="$(find "$out/.cargo-packager" -type d -path '*/data/usr' -print -quit)"
     check "$tree/bin/orender" "$tree/lib/omniphony-studio-egui/engine/$lib_name" \
+      "$tree/bin/omniphony-tracker" "$tree/lib/omniphony-studio-egui/engine/omniphony-tracker" \
       "$tree/lib/omniphony-studio-egui/layouts/7.1.4.yaml" \
       "$tree/lib/systemd/user/omniphony-renderer.service" ;;
   macos)
     check "$app/Contents/MacOS/orender" "$app/Contents/Resources/engine/$lib_name" \
+      "$app/Contents/MacOS/omniphony-tracker" "$app/Contents/Resources/engine/omniphony-tracker" \
       "$app/Contents/Resources/layouts/7.1.4.yaml" ;;
 esac
 

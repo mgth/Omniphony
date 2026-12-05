@@ -41,6 +41,21 @@ socket2.workspace = true
 # system deps — safe for the liborender cdylib). Already in the workspace lock.
 realfft.workspace = true
 
+# The helper lookup: its execute-access check (faccessat with AT_EACCESS)
+# and the loaded engine module's path (dladdr).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+# The service-mode helper check reads file permissions (owner and DACL);
+# the helper search asks the loader which module holds the engine.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_LibraryLoader",
+] }
+
 [features]
 # Personalised HRTF loading (SOFA files) in the binaural stage.
 sofa = ["renderer/sofa"]
@@ -56,3 +71,10 @@ serde_yaml_ng.workspace = true
 # Not linked by the tests: depending on it makes `cargo test` build its cdylib,
 # the bridge the tests under tests/ load when no other one is given.
 reference_bridge.workspace = true
+
+# The head-tracker supervisor's tests: the test binary is also the fake
+# `omniphony-tracker` helper they spawn (run with `run …`), so it needs its
+# own `main` — no script, no extra binary, the same on every platform.
+[[test]]
+name = "head_tracker_helper"
+harness = false

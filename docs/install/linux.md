@@ -25,7 +25,7 @@ cd omniphony-v0.7.0-linux-x86_64
 | --- | --- |
 | The player, as `mpv-omniphony` | `~/.local/lib/omniphony/mpv-omniphony.AppImage`, linked from `~/.local/bin/` |
 | Studio and `orender` | `~/.local/lib/omniphony/studio/`, linked from `~/.local/bin/` |
-| The engine | `~/.local/share/omniphony/lib/`, where the player, Studio and `orender` look before their own copy |
+| The engine, and its head-tracker helper `omniphony-tracker` | `~/.local/share/omniphony/lib/`, where the player, Studio and `orender` look before their own copy |
 | Menu entries | Omniphony Studio, and mpv-omniphony started with `--ad=orender` |
 
 The distribution's own `mpv` is untouched: the player is `mpv-omniphony`.

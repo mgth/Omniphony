@@ -4,10 +4,10 @@ name: CI
 # Linux x64 validates formatting and tests (build-and-test) and, in a job of
 # its own beside it, the native Studio (studio), skipped on a pull request
 # that touches nothing it builds. macOS (arm64) and Windows (x64) build and
-# test the renderer workspace, the OSC contract and the native Studio;
-# Windows also checks that its binaries need no Visual C++ runtime.
-# Linux arm64 builds and tests the renderer workspace,
-# the engine an embedded box runs. Release archives are built by release.yml.
+# test the renderer workspace, the OSC contract, the head-tracker helper
+# (omniphony-tracker) and the native Studio; Windows also checks that its
+# binaries need no Visual C++ runtime. Linux arm64 builds and tests the
+# renderer workspace and the helper, the engine an embedded box runs. Release archives are built by release.yml.
 # The supported targets, and what each job guarantees for them, are listed in
 # the README ("Supported platforms"); keep the two in step.
 #
@@ -94,6 +94,7 @@ jobs:
           workspaces: |
             omniphony-renderer
             osc-contract
+            omniphony-tracker
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -114,6 +115,10 @@ jobs:
         working-directory: omniphony-renderer
         run: cargo fmt --all -- --check
 
+      - name: Check the head-tracker helper's formatting
+        working-directory: omniphony-tracker
+        run: cargo fmt --all -- --check
+
       # The release version is written in a dozen manifests and lockfiles; a
       # copy left behind is a release whose parts disagree on what they are
       # (#676). The script needs tomllib (3.11): pinned here so the check
@@ -129,7 +134,9 @@ jobs:
       # ── Platform dependencies ─────────────────────────────────────────────
       # What the renderer workspace links: PipeWire for the output and input
       # backends, ALSA, xkbcommon and Wayland, and libclang for the bindgen
-      # run in pipewire-sys and libspa-sys. All from Ubuntu's own archive.
+      # run in pipewire-sys and libspa-sys. D-Bus for the head-tracker
+      # helper's Bluetooth source (btleplug, through libdbus-sys). All from
+      # Ubuntu's own archive.
       - name: Install Linux system dependencies
         run: |
           # `apt-get update` can hang rather than fail when a mirror is
@@ -154,12 +161,14 @@ jobs:
           done
           for attempt in 1 2 3; do
             if sudo apt-get install -y \
+              dbus-daemon \
               libpipewire-0.3-dev \
               libasound2-dev \
               libxkbcommon-dev \
               libwayland-dev \
               libclang-dev \
               clang \
+              libdbus-1-dev \
               pkg-config; then
               break
             fi
@@ -284,6 +293,26 @@ jobs:
       # compiles, matches nothing and silently disables a control.
       - name: Test the OSC contract
         run: cargo test --locked --manifest-path osc-contract/Cargo.toml
+
+      # The head-tracker helper the engine starts as a child process: a
+      # workspace of its own (so the Bluetooth stack is never linked into the
+      # renderer), shipped next to orender and liborender. Its end-to-end
+      # tests spawn the built binary on loopback and against a simulated BlueZ
+      # (tests/bluez.rs, on a private dbus-daemon); no tracker is needed. Both
+      # feature sets are tested: the default one (the `nx` Bluetooth source,
+      # btleplug and tokio, what the releases ship) and the `sony`-only one
+      # without them.
+      - name: Build the head-tracker helper
+        working-directory: omniphony-tracker
+        run: cargo build --locked
+
+      - name: Test the head-tracker helper
+        working-directory: omniphony-tracker
+        run: cargo test --locked
+
+      - name: Test the head-tracker helper without the Bluetooth source
+        working-directory: omniphony-tracker
+        run: cargo test --locked --no-default-features
 
       # ── C ABI smoke test (liborender) ──────────────────────────────────────
       # Compile and run the header/link smoke test against the debug cdylib
@@ -415,6 +444,7 @@ jobs:
           workspaces: |
             omniphony-studio-egui
             omniphony-renderer
+            omniphony-tracker
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -504,17 +534,19 @@ jobs:
       # another workspace's lock). So bump for real, resolve both workspaces
       # `--locked` as the builds will, then put the tree back. Offline, for
       # this runner's platform only: the native Studio build fetched its
-      # dependencies and the fetch below the renderer's (this job does not
-      # build it), not the Windows/macOS-only ones, and the lockfile is
-      # checked as a whole either way.
+      # dependencies and the fetch below the renderer's and the head-tracker
+      # helper's (this job builds neither), not the Windows/macOS-only ones,
+      # and the lockfile is checked as a whole either way.
       - name: Bump the release version and resolve every lockfile
         run: |
           set -euo pipefail
           host="$(rustc -vV | sed -n 's/^host: //p')"
-          (cd omniphony-renderer && cargo fetch --locked --target "$host")
+          for workspace in omniphony-renderer omniphony-tracker; do
+            (cd "$workspace" && cargo fetch --locked --target "$host")
+          done
           trap 'git checkout -- .' EXIT
           python3 scripts/release_version.py set 99.0.0 --player mpv-v99.0.0
-          for workspace in omniphony-renderer omniphony-studio-egui; do
+          for workspace in omniphony-renderer omniphony-studio-egui omniphony-tracker; do
             (cd "$workspace" && cargo metadata --locked --offline --filter-platform "$host" \
               --format-version 1 > /dev/null)
             echo "$workspace: lockfile valid at 99.0.0"
@@ -568,6 +600,7 @@ jobs:
             omniphony-renderer
             omniphony-studio-egui
             osc-contract
+            omniphony-tracker
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -624,6 +657,16 @@ jobs:
         working-directory: omniphony-studio-egui
         run: cargo test --workspace --locked --no-fail-fast
 
+      # The head-tracker helper ships beside orender here too; its default
+      # build takes btleplug's CoreBluetooth backend, which only this job
+      # compiles. No tracker is needed by the tests.
+      - name: Test the head-tracker helper (macOS arm64)
+        if: ${{ !cancelled() }}
+        working-directory: omniphony-tracker
+        run: |
+          cargo test --locked --no-fail-fast --no-default-features
+          cargo test --locked --no-fail-fast
+
   build-windows:
     # Windows x64 build and test gate. On Windows cpal always pulls its ASIO backend
     # (audio_output enables the feature per-target; the workspace `asio` feature
@@ -660,6 +703,7 @@ jobs:
             omniphony-renderer
             omniphony-studio-egui
             osc-contract
+            omniphony-tracker
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -707,6 +751,22 @@ jobs:
         working-directory: omniphony-studio-egui
         run: cargo test --workspace --locked --no-fail-fast
 
+      # The head-tracker helper ships beside orender here too; its default
+      # build takes btleplug's WinRT backend, which only this job compiles.
+      # No tracker is needed by the tests. The default build runs last, so
+      # the executable the import check below reads is the shipped one.
+      # Two steps, not two lines of one: PowerShell takes the step's exit
+      # code from its last command, so a failed first run would pass.
+      - name: Test the head-tracker helper without the Bluetooth source (Windows x64)
+        if: ${{ !cancelled() }}
+        working-directory: omniphony-tracker
+        run: cargo test --locked --no-fail-fast --no-default-features
+
+      - name: Test the head-tracker helper (Windows x64)
+        if: ${{ !cancelled() }}
+        working-directory: omniphony-tracker
+        run: cargo test --locked --no-fail-fast
+
       # The static C runtime (each workspace's .cargo/config.toml): a binary
       # built without it runs here, where the redistributable is installed,
       # and fails on a fresh Windows. Only its import table tells.
@@ -717,7 +777,8 @@ jobs:
           python scripts/check_windows_crt_imports.py \
             omniphony-renderer/target/debug/orender.exe \
             omniphony-renderer/target/debug/orender.dll \
-            omniphony-studio-egui/target/debug/omniphony-studio-egui.exe
+            omniphony-studio-egui/target/debug/omniphony-studio-egui.exe \
+            omniphony-tracker/target/debug/omniphony-tracker.exe
 
       # The asio-sys the workspace pins ([patch.crates-io], the mgth/cpal
       # fork) must clear both output buffer halves before the first ASIO
@@ -737,8 +798,8 @@ jobs:
     # liborender — is this platform, and until this job existed CI compiled
     # nothing for it: the aarch64 code paths (the FPCR flush-to-zero the
     # render thread claims, see renderer/src/dsp) were only ever built on
-    # macOS and only ever run by hand. The engine only: the native Studio
-    # is not shipped for Linux arm64.
+    # macOS and only ever run by hand. The engine and the head-tracker
+    # helper it starts: the native Studio is not shipped for Linux arm64.
     #
     # Ubuntu 24.04, like the x64 job, because its stock PipeWire (1.0)
     # already satisfies pipewire-rs 0.9 (>= 0.3.65), so no PPA is needed.
@@ -763,6 +824,7 @@ jobs:
           workspaces: |
             omniphony-renderer
             osc-contract
+            omniphony-tracker
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -772,13 +834,14 @@ jobs:
         run: git ls-files -z | xargs -0 touch -c
 
       # PipeWire for the output and input backends; libclang for the
-      # bindgen run in pipewire-sys and libspa-sys. Bounded and retried for
-      # the same reasons as the x64 job's install.
+      # bindgen run in pipewire-sys and libspa-sys; D-Bus for the head-tracker
+      # helper's Bluetooth source. Bounded and retried for the same reasons
+      # as the x64 job's install.
       - name: Install Linux system dependencies
         run: |
           for attempt in 1 2 3; do
             if sudo timeout 180 apt-get update \
-              && sudo apt-get install -y libpipewire-0.3-dev libclang-dev clang pkg-config; then
+              && sudo apt-get install -y libpipewire-0.3-dev libclang-dev clang libdbus-1-dev dbus-daemon pkg-config; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -812,6 +875,13 @@ jobs:
           cc -Wall -Werror -I orender_ffi/include orender_ffi/examples/smoke.c \
              -L target/debug -lorender -o target/debug/orender_smoke
           LD_LIBRARY_PATH=target/debug target/debug/orender_smoke
+
+      - name: Test the head-tracker helper (Linux arm64)
+        if: ${{ !cancelled() }}
+        working-directory: omniphony-tracker
+        run: |
+          cargo test --locked --no-fail-fast --no-default-features
+          cargo test --locked --no-fail-fast
 
   lint:
     # Static gates that need no test run: action pinning, cargo-deny and the

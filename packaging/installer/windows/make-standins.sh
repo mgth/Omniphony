@@ -36,6 +36,9 @@ for version in 1.0 2.0; do
     cp "$work/standin.exe" "$studio/orender.exe"
     cp "$work/standin.exe" "$studio/omniphony-studio-egui.exe"
     echo "engine-v$version" > "$studio/engine/orender.dll"
+    # The head-tracker helper, next to orender and with the engine.
+    echo "helper-v$version" > "$studio/omniphony-tracker.exe"
+    echo "helper-v$version" > "$studio/engine/omniphony-tracker.exe"
     echo layout > "$studio/layouts/7.1.4.yaml"
     echo layout > "$studio/layouts/legacy/5.1.yaml"
     echo model > "$studio/assets/la_dame_de_brassempouy_centered.glb"

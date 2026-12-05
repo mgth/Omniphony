@@ -1,0 +1,704 @@
+//! `nx` source: the Waves Nx Head Tracker over Bluetooth LE (BlueZ on Linux).
+//!
+//! Ported from mgth/nx-tracker-osc (`nxosc`): scan, connect (waiting for a
+//! sleeping tracker), start the `a015` notification stream, decode the Q1.14
+//! quaternion, and hold the link through dozes, reconnecting only when it
+//! really drops.
+
+pub mod ble;
+pub mod decode;
+pub mod error;
+
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use futures::{StreamExt, pin_mut};
+use tracing::{debug, info, warn};
+
+use crate::output::{Output, STALE_AFTER, State, resumes};
+use crate::shutdown::Shutdown;
+use ble::{BatteryStatus, ConnectOptions, Tracker};
+use error::NxError;
+
+/// No-data window on a fresh connection before the "never started" hint.
+/// Subscribe + start both succeed against a device that never streams (dozing,
+/// or — the common case — flat batteries), so silence here says nothing about
+/// *why*: see [`never_started_hint`].
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// Mid-stream silence after which the link is checked and the doze hint
+/// logged. A stream that ran and stopped means the device was alive a moment
+/// ago, so this really is a doze and moving it wakes it.
+const FRAME_GAP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Pause between reconnection attempts while the tracker is asleep or absent.
+const RETRY_DELAY: Duration = Duration::from_secs(2);
+/// While idle but still connected, how often to repeat the "wake it" hint.
+const IDLE_REMINDER: Duration = Duration::from_secs(120);
+/// Frame-wait granularity: bounds how late shutdown and staleness are noticed.
+const TICK: Duration = Duration::from_millis(250);
+/// How often a silent link is asked whether it is still connected.
+const LINK_CHECK_EVERY: Duration = Duration::from_secs(1);
+/// Upper bound on the disconnect issued at shutdown.
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+const NOT_FOUND_HINT: &str =
+    "tracker not found — it is asleep or out of range; short-press its button to wake it";
+const DOZE_HINT: &str =
+    "stream stopped — tracker dozing; move it or short-press its button to wake it";
+
+/// How long a connection may stay pending before discovery resumes, for
+/// another tracker or on another adapter. No limit for a tracker asked for by
+/// address while there is one adapter: it may just be asleep.
+const PENDING_CONNECT_LIMIT: Duration = Duration::from_secs(20);
+
+/// Run the source until shutdown. `Err` only for fatal errors (no adapter, no
+/// Bluetooth service).
+pub fn run(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdown) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let result = rt.block_on(stream_loop(opts, out, shutdown));
+    rt.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+pub(crate) async fn wait_shutdown(shutdown: &Shutdown) {
+    while !shutdown.requested() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Sleep `d`, or less if shutdown is requested.
+async fn pause(d: Duration, shutdown: &Shutdown) {
+    tokio::select! {
+        _ = tokio::time::sleep(d) => {}
+        _ = wait_shutdown(shutdown) => {}
+    }
+}
+
+async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdown) -> Result<()> {
+    // One D-Bus session (and its adapters) reused for every reconnect: creating
+    // a new Manager per attempt leaks a socket each time until the process hits
+    // EMFILE.
+    let mut adapters = ble::Adapters::open().await?;
+
+    // Devices tried since one last streamed, the oldest first: the next scan
+    // prefers another match.
+    let mut tried: Vec<btleplug::platform::PeripheralId> = Vec::new();
+
+    // The device whose link was brought up here and not seen released yet. A
+    // link found up otherwise is borrowed (another helper may stream over it)
+    // and is never disconnected here. With the watch that has followed that
+    // link since before it was made: kept for as long as the link is held,
+    // across a release that failed and the search after it, so that a link
+    // lost and retaken by another client meanwhile is not taken for it.
+    let mut opened: Option<(btleplug::platform::PeripheralId, ble::LinkWatch)> = None;
+
+    while !shutdown.requested() {
+        // No tracker is followed while one is looked for: the name and the
+        // battery of the one before are not this search's.
+        out.update(|s| {
+            s.state = State::Scanning;
+            s.device = None;
+            s.battery = None;
+            s.message = None;
+        });
+        let found = tokio::select! {
+            r = ble::scan_for_match(adapters.current(), opts, &tried) => r,
+            _ = wait_shutdown(shutdown) => {
+                // The dropped scan never reached its own stop: release the
+                // discovery session so BlueZ does not keep it for this client.
+                ble::stop_scan(adapters.current()).await;
+                return Ok(());
+            }
+        };
+        let target = match found {
+            Ok(t) => t,
+            Err(NxError::NotFound(_) | NxError::NotFoundAddress(_)) => {
+                info!("{NOT_FOUND_HINT}");
+                out.set_state(State::Scanning, Some(NOT_FOUND_HINT.into()));
+                // The tracker may sit on another adapter: scan that one next.
+                adapters.advance().await?;
+                pause(RETRY_DELAY, shutdown).await;
+                continue;
+            }
+            Err(e) => {
+                warn!("scan failed: {e} — retrying");
+                out.set_state(State::Scanning, Some(e.to_string()));
+                // A controller that is listed but cannot scan (radio-blocked)
+                // is skipped like one that missed the tracker.
+                if !adapters.replace_if_gone().await? {
+                    adapters.advance().await?;
+                }
+                pause(RETRY_DELAY, shutdown).await;
+                continue;
+            }
+        };
+
+        use btleplug::api::Peripheral as _;
+        let id = target.id();
+        tried.retain(|t| *t != id);
+        tried.push(id.clone());
+        let name = match target.properties().await {
+            Ok(p) => p.and_then(|p| p.local_name),
+            Err(e) => {
+                debug!("reading properties failed: {e}");
+                None
+            }
+        };
+        let address = ble::device_address(&target);
+        out.update(|s| {
+            s.state = State::Connecting;
+            s.device = Some(name.clone().unwrap_or_else(|| address.clone()));
+            s.battery = None;
+            s.message = None;
+        });
+
+        // From before the link is looked at: a link lost later, even for a
+        // moment, is no longer the one found or made here.
+        let held = opened
+            .as_ref()
+            .and_then(|(held, watch)| (*held == id).then(|| watch.clone()));
+        let started = match held {
+            Some(watch) => Ok(watch),
+            None => ble::LinkWatch::start(adapters.current(), id.clone()).await,
+        };
+        let watch = match started {
+            Ok(watch) => watch,
+            Err(e) => {
+                warn!("cannot follow the adapter's events: {e} — retrying");
+                out.set_state(State::Connecting, Some(e.to_string()));
+                if !adapters.replace_if_gone().await? {
+                    adapters.advance().await?;
+                }
+                pause(RETRY_DELAY, shutdown).await;
+                continue;
+            }
+        };
+        if target.is_connected().await.unwrap_or(false) {
+            info!(?name, %address, "tracker already connected — reusing link");
+        } else {
+            info!(?name, %address, "connecting to tracker (will wait if it is asleep)");
+            let mut requested = false;
+            let connected = tokio::select! {
+                r = ble::wait_for_connection(&target, &mut requested) => r,
+                due = adapters.handoff_due(PENDING_CONNECT_LIMIT, opts.address.is_none()) => {
+                    // Drop the pending connect: completed here later, it
+                    // would hide the tracker from the next scan. Not another
+                    // client's.
+                    if requested {
+                        let _ =
+                            tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await;
+                    }
+                    Err(due)
+                }
+                _ = wait_shutdown(shutdown) => {
+                    // Drop the pending connect so BlueZ does not complete it
+                    // for nobody.
+                    if requested {
+                        let _ =
+                            tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await;
+                    }
+                    return Ok(());
+                }
+            };
+            if let Err(e) = connected {
+                if let NxError::ConnectTimeout(_) = e {
+                    info!("{e} — scanning again, also for another tracker");
+                } else {
+                    warn!("connection failed: {e} — scanning again");
+                }
+                out.set_state(State::Connecting, Some(e.to_string()));
+                // A device that vanished with its adapter is found again,
+                // on the replacement, by the next scan. Otherwise the error
+                // is definitive for this controller (a stale pairing,
+                // permission refused), or the pending connect outlived its
+                // limit: either way the next scan is on the next adapter (if
+                // any), which may reach it, and prefers another tracker.
+                if !adapters.replace_if_gone().await? {
+                    adapters.advance().await?;
+                }
+                pause(RETRY_DELAY, shutdown).await;
+                continue;
+            }
+            // Made here: what the watch saw fall before was not this link.
+            watch.made();
+            opened = requested.then(|| (id.clone(), watch.clone()));
+        }
+
+        let tracker =
+            match ble::interruptible(shutdown, ble::subscribe_on(target.clone(), name)).await {
+                Ok(t) => t,
+                Err(e) => {
+                    let interrupted = matches!(e, NxError::Interrupted);
+                    if !interrupted {
+                        warn!("subscribing to the tracker failed: {e} — retrying");
+                        out.set_state(State::Connecting, Some(e.to_string()));
+                    }
+                    if still_ours(&mut opened, &id, &watch)
+                        && let Ok(Ok(())) =
+                            tokio::time::timeout(DISCONNECT_TIMEOUT, target.disconnect()).await
+                    {
+                        opened = None;
+                    }
+                    if interrupted {
+                        return Ok(());
+                    }
+                    // Another adapter may be allowed what this one is refused.
+                    if !adapters.replace_if_gone().await? {
+                        adapters.advance().await?;
+                    }
+                    pause(RETRY_DELAY, shutdown).await;
+                    continue;
+                }
+            };
+        info!(
+            name = ?tracker.name,
+            address = %tracker.address,
+            "connected — streaming"
+        );
+        out.update(|s| {
+            s.state = State::Waiting;
+            s.battery = None;
+            s.message = None;
+        });
+
+        let mut streamed = false;
+        match ble::interruptible(shutdown, ble::frames(&tracker)).await {
+            Ok(stream) => {
+                pin_mut!(stream);
+                // The start command and the battery read both run beside the
+                // open stream: the tracker may stream before acknowledging
+                // the start, and a slow gauge must not hold back the poses.
+                let mut start = Some(tokio::spawn(ble::send_start(&tracker, opts.rate_hz)));
+                let mut battery = Battery::start(tracker.peripheral.clone());
+                // Interruptible as a whole: BlueZ can keep it waiting.
+                streamed = tokio::select! {
+                    streamed = follow_stream(
+                        &mut stream,
+                        &tracker,
+                        &watch,
+                        &mut start,
+                        &mut battery,
+                        out,
+                        shutdown,
+                    ) => streamed,
+                    _ = wait_shutdown(shutdown) => false,
+                };
+                if let Some(task) = start {
+                    task.abort();
+                }
+            }
+            Err(NxError::Interrupted) => {}
+            Err(e) => warn!("could not subscribe to notifications: {e} — reconnecting"),
+        }
+        // Stream ended, link dropped, or shutdown: release the link so the
+        // next connect starts clean (and nothing is left held on exit); of a
+        // borrowed one, only the subscription.
+        // A link that was lost took the subscription with it; one up again
+        // is whoever reconnected's, and nothing of it is released here.
+        let lost = watch.lost();
+        let ours = still_ours(&mut opened, &id, &watch);
+        let release = async {
+            if lost {
+                Ok(())
+            } else if ours {
+                ble::disconnect(&tracker).await
+            } else {
+                ble::unsubscribe(&tracker).await
+            }
+        };
+        match tokio::time::timeout(DISCONNECT_TIMEOUT, release).await {
+            Ok(Ok(())) => {
+                debug!(ours, "released");
+                if ours {
+                    opened = None;
+                }
+            }
+            Ok(Err(e)) => debug!(ours, "release failed: {e}"),
+            Err(_) => debug!(ours, "release timed out"),
+        }
+        if shutdown.requested() {
+            break;
+        }
+        if streamed {
+            tried.clear();
+        } else if !adapters.replace_if_gone().await? {
+            // Connected, but useless here (start command refused, say).
+            adapters.advance().await?;
+        }
+        pause(RETRY_DELAY, shutdown).await;
+    }
+    Ok(())
+}
+
+/// Whether the link to `id` is still the one this process brought up
+/// (`opened`): not once it was lost, whatever is up since.
+fn still_ours(
+    opened: &mut Option<(btleplug::platform::PeripheralId, ble::LinkWatch)>,
+    id: &btleplug::platform::PeripheralId,
+    watch: &ble::LinkWatch,
+) -> bool {
+    let of_id = |opened: &Option<(btleplug::platform::PeripheralId, ble::LinkWatch)>| {
+        opened.as_ref().is_some_and(|(held, _)| held == id)
+    };
+    if watch.lost() && of_id(opened) {
+        *opened = None;
+    }
+    of_id(opened)
+}
+
+/// Forward frames until shutdown, the stream ends, or the link drops. When the
+/// tracker dozes the link usually stays up while `a015` falls silent; holding
+/// that connection (rather than reconnecting, which is the churn that wedges
+/// this device) lets it resume on the same link when the user moves it or
+/// short-presses its button. Returns whether any pose came.
+async fn follow_stream<S>(
+    stream: &mut S,
+    tracker: &Tracker,
+    watch: &ble::LinkWatch,
+    start: &mut Option<tokio::task::JoinHandle<Result<(), NxError>>>,
+    battery: &mut Battery,
+    out: &mut Output,
+    shutdown: &Shutdown,
+) -> bool
+where
+    S: futures::Stream<Item = ble::Frame> + Unpin,
+{
+    let connected_at = Instant::now();
+    let mut last_frame: Option<Instant> = None;
+    let mut idle_logged: Option<Instant> = None;
+    let mut last_link_check = connected_at;
+
+    while !shutdown.requested() {
+        match tokio::time::timeout(TICK, stream.next()).await {
+            Ok(Some(frame)) => match decode::decode(&frame.bytes) {
+                Ok(o) => {
+                    if idle_logged.take().is_some() {
+                        info!("tracker woke — streaming resumed");
+                    }
+                    // A pose that resumes a stream silent for the stale
+                    // delay is of another session: say so before it, even
+                    // if it came before the silence was noticed below.
+                    let now = Instant::now();
+                    if resumes(last_frame, now) && out.status().state != State::Stale {
+                        out.set_state(State::Stale, Some(DOZE_HINT.into()));
+                    }
+                    last_frame = Some(now);
+                    receiving(out, battery.warning());
+                    out.pose(o.xyzw());
+                }
+                Err(e) => debug!("undecodable frame: {e}"),
+            },
+            Ok(None) => {
+                warn!("notification stream ended — reconnecting");
+                return last_frame.is_some();
+            }
+            Err(_) => {}
+        }
+        // Lost, even if another client has it up again since: the
+        // subscription went with the link.
+        if watch.lost() {
+            info!("link dropped — reconnecting");
+            return last_frame.is_some();
+        }
+        if start.as_ref().is_some_and(|t| t.is_finished()) {
+            let result = match start.take().expect("checked above").await {
+                Ok(r) => r.map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(e) = result {
+                warn!("the start command failed: {e} — reconnecting");
+                out.set_state(
+                    State::Connecting,
+                    Some(format!("start command failed: {e}")),
+                );
+                return last_frame.is_some();
+            }
+        }
+        battery.collect(out).await;
+
+        let now = Instant::now();
+        let silent_for = now.duration_since(last_frame.unwrap_or(connected_at));
+        if last_frame.is_some() && silent_for >= STALE_AFTER && out.status().state != State::Stale {
+            out.set_state(State::Stale, Some(DOZE_HINT.into()));
+        }
+        let budget = if last_frame.is_some() {
+            FRAME_GAP_TIMEOUT
+        } else {
+            FIRST_FRAME_TIMEOUT
+        };
+        if silent_for < budget || now.duration_since(last_link_check) < LINK_CHECK_EVERY {
+            continue;
+        }
+        last_link_check = now;
+        // No data in the window. A dropped link means reconnect; otherwise it
+        // is just dozing — keep the connection and wait for it to wake.
+        if !ble::is_connected(tracker).await {
+            info!("link dropped while idle — reconnecting");
+            return last_frame.is_some();
+        }
+        if idle_logged.is_none_or(|t| now.duration_since(t) >= IDLE_REMINDER) {
+            // Two very different states with opposite remedies: a stream that
+            // ran and stopped is a doze (move it), while one that never started
+            // points at the batteries.
+            if last_frame.is_some() {
+                info!("{DOZE_HINT} (holding the connection)");
+            } else {
+                let hint = never_started_hint(battery.known());
+                warn!(
+                    battery = ?battery.known(),
+                    "no orientation frame since connect — the tracker is connected but not \
+                     streaming. {hint}"
+                );
+                out.update(|s| {
+                    s.message = Some(format!("connected but not streaming. {hint}"));
+                });
+            }
+            idle_logged = Some(now);
+        }
+    }
+    last_frame.is_some()
+}
+
+/// The battery gauge of one connection, read beside the stream (never
+/// before it: a slow gauge must not hold back the poses) at connect and then
+/// every [`BATTERY_REFRESH`], since a connection can last a whole listening
+/// session while the batteries run down. An unfinished read is aborted when
+/// the connection ends.
+struct Battery {
+    peripheral: btleplug::platform::Peripheral,
+    task: Option<tokio::task::JoinHandle<BatteryStatus>>,
+    known: Option<BatteryStatus>,
+    last_read: Instant,
+}
+
+impl Battery {
+    fn start(peripheral: btleplug::platform::Peripheral) -> Self {
+        let mut battery = Self {
+            peripheral,
+            task: None,
+            known: None,
+            last_read: Instant::now(),
+        };
+        battery.spawn_read();
+        battery
+    }
+
+    fn spawn_read(&mut self) {
+        let peripheral = self.peripheral.clone();
+        self.task = Some(tokio::spawn(
+            async move { ble::read_battery(&peripheral).await },
+        ));
+    }
+
+    /// Publish a finished read, or start the next one when it is due. Costs
+    /// a flag check (or a clock read) otherwise.
+    async fn collect(&mut self, out: &mut Output) {
+        match &self.task {
+            Some(task) if task.is_finished() => {
+                let task = self.task.take().expect("matched Some");
+                let status = task.await.unwrap_or(BatteryStatus::Unreadable);
+                self.last_read = Instant::now();
+                publish_battery(&mut self.known, status, out);
+            }
+            Some(_) => {}
+            None if self.last_read.elapsed() >= BATTERY_REFRESH => self.spawn_read(),
+            None => {}
+        }
+    }
+
+    /// The status message the battery calls for, once read.
+    fn warning(&self) -> Option<&'static str> {
+        battery_warning(self.known?)
+    }
+
+    fn known(&self) -> Option<BatteryStatus> {
+        self.known
+    }
+}
+
+impl Drop for Battery {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// How often a connected tracker's battery is read again.
+const BATTERY_REFRESH: Duration = Duration::from_secs(60);
+
+/// Take a battery reading into `known` and the status: the level, and the
+/// warning it calls for. A warning that no longer applies is cleared (only
+/// when it is still the message shown). A refresh that fails after a good
+/// reading keeps that reading: one failed GATT read on a live link is not a
+/// flat battery.
+fn publish_battery(known: &mut Option<BatteryStatus>, status: BatteryStatus, out: &mut Output) {
+    if matches!(*known, Some(BatteryStatus::Ok(_))) && status == BatteryStatus::Unreadable {
+        debug!("battery refresh failed — keeping the last reading");
+        return;
+    }
+    let before = known.and_then(battery_warning);
+    if *known != Some(status) {
+        ble::log_battery(status);
+    }
+    *known = Some(status);
+    let warning = battery_warning(status);
+    out.update(|s| {
+        s.battery = match status {
+            BatteryStatus::Ok(pct) => Some(pct),
+            _ => None,
+        };
+        match warning {
+            Some(warning) => s.message = Some(warning.to_string()),
+            None if before.is_some() && s.message.as_deref() == before => s.message = None,
+            None => {}
+        }
+    });
+}
+
+/// A pose arrived. Entering `receiving` drops a doze or connect message but
+/// keeps the battery warning; staying in it changes nothing, so a warning
+/// published mid-stream survives every following pose.
+fn receiving(out: &mut Output, battery_warning: Option<&str>) {
+    if out.status().state != State::Receiving {
+        out.set_state(State::Receiving, battery_warning.map(Into::into));
+    }
+}
+
+/// The status message a battery reading calls for, if any.
+fn battery_warning(status: BatteryStatus) -> Option<&'static str> {
+    match status {
+        BatteryStatus::Invalid(_) | BatteryStatus::Unreadable => {
+            Some("battery gauge not answering — flat batteries are the usual cause")
+        }
+        BatteryStatus::Ok(pct) if pct <= ble::LOW_BATTERY_PCT => {
+            Some("battery low — replace the batteries soon")
+        }
+        _ => None,
+    }
+}
+
+/// What to try when the tracker connects but never emits a frame, ordered by
+/// what the battery reading says (`None`: not read yet).
+///
+/// Flat batteries are the documented first cause: the tracker accepts the
+/// link and the start command and simply never streams, which reads exactly
+/// like a doze. The tell is the battery — a dozing tracker still answers a
+/// 0x2A19 read, a flat one does not.
+fn never_started_hint(battery: Option<BatteryStatus>) -> &'static str {
+    match battery {
+        Some(BatteryStatus::Invalid(_) | BatteryStatus::Unreadable) => {
+            "The battery gauge is not answering: replace the batteries first — that alone \
+             explains a connected-but-silent tracker."
+        }
+        Some(BatteryStatus::Ok(pct)) if pct <= ble::LOW_BATTERY_PCT => {
+            "Battery is low: replace the batteries before chasing anything else."
+        }
+        _ => {
+            "Short-press the device button to wake it. If that does not start the stream, \
+             replace the batteries — a flat tracker still connects and stays silent."
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_tracker_hint_follows_the_battery() {
+        let hint = |b| never_started_hint(Some(b));
+        assert!(hint(BatteryStatus::Unreadable).contains("replace the batteries"));
+        assert!(hint(BatteryStatus::Invalid(255)).contains("not answering"));
+        assert!(hint(BatteryStatus::Ok(10)).contains("low"));
+        assert!(hint(BatteryStatus::Ok(90)).contains("Short-press"));
+        assert!(never_started_hint(None).contains("Short-press"));
+    }
+
+    fn test_output() -> (Output, std::net::UdpSocket) {
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let settings = crate::output::OscSettings {
+            target: sink.local_addr().unwrap().to_string(),
+            address: "/test".into(),
+            max_hz: 60.0,
+            smoothing: 0.0,
+            recenter_on_start: false,
+        };
+        let out = Output::osc(
+            &settings,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+        (out, sink)
+    }
+
+    #[test]
+    fn a_battery_refresh_updates_the_level_and_its_warning() {
+        let (mut out, _sink) = test_output();
+        let mut known = None;
+        receiving(&mut out, None);
+
+        publish_battery(&mut known, BatteryStatus::Ok(21), &mut out);
+        assert_eq!(out.status().battery, Some(21));
+        assert_eq!(out.status().message, None);
+
+        // The gauge drops below the threshold while the link stays up.
+        publish_battery(&mut known, BatteryStatus::Ok(20), &mut out);
+        let low = battery_warning(BatteryStatus::Ok(20));
+        assert_eq!(out.status().battery, Some(20));
+        assert_eq!(out.status().message.as_deref(), low);
+
+        // One failed refresh keeps the last good reading and its warning.
+        publish_battery(&mut known, BatteryStatus::Unreadable, &mut out);
+        assert_eq!(known, Some(BatteryStatus::Ok(20)));
+        assert_eq!(out.status().battery, Some(20));
+        assert_eq!(out.status().message.as_deref(), low);
+
+        // Fresh batteries clear the warning it published, not another message.
+        publish_battery(&mut known, BatteryStatus::Ok(90), &mut out);
+        assert_eq!(out.status().battery, Some(90));
+        assert_eq!(out.status().message, None);
+        out.update(|s| s.message = Some("something else".into()));
+        publish_battery(&mut known, BatteryStatus::Ok(89), &mut out);
+        assert_eq!(out.status().message.as_deref(), Some("something else"));
+    }
+
+    #[test]
+    fn a_battery_warning_outlives_the_poses_that_follow_it() {
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let settings = crate::output::OscSettings {
+            target: sink.local_addr().unwrap().to_string(),
+            address: "/test".into(),
+            max_hz: 60.0,
+            smoothing: 0.0,
+            recenter_on_start: false,
+        };
+        let mut out = Output::osc(
+            &settings,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+        let low = battery_warning(BatteryStatus::Ok(8));
+        assert!(low.is_some());
+        assert_eq!(battery_warning(BatteryStatus::Ok(90)), None);
+
+        // Streaming, then the battery read lands with a warning.
+        receiving(&mut out, None);
+        out.update(|s| s.message = low.map(Into::into));
+        for _ in 0..3 {
+            receiving(&mut out, low);
+            assert_eq!(out.status().message.as_deref(), low);
+        }
+        // A doze message is dropped on wake; the battery warning comes back.
+        out.set_state(State::Stale, Some(DOZE_HINT.into()));
+        receiving(&mut out, low);
+        assert_eq!(out.status().state, State::Receiving);
+        assert_eq!(out.status().message.as_deref(), low);
+        // With a healthy battery, waking clears the doze message.
+        out.set_state(State::Stale, Some(DOZE_HINT.into()));
+        receiving(&mut out, None);
+        assert_eq!(out.status().message, None);
+    }
+}

@@ -3,7 +3,8 @@ name: Release
 # Triggered by a version tag (v*) or manually.
 # Creates a draft GitHub release with the Studio's installers (Linux .deb and
 # .AppImage, Windows .exe and .msi, macOS arm64 .dmg) plus one plain archive of
-# it per platform, one archive per platform of the standalone liborender, and
+# it per platform, one archive per platform of the standalone liborender (with
+# the omniphony-tracker head-tracker helper beside it), and
 # the release's compatibility manifest (#676). The Studio is the native
 # (egui/wgpu) one: the Tauri Studio was removed before 0.7.0 (#677).
 on:
@@ -151,13 +152,15 @@ jobs:
             sleep 20
           done
           # What the renderer links (PipeWire, ALSA through cpal), the same
-          # list as ci.yml's build-and-test. The Studio links nothing that
-          # needs a -dev package (it dlopens Wayland and xkbcommon).
+          # list as ci.yml's build-and-test, and D-Bus for the head-tracker
+          # helper's Bluetooth source. The Studio links nothing that needs a
+          # -dev package (it dlopens Wayland and xkbcommon).
           sudo apt-get install -y \
             libpipewire-0.3-dev \
             libasound2-dev \
             libxkbcommon-dev \
             libwayland-dev \
+            libdbus-1-dev \
             pkg-config
           installed="$(dpkg-query -W -f='${Version}' libpipewire-0.3-dev)"
           if ! dpkg --compare-versions "$installed" ge 0.3.65; then
@@ -203,6 +206,14 @@ jobs:
         run: |
           cargo build --release --locked -p omniphony-renderer -p orender_ffi
 
+      # The head-tracker helper the engine starts as a child process, shipped
+      # wherever orender and liborender are (next to orender, and in the
+      # engine directory Studio deploys for the player). A workspace of its
+      # own, with the default features: the Bluetooth (`nx`) source included.
+      - name: Build the head-tracker helper
+        working-directory: omniphony-tracker
+        run: cargo build --release --locked
+
       # What the archives and installers below ship must start on a Windows
       # without the Visual C++ Redistributable (static C runtime, each
       # workspace's .cargo/config.toml); the runner has it installed, so only
@@ -214,7 +225,8 @@ jobs:
           python scripts/check_windows_crt_imports.py \
             omniphony-renderer/target/release/orender.exe \
             omniphony-renderer/target/release/orender.dll \
-            omniphony-studio-egui/target/release/omniphony-studio-egui.exe
+            omniphony-studio-egui/target/release/omniphony-studio-egui.exe \
+            omniphony-tracker/target/release/omniphony-tracker.exe
 
       # Installers of the native Studio (#677): deb + AppImage, NSIS + MSI,
       # .dmg. cargo-packager, configured in omniphony-studio-egui/Cargo.toml;
@@ -243,7 +255,8 @@ jobs:
 
       # ── Standalone liborender ─────────────────────────────────────────────
       # The engine library built above from this commit, with its C header,
-      # for the player and any other host linking it outside Studio.
+      # for the player and any other host linking it outside Studio, and the
+      # head-tracker helper the engine looks for next to it.
       # It used to be a release of its own under liborender-v* tags, which
       # drifted from the Studio line and only ever built when tagged by hand;
       # it now ships with every release, under the release's number (#676).
@@ -252,19 +265,20 @@ jobs:
         run: |
           set -euo pipefail
           case "$RUNNER_OS" in
-            Linux)   platform=linux-x86_64;   lib=liborender.so ;;
-            Windows) platform=windows-x86_64; lib=orender.dll ;;
-            macOS)   platform=macos-arm64;    lib=liborender.dylib ;;
+            Linux)   platform=linux-x86_64;   lib=liborender.so;    exe= ;;
+            Windows) platform=windows-x86_64; lib=orender.dll;      exe=.exe ;;
+            macOS)   platform=macos-arm64;    lib=liborender.dylib; exe= ;;
             *) echo "unexpected runner OS: $RUNNER_OS" >&2; exit 1 ;;
           esac
           # A manual run on a branch has a ref name with slashes.
           name="liborender-${GITHUB_REF_NAME//\//-}-${platform}"
           mkdir -p "staging/$name"
           cp "omniphony-renderer/target/release/$lib" \
-            omniphony-renderer/orender_ffi/include/orender.h "staging/$name/"
+            omniphony-renderer/orender_ffi/include/orender.h \
+            "omniphony-tracker/target/release/omniphony-tracker$exe" "staging/$name/"
           cd "staging/$name"
-          # Flat, as the liborender-v* archives were: the library and the
-          # header at the archive's root.
+          # Flat, as the liborender-v* archives were: the library, the
+          # header and the helper at the archive's root.
           case "$RUNNER_OS" in
             Windows) 7z a -tzip "../$name.zip" ./* > /dev/null ;;
             *)       zip -q "../$name.zip" ./* ;;
