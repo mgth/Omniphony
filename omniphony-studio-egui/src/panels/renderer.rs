@@ -235,8 +235,12 @@ impl StudioSpike {
         // The gauge's bar sits in the header, as `#rendererPerfWrap` does, so
         // it stays in view with the section folded; its numbers open the body.
         let perf = self.perf_snapshot();
+        // What it sets commits through the drafts' guard: greyed out while
+        // the renderer is busy, rather than refused once moved.
+        let settled = self.commits_settled();
         let mut section = Section::new("rendererSection", "section.renderer")
-            .icon(&crate::ui::icons::SECTION_RENDERER);
+            .icon(&crate::ui::icons::SECTION_RENDERER)
+            .enabled(settled);
         if let Some(summary) = summary {
             section = section.summary(summary);
         }

@@ -74,6 +74,9 @@ pub struct Section<'a> {
     /// Drawn in the header between the title and the summary, whether the
     /// section is open or closed: a readout worth keeping in view.
     header_widget: Option<Box<dyn FnOnce(&mut Ui) + 'a>>,
+    /// Whether the rows (kept and body) take input. The header always does:
+    /// opening or folding a section is display state.
+    enabled: bool,
 }
 
 /// Where the header row's rect of the last frame is kept, so the "i" can be
@@ -141,6 +144,7 @@ impl<'a> Section<'a> {
             default_open: false,
             header_toggle: None,
             header_widget: None,
+            enabled: true,
         }
     }
 
@@ -204,6 +208,15 @@ impl<'a> Section<'a> {
         self
     }
 
+    /// Shown disabled, header aside, while `enabled` is false: for a
+    /// section whose controls commit through the drafts' guard, which
+    /// refuses them while the renderer is busy (`StudioSpike::commits_settled`),
+    /// so a menu or a slider is greyed out rather than refused once moved.
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
     pub fn show<R>(self, ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> Option<R> {
         self.show_keeping(ui, &mut (), |_, _| {}, |_, ui| body(ui))
     }
@@ -232,6 +245,7 @@ impl<'a> Section<'a> {
             default_open,
             header_toggle,
             header_widget,
+            enabled,
         } = self;
         let id = ui.make_persistent_id(("section", section_id));
         // The saved state only matters on the first frame: after it egui's
@@ -372,9 +386,11 @@ impl<'a> Section<'a> {
                 d.insert_temp(open_states_changed_id(), true);
             });
         }
-        kept(owner, ui);
+        ui.add_enabled_ui(enabled, |ui| kept(owner, ui));
         state
-            .show_body_unindented(ui, |ui| body(owner, ui))
+            .show_body_unindented(ui, |ui| {
+                ui.add_enabled_ui(enabled, |ui| body(owner, ui)).inner
+            })
             .map(|r| r.inner)
     }
 }
@@ -383,6 +399,64 @@ impl<'a> Section<'a> {
 mod tests {
     use super::{Section, icon_colour};
     use crate::ui::{icons, theme};
+
+    /// A section shown disabled still opens and folds from its header
+    /// (display state), and its rows take no input.
+    #[test]
+    fn a_disabled_section_opens_but_its_rows_take_no_input() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0));
+        let run = |events: Vec<egui::Event>| {
+            let mut seen = (None, None);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    Section::new("disabled", "section.display")
+                        .enabled(false)
+                        .show_keeping(
+                            ui,
+                            &mut seen,
+                            |seen, ui| seen.0 = Some(ui.is_enabled()),
+                            |seen, ui| seen.1 = Some(ui.is_enabled()),
+                        );
+                },
+            );
+            output.textures_delta.clear();
+            seen
+        };
+        assert_eq!(
+            run(Vec::new()),
+            (Some(false), None),
+            "folded, kept rows disabled"
+        );
+        let row = ctx
+            .data(|d| d.get_temp::<egui::Rect>(super::row_id("disabled")))
+            .expect("the header row of the last frame");
+        let title = egui::pos2(row.left() + 40.0, row.center().y);
+        let click = |pressed| egui::Event::PointerButton {
+            pos: title,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(vec![
+            egui::Event::PointerMoved(title),
+            click(true),
+            click(false),
+        ]);
+        for _ in 0..30 {
+            run(Vec::new());
+        }
+        assert_eq!(
+            run(Vec::new()),
+            (Some(false), Some(false)),
+            "opened, body disabled"
+        );
+    }
 
     /// The spaces between the chevron, the icon and the title are part of the
     /// click target: a click in the gap after the chevron opens the section.

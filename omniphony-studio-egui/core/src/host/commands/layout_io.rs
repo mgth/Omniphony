@@ -130,9 +130,8 @@ impl DraftContext {
         let request = state.connection_request.lock().unwrap();
         {
             let mut live = state.inner.lock().unwrap();
-            if live.pending_connection_request.is_some()
+            let changed = live.pending_connection_request.is_some()
                 || live.queued_connection_request.is_some()
-                || fields_wait(state, &live)
                 || *request != self.request
                 || state
                     .stats
@@ -140,8 +139,9 @@ impl DraftContext {
                     .load(std::sync::atomic::Ordering::Relaxed)
                     != self.epoch
                 || live.layout_context_generation != self.context_generation
-                || live.app.active_profile != self.profile
-            {
+                || live.app.active_profile != self.profile;
+            let busy = !changed && fields_wait(state, &live);
+            if changed || busy {
                 // The field already went back to the renderer's value: say
                 // why what was typed is not there.
                 // Once a second at most: a slider dragged meanwhile is
@@ -155,7 +155,11 @@ impl DraftContext {
                     live.push_log(
                         "warn",
                         "studio",
-                        "Edit not applied: the renderer connection or profile was changing",
+                        if busy {
+                            "Edit not applied: the renderer was busy; try again in a moment"
+                        } else {
+                            "Edit not applied: the renderer connection or profile was changing"
+                        },
                     );
                 }
                 return None;
@@ -920,6 +924,46 @@ mod tests {
         assert!(!SessionToken::new(&state).is_current(&state));
         let drawn_under = DraftContext::of(&state);
         assert!(!SessionToken::of_owner(&state, &drawn_under).is_current(&state));
+    }
+
+    /// A refusal says which it was: a wait under the same session and
+    /// profile is the renderer being busy, a change of either is not; and
+    /// a slider refused every frame is logged once a second at most.
+    #[test]
+    fn a_refusal_says_busy_for_a_wait_and_changing_for_a_change() {
+        let refusals = |state: &SharedState| {
+            state
+                .inner
+                .lock()
+                .unwrap()
+                .log
+                .iter()
+                .filter(|line| line.message.starts_with("Edit not applied"))
+                .map(|line| line.message.clone())
+                .collect::<Vec<_>>()
+        };
+        let state = super::super::tests::state();
+        shown(&state, "A");
+        let context = DraftContext::of(&state);
+        state.inner.lock().unwrap().profile_settle.asked(
+            crate::osc::dispatch::ProfileOp::Switch("B".into()),
+            std::time::Instant::now(),
+        );
+        for _ in 0..5 {
+            assert_eq!(context.commit(&state, || ()), None);
+        }
+        let said = refusals(&state);
+        assert_eq!(said.len(), 1, "once a second at most: {said:?}");
+        assert!(said[0].contains("busy"), "{said:?}");
+
+        let state = super::super::tests::state();
+        shown(&state, "A");
+        let context = DraftContext::of(&state);
+        shown(&state, "B");
+        assert_eq!(context.commit(&state, || ()), None);
+        let said = refusals(&state);
+        assert_eq!(said.len(), 1);
+        assert!(said[0].contains("changing"), "{said:?}");
     }
 
     /// From the validation to the end of the commit, neither a lookup's

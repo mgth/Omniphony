@@ -44,8 +44,12 @@ impl StudioSpike {
             )
         };
         let file_backend = audio.audio_output_backend.as_deref() == Some("file");
+        // What it sets commits through the drafts' guard: greyed out while
+        // the renderer is busy, rather than refused once moved.
+        let settled = self.commits_settled();
         Section::new("audioOutputSection", "section.audioOutput")
             .icon(&crate::ui::icons::SECTION_AUDIO_OUTPUT)
+            .enabled(settled)
             .summary(summary(&audio, &devices, ready))
             .show(ui, |ui| {
                 // The format line: what the engine actually opened.
