@@ -245,6 +245,44 @@ fn the_sync_ack_follows_the_answers_to_every_earlier_control() {
     drop(sender);
 }
 
+/// A capture refused for want of a tracker sample is an error to its sender,
+/// ahead of the sync ack.
+#[test]
+fn a_refused_head_capture_is_answered_before_the_sync_ack() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let control = fixture_control();
+    control.live.write().binaural.tracking.source = renderer::binaural::HeadTrackingSource::Sony;
+    let (sender, port) = listening_sender(&control);
+    let mut client = Client::connect(port);
+    client.send(osc_contract::REGISTER, vec![]);
+    client.until(osc_contract::STATE_SNAPSHOT_COMPLETE).unwrap();
+
+    client.send(osc_contract::CONTROL_HEAD_RECENTER, vec![]);
+    let front = vec![OscType::String("front".into())];
+    client.send(osc_contract::CONTROL_HEAD_CALIBRATE, front);
+    client.send(osc_contract::SYNC, vec![]);
+    let messages = client
+        .until(osc_contract::SYNC_ACK)
+        .expect("the sync is acked");
+    let refused: Vec<_> = messages
+        .iter()
+        .filter(|m| m.addr == osc_contract::STATE_CONTROL_ERROR)
+        .map(|m| m.args[..2].to_vec())
+        .collect();
+    let invalid = |addr: &str| {
+        let code = osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS;
+        vec![OscType::String(addr.into()), OscType::String(code.into())]
+    };
+    assert_eq!(
+        refused,
+        [
+            invalid(osc_contract::CONTROL_HEAD_RECENTER),
+            invalid(osc_contract::CONTROL_HEAD_CALIBRATE),
+        ]
+    );
+    drop(sender);
+}
+
 fn is_recomputing(msg: &OscMessage, value: i32) -> bool {
     msg.addr == osc_contract::STATE_SPEAKERS_RECOMPUTING && msg.args == [OscType::Int(value)]
 }

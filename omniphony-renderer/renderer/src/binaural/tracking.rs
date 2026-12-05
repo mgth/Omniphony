@@ -123,10 +123,9 @@ fn rotvec_to_pose(x: f32, y: f32, z: f32) -> HeadPose {
 ///
 /// `Osc` is the original input: any program sending OSC to the configured
 /// address. The other sources are tracker hardware read by the separate
-/// `omniphony-tracker` helper executable, which the engine is to launch and
-/// supervise itself (the Bluetooth / vendor plumbing stays out of the
-/// engine's address space; that part is not in this revision, where a
-/// helper source receives no pose). While a helper source is selected, OSC poses on
+/// `omniphony-tracker` helper executable, which the engine launches and
+/// supervises itself (the Bluetooth / vendor plumbing stays out of the
+/// engine's address space). While a helper source is selected, OSC poses on
 /// the configured address are ignored, so two sources never fight; the
 /// address and format stay as the user set them for when `Osc` comes back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -294,8 +294,7 @@ pub static CROSSOVER: OptionGroup = OptionGroup {
 /// The head-tracking input. Every incoming packet is matched against the
 /// address and decoded with the format as it arrives: nothing to restart.
 /// A change of the helper source or port is for the engine's helper
-/// supervisor to follow by itself (not in this revision, which runs no
-/// helper).
+/// supervisor to follow by itself.
 pub static HEAD_TRACKING: OptionGroup = OptionGroup {
     key: "head_tracking",
     mode: GroupMode::Live,
