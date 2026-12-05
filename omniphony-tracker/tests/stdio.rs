@@ -15,15 +15,40 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// the test run inherits: some tests wait for an info line, or assert one.
 const LOG_FILTER: &str = "info";
 
-/// The helper, with a known log filter.
+/// The helper, with a known log filter and, on Unix, the signals it
+/// exits on at their default and unblocked, whatever the test runner was
+/// started with (`nohup`, a background job, a supervisor's mask): what a
+/// test sends them for does not depend on that.
 fn helper_command() -> Command {
     let mut command = Command::new(BIN);
     command.env("RUST_LOG", LOG_FILTER);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: async-signal-safe calls only, between fork and exec;
+        // both the dispositions and the mask are kept across the exec.
+        unsafe {
+            command.pre_exec(|| {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                for signal in HANDLED_SIGNALS {
+                    libc::signal(signal, libc::SIG_DFL);
+                    libc::sigaddset(&mut set, signal);
+                }
+                libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+    }
     command
 }
 
-/// Run `read`, a blocking read of what a starting helper prints, on a
-/// thread of its own, and wait for it [`TIMEOUT`] at most: a helper that
+/// The signals the helper exits on (Unix).
+#[cfg(unix)]
+const HANDLED_SIGNALS: [libc::c_int; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
+
+/// Run `read`, a blocking read of what a starting helper prints (or a
+/// write it must take), on a thread of its own, and wait for it [`TIMEOUT`] at most: a helper that
 /// stays alive without printing is then ended (which ends the read) and the
 /// test fails, instead of waiting forever.
 fn bounded<T: Send + 'static>(
@@ -40,7 +65,7 @@ fn bounded<T: Send + 'static>(
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("{what}: not printed in time (or the read failed)");
+            panic!("{what}: not done in time (or it failed)");
         }
     }
 }
@@ -313,7 +338,9 @@ fn a_pose_resuming_after_the_stale_delay_follows_a_stale_status() {
     // before the helper's next look at the clock in some of them.
     for extra_ms in [2, 10, 30, 60, 95] {
         source.send_to(front, target).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
         loop {
+            assert!(Instant::now() < deadline, "no front pose in time");
             let line = helper.next_line();
             if line == "P 0 0 0 1" {
                 break;
@@ -557,10 +584,12 @@ mod pipes {
         let deadline = Instant::now() + TIMEOUT;
         let mut seen = 0;
         loop {
+            // Checked for every line: a stream of lines that never brings
+            // the marker must fail too.
+            assert!(Instant::now() < deadline, "no marker after the pause");
             feed.send_to(br#"{"version":2,"quaternion":[0,0,0,1]}"#, target)
                 .unwrap();
             let Ok(line) = lines.recv_timeout(Duration::from_millis(50)) else {
-                assert!(Instant::now() < deadline, "no pose after the pause");
                 continue;
             };
             seen += 1;
@@ -724,7 +753,10 @@ mod pipes {
             feed.send_to(json.as_bytes(), (Ipv4Addr::LOCALHOST, port))
                 .unwrap();
             if let Some(mut pose) = next_pose(receiver) {
+                // The rest of the burst, within the same deadline: a helper
+                // that never stops sending fails the test.
                 while let Some(later) = next_pose(receiver) {
+                    assert!(Instant::now() < deadline, "the poses never stopped");
                     pose = later;
                 }
                 return pose;
@@ -747,15 +779,22 @@ mod pipes {
         assert!(before[2].abs() > 0.7, "{before:?}");
 
         // No newline: nothing recenters, whatever the bytes and their length.
-        stdin.write_all(&vec![b'x'; 2 << 20]).unwrap();
-        stdin.write_all(b"\xff\xfe\xc3").unwrap();
-        stdin.flush().unwrap();
+        // Written within the deadline: a helper that stops reading fails.
+        let mut stdin = bounded(&mut child.0, "the 2 MiB write to stdin", move || {
+            stdin.write_all(&vec![b'x'; 2 << 20]).unwrap();
+            stdin.write_all(b"\xff\xfe\xc3").unwrap();
+            stdin.flush().unwrap();
+            stdin
+        });
         std::thread::sleep(Duration::from_millis(200));
         let same = pose_for(&feed, port, &receiver, &turned);
         assert!(same[2].abs() > 0.7, "recentered without Enter: {same:?}");
 
-        stdin.write_all(b"\n").unwrap();
-        stdin.flush().unwrap();
+        let _stdin = bounded(&mut child.0, "Enter on stdin", move || {
+            stdin.write_all(b"\n").unwrap();
+            stdin.flush().unwrap();
+            stdin
+        });
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let pose = pose_for(&feed, port, &receiver, &turned);
@@ -934,22 +973,33 @@ mod pipes {
             pose_for(&feed, port, &ignoring, &sample(0.0));
 
             // Started with the default disposition (whatever the test runner
-            // has), the same signal ends it.
-            let (default, target) = receiver();
-            let mut command = helper_command();
-            // SAFETY: as above.
-            unsafe {
-                command.pre_exec(move || {
-                    libc::signal(signal, libc::SIG_DFL);
-                    Ok(())
-                });
+            // has: `helper_command`), the same signal ends it, also when it
+            // was started blocked (a supervisor's mask).
+            for blocked in [false, true] {
+                let (default, target) = receiver();
+                let mut command = helper_command();
+                if blocked {
+                    // SAFETY: as above.
+                    unsafe {
+                        command.pre_exec(move || {
+                            let mut set: libc::sigset_t = std::mem::zeroed();
+                            libc::sigemptyset(&mut set);
+                            libc::sigaddset(&mut set, signal);
+                            libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                            Ok(())
+                        });
+                    }
+                }
+                let (mut child, port) = osc_helper_from(command, Stdio::piped(), &target, "1000");
+                pose_for(&feed, port, &default, &sample(0.0));
+                // SAFETY: signals the helper this test started.
+                unsafe { libc::kill(child.0.id() as i32, signal) };
+                let status = exit_of(&mut child.0);
+                assert!(
+                    status.success(),
+                    "signal {signal}, blocked {blocked}: {status:?}"
+                );
             }
-            let (mut child, port) = osc_helper_from(command, Stdio::piped(), &target, "1000");
-            pose_for(&feed, port, &default, &sample(0.0));
-            // SAFETY: signals the helper this test started.
-            unsafe { libc::kill(child.0.id() as i32, signal) };
-            let status = exit_of(&mut child.0);
-            assert!(status.success(), "signal {signal}: {status:?}");
         }
     }
 

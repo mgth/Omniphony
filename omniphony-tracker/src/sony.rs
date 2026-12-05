@@ -508,6 +508,42 @@ mod tests {
         assert_eq!(s.xyzw, [0.5, 0.5, -0.5, 0.5]);
     }
 
+    /// A number is the same value however it is written: equal spellings
+    /// of a component decode alike, also at the validity limits (the
+    /// smallest norm accepted, the largest finite `f64`).
+    #[test]
+    fn equal_spellings_of_a_number_decode_alike() {
+        let spellings: [&[&str]; 4] = [
+            &[
+                "1e-9",
+                "1.0000000000000000e-9",
+                "0.000000001",
+                "10e-10",
+                "1.000e-9",
+            ],
+            &[
+                "1.7976931348623157e308",
+                "1.797693134862315700e308",
+                "17976931348623157e292",
+            ],
+            &["0.1", "0.10000000000000000000", "1e-1", "100e-3"],
+            &["2", "2.0", "2e0", "0.2e1", "20000000000000000000e-19"],
+        ];
+        for spelled in spellings {
+            let decoded: Vec<_> = spelled
+                .iter()
+                .map(|n| {
+                    let json = format!(r#"{{"version":2,"quaternion":[{n},0,0,0]}}"#);
+                    decode(json.as_bytes()).map(|s| s.xyzw)
+                })
+                .collect();
+            assert!(decoded[0].is_ok(), "{}: {:?}", spelled[0], decoded[0]);
+            for (n, d) in spelled.iter().zip(&decoded) {
+                assert_eq!(d, &decoded[0], "{n} decodes unlike {}", spelled[0]);
+            }
+        }
+    }
+
     #[test]
     fn loopback_receive_and_occupied_port() {
         let socket = bind(0).unwrap();

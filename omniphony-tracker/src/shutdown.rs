@@ -67,7 +67,10 @@ impl Shutdown {
     ///
     /// Unix: a signal the process started with ignored stays ignored, as a
     /// shell or `nohup` meant it (a background job ignores SIGINT, `nohup`
-    /// SIGHUP, to survive the terminal); the handler would replace that.
+    /// SIGHUP, to survive the terminal); the handler would replace that. One
+    /// the process started with blocked (a supervisor's thread mask, which
+    /// `exec` keeps) is unblocked: the helper must hear the signals it says
+    /// it exits on. Other blocked signals stay blocked.
     pub fn install_signal_handler(&self) {
         // The three are held back while the handler replaces their
         // dispositions and the ignored ones are put back: one that comes
@@ -98,12 +101,16 @@ impl Shutdown {
         }
         #[cfg(unix)]
         // SAFETY: sets dispositions back to "ignore", then restores this
-        // thread's previous mask.
+        // thread's previous mask without the handled signals.
         unsafe {
             for signal in ignored {
                 libc::signal(signal, libc::SIG_IGN);
             }
-            libc::pthread_sigmask(libc::SIG_SETMASK, &held, std::ptr::null_mut());
+            let mut mask = held;
+            for signal in HANDLED_SIGNALS {
+                libc::sigdelset(&mut mask, signal);
+            }
+            libc::pthread_sigmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
         }
     }
 

@@ -100,7 +100,8 @@ Lifetime: **stdin reaching EOF is the signal the helper is guaranteed to
 follow**: it exits with code 0 (the engine keeps the write end of the
 child's stdin, so the helper dies with the engine even if the engine is
 killed). It also exits on SIGINT / SIGTERM / SIGHUP / Ctrl-C (one it was
-started with ignored, as by `nohup`, stays ignored), and when the reader of
+started with ignored, as by `nohup`, stays ignored; one it was started with
+blocked is unblocked), and when the reader of
 a stdout pipe is gone, at once even while idle. On a stdout that is a
 socket, a peer that leaves is noticed at the next write that fails, not
 before: a half-closed peer (a TCP FIN) is not taken as the end, so stdin's

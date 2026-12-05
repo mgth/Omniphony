@@ -320,9 +320,8 @@ impl Output {
         match &self.sink {
             Sink::Stdio(_) => None,
             Sink::Osc(osc) => osc.pending.map(|_| {
-                osc.last_send.map_or(Duration::ZERO, |sent| {
-                    osc.min_interval.saturating_sub(now.duration_since(sent))
-                })
+                osc.next_send()
+                    .map_or(Duration::ZERO, |next| next.saturating_duration_since(now))
             }),
         }
     }
@@ -330,10 +329,20 @@ impl Output {
 
 /// The address to send to among those a target resolved to: the first IPv4
 /// one, else the first. The engine listens on IPv4, and `localhost` usually
-/// resolves to `::1` first.
+/// resolves to `::1` first. An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`)
+/// is that IPv4 address: it is sent to from an IPv4 socket (with broadcast
+/// allowed), which every system can do, where an IPv6 socket may not reach
+/// it (Windows) nor be allowed a broadcast.
 fn preferred_target(resolved: impl IntoIterator<Item = SocketAddr>) -> Option<SocketAddr> {
     let mut first = None;
     for addr in resolved {
+        let addr = match addr {
+            SocketAddr::V6(v6) => v6
+                .ip()
+                .to_ipv4_mapped()
+                .map_or(addr, |v4| SocketAddr::from((v4, v6.port()))),
+            v4 => v4,
+        };
         if addr.is_ipv4() {
             return Some(addr);
         }
@@ -477,18 +486,20 @@ impl OscSink {
         }
     }
 
+    /// When the next send may go: the rate cap's interval after the last
+    /// one; `None` before the first.
+    fn next_send(&self) -> Option<Instant> {
+        self.last_send.map(|sent| sent + self.min_interval)
+    }
+
     /// Send the pending orientation if the rate cap's interval is over.
     fn flush(&mut self, now: Instant) {
-        let due = self
-            .last_send
-            .is_none_or(|sent| now.duration_since(sent) >= self.min_interval);
-        if !due {
+        if self.next_send().is_some_and(|next| now < next) {
             return;
         }
         let Some(out) = self.pending.take() else {
             return;
         };
-        self.last_send = Some(now);
         let message = osc_message(&self.address, out.xyzw());
         match rosc::encoder::encode(&rosc::OscPacket::Message(message)) {
             Ok(bytes) => {
@@ -498,6 +509,12 @@ impl OscSink {
             }
             Err(e) => warn!("OSC encode failed: {e}"),
         }
+        // The interval runs from when the send was done, not from the
+        // sample's time: a send that was late (the thread not scheduled, a
+        // slow socket) must not let the next one follow at once. `now` is
+        // never later than the clock in use; it can be in tests, which set
+        // their own times.
+        self.last_send = Some(now.max(Instant::now()));
     }
 }
 
@@ -530,7 +547,7 @@ mod tests {
 
     #[test]
     fn a_sample_resumes_a_stream_from_the_stale_delay_on() {
-        let t = Instant::now();
+        let t = later();
         assert!(!resumes(None, t), "the first sample resumes nothing");
         assert!(!resumes(
             Some(t),
@@ -643,6 +660,37 @@ mod tests {
         assert_eq!(preferred_target([v4, v6]), Some(v4));
         assert_eq!(preferred_target([v6, other_v6]), Some(v6));
         assert_eq!(preferred_target([]), None);
+        // An IPv4-mapped address is its IPv4 address, wherever it comes.
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:9000".parse().unwrap();
+        assert_eq!(preferred_target([mapped]), Some(v4));
+        assert_eq!(preferred_target([v6, mapped]), Some(v4));
+    }
+
+    /// A target written as an IPv4-mapped IPv6 address is reached over
+    /// IPv4: a pose arrives at an IPv4 receiver, and a mapped broadcast
+    /// address may be sent to.
+    #[test]
+    fn an_ipv4_mapped_target_is_sent_to_over_ipv4() {
+        let (receiver, _) = receiver();
+        let port = receiver.local_addr().unwrap().port();
+        let mut out = Output::osc(
+            &settings(&format!("[::ffff:127.0.0.1]:{port}"), 1000.0, 0.0),
+            Default::default(),
+        )
+        .unwrap();
+        out.pose_at([0.0, 0.0, 0.0, 1.0], Instant::now());
+        assert_eq!(received(&receiver), Some([0.0, 0.0, 0.0, 1.0]));
+
+        let out = Output::osc(
+            &settings("[::ffff:127.255.255.255]:9", 60.0, 0.0),
+            Default::default(),
+        )
+        .unwrap();
+        let Sink::Osc(osc) = &out.sink else {
+            panic!("an OSC sink")
+        };
+        assert!(osc.target.is_ipv4(), "{}", osc.target);
+        assert!(osc.socket.broadcast().unwrap());
     }
 
     #[test]
@@ -694,6 +742,13 @@ mod tests {
         let mut settings = settings("127.0.0.1:9", 60.0, 0.0);
         settings.address = "/pose#1".into();
         assert!(Output::osc(&settings, Default::default()).is_err());
+    }
+
+    /// A base time for tests that set their own times: ahead of the clock
+    /// for the whole test, so that a time the sink takes from the clock
+    /// (when a send was done) never overtakes the test's own.
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
     }
 
     fn settings(target: &str, max_hz: f64, smoothing: f64) -> OscSettings {
@@ -761,7 +816,7 @@ mod tests {
         let front = [0.0, 0.0, 0.0, 1.0];
         let near =
             |got: [f32; 4], want: [f32; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5);
-        let t = Instant::now();
+        let t = later();
         out.update(|s| s.state = State::Receiving);
         out.pose_at(turned, t);
         assert!(near(received(&receiver).unwrap(), turned));
@@ -815,7 +870,7 @@ mod tests {
         // A hundredth of a degree about the sensor's Z axis from `start`:
         // each step is about 4e-9, below an `f32`'s 3e-8 around 0.5.
         let turn = Orientation::from_quat(0.5, 0.5, 0.5, 0.5).with_yaw_offset(-0.01);
-        let t = Instant::now();
+        let t = later();
         out.pose_at(start, t);
         assert_eq!(received(&receiver), Some(start));
         let mut last = start;
@@ -853,7 +908,7 @@ mod tests {
         let yaw = |deg: f32| Orientation::from_quat(1.0, 0.0, 0.0, 0.0).with_yaw_offset(-deg);
         let yaw_of = |xyzw: [f32; 4]| Orientation::from_xyzw(xyzw).yaw_deg;
         let near = |got: f32, want: f32| (got - want).abs() < 1e-3;
-        let t = Instant::now();
+        let t = later();
         out.update(|s| s.state = State::Receiving);
 
         // Facing 90 degrees, Enter, then a turn to 120 degrees.
@@ -913,7 +968,7 @@ mod tests {
         let yaw = |deg: f32| Orientation::from_quat(1.0, 0.0, 0.0, 0.0).with_yaw_offset(-deg);
         let yaw_of = |xyzw: [f32; 4]| Orientation::from_xyzw(xyzw).yaw_deg;
         let near = |got: f32, want: f32| (got - want).abs() < 1e-3;
-        let t = Instant::now();
+        let t = later();
         out.update(|s| s.state = State::Receiving);
         out.pose_at(yaw(90.0).xyzw(), t);
         received(&receiver).unwrap();
@@ -953,7 +1008,7 @@ mod tests {
             let recenter = Arc::new(Recenter::default());
             let mut out =
                 Output::osc(&settings(&target, 1000.0, 0.0), Arc::clone(&recenter)).unwrap();
-            let t = Instant::now();
+            let t = later();
             out.update(|s| s.state = State::Receiving);
             out.pose_at(pitched(0.0, 0.0).xyzw(), t);
             received(&asked).unwrap();
@@ -981,6 +1036,29 @@ mod tests {
             let sent = yaw_of(received(&on_start_rx).unwrap());
             assert!(near(sent, 0.0), "pitch {pitch}, at start: {sent}");
         }
+    }
+
+    /// The rate cap's interval runs from when a send was done: a send that
+    /// left late (its sample was read 350 ms before) does not let the next
+    /// sample follow it at once, though the samples are an interval apart.
+    #[test]
+    fn the_interval_runs_from_the_late_send() {
+        let (receiver, target) = receiver();
+        let mut out = Output::osc(&settings(&target, 5.0, 0.0), Default::default()).unwrap();
+        let ms = Duration::from_millis;
+        let read = Instant::now().checked_sub(ms(350)).unwrap();
+        out.update(|s| s.state = State::Receiving);
+        out.pose_at([0.0, 0.0, 0.0, 1.0], read);
+        assert!(received(&receiver).is_some());
+        // 250 ms after the first sample, 200 ms being the interval: still
+        // inside it, counted from the send.
+        out.pose_at([0.0, 0.0, 1.0, 0.0], read + ms(250));
+        assert_eq!(received(&receiver), None, "sent inside the interval");
+        let due = out.pending_due(read + ms(250)).unwrap();
+        assert!(due >= ms(250), "due in {due:?}");
+        // And it is sent once that interval is over.
+        out.tick(Instant::now() + due);
+        assert_eq!(received(&receiver), Some([0.0, 0.0, 1.0, 0.0]));
     }
 
     /// A broadcast target can be sent to.
