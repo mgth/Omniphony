@@ -35,8 +35,12 @@ impl StudioSpike {
         // section's summary, so the reading gets a fixed box and cannot move
         // the bar from one frame to the next.
         let reading = reading(state.instant);
+        // What it sets commits through the drafts' guard: greyed out while
+        // the renderer is busy, rather than refused once moved.
+        let settled = self.commits_settled();
         Section::new("latencySection", "section.latency")
             .icon(&crate::ui::icons::SECTION_LATENCY)
+            .enabled(settled)
             .header_widget(|ui| {
                 crate::ui::meter::row_with_readout(ui, READOUT_ADVANCES, &reading, |ui, width| {
                     latency_meter(ui, width, &state, stats.as_ref(), meter_target);
@@ -135,7 +139,7 @@ impl StudioSpike {
             });
         });
         if chosen != clock {
-            resampling::set_source_clock(&self.host, &chosen);
+            self.commit_draft(|host| resampling::set_source_clock(host, &chosen));
         }
         for (index, (setting, label, help, speed, decimals, suffix)) in ROWS.into_iter().enumerate()
         {

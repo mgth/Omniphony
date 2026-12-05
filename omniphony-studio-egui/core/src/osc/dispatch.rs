@@ -151,6 +151,14 @@ pub struct Live {
     /// Whether what answers has said what it speaks in the registration in
     /// course: nothing is sent before (`guard::route`).
     pub(crate) said: bool,
+    /// When an edit refused for a connection or profile change was last
+    /// logged.
+    pub(crate) edit_refusal_logged: Option<std::time::Instant>,
+    /// The rename of a speaker being followed (`commands::speakers`).
+    pub(crate) speaker_rename: Option<SpeakerRename>,
+    /// A rename stopped being followed since the name field last asked:
+    /// the speaker at its place became another one.
+    pub(crate) speaker_rename_ended: bool,
     /// Latest reserved DNS intent and latest reconnect not yet drained by the
     /// transport. Kept separately: a newer DNS failure must not make an older
     /// queued reconnect look complete to a native file picker.
@@ -355,6 +363,10 @@ pub struct StagedGroup {
     /// `/state/host_options`).
     pub pending: bool,
 }
+
+/// A speaker's rename in progress: its place, the name its field was opened
+/// on, and the names it may show while the renderer answers.
+pub type SpeakerRename = (usize, String, Vec<String>);
 
 impl Live {
     /// The `staged` groups the schema declares, in schema order, each with
@@ -643,6 +655,9 @@ impl Live {
             issued: Default::default(),
             session: 0,
             said: false,
+            edit_refusal_logged: None,
+            speaker_rename: None,
+            speaker_rename_ended: false,
             pending_connection_request: None,
             queued_connection_request: None,
             started: Instant::now(),

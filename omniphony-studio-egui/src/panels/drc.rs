@@ -54,8 +54,12 @@ impl StudioSpike {
             (weight * 100.0).round(),
             if loudness { "ON" } else { "OFF" }
         );
+        // What it sets commits through the drafts' guard: greyed out while
+        // the renderer is busy, rather than refused once moved.
+        let settled = self.commits_settled();
         let mut section = Section::new("drcSection", "section.drc")
             .icon(&crate::ui::icons::SECTION_DRC)
+            .enabled(settled)
             .info("drc")
             .summary(summary);
         // The gauge sits in the header, as `#drcGaugeRow` does, so it stays
@@ -104,7 +108,9 @@ impl StudioSpike {
                     )
                 });
             if chosen != mode {
-                engine::control_drc_mode(&self.host, chosen);
+                // The choice of the renderer and profile shown, not of one a
+                // reconnection is replacing.
+                self.commit_draft(|host| engine::control_drc_mode(host, chosen));
             }
             if weight_changed {
                 engine::control_drc_weight(&self.host, (percent / 100.0) as f32);

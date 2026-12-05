@@ -79,8 +79,12 @@ impl StudioSpike {
                 ("active", mode_label(active.as_deref().unwrap_or(""))),
             ],
         );
+        // What it sets commits through the drafts' guard: greyed out while
+        // the renderer is busy, rather than refused once moved.
+        let settled = self.commits_settled();
         Section::new("audioInputSection", "section.audioInput")
             .icon(&crate::ui::icons::SECTION_AUDIO_INPUT)
+            .enabled(settled)
             .info("input")
             .summary(summary)
             .show(ui, |ui| {
@@ -391,6 +395,7 @@ impl StudioSpike {
                     t("input.bridges.pathHint"),
                 );
                 if let Some(path) = added {
+                    self.input_edits.bridge.committed_an_action();
                     action = Some((Action::Add(path), false));
                 }
                 widgets::note(ui, t("input.bridges.applyNote"));

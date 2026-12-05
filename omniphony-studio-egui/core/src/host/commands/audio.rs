@@ -70,18 +70,7 @@ pub fn control_audio_config(
 /// The apply only follows a document that actually went out: applying one the
 /// renderer never received flips a switch that nothing acts on.
 pub fn send_audio_document(state: &SharedState) {
-    let payload = {
-        let live = state.inner.lock().unwrap();
-        let a = &live.app;
-        serde_json::json!({
-            "outputDevice": a.audio.audio_output_device,
-            "sampleRate": a.audio.audio_sample_rate,
-            "latencyTargetMs": a
-                .latency
-                .latency_requested_ms
-                .or(a.latency.latency_target_ms),
-        })
-    };
+    let payload = audio_document(&state.inner.lock().unwrap().app);
     // The document and its apply: one group, refused whole when stale
     // (`ControlTx::grouped`).
     state.osc_tx.grouped(|| {
@@ -89,6 +78,33 @@ pub fn send_audio_document(state: &SharedState) {
             control_audio_config_apply(state);
         }
     });
+}
+
+/// What the document asks for is what was asked for: the latency
+/// requested, none when the renderer said none. The target in effect is
+/// the engine's answer, not a request to send back to it (to another
+/// profile's renderer state, after a switch that cleared the request).
+fn audio_document(app: &crate::model::app_state::AppState) -> serde_json::Value {
+    serde_json::json!({
+        "outputDevice": app.audio.audio_output_device,
+        "sampleRate": app.audio.audio_sample_rate,
+        "latencyTargetMs": app.latency.latency_requested_ms,
+    })
+}
+
+#[cfg(test)]
+mod document_tests {
+    /// A profile whose state cleared the latency asked for sends none with
+    /// its next device or rate edit, whatever target is in effect.
+    #[test]
+    fn the_document_carries_the_latency_asked_for_and_no_other() {
+        let mut app = crate::model::app_state::AppState::new(Vec::new());
+        app.latency.latency_target_ms = Some(870);
+        app.latency.latency_requested_ms = None;
+        assert!(super::audio_document(&app)["latencyTargetMs"].is_null());
+        app.latency.latency_requested_ms = Some(120);
+        assert_eq!(super::audio_document(&app)["latencyTargetMs"], 120);
+    }
 }
 
 /// The output device; empty is the renderer's default.

@@ -134,9 +134,8 @@ impl DraftContext {
         let request = state.connection_request.lock().unwrap();
         {
             let mut live = state.inner.lock().unwrap();
-            if live.pending_connection_request.is_some()
+            let changed = live.pending_connection_request.is_some()
                 || live.queued_connection_request.is_some()
-                || fields_wait(state, &live)
                 || *request != self.request
                 || state
                     .stats
@@ -144,15 +143,29 @@ impl DraftContext {
                     .load(std::sync::atomic::Ordering::Relaxed)
                     != self.epoch
                 || live.layout_context_generation != self.context_generation
-                || live.app.active_profile != self.profile
-            {
+                || live.app.active_profile != self.profile;
+            let busy = !changed && fields_wait(state, &live);
+            if changed || busy {
                 // The field already went back to the renderer's value: say
                 // why what was typed is not there.
-                live.push_log(
-                    "warn",
-                    "studio",
-                    "Edit not applied: the renderer connection or profile was changing",
-                );
+                // Once a second at most: a slider dragged meanwhile is
+                // refused every frame.
+                let now = std::time::Instant::now();
+                if live
+                    .edit_refusal_logged
+                    .is_none_or(|at| now.duration_since(at) >= std::time::Duration::from_secs(1))
+                {
+                    live.edit_refusal_logged = Some(now);
+                    live.push_log(
+                        "warn",
+                        "studio",
+                        if busy {
+                            "Edit not applied: the renderer was busy; try again in a moment"
+                        } else {
+                            "Edit not applied: the renderer connection or profile was changing"
+                        },
+                    );
+                }
                 return None;
             }
         }
@@ -615,6 +628,34 @@ mod tests {
         live.app.selected_layout_key = Some("shown".into());
     }
 
+    /// A rename is followed message by message: its answer, then a layout
+    /// replaced with its own speaker of the first name at the same place,
+    /// both applied between two frames, end it. The field drawn next is
+    /// another speaker's, though it shows a name of the sequence.
+    #[test]
+    fn a_layout_replaced_between_two_frames_ends_the_rename() {
+        use crate::host::commands::speakers::{name_field, rename_speaker_shown};
+        let (state, _rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        let message = |name: &str| {
+            shown_speakers(&state, vec![speaker(name)]);
+            state.inner.lock().unwrap().follow_speaker_rename();
+        };
+        shown_speakers(&state, vec![speaker("Left")]);
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), false));
+        assert!(rename_speaker_shown(&state, 0, "Left", "Leftx".into()));
+        // Drawn before any answer, then after the answer: the same field.
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), false));
+        message("Leftx");
+        assert_eq!(name_field(&state, 0, "Leftx"), ("Left".into(), false));
+        // The answer and the replacement, no frame between them.
+        assert!(rename_speaker_shown(&state, 0, "Leftx", "Leftz".into()));
+        message("Leftz");
+        message("Leftx");
+        assert_eq!(name_field(&state, 0, "Leftx"), ("Leftx".into(), true));
+        assert_eq!(name_field(&state, 0, "Leftx"), ("Leftx".into(), false));
+    }
+
     /// An edit addressed by a place is for the speaker that was shown
     /// there: a file chosen or removed, a name typed, are not given to
     /// another one found at that place, nor to a list become read-only.
@@ -889,6 +930,46 @@ mod tests {
         assert!(!SessionToken::new(&state).is_current(&state));
         let drawn_under = DraftContext::of(&state);
         assert!(!SessionToken::of_owner(&state, &drawn_under).is_current(&state));
+    }
+
+    /// A refusal says which it was: a wait under the same session and
+    /// profile is the renderer being busy, a change of either is not; and
+    /// a slider refused every frame is logged once a second at most.
+    #[test]
+    fn a_refusal_says_busy_for_a_wait_and_changing_for_a_change() {
+        let refusals = |state: &SharedState| {
+            state
+                .inner
+                .lock()
+                .unwrap()
+                .log
+                .iter()
+                .filter(|line| line.message.starts_with("Edit not applied"))
+                .map(|line| line.message.clone())
+                .collect::<Vec<_>>()
+        };
+        let state = super::super::tests::state();
+        shown(&state, "A");
+        let context = DraftContext::of(&state);
+        state.inner.lock().unwrap().profile_settle.asked(
+            crate::osc::dispatch::ProfileOp::Switch("B".into()),
+            std::time::Instant::now(),
+        );
+        for _ in 0..5 {
+            assert_eq!(context.commit(&state, || ()), None);
+        }
+        let said = refusals(&state);
+        assert_eq!(said.len(), 1, "once a second at most: {said:?}");
+        assert!(said[0].contains("busy"), "{said:?}");
+
+        let state = super::super::tests::state();
+        shown(&state, "A");
+        let context = DraftContext::of(&state);
+        shown(&state, "B");
+        assert_eq!(context.commit(&state, || ()), None);
+        let said = refusals(&state);
+        assert_eq!(said.len(), 1);
+        assert!(said[0].contains("changing"), "{said:?}");
     }
 
     /// From the validation to the end of the commit, neither a lookup's

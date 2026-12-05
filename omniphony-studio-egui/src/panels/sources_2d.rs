@@ -67,8 +67,12 @@ impl StudioSpike {
                 t("twoDSources.summary.fixedOnly")
             }
         );
+        // What it sets commits through the drafts' guard: greyed out while
+        // the renderer is busy, rather than refused once moved.
+        let settled = self.commits_settled();
         Section::new("twoDSourcesSection", "section.twoDSources")
             .icon(&crate::ui::icons::SECTION_SOURCES_2D)
+            .enabled(settled)
             .help("help.twoDSources")
             .summary(summary)
             .show(ui, |ui| {
@@ -280,7 +284,9 @@ impl StudioSpike {
             });
         if chosen != current {
             let id = if chosen == "none" { "" } else { &chosen };
-            crate::host::commands::engine::set_object_generator(&self.host, id);
+            // The choice of the renderer and profile shown, not of one a
+            // reconnection is replacing.
+            self.commit_draft(|host| crate::host::commands::engine::set_object_generator(host, id));
         }
     }
 
