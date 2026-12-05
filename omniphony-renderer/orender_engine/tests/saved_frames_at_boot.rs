@@ -89,3 +89,35 @@ fn the_saved_frames_are_the_running_profiles() {
     let (osc, _) = boot(saved, running, "/b");
     assert_eq!(osc, SensorFrame::default());
 }
+
+/// The decoder-less start (no bridge) seeds the saved frames too.
+#[test]
+fn a_decoder_less_start_keeps_the_saved_sensors_frames() {
+    let path = common::private_config_dir().join("config.yaml");
+    std::fs::write(
+        &path,
+        "render:\n  binaural:\n    head_tracking:\n      osc_address: /first\n      reference_quat: [0.5, 0.5, 0.5, 0.5]\n",
+    )
+    .unwrap();
+    let running: renderer::config::RenderConfig =
+        serde_yaml_ng::from_str("binaural:\n  head_tracking:\n    osc_address: /second\n").unwrap();
+    let runtime = orender_engine::NoBridgeRuntime::build(orender_engine::NoBridgeSetup::embedded(
+        Some(path),
+        Some(running),
+        None,
+        vec![],
+        48_000,
+        "no bridge".into(),
+        None,
+    ))
+    .expect("no-bridge runtime");
+    let control = runtime.control();
+    control.live.write().binaural.tracking.address = Some("/first".into());
+    let osc = control
+        .live
+        .read()
+        .binaural
+        .tracking
+        .frame_of(HeadTrackingSource::Osc);
+    assert_eq!(osc.reference, HeadPose::from_quat_array(Q));
+}
