@@ -39,17 +39,24 @@ impl HeadPose {
     /// if the input is degenerate (near-zero norm), so the audio path can never
     /// produce NaNs from a bad sensor packet.
     pub fn from_quat(w: f32, x: f32, y: f32, z: f32) -> Self {
+        Self::try_from_quat(w, x, y, z).unwrap_or_else(Self::identity)
+    }
+
+    /// [`from_quat`](Self::from_quat) without its fallback: `None` for
+    /// components it cannot normalize (a norm below 1e-9, or not finite),
+    /// for a caller that refuses them instead of reading identity.
+    pub fn try_from_quat(w: f32, x: f32, y: f32, z: f32) -> Option<Self> {
         let n = (w * w + x * x + y * y + z * z).sqrt();
         if !n.is_finite() || n < 1e-9 {
-            return Self::identity();
+            return None;
         }
         let inv = 1.0 / n;
-        Self {
+        Some(Self {
             w: w * inv,
             x: x * inv,
             y: y * inv,
             z: z * inv,
-        }
+        })
     }
 
     /// Quaternion components as `[w, x, y, z]`, for compact config storage.
