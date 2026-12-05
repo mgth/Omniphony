@@ -146,6 +146,52 @@ const CJK_FONT_CANDIDATES: &[&str] = &[
     "C:\\Windows\\Fonts\\msgothic.ttc",
 ];
 
+fn setup_system_cjk_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+
+    let font_candidates: &[&str] = if cfg!(target_os = "windows") {
+        &[
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\simhei.ttf",
+        ]
+    } else if cfg!(target_os = "macos") {
+        &[
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+        ]
+    } else {
+        &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        ]
+    };
+
+    for path in font_candidates {
+        if let Ok(font_bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "system_cjk".to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(font_bytes)),
+            );
+
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push("system_cjk".to_owned());
+
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push("system_cjk".to_owned());
+
+            ctx.set_fonts(fonts);
+            break;
+        }
+    }
+}
+
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     log::info!(
@@ -171,6 +217,7 @@ fn main() -> eframe::Result {
         "omniphony-studio-egui",
         options,
         Box::new(move |cc| {
+            setup_system_cjk_fonts(&cc.egui_ctx);
             install_fonts(&cc.egui_ctx, args.cjk_font.as_deref());
             ui::theme::install(&cc.egui_ctx);
             Ok(Box::new(app::StudioSpike::new(cc, args)?))

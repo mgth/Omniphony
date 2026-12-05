@@ -1,0 +1,30 @@
+name: Build Omniphony Studio CJK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Studio Release
+        working-directory: omniphony-studio-egui
+        run: cargo build --release
+
+      - name: Upload Compiled Studio
+        uses: actions/upload-artifact@v4
+        with:
+          name: omniphony-studio-cjk
+          if-no-files-found: error
+          path: |
+            omniphony-studio-egui/target/release/*.exe
+            !**/target/release/*.d
+            !**/target/release/*.pdb
+
