@@ -67,8 +67,12 @@ impl StudioSpike {
                 t("twoDSources.summary.fixedOnly")
             }
         );
+        // What it sets commits through the drafts' guard: greyed out while
+        // the renderer is busy, rather than refused once moved.
+        let settled = self.commits_settled();
         Section::new("twoDSourcesSection", "section.twoDSources")
             .icon(&crate::ui::icons::SECTION_SOURCES_2D)
+            .enabled(settled)
             .help("help.twoDSources")
             .summary(summary)
             .show(ui, |ui| {
@@ -221,7 +225,10 @@ impl StudioSpike {
                         } else {
                             t("placement.useGeneric")
                         };
-                        if ui.button(label).clicked() {
+                        if ui
+                            .add_enabled(self.commits_settled(), egui::Button::new(label))
+                            .clicked()
+                        {
                             self.placement_reset_confirm = Some(family);
                         }
                     });

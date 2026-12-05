@@ -235,8 +235,12 @@ impl StudioSpike {
         // The gauge's bar sits in the header, as `#rendererPerfWrap` does, so
         // it stays in view with the section folded; its numbers open the body.
         let perf = self.perf_snapshot();
+        // What it sets commits through the drafts' guard: greyed out while
+        // the renderer is busy, rather than refused once moved.
+        let settled = self.commits_settled();
         let mut section = Section::new("rendererSection", "section.renderer")
-            .icon(&crate::ui::icons::SECTION_RENDERER);
+            .icon(&crate::ui::icons::SECTION_RENDERER)
+            .enabled(settled);
         if let Some(summary) = summary {
             section = section.summary(summary);
         }
@@ -506,7 +510,8 @@ impl StudioSpike {
     ) {
         self.backend_path_edits.forget_retired(ui.ctx());
         // A path is typed only over the value of the profile shown, where
-        // it could be committed: not while a connection is being made.
+        // it could be committed: not while a connection is being made or
+        // the renderer's values are awaited.
         let context_current =
             crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
         let salt = target.salt();

@@ -66,7 +66,10 @@ impl StudioSpike {
                                 crate::host::commands::engine::request_save_config(&self.host);
                             }
                             if ui
-                                .add_enabled(connected, egui::Button::new(t("config.reload")))
+                                .add_enabled(
+                                    connected && self.commits_settled(),
+                                    egui::Button::new(t("config.reload")),
+                                )
                                 .clicked()
                             {
                                 self.request_reload();

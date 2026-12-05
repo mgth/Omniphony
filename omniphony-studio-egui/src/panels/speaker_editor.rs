@@ -214,7 +214,7 @@ impl StudioSpike {
         let speaker = held.as_ref().unwrap_or(speaker);
         ui.add_enabled_ui(!frozen, |ui| {
             // Typed where it can be committed: not while a connection is
-            // being made.
+            // being made or the renderer's values are awaited.
             let settled =
                 crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
             // The field of a speaker renamed from here stays the same field
@@ -442,7 +442,8 @@ impl StudioSpike {
         let mut toggled = false;
         let mut action = None;
         // A filter is chosen or removed for the speaker shown: not while a
-        // connection is being made, when it would be refused.
+        // connection is being made or the renderer's values are awaited,
+        // when it would be refused.
         let settled = crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
         // The file chosen is a path of this machine.
         let local = crate::host::commands::app::renderer_is_local(&self.host);
@@ -862,7 +863,7 @@ impl StudioSpike {
             ui,
             t("speaker.delayTools"),
             "help.speaker.delayTools",
-            &tools.map(|tool| (t(tool.label_key()), true)),
+            &tools.map(|tool| (t(tool.label_key()), self.commits_settled())),
         );
         if let Some(index) = clicked {
             self.delay_tool_confirm = Some(tools[index]);

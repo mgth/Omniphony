@@ -51,8 +51,12 @@ impl StudioSpike {
         };
         // No summary: the cards kept under the header say the mode, folded
         // or not.
+        // What it sets commits through the drafts' guard: greyed out while
+        // the renderer is busy, rather than refused once moved.
+        let settled = self.commits_settled();
         Section::new("listeningSection", "essentials.listening")
             .icon(&crate::ui::icons::SECTION_RENDERER)
+            .enabled(settled)
             .default_open(true)
             .show_keeping(
                 ui,

@@ -132,10 +132,8 @@ impl StudioSpike {
                             self.unsaved_quit_error = None;
                             self.unsaved_quit = UnsavedQuit::Saving;
                         } else {
-                            self.unsaved_quit_error = Some(
-                                "Not saved: the renderer connection or profile is changing."
-                                    .to_owned(),
-                            );
+                            self.unsaved_quit_error =
+                                Some(format!("Not saved: {}.", self.commit_refusal()));
                         }
                     }
                     if ui.button(t("unsaved.quitWithoutSaving")).clicked() {
