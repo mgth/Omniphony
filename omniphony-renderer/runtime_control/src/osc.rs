@@ -1926,14 +1926,33 @@ fn binaural_ear_mute(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Co
     Some(effects)
 }
 
+/// The components of a manual pose: each argument at its own position, a
+/// missing one taking `defaults`' value. `None` when an argument given is
+/// not a finite number: the message is refused rather than read with a
+/// default in that slot, and takes the pose from no one.
+fn manual_pose_components<const N: usize>(
+    args: &[OscType],
+    defaults: [f32; N],
+) -> Option<[f32; N]> {
+    let mut out = defaults;
+    for (i, slot) in out.iter_mut().enumerate() {
+        if let Some(arg) = args.get(i) {
+            *slot = parse_f32_arg(Some(arg)).filter(|v| v.is_finite())?;
+        }
+    }
+    Some(out)
+}
+
 fn head_orientation(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffects> {
     let mut effects = ControlEffects::default();
     // Static head pose from Euler degrees [yaw, pitch, roll]. The live
     // head-tracking input (SensorsOSC) lands in M2; this lets Studio / tests
     // drive the pose directly. No topology rebuild (binaural is topology-free).
-    let yaw = parse_f32_arg(msg.args.first()).unwrap_or(0.0);
-    let pitch = parse_f32_arg(msg.args.get(1)).unwrap_or(0.0);
-    let roll = parse_f32_arg(msg.args.get(2)).unwrap_or(0.0);
+    let Some([yaw, pitch, roll]) = manual_pose_components(&msg.args, [0.0; 3]) else {
+        return Some(ControlEffects::rejected(
+            "head/orientation refused: [yaw, pitch, roll] must be finite numbers".to_string(),
+        ));
+    };
     let mut live = ctx.renderer.live.write();
     live.binaural
         .set_manual_pose(renderer::binaural::HeadPose::from_euler_deg(
@@ -1948,10 +1967,15 @@ fn head_orientation(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Con
 fn head_quat(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffects> {
     let mut effects = ControlEffects::default();
     // Static head pose from a raw quaternion [w, x, y, z].
-    let w = parse_f32_arg(msg.args.first()).unwrap_or(1.0);
-    let x = parse_f32_arg(msg.args.get(1)).unwrap_or(0.0);
-    let y = parse_f32_arg(msg.args.get(2)).unwrap_or(0.0);
-    let z = parse_f32_arg(msg.args.get(3)).unwrap_or(0.0);
+    let Some([w, x, y, z]) = manual_pose_components(&msg.args, [1.0, 0.0, 0.0, 0.0]).filter(|q| {
+        // Normalizable: not all zero, and not so large its norm overflows.
+        let norm_sq = q.iter().map(|c| c * c).sum::<f32>();
+        norm_sq.is_finite() && norm_sq > 1e-12
+    }) else {
+        return Some(ControlEffects::rejected(
+            "head/quat refused: [w, x, y, z] must be finite numbers, not all zero".to_string(),
+        ));
+    };
     let mut live = ctx.renderer.live.write();
     live.binaural
         .set_manual_pose(renderer::binaural::HeadPose::from_quat(w, x, y, z));
@@ -2276,6 +2300,74 @@ mod head_capture_tests {
             addr: addr.to_string(),
             args,
         }
+    }
+
+    /// A manual pose with a component that is not a finite number (or a
+    /// zero quaternion) is refused: the rendered pose and its owner stay as
+    /// they were. Missing trailing components still take their defaults.
+    #[test]
+    fn a_manual_pose_with_a_bad_component_is_refused() {
+        use OscType::{Float, String as Str};
+        let ctx = RuntimeControlContext::new(crate::test_support::fixture_control());
+        let turned = HeadPose::from_euler_deg(180.0, 0.0, 0.0);
+        let state = || {
+            let live = ctx.renderer.live.read();
+            (
+                live.binaural.head_pose,
+                live.binaural.tracking.pose_from_stream,
+            )
+        };
+        let refused = [
+            (
+                osc_contract::CONTROL_HEAD_QUAT,
+                vec![Float(1.0), Str("bad".into()), Float(0.0), Float(-1.0)],
+            ),
+            (
+                osc_contract::CONTROL_HEAD_QUAT,
+                vec![Float(f32::NAN), Float(0.0), Float(0.0), Float(0.0)],
+            ),
+            (
+                osc_contract::CONTROL_HEAD_QUAT,
+                vec![Float(0.0), Float(0.0), Float(0.0), Float(0.0)],
+            ),
+            (
+                osc_contract::CONTROL_HEAD_QUAT,
+                vec![Float(1e30), Float(0.0), Float(0.0), Float(0.0)],
+            ),
+            (
+                osc_contract::CONTROL_HEAD_ORIENTATION,
+                vec![Float(-90.0), Float(0.0), Str("bad".into())],
+            ),
+            (
+                osc_contract::CONTROL_HEAD_ORIENTATION,
+                vec![Float(f32::INFINITY)],
+            ),
+        ];
+        for (addr, args) in refused {
+            {
+                let mut live = ctx.renderer.live.write();
+                live.binaural.head_pose = turned;
+                live.binaural.tracking.pose_from_stream = true;
+            }
+            let msg = message(addr, args.clone());
+            let effects = if addr == osc_contract::CONTROL_HEAD_QUAT {
+                head_quat(&msg, &ctx)
+            } else {
+                head_orientation(&msg, &ctx)
+            }
+            .unwrap();
+            assert!(effects.rejected.is_some(), "{addr} {args:?}");
+            assert_eq!(state(), (turned, true), "{addr} {args:?}");
+        }
+        let msg = message(osc_contract::CONTROL_HEAD_ORIENTATION, vec![Float(90.0)]);
+        assert!(head_orientation(&msg, &ctx).unwrap().rejected.is_none());
+        assert_eq!(state(), (HeadPose::from_euler_deg(90.0, 0.0, 0.0), false));
+        let msg = message(
+            osc_contract::CONTROL_HEAD_QUAT,
+            vec![Float(0.0), Float(0.0), Float(0.0), Float(1.0)],
+        );
+        assert!(head_quat(&msg, &ctx).unwrap().rejected.is_none());
+        assert_eq!(state(), (HeadPose::from_quat(0.0, 0.0, 0.0, 1.0), false));
     }
 
     /// After a switch to another source, neither a recenter nor a calibration

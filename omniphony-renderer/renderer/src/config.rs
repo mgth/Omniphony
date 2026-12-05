@@ -677,7 +677,7 @@ impl SensorFrames {
 
 impl<'de> Deserialize<'de> for SensorFrames {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        use serde::de::{self, MapAccess, SeqAccess, value};
+        use serde::de::{self, EnumAccess, MapAccess, SeqAccess, value};
         use serde_yaml_ng::Value;
         struct Frames;
         fn kept<E>(value: Value) -> Result<SensorFrames, E> {
@@ -739,6 +739,13 @@ impl<'de> Deserialize<'de> for SensorFrames {
             fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<SensorFrames, A::Error> {
                 kept(Value::deserialize(value::SeqAccessDeserializer::new(seq))?)
             }
+            // A tagged value (`sensors: !tag {...}`): another build's shape
+            // of the key, kept with its tag like any other that is no map.
+            fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<SensorFrames, A::Error> {
+                kept(Value::deserialize(value::EnumAccessDeserializer::new(
+                    data,
+                ))?)
+            }
         }
         de.deserialize_any(Frames)
     }
@@ -767,7 +774,7 @@ impl Serialize for SensorFrames {
 /// client sends. Anything else is read as absent rather than failing the
 /// whole file for one key.
 fn lenient_port<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, D::Error> {
-    use serde::de::{self, IgnoredAny, MapAccess, SeqAccess};
+    use serde::de::{self, EnumAccess, IgnoredAny, MapAccess, SeqAccess, VariantAccess};
     struct Port;
     fn number(n: f64) -> Option<i64> {
         n.is_finite().then(|| n.round() as i64)
@@ -823,11 +830,35 @@ fn lenient_port<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, 
             while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
             Ok(not_a_port())
         }
+        // A tagged value (`!env SONY_PORT`), whatever is under the tag.
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+            let (IgnoredAny, variant) = data.variant::<IgnoredAny>()?;
+            variant.newtype_variant::<IgnoredAny>()?;
+            Ok(not_a_port())
+        }
     }
     de.deserialize_any(Port)
 }
 
 impl HeadTrackingConfig {
+    /// The handover mark ([`live_source`](Self::live_source)) as the next
+    /// instance follows it: the source and whether it was chosen. A mark
+    /// tells what the instance before ran on where the stored key does not
+    /// (that key holds an unknown value, or the very source the mark names);
+    /// one that contradicts a known stored source is not a handoff's, and
+    /// is not followed.
+    pub fn handover_mark(&self) -> Option<(crate::binaural::HeadTrackingSource, bool)> {
+        use crate::binaural::HeadTrackingSource;
+        let mark = self.live_source.as_ref()?;
+        let source = HeadTrackingSource::parse(&mark.source)?;
+        let follows = match self.source.as_deref().map(HeadTrackingSource::parse) {
+            Some(Some(stored)) => stored == source,
+            Some(None) => true,
+            None => source == HeadTrackingSource::Osc,
+        };
+        follows.then_some((source, mark.chosen))
+    }
+
     /// Make the stored source the one in use, for a config that is a copy
     /// of the live state and not the file the state was read from (a
     /// profile created from what plays). Where a mark tells the live source
@@ -1461,12 +1492,27 @@ impl Config {
                 .and_then(|b| b.head_tracking.as_ref())
         }
         let chosen = tracking(self)
-            .and_then(|ht| ht.live_source.as_ref())
-            .is_some_and(|mark| mark.chosen);
+            .and_then(HeadTrackingConfig::handover_mark)
+            .is_some_and(|(_, chosen)| chosen);
         if chosen {
             return;
         }
-        let stored = tracking(permanent).and_then(|ht| ht.source.clone());
+        // The file's source for the profile written: the one `self` has
+        // active, whichever the file itself has active now.
+        let name = self.active_profile_name();
+        let render = if permanent.active_profile_name() == name {
+            permanent.render.as_ref()
+        } else {
+            match permanent.profiles.get(name) {
+                Some(render) => Some(render),
+                // Gone from the file: nothing there to keep.
+                None => return,
+            }
+        };
+        let stored = render
+            .and_then(|r| r.binaural.as_ref())
+            .and_then(|b| b.head_tracking.as_ref())
+            .and_then(|ht| ht.source.clone());
         if stored.is_none() && tracking(self).is_none_or(|ht| ht.source.is_none()) {
             return;
         }
@@ -1477,6 +1523,17 @@ impl Config {
             .head_tracking
             .get_or_insert_with(Default::default)
             .source = stored;
+    }
+
+    /// Before the command line saves an effective config (`--save-config`)
+    /// over `permanent`: the profiles that are not the active one are the
+    /// file's. The flags apply to the active profile alone, and a live-handoff
+    /// sidecar's copies of the others are the file as it was when the
+    /// instance before stopped, which nothing since has to undo (a profile
+    /// operation writes the file directly). The active profile's mirror is
+    /// realigned from `render` by the save.
+    pub fn keep_inactive_profiles(&mut self, permanent: &Config) {
+        self.profiles = permanent.profiles.clone();
     }
 
     /// Remove what a config carries only to hand a live state over
@@ -2154,6 +2211,18 @@ mod tests {
                 &permanent,
                 None,
             ),
+            // A chosen mark that contradicts the stored source is no
+            // handoff's (live initialization ignores it too): the file's.
+            (
+                "render:\n  binaural:\n    head_tracking:\n      source: sony\n      live_source: {source: nx, chosen: true}\n",
+                &permanent,
+                Some("future_tracker"),
+            ),
+            (
+                "render:\n  binaural:\n    head_tracking:\n      live_source: {source: nx, chosen: true}\n",
+                &permanent,
+                Some("future_tracker"),
+            ),
             // Nothing about tracking anywhere: nothing made up.
             ("render: {}\n", &permanent, Some("future_tracker")),
         ] {
@@ -2167,6 +2236,62 @@ mod tests {
             effective.render.unwrap().binaural.is_none(),
             "no block made for nothing"
         );
+
+        // The profiles other than the active one are the file's, whatever a
+        // sidecar's copies of them say; the active one is what runs.
+        let permanent = config(
+            "active_profile: a\nrender:\n  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  a:\n    binaural:\n      head_tracking:\n        source: sony\n  b:\n    binaural:\n      head_tracking:\n        source: future_desk\n  c: {}\n",
+        );
+        let mut effective = config(
+            "active_profile: a\nrender:\n  binaural:\n    head_tracking:\n      source: nx\n      live_source: {source: nx, chosen: true}\nprofiles:\n  a:\n    binaural:\n      head_tracking:\n        source: sony\n  b:\n    binaural:\n      head_tracking:\n        source: nx\n        live_source: {source: nx, chosen: true}\n",
+        );
+        effective.keep_unchosen_source(&permanent);
+        effective.keep_inactive_profiles(&permanent);
+        let text = effective.to_yaml().unwrap();
+        let saved: Config = serde_yaml_ng::from_str(&text).unwrap();
+        let profile_source = |name: &str| {
+            saved.profiles[name]
+                .binaural
+                .as_ref()
+                .and_then(|b| b.head_tracking.as_ref())
+                .and_then(|ht| ht.source.clone())
+        };
+        assert_eq!(source(&saved).as_deref(), Some("nx"));
+        assert_eq!(
+            profile_source("b").as_deref(),
+            Some("future_desk"),
+            "{text}"
+        );
+        assert!(saved.profiles.contains_key("c"), "{text}");
+
+        // The file now has B active: the source written for A, the profile
+        // the handoff runs, is the file's for A, not the one B holds.
+        let permanent = config(
+            "active_profile: b\nrender:\n  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  a:\n    binaural:\n      head_tracking:\n        source: future_desk\n  b:\n    binaural:\n      head_tracking:\n        source: sony\n",
+        );
+        let mut effective = config(
+            "active_profile: a\nrender:\n  binaural:\n    head_tracking:\n      source: nx\nprofiles:\n  a: {}\n  b: {}\n",
+        );
+        effective.keep_unchosen_source(&permanent);
+        effective.keep_inactive_profiles(&permanent);
+        let text = effective.to_yaml().unwrap();
+        let saved: Config = serde_yaml_ng::from_str(&text).unwrap();
+        assert_eq!(source(&saved).as_deref(), Some("future_desk"), "{text}");
+        let b = saved.profiles["b"].binaural.as_ref();
+        let b = b
+            .and_then(|b| b.head_tracking.as_ref())
+            .and_then(|ht| ht.source.as_deref());
+        assert_eq!(b, Some("sony"), "{text}");
+
+        // A gone from the file: no other profile's source is taken for it.
+        let permanent = config(
+            "active_profile: b\nrender:\n  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  b:\n    binaural:\n      head_tracking:\n        source: sony\n",
+        );
+        let mut effective = config(
+            "active_profile: a\nrender:\n  binaural:\n    head_tracking:\n      source: nx\n",
+        );
+        effective.keep_unchosen_source(&permanent);
+        assert_eq!(source(&effective).as_deref(), Some("nx"));
     }
 
     #[test]
@@ -2288,12 +2413,20 @@ mod tests {
             "sony_port: {a: 1}\nosc_address: /rot\n",
             "sony_port: .nan\nosc_address: /rot\n",
             "sony_port: port\nosc_address: /rot\n",
+            "sony_port: !env SONY_PORT\nosc_address: /rot\n",
+            "sony_port: !env 4243\nosc_address: /rot\n",
+            "sony_port: !env [4243]\nosc_address: /rot\n",
+            "sony_port: !env {a: !b 1}\nosc_address: /rot\n",
             "osc_address: /rot\n",
         ] {
             let ht: HeadTrackingConfig = serde_yaml_ng::from_str(yaml).expect(yaml);
             assert_eq!(ht.sony_port, None, "{yaml}");
             assert_eq!(ht.osc_address.as_deref(), Some("/rot"), "{yaml}");
         }
+        // In a profile nobody uses, a tagged port fails no load of the file.
+        let yaml = "render:\n  binaural:\n    head_tracking:\n      osc_address: /rot\nprofiles:\n  spare:\n    binaural:\n      head_tracking:\n        sony_port: !env SONY_PORT\n";
+        let config: Config = serde_yaml_ng::from_str(yaml).expect("loads");
+        assert!(config.to_yaml().is_ok());
     }
 
     /// Each helper source's sensor has its own reference and calibration
@@ -2388,7 +2521,16 @@ mod tests {
 
         // A key that is no map at all fails nothing either, and is kept
         // until a frame of ours has to be written there.
-        for value in ["device-812", "[1, 2]", "812", "1.5", "true"] {
+        for value in [
+            "device-812",
+            "[1, 2]",
+            "812",
+            "1.5",
+            "true",
+            "!tag 3",
+            "!tag [1, 2]",
+            "!tag {nx: {reference_quat: [1, 0, 0, 0]}}",
+        ] {
             let yaml = format!("osc_address: /rot\nsensors: {value}\n");
             let mut ht: HeadTrackingConfig = serde_yaml_ng::from_str(&yaml).expect(&yaml);
             assert_eq!(ht.osc_address.as_deref(), Some("/rot"));
@@ -2396,7 +2538,7 @@ mod tests {
             ht.prune_sensors();
             let back = serde_yaml_ng::to_string(&ht).unwrap();
             assert!(
-                back.contains(&format!("sensors: {value}")) || value.starts_with('['),
+                back.contains(&format!("sensors: {value}")) || value.contains(['[', '{']),
                 "{back}"
             );
             let read: serde_yaml_ng::Value = serde_yaml_ng::from_str(&back).unwrap();

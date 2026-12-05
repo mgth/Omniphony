@@ -985,10 +985,107 @@ impl StudioSpike {
     }
 }
 
-/// The readout's angles, from the tracker's quaternion.
+/// The readout's angles, from the rendered quaternion: the inverse of the
+/// renderer's `HeadPose::from_euler_deg`, which composes yaw about Z, then
+/// pitch about X, then roll about Y (q = qz·qx·qy).
+///
+/// Looking straight up or down (pitch ±90°), yaw and roll turn about the
+/// same axis and only their sum (up) or difference (down) is defined: the
+/// readout then puts all of it in yaw and shows roll 0.
 fn euler_degrees(w: f32, x: f32, y: f32, z: f32) -> (f32, f32, f32) {
-    let yaw = (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z));
-    let pitch = (2.0 * (w * x - z * y)).clamp(-1.0, 1.0).asin();
-    let roll = (2.0 * (w * y + z * x)).atan2(1.0 - 2.0 * (x * x + y * y));
+    // The rotation matrix entries the angles come from (R = Rz·Rx·Ry).
+    let r12 = 2.0 * (x * y - w * z);
+    let r22 = 1.0 - 2.0 * (x * x + z * z);
+    let r32 = 2.0 * (y * z + w * x);
+    let r31 = 2.0 * (x * z - w * y);
+    let r33 = 1.0 - 2.0 * (x * x + y * y);
+    // |cos pitch|, from the column that carries it.
+    let cos_pitch = r12.hypot(r22);
+    let pitch = r32.atan2(cos_pitch);
+    let (yaw, roll) = if cos_pitch > 1e-3 {
+        ((-r12).atan2(r22), (-r31).atan2(r33))
+    } else {
+        let r11 = 1.0 - 2.0 * (y * y + z * z);
+        let r21 = 2.0 * (x * y + w * z);
+        (r21.atan2(r11), 0.0)
+    };
     (yaw.to_degrees(), pitch.to_degrees(), roll.to_degrees())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::euler_degrees;
+
+    /// `HeadPose::from_euler_deg` as the renderer builds it: qz·qx·qy.
+    fn from_euler_deg(yaw: f32, pitch: f32, roll: f32) -> [f32; 4] {
+        let mul = |a: [f32; 4], b: [f32; 4]| {
+            [
+                a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+                a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+                a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+                a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+            ]
+        };
+        let half = |deg: f32| (deg.to_radians() * 0.5).sin_cos();
+        let (sy, cy) = half(yaw);
+        let (sp, cp) = half(pitch);
+        let (sr, cr) = half(roll);
+        mul(
+            mul([cy, 0.0, 0.0, sy], [cp, sp, 0.0, 0.0]),
+            [cr, 0.0, sr, 0.0],
+        )
+    }
+
+    /// Each angle reads back where it was set, mixed axes included, for
+    /// either sign of the quaternion.
+    #[test]
+    fn the_readout_decodes_the_renderers_rotation_order() {
+        for (yaw, pitch, roll) in [
+            (90.0, 0.0, 0.0),
+            (0.0, 30.0, 0.0),
+            (0.0, 0.0, 30.0),
+            (90.0, 30.0, 0.0),
+            (45.0, 30.0, 20.0),
+            (-120.0, -40.0, 75.0),
+            (170.0, 10.0, -160.0),
+        ] {
+            let [w, x, y, z] = from_euler_deg(yaw, pitch, roll);
+            for sign in [1.0, -1.0] {
+                let (a, b, c) = euler_degrees(sign * w, sign * x, sign * y, sign * z);
+                for (got, want) in [(a, yaw), (b, pitch), (c, roll)] {
+                    assert!(
+                        (got - want).abs() < 1e-3,
+                        "{yaw}/{pitch}/{roll} read as {a}/{b}/{c}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The angles shown, composed again, give the orientation that was
+    /// rendered: everywhere, the poles of pitch and their surroundings
+    /// included, where yaw and roll are not each defined.
+    #[test]
+    fn the_readout_recomposes_the_rendered_orientation() {
+        let normalized = |q: [f32; 4]| {
+            let n = q.iter().map(|c| c * c).sum::<f32>().sqrt();
+            q.map(|c| c / n)
+        };
+        let angle_deg = |a: [f32; 4], b: [f32; 4]| {
+            let dot: f32 = a.iter().zip(b).map(|(p, q)| p * q).sum();
+            (2.0 * dot.abs().min(1.0).acos()).to_degrees()
+        };
+        for pitch in [90.0, -90.0, 89.99, -89.99, 89.9, 85.0, 60.0, 0.0, -45.0] {
+            for (yaw, roll) in [(45.0, 20.0), (-170.0, 160.0), (0.0, 0.0), (120.0, -75.0)] {
+                let q = normalized(from_euler_deg(yaw, pitch, roll));
+                let (a, b, c) = euler_degrees(q[0], q[1], q[2], q[3]);
+                let back = normalized(from_euler_deg(a, b, c));
+                let error = angle_deg(q, back);
+                assert!(
+                    error < 0.2,
+                    "{yaw}/{pitch}/{roll} shown as {a}/{b}/{c}: {error}° off"
+                );
+            }
+        }
+    }
 }
