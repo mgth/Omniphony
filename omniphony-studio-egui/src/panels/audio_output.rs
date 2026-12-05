@@ -132,7 +132,7 @@ impl StudioSpike {
         );
         if chosen != current {
             // Deliberately outside the batched config, like the web panel.
-            audio::control_audio_output_backend(&self.host, chosen);
+            self.commit_draft(|host| audio::control_audio_output_backend(host, chosen));
         }
     }
 
@@ -297,7 +297,7 @@ impl StudioSpike {
             },
         );
         if chosen != current {
-            audio::control_audio_output_file_format(&self.host, chosen);
+            self.commit_draft(|host| audio::control_audio_output_file_format(host, chosen));
         }
     }
 

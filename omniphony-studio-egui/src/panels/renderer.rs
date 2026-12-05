@@ -453,7 +453,9 @@ impl StudioSpike {
                 }
             });
         if chosen != selection && !chosen.is_empty() {
-            render::control_render_backend(&self.host, chosen);
+            // The choice of the renderer and profile shown, not of one a
+            // reconnection is replacing.
+            self.commit_draft(|host| render::control_render_backend(host, chosen));
         }
     }
 
@@ -773,15 +775,21 @@ impl StudioSpike {
                 }
             }
             ParamTarget::Generator(generator) => {
-                engine::set_object_generator_param(&self.host, generator, key, value)
+                self.commit_draft(|host| {
+                    engine::set_object_generator_param(host, generator, key, value)
+                });
             }
-            ParamTarget::Phantom => engine::set_phantom_extract_param(&self.host, key, value),
+            ParamTarget::Phantom => {
+                self.commit_draft(|host| engine::set_phantom_extract_param(host, key, value));
+            }
         }
     }
 
     /// `sendBackendParam`: no optimistic write, the renderer echoes the value.
     fn send_backend_param(&self, backend: &str, key: &str, value: serde_json::Value) {
-        render::control_backend_param(&self.host, key.to_owned(), value, Some(backend.to_owned()));
+        self.commit_draft(|host| {
+            render::control_backend_param(host, key.to_owned(), value, Some(backend.to_owned()))
+        });
     }
 
     // ── evaluation ───────────────────────────────────────────────────────
@@ -1000,7 +1008,9 @@ impl StudioSpike {
                 }
             });
         if chosen != selection && allowed.contains(&chosen) {
-            render::control_render_evaluation_mode(&self.host, chosen);
+            // The choice of the renderer and profile shown, not of one a
+            // reconnection is replacing.
+            self.commit_draft(|host| render::control_render_evaluation_mode(host, chosen));
         }
     }
 
@@ -1262,10 +1272,10 @@ impl StudioSpike {
                     .flatten()
             });
         if chosen != value {
-            render::control_distance_model(&self.host, chosen);
+            self.commit_draft(|host| render::control_distance_model(host, chosen));
         }
         if let Some(metric) = picked_metric {
-            render::control_distance_model_metric(&self.host, metric);
+            self.commit_draft(|host| render::control_distance_model_metric(host, metric));
         }
     }
 
@@ -1294,7 +1304,7 @@ impl StudioSpike {
                     "help.distanceDiffuse.metric",
                     &metric,
                 ) {
-                    render::control_distance_diffuse_metric(&self.host, chosen);
+                    self.commit_draft(|host| render::control_distance_diffuse_metric(host, chosen));
                 }
                 self.mirror_axes_rows(ui, state.mirror_axes.unwrap_or_default());
                 let mut threshold = state.threshold.unwrap_or(1.0) as f32;
@@ -1418,7 +1428,9 @@ impl StudioSpike {
                     )
             });
         if chosen != current {
-            engine::control_ramp_mode(&self.host, chosen);
+            // The choice of the renderer and profile shown, not of one a
+            // reconnection is replacing.
+            self.commit_draft(|host| engine::control_ramp_mode(host, chosen));
         }
         if stride_changed {
             self.set_option(
@@ -1530,7 +1542,9 @@ impl StudioSpike {
 
     /// `control_option`: the registry message, which applies the value too.
     pub(crate) fn set_option(&mut self, key: &str, value: serde_json::Value) {
-        engine::control_option(&self.host, key.to_owned(), value);
+        // The option of the renderer and profile shown, not of one a
+        // reconnection is replacing.
+        self.commit_draft(|host| engine::control_option(host, key.to_owned(), value));
     }
 }
 
