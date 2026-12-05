@@ -103,26 +103,6 @@ is accepted, and what would close it.
   commit every 15 minutes) or the 15-minute sweep runs; removing the relay
   is also a visible change the review would report. Closed by the same
   GitHub App, receiving review events directly.
-- **Command-line head-tracking source is not unsaved state** (accepted
-  2026-12-04, mgth/Omniphony#914, thread 4799929073). A source given with
-  `--head-tracking-source` drives the run but does not mark the config
-  unsaved at startup: the Studio shows "saved" while the engine uses
-  another source than `config.yaml`, and the next host starts from the
-  file. Accepted because every registry flag (`--head-tracking-sony-port`,
-  `--head-tracking-osc-address`, ...) behaves this way: a command-line
-  override is for that run, and a rule for the source alone would be the
-  one flag persisted differently. Closed by a change of
-  `docs/persistence-policy.md` making command-line overrides unsaved state,
-  for every flag, in its own pull request.
-- **One head-tracking sensor per source in the config** (accepted
-  2026-12-04, mgth/Omniphony#914, thread 4796822302). Live, recenter and
-  calibration frames are kept per sensor (source plus OSC address or Sony
-  port), but `config.yaml` stores one sensor per source: a frame learnt in
-  the session for another OSC address than the saved one is lost at the
-  next start, and that sensor starts from a neutral frame. Accepted because
-  a source uses one sensor at a time, the saved sensor's frame is kept, and
-  an unknown sensor never inherits a wrong frame. Closed by storing a table
-  of frames per sensor in `config.yaml`.
 - **Studio command in flight across a profile or session change** (accepted
   2026-12-04, mgth/Omniphony#916). The Studio validates an edit against
   the renderer session and profile it was made for when it queues the
@@ -154,3 +134,94 @@ is accepted, and what would close it.
   Studio: waits settled by confirmed state, older snapshots rejected, a
   three-state save flag) and by the engine check above, which makes an
   edit validated for another generation harmless.
+- **Tracker helper: Windows non-byte stdio pipes** (accepted 2026-12-04,
+  mgth/Omniphony#915). If a supervisor gives `omniphony-tracker` a stdin or
+  stdout that is a `PIPE_NOWAIT` or message-mode named pipe, the helper can
+  misjudge it: an empty nonblocking stdin can look like EOF or be spun on,
+  and message-mode framing is not honoured on stdout. Accepted because the
+  contract (omniphony-tracker README, "stdio protocol") is the anonymous
+  byte-mode pipes a supervisor creates for its child, which is what the
+  engine's supervisor does; Microsoft keeps `PIPE_NOWAIT` for LAN Manager
+  compatibility only. Closed by detecting the pipe mode with
+  `GetNamedPipeHandleState` at start and either switching it to wait/byte
+  mode or refusing it with a clear error.
+- **Tracker helper: half-closed socket stdout** (accepted 2026-12-04,
+  mgth/Omniphony#915). When stdout is a TCP socket whose peer only
+  half-closes it, an idle helper does not notice until its next write
+  fails, and keeps its device or port meanwhile. Accepted because a socket
+  stdout is outside the supervisor contract and stdin EOF is the lifetime
+  signal the helper guarantees (README, "Lifetime"); a half-close is not an
+  end for every peer. Closed by treating a socket stdout's readable EOF as
+  the end, behind an explicit option.
+- **Tracker helper: stale boundary judged at read time** (accepted
+  2026-12-04, mgth/Omniphony#915). A helper that was not scheduled for a
+  while can read a backlog from both sides of a silence as one stream: no
+  `stale` in between, no recenter boundary. Accepted because it needs the
+  process to be suspended past the stale timeout while datagrams queue, and
+  the next real silence recovers it; documented in the README. Closed by
+  mgth/Omniphony#924 (arrival timestamps).
+- **Tracker diagnostics: link loss seen through the adapter's events**
+  (accepted 2026-12-04, mgth/Omniphony#921). The diagnostic commands follow
+  the link through the adapter's whole event stream. If that stream is
+  delayed (by another device's signal-strength updates, for example), a
+  tracker that drops and reconnects between two checks can go unseen, and
+  one measurement is printed across the gap. Accepted because this is
+  diagnostic tooling run by hand, never called by the engine or the Studio;
+  sustained losses are still caught and the measurement can be rerun.
+  Closed by a link watch per device.
+- **Tracker diagnostics: `probe --stop` verdict** (accepted 2026-12-04,
+  mgth/Omniphony#921). A stop obeyed more than `--secs` + 0.5 s after its
+  acknowledgement is reported as not honoured, and a tracker that ignores
+  the stop but sends less than one frame every 0.5 s is reported as
+  stopped. Accepted because it is hand-run tooling used to work out a
+  device's command format, and a longer `--secs` settles the doubt. Closed
+  by a verdict based on the measured cadence, saying "inconclusive" when
+  the observation is too short.
+- **Command-line head-tracking source is not unsaved state** (accepted
+  2026-12-04, mgth/Omniphony#914, thread 4799929073). A source given with
+  `--head-tracking-source` drives the run but does not mark the config
+  unsaved at startup: the Studio shows "saved" while the engine uses
+  another source than `config.yaml`, and the next host starts from the
+  file. Accepted because every registry flag (`--head-tracking-sony-port`,
+  `--head-tracking-osc-address`, ...) behaves this way: a command-line
+  override is for that run, and a rule for the source alone would be the
+  one flag persisted differently. Closed by a change of
+  `docs/persistence-policy.md` making command-line overrides unsaved state,
+  for every flag, in its own pull request.
+- **One head-tracking sensor per source in the config** (accepted
+  2026-12-04, mgth/Omniphony#914, thread 4796822302). Live, recenter and
+  calibration frames are kept per sensor (source plus OSC address or Sony
+  port), but `config.yaml` stores one sensor per source: a frame learnt in
+  the session for another OSC address than the saved one is lost at the
+  next start, and that sensor starts from a neutral frame. Accepted because
+  a source uses one sensor at a time, the saved sensor's frame is kept, and
+  an unknown sensor never inherits a wrong frame. Closed by storing a table
+  of frames per sensor in `config.yaml`.
+- **Unknown YAML keys: integers beyond 64 bits and nested tagged mapping
+  keys** (accepted 2026-12-05, mgth/Omniphony#914, thread 4798376930).
+  Covers exactly two shapes, under any key of `config.yaml` this build does
+  not model (`sensors` entries included): an integer that does not fit in
+  64 bits fails the load of the whole file, and a tagged mapping key nested
+  in a value (`{!tag key: ...}` below the top of a value) fails every save.
+  Both fail loudly: the load falls back with `config_status = parse_error`
+  and refuses a Save, a save reports its error; neither loses data
+  silently. Not covered: any shape that loads or saves wrongly without an
+  error, any other YAML shape, or a modelled key. Accepted because both
+  come from the serde `flatten` mechanism and the YAML emitter, on `main`
+  for the whole config, not from head tracking, and no file Omniphony
+  writes contains them. Closed by mgth/Omniphony#932, replacing that
+  mechanism.
+- **Head-tracking OSC address changes the resident BRIR set unadvertised**
+  (accepted 2026-12-05, mgth/Omniphony#914, thread 4806991950). With
+  `brir_head_tracking` on `auto`, setting or clearing
+  `/control/head/tracking/address` loads or drops every measured
+  orientation but the front one (1 ↔ all, hundreds of MB for a large set)
+  under any source, a helper source whose helper has sent no pose
+  included, while the registry declares the `head_tracking` group's effect,
+  `none`. Covers only that option and that residency change, as documented
+  in `docs/osc-control-contract.md` and `BINAURAL.md`. Not covered: a
+  change of source reloading the set (it must not), or any other option
+  advertising less than it does. Accepted because the behaviour is
+  documented and keeps a source switch free of reloads; the registry
+  effect stays `none` until the follow-up. Closed by mgth/Omniphony#933,
+  a per-option conditional effect, to land before the embedded target.
