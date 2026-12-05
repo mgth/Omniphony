@@ -14,6 +14,7 @@ mod decode;
 mod dispatch;
 mod export;
 mod gaintable;
+mod guard;
 mod inbound;
 mod measurement;
 mod metadata_emit;
@@ -487,6 +488,79 @@ impl WarnLimiter {
     }
 }
 
+/// Apply one control message from `src` and tell it what became of it: the
+/// path of a lone control and of each control of a guarded bundle. While a
+/// measurement session owns the renderer (`measuring`), none is applied. A
+/// guard alone, outside a bundle, guards nothing and is refused.
+/// A control refused before it reaches its handler. A lone guard is
+/// malformed whatever the engine is doing: said first, so a client is not
+/// told to retry what can never be valid.
+fn refused_before_dispatch(addr: &str, measuring: bool) -> Option<ControlOutcome> {
+    if addr == osc_contract::CONTROL_GUARD {
+        Some(ControlOutcome::Invalid(
+            "a guard opens a bundle; sent alone it guards nothing".into(),
+        ))
+    } else if measuring {
+        Some(ControlOutcome::NotAllowed(
+            "a measurement session owns the renderer; end it before changing settings".into(),
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod refused_before_dispatch_tests {
+    use super::*;
+
+    /// A lone guard is invalid, a measurement running or not; other
+    /// controls are refused only while one runs.
+    #[test]
+    fn a_lone_guard_is_invalid_before_the_measurement_lock() {
+        for measuring in [false, true] {
+            assert!(matches!(
+                refused_before_dispatch(osc_contract::CONTROL_GUARD, measuring),
+                Some(ControlOutcome::Invalid(_))
+            ));
+        }
+        assert!(refused_before_dispatch(osc_contract::CONTROL_ROOM_RATIO_REAR, false).is_none());
+        assert!(matches!(
+            refused_before_dispatch(osc_contract::CONTROL_ROOM_RATIO_REAR, true),
+            Some(ControlOutcome::NotAllowed(_))
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_control(
+    msg: &OscMessage,
+    src: &Peer,
+    ctrl: &Arc<RendererControl>,
+    measuring: bool,
+    host: Option<&Arc<dyn HostControlHandler>>,
+    realtime_seq: &mut RealtimeSeqState,
+    socket: &Arc<UdpSocket>,
+    clients: &Arc<OscClientRegistry>,
+    gaintable_cache: &Arc<GaintableCache>,
+    control_errors: &mut WarnLimiter,
+) {
+    let outcome = if let Some(refused) = refused_before_dispatch(&msg.addr, measuring) {
+        refused
+    } else {
+        handle_control_message(
+            msg,
+            src,
+            ctrl,
+            host,
+            realtime_seq,
+            socket,
+            clients,
+            gaintable_cache,
+        )
+    };
+    report_control_outcome(socket, src, &msg.addr, outcome, control_errors);
+}
+
 /// Tell the sender of a control message what became of it, when it was not
 /// applied ([`osc_contract::STATE_CONTROL_ERROR`]). Every refusal is answered:
 /// the reply goes to the one sender, the way the message came. The log is held
@@ -594,6 +668,9 @@ impl OscSender {
         let host_handler = self.host_handler.clone();
         let force_full_next = Arc::clone(&self.force_full_next);
         let instance_epoch = self.instance_epoch;
+        if let Some(ctrl) = &control {
+            ctrl.set_instance_epoch(instance_epoch);
+        }
         let stop = Arc::clone(&self.listener_stop);
 
         if let Some(handle) = self.listener_thread.lock().unwrap().take() {
@@ -951,25 +1028,81 @@ impl OscSender {
                                     if msg.addr.starts_with("/omniphony/control/") =>
                                 {
                                     if let Some(ref ctrl) = control {
-                                        let outcome = if measurement.as_ref().is_some_and(|service| service.active()) {
-                                            ControlOutcome::NotAllowed("a measurement session owns the renderer; end it before changing settings".into())
-                                        } else { handle_control_message(
+                                        let measuring = measurement.as_ref().is_some_and(|service| service.active());
+                                        apply_control(
                                             &msg,
                                             src,
                                             ctrl,
+                                            measuring,
                                             host_handler.as_ref(),
                                             &mut realtime_seq,
                                             &socket,
                                             &clients,
                                             &gaintable_cache,
-                                        ) };
-                                        report_control_outcome(
-                                            &socket,
-                                            src,
-                                            &msg.addr,
-                                            outcome,
                                             &mut control_errors,
                                         );
+                                    }
+                                }
+
+                                // A guarded bundle (osc_contract::CONTROL_GUARD):
+                                // its controls, all of them in order, only
+                                // while the engine instance and the profile
+                                // generation they were validated for are
+                                // current. Checked here, in the thread that
+                                // also carries out profile operations.
+                                // Any bundle holding a guard comes here, a
+                                // misplaced one included: refused before
+                                // anything in it is applied.
+                                Ok((unconsumed, OscPacket::Bundle(bundle))) if guard::holds_guard(&bundle) => {
+                                    if let Some(ref ctrl) = control {
+                                        let current = guard::Current {
+                                            instance_epoch,
+                                            profile_generation: ctrl.profile_generation(),
+                                            ending: guard::ending(
+                                                sys::ShutdownHandle::is_restart_from_config_requested(),
+                                                sys::shutdown::is_standby_requested(),
+                                                sys::ShutdownHandle::is_requested(),
+                                                sys::shutdown::is_restartable(),
+                                            ),
+                                            // A clock that cannot be read
+                                            // takes every dated bundle as
+                                            // future: only immediate ones
+                                            // pass.
+                                            now: rosc::OscTime::try_from(std::time::SystemTime::now())
+                                                .unwrap_or(rosc::OscTime { seconds: 0, fractional: 0 }),
+                                        };
+                                        match guard::check(&bundle, unconsumed, current) {
+                                            Ok(controls) => {
+                                                let measuring = measurement.as_ref().is_some_and(|service| service.active());
+                                                for msg in controls {
+                                                    apply_control(
+                                                        msg,
+                                                        src,
+                                                        ctrl,
+                                                        measuring,
+                                                        host_handler.as_ref(),
+                                                        &mut realtime_seq,
+                                                        &socket,
+                                                        &clients,
+                                                        &gaintable_cache,
+                                                        &mut control_errors,
+                                                    );
+                                                }
+                                            }
+                                            Err(refusal) => {
+                                                control_errors.report(format_args!(
+                                                    "OSC: guarded bundle from {src}: {}",
+                                                    refusal.message
+                                                ));
+                                                send_control_error(
+                                                    &socket,
+                                                    src,
+                                                    osc_contract::CONTROL_GUARD,
+                                                    refusal.code,
+                                                    &refusal.message,
+                                                );
+                                            }
+                                        }
                                     }
                                 }
 

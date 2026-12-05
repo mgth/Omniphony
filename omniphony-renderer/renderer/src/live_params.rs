@@ -2135,6 +2135,11 @@ pub struct RendererControl {
     /// updated by the OSC profile operations; read by the state snapshot.
     /// Control-plane only, never touched on the audio path.
     profiles_info: Mutex<ProfilesInfo>,
+    /// The OSC listener's instance epoch (what its heartbeat acknowledgement
+    /// carries), published beside the profile generation so a client holds
+    /// the pair a `/control/guard` checks from one message. Control-plane
+    /// only.
+    instance_epoch: AtomicI32,
 
     /// Where the evaluation grid stands: the latest grid request, the hints
     /// the active bridge offers, the grid the speaker stage installed (see
@@ -2142,11 +2147,13 @@ pub struct RendererControl {
     pub(crate) grid: crate::evaluation_grid::GridRequests,
 }
 
-/// Client-visible view of the named config profiles (active + names).
+/// Client-visible view of the named config profiles (active + names), and
+/// its generation: moved by every [`RendererControl::set_profiles_info`].
 #[derive(Debug, Clone)]
 pub struct ProfilesInfo {
     pub active: String,
     pub names: Vec<String>,
+    pub generation: u32,
 }
 
 impl Default for ProfilesInfo {
@@ -2154,6 +2161,7 @@ impl Default for ProfilesInfo {
         Self {
             active: crate::config::DEFAULT_PROFILE.to_string(),
             names: vec![crate::config::DEFAULT_PROFILE.to_string()],
+            generation: 0,
         }
     }
 }
@@ -2235,13 +2243,33 @@ impl RendererControl {
                     .to_string(),
             ),
             profiles_info: Mutex::new(ProfilesInfo::default()),
+            instance_epoch: AtomicI32::new(0),
             grid: Default::default(),
         })
     }
 
-    /// Set the client-visible profiles view (boot seed and OSC profile ops).
+    /// Set the client-visible profiles view (boot seed, OSC profile ops,
+    /// config reload). Each call moves its `generation` past the one before,
+    /// whatever `info` carries: what a client validated against the profiles
+    /// before it is not taken for what follows (`osc_contract::CONTROL_GUARD`).
     pub fn set_profiles_info(&self, info: ProfilesInfo) {
-        *self.profiles_info.lock() = info;
+        let mut current = self.profiles_info.lock();
+        let generation = current.generation.wrapping_add(1);
+        *current = ProfilesInfo { generation, ..info };
+    }
+
+    /// Set by the OSC listener when it starts: see the field.
+    pub fn set_instance_epoch(&self, epoch: i32) {
+        self.instance_epoch.store(epoch, Ordering::Relaxed);
+    }
+
+    pub fn instance_epoch(&self) -> i32 {
+        self.instance_epoch.load(Ordering::Relaxed)
+    }
+
+    /// The profiles view's generation alone, without cloning the names.
+    pub fn profile_generation(&self) -> u32 {
+        self.profiles_info.lock().generation
     }
 
     /// Drop every host-set plugin parameter. The live profile switch calls
