@@ -9,7 +9,9 @@ use renderer::test_support::fixture_control;
 use rosc::{OscMessage, OscPacket, OscType};
 use runtime_control::osc_contract;
 
-use super::test_support::{SERIAL, free_port, listening_sender, listening_sender_on};
+use super::test_support::{
+    SERIAL, free_port, listen_on_both, listening_sender, listening_sender_on,
+};
 use runtime_control::osc_contract::stream::{MAX_PACKET, read_frame};
 
 struct Client {
@@ -112,18 +114,22 @@ fn a_listener_whose_stream_port_is_taken_reports_datagrams_only() {
             continue;
         }
         assert!(
-            !sender.is_stream_listening(),
+            !sender.stream_bound_at_start(),
             "the stream port {port} is held by another socket"
         );
         drop(holder);
-        let free = free_port();
-        sender.start_listener(free, false).unwrap();
-        if sender.is_listening() {
-            assert!(
-                sender.is_stream_listening(),
-                "a restart on a free port brings the stream transport back"
-            );
-        }
+        // A restart brings the stream transport back, on the same port once
+        // its holder is gone. That port, like the fallbacks from `free_port`
+        // (free on UDP only), can be taken by another test meanwhile: retry
+        // until one is free on both, and fail if none is.
+        let restarted = listen_on_both(
+            &mut sender,
+            std::iter::once(port).chain(std::iter::repeat_with(free_port).take(8)),
+        );
+        assert!(
+            restarted.is_some(),
+            "a restart on a port free on both transports binds them both"
+        );
         drop(sender);
         return;
     }
@@ -142,7 +148,7 @@ fn the_test_helper_skips_a_port_whose_stream_side_is_taken() {
         std::iter::once(taken).chain(std::iter::repeat_with(free_port).take(8)),
     );
     assert_ne!(port, taken, "the datagram-only port is skipped");
-    assert!(sender.is_stream_listening());
+    assert!(sender.stream_bound_at_start());
     let mut client = Client::connect(port);
     client.send(osc_contract::SYNC, vec![]);
     assert!(client.until(osc_contract::SYNC_ACK).is_some());
