@@ -184,6 +184,8 @@ impl StudioSpike {
         let mut chosen = source.clone();
         let mut browse = false;
         let mut browse_brir = false;
+        // A room response is chosen as a path of this machine.
+        let local = crate::host::commands::app::renderer_is_local(&self.host);
         Group::new("HRTF")
             .help("help.binaural.hrtf")
             .actions(|ui| {
@@ -197,8 +199,9 @@ impl StudioSpike {
                     // A room response is a local file of the renderer's:
                     // the native picker, not the HRTF database browser.
                     browse_brir = ui
-                        .button(t("backend.file.browse"))
+                        .add_enabled(local, egui::Button::new(t("backend.file.browse")))
                         .on_hover_text(t("binaural.brirBrowseTitle"))
+                        .on_disabled_hover_text(t("files.pickRemote"))
                         .clicked();
                 }
                 widgets::bounded_combo(ui, 160.0, |ui, w| {

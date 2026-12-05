@@ -265,6 +265,7 @@
   "input.bridges.addTitle": "Choisir une bibliothèque de bridge décodeur et l'ajouter à la liste",
   "input.bridges.addRemote": "Le renderer tourne sur une autre machine : saisis plus bas le chemin du bridge sur cette machine",
   "input.bridges.addConnecting": "Une connexion est en cours : la liste sera modifiable une fois établie",
+  "files.pickRemote": "Le renderer tourne sur une autre machine : un fichier de celle-ci ne peut pas être choisi pour lui",
   "input.bridges.auto": "Aucun configuré : le renderer charge tous les bridges qu'il découvre. En ajouter un remplace la découverte.",
   "input.bridges.autoNone": "Aucun configuré, et l'auto-découverte n'en a trouvé aucun : le renderer tourne sans décodeur.",
   "input.bridges.remove": "Retirer de la liste",

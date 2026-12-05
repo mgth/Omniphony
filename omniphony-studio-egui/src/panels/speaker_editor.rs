@@ -217,13 +217,31 @@ impl StudioSpike {
             // being made.
             let settled =
                 crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+            // The field of a speaker renamed from here stays the same field
+            // when the renderer answers with the name asked for: what is
+            // typed next, and Undo, are not lost to that answer. Any other
+            // name at this place is another speaker.
+            let identity = match &mut self.speaker_renamed {
+                Some((at, opened_on, names)) if *at == index && names.contains(&speaker.id) => {
+                    // Answered: the names of before are no longer this
+                    // speaker's, and another one showing them is another.
+                    if names.last() == Some(&speaker.id) {
+                        names.drain(..names.len() - 1);
+                    }
+                    opened_on.clone()
+                }
+                _ => {
+                    self.speaker_renamed = None;
+                    speaker.id.clone()
+                }
+            };
             let name = widgets::label_row_help(ui, t("common.name"), "help.speaker.name", |ui| {
                 ui.add_enabled_ui(settled, |ui| {
                     self.speaker_name_edit.show(
                         ui,
                         // Of the speaker, not of its place: a layout replaced
                         // puts another one there, which has no draft.
-                        ("speaker-name", &layout_key, index, &speaker.id),
+                        ("speaker-name", &layout_key, index, &identity),
                         &speaker.id,
                         "",
                         150.0,
@@ -236,9 +254,19 @@ impl StudioSpike {
                 // Typed text: committed only to the session and profile it
                 // was typed for (the other speaker edits are immediate),
                 // and to the speaker it was typed over.
+                let mut renamed = false;
+                let asked = name.clone();
                 self.commit_draft(|host| {
-                    speakers::rename_speaker_shown(host, index, &speaker.id, name);
+                    renamed = speakers::rename_speaker_shown(host, index, &speaker.id, name);
                 });
+                if renamed {
+                    let mut names = match self.speaker_renamed.take() {
+                        Some((_, _, names)) => names,
+                        None => vec![speaker.id.clone()],
+                    };
+                    names.push(asked);
+                    self.speaker_renamed = Some((index, identity, names));
+                }
             }
             let mut spatialize = speaker.spatialize != 0;
             if widgets::switch_row_help(
@@ -431,6 +459,8 @@ impl StudioSpike {
         // A filter is chosen or removed for the speaker shown: not while a
         // connection is being made, when it would be refused.
         let settled = crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+        // The file chosen is a path of this machine.
+        let local = crate::host::commands::app::renderer_is_local(&self.host);
         Group::new(t("outputCorrection.enabled"))
             .help("help.outputCorrection.enabled")
             .actions(|ui| {
@@ -438,15 +468,24 @@ impl StudioSpike {
                     widgets::switch(ui, &mut enabled, t("outputCorrection.enabled")).changed();
             })
             .show(ui, |ui| {
-                action = widgets::label_buttons_help(
-                    ui,
-                    name.as_deref().unwrap_or(t("speaker.correction.none")),
-                    "help.outputCorrection.enabled",
-                    &[
-                        (t("speaker.correction.choose"), settled),
-                        (t("speaker.correction.remove"), has_filter && settled),
-                    ],
-                );
+                // Of the speaker shown: a press released after another
+                // speaker took this place is no click on that one's filter.
+                action = ui
+                    .push_id((&speaker.id, index), |ui| {
+                        widgets::label_buttons_help(
+                            ui,
+                            name.as_deref().unwrap_or(t("speaker.correction.none")),
+                            "help.outputCorrection.enabled",
+                            &[
+                                (t("speaker.correction.choose"), settled && local),
+                                (t("speaker.correction.remove"), has_filter && settled),
+                            ],
+                        )
+                    })
+                    .inner;
+                if !local {
+                    widgets::note(ui, t("files.pickRemote"));
+                }
                 if !has_filter {
                     return;
                 }

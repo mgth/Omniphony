@@ -107,6 +107,14 @@ pub struct StudioSpike {
     /// The head-tracking source the rows above were last drawn for: a
     /// field of another source's rows loses what was typed in it.
     pub(crate) tracking_rows_source: Option<crate::model::binaural::TrackingSource>,
+    /// A rename committed from the speaker name field: the place, the name
+    /// the field was opened on, and the names the speaker may show while
+    /// the renderer answers (the one it had, the ones asked for since). The field stays the
+    /// same one when the renderer answers with the new name.
+    pub(crate) speaker_renamed: Option<(usize, String, Vec<String>)>,
+    /// The context changed: the pointer gesture in progress is forgotten
+    /// before the next input is read.
+    pub(crate) forget_gesture: bool,
     /// The session and profile the drafts above were typed for.
     pub(crate) draft_scope:
         crate::ui::text_draft::DraftScope<crate::host::commands::layout_io::DraftContext>,
@@ -485,6 +493,8 @@ impl StudioSpike {
             tracker_port_edit: Default::default(),
             tracking_rows_source: None,
             draft_scope: Default::default(),
+            speaker_renamed: None,
+            forget_gesture: false,
             speaker_tab: Default::default(),
             speaker_test_mode: "toggle".to_owned(),
             speaker_test_isolation: "test_only".to_owned(),
@@ -1057,14 +1067,14 @@ impl StudioSpike {
     /// profile it was typed under: the same field of another profile (same
     /// place, same identity) must not receive it on Enter or blur. Echoes
     /// within a profile leave the typing alone.
-    fn discard_drafts_of_another_context(&mut self) {
+    fn discard_drafts_of_another_context(&mut self) -> bool {
         use crate::host::commands::layout_io::DraftContext;
         let host = &self.host;
         if !self.draft_scope.left(
             |typed_in| typed_in.is_current(host),
             || DraftContext::of(host),
         ) {
-            return;
+            return false;
         }
         self.backend_path_edits.discard_context();
         for draft in [
@@ -1081,10 +1091,30 @@ impl StudioSpike {
         // of before.
         self.audio_pipe_path.clear();
         self.audio_pipe_wanted = false;
+        self.speaker_renamed = None;
+        // A question asked about the profile of before is not answered for
+        // this one: it is asked again from the picture shown now. A quit
+        // already chosen goes on; one still being asked is held back again.
+        self.delay_tool_confirm = None;
+        self.placement_reset_confirm = None;
+        self.reload_confirm_open = false;
+        if self.unsaved_quit == crate::panels::unsaved_quit::UnsavedQuit::Asking {
+            self.unsaved_quit = crate::panels::unsaved_quit::UnsavedQuit::Idle;
+            self.unsaved_quit_error = None;
+        }
+        // A drag held by the app (a speaker row, a gizmo, a sheet's target
+        // or edge) was of the picture of before: dropped where it was, not
+        // completed on the layout shown now.
+        self.speaker_drag = None;
+        self.gizmo_drag = None;
+        self.object_test_drag = None;
+        self.source_bounds_grab = None;
+        self.forget_gesture = true;
         // A name being typed and a confirmation left open are not the
         // frame's: they keep the owner they were opened under, which may be
         // newer than the frame's (opened after another profile was
         // announced mid-frame), and `profiles_row` ends them with it.
+        true
     }
 
     /// Run `work` if the session and the profile are still the ones `owner`
@@ -1115,7 +1145,22 @@ impl StudioSpike {
 }
 
 impl eframe::App for StudioSpike {
+    /// Before egui reads the frame's input: a pointer pressed on the picture
+    /// of one session or profile and released on another's is not a click
+    /// on whatever took its place (a device, a profile name, a button of
+    /// the same place). The press is forgotten with the context it was
+    /// made in, and so are the button events that came with the change;
+    /// the release then clicks nothing.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.discard_drafts_of_another_context();
+        if std::mem::take(&mut self.forget_gesture) {
+            crate::ui::text_draft::forget_gesture(ctx, raw_input);
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // A change that landed since the hook is taken here, before the
+        // fields are drawn; its gesture is forgotten by the next hook.
         self.discard_drafts_of_another_context();
         self.guard_unsaved_quit(ctx);
         self.poll_file_picker(ctx);
