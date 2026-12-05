@@ -62,12 +62,55 @@ impl Shutdown {
         self.flag.load(Ordering::Relaxed)
     }
 
-    /// Request shutdown on Ctrl-C, SIGINT and SIGTERM (console close on
-    /// Windows).
+    /// Request shutdown on Ctrl-C, SIGINT, SIGTERM and SIGHUP (console close
+    /// on Windows).
+    ///
+    /// Unix: a signal the process started with ignored stays ignored, as a
+    /// shell or `nohup` meant it (a background job ignores SIGINT, `nohup`
+    /// SIGHUP, to survive the terminal); the handler would replace that. One
+    /// the process started with blocked (a supervisor's thread mask, which
+    /// `exec` keeps) is unblocked: the helper must hear the signals it says
+    /// it exits on. Other blocked signals stay blocked.
     pub fn install_signal_handler(&self) {
+        // The three are held back while the handler replaces their
+        // dispositions and the ignored ones are put back: one that comes
+        // meanwhile is delivered after, to the disposition it ends with
+        // (an ignored one is dropped).
+        #[cfg(unix)]
+        let (held, ignored) = {
+            // SAFETY: an empty set filled with valid signal numbers, and
+            // this thread's mask changed (the previous one kept to restore).
+            unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                let mut previous: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                for signal in HANDLED_SIGNALS {
+                    libc::sigaddset(&mut set, signal);
+                }
+                libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut previous);
+                let ignored: Vec<libc::c_int> = HANDLED_SIGNALS
+                    .into_iter()
+                    .filter(|&signal| inherited_ignored(signal))
+                    .collect();
+                (previous, ignored)
+            }
+        };
         let me = self.clone();
         if let Err(e) = ctrlc::set_handler(move || me.request()) {
             warn!("cannot install the signal handler: {e}");
+        }
+        #[cfg(unix)]
+        // SAFETY: sets dispositions back to "ignore", then restores this
+        // thread's previous mask without the handled signals.
+        unsafe {
+            for signal in ignored {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+            let mut mask = held;
+            for signal in HANDLED_SIGNALS {
+                libc::sigdelset(&mut mask, signal);
+            }
+            libc::pthread_sigmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
         }
     }
 
@@ -237,6 +280,22 @@ impl Shutdown {
 
     #[cfg(not(any(unix, windows)))]
     pub fn watch_stdout_closed(&self) {}
+}
+
+/// The signals `ctrlc` (with its `termination` feature) handles on Unix.
+#[cfg(unix)]
+const HANDLED_SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+/// Whether `signal`'s disposition is "ignore".
+#[cfg(unix)]
+fn inherited_ignored(signal: libc::c_int) -> bool {
+    // SAFETY: reads the disposition into a zeroed, owned `sigaction`;
+    // nothing is changed (no new action).
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
+    }
 }
 
 /// How often the Windows watcher reads the stdout pipe's state.

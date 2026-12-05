@@ -603,7 +603,7 @@ where
                     }
                     last_frame = Some(now);
                     receiving(out, battery.warning());
-                    out.pose(o.xyzw());
+                    out.pose_at(o.xyzw(), now);
                 }
                 Err(e) => debug!("undecodable frame: {e}"),
             },
@@ -848,7 +848,7 @@ mod tests {
         };
         let out = Output::osc(
             &settings,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::sync::Arc::new(crate::output::Recenter::default()),
         )
         .unwrap();
         (out, sink)
@@ -897,7 +897,7 @@ mod tests {
         };
         let mut out = Output::osc(
             &settings,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::sync::Arc::new(crate::output::Recenter::default()),
         )
         .unwrap();
         let low = battery_warning(BatteryStatus::Ok(8));

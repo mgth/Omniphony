@@ -110,9 +110,11 @@ fn bind_loopback(port: u16) -> std::io::Result<UdpSocket> {
 /// wildcard address, `SO_EXCLUSIVEADDRUSE` or not, and that bind then takes
 /// the loopback traffic from the wildcard owner. So the loopback is claimed
 /// first, with `SO_EXCLUSIVEADDRUSE` (a wildcard listener that comes later
-/// may bind, but without the loopback: the helper's traffic stays its own),
-/// and then the system's table of UDP endpoints is read: a wildcard owner of
-/// the port, one that came before or in between, makes the port occupied.
+/// may bind, but without the loopback: the helper's traffic stays its own).
+/// The system's table of UDP endpoints is read before that bind, so that an
+/// owner of the port on the wildcard address is not bound over even for a
+/// moment, and after it, for one that came in between: either makes the
+/// port occupied.
 /// Nothing is bound on the wildcard address, which a firewall would ask
 /// about. Port 0 (any free port) needs no check: the system picks a port
 /// nobody holds.
@@ -121,9 +123,16 @@ fn bind_loopback(port: u16) -> std::io::Result<UdpSocket> {
     use windows_sys::Win32::Networking::WinSock::WSAEADDRINUSE;
     // `std` starts Winsock with the first socket it makes.
     drop(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?);
-    let socket = bind_exclusive(Ipv4Addr::LOCALHOST, port)?;
+    let occupied = || Err(std::io::Error::from_raw_os_error(WSAEADDRINUSE));
+    // An owner already there is not bound over at all: the bind would take
+    // its loopback traffic while the table is read.
     if port != 0 && wildcard_owner(port)? {
-        return Err(std::io::Error::from_raw_os_error(WSAEADDRINUSE));
+        return occupied();
+    }
+    let socket = bind_exclusive(Ipv4Addr::LOCALHOST, port)?;
+    // One that came in between.
+    if port != 0 && wildcard_owner(port)? {
+        return occupied();
     }
     Ok(socket)
 }
@@ -318,7 +327,7 @@ impl Stream {
             }
             s.message = None;
         });
-        out.pose(sample.xyzw);
+        out.pose_at(sample.xyzw, now);
     }
 
     /// Report the stream stale once it has been silent for the stale delay.
@@ -497,6 +506,42 @@ mod tests {
         assert_eq!(s.xyzw, [h, 0.0, 0.0, h]);
         let s = decode(br#"{"version":2,"quaternion":[1e308,1e308,1e308,-1e308]}"#).unwrap();
         assert_eq!(s.xyzw, [0.5, 0.5, -0.5, 0.5]);
+    }
+
+    /// A number is the same value however it is written: equal spellings
+    /// of a component decode alike, also at the validity limits (the
+    /// smallest norm accepted, the largest finite `f64`).
+    #[test]
+    fn equal_spellings_of_a_number_decode_alike() {
+        let spellings: [&[&str]; 4] = [
+            &[
+                "1e-9",
+                "1.0000000000000000e-9",
+                "0.000000001",
+                "10e-10",
+                "1.000e-9",
+            ],
+            &[
+                "1.7976931348623157e308",
+                "1.797693134862315700e308",
+                "17976931348623157e292",
+            ],
+            &["0.1", "0.10000000000000000000", "1e-1", "100e-3"],
+            &["2", "2.0", "2e0", "0.2e1", "20000000000000000000e-19"],
+        ];
+        for spelled in spellings {
+            let decoded: Vec<_> = spelled
+                .iter()
+                .map(|n| {
+                    let json = format!(r#"{{"version":2,"quaternion":[{n},0,0,0]}}"#);
+                    decode(json.as_bytes()).map(|s| s.xyzw)
+                })
+                .collect();
+            assert!(decoded[0].is_ok(), "{}: {:?}", spelled[0], decoded[0]);
+            for (n, d) in spelled.iter().zip(&decoded) {
+                assert_eq!(d, &decoded[0], "{n} decodes unlike {}", spelled[0]);
+            }
+        }
     }
 
     #[test]

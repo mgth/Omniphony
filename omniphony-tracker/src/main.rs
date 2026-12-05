@@ -19,7 +19,6 @@ mod sony;
 use std::io::Write as _;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -27,7 +26,7 @@ use clap::Parser;
 use tracing::error;
 
 use cli::{OutputKind, RunArgs, Source};
-use output::{OscSettings, Output, State};
+use output::{OscSettings, Output, Recenter, State};
 use shutdown::Shutdown;
 
 fn main() -> ExitCode {
@@ -74,7 +73,7 @@ fn run(args: RunArgs) -> ExitCode {
             }
         }
         OutputKind::Osc => {
-            let recenter = Arc::new(AtomicBool::new(false));
+            let recenter = Arc::new(Recenter::default());
             spawn_recenter_reader(Arc::clone(&recenter));
             let settings = OscSettings {
                 target: args.osc_target.clone(),
@@ -163,7 +162,7 @@ fn run_source(args: &RunArgs, out: &mut Output, shutdown: &Shutdown) -> Result<(
 /// Both signals are ignored: the read then fails instead, and the reader
 /// tries again later (Enter works once the helper is brought to the
 /// foreground); the log is written. A pipe is read as before.
-fn spawn_recenter_reader(flag: Arc<AtomicBool>) {
+fn spawn_recenter_reader(recenter: Arc<Recenter>) {
     #[cfg(unix)]
     // SAFETY: sets two signals' disposition to "ignore", before the thread
     // that reads the terminal exists.
@@ -180,7 +179,7 @@ fn spawn_recenter_reader(flag: Arc<AtomicBool>) {
                     Ok(0) => break,
                     Ok(read) => {
                         if chunk[..read].contains(&b'\n') {
-                            flag.store(true, Ordering::Relaxed);
+                            recenter.ask();
                         }
                     }
                     Err(e) if background_terminal_read(&e) => {
