@@ -53,8 +53,8 @@ const PLAYOUT_TICK: Duration = Duration::from_millis(4);
 /// While `osc_snapshot_ready` is false, re-register this often (host value).
 const SNAPSHOT_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 const RECV_BUF: usize = 65_536;
-/// How many packets wait for a frame to end before the listener waits with
-/// them: a frame lasts milliseconds, and what a renderer sends in that time
+/// How many packets wait for a frame to end before the listener reads no
+/// more: a frame lasts milliseconds, and what a renderer sends in that time
 /// is far below this.
 const WAITING_MAX: usize = 1024;
 /// The same in bytes received.
@@ -542,14 +542,21 @@ fn listener_loop(
     // What arrived while a frame held its picture, to apply in order once
     // it ended. `None` is the stream's close, kept in its place: what
     // arrived before it (a last ack among them) must not register again a
-    // client whose registration it ended.
-    let mut waiting: std::collections::VecDeque<(Option<OscPacket>, Instant, usize)> =
+    // client whose registration it ended. With each, the link generation
+    // it arrived on.
+    let mut waiting: std::collections::VecDeque<(Option<OscPacket>, Instant, usize, u64)> =
         Default::default();
+    // Advanced when the stream closes: what was received before is of a
+    // connection that is no more.
+    let mut link_generation = 0u64;
     let mut waiting_bytes = 0usize;
     // The stream's close waits in `waiting`: the registration it ends is
     // still the one published, while the link is already being made anew
     // to whatever answers. Nothing is sent until it is applied.
     let mut close_waits = false;
+    // Commands taken off the channel to look behind a reconnection, still to
+    // be handled in their turn.
+    let mut kept: std::collections::VecDeque<Queued> = Default::default();
     let mut read_timeout = READ_TIMEOUT;
     let mut last_snapshot_request = Instant::now();
     let mut register = register;
@@ -570,7 +577,17 @@ fn listener_loop(
 
     loop {
         let stream_packet: Vec<u8>;
-        let incoming = match link.receive(&socket, &mut buf, read_timeout, &mut backoff) {
+        // With as much waiting as may wait, nothing more is read (a stream
+        // then holds its sender back, datagrams are the socket's to drop):
+        // the pass goes on to the controls to send, and the wait is the one
+        // on the frame's gate below.
+        let full = waiting.len() >= WAITING_MAX || waiting_bytes >= WAITING_BYTES_MAX;
+        let received = if full {
+            Ok(Received::Timeout)
+        } else {
+            link.receive(&socket, &mut buf, read_timeout, &mut backoff)
+        };
+        let incoming = match received {
             Ok(Received::Datagram(n, from)) => Some((&buf[..n], from)),
             Ok(Received::Packet(packet, from)) => {
                 stream_packet = packet;
@@ -591,10 +608,16 @@ fn listener_loop(
                         publish_issue(&stats, &model);
                     }
                 } else {
-                    waiting.push_back((None, Instant::now(), 0));
+                    waiting.push_back((None, Instant::now(), 0, link_generation));
                     close_waits = true;
                 }
                 repaint_pending = true;
+                // What still waits came over the connection that closed.
+                // It is applied all the same (the renderer's goodbye, a
+                // file it was sending), save an acknowledgement, which
+                // would say registered again of a registration nobody
+                // answered.
+                link_generation += 1;
                 if let Some(addr) = register {
                     register_with(&mut link, &backoff, &socket, addr, port, metering);
                 }
@@ -620,7 +643,7 @@ fn listener_loop(
                     // let it through.
                     Ok(packet) => {
                         waiting_bytes += n;
-                        waiting.push_back((Some(packet), Instant::now(), n));
+                        waiting.push_back((Some(packet), Instant::now(), n, link_generation));
                     }
                     Err(e) => log::debug!("[osc] undecodable packet ({n} bytes): {e:?}"),
                 }
@@ -632,17 +655,14 @@ fn listener_loop(
         // holding its picture: it then waits here, and the listener goes
         // on to what does not touch the model (the controls to send, a
         // test's STOP among them, the heartbeat), instead of waiting with
-        // it. Beyond `WAITING_MAX` the listener waits for the frame.
+        // it. At `WAITING_MAX` or `WAITING_BYTES_MAX` it reads no more.
         while !waiting.is_empty() {
-            let applying = if waiting.len() >= WAITING_MAX || waiting_bytes >= WAITING_BYTES_MAX {
-                Some(stats.apply_gate.lock())
-            } else {
-                // Woken when the frame ends, and no longer than a control
-                // may wait to leave.
-                stats.apply_gate.lock_within(GATE_PATIENCE)
+            // Woken when the frame ends, and no longer than a control may
+            // wait to leave.
+            let Some(applying) = stats.apply_gate.lock_within(GATE_PATIENCE) else {
+                break;
             };
-            let Some(applying) = applying else { break };
-            let Some((packet, arrived, size)) = waiting.pop_front() else {
+            let Some((packet, arrived, size, generation)) = waiting.pop_front() else {
                 break;
             };
             waiting_bytes -= size;
@@ -658,7 +678,10 @@ fn listener_loop(
                 repaint_pending = true;
                 continue;
             };
-            let mut outcome = PacketOutcome::default();
+            let mut outcome = PacketOutcome {
+                closed_link: generation != link_generation,
+                ..Default::default()
+            };
             {
                 let mut model = live.lock().unwrap();
                 handle_packet(
@@ -792,7 +815,7 @@ fn listener_loop(
                 held.push_back((since, still));
             }
         }
-        while let Ok(queued) = control.try_recv_queued() {
+        while let Some(queued) = kept.pop_front().or_else(|| control.try_recv_queued().ok()) {
             let msg = match queued.control {
                 Control::Send { .. } | Control::SendGroup { .. } | Control::SendCounted { .. } => {
                     if let Some(kept) = send_queued(
@@ -826,9 +849,63 @@ fn listener_loop(
                     waiting_bytes = 0;
                     {
                         let _applying = stats.apply_gate.lock();
-                        let mut model = live.lock().unwrap();
-                        apply_connection_reset(&mut model, request);
-                        publish_issue(&stats, &model);
+                        let fresh = {
+                            let mut model = live.lock().unwrap();
+                            apply_connection_reset(&mut model, request);
+                            publish_issue(&stats, &model);
+                            model.issued
+                        };
+                        // What was queued behind it was issued before the model
+                        // said so (no frame is in progress here: the gate is
+                        // held, and until all of it is taken off), on the
+                        // picture of the renderer of before:
+                        // a menu chosen, a test started, a value dragged while
+                        // the connection was being made. None of it is for the
+                        // renderer of after. Its stamp says so of each: one
+                        // issued since the model was made anew, by a thread
+                        // that waits for no frame, carries the new one and
+                        // keeps its turn. What is not a command to a renderer
+                        // (this listener's own settings, a later reconnection)
+                        // keeps its turn too.
+                        let mut dropped = 0usize;
+                        // (What an earlier reconnection kept is behind this
+                        // one too. What is held was issued before either, not
+                        // behind: its stamp decides, as for any command.)
+                        let behind = std::mem::take(&mut kept)
+                            .into_iter()
+                            .chain(std::iter::from_fn(|| control.try_recv_queued().ok()));
+                        for behind in behind {
+                            if behind.issued == fresh {
+                                kept.push_back(behind);
+                                continue;
+                            }
+                            match behind.control {
+                                // (A renderer told to quit is the one connected to,
+                                // whichever it is: the exit paths count on it. It is
+                                // issued anew, for that one, and leaves as any
+                                // command does: once it has said what it speaks.)
+                                Control::Send { ref address, .. }
+                                    if address == crate::osc_contract::CONTROL_QUIT =>
+                                {
+                                    kept.push_back(Queued {
+                                        issued: fresh,
+                                        control: behind.control,
+                                    });
+                                }
+                                Control::Send { .. } => dropped += 1,
+                                Control::SendGroup { ref messages } => dropped += messages.len(),
+                                Control::SendCounted { bytes, .. } => {
+                                    stats.send_window.release(bytes);
+                                    dropped += 1;
+                                }
+                                _ => kept.push_back(behind),
+                            }
+                        }
+                        if dropped > 0 {
+                            log::info!(
+                                "[osc] {dropped} command(s) issued for the renderer of before, not sent"
+                            );
+                        }
                     }
                     repaint_pending = true;
                     // Another renderer: its own stream, if it serves one.
@@ -1080,6 +1157,9 @@ struct PacketOutcome {
     producer_changed: bool,
     /// The state generation fell behind: ask for the snapshot.
     refresh: bool,
+    /// Said by the caller: the packet came over a connection closed since.
+    /// An acknowledgement in it acknowledges nothing any more.
+    closed_link: bool,
 }
 
 impl Default for Change {
@@ -1115,7 +1195,8 @@ fn handle_packet(
 fn handle_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut PacketOutcome) {
     apply_message(m, live, stats, out);
     // Message by message: two of them between two frames are two states.
-    if live.speaker_rename.is_some() {
+    // Asked of what can change the speakers only, not of every meter.
+    if live.speaker_rename.is_some() && out.change == Change::Snapshot {
         live.follow_speaker_rename();
     }
 }
@@ -1134,6 +1215,7 @@ fn apply_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut Pa
         return;
     }
     match is_heartbeat_address(&m.addr) {
+        HeartbeatResponse::Ack if out.closed_link => return,
         HeartbeatResponse::Ack => {
             // `[epoch, state_generation]`; an engine older than contract
             // revision 1 sends the epoch alone.
@@ -1838,6 +1920,177 @@ mod connection_tests {
         worker.shutdown();
     }
 
+    /// With as much waiting for a frame as may wait, the listener reads no
+    /// more and still sends what it is asked to; what it did not read is read
+    /// once the frame is over, nothing of it lost.
+    #[test]
+    fn a_full_wait_for_a_frame_stops_the_reads_and_not_the_controls() {
+        let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        renderer
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let live = Arc::new(Mutex::new(Live::new(
+            crate::model::app_state::AppState::new(Vec::new()),
+        )));
+        let stats = OscStats::new();
+        // The renderer has said what it is: an older one.
+        stats.issue.set(Issued::Plain { session: 0 }, 0);
+        let (port, tx, mut worker) = spawn_listener(
+            live.clone(),
+            Arc::new(|| {}),
+            stats.clone(),
+            ListenerConfig {
+                listen_port: 0,
+                register: Some(renderer.local_addr().unwrap()),
+                metering: false,
+                playout_sync: false,
+            },
+        )
+        .unwrap();
+        let target = || live.lock().unwrap().app.latency.latency_target_ms;
+        let until = |what: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !what() && started.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            what()
+        };
+        stats.apply_gate.hold_frame();
+        let surplus = 16;
+        let sent = WAITING_MAX + surplus;
+        for value in 1..=sent {
+            let packet = encoder::encode(&OscPacket::Message(OscMessage {
+                addr: "/omniphony/state/latency_target".into(),
+                args: vec![OscType::Float(value as f32)],
+            }))
+            .unwrap();
+            renderer.send_to(&packet, ("127.0.0.1", port)).unwrap();
+            // No faster than it is read (a packet per wait on the gate),
+            // or the socket drops what it cannot hold.
+            if value <= WAITING_MAX {
+                assert!(until(
+                    &|| stats.packets.load(Ordering::Relaxed) >= value as u64
+                ));
+            }
+        }
+        assert!(until(
+            &|| stats.packets.load(Ordering::Relaxed) >= WAITING_MAX as u64
+        ));
+        tx.send(Control::Send {
+            address: "/test/stop".into(),
+            args: vec![],
+        })
+        .unwrap();
+        let mut observed = false;
+        let mut buffer = [0; 2048];
+        for _ in 0..8 {
+            let Ok((size, _)) = renderer.recv_from(&mut buffer) else {
+                break;
+            };
+            if let Ok((_, OscPacket::Message(message))) = decoder::decode_udp(&buffer[..size])
+                && message.addr == "/test/stop"
+            {
+                observed = true;
+                break;
+            }
+        }
+        assert!(observed, "the control waited for the frame");
+        assert_eq!(
+            stats.packets.load(Ordering::Relaxed),
+            WAITING_MAX as u64,
+            "read past what may wait"
+        );
+        assert_eq!(target(), None, "applied into the frame's picture");
+        stats.apply_gate.release_frame();
+        assert!(
+            until(&|| target() == Some(sent as i64)),
+            "what was not read was lost: {:?}",
+            target()
+        );
+        worker.shutdown();
+    }
+
+    /// A command queued behind a reconnection was issued on the picture of
+    /// the renderer of before (the model is reset when the reconnection is
+    /// taken off the queue): the renderer of after does not get it. One
+    /// issued after the reset does.
+    #[test]
+    fn a_command_queued_behind_a_reconnection_is_not_sent_to_the_new_renderer() {
+        let before = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let after = UdpSocket::bind("127.0.0.1:0").unwrap();
+        after
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let live = Arc::new(Mutex::new(Live::new(
+            crate::model::app_state::AppState::new(Vec::new()),
+        )));
+        let stats = OscStats::new();
+        let (port, tx, mut worker) = spawn_listener(
+            live.clone(),
+            Arc::new(|| {}),
+            stats.clone(),
+            ListenerConfig {
+                listen_port: 0,
+                register: Some(before.local_addr().unwrap()),
+                metering: false,
+                playout_sync: false,
+            },
+        )
+        .unwrap();
+        let send = |address: &str| {
+            tx.send(Control::Send {
+                address: address.into(),
+                args: vec![],
+            })
+            .unwrap();
+        };
+        // A frame in progress: the reconnection waits for it, with the
+        // command of that frame behind it.
+        stats.apply_gate.hold_frame();
+        tx.send(Control::Reconnect {
+            target: after.local_addr().unwrap(),
+            request: 1,
+        })
+        .unwrap();
+        send("/test/behind");
+        std::thread::sleep(Duration::from_millis(50));
+        stats.apply_gate.release_frame();
+        let mut seen = Vec::new();
+        let mut buffer = [0; 2048];
+        let mut next = |seen: &mut Vec<String>| {
+            let (size, _) = after.recv_from(&mut buffer).unwrap();
+            if let Ok((_, OscPacket::Message(message))) = decoder::decode_udp(&buffer[..size]) {
+                seen.push(message.addr);
+            }
+        };
+        // Registered with the renderer of after: the reset is applied.
+        next(&mut seen);
+        // It says what it is (an older one), and what is issued from then
+        // on is for it.
+        let caps = encoder::encode(&OscPacket::Message(OscMessage {
+            addr: crate::osc_contract::STATE_CAPABILITIES.into(),
+            args: vec![OscType::String(r#"{"contractRevision":11}"#.into())],
+        }))
+        .unwrap();
+        after.send_to(&caps, ("127.0.0.1", port)).unwrap();
+        let said = Instant::now();
+        while stats.issue.get() != (Issued::Plain { session: 1 }) {
+            assert!(said.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        send("/test/after");
+        let asked = Instant::now();
+        while !seen.iter().any(|address| address == "/test/after") {
+            assert!(asked.elapsed() < Duration::from_secs(5), "{seen:?}");
+            next(&mut seen);
+        }
+        assert!(
+            !seen.iter().any(|address| address == "/test/behind"),
+            "{seen:?}"
+        );
+        worker.shutdown();
+    }
+
     #[test]
     fn replies_from_a_separate_renderer_socket_are_accepted() {
         let control = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1857,6 +2110,37 @@ mod connection_tests {
             sender
         ));
         assert!(accepts_sender(None, sender));
+    }
+
+    /// An acknowledgement received over a connection closed since, and
+    /// applied after it (it waited for a frame to end), registers nothing:
+    /// the registration sent meanwhile has had no answer. The rest of what
+    /// came over that connection is applied.
+    #[test]
+    fn an_acknowledgement_from_a_closed_connection_registers_nothing() {
+        let stats = OscStats::new();
+        let mut live = Live::new(crate::model::app_state::AppState::new(Vec::new()));
+        *stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
+        let ack = OscMessage {
+            addr: "/omniphony/heartbeat/ack".into(),
+            args: vec![OscType::Int(1)],
+        };
+        let mut closed = PacketOutcome {
+            closed_link: true,
+            ..Default::default()
+        };
+        handle_message(&ack, &mut live, &stats, &mut closed);
+        assert_eq!(stats.connection_state(), ConnectionState::Reconnecting);
+        assert_eq!(stats.connection_epoch.load(Ordering::Relaxed), 0);
+        assert!(!closed.ack);
+        let target = OscMessage {
+            addr: "/omniphony/state/latency_target".into(),
+            args: vec![OscType::Float(333.0)],
+        };
+        handle_message(&target, &mut live, &stats, &mut closed);
+        assert_eq!(live.app.latency.latency_target_ms, Some(333));
+        handle_message(&ack, &mut live, &stats, &mut PacketOutcome::default());
+        assert_eq!(stats.connection_state(), ConnectionState::Connected);
     }
 
     #[test]
@@ -1922,7 +2206,7 @@ mod connection_tests {
                 ],
             )
         };
-        let mut handle = |m: &OscMessage, live: &mut Live| {
+        let handle = |m: &OscMessage, live: &mut Live| {
             handle_message(m, live, &stats, &mut PacketOutcome::default())
         };
         // Part 0 of 2, carrying the log level, never arrives.

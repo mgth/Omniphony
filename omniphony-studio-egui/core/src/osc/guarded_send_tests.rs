@@ -262,11 +262,13 @@ fn below_revision_12_commands_leave_plain() {
 }
 
 /// A command queued behind a reconnection was issued for the renderer of
-/// before. Nothing of it reaches the new one before that one has said what
-/// it speaks: an engine older than revision 12 would feed a bundle to head
-/// tracking. One that checks guards then gets it guarded for the renderer
-/// of before, and refuses it; an older one gets nothing. The old renderer
-/// gets nothing either.
+/// before: the listener gives it up with the reconnection, and the new
+/// renderer gets nothing of it, before or after it said what it speaks.
+/// One that reaches the queue after the reconnection with the stamp of
+/// before (the next part of a transfer, from a thread that waits for no
+/// frame) still carries the owner of its issue: a renderer that checks
+/// guards gets it guarded for the renderer of before, and refuses it; an
+/// older one does not get it. The old renderer gets nothing.
 #[test]
 fn a_command_queued_behind_a_reconnection_carries_the_owner_of_its_issue() {
     for revision in [12, 11] {
@@ -290,20 +292,86 @@ fn a_command_queued_behind_a_reconnection_carries_the_owner_of_its_issue() {
         }
         // The model was made anew: nothing is shown, nothing is known.
         studio.issued_becomes(Issued::Unknown { session: 1 });
+        // Issued before, queued after: once the listener is done with the
+        // reconnection, which it applies under the gate.
+        drop(studio.stats.apply_gate.lock());
+        studio.tx.send_as(Issued::Guarded(A), edit(2.0)).unwrap();
         assert!(
             new.heard_nothing(&studio),
             "not before the new renderer said what it speaks"
         );
         if revision >= 12 {
             new.describe(studio.port, 12, Some(b()));
-            let sent = new.next().expect("the queued command, at the new renderer");
-            let (owner, addresses) = well_formed(as_bundle(&sent));
+            let sent = new.next().expect("the late command, at the new renderer");
+            let bundle = as_bundle(&sent);
+            let (owner, addresses) = well_formed(bundle);
             assert_eq!(owner, A, "the owner of its issue, not the new renderer's");
             assert_eq!(addresses, [c::CONTROL_ROOM_RATIO_REAR]);
+            assert_eq!(
+                bundle.content[1],
+                OscPacket::Message(OscMessage {
+                    addr: c::CONTROL_ROOM_RATIO_REAR.into(),
+                    args: vec![OscType::Float(2.0)],
+                }),
+                "the one queued behind the reconnection was given up"
+            );
+            studio.issued_becomes(Issued::Guarded(b()));
         } else {
             new.describe(studio.port, 11, None);
             studio.issued_becomes(Issued::Plain { session: 1 });
-            assert!(new.heard_nothing(&studio), "no bundle to an older engine");
+        }
+        assert!(
+            new.heard_nothing(&studio),
+            "nothing else, revision {revision}"
+        );
+        assert!(old.stays_silent());
+        studio.worker.shutdown();
+    }
+}
+
+/// A quit queued behind a reconnection is for the renderer connected to,
+/// whichever it is: it is kept, issued anew for that one, and leaves as
+/// any command does, once that renderer has said what it speaks. Guarded
+/// for its owner, or plain to an older one; never plain on a guess.
+#[test]
+fn a_quit_queued_behind_a_reconnection_is_for_the_new_renderer() {
+    for revision in [12, 11] {
+        let old = Renderer::new();
+        let new = Renderer::new();
+        let mut studio = studio(&old);
+        old.describe(studio.port, 12, Some(A));
+        studio.issued_becomes(Issued::Guarded(A));
+        {
+            let _frame = studio.stats.apply_gate.lock();
+            studio
+                .tx
+                .send(Control::Reconnect {
+                    request: 1,
+                    target: new.addr(),
+                })
+                .unwrap();
+            studio
+                .tx
+                .send(Control::Send {
+                    address: c::CONTROL_QUIT.into(),
+                    args: vec![],
+                })
+                .unwrap();
+        }
+        studio.issued_becomes(Issued::Unknown { session: 1 });
+        assert!(new.heard_nothing(&studio), "not before it said what it is");
+        if revision >= 12 {
+            new.describe(studio.port, 12, Some(b()));
+            let sent = new.next().expect("the quit");
+            let (owner, addresses) = well_formed(as_bundle(&sent));
+            assert_eq!(owner, b(), "for the renderer connected to");
+            assert_eq!(addresses, [c::CONTROL_QUIT]);
+        } else {
+            new.describe(studio.port, 11, None);
+            match new.next() {
+                Some(OscPacket::Message(m)) => assert_eq!(m.addr, c::CONTROL_QUIT),
+                other => panic!("plain, to an older renderer: {other:?}"),
+            }
         }
         assert!(old.stays_silent());
         studio.worker.shutdown();

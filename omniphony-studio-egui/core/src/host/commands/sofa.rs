@@ -323,6 +323,23 @@ pub fn upload_to_renderer(
                 ENDED.to_owned()
             }
         })?;
+    // A transfer begun and not finished is given up, so the renderer does
+    // not keep what it received: an `end` whose count cannot match makes
+    // it drop the transfer without activating the file. Told to the
+    // renderer the transfer was begun on only, if it is still the one
+    // connected to (its profile may have changed: the transfer is its
+    // all the same).
+    let give_up = || {
+        if owner.same_renderer(state) {
+            send_control(
+                tx,
+                OscControlMsg::SendArgs {
+                    address: osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END.to_string(),
+                    args: vec![OscType::Int(-1)],
+                },
+            );
+        }
+    };
     let mut ended = false;
     let window = &state.stats.send_window;
     let seq = send_upload_chunks(
@@ -360,13 +377,14 @@ pub fn upload_to_renderer(
         std::thread::sleep,
     )
     .ok_or_else(|| {
+        give_up();
         if ended {
             ENDED.to_string()
         } else {
             "upload stalled: the renderer link stopped taking data".to_string()
         }
     })?;
-    owner
+    let finished = owner
         .commit(state, || {
             if tx.issued() != issued {
                 return false;
@@ -380,8 +398,11 @@ pub fn upload_to_renderer(
             );
             true
         })
-        .filter(|sent| *sent)
-        .ok_or(ENDED)?;
+        .filter(|sent| *sent);
+    if finished.is_none() {
+        give_up();
+        return Err(ENDED.to_string());
+    }
     Ok(seq as u32)
 }
 
@@ -635,7 +656,23 @@ mod tests {
             uploader.join().unwrap()
         });
         assert!(uploaded.is_err());
-        assert!(addresses(&rx).is_empty(), "no chunk and no end under B");
+        // No chunk under B, and the transfer begun is given up: an `end`
+        // that cannot match, to the same renderer, frees what it holds.
+        let given_up: Vec<_> = rx
+            .try_iter()
+            .filter_map(|control| match control {
+                crate::osc::Control::Send { address, args } => Some((address, args)),
+                crate::osc::Control::SendCounted { address, .. } => Some((address, vec![])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            given_up,
+            vec![(
+                osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END.to_string(),
+                vec![OscType::Int(-1)]
+            )]
+        );
         // What the refused chunk had reserved was given back.
         assert!(window.reserve(crate::osc::SEND_WINDOW_BYTES, UPLOAD_PATIENCE));
     }
@@ -683,8 +720,11 @@ mod tests {
         });
         assert!(uploaded.is_err(), "not reported done: {uploaded:?}");
         stamps.extend(std::iter::from_fn(|| rx.try_recv_queued().ok()).map(|queued| queued.issued));
-        // The begin, and nothing for the new generation.
-        assert_eq!(stamps, vec![owner_at(3)]);
+        // The begin, and no chunk for the new generation: only the end
+        // that gives the transfer up, which is for the renderer as it is
+        // now (its profile may have changed, the transfer is its all the
+        // same), and is refused by another instance.
+        assert_eq!(stamps, vec![owner_at(3), owner_at(4)]);
 
         // Undisturbed, every part carries the owner of the begin.
         let owner = super::super::layout_io::DraftContext::of(&state);

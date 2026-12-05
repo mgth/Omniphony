@@ -30,6 +30,8 @@ pub enum Purpose {
     CorrectionFilter {
         speaker: usize,
         name: String,
+        /// `speakers::speaker_row` when the choice began.
+        row: u64,
     },
 }
 pub struct PendingPicker {
@@ -191,12 +193,13 @@ impl StudioSpike {
                             &self.host,
                             crate::host::commands::bridges::Action::Add(path),
                         ),
-                        Purpose::CorrectionFilter { speaker, name } => {
-                            return crate::host::commands::speakers::speaker_correction_filter_for(
+                        Purpose::CorrectionFilter { speaker, name, row } => {
+                            return crate::host::commands::speakers::speaker_correction_filter_chosen(
                                 &self.host,
                                 speaker,
                                 &name,
-                                Some(path),
+                                row,
+                                path,
                             );
                         }
                         _ => {}
