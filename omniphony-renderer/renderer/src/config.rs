@@ -1497,7 +1497,22 @@ impl Config {
         if chosen {
             return;
         }
-        let stored = tracking(permanent).and_then(|ht| ht.source.clone());
+        // The file's source for the profile written: the one `self` has
+        // active, whichever the file itself has active now.
+        let name = self.active_profile_name();
+        let render = if permanent.active_profile_name() == name {
+            permanent.render.as_ref()
+        } else {
+            match permanent.profiles.get(name) {
+                Some(render) => Some(render),
+                // Gone from the file: nothing there to keep.
+                None => return,
+            }
+        };
+        let stored = render
+            .and_then(|r| r.binaural.as_ref())
+            .and_then(|b| b.head_tracking.as_ref())
+            .and_then(|ht| ht.source.clone());
         if stored.is_none() && tracking(self).is_none_or(|ht| ht.source.is_none()) {
             return;
         }
@@ -2248,6 +2263,35 @@ mod tests {
             "{text}"
         );
         assert!(saved.profiles.contains_key("c"), "{text}");
+
+        // The file now has B active: the source written for A, the profile
+        // the handoff runs, is the file's for A, not the one B holds.
+        let permanent = config(
+            "active_profile: b\nrender:\n  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  a:\n    binaural:\n      head_tracking:\n        source: future_desk\n  b:\n    binaural:\n      head_tracking:\n        source: sony\n",
+        );
+        let mut effective = config(
+            "active_profile: a\nrender:\n  binaural:\n    head_tracking:\n      source: nx\nprofiles:\n  a: {}\n  b: {}\n",
+        );
+        effective.keep_unchosen_source(&permanent);
+        effective.keep_inactive_profiles(&permanent);
+        let text = effective.to_yaml().unwrap();
+        let saved: Config = serde_yaml_ng::from_str(&text).unwrap();
+        assert_eq!(source(&saved).as_deref(), Some("future_desk"), "{text}");
+        let b = saved.profiles["b"].binaural.as_ref();
+        let b = b
+            .and_then(|b| b.head_tracking.as_ref())
+            .and_then(|ht| ht.source.as_deref());
+        assert_eq!(b, Some("sony"), "{text}");
+
+        // A gone from the file: no other profile's source is taken for it.
+        let permanent = config(
+            "active_profile: b\nrender:\n  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  b:\n    binaural:\n      head_tracking:\n        source: sony\n",
+        );
+        let mut effective = config(
+            "active_profile: a\nrender:\n  binaural:\n    head_tracking:\n      source: nx\n",
+        );
+        effective.keep_unchosen_source(&permanent);
+        assert_eq!(source(&effective).as_deref(), Some("nx"));
     }
 
     #[test]

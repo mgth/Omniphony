@@ -116,14 +116,18 @@ fn a_listener_whose_stream_port_is_taken_reports_datagrams_only() {
             "the stream port {port} is held by another socket"
         );
         drop(holder);
-        let free = free_port();
-        sender.start_listener(free, false).unwrap();
-        if sender.is_listening() {
-            assert!(
-                sender.is_stream_listening(),
-                "a restart on a free port brings the stream transport back"
-            );
-        }
+        // A restart on a port free on both transports brings the stream
+        // back. `free_port` only knows the UDP side is free: a candidate
+        // whose TCP twin is held elsewhere (by any test) is another try,
+        // not a failure, but one of them must recover.
+        let recovered = std::iter::repeat_with(free_port).take(8).any(|free| {
+            sender.start_listener(free, false).unwrap();
+            sender.is_listening() && sender.is_stream_listening()
+        });
+        assert!(
+            recovered,
+            "a restart on a free port brings the stream transport back"
+        );
         drop(sender);
         return;
     }

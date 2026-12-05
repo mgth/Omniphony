@@ -710,13 +710,10 @@ impl HeadTracking {
         let known = self.frames.get(&sensor);
         let mut frame = known.unwrap_or_default();
         change(&mut frame);
-        // Kept like any other, so that a neutral capture is written over
-        // what a file holds for the sensor. Only when no room is left does
-        // a neutral frame for a sensor never captured go unkept: it is what
-        // that sensor reads already.
-        if !self.frames.set(sensor.clone(), frame)
-            && !(known.is_none() && frame == SensorFrame::default())
-        {
+        // Kept like any other, neutral included, so that it is written over
+        // what a file holds for the sensor. No room for a new sensor: the
+        // capture is refused, whatever its frame, before anything changes.
+        if !self.frames.set(sensor.clone(), frame) {
             return Err(FRAMES_FULL);
         }
         self.captured = Some(sensor);
@@ -1421,8 +1418,21 @@ mod tests {
             ht.ingest(turned, HeadPose::identity(), std::time::Instant::now());
             let recentred = ht.recenter();
             assert_eq!(recentred.is_ok(), n < KnownFrames::MAX, "{n}");
-            // A reset of a sensor never captured needs no room.
-            assert!(ht.calibrate(CalibrationStep::Reset).is_ok(), "{n}");
+            // Nor does any other capture of the 17th: a neutral one, a
+            // reset, or a calibration step, which does not advance.
+            let ok = n < KnownFrames::MAX;
+            assert_eq!(ht.calibrate(CalibrationStep::Reset).is_ok(), ok, "{n}");
+            if !ok {
+                ht.ingest(
+                    HeadPose::identity(),
+                    HeadPose::identity(),
+                    std::time::Instant::now(),
+                );
+                assert!(ht.recenter().is_err());
+                assert!(ht.calibrate(CalibrationStep::Front).is_err());
+                assert!(ht.calibrate(CalibrationStep::Left).is_err());
+                assert_eq!(ht.captured.as_ref().and_then(|s| s.address()), Some("/s15"));
+            }
         }
         assert_eq!(ht.frame(), SensorFrame::default());
         ht.address = Some("/s0".into());

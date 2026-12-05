@@ -392,8 +392,8 @@ nor counts as the pose a recenter needs.
 
 | Address | Args | Meaning |
 |---|---|---|
-| `/control/head/orientation` | f×3 (euler °) | Set head pose directly (yaw, pitch, roll). Transient, like the tracker feed. |
-| `/control/head/quat` | f×4 | Set head pose directly (quaternion). Transient. |
+| `/control/head/orientation` | f×3 (euler °) | Set head pose directly (yaw, pitch, roll). Transient, like the tracker feed. A missing angle is 0; one given that is not a finite number refuses the message, which leaves the pose as it was. |
+| `/control/head/quat` | f×4 | Set head pose directly (quaternion `w, x, y, z`; missing components are those of identity). Transient. Refused, the pose left as it was, when a component given is not a finite number or the quaternion cannot be normalized (all zero, or so large its norm overflows). |
 | `/control/head/recenter` | — | Capture the current orientation as "front" (persisted to `config.yaml` right away). Refused until the tracking source in use has sent a pose; with no tracking in use, only the manual pose goes back to front. |
 | `/control/head/calibrate` | s | Three-pose sensor-axis calibration, one step per message: `front` (also recenters), `left`, `up`, or `reset`. The result is persisted right away. Refused with no tracking in use (no sensor to calibrate). |
 | `/control/head/tracking/address` | s | Feed address the engine listens on with the `osc` source (`""` disables tracking there; the `nx` and `sony` sources take no pose from it, but until their helper has sent one it still decides which room-response orientations stay resident with `/control/binaural/brir/head_tracking` `auto`). Registry option `head_tracking_osc_address` (group `head_tracking`). |
