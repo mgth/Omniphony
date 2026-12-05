@@ -1537,6 +1537,94 @@ mod connection_tests {
         worker.shutdown();
     }
 
+    /// With as much waiting for a frame as may wait, the listener reads no
+    /// more and still sends what it is asked to; what it did not read is read
+    /// once the frame is over, nothing of it lost.
+    #[test]
+    fn a_full_wait_for_a_frame_stops_the_reads_and_not_the_controls() {
+        let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        renderer
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let live = Arc::new(Mutex::new(Live::new(
+            crate::model::app_state::AppState::new(Vec::new()),
+        )));
+        let stats = OscStats::new();
+        let (port, tx, mut worker) = spawn_listener(
+            live.clone(),
+            Arc::new(|| {}),
+            stats.clone(),
+            ListenerConfig {
+                listen_port: 0,
+                register: Some(renderer.local_addr().unwrap()),
+                metering: false,
+                playout_sync: false,
+            },
+        )
+        .unwrap();
+        let target = || live.lock().unwrap().app.latency.latency_target_ms;
+        let until = |what: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !what() && started.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            what()
+        };
+        stats.apply_gate.hold_frame();
+        let surplus = 16;
+        let sent = WAITING_MAX + surplus;
+        for value in 1..=sent {
+            let packet = encoder::encode(&OscPacket::Message(OscMessage {
+                addr: "/omniphony/state/latency_target".into(),
+                args: vec![OscType::Float(value as f32)],
+            }))
+            .unwrap();
+            renderer.send_to(&packet, ("127.0.0.1", port)).unwrap();
+            // No faster than it is read (a packet per wait on the gate),
+            // or the socket drops what it cannot hold.
+            if value <= WAITING_MAX {
+                assert!(until(
+                    &|| stats.packets.load(Ordering::Relaxed) >= value as u64
+                ));
+            }
+        }
+        assert!(until(
+            &|| stats.packets.load(Ordering::Relaxed) >= WAITING_MAX as u64
+        ));
+        tx.send(Control::Send {
+            address: "/test/stop".into(),
+            args: vec![],
+        })
+        .unwrap();
+        let mut observed = false;
+        let mut buffer = [0; 2048];
+        for _ in 0..8 {
+            let Ok((size, _)) = renderer.recv_from(&mut buffer) else {
+                break;
+            };
+            if let Ok((_, OscPacket::Message(message))) = decoder::decode_udp(&buffer[..size])
+                && message.addr == "/test/stop"
+            {
+                observed = true;
+                break;
+            }
+        }
+        assert!(observed, "the control waited for the frame");
+        assert_eq!(
+            stats.packets.load(Ordering::Relaxed),
+            WAITING_MAX as u64,
+            "read past what may wait"
+        );
+        assert_eq!(target(), None, "applied into the frame's picture");
+        stats.apply_gate.release_frame();
+        assert!(
+            until(&|| target() == Some(sent as i64)),
+            "what was not read was lost: {:?}",
+            target()
+        );
+        worker.shutdown();
+    }
+
     /// A command queued behind a reconnection was issued on the picture of
     /// the renderer of before (the model is reset when the reconnection is
     /// taken off the queue): the renderer of after does not get it. One
@@ -1718,7 +1806,7 @@ mod connection_tests {
                 ],
             )
         };
-        let mut handle = |m: &OscMessage, live: &mut Live| {
+        let handle = |m: &OscMessage, live: &mut Live| {
             handle_message(m, live, &stats, &mut PacketOutcome::default())
         };
         // Part 0 of 2, carrying the log level, never arrives.
