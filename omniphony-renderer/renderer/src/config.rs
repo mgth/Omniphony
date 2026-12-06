@@ -1559,6 +1559,64 @@ impl Config {
         }
     }
 
+    /// [`Config::profile_render`] to write into, for a host running profile
+    /// `name` on this file: a live write lands in the profile the host runs,
+    /// which the file may not have active (docs/persistence-policy.md).
+    /// `None` when the file has no profile `name`; the active one always
+    /// has a section, made if the file has none yet.
+    pub fn profile_render_mut(&mut self, name: &str) -> Option<&mut RenderConfig> {
+        if self.active_profile_name() == name {
+            Some(self.render.get_or_insert_with(Default::default))
+        } else {
+            self.profiles.get_mut(name)
+        }
+    }
+
+    /// [`Config::profile_render_mut`] for a write of the whole live state
+    /// (the Save): a profile the file does not have is made, from what a
+    /// new file starts from ([`Config::for_new_file`]) and nothing of the
+    /// file's active profile, which is another setup.
+    pub fn profile_render_or_new(&mut self, name: &str) -> &mut RenderConfig {
+        if self.active_profile_name() == name {
+            return self.render.get_or_insert_with(Default::default);
+        }
+        self.profiles
+            .entry(name.to_string())
+            .or_insert_with(|| Self::for_new_file().render.unwrap_or_default())
+    }
+
+    /// Turn this file, in memory, into what a host running profile `name`
+    /// hands over (the live-handoff sidecar): `render` is `name`'s section
+    /// ([`Config::profile_render_or_new`]) and `active_profile` names it,
+    /// while the profile the file has active stays as its `profiles` entry
+    /// (on the defaults when the file names it without a `render`). Nothing
+    /// changes when the file already has `name` active.
+    pub fn seat_profile(&mut self, name: &str) {
+        if self.active_profile_name() == name {
+            return;
+        }
+        self.render.get_or_insert_with(Default::default);
+        self.sync_active_profile();
+        let render = self.profile_render_or_new(name).clone();
+        self.render = Some(render);
+        self.active_profile = Some(name.to_string());
+    }
+
+    /// [`Config::profiles_info`] for a host running profile `running`, which
+    /// the file may not have active, or not have at all: the view names it
+    /// active, and lists it.
+    pub fn profiles_info_running(&self, running: &str) -> crate::live_params::ProfilesInfo {
+        let mut names = self.profile_names();
+        if !names.iter().any(|n| n == running) {
+            names.push(running.to_string());
+            names.sort();
+        }
+        crate::live_params::ProfilesInfo {
+            active: running.to_string(),
+            names,
+        }
+    }
+
     /// Before the command line saves an effective config (`--save-config`)
     /// over `permanent`, the file as it is now: give it the file's tracking
     /// source unless a source was chosen. The effective config may come with
@@ -3908,5 +3966,73 @@ mod save_tests {
             ["config.yaml", "config.yaml.bak", "real.yaml"],
             "the .bak sits next to the link"
         );
+    }
+
+    /// The sections a host running a profile reads and writes: `render` for
+    /// the file's active one, its `profiles` entry for another, and only
+    /// the Save and the handoff make one the file does not have.
+    #[test]
+    fn a_running_profile_has_its_own_section_of_the_file() {
+        let file = || -> Config {
+            serde_yaml_ng::from_str(
+                "active_profile: b\nrender:\n  output_file: of_b\nprofiles:\n  a:\n    output_file: of_a\n",
+            )
+            .unwrap()
+        };
+        let output = |render: Option<&RenderConfig>| render.and_then(|r| r.output_file.clone());
+
+        let mut config = file();
+        assert_eq!(
+            output(config.profile_render_mut("b").as_deref()).as_deref(),
+            Some("of_b")
+        );
+        assert_eq!(
+            output(config.profile_render_mut("a").as_deref()).as_deref(),
+            Some("of_a")
+        );
+        assert!(config.profile_render_mut("c").is_none());
+        assert!(!config.profiles.contains_key("c"), "nothing made");
+        // The active profile of a file without a `render` runs on defaults.
+        let mut bare = Config::default();
+        assert!(bare.profile_render_mut(DEFAULT_PROFILE).is_some());
+        assert!(bare.profile_render_mut("a").is_none());
+
+        // A profile the file does not have starts as a new file does, with
+        // nothing of the active one.
+        let made = config.profile_render_or_new("c");
+        assert_eq!(made.osc, Some(true));
+        assert_eq!(made.output_file, None);
+        assert_eq!(config.active_profile_name(), "b");
+        assert_eq!(output(config.render.as_ref()).as_deref(), Some("of_b"));
+
+        // Seated: the running profile is `render`, the file's active one
+        // is kept under its name, also when it had no mirror yet.
+        for (running, expected) in [("a", Some("of_a")), ("c", None), ("b", Some("of_b"))] {
+            let mut config = file();
+            config.seat_profile(running);
+            assert_eq!(config.active_profile_name(), running);
+            assert_eq!(output(config.render.as_ref()).as_deref(), expected);
+            assert_eq!(
+                output(config.profile_render("b")).as_deref(),
+                Some("of_b"),
+                "running {running}"
+            );
+            assert_eq!(
+                output(config.profile_render("a")).as_deref(),
+                Some("of_a"),
+                "running {running}"
+            );
+        }
+        // A file that names no profile and has no `render` runs the
+        // default one on the defaults: kept as such.
+        let mut bare = Config::default();
+        bare.seat_profile("a");
+        assert_eq!(bare.active_profile_name(), "a");
+        assert!(bare.profiles.contains_key(DEFAULT_PROFILE));
+
+        let info = file().profiles_info_running("c");
+        assert_eq!(info.active, "c");
+        assert_eq!(info.names, ["a", "b", "c"]);
+        assert_eq!(file().profiles_info_running("a").names, ["a", "b"]);
     }
 }
