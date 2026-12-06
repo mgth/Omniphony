@@ -2196,6 +2196,22 @@ pub fn clear_live_overlay_cache(config_path: &Path) {
     LIVE_OVERLAY.lock().unwrap().remove(config_path);
 }
 
+/// `config` as the YAML a save writes, to tell whether an edit changed
+/// anything a save would write. `None` if it does not serialize.
+pub fn yaml_of(config: &Config) -> Option<serde_yaml_ng::Value> {
+    serde_yaml_ng::to_value(config).ok()
+}
+
+/// Whether two [`yaml_of`] snapshots are the same: one that did not
+/// serialize is a change, so the save that would have failed the same way
+/// still runs and reports it.
+pub fn yaml_unchanged(
+    before: &Option<serde_yaml_ng::Value>,
+    after: &Option<serde_yaml_ng::Value>,
+) -> bool {
+    before.is_some() && before == after
+}
+
 /// Apply a targeted config write to the live overlay for `config_path` — the
 /// consumed one this process caches and a sidecar still waiting on disk — so
 /// the pending unsaved state carries the written value instead of the stale
@@ -2210,7 +2226,12 @@ pub fn amend_live_overlay(config_path: &Path, amend: impl Fn(&mut Config)) {
     }
     match Config::load(&sidecar) {
         Ok(mut cfg) => {
+            let before = yaml_of(&cfg);
             amend(&mut cfg);
+            // Unchanged: not rewritten, which would restart its lifetime.
+            if yaml_unchanged(&before, &yaml_of(&cfg)) {
+                return;
+            }
             if let Err(e) = cfg.save_without_backup(&sidecar) {
                 log::warn!("failed to amend {}: {e}", sidecar.display());
             }

@@ -2923,17 +2923,23 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
             let tracking = &mut live.binaural.tracking;
             let address_now: Option<std::sync::Arc<str>> =
                 (!address.is_empty()).then(|| address.into());
-            // Turned off: the OSC frames are the sensor's of before, if this
-            // state holds a frame of it; one only tried keeps the sensor
-            // remembered so far. (Read only while the address is off.)
-            if address_now.is_none()
-                && let Some(before) = tracking.address.take()
+            // Left for another address or none: the sensor of before is the
+            // one the OSC frames belong to, if this state holds a frame of
+            // it other than neutral; one only tried (or captured neutral)
+            // keeps the sensor remembered so far. (Read
+            // only while the address is off.)
+            if let Some(before) = tracking.address.take()
+                && address_now.as_deref() != Some(&*before)
                 && crate::binaural::SensorId::of(
                     crate::binaural::HeadTrackingSource::Osc,
                     Some(&before),
                     0,
                 )
-                .is_some_and(|sensor| tracking.frames.get(&sensor).is_some())
+                .and_then(|sensor| tracking.frames.get(&sensor))
+                .is_some_and(|frame| {
+                    frame.reference != crate::binaural::HeadPose::identity()
+                        || frame.axes != crate::binaural::HeadPose::identity()
+                })
             {
                 tracking.osc_sensor = Some(before);
             }

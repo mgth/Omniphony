@@ -34,7 +34,11 @@ stand:
 - **Head-tracker recenter and calibration** are written to `config.yaml` at
   once, as view state. They measure where the sensor sits on the listener's
   head, not a choice about the mix: a Save prompt after every recenter would be
-  noise, and losing a calibration to a crash would be a chore.
+  noise, and losing a calibration to a crash would be a chore. A capture the
+  file cannot take at once (it names another sensor for that source, or none;
+  the write fails) is render state again: unless it leaves nothing to save (a
+  neutral capture where a file that loads holds none), it marks the config dirty and
+  waits for the Save, which writes it with what names its sensor.
 - **Monitoring cadences** (`metering/rate_hz`, `diag/rate_hz`) live in
   `config.yaml` because the CLI and the embedded engine both start from them,
   but they only shape what clients display, so they are view state.
