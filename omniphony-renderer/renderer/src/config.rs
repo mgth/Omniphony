@@ -1288,7 +1288,7 @@ impl Config {
         if old == new {
             // Nothing to rename, but only for a profile that exists.
             if old != self.active_profile_name() && !self.profiles.contains_key(old) {
-                anyhow::bail!("unknown profile '{old}'");
+                anyhow::bail!("unknown profile '{}'", crate::diag::name(old));
             }
             return Ok(());
         }

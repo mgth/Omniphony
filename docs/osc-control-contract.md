@@ -86,7 +86,7 @@ than discarded.
 UDP loses datagrams and the engine answers nothing by default, so the session
 carries what a client needs to notice either. The contract crate's
 `CONTRACT_REVISION` (`osc-contract`) is the revision this section describes:
-**12**. Each entry names the revision that introduced it.
+**13**. Each entry names the revision that introduced it.
 
 - **Stream transport** (revision 2) — the engine also listens on TCP, on
   loopback, on the OSC/UDP control port's number. A connection carries the
@@ -136,11 +136,12 @@ carries what a client needs to notice either. The contract crate's
   count wraps; compare it for equality only.
 - **Control errors** — a control the engine does not apply is answered, to
   its sender only, with `/omniphony/state/control_error [address, code,
-  message]`. `address` is at most 64 bytes and `message` at most 256, UTF-8
-  bytes with the marker included: one longer comes back cut on a character
-  boundary and ending in `…` (3 bytes). Every address this contract defines, in
-  its canonical form (an object index without leading zeros or sign),
-  prefixed families included, is at most 64 bytes and comes back whole.
+  message]`. From revision 13, `address` is at most 64 bytes and `message`
+  at most 256, UTF-8 bytes with the marker included: one longer comes back
+  cut on a character boundary and ending in `…` (3 bytes). Every address this
+  contract defines, in its canonical form (an object index without leading
+  zeros or sign), prefixed families included, is at most 64 bytes and comes
+  back whole.
   `code` is one of `unknown_address` (no handler knows it),
   `invalid_arguments` (its handler refused the arguments; a grouped
   `/control/options` write reports the pairs it dropped and applies the

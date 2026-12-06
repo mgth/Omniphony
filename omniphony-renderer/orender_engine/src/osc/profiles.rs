@@ -190,7 +190,7 @@ pub(crate) fn handle_profile_message(
         && rename_to.as_deref().map(str::trim) == Some(name.as_str())
     {
         if let Err(e) = config.rename_profile(&name, &name) {
-            log::warn!("OSC {addr} '{name}': {e}");
+            log::warn!("{}", said(format_args!("OSC {addr} '{shown}': {e}")));
         }
         broadcast_profiles_state(control, socket, clients);
         return true;
