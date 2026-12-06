@@ -29,6 +29,13 @@
 //! held, never in a group, and sent even in another connection than the
 //! one it was issued in.
 //!
+//! Also outside: what ends an operation on the renderer being left, queued
+//! just before the reconnection to another ([`ControlTx::parting`],
+//! [`Issued::Parting`]): a test's stop, a transfer given up. Nothing can be
+//! told to that renderer afterwards, so these leave plain to it, in their
+//! turn, held for nothing. Unlike a quit they are for that renderer only:
+//! behind a reconnection they are dropped, as any command.
+//!
 //! An engine older than revision 12 feeds every bundle to head tracking and
 //! applies none of its controls: it is sent plain messages, as before, and
 //! the window stays open there.
@@ -97,6 +104,11 @@ pub enum Issued {
     /// and profile state are not both in): nothing of it is shown. Held
     /// until it has said, then sent as that says, to that session only.
     Unknown { session: u32 },
+    /// The end of an operation on the renderer being left, queued just
+    /// before the reconnection to another ([`ControlTx::parting`]): sent
+    /// plain to the renderer still connected to, whatever it has said, and
+    /// never held. It only stops something, on any engine.
+    Parting,
 }
 
 impl Default for Issued {
@@ -143,6 +155,8 @@ pub struct Queued {
 struct Group {
     thread: ThreadId,
     depth: usize,
+    /// [`Issued::Parting`]: nothing is collected, each command is queued
+    /// as it comes.
     issued: Issued,
     messages: Vec<OscMessage>,
 }
@@ -191,6 +205,10 @@ impl ControlTx {
             drop(groups);
             return self.queue(self.issue.get(), control);
         };
+        if group.issued == Issued::Parting {
+            drop(groups);
+            return self.queue(Issued::Parting, control);
+        }
         match control {
             // (A quit is not of the group: it leaves alone, after what
             // the group holds so far, as anything that is not a message.)
@@ -213,7 +231,9 @@ impl ControlTx {
     }
 
     /// What a command issued now is issued under: for a transfer that
-    /// outlives the moment it was asked for ([`Self::send_as`]).
+    /// outlives the moment it was asked for ([`Self::send_as`]). Not to be
+    /// kept from inside [`Self::parting`], where it is `Parting`: nothing
+    /// that goes on is begun there.
     pub fn issued(&self) -> Issued {
         let me = std::thread::current().id();
         let groups = self.groups.lock().unwrap();
@@ -267,6 +287,39 @@ impl ControlTx {
                     thread: me,
                     depth: 1,
                     issued: self.issue.get(),
+                    messages: Vec::new(),
+                }),
+            }
+        }
+        let _close = Close(self);
+        work()
+    }
+
+    /// Run `work`; what it queues from this thread ends an operation on
+    /// the renderer being left ([`Issued::Parting`]): each command is
+    /// queued as it comes, alone, and leaves plain to the renderer still
+    /// connected to. For the caller that queues the reconnection right
+    /// after, and for commands that only stop something. What the listener
+    /// still holds when one comes is given up: it was for that renderer,
+    /// and is not to follow the stop. A group opened
+    /// inside it is of it; inside a group it changes nothing (the group
+    /// was issued for what it validated).
+    pub fn parting<R>(&self, work: impl FnOnce() -> R) -> R {
+        struct Close<'a>(&'a ControlTx);
+        impl Drop for Close<'_> {
+            fn drop(&mut self) {
+                self.0.close_group();
+            }
+        }
+        let me = std::thread::current().id();
+        {
+            let mut groups = self.groups.lock().unwrap();
+            match groups.iter_mut().find(|group| group.thread == me) {
+                Some(group) => group.depth += 1,
+                None => groups.push(Group {
+                    thread: me,
+                    depth: 1,
+                    issued: Issued::Parting,
                     messages: Vec::new(),
                 }),
             }
@@ -377,7 +430,8 @@ pub(crate) fn guardable(address: &str) -> bool {
         && address != crate::osc_contract::CONTROL_MEASUREMENT
 }
 
-/// The one command no stamp decides: `quit`. A renderer told to quit is the
+/// The one address no stamp decides: `quit`. (What [`ControlTx::parting`]
+/// queues is outside the stamps too, by how it is queued, not by address.) A renderer told to quit is the
 /// one connected to, whichever it is; the exit paths wait a short grace
 /// period for it and then kill. The listener sends it at once and plain,
 /// whatever it was issued under and whatever what answers has said
@@ -433,8 +487,9 @@ pub(crate) enum Route {
 /// Nothing leaves before it has: a registration that ended, or a
 /// connection being made, may be answered by any engine, and one older
 /// than revision 12 would feed a bundle to head tracking. (But a quit,
-/// which is not routed at all: [`unstamped`].)
+/// which is not routed at all: [`unstamped`]; and a parting command.)
 ///
+/// - Parting: plain, always, to the renderer connected to.
 /// - Guarded: as a bundle for its owner, to whatever engine checks guards;
 ///   it checks. Not sent to an engine older than revision 12: never plain.
 /// - Plain (issued for an older engine): plain, while that same session's
@@ -445,10 +500,11 @@ pub(crate) enum Route {
 ///   plain to an older engine. Never plain to an engine that has not said
 ///   it is older. Not sent to another session.
 pub(crate) fn route(issued: Issued, now: Issued, session: u32, said: bool) -> Route {
-    if !said {
+    if !said && issued != Issued::Parting {
         return Route::Held;
     }
     match (issued, now) {
+        (Issued::Parting, _) => Route::Plain,
         (Issued::Guarded(_), Issued::Plain { .. }) => Route::Dropped,
         (Issued::Guarded(owner), _) => Route::Guarded(owner),
         (
@@ -466,7 +522,8 @@ pub(crate) fn route(issued: Issued, now: Issued, session: u32, said: bool) -> Ro
         ) if for_session != session => Route::Dropped,
         (Issued::Unknown { .. }, Issued::Guarded(owner)) => Route::Guarded(owner),
         (Issued::Unknown { .. }, Issued::Plain { .. }) => Route::Plain,
-        (Issued::Unknown { .. }, Issued::Unknown { .. }) => Route::Held,
+        // (What is shown is never `Parting`: it is not the model's.)
+        (Issued::Unknown { .. }, Issued::Unknown { .. } | Issued::Parting) => Route::Held,
     }
 }
 
@@ -1084,6 +1141,58 @@ pub(crate) mod tests {
                 Some(c::CONTROL_ROOM_RATIO_REAR.to_owned()),
             ]
         );
+    }
+
+    /// What ends an operation on the renderer being left is queued as it
+    /// comes, each alone, as parting: also from a group opened inside, and
+    /// not from another thread. Afterwards commands are stamped as ever.
+    /// It leaves plain whatever is shown and whatever was said.
+    #[test]
+    fn a_parting_command_is_queued_alone_and_leaves_plain() {
+        let (tx, rx, issue) = channel();
+        issue.set(Issued::Guarded(A), 0);
+        tx.parting(|| {
+            tx.send(control(1.0)).unwrap();
+            let first = rx.try_recv_queued().expect("queued as it comes");
+            assert_eq!(first.issued, Issued::Parting);
+            assert_eq!(tx.issued(), Issued::Parting);
+            std::thread::scope(|scope| {
+                scope.spawn(|| tx.send(control(9.0)).unwrap());
+            });
+            tx.grouped(|| {
+                tx.send(control(2.0)).unwrap();
+                tx.send(control(3.0)).unwrap();
+            });
+        });
+        tx.send(control(4.0)).unwrap();
+        let stamps: Vec<Issued> = std::iter::from_fn(|| rx.try_recv_queued().ok())
+            .map(|queued| {
+                assert!(matches!(queued.control, Control::Send { .. }));
+                queued.issued
+            })
+            .collect();
+        assert_eq!(
+            stamps,
+            [
+                Issued::Guarded(A),
+                Issued::Parting,
+                Issued::Parting,
+                Issued::Guarded(A)
+            ]
+        );
+        // Inside a group it changes nothing: the group is for its owner.
+        tx.grouped(|| tx.parting(|| tx.send(control(5.0)).unwrap()));
+        assert_eq!(rx.try_recv_queued().unwrap().issued, Issued::Guarded(A));
+
+        for now in [
+            Issued::Guarded(A),
+            Issued::Plain { session: 1 },
+            Issued::Unknown { session: 1 },
+        ] {
+            for said in [true, false] {
+                assert_eq!(route(Issued::Parting, now, 1, said), Route::Plain);
+            }
+        }
     }
 
     /// A commit that panics queues nothing of its group, and leaves no

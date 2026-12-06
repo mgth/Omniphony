@@ -951,6 +951,11 @@ pub struct AppState {
     /// full layout on apply and again post-recompute).
     #[serde(skip)]
     pub last_layout_state_hash: Option<u64>,
+    /// The renderer's last layout had no speaker. The layout shown is kept
+    /// (there is nothing to draw of an empty one), but none of its speakers
+    /// is the renderer's any more.
+    #[serde(skip)]
+    pub live_layout_empty: bool,
     /// Hash of the last `state:snapshot_ready` payload actually emitted to the
     /// webview. The domain appliers merge partial payloads and cannot cheaply
     /// tell "already at these values" from "changed" (the renderer even
@@ -1465,6 +1470,7 @@ impl Default for AppState {
             selected_layout_key: None,
             osc_snapshot_ready: false,
             last_layout_state_hash: None,
+            live_layout_empty: false,
             last_snapshot_emit_hash: None,
             last_overlay_emit_hash: None,
         }

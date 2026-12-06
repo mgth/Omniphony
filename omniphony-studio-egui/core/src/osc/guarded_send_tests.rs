@@ -568,6 +568,175 @@ fn a_quit_leaves_during_a_frame_and_out_of_its_group() {
     studio.worker.shutdown();
 }
 
+/// What `finish_session_operations` queues before a reconnection: the
+/// speaker test's stop, the object test off, the upload given up.
+fn partings() -> [(&'static str, Vec<OscType>); 3] {
+    [
+        (
+            c::CONTROL_SPEAKER_TEST,
+            vec![
+                OscType::Int(-1),
+                OscType::Float(0.0),
+                OscType::String("test_only".into()),
+            ],
+        ),
+        (
+            c::CONTROL_OBJECT_TEST,
+            vec![OscType::Int(0), OscType::Float(0.5)],
+        ),
+        (c::CONTROL_BINAURAL_HRTF_UPLOAD_END, vec![OscType::Int(-1)]),
+    ]
+}
+
+/// What ends an operation on the renderer being left reaches it, plain,
+/// ahead of the reconnection: each of the three commands, whether that
+/// renderer checks guards, is older, or has said nothing of itself (where
+/// any other command is held, and then never sent to it). The renderer
+/// connected to next gets none of them.
+#[test]
+fn what_ends_an_operation_reaches_the_renderer_being_left() {
+    for (address, args) in partings() {
+        for said in [Some(12), Some(11), None] {
+            let old = Renderer::new();
+            let new = Renderer::new();
+            let mut studio = studio(&old);
+            match said {
+                Some(12) => {
+                    old.describe(studio.port, 12, Some(A));
+                    studio.issued_becomes(Issued::Guarded(A));
+                }
+                Some(revision) => {
+                    old.describe(studio.port, revision, None);
+                    studio.issued_becomes(Issued::Plain { session: 0 });
+                }
+                None => {}
+            }
+            {
+                let _frame = studio.stats.apply_gate.lock();
+                studio.tx.send(edit(1.0)).unwrap();
+                studio.tx.parting(|| {
+                    studio
+                        .tx
+                        .send(Control::Send {
+                            address: address.into(),
+                            args: args.clone(),
+                        })
+                        .unwrap();
+                });
+                studio
+                    .tx
+                    .send(Control::Reconnect {
+                        request: 1,
+                        target: new.addr(),
+                    })
+                    .unwrap();
+            }
+            let mut got = Vec::new();
+            while got.len() < if said.is_some() { 2 } else { 1 } {
+                got.push(old.next().expect("what was for the renderer being left"));
+            }
+            let parting = got.pop().unwrap();
+            assert_eq!(
+                parting,
+                OscPacket::Message(OscMessage {
+                    addr: address.into(),
+                    args: args.clone(),
+                }),
+                "plain, {address}, said {said:?}"
+            );
+            assert!(new.heard_nothing(&studio), "{address}, said {said:?}");
+            assert!(old.stays_silent(), "once, {address}, said {said:?}");
+            studio.worker.shutdown();
+        }
+    }
+}
+
+/// What the listener still holds for the renderer being left does not
+/// follow the stop that ends it: a start held since that renderer stopped
+/// answering would otherwise be sent, guarded for the same owner, after
+/// its stop, to the same renderer come back, with nothing left to stop
+/// it. A parting command gives up what is held.
+#[test]
+fn what_is_held_does_not_follow_a_parting_command() {
+    let old = Renderer::new();
+    let new = Renderer::new();
+    let mut studio = studio(&old);
+    // Issued for A, and held: what answers has said nothing (as after a
+    // registration that ended).
+    studio.tx.send_as(Issued::Guarded(A), edit(1.0)).unwrap();
+    assert!(old.heard_nothing(&studio), "held");
+    let (address, args) = partings()[0].clone();
+    {
+        let _frame = studio.stats.apply_gate.lock();
+        studio.tx.parting(|| {
+            studio
+                .tx
+                .send(Control::Send {
+                    address: address.into(),
+                    args: args.clone(),
+                })
+                .unwrap();
+        });
+        studio
+            .tx
+            .send(Control::Reconnect {
+                request: 1,
+                target: new.addr(),
+            })
+            .unwrap();
+    }
+    match old.next() {
+        Some(OscPacket::Message(m)) => assert_eq!(m.addr, address),
+        other => panic!("the stop, plain: {other:?}"),
+    }
+    // The same instance and profile state, come back.
+    new.describe(studio.port, 12, Some(A));
+    studio.issued_becomes(Issued::Guarded(A));
+    assert!(new.heard_nothing(&studio), "what was held was given up");
+    assert!(old.stays_silent());
+    studio.worker.shutdown();
+}
+
+/// A parting command is for the renderer it was queued for only: behind a
+/// reconnection it is given up with the rest, and the new renderer does
+/// not get it (a quit would).
+#[test]
+fn a_parting_command_behind_a_reconnection_is_not_sent() {
+    for (address, args) in partings() {
+        let old = Renderer::new();
+        let new = Renderer::new();
+        let mut studio = studio(&old);
+        old.describe(studio.port, 12, Some(A));
+        studio.issued_becomes(Issued::Guarded(A));
+        {
+            let _frame = studio.stats.apply_gate.lock();
+            studio
+                .tx
+                .send(Control::Reconnect {
+                    request: 1,
+                    target: new.addr(),
+                })
+                .unwrap();
+            studio.tx.parting(|| {
+                studio
+                    .tx
+                    .send(Control::Send {
+                        address: address.into(),
+                        args: args.clone(),
+                    })
+                    .unwrap();
+            });
+        }
+        studio.issued_becomes(Issued::Unknown { session: 1 });
+        assert!(new.heard_nothing(&studio), "{address}");
+        new.describe(studio.port, 11, None);
+        studio.issued_becomes(Issued::Plain { session: 1 });
+        assert!(new.heard_nothing(&studio), "{address}, once it has said");
+        assert!(old.stays_silent());
+        studio.worker.shutdown();
+    }
+}
+
 /// The commands of one commit are one bundle, in order.
 #[test]
 fn a_group_leaves_as_one_bundle() {

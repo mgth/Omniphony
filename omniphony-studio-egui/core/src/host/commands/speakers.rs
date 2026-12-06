@@ -205,7 +205,10 @@ pub fn control_speaker_delay(state: &SharedState, id: i32, delay_ms: f32) {
 /// meanwhile puts another at the same place, or makes the list read-only.
 fn shown_speaker_is(state: &SharedState, index: usize, name: &str) -> bool {
     let live = state.inner.lock().unwrap();
+    // Nor one the renderer since said it does not have (the layout shown
+    // is the one of before it said it had no speaker).
     !live.app.speakers_read_only()
+        && !live.shown_layout_gone()
         && live
             .selected_speakers()
             .get(index)
@@ -331,6 +334,15 @@ pub fn rename_speaker_shown(state: &SharedState, index: usize, was: &str, name: 
 /// another one even when it shows a name of the sequence.
 pub fn name_field(state: &SharedState, index: usize, shown: &str) -> (String, bool) {
     let mut live = state.inner.lock().unwrap();
+    if live.shown_layout_gone() {
+        // What is shown is the layout of before the renderer said it had
+        // no speaker: nothing is followed, typed or chosen for a speaker
+        // that is not there, and the one that comes is another one.
+        live.speaker_rename = None;
+        live.speaker_rename_ended = false;
+        live.speaker_row_epoch += 1;
+        return (shown.to_owned(), true);
+    }
     let ended = std::mem::take(&mut live.speaker_rename_ended);
     let (identity, another) = name_field_identity(&mut live.speaker_rename, index, shown);
     if another {
@@ -358,6 +370,14 @@ pub fn forget_rename(state: &SharedState) {
 }
 
 impl crate::osc::dispatch::Live {
+    /// The layout shown is the renderer's, which it since said has no
+    /// speaker (it is still shown: an empty one has nothing to draw). Not
+    /// a layout of this machine selected instead.
+    pub(crate) fn shown_layout_gone(&self) -> bool {
+        self.app.live_layout_empty
+            && self.app.selected_layout_key.as_deref() == Some("omniphony-live")
+    }
+
     /// After a message of the renderer was applied: the speaker a rename
     /// follows still shows a name of its sequence, or the rename ended
     /// there, whatever a later message puts at its place.
@@ -366,7 +386,13 @@ impl crate::osc::dispatch::Live {
         let Some((index, opened_on, mut names)) = self.speaker_rename.take() else {
             return;
         };
-        let shown = self.selected_speakers().get(index).map(|s| s.id.as_str());
+        // A layout said empty has no speaker at any place, whatever is
+        // still shown of the one before it.
+        let shown = if self.shown_layout_gone() {
+            None
+        } else {
+            self.selected_speakers().get(index).map(|s| s.id.as_str())
+        };
         match shown.and_then(|shown| names.iter().position(|name| name == shown)) {
             Some(at) => {
                 names.drain(..at);

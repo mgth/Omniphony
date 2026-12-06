@@ -162,6 +162,16 @@ pub struct Live {
     /// Advanced each time the renderer's messages put another speaker at
     /// the place followed: what a choice in progress for it is bound to.
     pub(crate) speaker_row_epoch: u64,
+    /// The object test as last sent while on: what is sent again, off, to
+    /// the renderer it plays on before another one is connected to.
+    pub(crate) object_test_on: Option<Vec<rosc::OscType>>,
+    /// Advanced each time an object test was ended on a view's behalf (a
+    /// connection to another renderer): the view's transport follows it.
+    pub(crate) object_test_ended: u64,
+    /// The HRTF upload begun on the renderer and not ended, and the count
+    /// they are numbered from. One at a time: the renderer holds one.
+    pub(crate) hrtf_upload: Option<u64>,
+    pub(crate) hrtf_upload_serial: u64,
     /// Latest reserved DNS intent and latest reconnect not yet drained by the
     /// transport. Kept separately: a newer DNS failure must not make an older
     /// queued reconnect look complete to a native file picker.
@@ -662,6 +672,10 @@ impl Live {
             speaker_rename: None,
             speaker_rename_ended: false,
             speaker_row_epoch: 0,
+            object_test_on: None,
+            object_test_ended: 0,
+            hrtf_upload: None,
+            hrtf_upload_serial: 0,
             pending_connection_request: None,
             queued_connection_request: None,
             started: Instant::now(),
