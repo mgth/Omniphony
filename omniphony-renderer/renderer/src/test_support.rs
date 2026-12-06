@@ -130,3 +130,67 @@ pub fn fixture_control() -> Arc<RendererControl> {
         .expect("fixture renderer")
         .renderer_control()
 }
+
+/// A scratch directory under the system temp directory, removed with all its
+/// content when the value is dropped: a test that takes its files from one
+/// leaves nothing behind, whether it passes or panics.
+///
+/// The directory is `<name>-<pid>`, emptied if a previous run left it, so
+/// `name` has to be unique among the tests of one binary. It dereferences to
+/// its path: `dir.join("config.yaml")`.
+pub struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    pub fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create scratch directory");
+        Self(path)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TempDir;
+
+    #[test]
+    fn a_temp_dir_is_removed_when_its_test_passes_or_panics() {
+        let dir = TempDir::new("orender-test-support-temp-dir");
+        let path = dir.to_path_buf();
+        std::fs::write(dir.join("file"), b"x").unwrap();
+        drop(dir);
+        assert!(!path.exists());
+
+        let panicked = std::panic::catch_unwind(|| {
+            let dir = TempDir::new("orender-test-support-temp-dir");
+            std::fs::create_dir_all(dir.join("nested")).unwrap();
+            panic!("a failing test");
+        });
+        assert!(panicked.is_err());
+        assert!(!path.exists());
+    }
+}
