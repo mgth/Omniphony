@@ -1284,9 +1284,10 @@ impl eframe::App for StudioSpike {
         if let Some(synthetic) = &mut self.synthetic {
             synthetic.shutdown();
         }
-        self.stop_object_test();
-        // Whatever the transport shows: nothing is left playing.
-        crate::host::commands::gain::end_object_test(&self.host);
+        // Whatever the transport shows: nothing is left playing. (Not by
+        // the view's own stop: these are the last words to the renderer,
+        // and leave as parting commands.)
+        crate::host::commands::app::end_operations_on_exit(&self.host);
         self.services.shutdown();
         self.host.shutdown_jobs();
         self.stop_launched_renderer();

@@ -21,7 +21,9 @@ pub fn select_output_mode(state: &SharedState, mode: OutputMode) {
         let live = state.read();
         hrir_source(live.app.binaural.as_ref()) == Some(BRIR)
     };
-    match mode {
+    // One choice: its messages are one group, refused whole when stale
+    // (`ControlTx::grouped`).
+    state.osc_tx.grouped(|| match mode {
         OutputMode::Speaker => control_output_mode(state, "speaker".into()),
         OutputMode::BinauralDirect => {
             if leaves_room {
@@ -34,7 +36,7 @@ pub fn select_output_mode(state: &SharedState, mode: OutputMode) {
             control_output_mode(state, "binaural".into());
             control_binaural_mode(state, "cascaded".into());
         }
-    }
+    });
 }
 
 pub fn control_output_mode(state: &SharedState, value: String) {
@@ -389,16 +391,14 @@ mod tests {
     use crate::osc::Control;
     use rosc::OscType;
 
-    fn state_with(
-        binaural: serde_json::Value,
-    ) -> (SharedState, std::sync::mpsc::Receiver<Control>) {
+    fn state_with(binaural: serde_json::Value) -> (SharedState, crate::osc::ControlRx) {
         let (state, rx) =
             crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
         state.inner.lock().unwrap().app.binaural = Some(binaural);
         (state, rx)
     }
 
-    fn sent(rx: &std::sync::mpsc::Receiver<Control>) -> Vec<(String, String)> {
+    fn sent(rx: &crate::osc::ControlRx) -> Vec<(String, String)> {
         rx.try_iter()
             .map(|control| match control {
                 Control::Send { address, args } => {

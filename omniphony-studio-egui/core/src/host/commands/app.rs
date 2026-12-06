@@ -62,10 +62,32 @@ pub fn resume_watchdog(state: &SharedState) {
 /// Finish operations on the current destination before enqueuing a target
 /// change. The transport drains this channel in order, so STOP/restoration
 /// are sent to the old renderer even when the next action reconnects elsewhere.
+///
+/// They are queued as parting commands (`ControlTx::parting`): no stamp
+/// holds them back or guards them, since nothing can be told to that
+/// renderer once the reconnection is applied, and each only stops something.
 fn finish_session_operations(state: &SharedState) {
-    crate::host::services::speaker_test::stop(state);
-    super::gain::end_object_test(state);
-    super::sofa::abandon_upload(state);
+    state.osc_tx.parting(|| {
+        crate::host::services::speaker_test::stop(state);
+        super::gain::end_object_test(state);
+        super::sofa::abandon_upload(state);
+    });
+}
+
+/// End what plays on the renderer because the application is going away:
+/// the speaker test and the object test, whatever the view's transport
+/// shows. Nothing can be told to the renderer afterwards, so these are
+/// parting commands too (`ControlTx::parting`): a renderer that has not
+/// said what it is, or whose registration ended, still gets them, plain.
+/// Stops only: nothing here starts or sets anything. Only what this side
+/// still believes playing is ended: a stop already queued with an ordinary
+/// stamp, and held, is not sent anew. (An upload under way is not given
+/// up: the jobs are finished before the host goes.)
+pub fn end_operations_on_exit(state: &SharedState) {
+    state.osc_tx.parting(|| {
+        crate::host::services::speaker_test::stop(state);
+        super::gain::end_object_test(state);
+    });
 }
 
 /// Reserve an intent before scheduling DNS, so a delayed startup request
@@ -333,7 +355,7 @@ mod reconnect_tests {
     #[test]
     fn slow_initial_resolution_cannot_replace_a_newer_manual_target() {
         let mut state = crate::host::commands::tests::state();
-        let (tx, commands) = std::sync::mpsc::channel();
+        let (tx, commands) = crate::osc::control_channel(state.stats.issue.clone());
         state.osc_tx = tx;
         let state = std::sync::Arc::new(state);
         let request = begin_connection(&state);
@@ -359,7 +381,7 @@ mod reconnect_tests {
     fn reconnect_stops_an_active_burst_before_switching_even_to_same_target() {
         for destination in ["127.0.0.1", "127.0.0.2"] {
             let mut state = crate::host::commands::tests::state();
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = crate::osc::control_channel(state.stats.issue.clone());
             state.osc_tx = tx;
             *state.stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
             crate::host::services::speaker_test::start(
@@ -390,9 +412,8 @@ mod reconnect_tests {
     fn reconnect_ends_the_object_test_on_the_renderer_it_plays_on() {
         use crate::host::commands::gain::{control_object_test, object_test_ended};
         for destination in ["127.0.0.1", "127.0.0.2"] {
-            let mut state = crate::host::commands::tests::state();
-            let (tx, rx) = std::sync::mpsc::channel();
-            state.osc_tx = tx;
+            let (state, rx) =
+                crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
             *state.stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
             control_object_test(
                 &state,
@@ -495,9 +516,8 @@ mod reconnect_tests {
     #[test]
     fn reconnect_ends_a_muted_object_test_for_the_view_only() {
         use crate::host::commands::gain::{control_object_test, object_test_ended};
-        let mut state = crate::host::commands::tests::state();
-        let (tx, rx) = std::sync::mpsc::channel();
-        state.osc_tx = tx;
+        let (state, rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
         control_object_test(
             &state,
             0,
@@ -538,9 +558,8 @@ mod reconnect_tests {
     /// before another one is connected to.
     #[test]
     fn reconnect_gives_up_an_upload_begun_on_the_renderer_left() {
-        let mut state = crate::host::commands::tests::state();
-        let (tx, rx) = std::sync::mpsc::channel();
-        state.osc_tx = tx;
+        let (state, rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
         state.inner.lock().unwrap().hrtf_upload = Some(3);
         connect_to(&state, "127.0.0.1", 9000).unwrap();
         let commands: Vec<_> = rx.try_iter().collect();
@@ -556,5 +575,150 @@ mod reconnect_tests {
         ));
         assert_eq!(commands.len(), 2);
         assert!(state.read().hrtf_upload.is_none());
+    }
+
+    /// What ends the operations on the renderer being left is queued ahead
+    /// of the reconnection as parting commands, one each, whatever was
+    /// shown: no stamp holds them back or guards them (`Issued::Parting`).
+    #[test]
+    fn what_ends_the_operations_on_the_renderer_left_is_parting() {
+        use crate::host::commands::gain::control_object_test;
+        use crate::osc::{Control, Issued, Owner};
+        let shown = [
+            Issued::Unknown { session: 0 },
+            Issued::Plain { session: 0 },
+            Issued::Guarded(Owner {
+                instance_epoch: 7,
+                profile_generation: 3,
+            }),
+        ];
+        for shown in shown {
+            let (state, rx) =
+                crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+            state.stats.issue.set(shown, 0);
+            *state.stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
+            crate::host::services::speaker_test::start(
+                &state,
+                2,
+                -10.0,
+                "test_only".into(),
+                "burst",
+            );
+            assert!(control_object_test(
+                &state,
+                0,
+                true,
+                0.5,
+                0.25,
+                -0.5,
+                0.1,
+                0.0,
+                "solo".into(),
+                "pink".into(),
+            ));
+            state.inner.lock().unwrap().hrtf_upload = Some(3);
+            while rx.try_recv_queued().is_ok() {}
+            connect_to(&state, "127.0.0.2", 9000).unwrap();
+            let queued: Vec<_> = std::iter::from_fn(|| rx.try_recv_queued().ok()).collect();
+            let sent: Vec<_> = queued
+                .iter()
+                .map(|queued| match &queued.control {
+                    Control::Send { address, .. } => (queued.issued, address.as_str()),
+                    Control::Reconnect { .. } => (queued.issued, "reconnect"),
+                    other => panic!("one message each: {other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    (Issued::Parting, crate::osc_contract::CONTROL_SPEAKER_TEST),
+                    (Issued::Parting, crate::osc_contract::CONTROL_OBJECT_TEST),
+                    (
+                        Issued::Parting,
+                        crate::osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END
+                    ),
+                    (shown, "reconnect"),
+                ],
+                "shown: {shown:?}"
+            );
+            // What is issued afterwards is stamped as ever.
+            assert_eq!(state.osc_tx.issued(), shown);
+        }
+    }
+
+    /// What ends the tests because the application is going away is
+    /// parting, whatever is shown, and nothing else is queued.
+    #[test]
+    fn what_ends_the_tests_at_exit_is_parting() {
+        use crate::host::commands::gain::control_object_test;
+        use crate::osc::{Control, Issued, Owner};
+        let shown = [
+            Issued::Unknown { session: 0 },
+            Issued::Guarded(Owner {
+                instance_epoch: 7,
+                profile_generation: 3,
+            }),
+        ];
+        for by_services in [false, true] {
+            for shown in shown {
+                let (state, rx) =
+                    crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+                state.stats.issue.set(shown, 0);
+                *state.stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
+                crate::host::services::speaker_test::start(
+                    &state,
+                    2,
+                    -10.0,
+                    "test_only".into(),
+                    "burst",
+                );
+                assert!(control_object_test(
+                    &state,
+                    0,
+                    true,
+                    0.5,
+                    0.25,
+                    -0.5,
+                    0.1,
+                    0.0,
+                    "solo".into(),
+                    "pink".into(),
+                ));
+                while rx.try_recv_queued().is_ok() {}
+                if by_services {
+                    // As `on_exit` does first: the services' own stop.
+                    crate::host::services::stop_speaker_test_on_exit(&state);
+                }
+                end_operations_on_exit(&state);
+                let sent: Vec<_> = std::iter::from_fn(|| rx.try_recv_queued().ok())
+                    .map(|queued| match queued.control {
+                        Control::Send { address, args } => {
+                            (queued.issued, address, args[0].clone())
+                        }
+                        other => panic!("one message each: {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(
+                    sent,
+                    [
+                        (
+                            Issued::Parting,
+                            crate::osc_contract::CONTROL_SPEAKER_TEST.to_owned(),
+                            rosc::OscType::Int(-1)
+                        ),
+                        (
+                            Issued::Parting,
+                            crate::osc_contract::CONTROL_OBJECT_TEST.to_owned(),
+                            rosc::OscType::Int(0)
+                        ),
+                    ],
+                    "shown: {shown:?}"
+                );
+                assert_eq!(state.osc_tx.issued(), shown);
+                // Nothing is left to end.
+                end_operations_on_exit(&state);
+                assert!(rx.try_recv_queued().is_err());
+            }
+        }
     }
 }

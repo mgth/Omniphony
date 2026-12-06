@@ -306,8 +306,16 @@ pub fn upload_to_renderer(
     // holds: this one is numbered, and every message of it is queued under
     // the model's lock only while it is still the one begun, so that
     // nothing of it follows another's beginning. One still begun is given
-    // up first.
-    let transfer = owner
+    // up first. (The beginning, and the giving up ahead of it, are of the
+    // commit's group: they reach the queue when the commit ends, still
+    // under its gate and the connection lock, which keep a reconnection
+    // and any other commit out until then.)
+    //
+    // `issued` is the renderer and profile the upload is for: every part
+    // of it carries them, so none lands on another renderer or profile,
+    // even one this Studio has caught up with by the time a later chunk is
+    // queued.
+    let (transfer, issued) = owner
         .commit(state, || {
             let mut live = state.inner.lock().unwrap();
             if live.hrtf_upload.take().is_some() {
@@ -322,7 +330,7 @@ pub fn upload_to_renderer(
                     args: vec![OscType::String(name), OscType::Int(total as i32)],
                 },
             );
-            live.hrtf_upload_serial
+            (live.hrtf_upload_serial, tx.issued())
         })
         // Refused under the same session and profile: the renderer's
         // answer or values are still awaited. Not a change, and said so.
@@ -366,7 +374,10 @@ pub fn upload_to_renderer(
             if !window.reserve(chunk.len(), UPLOAD_PATIENCE) {
                 return false;
             }
-            if !owner.is_current(state) {
+            // Also when only the owner moved (another client's profile
+            // operation, a reload): the renderer refuses the rest, which
+            // carries the owner of the begin, and the upload did not happen.
+            if !owner.is_current(state) || tx.issued() != issued {
                 window.release(chunk.len());
                 ended = true;
                 return false;
@@ -377,9 +388,9 @@ pub fn upload_to_renderer(
                 replaced = true;
                 return false;
             }
-            send_control(
-                tx,
-                OscControlMsg::SendArgsCounted {
+            let _ = tx.send_as(
+                issued,
+                crate::osc::Control::SendCounted {
                     address: osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK.to_string(),
                     args: vec![OscType::Int(seq), OscType::Blob(chunk.to_vec())],
                     bytes: chunk.len(),
@@ -399,26 +410,32 @@ pub fn upload_to_renderer(
             "upload stalled: the renderer link stopped taking data".to_string()
         }
     })?;
+    // The end that activates: only while the transfer is still the one
+    // begun, and for the owner of its beginning. (`None` inside: the owner
+    // moved since the last chunk.)
     let finished = owner.commit(state, || {
         let mut live = state.inner.lock().unwrap();
         if live.hrtf_upload != Some(transfer) {
-            return false;
+            return Some(false);
+        }
+        if tx.issued() != issued {
+            return None;
         }
         live.hrtf_upload = None;
-        send_control(
-            tx,
-            OscControlMsg::SendArgs {
+        let _ = tx.send_as(
+            issued,
+            crate::osc::Control::Send {
                 address: osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END.to_string(),
                 args: vec![OscType::Int(seq)],
             },
         );
-        true
+        Some(true)
     });
     match finished {
-        Some(true) => {}
+        Some(Some(true)) => {}
         // No longer the transfer begun: already given up.
-        Some(false) => return Err(REPLACED.to_string()),
-        None => {
+        Some(Some(false)) => return Err(REPLACED.to_string()),
+        Some(None) | None => {
             give_up();
             return Err(ENDED.to_string());
         }
@@ -599,8 +616,8 @@ mod tests {
         let file = dir.path().join("big.sofa");
         let size = 8 << 20;
         std::fs::write(&file, vec![7u8; size]).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
         let stats = crate::osc::OscStats::new();
+        let (tx, rx) = crate::osc::control_channel(stats.issue.clone());
         stats.stream_link.store(true, Ordering::Relaxed);
         let state = Arc::new(SharedState::new(
             Arc::new(Mutex::new(crate::osc::dispatch::Live::new(
@@ -665,7 +682,7 @@ mod tests {
         std::fs::write(&file, vec![7u8; 3 * UPLOAD_DATAGRAM_CHUNK]).unwrap();
         let (state, rx) =
             crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
-        let addresses = |rx: &std::sync::mpsc::Receiver<crate::osc::Control>| {
+        let addresses = |rx: &crate::osc::ControlRx| {
             rx.try_iter()
                 .filter_map(|control| match control {
                     crate::osc::Control::Send { address, .. }
@@ -716,6 +733,65 @@ mod tests {
         );
         // What the refused chunk had reserved was given back.
         assert!(window.reserve(crate::osc::SEND_WINDOW_BYTES, UPLOAD_PATIENCE));
+    }
+
+    /// Every part of an upload is for the renderer and profile state its
+    /// first part was for. A profile generation that moves meanwhile
+    /// (another client renamed a profile, say: the profile shown is the
+    /// same) ends it, and it is not reported done: the renderer refuses
+    /// what was sent for the generation of before, and nothing is sent for
+    /// the new one.
+    #[test]
+    fn an_upload_keeps_the_owner_it_began_under() {
+        use crate::osc::{Issued, Owner};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("small.sofa");
+        std::fs::write(&file, vec![7u8; 3 * UPLOAD_DATAGRAM_CHUNK]).unwrap();
+        let (state, rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        let owner_at = |generation| {
+            Issued::Guarded(Owner {
+                instance_epoch: 7,
+                profile_generation: generation,
+            })
+        };
+        state.inner.lock().unwrap().app.active_profile = Some("A".into());
+        state.stats.issue.set(owner_at(3), 0);
+        let owner = super::super::layout_io::DraftContext::of(&state);
+        let window = &state.stats.send_window;
+        assert!(window.reserve(crate::osc::SEND_WINDOW_BYTES, UPLOAD_PATIENCE));
+        let mut stamps = Vec::new();
+        let uploaded = std::thread::scope(|scope| {
+            let uploader = scope.spawn(|| upload_to_renderer(&state, &owner, dir.path(), &file));
+            // The transfer begins, and its first chunk waits for room.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while stamps.is_empty() {
+                assert!(std::time::Instant::now() < deadline, "the transfer begins");
+                match rx.try_recv_queued() {
+                    Ok(queued) => stamps.push(queued.issued),
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(2)),
+                }
+            }
+            state.stats.issue.set(owner_at(4), 0);
+            window.release(crate::osc::SEND_WINDOW_BYTES);
+            uploader.join().unwrap()
+        });
+        assert!(uploaded.is_err(), "not reported done: {uploaded:?}");
+        stamps.extend(std::iter::from_fn(|| rx.try_recv_queued().ok()).map(|queued| queued.issued));
+        // The begin, and no chunk for the new generation: only the end
+        // that gives the transfer up, which is for the renderer as it is
+        // now (its profile may have changed, the transfer is its all the
+        // same), and is refused by another instance.
+        assert_eq!(stamps, vec![owner_at(3), owner_at(4)]);
+
+        // Undisturbed, every part carries the owner of the begin.
+        let owner = super::super::layout_io::DraftContext::of(&state);
+        assert_eq!(upload_to_renderer(&state, &owner, dir.path(), &file), Ok(3));
+        let stamps: Vec<_> = std::iter::from_fn(|| rx.try_recv_queued().ok())
+            .map(|queued| queued.issued)
+            .collect();
+        // The begin, three chunks, the end.
+        assert_eq!(stamps, vec![owner_at(4); 5]);
     }
 
     /// The renderer holds one transfer, and an `end` ends whichever it

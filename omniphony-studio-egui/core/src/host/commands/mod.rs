@@ -258,7 +258,15 @@ impl WatchdogControl {
 }
 
 pub fn send_control(tx: &ControlTx, msg: OscControlMsg) {
-    let control = match msg {
+    if let Some(control) = control_of(msg) {
+        let _ = tx.send(control);
+    }
+}
+
+/// What `msg` is on the control channel; `None` (and said) for a reconnect
+/// whose target does not parse.
+pub(crate) fn control_of(msg: OscControlMsg) -> Option<Control> {
+    Some(match msg {
         OscControlMsg::SendFloat { address, value } => Control::Send {
             address,
             args: vec![OscType::Float(value)],
@@ -303,14 +311,13 @@ pub fn send_control(tx: &ControlTx, msg: OscControlMsg) {
                 Ok(target) => Control::Reconnect { target, request },
                 Err(e) => {
                     log::warn!("[control] reconnect target {host}:{rx_port}: {e}");
-                    return;
+                    return None;
                 }
             }
         }
         OscControlMsg::SetMeteringEnabled { enabled } => Control::SetMetering { enabled },
         OscControlMsg::SetPlayoutSync { enabled } => Control::SetPlayoutSync { enabled },
-    };
-    let _ = tx.send(control);
+    })
 }
 
 pub fn send_json_control(tx: &ControlTx, address: &str, payload: serde_json::Value) {
@@ -366,8 +373,9 @@ pub(crate) mod tests {
     /// whose contract is what gets sent.
     pub(crate) fn state_with_outbox(
         waker: crate::osc::Waker,
-    ) -> (SharedState, std::sync::mpsc::Receiver<crate::osc::Control>) {
-        let (tx, rx) = std::sync::mpsc::channel();
+    ) -> (SharedState, crate::osc::ControlRx) {
+        let stats = crate::osc::OscStats::new();
+        let (tx, rx) = crate::osc::control_channel(stats.issue.clone());
         let state = SharedState {
             jobs: Default::default(),
             config: crate::host::config::RuntimeConfig::memory(),
@@ -382,16 +390,14 @@ pub(crate) mod tests {
             renderer_child: Default::default(),
             watchdog: Default::default(),
             paths: HostPaths::default(),
-            stats: crate::osc::OscStats::new(),
+            stats,
             waker,
         };
         (state, rx)
     }
 
     /// The addresses of every message sent so far, in order.
-    pub(crate) fn sent_addresses(
-        rx: &std::sync::mpsc::Receiver<crate::osc::Control>,
-    ) -> Vec<String> {
+    pub(crate) fn sent_addresses(rx: &crate::osc::ControlRx) -> Vec<String> {
         rx.try_iter()
             .filter_map(|control| match control {
                 crate::osc::Control::Send { address, .. } => Some(address),

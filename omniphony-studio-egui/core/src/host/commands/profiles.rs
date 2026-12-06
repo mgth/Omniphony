@@ -5,7 +5,7 @@
 //! after a switch, the full state bundle plus a topology recompute).
 
 use super::OscControlMsg;
-use super::{SharedState, send_control};
+use super::SharedState;
 use crate::osc::dispatch::ProfileOp;
 use crate::osc_contract;
 
@@ -13,18 +13,80 @@ use crate::osc_contract;
 /// actions wait for its answer (`ProfileSettle`). Recorded and queued under
 /// the model's lock, so that a state refresh the services' clock queues for
 /// the wait is behind it on the control channel, never ahead.
-fn asking(state: &SharedState, op: ProfileOp, msg: OscControlMsg, save_first: bool) {
+fn asking(state: &SharedState, op: ProfileOp, msg: OscControlMsg, save_first: bool, how: How) {
     {
         let mut live = state.inner.lock().unwrap();
         live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
-        live.profile_settle.asked(op, std::time::Instant::now());
+        let now = std::time::Instant::now();
+        match how.then {
+            Some(then) => live.profile_settle.asked_then(op, then, now),
+            None => live.profile_settle.asked(op, now),
+        }
         if save_first {
             live.save_requested = true;
         }
-        send_control(&state.osc_tx, msg);
+        if let Some(control) = super::control_of(msg) {
+            // Queued here and now, also inside a commit's group (whose
+            // owner it takes): the order the doc above relies on.
+            let issued = how.issued.unwrap_or_else(|| state.osc_tx.issued());
+            let _ = state.osc_tx.send_as(issued, control);
+        }
     }
     // The services' clock keeps the wait's deadline.
     (state.waker)();
+}
+
+/// How a profile operation is sent, when not simply now and alone.
+#[derive(Default)]
+struct How {
+    /// The second half of a two-step action, sent once the renderer has
+    /// announced this one done ([`follow_up`]).
+    then: Option<ProfileOp>,
+    /// The renderer and profile state it is for, when that is not what is
+    /// shown at the send: the announcement a second half answers.
+    issued: Option<crate::osc::Issued>,
+}
+
+/// Whether a two-step action goes one step at a time. A renderer that
+/// checks guards (contract revision 12) takes a profile operation only as
+/// its bundle's last control, and each one moves the profile generation: a
+/// second one sent with the first would carry a guard the first has just
+/// made stale. It is sent when the first is announced, guarded for that
+/// announcement. An older renderer takes both at once, as before.
+///
+/// So does one that has not said yet which it is: the first step waits for
+/// it to say (`Issued::Unknown`), and both would leave under one guard.
+fn one_step_at_a_time(state: &SharedState) -> bool {
+    !matches!(state.osc_tx.issued(), crate::osc::Issued::Plain { .. })
+}
+
+/// Send the second half of a two-step action: the renderer announced the
+/// first done, in a state that `issued` names. For the services' clock.
+/// Not sent when a connection is being made: the renderer it was for is
+/// being left.
+pub(crate) fn follow_up(state: &SharedState, op: ProfileOp, issued: crate::osc::Issued) {
+    let _session = state.connection_request.lock().unwrap();
+    {
+        let mut live = state.inner.lock().unwrap();
+        if live.pending_connection_request.is_some() || live.queued_connection_request.is_some() {
+            live.push_log(
+                "warn",
+                "studio",
+                "Profile action left half done: the renderer connection was changing",
+            );
+            return;
+        }
+    }
+    let how = How {
+        then: None,
+        issued: Some(issued),
+    };
+    match op {
+        ProfileOp::Switch(name) => profile_switch_in_session(state, name, false, how),
+        ProfileOp::Delete(name) => profile_delete_in_session(state, name, how),
+        // No action ends with a create or a rename.
+        ProfileOp::Create(_) | ProfileOp::Rename { .. } => {}
+    }
 }
 
 /// Switch profiles. The renderer discards the outgoing profile's unsaved
@@ -32,11 +94,11 @@ fn asking(state: &SharedState, op: ProfileOp, msg: OscControlMsg, save_first: bo
 /// switches only when the save succeeded (docs/persistence-policy.md).
 pub fn control_profile_switch(state: &SharedState, value: String, save_first: bool) {
     let _session = state.connection_request.lock().unwrap();
-    profile_switch_in_session(state, value, save_first);
+    profile_switch_in_session(state, value, save_first, How::default());
 }
 
 /// The same, for a caller that holds the connection lock.
-fn profile_switch_in_session(state: &SharedState, value: String, save_first: bool) {
+fn profile_switch_in_session(state: &SharedState, value: String, save_first: bool, how: How) {
     let name = value.trim().to_string();
     if name.is_empty() {
         return;
@@ -53,16 +115,17 @@ fn profile_switch_in_session(state: &SharedState, value: String, save_first: boo
             args,
         },
         save_first,
+        how,
     );
 }
 
 pub fn control_profile_create(state: &SharedState, value: String) {
     let _session = state.connection_request.lock().unwrap();
-    profile_create_in_session(state, value);
+    profile_create_in_session(state, value, How::default());
 }
 
 /// The same, for a caller that holds the connection lock.
-fn profile_create_in_session(state: &SharedState, value: String) {
+fn profile_create_in_session(state: &SharedState, value: String, how: How) {
     let name = value.trim().to_string();
     if name.is_empty() {
         return;
@@ -75,16 +138,17 @@ fn profile_create_in_session(state: &SharedState, value: String) {
             value: name,
         },
         false,
+        how,
     );
 }
 
 pub fn control_profile_delete(state: &SharedState, value: String) {
     let _session = state.connection_request.lock().unwrap();
-    profile_delete_in_session(state, value);
+    profile_delete_in_session(state, value, How::default());
 }
 
 /// The same, for a caller that holds the connection lock.
-fn profile_delete_in_session(state: &SharedState, value: String) {
+fn profile_delete_in_session(state: &SharedState, value: String, how: How) {
     let name = value.trim().to_string();
     if name.is_empty() {
         return;
@@ -97,6 +161,7 @@ fn profile_delete_in_session(state: &SharedState, value: String) {
             value: name,
         },
         false,
+        how,
     );
 }
 
@@ -123,6 +188,7 @@ fn profile_rename_in_session(state: &SharedState, old: String, new: String) {
             args: vec![rosc::OscType::String(old), rosc::OscType::String(new)],
         },
         false,
+        How::default(),
     );
 }
 
@@ -320,20 +386,34 @@ fn apply_in_session(state: &SharedState, action: Action) {
         return;
     }
     match resolved {
-        Some(Resolved::Switch(name)) => profile_switch_in_session(state, name, false),
-        Some(Resolved::SaveAndSwitch(name)) => profile_switch_in_session(state, name, true),
+        Some(Resolved::Switch(name)) => {
+            profile_switch_in_session(state, name, false, How::default())
+        }
+        Some(Resolved::SaveAndSwitch(name)) => {
+            profile_switch_in_session(state, name, true, How::default())
+        }
         // The new profile is made from what the user hears, unsaved edits
         // included, so switching to it discards nothing.
         Some(Resolved::CreateAndSwitch(name)) => {
-            profile_create_in_session(state, name.clone());
-            profile_switch_in_session(state, name, false);
+            if one_step_at_a_time(state) {
+                let then = Some(ProfileOp::Switch(name.clone()));
+                profile_create_in_session(state, name, How { then, issued: None });
+            } else {
+                profile_create_in_session(state, name.clone(), How::default());
+                profile_switch_in_session(state, name, false, How::default());
+            }
         }
         Some(Resolved::Rename(old, name)) => profile_rename_in_session(state, old, name),
         // The profile being deleted takes its unsaved edits with it; the
         // delete confirmation already asked.
         Some(Resolved::SwitchAndDelete { keep, delete }) => {
-            profile_switch_in_session(state, keep, false);
-            profile_delete_in_session(state, delete);
+            if one_step_at_a_time(state) {
+                let then = Some(ProfileOp::Delete(delete));
+                profile_switch_in_session(state, keep, false, How { then, issued: None });
+            } else {
+                profile_switch_in_session(state, keep, false, How::default());
+                profile_delete_in_session(state, delete, How::default());
+            }
         }
         None => {}
     }
@@ -464,6 +544,214 @@ mod tests {
             // And it ended that context: a second one typed before is stale.
             assert!(!apply_for(&state, &owner, rename()));
         }
+    }
+
+    /// A renderer that checks guards takes one profile operation per guard,
+    /// and each moves the generation: a two-step action sends its first
+    /// step alone, and the second when the first is announced done, guarded
+    /// for that announcement. Fields and actions wait throughout. A first
+    /// step refused sends no second.
+    #[test]
+    fn a_two_step_action_goes_one_guarded_step_at_a_time() {
+        use crate::osc::dispatch::apply_event;
+        use crate::osc::parser::OscEvent;
+        use crate::osc::{Control, Issued, Owner};
+        let owner = |generation| Owner {
+            instance_epoch: 7,
+            profile_generation: generation,
+        };
+        let announce = |state: &SharedState, active: &str, names: &str, generation: i32| {
+            let mut live = state.inner.lock().unwrap();
+            apply_event(
+                &mut live,
+                OscEvent::StateProfiles {
+                    value: format!(
+                        r#"{{"active":"{active}","names":[{names}],"generation":{generation},"instance_epoch":7}}"#
+                    ),
+                },
+            );
+            // What the listener does with the model.
+            state.stats.issue.set(live.issued, live.session);
+        };
+        let setup = || {
+            let (state, rx) =
+                crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+            announce(&state, "A", r#""A","B""#, 3);
+            {
+                let mut live = state.inner.lock().unwrap();
+                live.app.config_saved = Some(1);
+                live.profile_settle = Default::default();
+            }
+            (state, rx)
+        };
+        let tick = |state: &SharedState| {
+            crate::host::services::profile_settle::tick(state, std::time::Instant::now())
+        };
+        let sent = |rx: &crate::osc::ControlRx| -> Vec<(Issued, String)> {
+            std::iter::from_fn(|| rx.try_recv_queued().ok())
+                .filter_map(|queued| match queued.control {
+                    Control::Send { address, .. } => Some((queued.issued, address)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Create "C" and switch to it.
+        let (state, rx) = setup();
+        apply(
+            &state,
+            Action::Submit {
+                editor: NameEditor::Create,
+                name: "C".into(),
+            },
+        );
+        assert_eq!(
+            sent(&rx),
+            [(
+                Issued::Guarded(owner(3)),
+                osc_contract::CONTROL_PROFILE_CREATE.to_owned()
+            )]
+        );
+        tick(&state);
+        assert!(sent(&rx).is_empty(), "the switch waits for the create");
+        assert!(state.inner.lock().unwrap().profile_settle.waited());
+        announce(&state, "A", r#""A","B","C""#, 4);
+        assert!(state.inner.lock().unwrap().profile_settle.waited());
+        // Announced again by another client before the clock runs: the
+        // second step is still for the state that showed the first done.
+        announce(&state, "A", r#""A","B","C","D""#, 5);
+        tick(&state);
+        assert_eq!(
+            sent(&rx),
+            [(
+                Issued::Guarded(owner(4)),
+                osc_contract::CONTROL_PROFILE_SWITCH.to_owned()
+            )]
+        );
+        tick(&state);
+        assert!(sent(&rx).is_empty(), "sent once");
+
+        // Switch to "A" and delete "B", from "B".
+        let (state, rx) = setup();
+        announce(&state, "B", r#""A","B""#, 3);
+        {
+            let mut live = state.inner.lock().unwrap();
+            live.app.config_saved = Some(1);
+            live.profile_settle = Default::default();
+        }
+        apply(
+            &state,
+            Action::Delete {
+                delete: "B".into(),
+                keep: "A".into(),
+            },
+        );
+        assert_eq!(sent(&rx).len(), 1);
+        announce(&state, "A", r#""A","B""#, 4);
+        tick(&state);
+        assert_eq!(
+            sent(&rx),
+            [(
+                Issued::Guarded(owner(4)),
+                osc_contract::CONTROL_PROFILE_DELETE.to_owned()
+            )]
+        );
+
+        // The first step refused as stale: no second, and the wait is
+        // taken back to the renderer.
+        let (state, rx) = setup();
+        apply(
+            &state,
+            Action::Submit {
+                editor: NameEditor::Create,
+                name: "C".into(),
+            },
+        );
+        assert_eq!(sent(&rx).len(), 1);
+        apply_event(
+            &mut state.inner.lock().unwrap(),
+            OscEvent::StateControlError {
+                address: crate::osc::guard::CONTROL_GUARD.into(),
+                code: crate::osc::guard::ERROR_STALE_DESTINATION.into(),
+                message: "not applied".into(),
+            },
+        );
+        tick(&state);
+        announce(&state, "A", r#""A","B","C""#, 9);
+        tick(&state);
+        assert!(
+            sent(&rx).is_empty(),
+            "nothing follows a first step that was refused"
+        );
+
+        // An edit in flight under the generation the first step moved is
+        // refused after the announcement: that says nothing of the first
+        // step, and the second is still sent.
+        let (state, rx) = setup();
+        apply(
+            &state,
+            Action::Submit {
+                editor: NameEditor::Create,
+                name: "C".into(),
+            },
+        );
+        assert_eq!(sent(&rx).len(), 1);
+        announce(&state, "A", r#""A","B","C""#, 4);
+        apply_event(
+            &mut state.inner.lock().unwrap(),
+            OscEvent::StateControlError {
+                address: crate::osc::guard::CONTROL_GUARD.into(),
+                code: crate::osc::guard::ERROR_STALE_DESTINATION.into(),
+                message: "not applied".into(),
+            },
+        );
+        tick(&state);
+        assert_eq!(
+            sent(&rx),
+            [(
+                Issued::Guarded(owner(4)),
+                osc_contract::CONTROL_PROFILE_SWITCH.to_owned()
+            )]
+        );
+
+        // A connection being made when the second step is due: not sent.
+        let (state, rx) = setup();
+        apply(
+            &state,
+            Action::Submit {
+                editor: NameEditor::Create,
+                name: "C".into(),
+            },
+        );
+        assert_eq!(sent(&rx).len(), 1);
+        announce(&state, "A", r#""A","B","C""#, 4);
+        state.inner.lock().unwrap().queued_connection_request = Some(1);
+        tick(&state);
+        assert!(sent(&rx).is_empty());
+
+        // An older renderer: both at once, as before.
+        let (state, rx) = setup();
+        state.stats.issue.set(Issued::Plain { session: 0 }, 0);
+        apply(
+            &state,
+            Action::Submit {
+                editor: NameEditor::Create,
+                name: "C".into(),
+            },
+        );
+        assert_eq!(
+            sent(&rx),
+            [
+                (
+                    Issued::Plain { session: 0 },
+                    osc_contract::CONTROL_PROFILE_CREATE.to_owned()
+                ),
+                (
+                    Issued::Plain { session: 0 },
+                    osc_contract::CONTROL_PROFILE_SWITCH.to_owned()
+                ),
+            ]
+        );
     }
 
     /// "Save and switch" asks the renderer to save before it switches, in one

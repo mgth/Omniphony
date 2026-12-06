@@ -71,9 +71,13 @@ pub fn control_audio_config(
 /// renderer never received flips a switch that nothing acts on.
 pub fn send_audio_document(state: &SharedState) {
     let payload = audio_document(&state.inner.lock().unwrap().app);
-    if control_audio_config(state, payload).is_some() {
-        control_audio_config_apply(state);
-    }
+    // The document and its apply: one group, refused whole when stale
+    // (`ControlTx::grouped`).
+    state.osc_tx.grouped(|| {
+        if control_audio_config(state, payload).is_some() {
+            control_audio_config_apply(state);
+        }
+    });
 }
 
 /// What the document asks for is what was asked for: the latency
