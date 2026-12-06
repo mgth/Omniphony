@@ -450,15 +450,43 @@ mod reconnect_tests {
             assert_eq!(rx.try_iter().count(), 0);
             assert!(again(1));
             assert_eq!(rx.try_iter().count(), 1);
+            // A connection only attempted (a name being resolved, which
+            // then fails): the test playing is still moved, on the
+            // renderer connected to, and is still there to stop.
+            let request = begin_connection(&state);
+            assert!(again(1));
+            assert_eq!(rx.try_iter().count(), 1);
+            assert!(connect_resolved(&state, "nowhere.example", 9000, request, |_| None).is_err());
+            assert_eq!(rx.try_iter().count(), 0);
+            assert_eq!(object_test_ended(&state), 1);
+            assert!(state.read().object_test_on.is_some());
+            // One attempted and then made ends it with what it was last
+            // told, moved meanwhile or not.
+            let request = begin_connection(&state);
+            assert!(again(1));
+            rx.try_iter().for_each(drop);
+            connect_requested(&state, destination, 9000, request).unwrap();
+            let commands: Vec<_> = rx.try_iter().collect();
+            assert!(matches!(
+                &commands[..],
+                [
+                    crate::osc::Control::Send { args, .. },
+                    crate::osc::Control::Reconnect { .. }
+                ] if args[0] == rosc::OscType::Int(0)
+            ));
+            assert_eq!(object_test_ended(&state), 2);
+            state.inner.lock().unwrap().queued_connection_request = None;
+            assert!(again(2));
+            rx.try_iter().for_each(drop);
             // Ended whatever the view shows (it is going away).
             crate::host::commands::gain::end_object_test(&state);
             assert_eq!(rx.try_iter().count(), 1);
-            assert_eq!(object_test_ended(&state), 2);
+            assert_eq!(object_test_ended(&state), 3);
             // Not playing any more: the next connection ends nothing.
             connect_to(&state, destination, 9000).unwrap();
             let commands: Vec<_> = rx.try_iter().collect();
             assert_eq!(commands.len(), 1);
-            assert_eq!(object_test_ended(&state), 2);
+            assert_eq!(object_test_ended(&state), 3);
         }
     }
 

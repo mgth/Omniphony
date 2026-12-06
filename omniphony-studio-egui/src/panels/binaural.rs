@@ -127,43 +127,36 @@ impl StudioSpike {
     /// one sent the defaults of the others. During a drag the echo is what
     /// was just sent, so nothing fights the slider.
     fn adopt_hrir_params(&mut self, doc: Option<&serde_json::Value>) {
-        let Some(params) = doc
+        // What is shown is what the renderer last reported for the session
+        // and profile shown, taken whole each time the report changes (to
+        // other values, to the other algorithm, to nothing) or its owner
+        // does: nothing chosen under another profile, sent or not, stays
+        // to be sent under this one.
+        let reported = doc
             .and_then(|d| d.get("hrirParams"))
-            .filter(|p| p.is_object())
-        else {
-            return;
-        };
-        // Seen under the session and profile shown: the same parameters
-        // reported by another profile are that profile's, and replace what
-        // was chosen for the one before (sent or not).
+            .filter(|p| p.is_object());
         let same_owner = self
             .hrir_params_owner
             .as_ref()
             .is_some_and(|owner| owner.is_current(&self.host));
-        if same_owner && self.hrir_params_seen.as_ref() == Some(params) {
+        if same_owner
+            && self
+                .hrir_params_seen
+                .as_ref()
+                .is_some_and(|seen| seen.as_ref() == reported)
+        {
             return;
         }
-        self.hrir_params_seen = Some(params.clone());
+        self.hrir_params_seen = Some(reported.cloned());
         self.hrir_params_owner = Some(crate::host::commands::layout_io::DraftContext::of(
             &self.host,
         ));
-        let pct = |key: &str| params.get(key).and_then(serde_json::Value::as_f64);
-        if let Some(preset) = params.get("preset").and_then(serde_json::Value::as_str) {
-            self.pinna_preset = preset.to_owned();
-            if let Some(v) = pct("dScalePct") {
-                self.pinna_d_scale = v as f32;
-            }
-            if let Some(v) = pct("depthPct") {
-                self.pinna_depth = v as f32;
-            }
-        } else {
-            if let Some(v) = pct("freqScalePct") {
-                self.prtf_freq_scale = v as f32;
-            }
-            if let Some(v) = pct("depthPct") {
-                self.prtf_depth = v as f32;
-            }
-        }
+        let settings = crate::model::binaural::parametric_hrir(reported);
+        self.pinna_preset = settings.pinna_preset;
+        self.pinna_d_scale = settings.pinna_d_scale;
+        self.pinna_depth = settings.pinna_depth;
+        self.prtf_freq_scale = settings.prtf_freq_scale;
+        self.prtf_depth = settings.prtf_depth;
     }
 
     /// The Essentials view's HRTF group: the source, its file and what was

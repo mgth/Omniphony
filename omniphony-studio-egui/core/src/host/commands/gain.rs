@@ -166,10 +166,13 @@ pub fn control_speaker_test_idle_feed(state: &SharedState, enable: bool) {
 /// as movement rather than as a series of clicks.
 ///
 /// `ended_seen` is the count of [`object_test_ended`] the view's transport
-/// was last brought to. Turning the test on is refused (`false`) under an
-/// older count, and while a connection is being made: the view still showed
-/// as playing a test ended for it, or would start one on a renderer about
-/// to be left with nothing to stop it.
+/// was last brought to. Turning the test on is not sent, and `false` is
+/// returned, when no test would be left to stop: under an older count (the
+/// view still showed as playing a test ended for it), and for a test not
+/// already playing while a connection is being made (it would start on a
+/// renderer about to be left). A test already playing is moved while a
+/// connection is being made: it is on the renderer connected to, which
+/// leaving ends with what it was last told. Turning it off is always sent.
 #[allow(clippy::too_many_arguments)]
 pub fn control_object_test(
     state: &SharedState,
@@ -200,8 +203,9 @@ pub fn control_object_test(
     let mut live = state.inner.lock().unwrap();
     if on
         && (live.object_test_ended != ended_seen
-            || live.pending_connection_request.is_some()
-            || live.queued_connection_request.is_some())
+            || (live.object_test_on.is_none()
+                && (live.pending_connection_request.is_some()
+                    || live.queued_connection_request.is_some())))
     {
         return false;
     }
