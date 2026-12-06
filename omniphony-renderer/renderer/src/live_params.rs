@@ -2149,7 +2149,9 @@ pub struct RendererControl {
     /// (see docs/config-profiles.md). Seeded from the config at boot and
     /// updated by the OSC profile operations; read by the state snapshot.
     /// Control-plane only, never touched on the audio path.
-    profiles_info: Mutex<ProfilesInfo>,
+    /// `None` until a host sets it: a control nobody seeded runs no profile
+    /// of its own ([`RendererControl::running_profile`]).
+    profiles_info: Mutex<Option<ProfilesInfo>>,
 
     /// Where the evaluation grid stands: the latest grid request, the hints
     /// the active bridge offers, the grid the speaker stage installed (see
@@ -2314,14 +2316,16 @@ impl RendererControl {
                 r#"{"stream":"idle","labels":[],"phantom":"no_stream","height":"no_stream"}"#
                     .to_string(),
             ),
-            profiles_info: Mutex::new(ProfilesInfo::default()),
+            profiles_info: Mutex::new(None),
             grid: Default::default(),
         })
     }
 
-    /// Set the client-visible profiles view (boot seed and OSC profile ops).
+    /// Set the client-visible profiles view (boot seed and OSC profile ops),
+    /// whose active name is the profile this engine runs
+    /// ([`RendererControl::running_profile`]).
     pub fn set_profiles_info(&self, info: ProfilesInfo) {
-        *self.profiles_info.lock() = info;
+        *self.profiles_info.lock() = Some(info);
     }
 
     /// Drop every host-set plugin parameter. The live profile switch calls
@@ -2337,7 +2341,20 @@ impl RendererControl {
 
     /// Current client-visible profiles view (active name + name list).
     pub fn profiles_info(&self) -> ProfilesInfo {
-        self.profiles_info.lock().clone()
+        self.profiles_info.lock().clone().unwrap_or_default()
+    }
+
+    /// The profile this engine runs: the one the config its live state was
+    /// last seeded from names active (a start, a live-handoff restore, a
+    /// standby resume, a reload, a profile switch), which the file may no
+    /// longer have active. Every write a running engine makes lands in it
+    /// (docs/persistence-policy.md). `None` on a control no host seeded: its
+    /// writes follow the file's active profile.
+    pub fn running_profile(&self) -> Option<String> {
+        self.profiles_info
+            .lock()
+            .as_ref()
+            .map(|info| info.active.clone())
     }
 
     /// Register an additional render backend. Call at startup, before audio runs;

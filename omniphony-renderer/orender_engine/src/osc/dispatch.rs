@@ -355,7 +355,8 @@ fn apply_control_effects(
     let persisted = runtime_control::persist::persist_ops(control, &effects.persist);
     // A capture that did not reach the file (no place for it there yet, or a
     // failed write) is unsaved: the Save is offered for it. A cadence that
-    // failed to reach it is only logged.
+    // failed to reach it is only logged. Either one is unsaved when the file
+    // has no section for the running profile: the Save makes it.
     if effects.mark_dirty || !persisted {
         notify_changed(control, host, socket, clients, effects.notify);
     } else if effects.publish_only {
