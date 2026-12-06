@@ -203,7 +203,9 @@ pub(crate) fn handle_profile_message(
     };
     let operation = |config: &mut renderer::config::Config| -> anyhow::Result<()> {
         if is_switch {
-            config.switch_profile(&name)
+            // From the profile that runs: its plumbing is the one carried,
+            // not that of the profile the file has active.
+            config.switch_profile_from(&running, &name)
         } else if let Some(render) = &created_from_live {
             config.create_profile(&name)?;
             config.profiles.insert(name.clone(), render.clone());
@@ -367,7 +369,10 @@ pub(crate) fn adopt_handoff_live_state(
     let status = renderer::config::live_load_status(&path, &config, restored);
     // The adopted state's profile is the one that runs from here on: the
     // departing host may have switched, and every later write follows it.
-    control.set_profiles_info(config.profiles_info());
+    // A sidecar may hand over another profile than the file has active.
+    control.set_profiles_info(renderer::config::live_profiles_info(
+        &path, &config, restored,
+    ));
     apply_switched_profile(&config, control, socket, clients, gaintable_cache);
     // As at a start: the saved profile's frames for the sensors the adopted
     // state does not name.
@@ -1223,6 +1228,257 @@ mod tests {
         assert!(saved_back(&path, "b"));
         assert!(!saved_back(&path, "a"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The directory of the fixture made under `tag`
+    /// ([`two_profiles_with_an_unsaved_edit`]), removed when the test ends,
+    /// also when it, or the fixture, fails. Taken before the fixture is
+    /// made.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn of(tag: &str) -> Self {
+            Self(
+                std::env::temp_dir()
+                    .join(format!("orender-profile-ops-{tag}-{}", std::process::id())),
+            )
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// [`running_a_over_a_file_on_b`] where every profile of the file has
+    /// input plumbing of its own, named after it, and the engine running
+    /// `a` has, unsaved, another bridge and another input pipe.
+    fn running_a_with_plumbing(tag: &str) -> (std::path::PathBuf, Arc<RendererControl>, Scratch) {
+        let scratch = Scratch::of(tag);
+        let (path, control) = running_a_over_a_file_on_b(tag);
+        assert_eq!(path.parent(), Some(scratch.0.as_path()));
+        let mut config = Config::load(&path).unwrap();
+        let plumb = |render: &mut RenderConfig, name: &str, channels: u16| {
+            render.input_mode = Some(if name == "a" {
+                renderer::config::InputModeConfig::Bridge
+            } else {
+                renderer::config::InputModeConfig::Pipewire
+            });
+            render.input_pipe = Some(format!("/run/{name}.pipe").into());
+            render.set_bridges(&[format!("/lib/{name}.so").into()]);
+            render.live_input = Some(renderer::config::LiveInputConfig {
+                channels: Some(channels),
+                ..Default::default()
+            });
+        };
+        plumb(config.render.as_mut().unwrap(), "b", 8);
+        plumb(config.profiles.get_mut("a").unwrap(), "a", 12);
+        plumb(config.profiles.get_mut("c").unwrap(), "c", 2);
+        config.save(&path).unwrap();
+        control.set_bridge_paths(vec!["/lib/a-live.so".into()]);
+        control.set_input_path(Some("/run/a-live.pipe".into()));
+        (path, control, scratch)
+    }
+
+    /// The input plumbing of profile `name` in the file: input mode, input
+    /// pipe, bridges, live-input channels.
+    fn plumbing(path: &std::path::Path, name: &str) -> (String, String, Vec<String>, Option<u16>) {
+        let config = Config::load(path).unwrap();
+        let render = config.profile_render(name).expect("profile present");
+        (
+            format!("{:?}", render.input_mode),
+            render
+                .input_pipe
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            render
+                .bridges()
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            render.live_input.as_ref().and_then(|l| l.channels),
+        )
+    }
+
+    /// Save-and-switch while another profile than the file's active one
+    /// runs: the plumbing carried into the target is the one just saved for
+    /// the running profile — the live bridge and pipe, its own input mode
+    /// and live input — and nothing of the file's active profile.
+    #[test]
+    fn save_and_switch_carries_the_running_plumbing() {
+        let (path, control, _scratch) = running_a_with_plumbing("carry-save");
+        let b = profile_b(&path);
+        run(
+            &control,
+            osc_contract::CONTROL_PROFILE_SWITCH,
+            &["c", "save"],
+        );
+        let saved = (
+            "Some(Bridge)".to_string(),
+            "/run/a-live.pipe".to_string(),
+            vec!["/lib/a-live.so".to_string()],
+            Some(12),
+        );
+        assert_eq!(plumbing(&path, "a"), saved, "the running profile, saved");
+        assert_eq!(plumbing(&path, "c"), saved, "carried into the target");
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.active_profile_name(), "c");
+        assert_eq!(
+            serde_yaml_ng::to_string(&config.profiles["b"]).unwrap(),
+            b.1,
+            "b as it was"
+        );
+        assert_eq!(control.running_profile().as_deref(), Some("c"));
+    }
+
+    /// A plain switch writes no unsaved edit, the plumbing's neither: what
+    /// it carries into the file is the running profile's section as the
+    /// file has it. (The engine keeps the plumbing it runs with, as before:
+    /// it is only read at a start.)
+    #[test]
+    fn a_plain_switch_carries_the_running_profiles_saved_plumbing() {
+        let (path, control, _scratch) = running_a_with_plumbing("carry-plain");
+        let a = plumbing(&path, "a");
+        let b = profile_b(&path);
+        run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["c"]);
+        assert_eq!(a.1, "/run/a.pipe");
+        assert_eq!(plumbing(&path, "a"), a, "nothing saved");
+        assert_eq!(plumbing(&path, "c"), a, "a's, not b's nor the unsaved");
+        assert_eq!(
+            serde_yaml_ng::to_string(&Config::load(&path).unwrap().profiles["b"]).unwrap(),
+            b.1,
+            "b as it was"
+        );
+    }
+
+    /// The profile the file has active is a target like any other: it
+    /// receives the running profile's plumbing, and keeps the rest of its
+    /// section.
+    #[test]
+    fn a_switch_to_the_files_active_profile_carries_the_running_plumbing() {
+        let (path, control, _scratch) = running_a_with_plumbing("carry-active");
+        run(
+            &control,
+            osc_contract::CONTROL_PROFILE_SWITCH,
+            &["b", "save"],
+        );
+        assert_eq!(plumbing(&path, "b"), plumbing(&path, "a"));
+        assert_eq!(plumbing(&path, "b").1, "/run/a-live.pipe");
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.active_profile_name(), "b");
+        assert_eq!(config.render.as_ref().unwrap().meter_rate, Some(11.0));
+        assert_eq!(
+            serde_yaml_ng::to_string(&config.profiles["b"]).unwrap(),
+            serde_yaml_ng::to_string(&config.render).unwrap(),
+            "mirrored"
+        );
+        assert_eq!(control.running_profile().as_deref(), Some("b"));
+        assert_eq!(control.meter_rate_hz(), 11.0, "b's state runs");
+    }
+
+    /// What `/state/profiles` says of where the file starts: the profile
+    /// it has active, while that is not the one running.
+    fn published_file_active(control: &Arc<RendererControl>) -> Option<String> {
+        let state: serde_json::Value =
+            serde_json::from_str(&runtime_control::snapshot::profiles_state_json(control)).unwrap();
+        assert_eq!(
+            state["active"].as_str().map(str::to_string),
+            control.running_profile()
+        );
+        state
+            .get("fileActive")
+            .map(|v| v.as_str().expect("a name").to_string())
+    }
+
+    /// While the engine runs another profile than the file has active, a
+    /// Save is marked saved and the next start still runs the file's: the
+    /// profiles view says so, through the Save and every operation that
+    /// leaves the two apart, and no longer once they are the same profile.
+    #[test]
+    fn the_profiles_view_says_where_the_file_starts_until_it_is_the_running_profile() {
+        for way in ["switch", "save-and-switch", "reload", "resume"] {
+            let tag = format!("file-active-{way}");
+            let _scratch = Scratch::of(&tag);
+            let (path, control) = running_a_over_a_file_on_b(&tag);
+            assert_eq!(published_file_active(&control).as_deref(), Some("b"));
+
+            runtime_control::persist::save_live_config(&control, None).expect("save");
+            assert!(!control.config_dirty.load(Ordering::Relaxed), "saved");
+            assert_eq!(Config::load(&path).unwrap().active_profile_name(), "b");
+            assert_eq!(published_file_active(&control).as_deref(), Some("b"));
+
+            run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["d"]);
+            assert_eq!(published_file_active(&control).as_deref(), Some("b"));
+            run(&control, osc_contract::CONTROL_PROFILE_DELETE, &["d"]);
+            assert_eq!(published_file_active(&control).as_deref(), Some("b"));
+            run(&control, osc_contract::CONTROL_PROFILE_RENAME, &["a", "z"]);
+            assert_eq!(control.running_profile().as_deref(), Some("z"));
+            assert_eq!(published_file_active(&control).as_deref(), Some("b"));
+            // A switch elsewhere moves the file's active profile with it.
+            run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["c"]);
+            assert_eq!(published_file_active(&control), None);
+            assert_eq!(Config::load(&path).unwrap().active_profile_name(), "c");
+
+            // Apart again: the file is switched under the engine.
+            let mut config = Config::load(&path).unwrap();
+            config.switch_profile("b").unwrap();
+            config.save(&path).unwrap();
+            runtime_control::persist::save_live_config(&control, None).expect("save");
+            assert_eq!(published_file_active(&control).as_deref(), Some("b"));
+
+            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+            let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+            let cache = Arc::new(GaintableCache::new());
+            match way {
+                "switch" => {
+                    run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
+                }
+                "save-and-switch" => {
+                    run(
+                        &control,
+                        osc_contract::CONTROL_PROFILE_SWITCH,
+                        &["b", "save"],
+                    );
+                }
+                "reload" => reload_config_in_place(&control, None, &socket, &clients, &cache),
+                _ => adopt_handoff_live_state(&control, &socket, &clients, &cache),
+            }
+            assert_eq!(control.running_profile().as_deref(), Some("b"), "{way}");
+            assert_eq!(published_file_active(&control), None, "{way}");
+        }
+    }
+
+    /// A standby resume that adopts a handoff for another profile than the
+    /// file has active says so too, as a start does: the state is `a`'s,
+    /// unsaved, and the file still starts on `b`.
+    #[test]
+    fn a_resume_from_a_handoff_says_where_the_file_starts() {
+        let _scratch = Scratch::of("file-active-handoff");
+        let (path, control) = running_a_over_a_file_on_b("file-active-handoff");
+        // What a host running `a` hands over on this file.
+        let mut handed = Config::load(&path).unwrap();
+        handed.seat_profile("a");
+        handed
+            .save_without_backup(&renderer::config::live_sidecar_path(&path))
+            .unwrap();
+        // This instance last ran the file's own profile.
+        control.set_profiles_info(Config::load(&path).unwrap().profiles_info());
+        assert_eq!(published_file_active(&control), None);
+
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        adopt_handoff_live_state(
+            &control,
+            &socket,
+            &clients,
+            &Arc::new(GaintableCache::new()),
+        );
+        assert_eq!(control.running_profile().as_deref(), Some("a"));
+        assert_eq!(published_file_active(&control).as_deref(), Some("b"));
+        assert_eq!(control.profiles_info().names, ["a", "b", "c"]);
+        renderer::config::discard_live_sidecar(&path);
     }
 
     /// The running profile's name is taken, also while the file does not

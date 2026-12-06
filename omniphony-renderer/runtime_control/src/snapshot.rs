@@ -778,11 +778,16 @@ pub fn bridges_state_json(control: &RendererControl) -> String {
 
 pub fn profiles_state_json(control: &RendererControl) -> String {
     let info = control.profiles_info();
-    json!({
+    let mut state = json!({
         "active": info.active,
         "names": info.names,
-    })
-    .to_string()
+    });
+    // Only while the file starts on another profile than the one running:
+    // a Save then keeps what plays, not what the next start plays.
+    if let Some(file_active) = info.file_active {
+        state["fileActive"] = json!(file_active);
+    }
+    state.to_string()
 }
 
 pub fn build_live_state_bundle(

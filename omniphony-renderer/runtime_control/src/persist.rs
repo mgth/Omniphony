@@ -61,6 +61,21 @@ pub fn save_live_config(
     // A deliberate save supersedes any pending live-handoff overlay.
     commit_config(&path, &config)?;
     control.mark_clean();
+    // What this Save kept is the running profile's content, not which
+    // profile the next start runs: the view says where the file starts
+    // while that is another profile, as the file read just now has it
+    // (it may have been switched since this engine was seeded).
+    if control.running_profile().is_some() {
+        let info = config.profiles_info_running(&running);
+        if let Some(file_active) = &info.file_active {
+            log::warn!(
+                "saved into profile '{running}', which {} does not have active: \
+                 the next start runs '{file_active}'",
+                path.display()
+            );
+        }
+        control.set_profiles_info(info);
+    }
     let mut live = control.live.write();
     let tracking = &mut live.binaural.tracking;
     tracking.stored_source_unknown = stored_unknown;
@@ -2860,6 +2875,105 @@ mod tests {
 
             renderer::config::discard_live_sidecar(&path);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+
+        /// The directory of the file [`two_profile_file`] makes under
+        /// `tag`, removed when the test ends, also when it, or the fixture,
+        /// fails. Taken before the file is made.
+        struct Scratch(PathBuf);
+
+        impl Scratch {
+            fn of(tag: &str) -> Self {
+                let config = temp_config_path(&format!("running-{tag}"));
+                Self(config.parent().expect("a config in a directory").into())
+            }
+        }
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// What `/state/profiles` says of where the file starts.
+        fn published_file_active(control: &RendererControl) -> Option<String> {
+            let state: serde_json::Value =
+                serde_json::from_str(&crate::snapshot::profiles_state_json(control)).unwrap();
+            assert_eq!(
+                state["active"].as_str().map(str::to_string),
+                control.running_profile(),
+                "the active profile published is the one running"
+            );
+            state
+                .get("fileActive")
+                .map(|v| v.as_str().expect("a name").to_string())
+        }
+
+        /// A Save into a profile the file does not have active keeps what
+        /// plays, not what the next start plays: it is marked saved, and
+        /// the profiles view says which profile the file starts on. The
+        /// Save reads that from the file, which may have been switched
+        /// since this engine was seeded, or switched back.
+        #[test]
+        fn a_save_says_where_the_file_starts_when_not_on_the_running_profile() {
+            let _scratch = Scratch::of("save-file-active");
+            let path = two_profile_file("save-file-active", "a", true);
+            let control = control_running(&path, "a");
+            assert_eq!(published_file_active(&control), None);
+            edit_port(&control);
+            save_live_config(&control, None).expect("save");
+            assert_eq!(published_file_active(&control), None, "a file on a");
+
+            // Another instance, or an editor, switches the file to b.
+            let mut file = Config::load(&path).unwrap();
+            file.switch_profile("b").unwrap();
+            file.save(&path).unwrap();
+            assert_eq!(published_file_active(&control), None, "not read yet");
+
+            edit_port(&control);
+            save_live_config(&control, None).expect("save");
+            assert!(
+                !control
+                    .config_dirty
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                "the content is saved"
+            );
+            assert_eq!(Config::load(&path).unwrap().active_profile_name(), "b");
+            assert_eq!(published_file_active(&control).as_deref(), Some("b"));
+            assert_eq!(control.running_profile().as_deref(), Some("a"));
+
+            // And back: the next Save takes the notice down.
+            let mut file = Config::load(&path).unwrap();
+            file.switch_profile("a").unwrap();
+            file.save(&path).unwrap();
+            save_live_config(&control, None).expect("save");
+            assert_eq!(published_file_active(&control), None);
+        }
+
+        /// A Save that makes the running profile in a file that lacked it
+        /// lists it, and still says where the file starts.
+        #[test]
+        fn a_save_that_makes_the_running_profile_lists_it() {
+            let _scratch = Scratch::of("save-file-active-absent");
+            let path = two_profile_file("save-file-active-absent", "b", false);
+            let control = control_running(&path, "a");
+            control.live.write().binaural.tracking.address = Some("/rot".into());
+            assert_eq!(published_file_active(&control).as_deref(), Some("b"));
+            save_live_config(&control, None).expect("save");
+            assert_eq!(published_file_active(&control).as_deref(), Some("b"));
+            assert_eq!(control.profiles_info().names, ["a", "b"]);
+        }
+
+        /// A control no host seeded runs no profile of its own, before and
+        /// after a Save: the Save never makes it one.
+        #[test]
+        fn a_save_leaves_an_unseeded_control_unseeded() {
+            let _scratch = Scratch::of("save-file-active-unseeded");
+            let path = two_profile_file("save-file-active-unseeded", "b", true);
+            let control = crate::test_support::fixture_control();
+            control.set_config_path(path.clone());
+            save_live_config(&control, None).expect("save");
+            assert_eq!(control.running_profile(), None);
         }
     }
 }

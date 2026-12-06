@@ -648,7 +648,12 @@ impl Engine {
         let loaded_cfg = config;
         // Client-visible profiles view (active name + list), applied to the
         // control below once it exists; see docs/config-profiles.md.
-        let profiles_info = loaded_cfg.as_ref().map(Config::profiles_info);
+        // Over a restored handoff, the file may have another profile active
+        // than the one handed over: the view says which.
+        let profiles_info = loaded_cfg.as_ref().map(|loaded| match config_yaml_path {
+            Some(path) => renderer::config::live_profiles_info(path, loaded, live_restored),
+            None => loaded.profiles_info(),
+        });
         let running_profile = loaded_cfg
             .as_ref()
             .map(|c| c.active_profile_name().to_string());
