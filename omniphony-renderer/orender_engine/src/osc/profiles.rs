@@ -1267,39 +1267,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// The review's case (#914, thread 4796822313): a handoff for A with a
-    /// chosen Nx source over a file active on B, which stores a source this
-    /// build does not know. `switch [C, "save"]` writes Nx into A and
-    /// leaves B's source alone; `switch [B]` switches.
+    /// The stored tracking source of a profile of the file.
+    fn source_of(path: &std::path::Path, profile: &str) -> Option<String> {
+        Config::load(path)
+            .unwrap()
+            .profile_render(profile)
+            .and_then(|r| r.binaural.clone())
+            .and_then(|b| b.head_tracking)
+            .and_then(|h| h.source)
+    }
+
+    /// The review's fixture (#914, thread 4796822313): a handoff for A with
+    /// a chosen Nx source over a file active on B, which stores a source
+    /// this build does not know.
+    fn nx_for_a_over_future_b(tag: &str) -> (std::path::PathBuf, Arc<RendererControl>) {
+        let (path, control) = running_a_over_a_file_on_b(tag);
+        let mut config = Config::load(&path).unwrap();
+        config
+            .render
+            .as_mut()
+            .unwrap()
+            .binaural
+            .get_or_insert_with(Default::default)
+            .head_tracking
+            .get_or_insert_with(Default::default)
+            .source = Some("future_b".into());
+        config.save(&path).unwrap();
+        let mut live = control.live.write();
+        live.binaural.tracking.source = renderer::binaural::HeadTrackingSource::Nx;
+        live.binaural.tracking.source_chosen = true;
+        drop(live);
+        (path, control)
+    }
+
+    /// The review's case: `switch [C, "save"]` writes Nx into A and leaves
+    /// B's source alone; `switch [B]` switches.
     #[test]
     fn save_and_switch_writes_the_chosen_source_into_the_running_profile() {
-        use renderer::binaural::HeadTrackingSource;
-        let source_of = |path: &std::path::Path, profile: &str| {
-            Config::load(path)
-                .unwrap()
-                .profile_render(profile)
-                .and_then(|r| r.binaural.clone())
-                .and_then(|b| b.head_tracking)
-                .and_then(|h| h.source)
-        };
         for target in ["c", "b"] {
-            let (path, control) = running_a_over_a_file_on_b(&format!("switch-source-{target}"));
-            let mut config = Config::load(&path).unwrap();
-            config
-                .render
-                .as_mut()
-                .unwrap()
-                .binaural
-                .get_or_insert_with(Default::default)
-                .head_tracking
-                .get_or_insert_with(Default::default)
-                .source = Some("future_b".into());
-            config.save(&path).unwrap();
-            {
-                let mut live = control.live.write();
-                live.binaural.tracking.source = HeadTrackingSource::Nx;
-                live.binaural.tracking.source_chosen = true;
-            }
+            let (path, control) = nx_for_a_over_future_b(&format!("switch-source-{target}"));
             if target == "c" {
                 run(
                     &control,
@@ -1316,5 +1322,65 @@ mod tests {
             assert_eq!(Config::load(&path).unwrap().active_profile_name(), target);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
+    }
+
+    /// The same case, for the operations that are not a switch: each one
+    /// leaves A advertised as the profile running (it is A's Nx state that
+    /// plays), never B, and B's section as the file has it. Running A cannot
+    /// be deleted; a new profile is a copy of A's state, not of B's; a
+    /// rename of A is followed; B, the file's active profile, is not A's to
+    /// delete.
+    #[test]
+    fn every_bookkeeping_operation_advertises_the_running_profile() {
+        let (path, control) = nx_for_a_over_future_b("bookkeeping-source");
+        let advertised = |expected: &str, after: &str| {
+            assert_eq!(control.profiles_info().active, expected, "after {after}");
+            assert_eq!(
+                control.running_profile().as_deref(),
+                Some(expected),
+                "after {after}"
+            );
+            assert_eq!(
+                control.live.read().binaural.tracking.source,
+                renderer::binaural::HeadTrackingSource::Nx,
+                "after {after}"
+            );
+            assert_eq!(
+                source_of(&path, "b").as_deref(),
+                Some("future_b"),
+                "after {after}"
+            );
+            assert_eq!(
+                Config::load(&path).unwrap().active_profile_name(),
+                "b",
+                "after {after}"
+            );
+        };
+
+        let before = std::fs::read_to_string(&path).unwrap();
+        run(&control, osc_contract::CONTROL_PROFILE_DELETE, &["a"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        advertised("a", "delete of the running profile");
+        run(&control, osc_contract::CONTROL_PROFILE_DELETE, &["b"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        advertised("a", "delete of the file's active profile");
+
+        run(&control, osc_contract::CONTROL_PROFILE_DELETE, &["c"]);
+        assert_eq!(control.profiles_info().names, ["a", "b"]);
+        advertised("a", "delete of another profile");
+
+        run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["d"]);
+        assert_eq!(source_of(&path, "d").as_deref(), Some("nx"));
+        assert_eq!(source_of(&path, "a"), None, "a create saves nothing");
+        advertised("a", "create");
+
+        run(&control, osc_contract::CONTROL_PROFILE_RENAME, &["d", "e"]);
+        assert_eq!(control.profiles_info().names, ["a", "b", "e"]);
+        advertised("a", "rename of another profile");
+
+        run(&control, osc_contract::CONTROL_PROFILE_RENAME, &["a", "z"]);
+        assert_eq!(control.profiles_info().names, ["b", "e", "z"]);
+        advertised("z", "rename of the running profile");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
