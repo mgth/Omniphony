@@ -154,6 +154,15 @@ pub(crate) fn handle_profile_message(
             }
         };
     }
+    // The running profile exists to every client, also where the file does
+    // not have it (yet): a second one under its name would be overwritten by
+    // its next Save. Refused before the create writes anything, its filter
+    // files included.
+    if addr == osc_contract::CONTROL_PROFILE_CREATE && name == running {
+        log::warn!("OSC {addr} '{name}': profile '{name}' already exists");
+        broadcast_profiles_state(control, socket, clients);
+        return true;
+    }
     let created_from_live = if addr == osc_contract::CONTROL_PROFILE_CREATE {
         let mut live = config.clone();
         // Over the running profile's section, not the file's active one.
@@ -196,12 +205,6 @@ pub(crate) fn handle_profile_message(
         if is_switch {
             config.switch_profile(&name)
         } else if let Some(render) = &created_from_live {
-            // The running profile exists to every client, also where the
-            // file does not have it (yet): a second one under its name
-            // would be overwritten by its next Save.
-            if name == running {
-                anyhow::bail!("profile '{name}' already exists");
-            }
             config.create_profile(&name)?;
             config.profiles.insert(name.clone(), render.clone());
             Ok(())
@@ -1232,6 +1235,13 @@ mod tests {
         config.delete_profile("a").unwrap();
         config.save(&path).unwrap();
         let before = std::fs::read_to_string(&path).unwrap();
+        // A measured filter no Save has written: a create writes it as a
+        // file under the new profile's name, ahead of the config.
+        let speaker = control.editable_layout().speakers[2].name.clone();
+        let samples =
+            renderer::output_correction::FilterSamples::new(48_000, vec![0.5, 0.25], 48_000);
+        control.live.write().inline_filters =
+            Arc::new([(speaker, Arc::new(samples.unwrap()))].into());
 
         run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["a"]);
         run(
@@ -1240,6 +1250,10 @@ mod tests {
             &["c", " a "],
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert!(
+            !path.parent().unwrap().join("room-correction").exists(),
+            "the refused create wrote filter files"
+        );
         assert_eq!(control.running_profile().as_deref(), Some("a"));
         assert!(control.config_dirty.load(Ordering::Relaxed));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
