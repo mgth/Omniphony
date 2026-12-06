@@ -1738,6 +1738,33 @@ mod notify_tests {
             barrier(6 + cut as i32);
             assert_eq!(applied(), 7.0, "cut by {cut}");
         }
+        // An element whose frame holds bytes it leaves unread, the bundle
+        // reporting nothing left over: none of it either.
+        let mut slack = b"#bundle\0".to_vec();
+        slack.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        let guard = rosc::encoder::encode(&message(
+            osc_contract::CONTROL_GUARD,
+            vec![OscType::Int(epoch), OscType::Int(generation)],
+        ))
+        .unwrap();
+        let mut edit = rosc::encoder::encode(&rear(8.0)).unwrap();
+        edit.extend_from_slice(&[0, 0, 0, 0]);
+        for element in [guard, edit] {
+            slack.extend_from_slice(&(element.len() as u32).to_be_bytes());
+            slack.extend_from_slice(&element);
+        }
+        client.send_to(&slack, ("127.0.0.1", port)).unwrap();
+        barrier(20);
+        assert_eq!(applied(), 7.0, "slack in a framed element");
+
+        // A standby's handoff or the sender's teardown has begun capturing
+        // the live state (the host loop took the standby request, or no flag
+        // is up at all): a bundle validated for what is current is refused.
+        sender.guard_gate.close();
+        send(guarded(epoch, generation, vec![rear(9.5)]));
+        refused(osc_contract::CONTROL_ERROR_STALE_DESTINATION);
+        barrier(30);
+        assert_eq!(applied(), 7.0, "closed for the capture");
 
         drop(sender);
     }

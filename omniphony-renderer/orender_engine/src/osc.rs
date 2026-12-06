@@ -394,6 +394,9 @@ pub struct OscSender {
     instance_epoch: i32,
     /// Stop flag for the background OSC listener thread.
     listener_stop: Arc<AtomicBool>,
+    /// Closed to guarded bundles while a standby or the teardown captures
+    /// the live state (`guard::GuardGate`).
+    guard_gate: Arc<guard::GuardGate>,
     /// Join handle for the background OSC listener thread.
     listener_thread: Mutex<Option<JoinHandle<()>>>,
     /// RX port the listener last bound, so `resume` re-acquires the same one.
@@ -626,6 +629,7 @@ impl OscSender {
             telemetry,
             instance_epoch,
             listener_stop: Arc::new(AtomicBool::new(false)),
+            guard_gate: Default::default(),
             listener_thread: Mutex::new(None),
             rx_port: 0,
             standby_stop: Arc::new(AtomicBool::new(false)),
@@ -735,6 +739,9 @@ impl OscSender {
         // re-acquire the port re-arms standby, and the next attempt must still
         // adopt the handoff.
         let adopt_live = std::mem::take(&mut self.adopt_live_on_listen);
+        // A listener of its own from here on, serving what is current.
+        self.guard_gate.open();
+        let guard_gate = Arc::clone(&self.guard_gate);
 
         let handle = std::thread::Builder::new()
             .name("osc-listener".into())
@@ -1055,15 +1062,19 @@ impl OscSender {
                                 // anything in it is applied.
                                 Ok((unconsumed, OscPacket::Bundle(bundle))) if guard::holds_guard(&bundle) => {
                                     if let Some(ref ctrl) = control {
+                                        // Held to the bundle's last control: a
+                                        // capture that closes the gate waits.
+                                        let _applying = guard_gate.applying();
                                         let current = guard::Current {
                                             instance_epoch,
                                             profile_generation: ctrl.profile_generation(),
-                                            ending: guard::ending(
-                                                sys::ShutdownHandle::is_restart_from_config_requested(),
-                                                sys::shutdown::is_standby_requested(),
-                                                sys::ShutdownHandle::is_requested(),
-                                                sys::shutdown::is_restartable(),
-                                            ),
+                                            ending: guard_gate.is_closed()
+                                                || guard::ending(
+                                                    sys::ShutdownHandle::is_restart_from_config_requested(),
+                                                    sys::shutdown::is_standby_requested(),
+                                                    sys::ShutdownHandle::is_requested(),
+                                                    sys::shutdown::is_restartable(),
+                                                ),
                                             // A clock that cannot be read
                                             // takes every dated bundle as
                                             // future: only immediate ones
@@ -1201,6 +1212,10 @@ impl OscSender {
         // (or any unsaved edit) made in this instance was stranded in memory and
         // mpv came up on the stale on-disk config. Mirrors the `Drop` handoff,
         // except we stay alive and keep our in-memory state for a later resume.
+        // The host loop has already taken the standby request, so the flag no
+        // longer closes the listener to guarded bundles: the gate does, from
+        // before the capture until the listener has exited.
+        self.guard_gate.close();
         self.write_live_handoff_sidecar();
 
         // Release the RX port: stop + join the listener thread.
@@ -1337,6 +1352,10 @@ impl Drop for OscSender {
         // is "discard live state and re-read the config"; kept on a restart
         // that hands the live state over to the next pipeline.
         let reloading = sys::ShutdownHandle::is_restart_from_config_requested();
+        // Whatever ends this sender (a quit, a restart, the end of a run, an
+        // embedded host destroying its engine), no guarded bundle is applied
+        // from here on: not into the state being handed off, nor after it.
+        self.guard_gate.close();
         if !reloading || sys::ShutdownHandle::is_restart_keeping_live() {
             self.write_live_handoff_sidecar();
         }
@@ -1639,7 +1658,10 @@ mod yield_tests {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let control = renderer::test_support::fixture_control();
         let (mut sender, port) = super::test_support::listening_sender(&control);
+        assert!(!sender.guard_gate.is_closed());
         sender.enter_standby();
+        // Closed to guarded bundles from before the handoff was captured.
+        assert!(sender.guard_gate.is_closed());
 
         // The taker: still on the port for a moment after its "resume".
         let taker = UdpSocket::bind(("0.0.0.0", port)).expect("the standby released the port");
@@ -1651,6 +1673,10 @@ mod yield_tests {
         release.join().unwrap();
 
         assert!(sender.is_listening());
+        assert!(
+            !sender.guard_gate.is_closed(),
+            "the resumed listener serves guards"
+        );
         // A listener started on a raised stop flag would be gone by now.
         std::thread::sleep(Duration::from_millis(600));
         assert!(
@@ -1661,6 +1687,10 @@ mod yield_tests {
             UdpSocket::bind(("0.0.0.0", port)).is_err(),
             "the resumed listener let go of the port"
         );
+        // The teardown closes it before it captures the handoff.
+        let gate = Arc::clone(&sender.guard_gate);
+        drop(sender);
+        assert!(gate.is_closed());
     }
 
     /// A resume that cannot re-acquire the port re-arms standby and tries again

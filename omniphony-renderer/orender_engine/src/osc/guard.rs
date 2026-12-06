@@ -67,6 +67,43 @@ pub(crate) fn ending(
     restart_pending || standby_pending || (shutdown_requested && restartable)
 }
 
+/// Closes the listener of one sender to guarded bundles while what they
+/// would change is being captured or torn down: a standby's handoff, and the
+/// sender's teardown (a quit, a restart, an embedded host destroying its
+/// engine), from before the live state is captured until the listener has
+/// exited. Opened again when a listener starts (a resume, which moves the
+/// generation first). A bundle being applied when it closes is waited for,
+/// so the capture holds all of it or none.
+#[derive(Default)]
+pub(crate) struct GuardGate {
+    closed: std::sync::atomic::AtomicBool,
+    applying: std::sync::Mutex<()>,
+}
+
+impl GuardGate {
+    /// Refuse every guarded bundle from now on, once the one being applied,
+    /// if any, is done.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(self.applying());
+    }
+
+    pub(crate) fn open(&self) {
+        self.closed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Held from a guarded bundle's check to the end of its controls; ask
+    /// [`is_closed`](Self::is_closed) once holding it.
+    pub(crate) fn applying(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.applying.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// Whether `bundle` goes to the guard: it holds a guard anywhere, at any
 /// depth. A guard that does not open it is refused there, before anything
 /// in the bundle (head tracking included) is applied.
@@ -225,6 +262,34 @@ fn ends_what_is_guarded(address: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Closing waits for the bundle being applied, and refuses from then
+    /// on; a listener that starts opens it again.
+    #[test]
+    fn closing_the_gate_waits_for_the_bundle_being_applied() {
+        let gate = std::sync::Arc::new(GuardGate::default());
+        let applying = gate.applying();
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closer = {
+            let (gate, closed) = (gate.clone(), closed.clone());
+            std::thread::spawn(move || {
+                gate.close();
+                closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !closed.load(std::sync::atomic::Ordering::SeqCst),
+            "the capture waits for the bundle in progress"
+        );
+        drop(applying);
+        closer.join().unwrap();
+        let _next = gate.applying();
+        assert!(gate.is_closed());
+        drop(_next);
+        gate.open();
+        assert!(!gate.is_closed());
+    }
 
     const NOW: OscTime = OscTime {
         seconds: 4_000_000_000,

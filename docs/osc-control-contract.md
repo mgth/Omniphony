@@ -169,40 +169,47 @@ carries what a client needs to notice either. The contract crate's
   what it was shown (an engine instance, a profile) can have the engine check
   that this is still current when the edit is applied. It sends the edit's
   controls in one OSC bundle opened by `/omniphony/control/guard
-  [instance_epoch, profile_generation]`: the `instance_epoch` and
-  `generation` of the `/state/profiles` it validated against, kept as one
-  pair (the epoch is also the heartbeat acknowledgement's). The engine checks
-  both in the thread that also carries out profile operations. If both are
-  current it applies the bundle's other messages in order, each answered as
-  a lone control would be (a refused one does not stop the others). If
-  either has moved, or the engine is about to restart, stand by or stop, it
-  applies none of them and answers the sender only with `control_error
-  [/omniphony/control/guard, stale_destination, message]`. A guarded bundle
-  is applied on receipt: a client sends it with the immediate timetag (a
-  dated one later than the engine's clock, a client's "now" a little ahead
-  included, is refused). It is refused whole with `invalid_arguments`,
-  before its guard is compared, when it did not decode whole, when its guard
-  does not open it or does not carry two ints, when its timetag is in the
-  future, when it holds anything but `/omniphony/control/…` controls (a
-  nested bundle, another guard, `state/refresh`, a measurement request), or
-  when a control that changes what the guard validated (a profile operation,
-  `reload_config`, `save_config`, which restarts the engine when the bridge
-  changed, `restart`, `quit`, `yield_port`, `resume`) is followed by
-  another. A bundle holding a guard anywhere but first is refused the same
-  way, nothing in it applied. A guard sent alone is refused as
-  `invalid_arguments`, whatever the engine is doing. The profile generation
+  [instance_epoch, profile_generation]`: the `instance_epoch` and `generation`
+  of the `/state/profiles` it validated against, kept as one pair (the epoch
+  is also the heartbeat acknowledgement's). The engine checks both in the
+  thread that also carries out profile operations. If both are current it
+  applies the bundle's other messages in order, each answered as a lone
+  control would be (a refused one does not stop the others). If either has
+  moved, or the engine is about to restart, stand by or stop, it applies none
+  of them and answers the sender only with `control_error
+  [/omniphony/control/guard, stale_destination, message]`. A guarded bundle is
+  applied on receipt: a client sends it with the immediate timetag (a dated
+  one later than the engine's clock, a client's "now" a little ahead included,
+  is refused). A bundle that is not framed whole, at any depth (an element cut
+  short, stray bytes after the last one, an element that leaves bytes of its
+  own frame unread), is not decoded at all, guarded or not: it is answered as
+  `undecodable` (empty `address`, at the rate it is logged), and nothing in it
+  is applied, head tracking included. A guarded bundle is refused whole with
+  `invalid_arguments`, before its guard is compared, when its guard does not
+  open it or does not carry two ints, when its timetag is in the future, when
+  it holds anything but `/omniphony/control/…` controls (a nested bundle,
+  another guard, `state/refresh`, a measurement request), or when a control
+  that changes what the guard validated (a profile operation, `reload_config`,
+  `save_config`, `restart`, `quit`, `yield_port`, `resume`) is followed by
+  another. A `save_config` that writes a new bridge does not restart the
+  engine, and the epoch and generation stay as they were: a client that wants
+  the saved bridge in use sends `restart` (keeping the live state) or
+  `reload_config` afterwards, on its own, and validates its next guard against
+  the instance that answers. A bundle holding a guard anywhere but first is
+  refused the same way, nothing in it applied. A guard sent alone is refused
+  as `invalid_arguments`, whatever the engine is doing. The profile generation
   moves with every profile operation the engine carries out (switch, create,
-  delete, rename to another name), every config reload (moved when a
-  restart from config is requested, before it happens) and every resume
-  from standby, including those other clients asked for. To edit another
-  profile, a client sends the switch on its own, waits for `/state/profiles`
-  to show that profile active, and guards the edits with that state's pair:
-  a switch can be refused (its layout missing, say), and edits sent with it
-  would land on the profile still active. An engine older than revision 12
-  dispatches no control from a bundle (a bundle there feeds head tracking
-  only), so a client sends guarded bundles only to an engine whose
-  `contractRevision` is 12 or more, and plain messages otherwise. A client
-  older than revision 12 sends none, and is served as before.
+  delete, rename to another name), every config reload (moved when a restart
+  from config is requested, before it happens) and every resume from standby,
+  including those other clients asked for. To edit another profile, a client
+  sends the switch on its own, waits for `/state/profiles` to show that
+  profile active, and guards the edits with that state's pair: a switch can be
+  refused (its layout missing, say), and edits sent with it would land on the
+  profile still active. An engine older than revision 12 dispatches no control
+  from a bundle (a bundle there feeds head tracking only), so a client sends
+  guarded bundles only to an engine whose `contractRevision` is 12 or more,
+  and plain messages otherwise. A client older than revision 12 sends none,
+  and is served as before.
 - **Evaluation grid** (revision 5) — the grid the gain table is sampled on
   follows the active bridge or is forced (option `evaluation_grid`,
   `docs/multi-bridge.md`). `/state/renderer` carries `evaluationGrid`
