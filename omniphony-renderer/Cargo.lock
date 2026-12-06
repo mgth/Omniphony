@@ -1594,6 +1594,7 @@ dependencies = [
  "serde_yaml_ng",
  "socket2",
  "sys",
+ "tempfile",
 ]
 
 [[package]]

@@ -575,6 +575,16 @@ snapshot, but none commits the user's unsaved edits
 | `/control/profile/delete` | name s | Delete a profile. Unsaved edits stay pending. |
 | `/control/profile/rename` | old s, new s | Rename a profile. Unsaved edits stay pending. |
 
+A name that comes in — `create`'s, `rename`'s `new` — is trimmed, and refused
+when it is then empty or longer than **64 bytes** of UTF-8
+(`PROFILE_NAME_MAX_BYTES`): the refusal goes out on
+`/state/config/save_error`, without the name, and nothing changes. The limit
+keeps `/state/profiles` within a datagram and the name usable as a directory.
+Names a `config.yaml` already holds are not checked: a longer one written by
+an earlier build still loads and can be switched to, renamed and deleted, but
+`/state/profiles` may then be too large for a datagram client until it is
+renamed.
+
 ### Layout
 
 | Address | Args | Meaning |

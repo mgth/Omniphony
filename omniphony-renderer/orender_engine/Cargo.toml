@@ -53,6 +53,8 @@ example-backend = ["dep:example_backend"]
 renderer = { workspace = true, features = ["test-support"] }
 # Parses the hostile config.yaml texts of the boot-path test.
 serde_yaml_ng.workspace = true
+# Test directories that remove themselves.
+tempfile = "3"
 # Not linked by the tests: depending on it makes `cargo test` build its cdylib,
 # the bridge the tests under tests/ load when no other one is given.
 reference_bridge.workspace = true

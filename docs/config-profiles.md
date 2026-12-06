@@ -144,8 +144,10 @@ Primitive operations, composed by Studio:
 | `/omniphony/control/profile/rename`  | `s old, s new` | rename key; follows `active_profile` if it was active |
 | `/omniphony/state/profiles`          | `s json`       | broadcast `{"active": …, "names": […]}` |
 
-Names are trimmed, non-empty, unique; create refuses an existing name,
-rename refuses a colliding target. Every mutation writes the profile list and
+Names are trimmed, non-empty, unique and at most 64 bytes of UTF-8
+(`renderer::config::PROFILE_NAME_MAX_BYTES`; a longer name already in the file
+is left alone, only a new one is refused, on `/state/config/save_error`);
+create refuses an existing name, rename refuses a colliding target. Every mutation writes the profile list and
 re-broadcasts the profiles state (unsaved edits stay pending, except across a
 switch); the state also rides the periodic snapshot.
 

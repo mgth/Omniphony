@@ -67,6 +67,36 @@ pub(crate) fn handle_profile_message(
         return true;
     };
 
+    // A name that comes in (create's, rename's target) is checked before
+    // anything is read or written: create writes filter files under the name
+    // ahead of the config. The names the file already holds are not checked,
+    // so a profile named before the limit can still be switched to, renamed
+    // and deleted.
+    let incoming = if addr == osc_contract::CONTROL_PROFILE_CREATE {
+        Some(name.as_str())
+    } else if addr == osc_contract::CONTROL_PROFILE_RENAME {
+        match msg.args.get(1) {
+            // Renaming a profile to its own name stays the no-op it is.
+            Some(OscType::String(new)) if new.trim() != name => Some(new.as_str()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(Err(e)) = incoming.map(renderer::config::check_new_profile_name) {
+        // The name is not quoted: the refusal has to fit a datagram.
+        let message = format!("profile operation refused: {e}");
+        log::warn!("OSC {addr}: {message}");
+        broadcast_string(
+            socket,
+            clients,
+            osc_contract::STATE_CONFIG_SAVE_ERROR,
+            &message,
+        );
+        broadcast_profiles_state(control, socket, clients);
+        return true;
+    }
+
     // A file that fails to parse is refused outright: every operation below
     // ends in a write, which would replace it with defaults.
     let refuse = |e: anyhow::Error| {
@@ -816,6 +846,295 @@ mod tests {
         ));
         assert!(control.config_dirty.load(Ordering::Relaxed));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// [`two_profiles_with_an_unsaved_edit`] in a directory that removes
+    /// itself, with a measured filter no Save has written: a create writes
+    /// it as a file under the new profile's name.
+    fn two_profiles_in_a_temp_dir() -> (tempfile::TempDir, std::path::PathBuf, Arc<RendererControl>)
+    {
+        use renderer::output_correction::FilterSamples;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let mut config = config_with_layout("7.1.4");
+        config.active_profile = Some("a".into());
+        config.create_profile("b").unwrap();
+        config.save(&path).unwrap();
+
+        let control = fixture_control();
+        control.set_config_path(path.clone());
+        control.set_profiles_info(config.profiles_info());
+        let speaker = control.editable_layout().speakers[2].name.clone();
+        {
+            let mut live = control.live.write();
+            let mut inline = std::collections::BTreeMap::new();
+            inline.insert(
+                speaker,
+                Arc::new(FilterSamples::new(48_000, vec![0.5, 0.25], 48_000).unwrap()),
+            );
+            live.inline_filters = Arc::new(inline);
+        }
+        control.mark_dirty();
+        (dir, path, control)
+    }
+
+    /// Every file under `dir` with its bytes: what a refused operation must
+    /// leave as it was.
+    fn tree(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    out.insert(path.clone(), Vec::new());
+                    pending.push(path);
+                } else {
+                    out.insert(path.clone(), std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    /// Two bytes a character: the limit exactly, and one byte over it with
+    /// the same number of characters plus one.
+    fn names_around_the_limit() -> (String, String) {
+        let max = renderer::config::PROFILE_NAME_MAX_BYTES;
+        let at_limit = "é".repeat(max / 2);
+        assert_eq!(at_limit.len(), max);
+        let over = format!("{at_limit}x");
+        (at_limit, over)
+    }
+
+    /// The invariant: no name longer than the limit enters through a control
+    /// command. Create and rename are the two that bring a name in; each
+    /// refuses on `save_error`, without quoting the name, and leaves the
+    /// config, the directory beside it and the published list as they were.
+    #[test]
+    fn create_and_rename_refuse_an_over_long_name_and_change_nothing() {
+        let (dir, path, control) = two_profiles_in_a_temp_dir();
+        let before = tree(dir.path());
+        let info = control.profiles_info();
+        let (_, over) = names_around_the_limit();
+        // What the defect was reported with: a name no datagram carries.
+        let huge = "n".repeat(70_000);
+        // Padding does not count, but does not hide a long name either.
+        let padded = format!("  {over}  ");
+
+        for name in [over.as_str(), huge.as_str(), padded.as_str()] {
+            for (addr, args) in [
+                (osc_contract::CONTROL_PROFILE_CREATE, vec![name]),
+                (osc_contract::CONTROL_PROFILE_RENAME, vec!["b", name]),
+                // The active profile's name is no more open than another's.
+                (osc_contract::CONTROL_PROFILE_RENAME, vec!["a", name]),
+                // Nor is a profile that does not exist a way in.
+                (osc_contract::CONTROL_PROFILE_RENAME, vec!["nope", name]),
+            ] {
+                let errors = run(&control, addr, &args);
+                assert!(
+                    errors
+                        .iter()
+                        .any(|e| e.contains("too long") && e.len() < 200),
+                    "{addr} ({} bytes): {errors:?}",
+                    name.len()
+                );
+                assert_eq!(tree(dir.path()), before, "{addr}");
+                let after = control.profiles_info();
+                assert_eq!(
+                    (after.active, after.names),
+                    (info.active.clone(), info.names.clone())
+                );
+                assert!(control.config_dirty.load(Ordering::Relaxed));
+            }
+        }
+        // A switch brings no name in: an unknown one, however long, is not
+        // created.
+        run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &[&over]);
+        run(
+            &control,
+            osc_contract::CONTROL_PROFILE_SWITCH,
+            &[&over, "save"],
+        );
+        let config = Config::load_or_default(&path);
+        assert_eq!(config.profile_names(), ["a", "b"]);
+        assert_eq!(config.active_profile_name(), "a");
+    }
+
+    /// The limit counts bytes of UTF-8, after trimming: a multi-byte name of
+    /// exactly that many is accepted by create and by rename.
+    #[test]
+    fn a_multi_byte_name_at_the_limit_is_accepted() {
+        let (_dir, path, control) = two_profiles_in_a_temp_dir();
+        let (at_limit, _) = names_around_the_limit();
+        let padded = format!(" {at_limit} ");
+        let errors = run(&control, osc_contract::CONTROL_PROFILE_CREATE, &[&padded]);
+        assert!(errors.iter().all(String::is_empty), "{errors:?}");
+        assert!(
+            Config::load_or_default(&path)
+                .profiles
+                .contains_key(&at_limit)
+        );
+
+        let other = "音".repeat(renderer::config::PROFILE_NAME_MAX_BYTES / 3);
+        let errors = run(
+            &control,
+            osc_contract::CONTROL_PROFILE_RENAME,
+            &["b", &other],
+        );
+        assert!(errors.iter().all(String::is_empty), "{errors:?}");
+        assert_eq!(
+            Config::load_or_default(&path).profile_names(),
+            ["a".to_string(), at_limit, other]
+        );
+    }
+
+    /// A name that is empty once trimmed was already refused by the config;
+    /// it now is before create writes the filter files, and it says so.
+    #[test]
+    fn a_blank_name_is_refused_before_anything_is_written() {
+        let (dir, _path, control) = two_profiles_in_a_temp_dir();
+        let before = tree(dir.path());
+        for (addr, args) in [
+            (osc_contract::CONTROL_PROFILE_CREATE, &[" \t "][..]),
+            (osc_contract::CONTROL_PROFILE_CREATE, &[""][..]),
+            (osc_contract::CONTROL_PROFILE_RENAME, &["b", "  "][..]),
+        ] {
+            let errors = run(&control, addr, args);
+            assert!(
+                errors.iter().any(|e| e.contains("name is empty")),
+                "{addr}: {errors:?}"
+            );
+            assert_eq!(tree(dir.path()), before, "{addr}");
+        }
+    }
+
+    /// A `config.yaml` written before the limit may hold a longer name. It is
+    /// neither renamed nor dropped: the profile loads, is switched to and
+    /// away from, renamed to a valid name and deleted, and renaming it to its
+    /// own name stays a no-op. Another over-long name is still refused.
+    #[test]
+    fn an_over_long_name_already_in_the_file_is_switched_renamed_and_deleted() {
+        let (_dir, path, control) = two_profiles_in_a_temp_dir();
+        let old = "p".repeat(renderer::config::PROFILE_NAME_MAX_BYTES * 3);
+        let older = format!("{old}2");
+        let mut config = Config::load_or_default(&path);
+        for name in [&old, &older] {
+            let render = config.render.clone().unwrap();
+            config.profiles.insert(name.clone(), render);
+        }
+        config.save(&path).unwrap();
+        control.set_profiles_info(config.profiles_info());
+        let active = |path: &std::path::Path| {
+            Config::load_or_default(path)
+                .active_profile_name()
+                .to_string()
+        };
+
+        run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &[&old]);
+        assert_eq!(active(&path), old);
+        assert_eq!(control.profiles_info().active, old);
+        // A Save under that name writes a measured filter into a directory
+        // named after it (the switch dropped the unsaved one).
+        {
+            use renderer::output_correction::FilterSamples;
+            let speaker = control.editable_layout().speakers[2].name.clone();
+            let mut inline = std::collections::BTreeMap::new();
+            inline.insert(
+                speaker,
+                Arc::new(FilterSamples::new(48_000, vec![0.5, 0.25], 48_000).unwrap()),
+            );
+            control.live.write().inline_filters = Arc::new(inline);
+            control.mark_dirty();
+        }
+        runtime_control::persist::save_live_config(&control, None).expect("save under a long name");
+        let filters = path.parent().unwrap().join("room-correction").join(&old);
+        assert_eq!(std::fs::read_dir(&filters).unwrap().count(), 1);
+        run(
+            &control,
+            osc_contract::CONTROL_PROFILE_RENAME,
+            &[&old, &old],
+        );
+        assert_eq!(active(&path), old);
+        let errors = run(
+            &control,
+            osc_contract::CONTROL_PROFILE_RENAME,
+            &[&old, &format!("{old}3")],
+        );
+        assert!(errors.iter().any(|e| e.contains("too long")), "{errors:?}");
+        assert_eq!(active(&path), old);
+
+        run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["a"]);
+        run(&control, osc_contract::CONTROL_PROFILE_DELETE, &[&older]);
+        run(
+            &control,
+            osc_contract::CONTROL_PROFILE_RENAME,
+            &[&old, "main"],
+        );
+        assert_eq!(
+            Config::load_or_default(&path).profile_names(),
+            ["a", "b", "main"]
+        );
+        assert_eq!(control.profiles_info().names, ["a", "b", "main"]);
+    }
+
+    /// What the limit is for: the profile list reaches a datagram client
+    /// whatever the names are. A control character costs six bytes in JSON,
+    /// the most a byte of a name can; 160 such names of the longest length
+    /// still make one datagram.
+    #[test]
+    fn the_profiles_state_fits_a_datagram_with_the_worst_names() {
+        let control = fixture_control();
+        // Distinct names of U+0001 and U+0002 only: every byte of every
+        // name costs six.
+        let names: Vec<String> = (0..160u32)
+            .map(|n| {
+                let name: String = (0..renderer::config::PROFILE_NAME_MAX_BYTES)
+                    .map(|bit| {
+                        if bit < 8 && (n >> bit) & 1 == 1 {
+                            '\u{2}'
+                        } else {
+                            '\u{1}'
+                        }
+                    })
+                    .collect();
+                renderer::config::check_new_profile_name(&name).expect("a name create accepts");
+                name
+            })
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|name| serde_json::to_string(name).unwrap().len() == 6 * name.len() + 2)
+        );
+        control.set_profiles_info(renderer::live_params::ProfilesInfo {
+            active: names[0].clone(),
+            names,
+        });
+        let bundle = rosc::OscPacket::Bundle(rosc::OscBundle {
+            timetag: rosc::OscTime {
+                seconds: 0,
+                fractional: 1,
+            },
+            content: vec![
+                rosc::OscPacket::Message(OscMessage {
+                    addr: osc_contract::STATE_PROFILES.to_string(),
+                    args: vec![OscType::String(
+                        runtime_control::snapshot::profiles_state_json(&control),
+                    )],
+                }),
+                // The generation message a state publication carries.
+                rosc::OscPacket::Message(OscMessage {
+                    addr: osc_contract::STATE_PROFILES.to_string(),
+                    args: vec![OscType::Long(0); 4],
+                }),
+            ],
+        });
+        let size = rosc::encoder::encode(&bundle).unwrap().len();
+        assert!(
+            size <= crate::osc::export::MAX_STATE_DATAGRAM,
+            "{size} bytes"
+        );
     }
 
     /// Rename and delete are bookkeeping: the edit stays unsaved.
