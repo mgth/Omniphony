@@ -353,8 +353,9 @@ fn apply_control_effects(
     // Persist before notifying, so a client reacting to the notification by
     // reading the config finds the change already there.
     let persisted = runtime_control::persist::persist_ops(control, &effects.persist);
-    // A value the write could not place (a capture of a sensor the file does
-    // not name, a failed write) is unsaved: the Save is offered for it.
+    // A capture that did not reach the file (no place for it there yet, or a
+    // failed write) is unsaved: the Save is offered for it. A cadence that
+    // failed to reach it is only logged.
     if effects.mark_dirty || !persisted {
         notify_changed(control, host, socket, clients, effects.notify);
     } else if effects.publish_only {

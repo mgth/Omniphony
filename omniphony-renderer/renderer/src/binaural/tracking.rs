@@ -365,10 +365,10 @@ pub struct HeadTracking {
     /// writes make one) neither copies nor compares the text.
     pub address: Option<Arc<str>>,
     /// While `address` is off: the address whose sensor the OSC frames
-    /// belong to (the config's `osc_sensor`, or the address turned off),
-    /// so that what this state writes into a config (a Save, a handoff, a
-    /// new profile) names that sensor, and its frames go with it. `None`
-    /// while `address` is set.
+    /// belong to (the config's `osc_sensor`, or the last address left with
+    /// a frame other than neutral), so that what this state writes into a
+    /// config (a Save, a handoff, a new profile) names that sensor, and its
+    /// frames go with it. Not read while `address` is set.
     pub osc_sensor: Option<Arc<str>>,
     /// Value format of the payload.
     pub format: HeadTrackingFormat,
