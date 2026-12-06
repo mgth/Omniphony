@@ -542,6 +542,7 @@ fn listener_loop(
     // serves one, datagrams otherwise (see `link`).
     let mut link = Link::Datagram;
     let mut backoff = Backoff::default();
+    let mut stale_object_test: Option<Vec<OscType>> = None;
     let mut next_tcp_probe = Instant::now() + TCP_PROBE_INTERVAL;
 
     if let Some(addr) = register {
@@ -642,6 +643,9 @@ fn listener_loop(
                 );
                 if outcome.producer_changed {
                     playout.reset();
+                }
+                if let Some(args) = outcome.stale_object_test.take() {
+                    stale_object_test = Some(args);
                 }
                 model.playout_delay = playout.delay(Instant::now());
                 // Asked here, where the model is locked anyway:
@@ -852,6 +856,22 @@ fn listener_loop(
         }
 
         stats.stream_link.store(link.is_stream(), Ordering::Relaxed);
+        // After the controls of this pass: whatever moved the test before
+        // the renderer was known to be another one was queued by then (the
+        // view is refused from the moment the model is reset), so this is
+        // the last the renderer hears of it.
+        if let Some(mut args) = stale_object_test.take()
+            && let Some(addr) = register
+        {
+            args[0] = OscType::Int(0);
+            send_args(
+                &mut link,
+                &socket,
+                addr,
+                crate::osc_contract::CONTROL_OBJECT_TEST,
+                args,
+            );
+        }
         if stop.cancelled() {
             stats.registered.store(false, Ordering::Relaxed);
             stats.stream_link.store(false, Ordering::Relaxed);
@@ -1014,6 +1034,9 @@ struct PacketOutcome {
     /// Said by the caller: the packet came over a connection closed since.
     /// An acknowledgement in it acknowledges nothing any more.
     closed_link: bool,
+    /// The object test as the renderer of before was last told, when
+    /// another renderer answers: to be turned off on this one.
+    stale_object_test: Option<Vec<OscType>>,
 }
 
 impl Default for Change {
@@ -1093,6 +1116,10 @@ fn apply_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut Pa
                     .producer_epoch
                     .is_some_and(|previous| previous != epoch);
                 if changed {
+                    // An object test the renderer of before was playing:
+                    // this one may have been told to move it before it was
+                    // known to be another one, and so be playing it.
+                    out.stale_object_test = live.object_test_on.clone();
                     reset_connection_model(live);
                     out.producer_changed = true;
                     stats.registered.store(false, Ordering::Relaxed);
@@ -2653,5 +2680,45 @@ mod empty_layout_tests {
         }
         assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), true));
         assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), false));
+    }
+}
+
+#[cfg(test)]
+mod stale_object_test_tests {
+    use super::*;
+
+    /// A renderer that came back on the same address may have been told to
+    /// move an object test before it was known to be another one, and so
+    /// be playing it: the test is ended for the view, and what the renderer
+    /// of before was last told is handed to the listener to turn off.
+    #[test]
+    fn a_renderer_that_came_back_is_told_to_stop_the_object_test_of_before() {
+        let stats = OscStats::new();
+        let mut live = Live::new(crate::model::app_state::AppState::new(Vec::new()));
+        let ack = |epoch: i32| OscMessage {
+            addr: "/omniphony/heartbeat/ack".into(),
+            args: vec![OscType::Int(epoch), OscType::Int(0)],
+        };
+        let mut out = PacketOutcome::default();
+        handle_message(&ack(1), &mut live, &stats, &mut out);
+        assert!(out.stale_object_test.is_none());
+        let told = vec![OscType::Int(1), OscType::Float(0.5)];
+        live.object_test_on = Some(told.clone());
+        // The same renderer again: nothing.
+        let mut out = PacketOutcome::default();
+        handle_message(&ack(1), &mut live, &stats, &mut out);
+        assert!(out.stale_object_test.is_none());
+        assert_eq!(live.object_test_ended, 0);
+        // Another one.
+        let mut out = PacketOutcome::default();
+        handle_message(&ack(2), &mut live, &stats, &mut out);
+        assert_eq!(out.stale_object_test, Some(told));
+        assert!(live.object_test_on.is_none());
+        assert_eq!(live.object_test_ended, 1);
+        // And no test playing: nothing to stop.
+        let mut out = PacketOutcome::default();
+        handle_message(&ack(3), &mut live, &stats, &mut out);
+        assert!(out.stale_object_test.is_none());
+        assert_eq!(live.object_test_ended, 1);
     }
 }
