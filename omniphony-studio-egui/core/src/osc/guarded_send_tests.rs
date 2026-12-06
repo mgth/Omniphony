@@ -329,15 +329,114 @@ fn a_command_queued_behind_a_reconnection_carries_the_owner_of_its_issue() {
     }
 }
 
-/// A quit queued behind a reconnection is for the renderer connected to,
-/// whichever it is: it is kept, issued anew for that one, and leaves as
-/// any command does, once that renderer has said what it speaks. Guarded
-/// for its owner, or plain to an older one; never plain on a guess.
+fn quit() -> Control {
+    Control::Send {
+        address: c::CONTROL_QUIT.into(),
+        args: vec![],
+    }
+}
+
+/// The next thing the renderer gets is a quit, as a plain message.
+fn gets_a_plain_quit(renderer: &Renderer, when: &str) {
+    match renderer.next() {
+        Some(OscPacket::Message(m)) => {
+            assert_eq!(m.addr, c::CONTROL_QUIT, "{when}");
+            assert!(m.args.is_empty(), "{when}");
+        }
+        other => panic!("a plain quit, {when}: {other:?}"),
+    }
+}
+
+/// A quit is for the renderer connected to, whatever it is: it leaves at
+/// once and plain while that renderer has said nothing of itself, where
+/// any other command waits.
 #[test]
-fn a_quit_queued_behind_a_reconnection_is_for_the_new_renderer() {
-    for revision in [12, 11] {
+fn a_quit_leaves_at_once_to_a_renderer_that_has_said_nothing() {
+    let renderer = Renderer::new();
+    let mut studio = studio(&renderer);
+    assert!(!studio.stats.issue.now().2, "nothing said yet");
+    studio.tx.send(quit()).unwrap();
+    gets_a_plain_quit(&renderer, "before the renderer said what it is");
+    assert!(renderer.heard_nothing(&studio), "once");
+    studio.worker.shutdown();
+}
+
+/// A quit is a plain message to an older renderer and to one that checks
+/// guards alike: never a bundle. No stamp decides it: one that names
+/// another owner, another kind of engine or another connection, which
+/// holds back any other command, leaves a quit as it is.
+#[test]
+fn a_quit_is_plain_to_any_renderer_whatever_its_stamp() {
+    for revision in [11, 12] {
+        let renderer = Renderer::new();
+        let mut studio = studio(&renderer);
+        let shown = if revision >= 12 {
+            renderer.describe(studio.port, 12, Some(A));
+            Issued::Guarded(A)
+        } else {
+            renderer.describe(studio.port, 11, None);
+            Issued::Plain { session: 0 }
+        };
+        studio.issued_becomes(shown);
+        studio.tx.send(quit()).unwrap();
+        gets_a_plain_quit(&renderer, &format!("as issued now, revision {revision}"));
+        for stamp in [
+            Issued::Guarded(A),
+            Issued::Guarded(Owner {
+                instance_epoch: A.instance_epoch + 1,
+                profile_generation: 0,
+            }),
+            Issued::Plain { session: 0 },
+            Issued::Plain { session: 7 },
+            Issued::Unknown { session: 0 },
+            Issued::Unknown { session: 7 },
+        ] {
+            studio.tx.send_as(stamp, quit()).unwrap();
+            gets_a_plain_quit(&renderer, &format!("{stamp:?}, revision {revision}"));
+        }
+        assert!(renderer.heard_nothing(&studio));
+        studio.worker.shutdown();
+    }
+}
+
+/// A quit queued behind a reconnection is sent at once to the renderer
+/// connected to, plain, before that renderer has said anything: the exit
+/// paths count on it within their grace period. The command queued with
+/// it is given up, and the renderer of before gets neither.
+#[test]
+fn a_quit_queued_behind_a_reconnection_goes_to_the_new_renderer_at_once() {
+    let old = Renderer::new();
+    let new = Renderer::new();
+    let mut studio = studio(&old);
+    old.describe(studio.port, 12, Some(A));
+    studio.issued_becomes(Issued::Guarded(A));
+    {
+        let _frame = studio.stats.apply_gate.lock();
+        studio
+            .tx
+            .send(Control::Reconnect {
+                request: 1,
+                target: new.addr(),
+            })
+            .unwrap();
+        studio.tx.send(edit(1.0)).unwrap();
+        studio.tx.send(quit()).unwrap();
+    }
+    gets_a_plain_quit(&new, "with nothing said by the new renderer");
+    assert!(!studio.stats.issue.now().2, "it has said nothing");
+    assert!(new.heard_nothing(&studio), "the edit of before is not sent");
+    assert!(old.stays_silent());
+    studio.worker.shutdown();
+}
+
+/// Behind two reconnections a quit goes to the last renderer, once; one
+/// queued between the two goes to the renderer connected to in its turn.
+#[test]
+fn a_quit_queued_behind_two_reconnections_goes_to_the_last_renderer() {
+    for between in [false, true] {
         let old = Renderer::new();
-        let new = Renderer::new();
+        let middle = Renderer::new();
+        let last = Renderer::new();
         let mut studio = studio(&old);
         old.describe(studio.port, 12, Some(A));
         studio.issued_becomes(Issued::Guarded(A));
@@ -347,35 +446,126 @@ fn a_quit_queued_behind_a_reconnection_is_for_the_new_renderer() {
                 .tx
                 .send(Control::Reconnect {
                     request: 1,
-                    target: new.addr(),
+                    target: middle.addr(),
                 })
                 .unwrap();
+            if between {
+                studio.tx.send(quit()).unwrap();
+            }
             studio
                 .tx
-                .send(Control::Send {
-                    address: c::CONTROL_QUIT.into(),
-                    args: vec![],
+                .send(Control::Reconnect {
+                    request: 2,
+                    target: last.addr(),
                 })
                 .unwrap();
-        }
-        studio.issued_becomes(Issued::Unknown { session: 1 });
-        assert!(new.heard_nothing(&studio), "not before it said what it is");
-        if revision >= 12 {
-            new.describe(studio.port, 12, Some(b()));
-            let sent = new.next().expect("the quit");
-            let (owner, addresses) = well_formed(as_bundle(&sent));
-            assert_eq!(owner, b(), "for the renderer connected to");
-            assert_eq!(addresses, [c::CONTROL_QUIT]);
-        } else {
-            new.describe(studio.port, 11, None);
-            match new.next() {
-                Some(OscPacket::Message(m)) => assert_eq!(m.addr, c::CONTROL_QUIT),
-                other => panic!("plain, to an older renderer: {other:?}"),
+            if !between {
+                studio.tx.send(quit()).unwrap();
             }
+        }
+        if between {
+            gets_a_plain_quit(&middle, "queued while connecting to it");
+            assert!(last.heard_nothing(&studio), "not sent twice");
+        } else {
+            gets_a_plain_quit(&last, "behind both");
+            assert!(last.heard_nothing(&studio), "once");
+            assert!(middle.stays_silent());
         }
         assert!(old.stays_silent());
         studio.worker.shutdown();
     }
+}
+
+/// A quit does not wait behind what the listener holds: it leaves at
+/// once, and what was held still waits, in order, for the renderer to say
+/// what it is.
+#[test]
+fn a_quit_leaves_ahead_of_what_the_listener_holds() {
+    let renderer = Renderer::new();
+    let mut studio = studio(&renderer);
+    studio.tx.send(edit(1.0)).unwrap();
+    studio.tx.send(edit(2.0)).unwrap();
+    assert!(renderer.heard_nothing(&studio), "held");
+    studio.tx.send(quit()).unwrap();
+    gets_a_plain_quit(&renderer, "while two commands are held");
+    assert!(renderer.heard_nothing(&studio), "still held");
+    renderer.describe(studio.port, 12, Some(A));
+    for value in [1.0, 2.0] {
+        let sent = renderer.next().expect("what was held");
+        let bundle = as_bundle(&sent);
+        assert_eq!(well_formed(bundle).0, A);
+        assert_eq!(
+            bundle.content[1],
+            OscPacket::Message(OscMessage {
+                addr: c::CONTROL_ROOM_RATIO_REAR.into(),
+                args: vec![OscType::Float(value)],
+            })
+        );
+    }
+    studio.worker.shutdown();
+}
+
+/// With as many commands held as may be, a quit still leaves at once, and
+/// takes the place of none of them: all are sent once the renderer has
+/// said what it is.
+#[test]
+fn a_quit_leaves_when_the_listener_holds_all_it_may() {
+    let renderer = Renderer::new();
+    let mut studio = studio(&renderer);
+    for value in 0..HELD_MAX {
+        studio.tx.send(edit(value as f32)).unwrap();
+    }
+    assert!(renderer.heard_nothing(&studio), "held");
+    studio.tx.send(quit()).unwrap();
+    gets_a_plain_quit(&renderer, "with the held queue full");
+    renderer.describe(studio.port, 11, None);
+    for value in 0..HELD_MAX {
+        match renderer.next() {
+            Some(OscPacket::Message(m)) => {
+                assert_eq!(m.addr, c::CONTROL_ROOM_RATIO_REAR);
+                assert_eq!(m.args, [OscType::Float(value as f32)], "none given up");
+            }
+            other => panic!("the held command {value}: {other:?}"),
+        }
+    }
+    studio.worker.shutdown();
+}
+
+/// A quit issued during a frame leaves during the frame: it waits for no
+/// gate, as any command. One sent inside a group is not of the group: the
+/// group's commands so far leave first, in one bundle, then the quit
+/// plain, then the rest.
+#[test]
+fn a_quit_leaves_during_a_frame_and_out_of_its_group() {
+    let renderer = Renderer::new();
+    let mut studio = studio(&renderer);
+    renderer.describe(studio.port, 12, Some(A));
+    studio.issued_becomes(Issued::Guarded(A));
+    studio.stats.apply_gate.hold_frame();
+    studio.tx.send(quit()).unwrap();
+    gets_a_plain_quit(&renderer, "while a frame holds the gate");
+    studio.tx.grouped(|| {
+        studio.tx.send(edit(1.0)).unwrap();
+        studio.tx.send(edit(2.0)).unwrap();
+        studio.tx.send(quit()).unwrap();
+        studio.tx.send(edit(3.0)).unwrap();
+    });
+    let first = renderer.next().expect("the group so far");
+    assert_eq!(
+        well_formed(as_bundle(&first)),
+        (
+            A,
+            vec![
+                c::CONTROL_ROOM_RATIO_REAR.to_owned(),
+                c::CONTROL_ROOM_RATIO_REAR.to_owned()
+            ]
+        )
+    );
+    gets_a_plain_quit(&renderer, "out of its group");
+    let rest = renderer.next().expect("the rest of the group");
+    assert_eq!(well_formed(as_bundle(&rest)).1.len(), 1);
+    studio.stats.apply_gate.release_frame();
+    studio.worker.shutdown();
 }
 
 /// The commands of one commit are one bundle, in order.

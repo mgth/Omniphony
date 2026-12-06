@@ -866,7 +866,10 @@ fn listener_loop(
                         // that waits for no frame, carries the new one and
                         // keeps its turn. What is not a command to a renderer
                         // (this listener's own settings, a later reconnection)
-                        // keeps its turn too.
+                        // keeps its turn too, and so does a quit: a renderer
+                        // told to quit is the one connected to, whichever it
+                        // is, and it is sent as soon as this is done, plain
+                        // (`guard::unstamped`).
                         let mut dropped = 0usize;
                         // (What an earlier reconnection kept is behind this
                         // one too. What is held was issued before either, not
@@ -880,17 +883,8 @@ fn listener_loop(
                                 continue;
                             }
                             match behind.control {
-                                // (A renderer told to quit is the one connected to,
-                                // whichever it is: the exit paths count on it. It is
-                                // issued anew, for that one, and leaves as any
-                                // command does: once it has said what it speaks.)
-                                Control::Send { ref address, .. }
-                                    if address == crate::osc_contract::CONTROL_QUIT =>
-                                {
-                                    kept.push_back(Queued {
-                                        issued: fresh,
-                                        control: behind.control,
-                                    });
+                                Control::Send { ref address, .. } if guard::unstamped(address) => {
+                                    kept.push_back(behind);
                                 }
                                 Control::Send { .. } => dropped += 1,
                                 Control::SendGroup { ref messages } => dropped += messages.len(),
@@ -1420,6 +1414,10 @@ fn give_up(queued: Queued, stats: &OscStats) {
 /// never as a plain message (`guard::route`). Returns it when it is to be
 /// kept for later: what answers has not said what it is.
 ///
+/// A quit is the exception to all of it (`guard::unstamped`): it is sent
+/// here and now, plain, to the renderer connected to, whatever it was
+/// issued under, whatever that renderer has said, and never kept.
+///
 /// Without a target it is dropped, as it always was.
 fn send_queued(
     link: &mut Link,
@@ -1430,6 +1428,18 @@ fn send_queued(
     close_waits: bool,
     queued: Queued,
 ) -> Option<Queued> {
+    let queued = match queued.control {
+        Control::Send { address, args } if guard::unstamped(&address) => {
+            if let Some(to) = to {
+                send_args(link, socket, to, &address, args);
+            }
+            return None;
+        }
+        control => Queued {
+            issued: queued.issued,
+            control,
+        },
+    };
     let (now, session, said) = stats.issue.now();
     // A close not applied yet: what is published is the registration it
     // ends, and what answers now has said nothing.
@@ -1981,20 +1991,32 @@ mod connection_tests {
             args: vec![],
         })
         .unwrap();
+        // A quit too, whatever it was issued under.
+        tx.send_as(
+            Issued::Unknown { session: 9 },
+            Control::Send {
+                address: crate::osc_contract::CONTROL_QUIT.into(),
+                args: vec![],
+            },
+        )
+        .unwrap();
         let mut observed = false;
+        let mut quit = false;
         let mut buffer = [0; 2048];
         for _ in 0..8 {
             let Ok((size, _)) = renderer.recv_from(&mut buffer) else {
                 break;
             };
-            if let Ok((_, OscPacket::Message(message))) = decoder::decode_udp(&buffer[..size])
-                && message.addr == "/test/stop"
-            {
-                observed = true;
+            if let Ok((_, OscPacket::Message(message))) = decoder::decode_udp(&buffer[..size]) {
+                observed |= message.addr == "/test/stop";
+                quit |= message.addr == crate::osc_contract::CONTROL_QUIT;
+            }
+            if observed && quit {
                 break;
             }
         }
         assert!(observed, "the control waited for the frame");
+        assert!(quit, "the quit waited for the frame");
         assert_eq!(
             stats.packets.load(Ordering::Relaxed),
             WAITING_MAX as u64,
@@ -2948,7 +2970,7 @@ mod stream_link_tests {
     /// The stream closes behind a frame, and the link is made anew at once:
     /// what is published is still the registration the close ends, while
     /// whatever answers the new link has said nothing. A command queued
-    /// meanwhile is not sent to it.
+    /// meanwhile is not sent to it; a quit is, as always.
     #[test]
     fn nothing_is_sent_while_a_close_waits_behind_a_frame() {
         let engine = FakeEngine::new(true);
@@ -2985,6 +3007,11 @@ mod stream_link_tests {
             args: vec![OscType::Float(1.0)],
         })
         .unwrap();
+        tx.send(Control::Send {
+            address: crate::osc_contract::CONTROL_QUIT.into(),
+            args: vec![],
+        })
+        .unwrap();
         // Sent plain in its turn, whatever is known: what arrives before it
         // was sent before it.
         tx.send(Control::RefreshState).unwrap();
@@ -2993,13 +3020,18 @@ mod stream_link_tests {
             crate::osc_contract::HEARTBEAT,
             crate::osc_contract::CONTROL_METERING,
         ];
-        let next = std::iter::from_fn(|| read_message(&mut again))
-            .find(|m| !session.contains(&m.addr.as_str()))
-            .map(|m| m.addr);
+        let got: Vec<String> = std::iter::from_fn(|| read_message(&mut again))
+            .filter(|m| !session.contains(&m.addr.as_str()))
+            .map(|m| m.addr)
+            .take(2)
+            .collect();
         assert_eq!(
-            next.as_deref(),
-            Some(crate::osc_contract::CONTROL_STATE_REFRESH),
-            "the command was not sent ahead of the close"
+            got,
+            [
+                crate::osc_contract::CONTROL_QUIT,
+                crate::osc_contract::CONTROL_STATE_REFRESH
+            ],
+            "the quit, and the command not sent ahead of the close"
         );
         stats.apply_gate.release_frame();
         worker.shutdown();

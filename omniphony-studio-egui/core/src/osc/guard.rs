@@ -22,6 +22,13 @@
 //! - The listener, the one encoder, sends a stamped command as a guarded
 //!   bundle and never as a plain message ([`Bundler`]).
 //!
+//! One command is outside all of it: `quit` ([`unstamped`]). It is for the
+//! renderer connected to, whichever it is and whatever it has said, and the
+//! exit paths count on it within their grace period. It leaves plain and
+//! alone, in its turn at the listener's next pass: never guarded, never
+//! held, never in a group, and sent even in another connection than the
+//! one it was issued in.
+//!
 //! An engine older than revision 12 feeds every bundle to head tracking and
 //! applies none of its controls: it is sent plain messages, as before, and
 //! the window stays open there.
@@ -175,7 +182,8 @@ pub fn control_channel(issue: Arc<IssueCell>) -> (ControlTx, ControlRx) {
 impl ControlTx {
     /// Queue `control`, issued under what is shown now. Inside
     /// [`Self::grouped`], on the thread that opened it, a message joins the
-    /// group and anything else is queued after what the group holds so far.
+    /// group and anything else (a quit included: [`unstamped`]) is queued
+    /// after what the group holds so far.
     pub fn send(&self, control: Control) -> Result<(), SendError<Control>> {
         let me = std::thread::current().id();
         let mut groups = self.groups.lock().unwrap();
@@ -184,7 +192,9 @@ impl ControlTx {
             return self.queue(self.issue.get(), control);
         };
         match control {
-            Control::Send { address, args } => {
+            // (A quit is not of the group: it leaves alone, after what
+            // the group holds so far, as anything that is not a message.)
+            Control::Send { address, args } if !unstamped(&address) => {
                 group.messages.push(OscMessage {
                     addr: address,
                     args,
@@ -239,7 +249,8 @@ impl ControlTx {
     /// listener split it (see [`Bundler::send`]: each part is then guarded
     /// for the same owner). Toward an older engine, its messages in order.
     /// Nested, it is the same group. What the group still holds is not
-    /// queued if `work` panics.
+    /// queued if `work` panics. A quit sent inside it is not of the group
+    /// ([`unstamped`]): it cuts the group in two, each part guarded apart.
     pub fn grouped<R>(&self, work: impl FnOnce() -> R) -> R {
         struct Close<'a>(&'a ControlTx);
         impl Drop for Close<'_> {
@@ -361,13 +372,29 @@ impl ControlRx {
 pub(crate) fn guardable(address: &str) -> bool {
     address.starts_with("/omniphony/control/")
         && address != CONTROL_GUARD
+        && !unstamped(address)
         && address != crate::osc_contract::CONTROL_STATE_REFRESH
         && address != crate::osc_contract::CONTROL_MEASUREMENT
 }
 
+/// The one command no stamp decides: `quit`. A renderer told to quit is the
+/// one connected to, whichever it is; the exit paths wait a short grace
+/// period for it and then kill. The listener sends it at once and plain,
+/// whatever it was issued under and whatever what answers has said
+/// (`send_queued`), [`ControlTx::send`] keeps it out of a group, and the
+/// encoder never puts it in a bundle ([`guardable`]).
+///
+/// A quit is only ever a lone `Control::Send`: that is the shape the
+/// listener exempts. Nothing sends one counted, and a group built by hand
+/// around one would be routed as a group, the quit with it.
+pub(crate) fn unstamped(address: &str) -> bool {
+    address == crate::osc_contract::CONTROL_QUIT
+}
+
 /// A control after which what the guard validated may no longer hold, as
 /// the engine has it: it may only be a bundle's last, so a bundle ends with
-/// it.
+/// it. (`quit` is in the engine's list and kept here to mirror it; this
+/// client never puts one in a bundle: [`unstamped`].)
 pub(crate) fn ends_what_is_guarded(address: &str) -> bool {
     use crate::osc_contract as c;
     [
@@ -405,7 +432,8 @@ pub(crate) enum Route {
 ///
 /// Nothing leaves before it has: a registration that ended, or a
 /// connection being made, may be answered by any engine, and one older
-/// than revision 12 would feed a bundle to head tracking.
+/// than revision 12 would feed a bundle to head tracking. (But a quit,
+/// which is not routed at all: [`unstamped`].)
 ///
 /// - Guarded: as a bundle for its owner, to whatever engine checks guards;
 ///   it checks. Not sent to an engine older than revision 12: never plain.
@@ -444,12 +472,12 @@ pub(crate) fn route(issued: Issued, now: Issued, session: u32, said: bool) -> Ro
 
 /// A control addressed to the engine instance, whatever its profile: its
 /// guard names the instance it was issued for, with the profile generation
-/// that instance is known to have at the send. A stop is not refused
+/// that instance is known to have at the send. A restart is not refused
 /// because a profile was renamed since the button was drawn; it is still
-/// refused by another instance.
+/// refused by another instance. (A quit carries no guard at all:
+/// [`unstamped`].)
 pub(crate) fn instance_scoped(address: &str) -> bool {
-    use crate::osc_contract as c;
-    [c::CONTROL_QUIT, c::CONTROL_RESTART].contains(&address)
+    address == crate::osc_contract::CONTROL_RESTART
 }
 
 /// The stamp `address` leaves with: its own, or for an
@@ -705,6 +733,9 @@ pub(crate) mod tests {
         assert!(!guardable(c::CONTROL_MEASUREMENT));
         assert!(!guardable(c::REGISTER));
         assert!(!guardable(c::HEARTBEAT));
+        // Quit is outside the guard altogether; restart is not.
+        assert!(unstamped(c::CONTROL_QUIT) && !guardable(c::CONTROL_QUIT));
+        assert!(!unstamped(c::CONTROL_RESTART) && guardable(c::CONTROL_RESTART));
         assert!(ends_what_is_guarded(c::CONTROL_SAVE_CONFIG));
         assert!(!ends_what_is_guarded(c::CONTROL_ROOM_RATIO_REAR));
     }
@@ -808,6 +839,23 @@ pub(crate) mod tests {
         assert_eq!(well_formed(as_bundle(&sent[2])).1.len(), 1);
     }
 
+    /// A quit is never in a bundle, should a group ever hold one
+    /// ([`ControlTx::send`] lets none in): the encoder sends it plain, in
+    /// its place.
+    #[test]
+    fn a_quit_is_never_in_a_bundle() {
+        use crate::osc_contract as c;
+        let quit = message(c::CONTROL_QUIT, vec![]);
+        let sent = send(A, vec![edit(1.0), quit.clone()], 65_507);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(well_formed(as_bundle(&sent[0])).1.len(), 1);
+        assert_eq!(sent[1], OscPacket::Message(quit.clone()));
+        assert_eq!(
+            send(A, vec![quit.clone()], 65_507),
+            [OscPacket::Message(quit)]
+        );
+    }
+
     /// A group larger than a packet is cut between messages, each part with
     /// its guard; a message too large on its own still goes, alone.
     #[test]
@@ -896,24 +944,25 @@ pub(crate) mod tests {
         assert_eq!(route(unknown(1), plain(2), 2, true), Route::Dropped);
     }
 
-    /// A stop or a restart is for the instance: guarded with the generation
-    /// that instance shows at the send. Anything else keeps its own, and
-    /// so does a stop issued for another instance.
+    /// A restart is for the instance: guarded with the generation that
+    /// instance shows at the send. Anything else keeps its own, and so
+    /// does a restart issued for another instance. A quit has no stamp to
+    /// move: it is sent without one.
     #[test]
-    fn a_lifecycle_control_is_guarded_for_its_instance() {
+    fn a_restart_is_guarded_for_its_instance() {
         use crate::osc_contract as c;
         let other = Owner {
             instance_epoch: 8,
             profile_generation: 0,
         };
         let (a, b) = (Issued::Guarded(A), Issued::Guarded(B));
-        assert_eq!(stamp_for(c::CONTROL_QUIT, a, b), b);
         assert_eq!(stamp_for(c::CONTROL_RESTART, a, b), b);
+        assert_eq!(stamp_for(c::CONTROL_QUIT, a, b), a);
         assert_eq!(stamp_for(c::CONTROL_SAVE_CONFIG, a, b), a);
         assert_eq!(stamp_for(c::CONTROL_ROOM_RATIO_REAR, a, b), a);
-        assert_eq!(stamp_for(c::CONTROL_QUIT, a, Issued::Guarded(other)), a);
+        assert_eq!(stamp_for(c::CONTROL_RESTART, a, Issued::Guarded(other)), a);
         assert_eq!(
-            stamp_for(c::CONTROL_QUIT, a, Issued::Plain { session: 1 }),
+            stamp_for(c::CONTROL_RESTART, a, Issued::Plain { session: 1 }),
             a
         );
     }
@@ -997,6 +1046,44 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(tx.issued(), Issued::Guarded(B));
+    }
+
+    /// A quit sent inside a group is not of the group: what the group
+    /// holds so far is queued, then the quit alone, then the rest.
+    #[test]
+    fn a_quit_is_never_of_a_group() {
+        use crate::osc_contract as c;
+        let (tx, rx, issue) = channel();
+        issue.set(Issued::Guarded(A), 0);
+        tx.grouped(|| {
+            tx.send(control(1.0)).unwrap();
+            tx.send(control(2.0)).unwrap();
+            tx.send(Control::Send {
+                address: c::CONTROL_QUIT.into(),
+                args: vec![],
+            })
+            .unwrap();
+            tx.send(control(3.0)).unwrap();
+        });
+        let shape: Vec<Option<String>> = std::iter::from_fn(|| rx.try_recv_queued().ok())
+            .map(|queued| match queued.control {
+                Control::SendGroup { messages } => {
+                    assert!(messages.iter().all(|m| !unstamped(&m.addr)));
+                    assert_eq!(messages.len(), 2);
+                    None
+                }
+                Control::Send { address, .. } => Some(address),
+                other => panic!("a message or a group: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                None,
+                Some(c::CONTROL_QUIT.to_owned()),
+                Some(c::CONTROL_ROOM_RATIO_REAR.to_owned()),
+            ]
+        );
     }
 
     /// A commit that panics queues nothing of its group, and leaves no
