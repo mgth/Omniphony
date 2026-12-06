@@ -437,13 +437,78 @@ mod tests {
         (len, reply.args)
     }
 
-    /// Every control address the engine knows, families included, is
-    /// echoed whole when refused.
+    /// Every control address the engine knows is echoed whole when refused:
+    /// the exact ones, the registry's rows under a prefix family, the
+    /// hand-wired family members (the contract names them by prefix only),
+    /// and the object mute at the largest index it parses.
     #[test]
     fn every_known_control_address_fits_the_echo() {
-        for address in osc_contract::ALL_CONTROL {
+        let mut addresses: Vec<String> = osc_contract::ALL_CONTROL
+            .iter()
+            .map(|address| address.to_string())
+            .collect();
+        addresses.extend(renderer::options::LIVE_OPTIONS.iter().filter_map(|spec| {
+            match spec.legacy_control_addr {
+                renderer::options::LegacyAddr::Prefixed { prefix, tail } => {
+                    Some(format!("{prefix}{tail}"))
+                }
+                _ => None,
+            }
+        }));
+        let families: [(&str, &[&str]); 4] = [
+            (
+                osc_contract::CONTROL_HYBRID_PREFIX,
+                &[
+                    "external_backend",
+                    "internal_backend",
+                    "metric",
+                    "curve",
+                    "curve_smoothing",
+                ],
+            ),
+            (
+                osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
+                &["enabled", "threshold", "curve", "metric", "mirror_axes"],
+            ),
+            (
+                osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
+                &["x_size", "y_size", "z_size", "z_neg_size"],
+            ),
+            (
+                osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
+                &[
+                    "azimuth_resolution",
+                    "elevation_resolution",
+                    "distance_res",
+                    "distance_max",
+                ],
+            ),
+        ];
+        for (prefix, tails) in families {
+            addresses.extend(tails.iter().map(|tail| format!("{prefix}{tail}")));
+        }
+        // The index is parsed as a `usize`.
+        addresses.push(format!(
+            "{}{}/mute",
+            osc_contract::CONTROL_OBJECT_PREFIX,
+            usize::MAX
+        ));
+        for address in &addresses {
+            // (The test sentinel `CONTROL_UNKNOWN` is catalogued, not known.)
+            assert!(
+                osc_contract::is_known_control(address) || address == osc_contract::CONTROL_UNKNOWN,
+                "{address}"
+            );
             assert!(address.len() <= ECHOED_ADDRESS_MAX, "{address}");
         }
+        // The longest is a prefixed one, longer than any exact address.
+        let longest = addresses.iter().map(String::len).max().unwrap();
+        let exact = osc_contract::ALL_CONTROL
+            .iter()
+            .map(|a| a.len())
+            .max()
+            .unwrap();
+        assert!(longest > exact, "{longest} vs {exact}");
     }
 
     /// A short address and message are echoed as sent; a long one, up to

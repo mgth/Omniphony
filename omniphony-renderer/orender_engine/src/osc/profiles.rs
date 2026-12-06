@@ -22,6 +22,37 @@ use super::gaintable::GaintableCache;
 use super::recompute::trigger_layout_recompute;
 use super::transport::{broadcast_int, broadcast_string};
 
+/// A line about a profile operation, for the log or a broadcast, bounded as
+/// a whole: it can quote a profile name a client chose, a path built from one
+/// (a correction filter's directory), or a cause that quotes another. The
+/// full names stay what lookup and persistence use. The quoted name itself
+/// is cut much shorter (`ECHOED_ADDRESS_MAX`); the whole line is given room
+/// for a cause that explains what to do. A longer line loses its middle,
+/// not its end: a cause opens with a path built from the name and ends with
+/// the reason (`File name too long`), which is what a person needs.
+fn said(line: std::fmt::Arguments<'_>) -> String {
+    const CUT: &str = "…";
+    let line = line.to_string();
+    if line.len() <= PROFILE_LINE_MAX {
+        return line;
+    }
+    let room = PROFILE_LINE_MAX - CUT.len();
+    let mut head = room / 2;
+    while !line.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = line.len() - (room - head);
+    while !line.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}{CUT}{}", &line[..head], &line[tail..])
+}
+
+/// Most bytes of a line about a profile operation, the `…` included: a
+/// refusal broadcast as `config/save_error`, or a log line. Far below a
+/// datagram, and room for a cause that quotes a path.
+pub(crate) const PROFILE_LINE_MAX: usize = 1024;
+
 pub(crate) fn broadcast_profiles_state(
     control: &Arc<RendererControl>,
     socket: &Arc<UdpSocket>,
@@ -72,7 +103,7 @@ pub(crate) fn handle_profile_message(
     // A file that fails to parse is refused outright: every operation below
     // ends in a write, which would replace it with defaults.
     let refuse = |e: anyhow::Error| {
-        let message = format!("profile operation '{shown}' refused: {e}");
+        let message = said(format_args!("profile operation '{shown}' refused: {e}"));
         log::warn!("OSC {addr}: {message}");
         broadcast_string(
             socket,
@@ -103,7 +134,7 @@ pub(crate) fn handle_profile_message(
         // half-apply its params on the previous layout while reporting
         // success.
         if let Err(e) = resolve_profile_layout(config.profiles.get(&name)) {
-            let message = format!("profile switch '{shown}' refused: {e}");
+            let message = said(format_args!("profile switch '{shown}' refused: {e}"));
             log::warn!("OSC {addr}: {message}");
             broadcast_string(
                 socket,
@@ -128,7 +159,9 @@ pub(crate) fn handle_profile_message(
     if is_switch && matches!(msg.args.get(1), Some(OscType::String(mode)) if mode == "save") {
         broadcast_string(socket, clients, osc_contract::STATE_CONFIG_SAVE_ERROR, "");
         if let Err(e) = runtime_control::persist::save_live_config(control, host_ref) {
-            let message = format!("profile switch '{shown}' not done: save failed: {e}");
+            let message = said(format_args!(
+                "profile switch '{shown}' not done: save failed: {e}"
+            ));
             log::error!("OSC {addr}: {message}");
             broadcast_string(
                 socket,
@@ -189,7 +222,7 @@ pub(crate) fn handle_profile_message(
         }
     };
     if let Err(e) = operation(&mut config) {
-        log::warn!("OSC {addr} '{name}': {e}");
+        log::warn!("{}", said(format_args!("OSC {addr} '{shown}': {e}")));
         broadcast_profiles_state(control, socket, clients);
         return true;
     }
@@ -204,14 +237,19 @@ pub(crate) fn handle_profile_message(
         config.save(&path).map(|()| {
             renderer::config::amend_live_overlay(&path, |overlay| {
                 if let Err(e) = operation(overlay) {
-                    log::warn!("OSC {addr} '{name}': not applied to the handoff overlay: {e}");
+                    log::warn!(
+                        "{}",
+                        said(format_args!(
+                            "OSC {addr} '{shown}': not applied to the handoff overlay: {e}"
+                        ))
+                    );
                 }
             });
         })
     };
     if let Err(e) = written {
-        let message = format!("profile operation failed to save config: {e}");
-        log::error!("OSC {addr} '{name}': {message}");
+        let message = said(format_args!("profile operation failed to save config: {e}"));
+        log::error!("{}", said(format_args!("OSC {addr} '{shown}': {message}")));
         broadcast_string(
             socket,
             clients,
@@ -238,8 +276,11 @@ pub(crate) fn handle_profile_message(
     // gains…) re-syncs to the post-operation state.
     broadcast_live_state(control, host, socket, clients);
     log::info!(
-        "OSC {addr}: '{name}' done (active profile '{}')",
-        config.active_profile_name()
+        "{}",
+        said(format_args!(
+            "OSC {addr}: '{shown}' done (active profile '{}')",
+            config.active_profile_name()
+        ))
     );
     true
 }
@@ -370,9 +411,12 @@ pub(crate) fn reload_config_in_place(
     broadcast_profiles_state(control, socket, clients);
     broadcast_live_state(control, host, socket, clients);
     log::info!(
-        "OSC reload_config: reloaded {} in place (active profile '{}')",
-        path.display(),
-        config.active_profile_name()
+        "{}",
+        said(format_args!(
+            "OSC reload_config: reloaded {} in place (active profile '{}')",
+            path.display(),
+            config.active_profile_name()
+        ))
     );
 }
 
@@ -702,12 +746,136 @@ mod tests {
         std::fs::write(&path, "profiles: [ unterminated\n").unwrap();
         let long = "é".repeat(20_000);
         let errors = run(&control, osc_contract::CONTROL_PROFILE_CREATE, &[&long]);
-        assert!(!errors.is_empty());
-        for error in &errors {
-            assert!(!error.contains(&long[..200]), "{} bytes", error.len());
-            assert!(error.len() < 2_000, "{} bytes", error.len());
-        }
+        assert_bounded(&errors);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Every refusal a client receives, bounded as a whole.
+    fn assert_bounded(errors: &[String]) {
+        let refusals: Vec<_> = errors.iter().filter(|e| !e.is_empty()).collect();
+        assert!(!refusals.is_empty(), "a refusal was broadcast");
+        for error in refusals {
+            assert!(
+                error.len() <= PROFILE_LINE_MAX,
+                "{} bytes: {error}",
+                error.len()
+            );
+        }
+    }
+
+    /// A name longer than a file name may be, chosen by a client: quoted
+    /// whole (or in a path), it would make every line below longer than
+    /// `PROFILE_LINE_MAX`.
+    fn long_name() -> String {
+        "n".repeat(3_000)
+    }
+
+    /// A line quoting a long name and a cause that quotes it again (a path
+    /// built from it) is bounded as a whole, not only the quote.
+    #[test]
+    fn a_profile_line_is_bounded_as_a_whole() {
+        let name = long_name();
+        let line = said(format_args!(
+            "profile operation '{}' refused: cannot create /x/{name}/room-correction: é too long",
+            super::super::transport::bounded(&name, super::super::transport::ECHOED_ADDRESS_MAX)
+        ));
+        assert!(line.len() <= PROFILE_LINE_MAX);
+        assert!(line.contains('…'));
+        assert!(line.ends_with("é too long"), "the reason is kept: {line}");
+        assert!(line.starts_with("profile operation 'nnn"));
+    }
+
+    /// Creating a profile with a measured filter no Save has written puts
+    /// the filter in a directory named after the profile: a name too long
+    /// for a file name fails there, and the refusal, which quotes that
+    /// directory, is bounded.
+    #[test]
+    fn an_inline_filter_refusal_is_bounded() {
+        use renderer::output_correction::FilterSamples;
+        let (path, control) = two_profiles_with_an_unsaved_edit("inline-refusal");
+        let speaker = control.editable_layout().speakers[2].name.clone();
+        {
+            let mut live = control.live.write();
+            let mut inline = std::collections::BTreeMap::new();
+            inline.insert(
+                speaker,
+                Arc::new(FilterSamples::new(48_000, vec![0.5, 0.25], 48_000).unwrap()),
+            );
+            live.inline_filters = Arc::new(inline);
+        }
+        runtime_control::osc::refresh_output_filters(&control);
+        let errors = run(
+            &control,
+            osc_contract::CONTROL_PROFILE_CREATE,
+            &[&long_name()],
+        );
+        assert_bounded(&errors);
+        // The reason, after the path, is kept.
+        assert!(errors.iter().any(|e| e.contains("os error")), "{errors:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A switch to a profile whose layout file is gone is refused, quoting
+    /// its name and the file's path: bounded.
+    #[test]
+    fn a_switch_refused_for_its_layout_is_bounded() {
+        let (path, control) = two_profiles_with_an_unsaved_edit("layout-refusal");
+        let name = long_name();
+        let mut config = Config::load_or_default(&path);
+        config.create_profile(&name).unwrap();
+        config.profiles.insert(
+            name.clone(),
+            RenderConfig {
+                speaker_layout: Some(path.parent().unwrap().join(format!("{name}.yaml"))),
+                ..Default::default()
+            },
+        );
+        config.save(&path).unwrap();
+        let errors = run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &[&name]);
+        assert_bounded(&errors);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A save-first switch whose save fails is refused, quoting the name.
+    #[test]
+    fn a_save_first_refusal_is_bounded() {
+        let (path, control) = two_profiles_with_an_unsaved_edit("save-refusal");
+        control.set_config_status(Some("parse_error".into()));
+        let errors = run(
+            &control,
+            osc_contract::CONTROL_PROFILE_SWITCH,
+            &[&long_name(), "save"],
+        );
+        assert_bounded(&errors);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The config cannot be written: the refusal quotes the cause, bounded.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_failure_is_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        let (path, control) = two_profiles_with_an_unsaved_edit("write-refusal");
+        let dir = path.parent().unwrap().to_path_buf();
+        // Writable again and removed however the test ends.
+        struct Restore(std::path::PathBuf, std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+                let _ = std::fs::set_permissions(&self.1, std::fs::Permissions::from_mode(0o644));
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _restore = Restore(dir.clone(), path.clone());
+        // Neither replaced nor written in place.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // A process that may write anyway (root) cannot see this failure.
+        let writable = std::fs::OpenOptions::new().append(true).open(&path).is_ok();
+        let errors = run(&control, osc_contract::CONTROL_PROFILE_DELETE, &["b"]);
+        if !writable {
+            assert_bounded(&errors);
+        }
     }
 
     /// The engine came up on defaults because the file failed to parse, and

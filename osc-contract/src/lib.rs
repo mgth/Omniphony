@@ -507,9 +507,12 @@ pub const STATE_CONFIG_SAVE_ERROR: &str = "/omniphony/state/config/save_error";
 /// A control the engine did not apply, sent back to its sender only: args
 /// `[address (string), code (string), message (string)]`. `code` is one of the
 /// `CONTROL_ERROR_*` values; `message` is for a person. `address` is empty when
-/// the datagram could not be decoded at all. Both are bounded: an `address`
-/// longer than 64 bytes comes back cut to 64, a `message` longer than 256
-/// cut to 256, each marked with a trailing `…`.
+/// the datagram could not be decoded at all. Both are bounded, in UTF-8 bytes
+/// with the marker included: `address` to 64, `message` to 256; one longer is
+/// cut on a character boundary and ends in `…` (3 bytes). Every control
+/// address this contract defines, in its canonical form (an object index
+/// without leading zeros or sign), prefixed families included, fits and comes
+/// back whole.
 ///
 /// Silence still does not mean success: a handler that takes the message and
 /// then finds nothing to change sends nothing either.

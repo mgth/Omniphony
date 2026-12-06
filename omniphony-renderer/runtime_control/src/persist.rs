@@ -76,9 +76,17 @@ pub fn write_inline_filters(control: &RendererControl, config_path: &Path) -> Re
     });
     control.live.write().inline_filters = Default::default();
     crate::osc::refresh_output_filters(control);
+    // The name a client chose, cut for the log (a char boundary at most 64
+    // bytes in); the files are under its whole name.
+    let mut shown = profile.len().min(64);
+    while !profile.is_char_boundary(shown) {
+        shown -= 1;
+    }
+    let cut = if shown < profile.len() { "…" } else { "" };
     log::info!(
-        "saved {} inline correction filter(s) for profile '{profile}'",
-        written.len()
+        "saved {} inline correction filter(s) for profile '{}{cut}'",
+        written.len(),
+        &profile[..shown]
     );
     Ok(())
 }
