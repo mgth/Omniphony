@@ -114,7 +114,7 @@ impl ServiceRuntime {
     pub fn stop_audio_operations(&mut self, state: &SharedState) {
         self.watchdog.request_stop();
         self.clock.shutdown();
-        speaker_test::stop(state);
+        stop_speaker_test_on_exit(state);
     }
 
     pub fn shutdown(&mut self) {
@@ -123,6 +123,15 @@ impl ServiceRuntime {
         self.clock.shutdown();
         self.watchdog.shutdown();
     }
+}
+
+/// The speaker test's stop when the application goes away: a parting
+/// command (`ControlTx::parting`), since nothing can be told to the
+/// renderer afterwards. It is sent plain to the renderer connected to,
+/// whatever it has said. (Only a test this side still believes running: a
+/// stop already queued with an ordinary stamp, and held, is not sent anew.)
+pub(crate) fn stop_speaker_test_on_exit(state: &SharedState) {
+    state.osc_tx.parting(|| speaker_test::stop(state));
 }
 
 /// The periodic watchdog has its own worker: DNS, configuration and service
@@ -195,8 +204,14 @@ mod tests {
         speaker_test::start(&state, 2, -8.0, "test_only".into(), "burst");
         commands.try_iter().for_each(drop);
         runtime.stop_audio_operations(&state);
+        let stop = commands.try_recv_queued().unwrap();
+        assert_eq!(
+            stop.issued,
+            crate::osc::Issued::Parting,
+            "the last word to the renderer: no stamp holds it"
+        );
         assert!(
-            matches!(commands.try_recv().unwrap(), crate::osc::Control::Send { args, .. } if matches!(args.first(), Some(rosc::OscType::Int(-1))))
+            matches!(stop.control, crate::osc::Control::Send { args, .. } if matches!(args.first(), Some(rosc::OscType::Int(-1))))
         );
         assert!(state.read().speaker_test.running.is_none());
         release.send(()).unwrap();

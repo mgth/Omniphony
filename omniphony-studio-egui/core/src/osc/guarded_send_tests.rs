@@ -651,6 +651,43 @@ fn what_ends_an_operation_reaches_the_renderer_being_left() {
     }
 }
 
+/// What ends a test because the application is going away reaches the
+/// renderer, plain, as the listener is shut down right after: the speaker
+/// test's stop and the object test off, to a renderer that checks guards
+/// and to one that has said nothing of itself (where any other command is
+/// held, and lost with the application).
+#[test]
+fn what_ends_a_test_at_exit_reaches_the_renderer() {
+    for (address, args) in &partings()[..2] {
+        for said in [Some(12), None] {
+            let renderer = Renderer::new();
+            let mut studio = studio(&renderer);
+            if said.is_some() {
+                renderer.describe(studio.port, 12, Some(A));
+                studio.issued_becomes(Issued::Guarded(A));
+            }
+            studio.tx.parting(|| {
+                studio
+                    .tx
+                    .send(Control::Send {
+                        address: (*address).into(),
+                        args: args.clone(),
+                    })
+                    .unwrap();
+            });
+            studio.worker.shutdown();
+            assert_eq!(
+                renderer.next(),
+                Some(OscPacket::Message(OscMessage {
+                    addr: (*address).into(),
+                    args: args.clone(),
+                })),
+                "plain, {address}, said {said:?}"
+            );
+        }
+    }
+}
+
 /// What the listener still holds for the renderer being left does not
 /// follow the stop that ends it: a start held since that renderer stopped
 /// answering would otherwise be sent, guarded for the same owner, after

@@ -30,7 +30,8 @@
 //! one it was issued in.
 //!
 //! Also outside: what ends an operation on the renderer being left, queued
-//! just before the reconnection to another ([`ControlTx::parting`],
+//! just before the reconnection to another or as the application exits
+//! ([`ControlTx::parting`],
 //! [`Issued::Parting`]): a test's stop, a transfer given up. Nothing can be
 //! told to that renderer afterwards, so these leave plain to it, in their
 //! turn, held for nothing. Unlike a quit they are for that renderer only:
@@ -105,7 +106,8 @@ pub enum Issued {
     /// until it has said, then sent as that says, to that session only.
     Unknown { session: u32 },
     /// The end of an operation on the renderer being left, queued just
-    /// before the reconnection to another ([`ControlTx::parting`]): sent
+    /// before the reconnection to another or as the application exits
+    /// ([`ControlTx::parting`]): sent
     /// plain to the renderer still connected to, whatever it has said, and
     /// never held. It only stops something, on any engine.
     Parting,
@@ -299,7 +301,8 @@ impl ControlTx {
     /// the renderer being left ([`Issued::Parting`]): each command is
     /// queued as it comes, alone, and leaves plain to the renderer still
     /// connected to. For the caller that queues the reconnection right
-    /// after, and for commands that only stop something. What the listener
+    /// after or that ends the application, and for commands that only
+    /// stop something. What the listener
     /// still holds when one comes is given up: it was for that renderer,
     /// and is not to follow the stop. A group opened
     /// inside it is of it; inside a group it changes nothing (the group

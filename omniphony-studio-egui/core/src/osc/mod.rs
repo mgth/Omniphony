@@ -788,6 +788,10 @@ fn listener_loop(
             }
         }
 
+        // Asked to stop, as seen before the drain: what was queued before
+        // the asking (the stops sent as the application exits) is then
+        // taken off below, and sent, before this returns.
+        let stopping = stop.cancelled();
         // Drain the control channel. `Reconnect` works without a target;
         // everything else needs one and is dropped otherwise (the host does
         // the same: no socket target, no send).
@@ -973,7 +977,7 @@ fn listener_loop(
         }
 
         stats.stream_link.store(link.is_stream(), Ordering::Relaxed);
-        if stop.cancelled() {
+        if stopping {
             stats.registered.store(false, Ordering::Relaxed);
             stats.stream_link.store(false, Ordering::Relaxed);
             stats.send_window.close();
@@ -1448,8 +1452,9 @@ fn give_up(queued: Queued, stats: &OscStats) {
 /// issued under, whatever that renderer has said, and never kept.
 ///
 /// A parting command (`Issued::Parting`: what ends an operation on the
-/// renderer being left, queued ahead of the reconnection) is sent plain
-/// too, whatever that renderer has said: `guard::route`.
+/// renderer being left, queued ahead of the reconnection or as the
+/// application exits) is sent plain too, whatever that renderer has said:
+/// `guard::route`.
 ///
 /// Without a target it is dropped, as it always was.
 fn send_queued(
