@@ -68,9 +68,17 @@ what it does to the Save button:
   gains) let it ride the OSC loop's poll, at most one snapshot per 200 ms tick.
   The value reaches `config.yaml` only through `/control/save_config`.
 - **View** — the monitoring cadences (`metering/rate_hz`, `diag/rate_hz`) and
-  the head-tracker calibration: written to `config.yaml` at once, published,
-  and the config stays clean. The mpv overlay's display switches are written
-  to `overlay-prefs.conf` the same way.
+  the head-tracker recenter and calibration: written to `config.yaml` at once,
+  published, and the config stays clean. The mpv overlay's display switches
+  are written to `overlay-prefs.conf` the same way. A recenter or a
+  calibration step the file cannot take at once is the exception: when the
+  file names another sensor for that source or none (an OSC address or Sony
+  port not saved yet, one given on the command line), or the write fails (a
+  read-only file, one that fails to parse or that a newer build wrote), the
+  capture marks the config dirty like a render write (`/state/config/saved 0`
+  to every client) and reaches the file through `/control/save_config`,
+  unless it leaves nothing to save (a neutral capture where a file that
+  loads holds none). A failed write of a cadence is only logged.
 - **Transient** — mutes, a manual head pose, test signals, subscriptions,
   actions: published when they carry state, never written, never dirtying.
 
@@ -399,8 +407,8 @@ nor counts as the pose a recenter needs.
 |---|---|---|
 | `/control/head/orientation` | f×3 (euler °) | Set head pose directly (yaw, pitch, roll). Transient, like the tracker feed. A missing angle is 0; one given that is not a finite number refuses the message, which leaves the pose as it was. |
 | `/control/head/quat` | f×4 | Set head pose directly (quaternion `w, x, y, z`; missing components are those of identity). Transient. Refused, the pose left as it was, when a component given is not a finite number or the quaternion cannot be normalized (a norm below 1e-9 or not finite, where the renderer would read identity). |
-| `/control/head/recenter` | — | Capture the current orientation as "front" (persisted to `config.yaml` right away). Refused until the tracking source in use has sent a pose; with no tracking in use, only the manual pose goes back to front. |
-| `/control/head/calibrate` | s | Three-pose sensor-axis calibration, one step per message: `front` (also recenters), `left`, `up`, or `reset`. The result is persisted right away. Refused with no tracking in use (no sensor to calibrate). |
+| `/control/head/recenter` | — | Capture the current orientation as "front", persisted to `config.yaml` right away when the file names the sensor and can be written; otherwise, unless it leaves nothing to save, `/state/config/saved` drops to `0` and the Save writes it (see Notification). Refused until the tracking source in use has sent a pose; with no tracking in use, only the manual pose goes back to front. |
+| `/control/head/calibrate` | s | Three-pose sensor-axis calibration, one step per message: `front` (also recenters), `left`, `up`, or `reset`. The result is persisted right away under the same condition as the recenter's; otherwise, unless it leaves nothing to save, `/state/config/saved` drops to `0` and the Save writes it (see Notification). Refused with no tracking in use (no sensor to calibrate). |
 | `/control/head/tracking/address` | s | Feed address the engine listens on with the `osc` source (`""` disables tracking there; the `nx` and `sony` sources take no pose from it, but until their helper has sent one it still decides which room-response orientations stay resident with `/control/binaural/brir/head_tracking` `auto`). Registry option `head_tracking_osc_address` (group `head_tracking`). |
 | `/control/head/tracking/format` | s | `auto` \| `quat` \| `rotvec` \| `euler`. Registry option `head_tracking_format` (group `head_tracking`). |
 | `/control/head/tracking/smoothing` | f `[0,0.999]` | Pose smoothing (higher = smoother/laggier). Registry option `head_tracking_smoothing` (group `head_tracking`). |

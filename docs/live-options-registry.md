@@ -301,7 +301,8 @@ declare `LegacyAddr::None` and are reached through the generic setters only.
 
 Kept hand-wired on purpose (docs/persistence-policy.md): the ear mutes and
 the manual head pose (transient state), the head-tracking recenter and axis
-calibration (written at once, the policy's exception; `persist` still
+calibration (written at once, the policy's exception, or left for the Save
+and marked unsaved when the file cannot take them; `persist` still
 carries them through an explicit Save and `seed_control_from_render_config`
 still seeds them) and the SOFA upload.
 
