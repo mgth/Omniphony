@@ -116,6 +116,27 @@ impl StateSync {
         true
     }
 
+    /// Ask for the snapshot again, whatever the generations say: something
+    /// the client waits for can only be settled by the whole state.
+    pub fn ask(&mut self) {
+        self.stale = true;
+    }
+
+    /// A snapshot's end marker. From a renderer that counts its state the
+    /// parts already said whether it is whole; from one that does not
+    /// (nothing held), this is all there is, and what was asked is in.
+    pub fn on_snapshot_complete(&mut self) {
+        if self.held.is_none() {
+            self.stale = false;
+        }
+    }
+
+    /// Whether this registration has sent a state generation (contract
+    /// revision 1 and later), whole or in part.
+    pub fn seen_generation(&self) -> bool {
+        self.held.is_some()
+    }
+
     pub fn is_stale(&self) -> bool {
         self.stale
     }

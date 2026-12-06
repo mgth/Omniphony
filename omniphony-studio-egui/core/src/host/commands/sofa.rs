@@ -324,7 +324,15 @@ pub fn upload_to_renderer(
             );
             live.hrtf_upload_serial
         })
-        .ok_or(ENDED)?;
+        // Refused under the same session and profile: the renderer's
+        // answer or values are still awaited. Not a change, and said so.
+        .ok_or_else(|| {
+            if owner.is_current(state) {
+                "not uploaded: the renderer was busy; try again".to_owned()
+            } else {
+                ENDED.to_owned()
+            }
+        })?;
     // A transfer begun and not finished is given up, so the renderer does
     // not keep what it received: an `end` whose count cannot match makes
     // it drop the transfer without activating the file. Only while the

@@ -1224,13 +1224,20 @@ impl AppState {
     /// differ. An engine that advertises none predates revisions and counts
     /// as 0. `None` until the capabilities arrive.
     pub fn contract_mismatch(&self) -> Option<ContractMismatch> {
-        let caps = self.producer_capabilities.as_ref()?;
-        let engine = caps
-            .get("contractRevision")
-            .and_then(serde_json::Value::as_u64)
-            .map_or(0, |revision| u32::try_from(revision).unwrap_or(u32::MAX));
+        let engine = self.engine_contract_revision()?;
         let studio = crate::osc_contract::CONTRACT_REVISION;
         (engine != studio).then_some(ContractMismatch { engine, studio })
+    }
+
+    /// The engine's OSC contract revision, as its capabilities say: 0 for
+    /// one that advertises none. `None` until the capabilities arrive.
+    pub fn engine_contract_revision(&self) -> Option<u32> {
+        let caps = self.producer_capabilities.as_ref()?;
+        Some(
+            caps.get("contractRevision")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(0, |revision| u32::try_from(revision).unwrap_or(u32::MAX)),
+        )
     }
 
     /// The current stream's dialogue tag, when it codes its dialogue apart

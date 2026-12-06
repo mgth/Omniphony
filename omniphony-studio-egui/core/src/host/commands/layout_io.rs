@@ -119,16 +119,18 @@ impl DraftContext {
     /// renderer has made and not yet announced: the renderer is the one to
     /// refuse a command then.
     ///
-    /// It does not wait for anything: a profile operation asked here and not
-    /// answered yet, or the values of a profile announced before its
-    /// snapshot, are the transport's to settle (#922), as is a command
-    /// already queued when the renderer changes profile.
+    /// It is refused as well while something is waited for
+    /// (`ProfileSettle`): a profile operation asked here and not answered
+    /// yet, or the values of a profile announced (or of a registration
+    /// made anew) before the whole snapshot that brings them. A command
+    /// already queued or in flight when the renderer changes profile is not
+    /// recalled: only the renderer can refuse it.
     pub fn commit<R>(&self, state: &SharedState, work: impl FnOnce() -> R) -> Option<R> {
         let _applying = state.stats.apply_gate.lock();
         let request = state.connection_request.lock().unwrap();
         {
             let mut live = state.inner.lock().unwrap();
-            if live.pending_connection_request.is_some()
+            let changed = live.pending_connection_request.is_some()
                 || live.queued_connection_request.is_some()
                 || *request != self.request
                 || state
@@ -137,8 +139,9 @@ impl DraftContext {
                     .load(std::sync::atomic::Ordering::Relaxed)
                     != self.epoch
                 || live.layout_context_generation != self.context_generation
-                || live.app.active_profile != self.profile
-            {
+                || live.app.active_profile != self.profile;
+            let busy = !changed && fields_wait(state, &live);
+            if changed || busy {
                 // The field already went back to the renderer's value: say
                 // why what was typed is not there.
                 // Once a second at most: a slider dragged meanwhile is
@@ -152,7 +155,11 @@ impl DraftContext {
                     live.push_log(
                         "warn",
                         "studio",
-                        "Edit not applied: the renderer connection or profile was changing",
+                        if busy {
+                            "Edit not applied: the renderer was busy; try again in a moment"
+                        } else {
+                            "Edit not applied: the renderer connection or profile was changing"
+                        },
                     );
                 }
                 return None;
@@ -177,12 +184,29 @@ impl DraftContext {
     }
 
     /// Whether a field's text could be committed now: no connection being
-    /// made. A field that cannot be committed is not to be typed into (no
-    /// allocation and no clock: asked every frame).
+    /// made, and nothing waited for (a profile operation's answer, a
+    /// profile's values while registered: [`fields_wait`]). A field that cannot be committed is not to be
+    /// typed into (no allocation and no clock: asked every frame).
     pub fn fields_settled(state: &SharedState) -> bool {
         let live = state.inner.lock().unwrap();
-        live.pending_connection_request.is_none() && live.queued_connection_request.is_none()
+        live.pending_connection_request.is_none()
+            && live.queued_connection_request.is_none()
+            && !fields_wait(state, &live)
     }
+}
+
+/// Whether what is typed into a field waits (`ProfileSettle`): for the
+/// answer to a profile operation asked here, or for the values of the
+/// profile shown while a registration exists. With none there is no
+/// renderer to commit over: a field stays usable, as before a renderer was
+/// ever reached, and the next registration's session ends what was typed.
+fn fields_wait(state: &SharedState, live: &crate::osc::dispatch::Live) -> bool {
+    live.profile_settle.operations_waited()
+        || (live.profile_settle.values_awaited()
+            && state
+                .stats
+                .registered
+                .load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Run `work` for something bound to the session and profile `owner` was
@@ -210,8 +234,11 @@ impl SessionToken {
         let request = *state.connection_request.lock().unwrap();
         let live = state.inner.lock().unwrap();
         Self {
+            // As for a field: not while the renderer's answer to a profile
+            // operation, or the values of the profile shown, are awaited.
             eligible: live.pending_connection_request.is_none()
-                && live.queued_connection_request.is_none(),
+                && live.queued_connection_request.is_none()
+                && !fields_wait(state, &live),
             request,
             epoch: state
                 .stats
@@ -254,6 +281,7 @@ impl SessionToken {
                 == self.epoch
             && live.layout_context_generation == self.context_generation
             && live.app.active_profile == self.profile
+            && !fields_wait(state, &live)
     }
 
     /// Keep validation and queuing a session-bound action in one connection
@@ -279,6 +307,9 @@ impl SessionToken {
                     != self.epoch
                 || live.layout_context_generation != self.context_generation
                 || live.app.active_profile != self.profile
+                // Completed while a profile operation's answer is awaited:
+                // the renderer may already run another profile.
+                || fields_wait(state, &live)
             {
                 return None;
             }
@@ -316,6 +347,7 @@ impl SessionToken {
                 != self.epoch
             || live.layout_context_generation != self.context_generation
             || live.app.active_profile != self.profile
+            || fields_wait(state, &live)
         {
             return Err("Layout import discarded: renderer session or profile changed".into());
         }
@@ -934,6 +966,66 @@ mod tests {
         assert_eq!(token.with_current(&state, || 7), None);
     }
 
+    /// A file choice made while a profile operation's answer is awaited is
+    /// refused, as a field's commit is, also when nothing bumped the context
+    /// generation; and none is started in that window.
+    #[test]
+    fn a_file_choice_waits_for_a_profile_operation_s_answer() {
+        let state = super::super::tests::state();
+        shown(&state, "A");
+        let token = SessionToken::new(&state);
+        assert!(token.is_current(&state));
+        state.inner.lock().unwrap().profile_settle.asked(
+            crate::osc::dispatch::ProfileOp::Switch("B".into()),
+            std::time::Instant::now(),
+        );
+        assert!(!token.is_current(&state));
+        assert_eq!(token.with_current(&state, || 7), None);
+        assert!(!SessionToken::new(&state).is_current(&state));
+        let drawn_under = DraftContext::of(&state);
+        assert!(!SessionToken::of_owner(&state, &drawn_under).is_current(&state));
+    }
+
+    /// A refusal says which it was: a wait under the same session and
+    /// profile is the renderer being busy, a change of either is not; and
+    /// a slider refused every frame is logged once a second at most.
+    #[test]
+    fn a_refusal_says_busy_for_a_wait_and_changing_for_a_change() {
+        let refusals = |state: &SharedState| {
+            state
+                .inner
+                .lock()
+                .unwrap()
+                .log
+                .iter()
+                .filter(|line| line.message.starts_with("Edit not applied"))
+                .map(|line| line.message.clone())
+                .collect::<Vec<_>>()
+        };
+        let state = super::super::tests::state();
+        shown(&state, "A");
+        let context = DraftContext::of(&state);
+        state.inner.lock().unwrap().profile_settle.asked(
+            crate::osc::dispatch::ProfileOp::Switch("B".into()),
+            std::time::Instant::now(),
+        );
+        for _ in 0..5 {
+            assert_eq!(context.commit(&state, || ()), None);
+        }
+        let said = refusals(&state);
+        assert_eq!(said.len(), 1, "once a second at most: {said:?}");
+        assert!(said[0].contains("busy"), "{said:?}");
+
+        let state = super::super::tests::state();
+        shown(&state, "A");
+        let context = DraftContext::of(&state);
+        shown(&state, "B");
+        assert_eq!(context.commit(&state, || ()), None);
+        let said = refusals(&state);
+        assert_eq!(said.len(), 1);
+        assert!(said[0].contains("changing"), "{said:?}");
+    }
+
     /// From the validation to the end of the commit, neither a lookup's
     /// reconnect nor a renderer message can get in: the locks they need are
     /// held.
@@ -1091,6 +1183,244 @@ mod tests {
             &mut state.inner.lock().unwrap(),
             crate::osc::parser::OscEvent::StateProfiles { value },
         );
+    }
+
+    fn generation(state: &SharedState, generation: i32, full: bool, part: u32, parts: u32) {
+        crate::osc::dispatch::apply_event(
+            &mut state.inner.lock().unwrap(),
+            crate::osc::parser::OscEvent::StateGeneration {
+                generation,
+                full,
+                part,
+                parts,
+            },
+        );
+    }
+
+    /// The renderer's registration says the revision it speaks.
+    fn speaks(state: &SharedState, revision: Option<u32>) {
+        let value = match revision {
+            Some(revision) => format!(r#"{{"contractRevision":{revision}}}"#),
+            None => "{}".to_owned(),
+        };
+        crate::osc::dispatch::apply_event(
+            &mut state.inner.lock().unwrap(),
+            crate::osc::parser::OscEvent::StateCapabilities { value },
+        );
+    }
+
+    fn registered(state: &SharedState, registered: bool) {
+        state
+            .stats
+            .registered
+            .store(registered, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn refusal(state: &SharedState, message: &str) {
+        crate::osc::dispatch::apply_event(
+            &mut state.inner.lock().unwrap(),
+            crate::osc::parser::OscEvent::StateConfigSaveError {
+                message: message.to_owned(),
+            },
+        );
+    }
+
+    fn held(state: &SharedState) -> bool {
+        let held = !DraftContext::fields_settled(state);
+        assert_eq!(
+            held,
+            DraftContext::of(state).commit(state, || ()).is_none(),
+            "a field disabled is a commit refused, and back"
+        );
+        assert_eq!(
+            held,
+            crate::host::commands::profiles::Snapshot::read(state).busy
+        );
+        held
+    }
+
+    /// Time releases nothing from a renderer that counts its state: past the
+    /// patience it is asked for its state, at once and once per wait, and
+    /// fields, commits and profile actions stay held until a whole snapshot
+    /// answers.
+    #[test]
+    fn a_wait_that_lasts_asks_the_renderer_and_holds_until_it_answers() {
+        use crate::osc::Control;
+        let (state, sent) = super::super::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        registered(&state, true);
+        speaks(&state, Some(crate::osc_contract::CONTRACT_REVISION));
+        generation(&state, 1, true, 0, 1);
+        shown(&state, "A");
+        assert!(!held(&state));
+        let tick = |after: u64| {
+            crate::host::services::profile_settle::tick(
+                &state,
+                std::time::Instant::now() + std::time::Duration::from_secs(after),
+            )
+        };
+        let refreshes = || {
+            sent.try_iter()
+                .filter(|control| matches!(control, Control::RefreshState))
+                .count()
+        };
+        assert!(tick(0).next.is_none());
+        super::super::profiles::control_profile_switch(&state, "Gone".into(), false);
+        assert!(held(&state));
+        assert!(tick(0).next.is_some());
+        assert_eq!(refreshes(), 0);
+        let asked = tick(60);
+        assert!(asked.next.is_none() && !asked.changed);
+        assert_eq!(refreshes(), 1, "asked at once, not at the next packet");
+        assert!(state.read().state_sync.is_stale());
+        assert_eq!(tick(120).next, None);
+        assert_eq!(refreshes(), 0, "once per wait");
+        assert!(held(&state));
+        // The end marker of a snapshot that lost a part ends nothing.
+        generation(&state, 2, true, 1, 2);
+        snapshot_complete(&state);
+        assert!(held(&state));
+        // A's snapshot again, whole: the switch was not done, nothing waits.
+        generation(&state, 2, true, 0, 1);
+        shown(&state, "A");
+        assert!(!held(&state));
+
+        // A refusal that cannot be attributed asks for the state behind
+        // what was queued before it, never ahead: on the control channel,
+        // by the services' clock, not by the listener at once.
+        super::super::profiles::control_profile_switch(&state, "B".into(), false);
+        super::super::profiles::control_profile_create(&state, "C".into());
+        refusal(&state, "profile operation failed to save config: read-only");
+        assert!(
+            !state.read().state_sync.is_stale(),
+            "the listener does not ask ahead of the queue"
+        );
+        assert!(held(&state));
+        assert!(tick(0).next.is_none());
+        let order: Vec<String> = sent
+            .try_iter()
+            .map(|control| match control {
+                Control::Send { address, .. } => address,
+                Control::RefreshState => "refresh".into(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                crate::osc_contract::CONTROL_PROFILE_SWITCH,
+                crate::osc_contract::CONTROL_PROFILE_CREATE,
+                "refresh"
+            ]
+        );
+        generation(&state, 3, true, 0, 1);
+        snapshot_complete(&state);
+        assert!(!held(&state));
+    }
+
+    /// With no registration there is no renderer to commit a field over:
+    /// the wait for values made by a connection or a registration that
+    /// ended leaves fields usable, as before a renderer was ever reached,
+    /// and holds profile actions only. Registered again, the fields wait
+    /// for that renderer's snapshot.
+    #[test]
+    fn without_a_registration_fields_stay_usable_and_profile_actions_wait() {
+        let state = super::super::tests::state();
+        crate::osc::reset_connection_model_for_test(&mut state.inner.lock().unwrap());
+        assert!(DraftContext::fields_settled(&state));
+        assert!(DraftContext::of(&state).commit(&state, || ()).is_some());
+        assert!(crate::host::commands::profiles::Snapshot::read(&state).busy);
+        let owner = DraftContext::of(&state);
+        assert!(!crate::host::commands::profiles::apply_for(
+            &state,
+            &owner,
+            crate::host::commands::profiles::Action::Switch("B".into())
+        ));
+        registered(&state, true);
+        assert!(held(&state));
+        shown(&state, "A");
+        assert!(!held(&state));
+    }
+
+    /// A renderer that predates the state generation, as its registration
+    /// said (no revision in its capabilities, or none sent before its
+    /// snapshot ended), cannot be asked again: the wait is given up when it
+    /// has lasted, and at once on any refusal of one of ours.
+    #[test]
+    fn a_legacy_renderer_has_the_wait_given_up_on_time_or_on_any_refusal() {
+        for capabilities in [Some(None), None] {
+            let (state, sent) = super::super::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+            registered(&state, true);
+            if let Some(revision) = capabilities {
+                speaks(&state, revision);
+            }
+            shown(&state, "A");
+            assert_eq!(state.read().engine_counts_state(), Some(false));
+            super::super::profiles::control_profile_switch(&state, "Gone".into(), false);
+            assert!(held(&state));
+            let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let tick = crate::host::services::profile_settle::tick(&state, later);
+            assert!(tick.changed && tick.next.is_none());
+            assert!(!held(&state));
+            assert!(
+                !sent
+                    .try_iter()
+                    .any(|control| matches!(control, crate::osc::Control::RefreshState))
+            );
+            // A refusal that names none, or another operation of ours, is
+            // all a legacy renderer will say: the wait ends with it.
+            for message in [
+                "profile operation failed to save config: read-only",
+                "profile operation 'C' refused: exists",
+            ] {
+                super::super::profiles::control_profile_switch(&state, "B".into(), false);
+                super::super::profiles::control_profile_create(&state, "C".into());
+                assert!(held(&state));
+                refusal(&state, message);
+                assert!(!held(&state), "{message}");
+            }
+            // Another client's refusal is not ours: it ends nothing.
+            super::super::profiles::control_profile_switch(&state, "B".into(), false);
+            refusal(&state, "profile switch 'D' refused: layout unavailable");
+            refusal(&state, "config save failed: read-only");
+            assert!(held(&state));
+        }
+    }
+
+    /// The revision is the registration's, not inferred from what the model
+    /// holds: after a registration ends or a connection is made anew it is
+    /// not known, a renderer not known yet is asked like a recent one (its
+    /// wait is not given up), and the next registration says it again.
+    #[test]
+    fn the_engine_revision_is_known_from_its_registration() {
+        let (state, sent) = super::super::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        registered(&state, true);
+        speaks(&state, Some(1));
+        assert_eq!(state.read().engine_counts_state(), Some(true));
+        crate::osc::reset_connection_model_for_test(&mut state.inner.lock().unwrap());
+        assert_eq!(state.read().engine_counts_state(), None);
+        assert!(
+            held(&state),
+            "nothing is committed over what the model kept"
+        );
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let tick = crate::host::services::profile_settle::tick(&state, later);
+        assert!(!tick.changed, "not given up");
+        assert!(
+            sent.try_iter()
+                .any(|control| matches!(control, crate::osc::Control::RefreshState))
+        );
+        assert!(held(&state));
+        speaks(&state, Some(1));
+        generation(&state, 1, true, 0, 1);
+        shown(&state, "A");
+        assert_eq!(state.read().engine_counts_state(), Some(true));
+        assert!(!held(&state));
+        // Revision 0 said, or nothing said before the snapshot's end.
+        speaks(&state, Some(0));
+        assert_eq!(state.read().engine_counts_state(), Some(false));
+        crate::osc::reset_connection_model_for_test(&mut state.inner.lock().unwrap());
+        snapshot_complete(&state);
+        assert_eq!(state.read().engine_counts_state(), Some(false));
     }
 
     #[test]

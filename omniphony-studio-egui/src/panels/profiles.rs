@@ -273,7 +273,7 @@ impl ProfilePanel {
                         .add_enabled(free, egui::Button::new(t("profiles.switchWithoutSaving")))
                         .clicked()
                     {
-                        *intent = Some(cmd::Action::Switch(name.clone()));
+                        *intent = Some(cmd::Action::DiscardAndSwitch(name.clone()));
                         self.switch_confirm = None;
                     }
                     if ui.button(t("common.cancel")).clicked() {

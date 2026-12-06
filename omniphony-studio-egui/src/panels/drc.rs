@@ -54,8 +54,12 @@ impl StudioSpike {
             (weight * 100.0).round(),
             if loudness { "ON" } else { "OFF" }
         );
+        // What it sets commits through the drafts' guard: greyed out while
+        // the renderer is busy, rather than refused once moved.
+        let settled = self.commits_settled();
         let mut section = Section::new("drcSection", "section.drc")
             .icon(&crate::ui::icons::SECTION_DRC)
+            .enabled(settled)
             .info("drc")
             .summary(summary);
         // The gauge sits in the header, as `#drcGaugeRow` does, so it stays

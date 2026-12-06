@@ -1153,6 +1153,29 @@ impl StudioSpike {
             .is_some()
     }
 
+    /// Why [`commit_draft`](Self::commit_draft) refused, for a person: the
+    /// renderer's answer or values still awaited under the same session and
+    /// profile, or a change of either (or a connection being made).
+    pub(crate) fn commit_refusal(&self) -> &'static str {
+        let same = self
+            .draft_scope
+            .context()
+            .is_some_and(|typed_in| typed_in.is_current(&self.host));
+        if same && !crate::host::commands::layout_io::DraftContext::fields_settled(&self.host) {
+            "the renderer is busy; try again in a moment"
+        } else {
+            "the renderer connection or profile is changing"
+        }
+    }
+
+    /// Whether an action that commits through
+    /// [`commit_draft`](Self::commit_draft) can be taken now: what the
+    /// fields wait for gates it too, so it is shown disabled rather than
+    /// refused once clicked.
+    pub(crate) fn commits_settled(&self) -> bool {
+        crate::host::commands::layout_io::DraftContext::fields_settled(&self.host)
+    }
+
     /// The frame: the scene, the overlays, and what follows from them.
     fn draw_frame(&mut self, ui: &mut egui::Ui) {
         self.frame_stats.tick();

@@ -13,6 +13,7 @@ use crate::model::layouts::{Layout, Speaker};
 use omniphony_geometry::f64 as geometry;
 
 // ── domain-state payloads (`/omniphony/state/*` JSON documents) ──────────────
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AudioDomainState {
@@ -1508,6 +1509,47 @@ mod domain_state_tests {
 #[cfg(test)]
 mod audio_domain_tests {
     use super::*;
+
+    /// A field stated as null is stated: the value held, which can be the
+    /// profile of before's, does not stay in its place (the next edit sent
+    /// it back to the renderer). A field left out is not stated.
+    #[test]
+    fn a_null_clears_what_a_field_left_out_keeps() {
+        let mut state = AppState::default();
+        let of_a = r#"{"outputDevice": "dac", "outputDeviceEffective": "dac",
+            "outputHost": "ALSA", "outputBackend": "pipewire", "outputFile": "/a.fifo",
+            "outputFileFormat": "w64", "sampleRate": 44100, "error": "busy",
+            "sampleFormat": "f32", "latencyTargetMs": 40}"#;
+        assert!(apply_audio_domain_state(&mut state, of_a));
+        assert!(apply_audio_domain_state(
+            &mut state,
+            r#"{"outputHost": "ALSA"}"#
+        ));
+        assert_eq!(state.latency.latency_requested_ms, Some(40));
+        let audio = &state.audio;
+        assert_eq!(audio.audio_sample_rate, Some(44100));
+        assert_eq!(audio.audio_output_device.as_deref(), Some("dac"));
+        assert_eq!(audio.audio_output_file.as_deref(), Some("/a.fifo"));
+        let of_b = r#"{"outputDevice": null, "outputDeviceEffective": null,
+            "outputHost": null, "outputBackend": null, "outputFile": null,
+            "outputFileFormat": null, "sampleRate": null, "error": null,
+            "sampleFormat": null, "latencyTargetMs": null}"#;
+        assert!(apply_audio_domain_state(&mut state, of_b));
+        let audio = &state.audio;
+        assert_eq!(audio.audio_sample_rate, None);
+        assert_eq!(audio.audio_output_device, None);
+        assert_eq!(audio.audio_output_device_effective, None);
+        assert_eq!(audio.audio_output_host, None);
+        assert_eq!(audio.audio_output_backend, None);
+        assert_eq!(audio.audio_output_file, None);
+        assert_eq!(audio.audio_output_file_format, None);
+        assert_eq!(audio.audio_error, None);
+        assert_eq!(audio.audio_sample_format, None);
+        // What was asked for goes; the target in effect is the engine's own
+        // word (its scalar), which a null here does not take away.
+        assert_eq!(state.latency.latency_requested_ms, None);
+        assert_eq!(state.latency.latency_target_ms, Some(40));
+    }
 
     /// The output host the engine names reaches the model, and an empty
     /// string (no stream open, or a backend without a host) clears it.
