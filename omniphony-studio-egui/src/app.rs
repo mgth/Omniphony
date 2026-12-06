@@ -145,6 +145,8 @@ pub struct StudioSpike {
     /// The renderer's last echo of the parametric settings above, so a new
     /// one (connect, profile switch, reload) is adopted once.
     pub(crate) hrir_params_seen: Option<serde_json::Value>,
+    /// The session and profile `hrir_params_seen` was reported under.
+    pub(crate) hrir_params_owner: Option<crate::host::commands::layout_io::DraftContext>,
     /// Target latency being typed, until Apply.
     pub(crate) latency_target_edit: Option<f64>,
     /// The sync engine's loop settings being typed, until Apply: bandwidth,
@@ -162,6 +164,8 @@ pub struct StudioSpike {
     /// Object injection: whether the test signal is playing, whether the list's
     /// M button silenced it, and what a sheet gesture is locked to.
     pub(crate) object_test_playing: bool,
+    /// The core's count of object tests ended for the view, as last seen.
+    pub(crate) object_test_ended_seen: u64,
     pub(crate) object_test_muted: bool,
     pub(crate) object_test_drag: Option<crate::panels::object_test_sheet::Target>,
     /// What a drag on the source bounds drawing holds, for the gesture.
@@ -509,6 +513,7 @@ impl StudioSpike {
             prtf_depth: 100.0,
             prtf_freq_scale: 100.0,
             hrir_params_seen: None,
+            hrir_params_owner: None,
             latency_target_edit: None,
             sync_edits: [None; 2],
             file_picker: None,
@@ -517,6 +522,7 @@ impl StudioSpike {
             delay_tool_confirm: None,
             placement_reset_confirm: None,
             object_test_playing: false,
+            object_test_ended_seen: 0,
             object_test_muted: false,
             object_test_drag: None,
             source_bounds_grab: None,
@@ -1277,6 +1283,8 @@ impl eframe::App for StudioSpike {
             synthetic.shutdown();
         }
         self.stop_object_test();
+        // Whatever the transport shows: nothing is left playing.
+        crate::host::commands::gain::end_object_test(&self.host);
         self.services.shutdown();
         self.host.shutdown_jobs();
         self.stop_launched_renderer();

@@ -183,22 +183,6 @@ impl DraftContext {
             && live.app.active_profile == self.profile
     }
 
-    /// Whether the renderer it was taken on is still the one connected
-    /// to, whatever its profile became, and no other is being connected
-    /// to: what is sent now reaches the renderer it was taken on.
-    pub fn same_renderer(&self, state: &SharedState) -> bool {
-        let request = state.connection_request.lock().unwrap();
-        let live = state.inner.lock().unwrap();
-        live.pending_connection_request.is_none()
-            && live.queued_connection_request.is_none()
-            && *request == self.request
-            && state
-                .stats
-                .connection_epoch
-                .load(std::sync::atomic::Ordering::Relaxed)
-                == self.epoch
-    }
-
     /// Whether a field's text could be committed now: no connection being
     /// made, and nothing waited for (a profile operation's answer, a
     /// profile's values while registered: [`fields_wait`]). A field that cannot be committed is not to be

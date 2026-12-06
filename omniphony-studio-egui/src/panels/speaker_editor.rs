@@ -448,6 +448,7 @@ impl StudioSpike {
         // The file chosen is a path of this machine.
         let local = crate::host::commands::app::renderer_is_local(&self.host);
         let can_pick = self.frame_picker_opens(true);
+        let row = speakers::speaker_row(&self.host);
         Group::new(t("outputCorrection.enabled"))
             .help("help.outputCorrection.enabled")
             .actions(|ui| {
@@ -456,9 +457,11 @@ impl StudioSpike {
             })
             .show(ui, |ui| {
                 // Of the speaker shown: a press released after another
-                // speaker took this place is no click on that one's filter.
+                // speaker took this place is no click on that one's filter,
+                // also when that one bears the same name (the row followed
+                // changed meanwhile).
                 action = ui
-                    .push_id((&speaker.id, index), |ui| {
+                    .push_id((&speaker.id, index, row), |ui| {
                         widgets::label_buttons_help(
                             ui,
                             name.as_deref().unwrap_or(t("speaker.correction.none")),
@@ -513,7 +516,7 @@ impl StudioSpike {
                 crate::ui::file_dialogs::Purpose::CorrectionFilter {
                     speaker: index,
                     name: speaker.id.clone(),
-                    row: speakers::speaker_row(&self.host),
+                    row,
                 },
                 &["wav".to_owned()],
             ),

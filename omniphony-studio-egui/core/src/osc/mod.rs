@@ -1054,6 +1054,14 @@ fn reset_connection_model(model: &mut Live) {
     fresh.profile_settle.await_values(Instant::now());
     fresh.pending_connection_request = model.pending_connection_request;
     fresh.queued_connection_request = model.queued_connection_request;
+    // Counts, not state of the renderer of before: what compares against
+    // them must not see them start again.
+    // A test the renderer of before was playing is not playing on this
+    // one: the view's transport is told.
+    fresh.object_test_ended = model.object_test_ended.wrapping_add(u64::from(
+        model.object_test_on.is_some() || model.object_test_marker.playing,
+    ));
+    fresh.hrtf_upload_serial = model.hrtf_upload_serial;
     *model = fresh;
 }
 
@@ -1105,7 +1113,17 @@ fn handle_packet(
 }
 
 fn handle_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut PacketOutcome) {
+    let empty = live.app.live_layout_empty;
     apply_message(m, live, stats, out);
+    // The renderer's layout lost its last speaker, or got one again: the
+    // row followed is another one either way, whether or not a field was
+    // drawn (and following) meanwhile.
+    if live.app.live_layout_empty != empty {
+        live.speaker_row_epoch += 1;
+        if live.speaker_rename.take().is_some() {
+            live.speaker_rename_ended = true;
+        }
+    }
     // Message by message: two of them between two frames are two states.
     // Asked of what can change the speakers only, not of every meter.
     if live.speaker_rename.is_some() && out.change == Change::Snapshot {
@@ -2705,5 +2723,94 @@ mod stream_link_tests {
         answer.join().unwrap();
         assert!(again.is_some(), "the stream is taken back");
         worker.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod empty_layout_tests {
+    use super::*;
+    use crate::host::commands::speakers::{
+        name_field, speaker_correction_filter_chosen, speaker_row,
+    };
+
+    /// A layout the renderer says empty has no speaker at the place
+    /// followed, though the layout shown is kept: the text typed for the
+    /// speaker that was there and a file being chosen for it end with it,
+    /// nothing is typed or chosen while it lasts, and none of it is for a
+    /// speaker of the same name that comes after.
+    #[test]
+    fn a_layout_said_empty_takes_the_speaker_followed_with_it() {
+        let (state, rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        let layout = |json: &str| {
+            let mut live = state.inner.lock().unwrap();
+            handle_message(
+                &OscMessage {
+                    addr: crate::osc_contract::STATE_LAYOUT.into(),
+                    args: vec![OscType::String(json.into())],
+                },
+                &mut live,
+                &state.stats,
+                &mut PacketOutcome::default(),
+            );
+        };
+        let chosen =
+            |row| speaker_correction_filter_chosen(&state, 0, "Left", row, "/f.wav".to_owned());
+        let left = r#"{"speakers":[{"name":"Left","azimuth":-30}]}"#;
+        let other_left = r#"{"speakers":[{"name":"Left","azimuth":30}]}"#;
+        let empty = r#"{"speakers":[]}"#;
+        layout(left);
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), false));
+        let before = speaker_row(&state);
+
+        // Empty, frames drawn meanwhile (the layout of before is still
+        // shown), then another Left at the same place.
+        layout(empty);
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), true));
+        let during = speaker_row(&state);
+        assert_ne!(during, before);
+        // Each frame while it lasts: what is typed does not stay, a press
+        // is not released on the row it began on, a file is not chosen.
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), true));
+        assert_ne!(speaker_row(&state), during);
+        let during = speaker_row(&state);
+        assert!(!chosen(during));
+        layout(other_left);
+        assert_ne!(speaker_row(&state), during);
+        assert!(!chosen(before));
+        assert!(!chosen(during));
+        assert_eq!(rx.try_iter().count(), 0);
+        // The one that came is followed as any other.
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), false));
+        let after = speaker_row(&state);
+        assert!(chosen(after));
+        assert_eq!(rx.try_iter().count(), 1);
+
+        // Empty then another Left with no frame between them.
+        layout(empty);
+        layout(left);
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), true));
+        assert_ne!(speaker_row(&state), after);
+        assert!(!chosen(after));
+
+        // A layout that does not say its speakers says nothing of them.
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), false));
+        let row = speaker_row(&state);
+        layout(r#"{"name":"x"}"#);
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), false));
+        assert_eq!(speaker_row(&state), row);
+
+        // A layout of this machine selected while the renderer's is empty
+        // is not the one that lost its speakers.
+        layout(empty);
+        {
+            let mut live = state.inner.lock().unwrap();
+            let mut local = live.app.layouts[0].clone();
+            local.key = "local".into();
+            live.app.layouts.push(local);
+            live.app.selected_layout_key = Some("local".into());
+        }
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), true));
+        assert_eq!(name_field(&state, 0, "Left"), ("Left".into(), false));
     }
 }

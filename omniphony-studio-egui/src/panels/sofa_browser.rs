@@ -665,6 +665,9 @@ impl StudioSpike {
         if let Some(browser) = &mut self.sofa_browser {
             browser.view = View::Remote;
             browser.path = path.clone();
+            // The rows shown are another directory's: none of them is left
+            // to press under this one's path, also when its listing fails.
+            browser.entries.clear();
             browser.status(String::from("Loading…"), false);
         }
         self.start_sofa_job(move || Job::Browsed(sofa::browse(&path)));
