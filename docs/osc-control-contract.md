@@ -78,7 +78,11 @@ what it does to the Save button:
   capture marks the config dirty like a render write (`/state/config/saved 0`
   to every client) and reaches the file through `/control/save_config`,
   unless it leaves nothing to save (a neutral capture where a file that
-  loads holds none). A failed write of a cadence is only logged.
+  loads holds none). A failed write of a cadence is only logged. Any of
+  these writes, a cadence included, also marks the config dirty when the
+  file has no section for the profile the engine runs: it is not written,
+  and the Save, which makes that section, carries it
+  (`docs/persistence-policy.md`, "Which profile a write lands in").
 - **Transient** — mutes, a manual head pose, test signals, subscriptions,
   actions: published when they carry state, never written, never dirtying.
 

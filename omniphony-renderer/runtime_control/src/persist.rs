@@ -2845,6 +2845,12 @@ mod tests {
             assert_studio(&handed, "handoff");
             assert_eq!(head_tracking(handed.render.as_ref()).sony_port, Some(5000));
 
+            // A write that changes nothing makes no file, named after the
+            // running profile or not.
+            let control = fresh();
+            assert!(persist_ops(&control, &[PersistOp::HEAD_CENTER]));
+            assert!(!path.exists(), "a neutral capture made the file");
+
             let control = fresh();
             control.set_meter_rate_hz(7.0);
             assert!(persist_ops(&control, &[PersistOp::METER_RATE]));

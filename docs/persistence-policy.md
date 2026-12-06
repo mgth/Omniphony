@@ -42,6 +42,9 @@ stand:
 - **Monitoring cadences** (`metering/rate_hz`, `diag/rate_hz`) live in
   `config.yaml` because the CLI and the embedded engine both start from them,
   but they only shape what clients display, so they are view state.
+  Where the file has no section for the running profile, neither a capture
+  nor a cadence is written: both wait for the Save, marked unsaved, a
+  neutral capture included (see "Which profile a write lands in").
 - **The live-handoff sidecar** (`config.live.yaml`) carries the *unsaved*
   render state across an engine handoff (mpv track change, standby renderer
   resuming, a `/control/restart`) for up to ten minutes. It never touches
