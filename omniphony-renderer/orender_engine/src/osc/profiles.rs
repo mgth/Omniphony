@@ -274,12 +274,6 @@ pub(crate) fn handle_profile_message(
     control.set_profiles_info(config.profiles_info_running(&running));
 
     if is_switch {
-        // The file's active profile, named without a `render`, runs on the
-        // defaults: switched to from another running profile, those are
-        // what plays, not the state of the profile left.
-        if config.render.is_none() {
-            config.render = Some(Default::default());
-        }
         apply_switched_profile(&config, control, socket, clients, gaintable_cache);
         // The live state is now the switched-in profile, as its file says.
         control.mark_clean();
@@ -452,16 +446,29 @@ fn apply_switched_profile(
     clients: &Arc<OscClientRegistry>,
     gaintable_cache: &Arc<GaintableCache>,
 ) {
-    let Some(render) = config.render.as_ref() else {
-        return;
+    // A profile named without a `render` (the file's active one, a `{}`
+    // file) runs on the defaults, whether switched to, reloaded or adopted,
+    // and on the layout an engine starts it on: what plays then is that
+    // profile, not the state of the one left (its layout, its speakers'
+    // unsaved edits included).
+    let defaults;
+    let render = match config.render.as_ref() {
+        Some(render) => render,
+        None => {
+            defaults = renderer::config::RenderConfig {
+                current_layout: renderer::speaker_layout::SpeakerLayout::preset("7.1.4").ok(),
+                ..Default::default()
+            };
+            &defaults
+        }
     };
 
     // Preflighted by the handler, so a load failure here is unexpected — but
     // still keep the current layout rather than half-applying.
-    let new_layout = match resolve_profile_layout(config.render.as_ref()) {
+    let new_layout = match resolve_profile_layout(Some(render)) {
         Ok(layout) => layout,
         Err(e) => {
-            log::warn!("profile switch: layout resolution failed after preflight: {e}");
+            log::warn!("profile apply: layout resolution failed: {e}");
             None
         }
     };
@@ -1259,24 +1266,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// The file's active profile, named without a `render`, runs on the
-    /// defaults: switching to it from another running profile plays those,
-    /// and never relabels the state of the profile left as its own.
+    /// The file's active profile named without a `render` runs on the
+    /// defaults whichever way it comes to run: switched to, reloaded, or
+    /// adopted at a standby resume. A's unsaved state never runs as it, so
+    /// the next Save does not write A's edit into it.
     #[test]
-    fn a_switch_to_the_files_active_profile_without_a_render_plays_the_defaults() {
-        let (path, control) = running_a_over_a_file_on_b("switch-no-render");
-        let mut config = Config::load(&path).unwrap();
-        config.render = None;
-        config.profiles.remove("b");
-        std::fs::write(&path, serde_yaml_ng::to_string(&config).unwrap()).unwrap();
-        assert!(Config::load(&path).unwrap().render.is_none());
+    fn a_profile_without_a_render_plays_the_defaults_on_every_path() {
+        for way in ["switch", "reload", "resume"] {
+            let (path, control) = running_a_over_a_file_on_b(&format!("no-render-{way}"));
+            let mut config = Config::load(&path).unwrap();
+            config.render = None;
+            config.profiles.remove("b");
+            std::fs::write(&path, serde_yaml_ng::to_string(&config).unwrap()).unwrap();
+            assert!(Config::load(&path).unwrap().render.is_none());
 
-        run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
-        assert_eq!(control.running_profile().as_deref(), Some("b"));
-        assert_ne!(
-            control.live.read().options.surround_placement,
-            renderer::live_params::SurroundPlacement::Back,
-            "a's unsaved edit must not run, and be saved, as b"
+            // A's layout and an unsaved speaker edit in it.
+            control.with_editable_layout(|l| *l = SpeakerLayout::preset("9.1.6").unwrap());
+            control.live.write().speakers.entry(0).or_default().gain = 0.5;
+
+            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+            let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+            let cache = Arc::new(GaintableCache::new());
+            match way {
+                "switch" => {
+                    run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
+                }
+                "reload" => reload_config_in_place(&control, None, &socket, &clients, &cache),
+                _ => adopt_handoff_live_state(&control, &socket, &clients, &cache),
+            }
+            assert_eq!(control.running_profile().as_deref(), Some("b"), "{way}");
+            assert_ne!(
+                control.live.read().options.surround_placement,
+                renderer::live_params::SurroundPlacement::Back,
+                "{way}: a's unsaved edit must not run as b"
+            );
+            assert_eq!(
+                control.editable_layout().speaker_names(),
+                SpeakerLayout::preset("7.1.4").unwrap().speaker_names(),
+                "{way}: the layout an engine starts b on"
+            );
+            assert_ne!(
+                control.live.read().speakers.get(&0).map(|s| s.gain),
+                Some(0.5),
+                "{way}: a's speaker edit"
+            );
+            runtime_control::persist::save_live_config(&control, None).expect("save");
+            assert!(!saved_back(&path, "b"), "{way}: a's edit saved as b");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// A profile created while A runs over a file active on B starts from
+    /// A's section, not B's: what the live state does not model (a key
+    /// this build does not know) is A's.
+    #[test]
+    fn a_create_starts_from_the_running_profiles_section() {
+        let (path, control) = running_a_over_a_file_on_b("create-seat");
+        let mut config = Config::load(&path).unwrap();
+        let key = serde_yaml_ng::Value::from("future_key");
+        config
+            .render
+            .as_mut()
+            .unwrap()
+            .extra
+            .insert(key.clone(), "of_b".into());
+        config
+            .profiles
+            .get_mut("a")
+            .unwrap()
+            .extra
+            .insert(key.clone(), "of_a".into());
+        config.save(&path).unwrap();
+
+        run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["d"]);
+        let config = Config::load(&path).unwrap();
+        let created = config.profile_render("d").expect("d created");
+        assert_eq!(created.extra.get(&key), Some(&"of_a".into()));
+        assert_eq!(
+            config.profile_render("b").unwrap().extra.get(&key),
+            Some(&"of_b".into()),
+            "b as it was"
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
