@@ -61,7 +61,7 @@ pub mod stream;
 /// a change to arguments only is for the author to remember.
 ///
 /// An engine that predates this advertises none, which a client reads as 0.
-pub const CONTRACT_REVISION: u32 = 11;
+pub const CONTRACT_REVISION: u32 = 13;
 
 /// Versioned local TCP measurement requests; one JSON string. See docs/measurement-protocol.md.
 pub const CONTROL_MEASUREMENT: &str = "/omniphony/control/measurement";
@@ -1143,7 +1143,7 @@ mod tests {
     /// `(revision, fingerprint)`. Change both together, and only together with
     /// a bump: a new fingerprint under the old revision tells clients nothing
     /// changed when it did.
-    const PINNED_ADDRESS_SET: (u32, u64) = (11, 0x2a4694371ab3752c);
+    const PINNED_ADDRESS_SET: (u32, u64) = (13, 0x2a4694371ab3752c);
 
     /// FNV-1a over the sorted catalogue, so the fingerprint follows the set
     /// and not the order the lists happen to be written in.

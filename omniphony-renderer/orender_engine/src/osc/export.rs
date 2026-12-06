@@ -244,7 +244,10 @@ pub(crate) fn save_live_config(
             }
         }
         Err(e) => {
-            let message = format!("config save failed: {e}");
+            // The cause can quote paths built from a client-chosen profile
+            // name (a correction filter's directory): bounded as a whole,
+            // as a profile operation's refusal is.
+            let message = renderer::diag::line(format!("config save failed: {e}"));
             log::error!("OSC: {message}");
             broadcast_string(
                 socket,

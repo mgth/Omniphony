@@ -357,16 +357,7 @@ pub(crate) const ERROR_MESSAGE_MAX: usize = 256;
 /// `text` if it fits in `max` bytes, else its start cut on a character and
 /// marked with `…`, `max` bytes at most in all.
 pub(crate) fn bounded(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
-    const CUT: &str = "…";
-    debug_assert!(max >= CUT.len(), "a bound shorter than its marker");
-    if text.len() <= max {
-        return text.into();
-    }
-    let mut end = max.saturating_sub(CUT.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{CUT}", &text[..end]).into()
+    renderer::diag::bounded(text, max)
 }
 
 /// `/omniphony/state/control_error [address, code, message]` to the sender of
@@ -501,14 +492,27 @@ mod tests {
             );
             assert!(address.len() <= ECHOED_ADDRESS_MAX, "{address}");
         }
-        // The longest is a prefixed one, longer than any exact address.
-        let longest = addresses.iter().map(String::len).max().unwrap();
-        let exact = osc_contract::ALL_CONTROL
-            .iter()
-            .map(|a| a.len())
-            .max()
-            .unwrap();
-        assert!(longest > exact, "{longest} vs {exact}");
+        // Every family the contract names by prefix only is exercised by a
+        // member, the longest hand-wired one among them.
+        for prefix in [
+            osc_contract::CONTROL_OBJECT_PREFIX,
+            osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
+            osc_contract::CONTROL_HYBRID_PREFIX,
+            osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
+            osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
+        ] {
+            assert!(
+                addresses
+                    .iter()
+                    .any(|a| a.len() > prefix.len() && a.starts_with(prefix)),
+                "no member of {prefix}"
+            );
+        }
+        let polar_elevation = format!(
+            "{}elevation_resolution",
+            osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX
+        );
+        assert!(addresses.contains(&polar_elevation), "{polar_elevation}");
     }
 
     /// A short address and message are echoed as sent; a long one, up to

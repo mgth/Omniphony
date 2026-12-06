@@ -863,6 +863,14 @@ removed. An engine now answers it like any address it does not know
 state still carries `restore_backend_available`, always `false`, because
 Studios before this revision require the field.
 
+Contract revision 13 bounds what `/omniphony/state/control_error` echoes: the
+address at most 64 bytes and the message at most 256, UTF-8, each cut on a
+character boundary and ending in `…` (3 bytes, counted in the limit) when it
+was longer. Every address this contract defines, in canonical form, fits
+whole; an address no contract names, or a non-canonical object index, longer
+than 64 bytes comes back cut, so two of them can share an echo. (It follows
+revision 12, taken by the control guard.)
+
 ## Address index
 
 Every address the contract catalogues, generated from `ALL_CONTROL`,

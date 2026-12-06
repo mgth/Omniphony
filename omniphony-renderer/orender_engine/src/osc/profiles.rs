@@ -23,35 +23,13 @@ use super::recompute::trigger_layout_recompute;
 use super::transport::{broadcast_int, broadcast_string};
 
 /// A line about a profile operation, for the log or a broadcast, bounded as
-/// a whole: it can quote a profile name a client chose, a path built from one
-/// (a correction filter's directory), or a cause that quotes another. The
-/// full names stay what lookup and persistence use. The quoted name itself
-/// is cut much shorter (`ECHOED_ADDRESS_MAX`); the whole line is given room
-/// for a cause that explains what to do. A longer line loses its middle,
-/// not its end: a cause opens with a path built from the name and ends with
-/// the reason (`File name too long`), which is what a person needs.
+/// a whole ([`renderer::diag::line`]): what it quotes of a name or a path is
+/// shortened where it is formatted ([`renderer::diag`]), and this bounds
+/// what is left, a cause from elsewhere included. The full names stay what
+/// lookup and persistence use.
 fn said(line: std::fmt::Arguments<'_>) -> String {
-    const CUT: &str = "…";
-    let line = line.to_string();
-    if line.len() <= PROFILE_LINE_MAX {
-        return line;
-    }
-    let room = PROFILE_LINE_MAX - CUT.len();
-    let mut head = room / 2;
-    while !line.is_char_boundary(head) {
-        head -= 1;
-    }
-    let mut tail = line.len() - (room - head);
-    while !line.is_char_boundary(tail) {
-        tail += 1;
-    }
-    format!("{}{CUT}{}", &line[..head], &line[tail..])
+    renderer::diag::line(line.to_string())
 }
-
-/// Most bytes of a line about a profile operation, the `…` included: a
-/// refusal broadcast as `config/save_error`, or a log line. Far below a
-/// datagram, and room for a cause that quotes a path.
-pub(crate) const PROFILE_LINE_MAX: usize = 1024;
 
 pub(crate) fn broadcast_profiles_state(
     control: &Arc<RendererControl>,
@@ -93,8 +71,8 @@ pub(crate) fn handle_profile_message(
         return true;
     };
     let name = name.trim().to_string();
-    // As the client sent it, so bounded where a reply quotes it.
-    let shown = super::transport::bounded(&name, super::transport::ECHOED_ADDRESS_MAX);
+    // As the client sent it, so shortened where a line quotes it.
+    let shown = renderer::diag::name(&name);
     let Some(path) = control.config_path() else {
         log::warn!("OSC {addr}: no config path available");
         return true;
@@ -279,7 +257,7 @@ pub(crate) fn handle_profile_message(
         "{}",
         said(format_args!(
             "OSC {addr}: '{shown}' done (active profile '{}')",
-            config.active_profile_name()
+            renderer::diag::name(config.active_profile_name())
         ))
     );
     true
@@ -300,9 +278,17 @@ fn resolve_profile_layout(
         return Ok(Some(layout));
     }
     match render.speaker_layout.as_ref() {
-        Some(path) => renderer::speaker_layout::SpeakerLayout::from_file(path)
-            .map(Some)
-            .map_err(|e| anyhow::anyhow!("layout '{}' failed to load: {e}", path.display())),
+        // Read and parsed here rather than through `from_file`, whose causes
+        // quote the whole path again: the path is quoted once, shortened,
+        // and what failed (open or parse) stays next to it.
+        Some(path) => {
+            let shown = renderer::diag::path(path);
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| anyhow::anyhow!("layout '{shown}' cannot be read: {e}"))?;
+            renderer::speaker_layout::SpeakerLayout::from_yaml_str(&text)
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("layout '{shown}' is not a valid layout: {e:#}"))
+        }
         None => Ok(None),
     }
 }
@@ -414,8 +400,8 @@ pub(crate) fn reload_config_in_place(
         "{}",
         said(format_args!(
             "OSC reload_config: reloaded {} in place (active profile '{}')",
-            path.display(),
-            config.active_profile_name()
+            renderer::diag::path(&path),
+            renderer::diag::name(config.active_profile_name())
         ))
     );
 }
@@ -441,7 +427,12 @@ fn apply_switched_profile(
     let new_layout = match resolve_profile_layout(config.render.as_ref()) {
         Ok(layout) => layout,
         Err(e) => {
-            log::warn!("profile switch: layout resolution failed after preflight: {e}");
+            log::warn!(
+                "{}",
+                said(format_args!(
+                    "profile switch: layout resolution failed after preflight: {e}"
+                ))
+            );
             None
         }
     };
@@ -756,7 +747,7 @@ mod tests {
         assert!(!refusals.is_empty(), "a refusal was broadcast");
         for error in refusals {
             assert!(
-                error.len() <= PROFILE_LINE_MAX,
+                error.len() <= renderer::diag::LINE_MAX,
                 "{} bytes: {error}",
                 error.len()
             );
@@ -765,7 +756,7 @@ mod tests {
 
     /// A name longer than a file name may be, chosen by a client: quoted
     /// whole (or in a path), it would make every line below longer than
-    /// `PROFILE_LINE_MAX`.
+    /// `renderer::diag::LINE_MAX`.
     fn long_name() -> String {
         "n".repeat(3_000)
     }
@@ -779,20 +770,30 @@ mod tests {
             "profile operation '{}' refused: cannot create /x/{name}/room-correction: é too long",
             super::super::transport::bounded(&name, super::super::transport::ECHOED_ADDRESS_MAX)
         ));
-        assert!(line.len() <= PROFILE_LINE_MAX);
+        assert!(line.len() <= renderer::diag::LINE_MAX);
         assert!(line.contains('…'));
         assert!(line.ends_with("é too long"), "the reason is kept: {line}");
         assert!(line.starts_with("profile operation 'nnn"));
     }
 
-    /// Creating a profile with a measured filter no Save has written puts
-    /// the filter in a directory named after the profile: a name too long
-    /// for a file name fails there, and the refusal, which quotes that
-    /// directory, is bounded.
-    #[test]
-    fn an_inline_filter_refusal_is_bounded() {
+    /// A profile `name` already on disk and active (a create no longer has
+    /// to accept it: this is how the name was written before), `b` beside
+    /// it, and a measured filter no Save has written: a Save puts it in a
+    /// directory named after the active profile.
+    fn active_with_an_unsaved_filter(
+        tag: &str,
+        name: &str,
+    ) -> (std::path::PathBuf, Arc<RendererControl>) {
         use renderer::output_correction::FilterSamples;
-        let (path, control) = two_profiles_with_an_unsaved_edit("inline-refusal");
+        let (path, control) = two_profiles_with_an_unsaved_edit(tag);
+        let mut config = Config::load_or_default(&path);
+        let render = config.render.clone();
+        config.profiles.remove("a");
+        config.active_profile = Some(name.to_string());
+        config.render = render;
+        config.sync_active_profile();
+        config.save(&path).unwrap();
+        control.set_profiles_info(config.profiles_info());
         let speaker = control.editable_layout().speakers[2].name.clone();
         {
             let mut live = control.live.write();
@@ -804,25 +805,64 @@ mod tests {
             live.inline_filters = Arc::new(inline);
         }
         runtime_control::osc::refresh_output_filters(&control);
+        (path, control)
+    }
+
+    /// No run of the name longer than a quoted name may be: the name and
+    /// the paths built from it are shortened where the line is formatted,
+    /// not only by the bound on the whole line.
+    fn assert_name_shortened(errors: &[String], name: &str) {
+        let run = &name[..renderer::diag::NAME_MAX];
+        for error in errors {
+            assert!(!error.contains(run), "{} bytes: {error}", error.len());
+        }
+    }
+
+    /// The active profile's name is too long for a file name: a save-first
+    /// switch fails writing its unsaved filter, and the refusal, which
+    /// quotes that directory, is bounded, with the reason kept.
+    #[test]
+    fn an_inline_filter_refusal_is_bounded() {
+        let name = long_name();
+        let (path, control) = active_with_an_unsaved_filter("inline-refusal", &name);
         let errors = run(
             &control,
-            osc_contract::CONTROL_PROFILE_CREATE,
-            &[&long_name()],
+            osc_contract::CONTROL_PROFILE_SWITCH,
+            &["b", "save"],
         );
         assert_bounded(&errors);
+        assert_name_shortened(&errors, &name);
         // The reason, after the path, is kept.
         assert!(errors.iter().any(|e| e.contains("os error")), "{errors:?}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// The same failure through the Save button: bounded as a profile
+    /// operation's refusal is.
+    #[test]
+    fn a_plain_save_refusal_is_bounded() {
+        let name = long_name();
+        let (path, control) = active_with_an_unsaved_filter("save-button-refusal", &name);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let clients = OscClientRegistry::new(Duration::from_secs(5));
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        clients.insert_permanent(&crate::osc::peer::Peer::Udp(client.local_addr().unwrap()));
+        super::super::export::save_live_config(&control, None, &socket, &clients);
+        let errors = save_errors(&client);
+        assert_bounded(&errors);
+        assert_name_shortened(&errors, &name);
+        assert!(errors.iter().any(|e| e.contains("os error")), "{errors:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     /// A switch to a profile whose layout file is gone is refused, quoting
-    /// its name and the file's path: bounded.
+    /// its name and the file's path: bounded. The name is put in the file
+    /// directly, as one already on disk.
     #[test]
     fn a_switch_refused_for_its_layout_is_bounded() {
         let (path, control) = two_profiles_with_an_unsaved_edit("layout-refusal");
         let name = long_name();
         let mut config = Config::load_or_default(&path);
-        config.create_profile(&name).unwrap();
         config.profiles.insert(
             name.clone(),
             RenderConfig {
@@ -833,6 +873,53 @@ mod tests {
         config.save(&path).unwrap();
         let errors = run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &[&name]);
         assert_bounded(&errors);
+        assert_name_shortened(&errors, &name);
+        assert!(errors.iter().any(|e| e.contains("os error")), "{errors:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A layout path long enough to fill a line: a missing file and a file
+    /// that does not parse are refused with different reasons, each kept.
+    #[test]
+    fn a_missing_and_a_malformed_layout_are_told_apart() {
+        let (path, control) = two_profiles_with_an_unsaved_edit("layout-reasons");
+        let mut deep = path.parent().unwrap().to_path_buf();
+        for i in 0..4 {
+            deep.push(format!("{i}{}", "d".repeat(200)));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("bad.yaml"), "speakers: [ unterminated\n").unwrap();
+        let mut config = Config::load_or_default(&path);
+        for (profile, file) in [("missing", "gone.yaml"), ("malformed", "bad.yaml")] {
+            config.profiles.insert(
+                profile.into(),
+                RenderConfig {
+                    speaker_layout: Some(deep.join(file)),
+                    ..Default::default()
+                },
+            );
+        }
+        config.save(&path).unwrap();
+        let missing = run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["missing"]);
+        let malformed = run(
+            &control,
+            osc_contract::CONTROL_PROFILE_SWITCH,
+            &["malformed"],
+        );
+        assert_bounded(&missing);
+        assert_bounded(&malformed);
+        assert!(
+            missing
+                .iter()
+                .any(|e| e.contains("cannot be read") && e.contains("os error")),
+            "{missing:?}"
+        );
+        assert!(
+            malformed
+                .iter()
+                .any(|e| e.contains("is not a valid layout")),
+            "{malformed:?}"
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

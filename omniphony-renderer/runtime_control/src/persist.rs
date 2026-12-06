@@ -76,17 +76,12 @@ pub fn write_inline_filters(control: &RendererControl, config_path: &Path) -> Re
     });
     control.live.write().inline_filters = Default::default();
     crate::osc::refresh_output_filters(control);
-    // The name a client chose, cut for the log (a char boundary at most 64
-    // bytes in); the files are under its whole name.
-    let mut shown = profile.len().min(64);
-    while !profile.is_char_boundary(shown) {
-        shown -= 1;
-    }
-    let cut = if shown < profile.len() { "…" } else { "" };
+    // The name a client chose, shortened for the log; the files are under
+    // its whole name.
     log::info!(
-        "saved {} inline correction filter(s) for profile '{}{cut}'",
+        "saved {} inline correction filter(s) for profile '{}'",
         written.len(),
-        &profile[..shown]
+        renderer::diag::name(&profile)
     );
     Ok(())
 }
@@ -141,7 +136,7 @@ fn write_inline_filter_files(
             continue;
         };
         std::fs::create_dir_all(&dir)
-            .map_err(|e| anyhow!("cannot create {}: {e}", dir.display()))?;
+            .map_err(|e| anyhow!("cannot create {}: {e}", renderer::diag::path(&dir)))?;
         let bytes = renderer::output_correction::filter_wav(samples.sample_rate, &samples.taps);
         let base = format!(
             "{}-{}-{:016x}",
@@ -164,7 +159,7 @@ fn write_inline_filter_files(
                     continue;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(anyhow!("cannot read {}: {e}", file.display())),
+                Err(e) => return Err(anyhow!("cannot read {}: {e}", renderer::diag::path(&file))),
             }
             let temp = dir.join(format!(".{stem}.wav.tmp"));
             std::fs::write(&temp, &bytes)
@@ -173,8 +168,8 @@ fn write_inline_filter_files(
                     let _ = std::fs::remove_file(&temp);
                     anyhow!(
                         "cannot write the correction filter of {} to {}: {e}",
-                        speaker.name,
-                        file.display()
+                        renderer::diag::name(&speaker.name),
+                        renderer::diag::path(&file)
                     )
                 })?;
             break file;
