@@ -144,7 +144,9 @@ pub struct StudioSpike {
     pub(crate) prtf_freq_scale: f32,
     /// The renderer's last echo of the parametric settings above, so a new
     /// one (connect, profile switch, reload) is adopted once.
-    pub(crate) hrir_params_seen: Option<serde_json::Value>,
+    /// What the renderer last reported of them (`None` inside: nothing),
+    /// or `None` when what is shown is to be taken from it again.
+    pub(crate) hrir_params_seen: Option<Option<serde_json::Value>>,
     /// The session and profile `hrir_params_seen` was reported under.
     pub(crate) hrir_params_owner: Option<crate::host::commands::layout_io::DraftContext>,
     /// Target latency being typed, until Apply.
@@ -507,7 +509,7 @@ impl StudioSpike {
             reveal_until: None,
             room_edit: None,
             room_editing: false,
-            pinna_preset: "pbnh".to_owned(),
+            pinna_preset: crate::model::binaural::ParametricHrir::default().pinna_preset,
             pinna_d_scale: 100.0,
             pinna_depth: 100.0,
             prtf_depth: 100.0,

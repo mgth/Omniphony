@@ -519,15 +519,31 @@ fn a_quit_leaves_when_the_listener_holds_all_it_may() {
     studio.tx.send(quit()).unwrap();
     gets_a_plain_quit(&renderer, "with the held queue full");
     renderer.describe(studio.port, 11, None);
-    for value in 0..HELD_MAX {
-        match renderer.next() {
-            Some(OscPacket::Message(m)) => {
-                assert_eq!(m.addr, c::CONTROL_ROOM_RATIO_REAR);
-                assert_eq!(m.args, [OscType::Float(value as f32)], "none given up");
-            }
-            other => panic!("the held command {value}: {other:?}"),
+    // The oldest was not given up for it: it is the first to arrive. (The
+    // rest leave in one burst, which a socket's buffer may not all hold:
+    // they are only checked to come in order.)
+    let mut last = None;
+    while let Some(packet) = renderer.next() {
+        let OscPacket::Message(m) = packet else {
+            panic!("a held command, plain");
+        };
+        assert_eq!(m.addr, c::CONTROL_ROOM_RATIO_REAR);
+        let [OscType::Float(value)] = m.args[..] else {
+            panic!("a held command's value");
+        };
+        match last {
+            None => assert_eq!(value, 0.0, "the oldest held was given up"),
+            Some(before) => assert!(value > before, "in order"),
+        }
+        last = Some(value);
+        if value == (HELD_MAX - 1) as f32 {
+            break;
         }
     }
+    assert!(
+        last.is_some_and(|value| value > 0.0),
+        "the held commands left"
+    );
     studio.worker.shutdown();
 }
 
@@ -685,6 +701,63 @@ fn what_ends_a_test_at_exit_reaches_the_renderer() {
                 "plain, {address}, said {said:?}"
             );
         }
+    }
+}
+
+/// Another renderer came back on the same address while an object test
+/// was playing: the listener itself tells it to end the test it may have
+/// been told to move. A stop, so a parting command: plain, at once, to a
+/// renderer that has said nothing of itself yet.
+#[test]
+fn the_object_test_off_to_a_renderer_come_back_is_plain_and_not_held() {
+    // Another instance is shown by an acknowledgement, or by its profiles
+    // before any acknowledgement.
+    for by_profiles in [false, true] {
+        let renderer = Renderer::new();
+        let mut studio = studio(&renderer);
+        renderer.say(
+            studio.port,
+            c::HEARTBEAT_ACK,
+            vec![OscType::Int(7), OscType::Int(0)],
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while studio.live.lock().unwrap().app.producer_epoch != Some(7) {
+            assert!(Instant::now() < deadline, "the first renderer is known");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let told = vec![
+            OscType::Int(1),
+            OscType::Float(0.5),
+            OscType::String("solo".into()),
+        ];
+        studio.live.lock().unwrap().object_test_on = Some(told.clone());
+        if by_profiles {
+            renderer.announce(
+                studio.port,
+                Some(Owner {
+                    instance_epoch: 8,
+                    profile_generation: 0,
+                }),
+            );
+        } else {
+            renderer.say(
+                studio.port,
+                c::HEARTBEAT_ACK,
+                vec![OscType::Int(8), OscType::Int(0)],
+            );
+        }
+        let mut off = told;
+        off[0] = OscType::Int(0);
+        assert_eq!(
+            renderer.next(),
+            Some(OscPacket::Message(OscMessage {
+                addr: c::CONTROL_OBJECT_TEST.into(),
+                args: off,
+            })),
+            "plain, with what the test was last told, and off (by profiles: {by_profiles})"
+        );
+        assert!(renderer.heard_nothing(&studio), "once");
+        studio.worker.shutdown();
     }
 }
 

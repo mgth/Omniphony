@@ -165,6 +165,11 @@ pub struct Live {
     /// The object test as last sent while on: what is sent again, off, to
     /// the renderer it plays on before another one is connected to.
     pub(crate) object_test_on: Option<Vec<rosc::OscType>>,
+    /// What the object test was last told when the profiles showed another
+    /// engine instance on the port: for the listener to end it there, as
+    /// it does when an acknowledgement shows it. Taken by the listener
+    /// under the lock that set it.
+    pub(crate) stale_object_test: Option<Vec<rosc::OscType>>,
     /// Advanced each time an object test was ended on a view's behalf (a
     /// connection to another renderer): the view's transport follows it.
     pub(crate) object_test_ended: u64,
@@ -673,6 +678,7 @@ impl Live {
             speaker_rename_ended: false,
             speaker_row_epoch: 0,
             object_test_on: None,
+            stale_object_test: None,
             object_test_ended: 0,
             hrtf_upload: None,
             hrtf_upload_serial: 0,
@@ -1516,7 +1522,12 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             if let (Some(owner), Some(acknowledged)) = (owner, live.app.producer_epoch)
                 && owner.instance_epoch != acknowledged
             {
+                // An object test the instance of before was playing: this
+                // one may have been told to move it, as when an
+                // acknowledgement shows it (`PacketOutcome`).
+                let stale = live.object_test_on.clone();
                 super::reset_connection_model(live);
+                live.stale_object_test = stale;
                 live.app.producer_epoch = Some(owner.instance_epoch);
             }
             // Another profile announced is another context for what is being
