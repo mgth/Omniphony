@@ -1,80 +1,87 @@
 //! The HRTF (SOFA) upload a client sends in chunks: `begin [s name, i
 //! total_bytes]` → `chunk [i seq, b data]`* → `end [i chunks]`.
 //!
-//! One transfer at a time, held by the listener thread and owned by the peer
-//! that began it. The invariant: **a transfer that will never finish holds no
-//! memory, and is never activated.** A transfer ends in exactly one of these
-//! ways, each of which frees its buffer:
+//! One transfer at a time, held by the listener thread. Two invariants:
+//!
+//! **A transfer is its sender's.** It belongs to the peer whose `begin`
+//! opened it — the source address and port of its datagrams, or its stream
+//! connection — until it ends. Nothing any other peer sends feeds it, ends it
+//! or gives it up: a chunk or an `end`, matching or not, from anyone else is
+//! refused to that sender ([`Chunk::NotOwner`], [`End::NotOwner`]) and the
+//! transfer is as it was. The one thing another peer can do to a transfer is
+//! begin its own, which takes the slot (below).
+//!
+//! **A transfer that will never finish holds no memory, and is never
+//! activated.** A transfer ends in exactly one of these ways, each of which
+//! frees its buffer:
 //!
 //! - its owner's `end` matches what was received: the file is handed back to
 //!   be written and selected ([`End::Complete`]);
-//! - its owner's `end` does not match, one of its chunks is out of sequence or
-//!   overruns the announced size, or its owner begins again (a valid `begin`
-//!   replaces it, a refused one drops it);
+//! - its owner's `end` does not match (a negative count never does: how a
+//!   sender gives a transfer up), one of its owner's chunks is out of
+//!   sequence or overruns the announced size, or its owner begins again (a
+//!   valid `begin` replaces it, a refused one drops it);
 //! - another peer begins a transfer: the newer one wins;
-//! - the listener waited [`IDLE_TIMEOUT`] without accepting anything of it
-//!   (checked before each wait for a packet), or its owner's stream
-//!   connection closed (checked when the queue is empty, so that what the
-//!   connection sent before closing is dispatched first):
-//!   [`HrtfUpload::expire`];
+//! - the listener waited [`IDLE_TIMEOUT`] in all without accepting anything
+//!   of it ([`HrtfUpload::waited`], told of every wait before the packet
+//!   that ended it is dispatched);
+//! - its owner's stream connection closed ([`HrtfUpload::closed`], told by
+//!   the connection's reader through the listener's queue, behind the last
+//!   packet it read);
 //! - the listener ends (the slot is the listener thread's, dropped with it).
 //!
-//! Only the owner's messages touch a transfer: a chunk or an `end` from anyone
-//! else — a client whose own transfer expired or was replaced — is ignored, so
-//! the end of an older transfer never disturbs a newer one. The one exception
-//! is the owner itself on another link ([`Sender::continues`]): a Studio that
-//! began over datagrams and moved to its stream connection mid-upload keeps
-//! its transfer, on the condition that what it sends is exactly what the
-//! transfer expects next.
+//! # Who a sender is
 //!
-//! Known limits, which only a transfer id on the wire would lift (a contract
-//! change): the other link is recognised by its address, so a second client
-//! *on the owner's machine* whose stream sends exactly the expected next
-//! chunk passes for the owner; a stale chunk of the owner's own replaced
-//! transfer cannot be told from a bad chunk of its new one, which is then
-//! dropped rather than filled with it; and a transfer does not survive its
-//! owner's stream connection.
+//! The peer exactly as the control listener sees it. Nothing on the wire
+//! relates a client's datagram socket to its stream connection, or a client
+//! to the one it was before it restarted, so the engine does not guess:
+//!
+//! - a client that moves from datagrams to its stream connection mid-upload
+//!   (or reconnects, or restarts on another port) is another sender. What it
+//!   sends of the transfer it began as the former one is refused, and that
+//!   transfer goes when the idle time has passed, when the connection it was
+//!   begun on closes, or when anyone begins another;
+//! - two clients behind one address and port (a relay, a NAT that reuses a
+//!   mapping) are one sender.
+//!
+//! Only a transfer id on the wire would lift these, which is a contract
+//! change. Nor is a sender authenticated: whoever can send datagrams from
+//! the owner's address and port is the owner, as for every other control,
+//! and an owner that keeps sending chunks keeps its buffer.
+//!
+//! # Why a newer `begin` wins
+//!
+//! The alternative — refuse a `begin` while another peer's transfer is open —
+//! lets a client that died mid-upload, or one that trickles chunks, keep
+//! every other client from uploading until the idle time has passed (or for
+//! ever). With the newer one winning, a dead client costs the others nothing:
+//! its buffer stays until the idle time or the next `begin`, whichever comes
+//! first, and its restarted self begins again at once. What it opens — one
+//! client cutting another's upload short by beginning its own — is what any
+//! control already does to the shared engine state: the upload ends in
+//! selecting a file for everyone, and the last one to act decides.
+//!
+//! # Memory
 //!
 //! The buffer follows what was received, not what `begin` announced: a `begin`
 //! reserves nothing, and the bytes are kept in segments of [`SEGMENT_BYTES`],
 //! so nothing is reallocated or copied as the file grows.
 
-use std::time::{Duration, Instant};
-
-use super::peer::Peer;
+use std::time::Duration;
 
 /// Cap on an uploaded HRTF file: 1 GiB.
 pub(crate) const MAX_BYTES: usize = 1 << 30;
 
-/// How long the listener may wait without accepting a chunk of a transfer
-/// before dropping it. Three times what the Studio waits for room in its send
-/// window before it gives an upload up (10 s), so a slow but live upload is
-/// never cut.
+/// How long the listener may wait, in all, without accepting a chunk of a
+/// transfer before dropping it. Three times what the Studio waits for room in
+/// its send window before it gives an upload up (10 s), so a slow but live
+/// upload is never cut.
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The received bytes are held in buffers of this size (the last one
 /// shorter), whatever the size of the chunks: at most one of them is partly
 /// empty, and a sender of tiny chunks costs no more than one of large ones.
 pub(crate) const SEGMENT_BYTES: usize = 1 << 20;
-
-/// Who sends an upload control.
-pub(crate) trait Sender: PartialEq + Clone {
-    /// `self` may be the client that owns a transfer as `owner`, on another
-    /// link: a stream connection from the address `owner` sent datagrams
-    /// from. The Studio starts on datagrams and moves to the stream once it
-    /// connects, possibly mid-upload. The address is all there is to go by:
-    /// any stream from the owner's machine qualifies.
-    fn continues(&self, owner: &Self) -> bool;
-}
-
-impl Sender for Peer {
-    fn continues(&self, owner: &Self) -> bool {
-        match (owner, self) {
-            (Peer::Udp(datagram), Peer::Tcp(_)) => datagram.ip() == self.ip(),
-            _ => false,
-        }
-    }
-}
 
 struct Transfer<O> {
     owner: O,
@@ -83,9 +90,10 @@ struct Transfer<O> {
     received: usize,
     segments: Vec<Vec<u8>>,
     chunks: u32,
-    /// When `begin` or the last chunk was accepted, moved forward by the time
-    /// the listener was busy since ([`HrtfUpload::listener_was_busy`]).
-    last_activity: Instant,
+    /// What the listener waited for a packet, in all, since `begin` or the
+    /// last chunk was accepted. Only waits count: the time it spends on a
+    /// slow message, with this transfer's chunks queued behind it, does not.
+    waited: Duration,
 }
 
 impl<O> Transfer<O> {
@@ -110,25 +118,60 @@ impl<O> Transfer<O> {
     }
 }
 
-/// The upload slot. `O` identifies a sender (the engine's [`Peer`]).
+/// The upload slot. `O` identifies a sender (the engine's `Peer`).
 pub(crate) struct HrtfUpload<O> {
     open: Option<Transfer<O>>,
+    idle_timeout: Duration,
 }
 
 impl<O> Default for HrtfUpload<O> {
     fn default() -> Self {
-        Self { open: None }
+        Self::with_idle_timeout(IDLE_TIMEOUT)
     }
+}
+
+impl<O> HrtfUpload<O> {
+    pub(crate) fn with_idle_timeout(idle_timeout: Duration) -> Self {
+        Self {
+            open: None,
+            idle_timeout,
+        }
+    }
+}
+
+/// The idle time of the listener's slot: [`IDLE_TIMEOUT`], which a test of
+/// the listener shortens for the listeners started while it holds the
+/// tests' serial lock.
+pub(crate) fn listener_idle_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = TEST_IDLE_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    IDLE_TIMEOUT
+}
+
+#[cfg(test)]
+pub(crate) static TEST_IDLE_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The transfer a `begin` took the slot from.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Replaced {
+    pub(crate) name: String,
+    /// It was the same sender's (else another peer's).
+    pub(crate) own: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Begin {
-    /// A transfer is open for `name`. `replaced` names the file of the
-    /// transfer it took the slot from, whoever owned it.
+    /// A transfer is open for `name`.
     Started {
         name: String,
         total: usize,
-        replaced: Option<String>,
+        replaced: Option<Replaced>,
     },
     /// Refused. The sender's own open transfer, if any, was dropped
     /// (`dropped_own`); another peer's is left alone.
@@ -143,9 +186,12 @@ pub(crate) enum Begin {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Chunk {
     Accepted,
-    /// No transfer is open, or the open one is another peer's: ignored.
-    Ignored,
-    /// Out of sequence or past the announced size: the transfer is dropped.
+    /// No transfer is open.
+    NoTransfer,
+    /// The open transfer is another peer's: it is untouched.
+    NotOwner,
+    /// The owner's chunk is out of sequence or past the announced size: the
+    /// transfer is dropped.
     Aborted,
 }
 
@@ -157,18 +203,21 @@ pub(crate) enum End {
         name: String,
         segments: Vec<Vec<u8>>,
     },
-    /// The owner ended a transfer that is not whole: dropped.
+    /// The owner ended a transfer that is not whole, or gave it up
+    /// (`expected_chunks` is `None`): dropped.
     Incomplete {
         received: usize,
         total: usize,
         chunks: u32,
-        expected_chunks: u32,
+        expected_chunks: Option<u32>,
     },
-    /// No transfer is open, or the open one is another peer's: ignored.
-    Ignored,
+    /// No transfer is open.
+    NoTransfer,
+    /// The open transfer is another peer's: it is untouched.
+    NotOwner,
 }
 
-/// Why [`HrtfUpload::expire`] dropped a transfer.
+/// Why a transfer was dropped without its owner's doing.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Expiry {
     Idle,
@@ -192,7 +241,7 @@ fn file_name(name: &str) -> Option<String> {
     base.to_ascii_lowercase().ends_with(".sofa").then_some(base)
 }
 
-impl<O: Sender> HrtfUpload<O> {
+impl<O: PartialEq> HrtfUpload<O> {
     /// Drop the open transfer if it is `sender`'s.
     fn drop_own(&mut self, sender: &O) -> bool {
         let own = self.open.as_ref().is_some_and(|up| up.owner == *sender);
@@ -202,7 +251,17 @@ impl<O: Sender> HrtfUpload<O> {
         own
     }
 
-    pub(crate) fn begin(&mut self, sender: O, name: &str, total: i64, now: Instant) -> Begin {
+    fn drop_as(&mut self, why: Expiry) -> Option<Expired> {
+        let up = self.open.take()?;
+        Some(Expired {
+            name: up.name,
+            received: up.received,
+            total: up.total,
+            why,
+        })
+    }
+
+    pub(crate) fn begin(&mut self, sender: O, name: &str, total: i64) -> Begin {
         let Some(name) = file_name(name) else {
             return Begin::BadName {
                 dropped_own: self.drop_own(&sender),
@@ -216,7 +275,10 @@ impl<O: Sender> HrtfUpload<O> {
                 };
             }
         };
-        let replaced = self.open.take().map(|up| up.name);
+        let replaced = self.open.take().map(|up| Replaced {
+            own: up.owner == sender,
+            name: up.name,
+        });
         self.open = Some(Transfer {
             owner: sender,
             name: name.clone(),
@@ -225,7 +287,7 @@ impl<O: Sender> HrtfUpload<O> {
             // Nothing reserved: the buffer grows with the chunks.
             segments: Vec::new(),
             chunks: 0,
-            last_activity: now,
+            waited: Duration::ZERO,
         });
         Begin::Started {
             name,
@@ -234,43 +296,37 @@ impl<O: Sender> HrtfUpload<O> {
         }
     }
 
-    pub(crate) fn chunk(&mut self, sender: &O, seq: u32, data: &[u8], now: Instant) -> Chunk {
+    pub(crate) fn chunk(&mut self, sender: &O, seq: u32, data: &[u8]) -> Chunk {
         let Some(up) = self.open.as_mut() else {
-            return Chunk::Ignored;
+            return Chunk::NoTransfer;
         };
-        let expected = seq == up.chunks && data.len() <= up.total - up.received;
         if up.owner != *sender {
-            // The owner on its other link, with exactly the next chunk: the
-            // transfer follows it. Anything else from another peer is not
-            // this transfer's business.
-            if !(expected && sender.continues(&up.owner)) {
-                return Chunk::Ignored;
-            }
-            up.owner = sender.clone();
-        } else if !expected {
+            return Chunk::NotOwner;
+        }
+        // The count of chunks is the wire's, 32 bits: one more than it holds
+        // (of empty chunks, which nothing else bounds) is out of sequence.
+        if seq != up.chunks || seq == u32::MAX || data.len() > up.total - up.received {
             self.open = None;
             return Chunk::Aborted;
         }
         up.push(data);
         up.chunks += 1;
-        up.last_activity = now;
+        up.waited = Duration::ZERO;
         Chunk::Accepted
     }
 
-    pub(crate) fn end(&mut self, sender: &O, chunks: u32) -> End {
-        let Some(up) = self.open.as_ref() else {
-            return End::Ignored;
-        };
-        let whole = up.chunks == chunks && up.received == up.total;
-        // The owner's `end` settles the transfer either way; its other link's
-        // only when it completes it.
-        if up.owner != *sender && !(whole && sender.continues(&up.owner)) {
-            return End::Ignored;
+    /// The `end` of a transfer of `chunks` chunks; `None` gives it up (the
+    /// negative count of the wire, which nothing received can match).
+    pub(crate) fn end(&mut self, sender: &O, chunks: Option<u32>) -> End {
+        match self.open.as_ref() {
+            None => return End::NoTransfer,
+            Some(up) if up.owner != *sender => return End::NotOwner,
+            Some(_) => {}
         }
         let Some(up) = self.open.take() else {
-            return End::Ignored;
+            return End::NoTransfer;
         };
-        if whole {
+        if chunks == Some(up.chunks) && up.received == up.total {
             End::Complete {
                 name: up.name,
                 segments: up.segments,
@@ -285,35 +341,27 @@ impl<O: Sender> HrtfUpload<O> {
         }
     }
 
-    /// The listener spent `busy` doing something else than waiting for a
-    /// packet: that time does not count as the transfer's idleness. A chunk
-    /// that waited in the queue behind a slow message — a recompute, a file
-    /// write — is not a chunk that never came.
-    pub(crate) fn listener_was_busy(&mut self, busy: Duration) {
-        if let Some(up) = self.open.as_mut() {
-            up.last_activity += busy;
+    /// The listener waited `wait` for a packet. To be told before that packet
+    /// is dispatched: a transfer the listener waited [`IDLE_TIMEOUT`] for in
+    /// all, without accepting anything of it, is dropped, and what arrives
+    /// for it afterwards — the packet that ended this wait included — finds
+    /// none.
+    pub(crate) fn waited(&mut self, wait: Duration) -> Option<Expired> {
+        let up = self.open.as_mut()?;
+        up.waited = up.waited.saturating_add(wait);
+        if up.waited < self.idle_timeout {
+            return None;
         }
+        self.drop_as(Expiry::Idle)
     }
 
-    /// Drop the open transfer when the listener waited [`IDLE_TIMEOUT`]
-    /// without accepting anything of it, or when `gone` says its owner is (a
-    /// closed stream connection).
-    pub(crate) fn expire(&mut self, now: Instant, gone: impl Fn(&O) -> bool) -> Option<Expired> {
-        let up = self.open.as_ref()?;
-        let why = if gone(&up.owner) {
-            Expiry::OwnerGone
-        } else if now.saturating_duration_since(up.last_activity) >= IDLE_TIMEOUT {
-            Expiry::Idle
-        } else {
+    /// `peer`'s stream connection closed, and everything it sent before has
+    /// been dispatched: its transfer is dropped. Anyone else's stays.
+    pub(crate) fn closed(&mut self, peer: &O) -> Option<Expired> {
+        if self.open.as_ref()?.owner != *peer {
             return None;
-        };
-        let up = self.open.take()?;
-        Some(Expired {
-            name: up.name,
-            received: up.received,
-            total: up.total,
-            why,
-        })
+        }
+        self.drop_as(Expiry::OwnerGone)
     }
 
     /// Bytes the slot holds for the open transfer (its buffers' capacity).
@@ -339,38 +387,18 @@ impl<O: Sender> HrtfUpload<O> {
 mod tests {
     use super::*;
 
-    /// A sender as the engine knows one: a datagram socket or a stream
-    /// connection (`link`), on a machine (`host`). As for `Peer`, the host is
-    /// all that relates two links.
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    struct Who {
-        host: u8,
-        link: u8,
-        stream: bool,
-    }
+    /// A sender as the engine knows one: a datagram socket (address and
+    /// port) or a stream connection, and nothing that relates two of them.
+    type Who = u8;
 
-    impl Sender for Who {
-        fn continues(&self, owner: &Self) -> bool {
-            self.host == owner.host && self.stream && !owner.stream
-        }
-    }
+    /// Two clients; A's stream connection, which the engine cannot tell is
+    /// A's; and A after it restarted on another port.
+    const A: Who = 1;
+    const A_STREAM: Who = 2;
+    const A_RESTARTED: Who = 3;
+    const B: Who = 4;
 
-    const fn who(host: u8, link: u8, stream: bool) -> Who {
-        Who { host, link, stream }
-    }
-
-    /// Two clients on two machines, each with its datagram socket and its
-    /// stream; and a second client on A's machine.
-    const A: Who = who(1, 1, false);
-    const A_STREAM: Who = who(1, 2, true);
-    const B: Who = who(2, 1, false);
-    const B_STREAM: Who = who(2, 2, true);
-    const A_NEIGHBOUR: Who = who(1, 3, false);
-    const A_NEIGHBOUR_STREAM: Who = who(1, 4, true);
-
-    fn nobody_gone(_: &Who) -> bool {
-        false
-    }
+    const SHORT: Duration = Duration::from_secs(1);
 
     fn complete(name: &str, data: &[u8]) -> End {
         End::Complete {
@@ -379,458 +407,436 @@ mod tests {
         }
     }
 
-    fn started(name: &str, total: usize, replaced: Option<&str>) -> Begin {
+    fn started(name: &str, total: usize, replaced: Option<(&str, bool)>) -> Begin {
         Begin::Started {
             name: name.to_string(),
             total,
-            replaced: replaced.map(str::to_string),
+            replaced: replaced.map(|(name, own)| Replaced {
+                name: name.to_string(),
+                own,
+            }),
         }
     }
 
-    /// A slot with `sender`'s transfer of `total` bytes open and `chunks`
-    /// 4-byte chunks received.
-    fn open(sender: Who, total: usize, chunks: u32, now: Instant) -> HrtfUpload<Who> {
+    fn expired(received: usize, total: usize, why: Expiry) -> Option<Expired> {
+        Some(Expired {
+            name: "a.sofa".to_string(),
+            received,
+            total,
+            why,
+        })
+    }
+
+    /// A slot with `sender`'s transfer of `a.sofa`, `total` bytes, open and
+    /// `chunks` 4-byte chunks received (chunk `n` is four bytes `n`).
+    fn open(sender: Who, total: usize, chunks: u32) -> HrtfUpload<Who> {
         let mut slot = HrtfUpload::default();
         assert_eq!(
-            slot.begin(sender, "a.sofa", total as i64, now),
+            slot.begin(sender, "a.sofa", total as i64),
             started("a.sofa", total, None)
         );
         for seq in 0..chunks {
-            assert_eq!(
-                slot.chunk(&sender, seq, &[seq as u8; 4], now),
-                Chunk::Accepted
-            );
+            assert_eq!(slot.chunk(&sender, seq, &[seq as u8; 4]), Chunk::Accepted);
         }
         slot
     }
 
+    /// The owner's transfer of 8 bytes with its first chunk in is exactly as
+    /// it was: its second chunk and its `end` complete it with its own bytes.
+    fn assert_untouched(mut slot: HrtfUpload<Who>, owner: Who) {
+        assert_eq!(slot.received_bytes(), 4);
+        assert_eq!(slot.chunk(&owner, 1, &[1; 4]), Chunk::Accepted);
+        assert_eq!(
+            slot.end(&owner, Some(2)),
+            complete("a.sofa", &[0, 0, 0, 0, 1, 1, 1, 1])
+        );
+    }
+
+    // ── A whole transfer ────────────────────────────────────────────────
+
     #[test]
     fn a_whole_transfer_completes_with_its_bytes() {
-        let now = Instant::now();
-        let mut slot = HrtfUpload::default();
-        slot.begin(A, "/some/dir/Set.SOFA", 6, now);
-        assert_eq!(slot.chunk(&A, 0, b"abcd", now), Chunk::Accepted);
-        assert_eq!(slot.chunk(&A, 1, b"ef", now), Chunk::Accepted);
-        assert_eq!(slot.end(&A, 2), complete("Set.SOFA", b"abcdef"));
+        let mut slot = open(A, 8, 2);
+        assert_eq!(
+            slot.end(&A, Some(2)),
+            complete("a.sofa", &[0, 0, 0, 0, 1, 1, 1, 1])
+        );
         assert!(!slot.is_open());
+        assert_eq!(slot.held_bytes(), 0);
     }
 
-    /// `begin` reserves nothing, whatever it announces; what is held follows
-    /// what was received, by less than a segment, and never passes the
-    /// announced size.
     #[test]
     fn the_buffer_follows_the_chunks_not_the_announced_size() {
-        let now = Instant::now();
         let mut slot = HrtfUpload::default();
-        slot.begin(A, "a.sofa", MAX_BYTES as i64, now);
-        assert_eq!(slot.held_bytes(), 0);
-        let chunk = vec![7u8; 300_000];
-        for seq in 0..9 {
-            assert_eq!(slot.chunk(&A, seq, &chunk, now), Chunk::Accepted);
-            let received = slot.received_bytes();
-            assert_eq!(received, chunk.len() * (seq as usize + 1));
-            assert!(slot.held_bytes() >= received);
-            assert!(slot.held_bytes() < received + SEGMENT_BYTES);
+        slot.begin(A, "a.sofa", MAX_BYTES as i64);
+        assert_eq!(slot.held_bytes(), 0, "a begin reserves nothing");
+        slot.chunk(&A, 0, &[7; 100]);
+        assert_eq!(slot.held_bytes(), SEGMENT_BYTES);
+        // Tiny chunks fill the segment they are in: no buffer each.
+        for seq in 1..1000 {
+            assert_eq!(slot.chunk(&A, seq, &[7; 1]), Chunk::Accepted);
         }
+        assert_eq!(slot.held_bytes(), SEGMENT_BYTES);
 
-        // A file smaller than a segment holds its own size at most.
+        // A small file holds no more than its size.
         let mut slot = HrtfUpload::default();
-        slot.begin(A, "a.sofa", 2500, now);
-        slot.chunk(&A, 0, &[0; 1000], now);
-        assert!((1000..SEGMENT_BYTES).contains(&slot.held_bytes()));
+        slot.begin(A, "a.sofa", 10);
+        slot.chunk(&A, 0, &[7; 4]);
+        assert_eq!(slot.held_bytes(), 10);
     }
 
-    /// Chunks of any size, cut anywhere across the segments, come back as the
-    /// bytes that were sent, in order; a sender of one-byte chunks holds no
-    /// more than one of large ones.
     #[test]
     fn chunks_of_any_size_reassemble_in_order() {
-        let now = Instant::now();
-        let total = 2 * SEGMENT_BYTES + 12_345;
-        let file: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
-        for sizes in [
-            [1usize, 700_001, 3],
-            [SEGMENT_BYTES, 1, 64],
-            [5, 5, 2_000_000],
-        ] {
-            let mut slot = HrtfUpload::default();
-            slot.begin(A, "a.sofa", total as i64, now);
-            let (mut offset, mut seq) = (0, 0u32);
-            while offset < total {
-                let end = (offset + sizes[seq as usize % 3]).min(total);
-                assert_eq!(
-                    slot.chunk(&A, seq, &file[offset..end], now),
-                    Chunk::Accepted
-                );
-                offset = end;
-                seq += 1;
-            }
-            assert!(slot.held_bytes() < total + SEGMENT_BYTES);
-            let End::Complete { segments, .. } = slot.end(&A, seq) else {
-                panic!("the transfer is whole");
-            };
-            assert!(segments.len() <= 3, "{} segments", segments.len());
-            assert_eq!(segments.concat(), file);
+        let total = 2 * SEGMENT_BYTES + 5;
+        let data: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let mut slot = HrtfUpload::default();
+        slot.begin(A, "a.sofa", total as i64);
+        // Chunks that straddle the segment boundaries.
+        let mut seq = 0;
+        for chunk in data.chunks(SEGMENT_BYTES - 3) {
+            assert_eq!(slot.chunk(&A, seq, chunk), Chunk::Accepted);
+            seq += 1;
         }
+        assert_eq!(slot.held_bytes(), total);
+        let End::Complete { segments, .. } = slot.end(&A, Some(seq)) else {
+            panic!("the transfer is whole");
+        };
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments.concat(), data);
     }
 
     #[test]
     fn a_begin_with_a_bad_name_or_size_opens_nothing() {
-        let now = Instant::now();
-        let mut slot = HrtfUpload::<Who>::default();
-        for name in ["", "a.txt", "dir/", ".."] {
+        let mut slot = HrtfUpload::default();
+        for name in ["", "a.txt", "..", "dir/"] {
             assert_eq!(
-                slot.begin(A, name, 8, now),
+                slot.begin(A, name, 8),
                 Begin::BadName { dropped_own: false },
                 "{name:?}"
             );
         }
         for total in [0, -1, MAX_BYTES as i64 + 1, i64::MAX] {
             assert_eq!(
-                slot.begin(A, "a.sofa", total, now),
+                slot.begin(A, "a.sofa", total),
                 Begin::BadSize { dropped_own: false },
                 "{total}"
             );
         }
         assert!(!slot.is_open());
+        // A path is reduced to its file name.
+        assert_eq!(
+            slot.begin(A, "../../etc/a.SOFA", 8),
+            started("a.SOFA", 8, None)
+        );
     }
 
-    /// Cancelled right after `begin`: nothing else ever comes.
+    // ── A transfer is its sender's ──────────────────────────────────────
+
+    /// The reviewer's case on #916: B's transfer is open, A gives its own
+    /// (long gone) transfer up. B's is not A's to end.
+    #[test]
+    fn an_end_from_another_peer_does_not_end_a_transfer() {
+        for end in [None, Some(0), Some(1), Some(2), Some(u32::MAX)] {
+            let mut slot = open(B, 8, 1);
+            assert_eq!(slot.end(&A, end), End::NotOwner, "{end:?}");
+            assert_untouched(slot, B);
+        }
+    }
+
+    /// Not even the `end` that would complete it.
+    #[test]
+    fn a_matching_end_from_another_peer_does_not_complete_a_transfer() {
+        let mut slot = open(B, 8, 2);
+        assert_eq!(slot.end(&A, Some(2)), End::NotOwner);
+        assert_eq!(slot.received_bytes(), 8);
+        assert_eq!(
+            slot.end(&B, Some(2)),
+            complete("a.sofa", &[0, 0, 0, 0, 1, 1, 1, 1])
+        );
+    }
+
+    /// Another peer's chunk neither feeds a transfer (the one it expects
+    /// next) nor aborts it (any other).
+    #[test]
+    fn a_chunk_from_another_peer_neither_feeds_nor_aborts_a_transfer() {
+        for (seq, data) in [
+            (1, &[9u8; 4][..]),
+            (0, &[9; 4]),
+            (7, &[9; 4]),
+            (1, &[9; 64]),
+            (1, &[]),
+        ] {
+            let mut slot = open(B, 8, 1);
+            assert_eq!(slot.chunk(&A, seq, data), Chunk::NotOwner, "{seq}");
+            assert_untouched(slot, B);
+        }
+    }
+
+    /// Another peer's refused `begin` drops nothing of the owner's.
+    #[test]
+    fn a_refused_begin_drops_only_its_senders_transfer() {
+        let mut slot = open(B, 8, 1);
+        assert_eq!(
+            slot.begin(A, "a.txt", 8),
+            Begin::BadName { dropped_own: false }
+        );
+        assert_eq!(
+            slot.begin(A, "a.sofa", 0),
+            Begin::BadSize { dropped_own: false }
+        );
+        assert_untouched(slot, B);
+
+        let mut slot = open(A, 8, 1);
+        assert_eq!(
+            slot.begin(A, "a.txt", 8),
+            Begin::BadName { dropped_own: true }
+        );
+        assert!(!slot.is_open());
+        let mut slot = open(A, 8, 1);
+        assert_eq!(
+            slot.begin(A, "a.sofa", -3),
+            Begin::BadSize { dropped_own: true }
+        );
+        assert!(!slot.is_open());
+    }
+
+    /// The engine does not guess that two senders are one client: the same
+    /// client on its stream connection, or back on another port, is refused
+    /// like anyone else — what it sends is exactly what the transfer expects
+    /// next, which a stranger's could be too.
+    #[test]
+    fn the_owner_on_another_link_or_port_is_another_sender() {
+        for other in [A_STREAM, A_RESTARTED] {
+            let mut slot = open(A, 8, 1);
+            assert_eq!(slot.chunk(&other, 1, &[1; 4]), Chunk::NotOwner);
+            assert_eq!(slot.end(&other, None), End::NotOwner);
+            assert_eq!(slot.end(&other, Some(1)), End::NotOwner);
+            assert_untouched(slot, A);
+        }
+    }
+
+    /// Nor the other way round: a transfer begun on a stream connection is
+    /// not the datagram socket's.
+    #[test]
+    fn a_stream_transfer_is_not_its_clients_datagram_sockets() {
+        let mut slot = open(A_STREAM, 8, 1);
+        assert_eq!(slot.chunk(&A, 1, &[1; 4]), Chunk::NotOwner);
+        assert_eq!(slot.end(&A, None), End::NotOwner);
+        assert_untouched(slot, A_STREAM);
+    }
+
+    // ── A newer begin wins ──────────────────────────────────────────────
+
+    #[test]
+    fn a_second_begin_from_the_owner_replaces_its_transfer() {
+        let mut slot = open(A, 8, 1);
+        assert_eq!(
+            slot.begin(A, "b.sofa", 4),
+            started("b.sofa", 4, Some(("a.sofa", true)))
+        );
+        assert_eq!(slot.held_bytes(), 0, "the first transfer's bytes are gone");
+        assert_eq!(slot.chunk(&A, 0, &[5; 4]), Chunk::Accepted);
+        assert_eq!(slot.end(&A, Some(1)), complete("b.sofa", &[5; 4]));
+    }
+
+    /// Another peer's `begin` takes the slot, and from then on the former
+    /// owner is anyone else: what is left of its transfer — chunks in
+    /// flight, its `end`, its giving up — does not reach the newer one.
+    #[test]
+    fn a_begin_from_another_peer_takes_the_slot_and_keeps_it() {
+        let mut slot = open(A, 12, 1);
+        assert_eq!(
+            slot.begin(B, "b.sofa", 8),
+            started("b.sofa", 8, Some(("a.sofa", false)))
+        );
+        assert_eq!(slot.held_bytes(), 0, "A's bytes are gone");
+        assert_eq!(slot.chunk(&B, 0, &[5; 4]), Chunk::Accepted);
+
+        assert_eq!(slot.chunk(&A, 1, &[1; 4]), Chunk::NotOwner);
+        assert_eq!(slot.chunk(&A, 2, &[2; 4]), Chunk::NotOwner);
+        assert_eq!(slot.end(&A, Some(3)), End::NotOwner);
+        assert_eq!(slot.end(&A, None), End::NotOwner);
+
+        assert_eq!(slot.chunk(&B, 1, &[6; 4]), Chunk::Accepted);
+        assert_eq!(
+            slot.end(&B, Some(2)),
+            complete("b.sofa", &[5, 5, 5, 5, 6, 6, 6, 6])
+        );
+    }
+
+    /// A client that died mid-upload costs the others nothing: no wait for
+    /// its transfer to expire. Its restarted self begins again at once too.
+    #[test]
+    fn a_dead_clients_transfer_does_not_hold_the_slot() {
+        for next in [B, A_RESTARTED] {
+            let mut slot = open(A, 1 << 20, 3);
+            assert_eq!(
+                slot.begin(next, "b.sofa", 4),
+                started("b.sofa", 4, Some(("a.sofa", false)))
+            );
+            assert_eq!(slot.chunk(&next, 0, &[5; 4]), Chunk::Accepted);
+            assert_eq!(slot.end(&next, Some(1)), complete("b.sofa", &[5; 4]));
+        }
+    }
+
+    // ── A transfer that will never finish ───────────────────────────────
+
     #[test]
     fn a_transfer_abandoned_after_begin_expires() {
-        let t0 = Instant::now();
-        let mut slot = open(A, 8, 0, t0);
-        assert_eq!(
-            slot.expire(t0 + IDLE_TIMEOUT - Duration::from_millis(1), nobody_gone),
-            None
-        );
+        let mut slot = open(A, 8, 0);
+        assert_eq!(slot.waited(IDLE_TIMEOUT - SHORT), None);
         assert!(slot.is_open());
-        assert_eq!(
-            slot.expire(t0 + IDLE_TIMEOUT, nobody_gone),
-            Some(Expired {
-                name: "a.sofa".to_string(),
-                received: 0,
-                total: 8,
-                why: Expiry::Idle,
-            })
-        );
+        assert_eq!(slot.waited(SHORT), expired(0, 8, Expiry::Idle));
         assert!(!slot.is_open());
-        assert_eq!(slot.held_bytes(), 0);
+        assert_eq!(slot.waited(IDLE_TIMEOUT), None, "nothing left to expire");
     }
 
-    /// Cancelled after some chunks: the clock runs from the last one accepted.
     #[test]
     fn a_transfer_abandoned_after_some_chunks_expires() {
-        let t0 = Instant::now();
-        let mut slot = open(A, 12, 1, t0);
-        let t1 = t0 + Duration::from_secs(20);
-        assert_eq!(slot.chunk(&A, 1, &[1; 4], t1), Chunk::Accepted);
-        assert_eq!(slot.expire(t0 + IDLE_TIMEOUT, nobody_gone), None);
-        let expired = slot.expire(t1 + IDLE_TIMEOUT, nobody_gone).unwrap();
-        assert_eq!((expired.received, expired.why), (8, Expiry::Idle));
-        assert!(!slot.is_open());
-    }
-
-    /// Every chunk arrived but the `end` never did (the sender refused to
-    /// send it, or stopped): the whole file is dropped, not activated.
-    #[test]
-    fn a_whole_transfer_without_its_end_expires() {
-        let t0 = Instant::now();
-        let mut slot = open(A, 8, 2, t0);
-        let expired = slot.expire(t0 + IDLE_TIMEOUT, nobody_gone).unwrap();
-        assert_eq!((expired.received, expired.total), (8, 8));
-        assert_eq!(slot.end(&A, 2), End::Ignored);
-    }
-
-    /// A slow upload is not an abandoned one: each accepted chunk restarts
-    /// the clock, however long the whole takes.
-    #[test]
-    fn a_slow_transfer_is_not_expired() {
-        let t0 = Instant::now();
-        let step = IDLE_TIMEOUT - Duration::from_secs(1);
-        let mut slot = open(A, 40, 0, t0);
-        for seq in 0..10u32 {
-            let now = t0 + step * (seq + 1);
-            assert_eq!(slot.expire(now, nobody_gone), None);
-            assert_eq!(slot.chunk(&A, seq, &[0; 4], now), Chunk::Accepted);
-        }
-        assert!(matches!(slot.end(&A, 10), End::Complete { .. }));
-    }
-
-    /// The owner's stream connection closed: dropped at once, not after the
-    /// idle time.
-    #[test]
-    fn a_transfer_whose_owner_is_gone_is_dropped_at_once() {
-        let t0 = Instant::now();
-        let mut slot = open(A, 12, 2, t0);
-        assert_eq!(slot.expire(t0, |owner| *owner == B), None);
-        let expired = slot.expire(t0, |owner| *owner == A).unwrap();
-        assert_eq!(expired.why, Expiry::OwnerGone);
-        assert!(!slot.is_open());
-    }
-
-    #[test]
-    fn a_chunk_or_an_end_for_an_expired_transfer_is_ignored() {
-        let t0 = Instant::now();
-        let mut slot = open(A, 12, 2, t0);
-        slot.expire(t0 + IDLE_TIMEOUT, nobody_gone).unwrap();
+        let mut slot = open(A, 1 << 20, 3);
+        assert_eq!(slot.held_bytes(), 1 << 20);
         assert_eq!(
-            slot.chunk(&A, 2, &[2; 4], t0 + IDLE_TIMEOUT),
-            Chunk::Ignored
+            slot.waited(IDLE_TIMEOUT),
+            expired(12, 1 << 20, Expiry::Idle)
         );
-        assert_eq!(slot.end(&A, 3), End::Ignored);
-        assert!(!slot.is_open());
         assert_eq!(slot.held_bytes(), 0);
     }
 
-    /// An `end` that does not match what was received is how a sender gives
-    /// a transfer up: dropped, never activated, even with every byte there.
+    /// Every byte arrived, the `end` never did: not activated, and dropped.
+    #[test]
+    fn a_whole_transfer_without_its_end_expires() {
+        let mut slot = open(A, 8, 2);
+        assert_eq!(slot.waited(IDLE_TIMEOUT), expired(8, 8, Expiry::Idle));
+        assert_eq!(slot.end(&A, Some(2)), End::NoTransfer);
+    }
+
+    /// The waits add up across packets that are not the transfer's — other
+    /// clients' traffic does not keep it alive — and start again at each
+    /// accepted chunk.
+    #[test]
+    fn the_waits_add_up_until_a_chunk_is_accepted() {
+        let mut slot = open(A, 12, 1);
+        for _ in 0..29 {
+            assert_eq!(slot.waited(SHORT), None);
+            // Refused traffic is not activity.
+            assert_eq!(slot.chunk(&B, 1, &[9; 4]), Chunk::NotOwner);
+            assert_eq!(slot.end(&B, None), End::NotOwner);
+        }
+        assert_eq!(slot.chunk(&A, 1, &[1; 4]), Chunk::Accepted);
+        for _ in 0..29 {
+            assert_eq!(slot.waited(SHORT), None);
+        }
+        assert_eq!(slot.waited(SHORT), expired(8, 12, Expiry::Idle));
+    }
+
+    /// The wait is counted before the packet that ended it is dispatched: a
+    /// chunk or an `end` that comes after the idle time finds no transfer,
+    /// however whole it would have made it.
+    #[test]
+    fn what_arrives_after_the_idle_time_finds_no_transfer() {
+        let mut slot = open(A, 8, 1);
+        assert_eq!(slot.waited(IDLE_TIMEOUT), expired(4, 8, Expiry::Idle));
+        assert_eq!(slot.chunk(&A, 1, &[1; 4]), Chunk::NoTransfer);
+        assert_eq!(slot.end(&A, Some(2)), End::NoTransfer);
+        assert_eq!(slot.end(&A, None), End::NoTransfer);
+        assert_eq!(slot.held_bytes(), 0);
+
+        let mut slot = open(A, 8, 2);
+        assert_eq!(slot.waited(IDLE_TIMEOUT - SHORT), None);
+        assert!(slot.waited(SHORT).is_some());
+        assert_eq!(slot.end(&A, Some(2)), End::NoTransfer);
+    }
+
+    /// The chunk count is 32 bits: a sender of empty chunks does not wrap
+    /// it round, its transfer is dropped at the last one it can count.
+    #[test]
+    fn a_transfer_cannot_outgrow_its_chunk_count() {
+        let mut slot = open(A, 8, 0);
+        slot.open.as_mut().unwrap().chunks = u32::MAX - 1;
+        assert_eq!(slot.chunk(&A, u32::MAX - 1, &[]), Chunk::Accepted);
+        assert_eq!(slot.chunk(&A, u32::MAX, &[]), Chunk::Aborted);
+        assert!(!slot.is_open());
+    }
+
+    /// A wait too long to add does not wrap round to a short one.
+    #[test]
+    fn an_endless_wait_expires_a_transfer() {
+        let mut slot = open(A, 8, 1);
+        assert_eq!(slot.waited(SHORT), None);
+        assert_eq!(slot.waited(Duration::MAX), expired(4, 8, Expiry::Idle));
+    }
+
+    #[test]
+    fn a_transfer_whose_owners_connection_closed_is_dropped_at_once() {
+        let mut slot = open(A_STREAM, 8, 1);
+        assert_eq!(slot.closed(&A_STREAM), expired(4, 8, Expiry::OwnerGone));
+        assert_eq!(slot.held_bytes(), 0);
+        assert_eq!(slot.closed(&A_STREAM), None);
+    }
+
+    /// A connection that closes takes its own transfer only: not the one
+    /// that replaced it, nor anyone else's.
+    #[test]
+    fn a_closed_connection_does_not_drop_another_peers_transfer() {
+        let mut slot = open(B, 8, 1);
+        assert_eq!(slot.closed(&A_STREAM), None);
+        assert_untouched(slot, B);
+
+        let mut slot = open(A_STREAM, 8, 1);
+        slot.begin(B, "a.sofa", 8);
+        slot.chunk(&B, 0, &[0; 4]);
+        assert_eq!(slot.closed(&A_STREAM), None);
+        assert_untouched(slot, B);
+    }
+
     #[test]
     fn a_mismatched_end_drops_the_transfer() {
-        let now = Instant::now();
-        let mut slot = open(A, 12, 2, now);
-        assert_eq!(
-            slot.end(&A, 2),
-            End::Incomplete {
-                received: 8,
-                total: 12,
-                chunks: 2,
-                expected_chunks: 2,
-            }
-        );
-        assert!(!slot.is_open());
-
-        let mut slot = open(A, 8, 2, now);
-        assert!(matches!(
-            slot.end(&A, 0),
-            End::Incomplete { received: 8, .. }
-        ));
-        assert!(!slot.is_open());
-        assert_eq!(slot.end(&A, 2), End::Ignored);
+        // Too few bytes, a wrong count, giving up — even a whole transfer.
+        for (chunks, end) in [
+            (1, Some(1)),
+            (1, Some(2)),
+            (2, Some(1)),
+            (2, Some(3)),
+            (1, None),
+            (2, None),
+        ] {
+            let mut slot = open(A, 8, chunks);
+            assert_eq!(
+                slot.end(&A, end),
+                End::Incomplete {
+                    received: 4 * chunks as usize,
+                    total: 8,
+                    chunks,
+                    expected_chunks: end,
+                }
+            );
+            assert!(!slot.is_open());
+            assert_eq!(slot.held_bytes(), 0);
+        }
     }
 
     #[test]
     fn an_out_of_sequence_or_oversize_chunk_drops_the_transfer() {
-        let now = Instant::now();
-        let mut slot = open(A, 12, 1, now);
-        assert_eq!(slot.chunk(&A, 2, &[0; 4], now), Chunk::Aborted);
-        assert!(!slot.is_open());
-        assert_eq!(slot.chunk(&A, 1, &[0; 4], now), Chunk::Ignored);
-
-        let mut slot = open(A, 6, 1, now);
-        assert_eq!(slot.chunk(&A, 1, &[0; 4], now), Chunk::Aborted);
-        assert!(!slot.is_open());
+        for (seq, len) in [(0, 4), (2, 4), (1, 5)] {
+            let mut slot = open(A, 8, 1);
+            assert_eq!(slot.chunk(&A, seq, &vec![0; len]), Chunk::Aborted);
+            assert!(!slot.is_open());
+            assert_eq!(slot.held_bytes(), 0);
+            // The rest of it finds nothing, and activates nothing.
+            assert_eq!(slot.chunk(&A, 1, &[1; 4]), Chunk::NoTransfer);
+            assert_eq!(slot.end(&A, Some(2)), End::NoTransfer);
+        }
     }
 
-    /// A second `begin` from the same client replaces the open transfer, and
-    /// the new one starts empty at chunk 0.
+    /// The expiry of an older transfer is the older transfer's: a newer one
+    /// starts its own count.
     #[test]
-    fn a_second_begin_from_the_owner_replaces_its_transfer() {
-        let now = Instant::now();
-        let mut slot = open(A, 12, 2, now);
-        assert_eq!(
-            slot.begin(A, "b.sofa", 4, now),
-            started("b.sofa", 4, Some("a.sofa"))
-        );
-        assert_eq!(slot.held_bytes(), 0);
-        // A chunk of the replaced transfer that was still on its way cannot
-        // be told from a bad chunk of the new one: the new one is dropped
-        // rather than filled with it.
-        assert_eq!(slot.chunk(&A, 2, &[2; 4], now), Chunk::Aborted);
-
-        let mut slot = open(A, 12, 2, now);
-        slot.begin(A, "b.sofa", 4, now);
-        assert_eq!(slot.chunk(&A, 0, b"wxyz", now), Chunk::Accepted);
-        assert_eq!(slot.end(&A, 1), complete("b.sofa", b"wxyz"));
-    }
-
-    /// A refused `begin` drops its sender's own transfer (it meant to start
-    /// over) and leaves another client's alone.
-    #[test]
-    fn a_refused_begin_drops_only_its_senders_transfer() {
-        let now = Instant::now();
-        let mut slot = open(A, 12, 2, now);
-        assert_eq!(
-            slot.begin(B, "b.txt", 4, now),
-            Begin::BadName { dropped_own: false }
-        );
-        assert_eq!(
-            slot.begin(B, "b.sofa", 0, now),
-            Begin::BadSize { dropped_own: false }
-        );
-        assert_eq!(slot.chunk(&A, 2, &[2; 4], now), Chunk::Accepted);
-
-        assert_eq!(
-            slot.begin(A, "a.sofa", 0, now),
-            Begin::BadSize { dropped_own: true }
-        );
-        assert!(!slot.is_open());
-        let mut slot = open(A, 12, 2, now);
-        assert_eq!(
-            slot.begin(A, "a.txt", 4, now),
-            Begin::BadName { dropped_own: true }
-        );
-        assert!(!slot.is_open());
-    }
-
-    /// The newer transfer wins the slot, and nothing the older one's client
-    /// still sends — chunks in sequence or not, an `end`, matching or not —
-    /// reaches it.
-    #[test]
-    fn what_is_left_of_an_older_transfer_does_not_disturb_a_newer_one() {
-        let now = Instant::now();
-        let mut slot = open(A, 12, 1, now);
-        assert_eq!(
-            slot.begin(B, "b.sofa", 8, now),
-            started("b.sofa", 8, Some("a.sofa"))
-        );
-        assert_eq!(slot.chunk(&B, 0, b"0123", now), Chunk::Accepted);
-
-        assert_eq!(slot.chunk(&A, 1, b"AAAA", now), Chunk::Ignored);
-        assert_eq!(slot.chunk(&A, 7, b"AAAA", now), Chunk::Ignored);
-        assert_eq!(slot.chunk(&A, 1, &[0; 64], now), Chunk::Ignored);
-        assert_eq!(slot.end(&A, 1), End::Ignored);
-        assert_eq!(slot.end(&A, 0), End::Ignored);
-
-        assert_eq!(slot.chunk(&B, 1, b"4567", now), Chunk::Accepted);
-        assert_eq!(slot.end(&B, 2), complete("b.sofa", b"01234567"));
-    }
-
-    /// The expiry of an older transfer leaves nothing behind that could hit
-    /// a newer one: once B holds the slot, the clock and the owner that count
-    /// are B's.
-    #[test]
-    fn the_expiry_of_an_older_transfer_does_not_reach_a_newer_one() {
-        let t0 = Instant::now();
-        let mut slot = open(A, 12, 1, t0);
-        // A's transfer expires; B begins later.
-        slot.expire(t0 + IDLE_TIMEOUT, nobody_gone).unwrap();
-        let t1 = t0 + IDLE_TIMEOUT + Duration::from_secs(5);
-        slot.begin(B, "b.sofa", 4, t1);
-        assert_eq!(
-            slot.expire(t1 + Duration::from_secs(1), |owner| *owner == A),
-            None
-        );
-        assert_eq!(slot.chunk(&A, 1, b"AAAA", t1), Chunk::Ignored);
-        assert!(slot.is_open());
-
-        // B replaces A's stale transfer before it expired: A's age is not
-        // inherited, and A's connection closing does not drop B's.
-        let mut slot = open(A, 12, 1, t0);
-        let t1 = t0 + IDLE_TIMEOUT - Duration::from_secs(1);
-        slot.begin(B, "b.sofa", 4, t1);
-        assert_eq!(slot.expire(t0 + IDLE_TIMEOUT, |owner| *owner == A), None);
-        assert_eq!(slot.chunk(&B, 0, b"wxyz", t1), Chunk::Accepted);
-        assert!(matches!(slot.end(&B, 1), End::Complete { .. }));
-    }
-
-    /// A clock reading older than the last activity (the listener read it
-    /// before handling a chunk) never expires anything.
-    #[test]
-    fn an_earlier_clock_reading_expires_nothing() {
-        let t0 = Instant::now();
-        let mut slot = open(A, 12, 1, t0 + Duration::from_secs(60));
-        assert_eq!(slot.expire(t0, nobody_gone), None);
-    }
-
-    /// Idleness is the time the listener waited for packets: what it spent
-    /// busy (a recompute, a file write, with this transfer's next chunk in
-    /// the queue behind it) does not count, however long.
-    #[test]
-    fn the_time_the_listener_was_busy_is_not_idleness() {
-        let t0 = Instant::now();
-        let mut slot = open(A, 12, 1, t0);
-        slot.listener_was_busy(Duration::from_secs(45));
-        let after = t0 + Duration::from_secs(45);
-        assert_eq!(slot.expire(after, nobody_gone), None);
-        // Had the chunk never come, the transfer would go one idle time
-        // after the listener was free again.
-        let just_before = after + IDLE_TIMEOUT - Duration::from_millis(1);
-        assert_eq!(slot.expire(just_before, nobody_gone), None);
-        assert!(slot.expire(after + IDLE_TIMEOUT, nobody_gone).is_some());
-        // With nothing open there is nothing to credit.
-        slot.listener_was_busy(Duration::from_secs(45));
-        assert!(!slot.is_open());
-    }
-
-    /// The Studio begins over datagrams and moves to its stream connection
-    /// once it is up, possibly mid-upload: the transfer follows it, and the
-    /// stream then owns it (its closing drops the transfer).
-    #[test]
-    fn a_transfer_follows_its_client_from_datagrams_to_its_stream() {
-        let now = Instant::now();
-        let mut slot = open(A, 12, 1, now);
-        assert_eq!(slot.chunk(&A_STREAM, 1, &[1; 4], now), Chunk::Accepted);
-        assert_eq!(slot.chunk(&A_STREAM, 2, &[2; 4], now), Chunk::Accepted);
-        // The datagram socket no longer owns it.
-        assert_eq!(slot.end(&A, 3), End::Ignored);
-        assert!(slot.expire(now, |owner| *owner == A_STREAM).is_some());
-
-        // The `end` alone on the stream, every chunk having gone by datagram.
-        let mut slot = open(A, 8, 2, now);
-        assert!(matches!(slot.end(&A_STREAM, 2), End::Complete { .. }));
-    }
-
-    /// The other link takes a transfer over only with exactly what it expects
-    /// next. Anything else from it — and anything at all from another
-    /// machine's stream, or from another datagram socket of the owner's
-    /// machine — is ignored and drops nothing.
-    #[test]
-    fn only_the_expected_next_message_moves_a_transfer_to_the_other_link() {
-        let now = Instant::now();
-        let mut slot = open(A, 12, 1, now);
-        assert_eq!(slot.chunk(&A_STREAM, 0, &[0; 4], now), Chunk::Ignored);
-        assert_eq!(slot.chunk(&A_STREAM, 1, &[0; 64], now), Chunk::Ignored);
-        assert_eq!(slot.end(&A_STREAM, 1), End::Ignored);
-        assert_eq!(slot.end(&A_STREAM, 0), End::Ignored);
-        assert_eq!(slot.chunk(&B_STREAM, 1, &[9; 4], now), Chunk::Ignored);
-        assert_eq!(slot.end(&B_STREAM, 1), End::Ignored);
-        assert_eq!(slot.chunk(&A_NEIGHBOUR, 1, &[9; 4], now), Chunk::Ignored);
-        assert_eq!(slot.end(&A_NEIGHBOUR, 1), End::Ignored);
-        assert_eq!(slot.received_bytes(), 4);
-        // Still the datagram socket's.
-        assert_eq!(slot.chunk(&A, 1, &[1; 4], now), Chunk::Accepted);
-
-        // From stream to datagrams there is no way back: the stream closing
-        // is the end of its transfer.
-        let mut slot = open(A_STREAM, 12, 1, now);
-        assert_eq!(slot.chunk(&A, 1, &[1; 4], now), Chunk::Ignored);
-        assert_eq!(slot.end(&A, 1), End::Ignored);
-        assert_eq!(slot.received_bytes(), 4);
-    }
-
-    /// The known limit of going by the address: a second client on the
-    /// owner's machine is ignored like any other, except when its stream
-    /// sends exactly the chunk a datagram-owned transfer expects next, which
-    /// passes for the owner's. Pinned here so that it changes knowingly (a
-    /// transfer id on the wire would lift it).
-    #[test]
-    fn a_neighbour_of_the_owner_is_ignored_except_as_its_exact_continuation() {
-        let now = Instant::now();
-        let mut slot = open(A, 12, 1, now);
-        assert_eq!(
-            slot.chunk(&A_NEIGHBOUR_STREAM, 0, &[9; 4], now),
-            Chunk::Ignored
-        );
-        assert_eq!(
-            slot.chunk(&A_NEIGHBOUR_STREAM, 5, &[9; 4], now),
-            Chunk::Ignored
-        );
-        assert_eq!(slot.end(&A_NEIGHBOUR_STREAM, 5), End::Ignored);
-        assert_eq!(slot.received_bytes(), 4);
-        assert_eq!(
-            slot.chunk(&A_NEIGHBOUR_STREAM, 1, &[9; 4], now),
-            Chunk::Accepted
-        );
-
-        // A stream-owned transfer has no such opening: nothing of a
-        // neighbour reaches it.
-        let mut slot = open(A_STREAM, 12, 1, now);
-        assert_eq!(
-            slot.chunk(&A_NEIGHBOUR_STREAM, 1, &[9; 4], now),
-            Chunk::Ignored
-        );
-        assert_eq!(slot.chunk(&A_NEIGHBOUR, 1, &[9; 4], now), Chunk::Ignored);
-        assert_eq!(slot.received_bytes(), 4);
+    fn a_newer_transfer_does_not_inherit_the_wait_of_the_one_it_replaced() {
+        let mut slot = open(A, 8, 1);
+        assert_eq!(slot.waited(IDLE_TIMEOUT - SHORT), None);
+        slot.begin(B, "a.sofa", 8);
+        assert_eq!(slot.waited(IDLE_TIMEOUT - SHORT), None);
+        assert_eq!(slot.chunk(&B, 0, &[0; 4]), Chunk::Accepted);
+        assert_untouched(slot, B);
     }
 }

@@ -161,52 +161,77 @@ pub(crate) static ENGINE_COMMANDS: &[Command<EngineHandler>] = &[
 ];
 
 /// SOFA upload, for a Studio that does not share a filesystem with the
-/// renderer: see [`super::hrtf_upload`] for the transfer and how it ends.
-/// What is refused is logged, as it always was, and changes nothing.
+/// renderer: see [`super::hrtf_upload`] for the transfer, whose it is and how
+/// it ends. Every refusal is answered to its sender; giving a transfer up is
+/// not one.
 fn hrtf_upload_begin(d: &mut Dispatch) -> ControlOutcome {
     let name = parse_string_arg(d.msg.args.first()).unwrap_or_default();
     let total = match d.msg.args.get(1) {
         Some(OscType::Int(total)) => i64::from(*total),
         _ => 0,
     };
-    let now = std::time::Instant::now();
-    match d.hrtf_upload.begin(d.src.clone(), &name, total, now) {
+    match d.hrtf_upload.begin(d.src.clone(), &name, total) {
         Begin::Started {
             name,
             total,
             replaced,
         } => {
             if let Some(replaced) = replaced {
-                log::warn!("hrtf upload of {replaced} dropped: replaced by a new upload");
+                log::warn!(
+                    "hrtf upload of {} dropped: replaced by a new upload from {}",
+                    replaced.name,
+                    if replaced.own {
+                        "its client"
+                    } else {
+                        "another client"
+                    }
+                );
             }
             log::info!("hrtf upload started: {name} ({total} bytes) from {}", d.src);
+            ControlOutcome::Handled
         }
-        Begin::BadName { .. } => log::info!("hrtf upload rejected: bad name {name:?}"),
-        Begin::BadSize { .. } => log::info!("hrtf upload rejected: bad size {total}"),
+        Begin::BadName { .. } => {
+            ControlOutcome::invalid(format!("not a .sofa file name: {name:?}"))
+        }
+        Begin::BadSize { .. } => ControlOutcome::invalid(format!(
+            "not a file size from 1 to {} bytes: {total}",
+            hrtf_upload::MAX_BYTES
+        )),
     }
-    ControlOutcome::Handled
 }
+
+/// What a sender is told of a chunk or an `end` when the open transfer is
+/// another client's.
+const UPLOAD_NOT_OWNER: &str = "another client's upload is in progress: it is not this sender's";
+const UPLOAD_NONE: &str = "no upload in progress";
 
 fn hrtf_upload_chunk(d: &mut Dispatch) -> ControlOutcome {
     let (Some(OscType::Int(seq)), Some(OscType::Blob(data))) =
         (d.msg.args.first(), d.msg.args.get(1))
     else {
-        return ControlOutcome::Handled;
+        return ControlOutcome::invalid("expected a sequence number and a blob");
     };
     let Ok(seq) = u32::try_from(*seq) else {
-        return ControlOutcome::Handled;
+        return ControlOutcome::invalid(format!("not a sequence number: {seq}"));
     };
-    let now = std::time::Instant::now();
-    if d.hrtf_upload.chunk(d.src, seq, data, now) == hrtf_upload::Chunk::Aborted {
-        log::info!("hrtf upload aborted: chunk out of sequence or oversize");
+    match d.hrtf_upload.chunk(d.src, seq, data) {
+        hrtf_upload::Chunk::Accepted => ControlOutcome::Handled,
+        hrtf_upload::Chunk::NoTransfer => ControlOutcome::invalid(UPLOAD_NONE),
+        hrtf_upload::Chunk::NotOwner => ControlOutcome::NotAllowed(UPLOAD_NOT_OWNER.into()),
+        hrtf_upload::Chunk::Aborted => {
+            log::info!("hrtf upload aborted: chunk {seq} out of sequence or oversize");
+            ControlOutcome::invalid(format!(
+                "chunk {seq} is out of sequence or past the announced size: upload dropped"
+            ))
+        }
     }
-    ControlOutcome::Handled
 }
 
 fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
+    // A negative count gives the transfer up: nothing received matches it.
     let chunks = match d.msg.args.first() {
-        Some(OscType::Int(chunks)) => u32::try_from(*chunks).unwrap_or(0),
-        _ => 0,
+        Some(OscType::Int(chunks)) => u32::try_from(*chunks).ok(),
+        _ => return ControlOutcome::invalid("expected a chunk count"),
     };
     let mut effects = ControlEffects::default();
     match d.hrtf_upload.end(d.src, chunks) {
@@ -227,24 +252,42 @@ fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
                     effects.mark_dirty = true;
                     effects.log_message = Some(format!("hrtf upload complete, activated: {path}"));
                 }
-                Err(e) => effects.log_message = Some(format!("hrtf upload write failed: {e}")),
+                Err(e) => {
+                    log::warn!("hrtf upload write failed: {e}");
+                    return ControlOutcome::invalid(format!(
+                        "upload received but not written, nothing selected: {e}"
+                    ));
+                }
             }
         }
         End::Incomplete {
             received,
             total,
             chunks,
-            expected_chunks,
+            expected_chunks: None,
         } => {
-            effects.log_message = Some(format!(
-                "hrtf upload incomplete, dropped: {received}/{total} bytes, \
-                 {chunks}/{expected_chunks} chunks"
-            ));
+            log::info!(
+                "hrtf upload given up by its client, dropped: {received}/{total} bytes, \
+                 {chunks} chunks"
+            );
+            return ControlOutcome::Handled;
         }
-        End::Ignored => {
-            effects.log_message =
-                Some("hrtf upload end ignored: its sender has no upload open".to_string());
+        End::Incomplete {
+            received,
+            total,
+            chunks,
+            expected_chunks: Some(expected),
+        } => {
+            let reason = format!(
+                "upload incomplete, dropped: {received}/{total} bytes, {chunks}/{expected} chunks"
+            );
+            log::info!("hrtf {reason}");
+            return ControlOutcome::invalid(reason);
         }
+        End::NotOwner => return ControlOutcome::NotAllowed(UPLOAD_NOT_OWNER.into()),
+        // Giving up what is no longer there is done.
+        End::NoTransfer if chunks.is_none() => return ControlOutcome::Handled,
+        End::NoTransfer => return ControlOutcome::invalid(UPLOAD_NONE),
     }
     apply_control_effects(
         effects,
@@ -256,38 +299,65 @@ fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
     )
 }
 
-/// Write a received upload, in order, as `dir/name`.
+/// Write a received upload, in order, as `dir/name`: to a file of its own
+/// first, which takes the name only once it is whole. A failed write leaves
+/// the file of that name as it was, and two listeners writing the same name
+/// (a second engine on this machine) never mix their bytes: the file is one
+/// upload's, whole. The name is taken by a rename, so what was there is
+/// replaced, not rewritten (a link is not written through).
 fn write_hrtf_file(dir: &Path, name: &str, segments: &[Vec<u8>]) -> std::io::Result<PathBuf> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+
     std::fs::create_dir_all(dir)?;
     let path = dir.join(name);
-    let mut file = std::fs::File::create(&path)?;
-    for segment in segments {
-        file.write_all(segment)?;
+    // A file of this call's own: never one that is already there (what a
+    // killed engine of the same process id left, another engine's in
+    // progress), so the next free name is taken instead. Short, whatever the
+    // upload's name, and not a `.sofa`: never listed, never loaded.
+    let (partial, mut file) = loop {
+        let partial = dir.join(format!(
+            ".upload-{}-{}.part",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+        {
+            Ok(file) => break (partial, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
+    let written = (|| {
+        for segment in segments {
+            file.write_all(segment)?;
+        }
+        drop(file);
+        std::fs::rename(&partial, &path)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e);
     }
     Ok(path)
 }
 
-/// The listener's look at the upload before each wait for a packet, `busy`
-/// being what it spent on everything else since the last wait ended: drop the
-/// upload it waited [`hrtf_upload::IDLE_TIMEOUT`] for a chunk of. Run on every
-/// turn of the loop, so other clients' traffic does not keep a dead upload
+/// The listener waited `wait` for a packet, which it has not dispatched yet:
+/// drop the upload it waited [`hrtf_upload::IDLE_TIMEOUT`] for in all. Told
+/// of every wait, so other clients' traffic does not keep a dead upload
 /// alive (short of a listener so loaded that it never waits at all).
-pub(crate) fn hrtf_upload_idle_pass(
-    upload: &mut HrtfUpload<Peer>,
-    busy: std::time::Duration,
-    now: std::time::Instant,
-) {
-    upload.listener_was_busy(busy);
-    log_expired_upload(upload.expire(now, |_| false));
+pub(crate) fn hrtf_upload_waited(upload: &mut HrtfUpload<Peer>, wait: std::time::Duration) {
+    log_expired_upload(upload.waited(wait));
 }
 
-/// The listener's queue is empty: drop the upload whose owner's stream
-/// connection closed. Only then, because a connection's reader closes it
-/// after queueing everything it read — a client that sends its whole upload
-/// and hangs up has it dispatched first.
-pub(crate) fn hrtf_upload_owner_pass(upload: &mut HrtfUpload<Peer>, now: std::time::Instant) {
-    log_expired_upload(upload.expire(now, Peer::is_closed));
+/// A stream connection closed, and everything it sent has been dispatched
+/// (its reader queues this behind the last packet it read): drop its upload.
+pub(crate) fn hrtf_upload_peer_closed(upload: &mut HrtfUpload<Peer>, peer: &Peer) {
+    log_expired_upload(upload.closed(peer));
 }
 
 fn log_expired_upload(expired: Option<hrtf_upload::Expired>) {
@@ -945,20 +1015,41 @@ mod backend_file_request_tests {
 }
 
 /// The upload controls as the listener dispatches them: one slot kept across
-/// messages, the sender taken from the packet. The transfer itself is tested
-/// in `hrtf_upload`.
+/// messages, the sender taken from the packet, every refusal an outcome its
+/// sender is told. The transfer itself is tested in `hrtf_upload`, the
+/// listener's part (the waits, the close of a connection, a bundle) in
+/// `stream_tests`.
 #[cfg(test)]
 mod hrtf_upload_tests {
     use super::*;
     use crate::osc::peer::StreamPeer;
     use renderer::test_support::fixture_control;
     use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// An engine host, as the one embedded in mpv: it counts what the engine
+    /// passes on to it.
+    #[derive(Default)]
+    struct CountingHost {
+        handled: AtomicUsize,
+    }
+
+    impl HostControlHandler for CountingHost {
+        fn handle(&self, _: &str, _: &OscMessage) -> Option<ControlEffects> {
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        fn extend_snapshot(&self) -> Vec<rosc::OscPacket> {
+            Vec::new()
+        }
+        fn amend_saved_config(&self, _: &mut renderer::config::RenderConfig) {}
+    }
 
     struct Engine {
         control: Arc<RendererControl>,
         upload: HrtfUpload<Peer>,
         socket: Arc<UdpSocket>,
+        host: Option<Arc<dyn HostControlHandler>>,
     }
 
     impl Engine {
@@ -967,49 +1058,49 @@ mod hrtf_upload_tests {
                 control: fixture_control(),
                 upload: HrtfUpload::default(),
                 socket: Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+                host: None,
             }
         }
 
-        fn send(&mut self, from: &Peer, addr: &str, args: Vec<OscType>) {
-            let outcome = handle_control_message(
+        fn send(&mut self, from: &Peer, addr: &str, args: Vec<OscType>) -> ControlOutcome {
+            handle_control_message(
                 &OscMessage {
                     addr: addr.to_string(),
                     args,
                 },
                 from,
                 &self.control,
-                None,
+                self.host.as_ref(),
                 &mut RealtimeSeqState::default(),
                 &mut self.upload,
                 &self.socket,
                 &Arc::new(OscClientRegistry::new(std::time::Duration::from_secs(60))),
                 &Arc::new(GaintableCache::new()),
-            );
-            assert_eq!(outcome, ControlOutcome::Handled, "{addr}");
+            )
         }
 
-        fn begin(&mut self, from: &Peer, name: &str, total: i32) {
+        fn begin(&mut self, from: &Peer, name: &str, total: i32) -> ControlOutcome {
             self.send(
                 from,
                 osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
                 vec![OscType::String(name.into()), OscType::Int(total)],
-            );
+            )
         }
 
-        fn chunk(&mut self, from: &Peer, seq: i32, data: &[u8]) {
+        fn chunk(&mut self, from: &Peer, seq: i32, data: &[u8]) -> ControlOutcome {
             self.send(
                 from,
                 osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK,
                 vec![OscType::Int(seq), OscType::Blob(data.to_vec())],
-            );
+            )
         }
 
-        fn end(&mut self, from: &Peer, chunks: i32) {
+        fn end(&mut self, from: &Peer, chunks: i32) -> ControlOutcome {
             self.send(
                 from,
                 osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
                 vec![OscType::Int(chunks)],
-            );
+            )
         }
 
         /// Nothing was selected and no Save is owed.
@@ -1017,6 +1108,16 @@ mod hrtf_upload_tests {
             assert_eq!(&self.control.live.read().binaural.hrir_source, before);
             assert!(!self.control.config_dirty.load(Ordering::Relaxed));
         }
+    }
+
+    use ControlOutcome::Handled;
+
+    fn not_allowed(outcome: &ControlOutcome) -> bool {
+        matches!(outcome, ControlOutcome::NotAllowed(_))
+    }
+
+    fn invalid(outcome: &ControlOutcome) -> bool {
+        matches!(outcome, ControlOutcome::Invalid(_))
     }
 
     fn datagram(port: u16) -> Peer {
@@ -1030,161 +1131,313 @@ mod hrtf_upload_tests {
         (Peer::Tcp(StreamPeer::new(server, address)), client)
     }
 
-    /// The transfer belongs to the peer that began it: another peer's chunks
-    /// and `end` are ignored, and the owner's `end` that does not match drops
-    /// it. Nothing is selected on the way.
+    /// The transfer belongs to the peer that began it. Whoever else sends a
+    /// chunk or an `end` — a datagram client on another port of the same
+    /// machine, one on another machine, a stream connection — is told it is
+    /// not allowed, and the transfer is as it was. Nothing is selected on
+    /// the way.
     #[test]
-    fn a_transfer_is_its_senders_and_a_mismatched_end_drops_it() {
+    fn another_clients_chunks_and_ends_are_refused_and_change_nothing() {
         let mut engine = Engine::new();
         let before = engine.control.live.read().binaural.hrir_source.clone();
-        let (owner, other) = (datagram(40001), datagram(40002));
+        let owner = datagram(40001);
+        let (connection, _client) = stream();
+        let others = [
+            datagram(40002),
+            Peer::Udp(([192, 0, 2, 7], 40001).into()),
+            connection,
+        ];
 
-        engine.begin(&owner, "set.sofa", 8);
-        engine.chunk(&owner, 0, b"0123");
-        engine.chunk(&other, 1, b"XXXX");
-        engine.chunk(&other, 9, b"XXXX");
-        engine.end(&other, 2);
+        assert_eq!(engine.begin(&owner, "set.sofa", 8), Handled);
+        assert_eq!(engine.chunk(&owner, 0, b"0123"), Handled);
+        for other in &others {
+            // The chunk the transfer expects next, one it does not, the
+            // `end` that gives up, one that matches nothing, and the one
+            // that would complete it once whole.
+            assert!(not_allowed(&engine.chunk(other, 1, b"XXXX")), "{other}");
+            assert!(not_allowed(&engine.chunk(other, 9, b"XXXX")), "{other}");
+            assert!(not_allowed(&engine.end(other, -1)), "{other}");
+            assert!(not_allowed(&engine.end(other, 7)), "{other}");
+            assert!(not_allowed(&engine.end(other, 2)), "{other}");
+            assert_eq!(engine.upload.received_bytes(), 4, "{other}");
+        }
+        assert_eq!(engine.chunk(&owner, 1, b"4567"), Handled);
+        for other in &others {
+            assert!(not_allowed(&engine.end(other, 2)), "{other}");
+        }
         assert_eq!(
             engine.upload.received_bytes(),
-            4,
-            "the owner's transfer stands"
+            8,
+            "whole, and still the owner's"
         );
+        engine.assert_nothing_activated(&before);
 
-        // A negative count never matches: how a sender gives a transfer up,
-        // even one whose every byte arrived.
-        engine.chunk(&owner, 1, b"4567");
-        engine.end(&owner, -1);
+        // A negative count never matches: how a sender gives its transfer
+        // up, even one whose every byte arrived. Not a refusal.
+        assert_eq!(engine.end(&owner, -1), Handled);
         assert!(!engine.upload.is_open());
         engine.assert_nothing_activated(&before);
 
-        // What follows a dropped transfer finds nothing to act on.
-        engine.chunk(&owner, 2, b"89ab");
-        engine.end(&owner, 2);
+        // What follows a dropped transfer finds nothing to act on, and says
+        // so; giving up again is done already.
+        assert!(invalid(&engine.chunk(&owner, 2, b"89ab")));
+        assert!(invalid(&engine.end(&owner, 2)));
+        assert_eq!(engine.end(&owner, -1), Handled);
+        assert_eq!(engine.end(&others[0], -1), Handled);
         assert!(!engine.upload.is_open());
         engine.assert_nothing_activated(&before);
     }
 
-    /// Malformed controls open nothing and leave an open transfer usable.
+    /// Another client's `begin` takes the slot (the newer upload wins), and
+    /// the former owner is from then on anyone else; the same client
+    /// beginning again replaces its own.
     #[test]
-    fn malformed_upload_controls_change_nothing() {
+    fn a_newer_begin_takes_the_slot_whoever_sends_it() {
+        let mut engine = Engine::new();
+        let before = engine.control.live.read().binaural.hrir_source.clone();
+        let (first, second) = (datagram(40011), datagram(40012));
+
+        assert_eq!(engine.begin(&first, "first.sofa", 8), Handled);
+        assert_eq!(engine.chunk(&first, 0, b"0123"), Handled);
+        assert_eq!(engine.begin(&second, "second.sofa", 12), Handled);
+        assert_eq!(engine.upload.received_bytes(), 0);
+        assert_eq!(engine.chunk(&second, 0, b"abcd"), Handled);
+
+        // The rest of the first one, and its giving up.
+        assert!(not_allowed(&engine.chunk(&first, 1, b"4567")));
+        assert!(not_allowed(&engine.end(&first, 2)));
+        assert!(not_allowed(&engine.end(&first, -1)));
+        assert_eq!(engine.upload.received_bytes(), 4, "the second one's bytes");
+
+        // The same client again: its own transfer is replaced.
+        assert_eq!(engine.begin(&second, "third.sofa", 8), Handled);
+        assert_eq!(engine.upload.received_bytes(), 0);
+        assert_eq!(engine.chunk(&second, 0, b"efgh"), Handled);
+        assert_eq!(engine.upload.received_bytes(), 4);
+        engine.assert_nothing_activated(&before);
+    }
+
+    /// A stream connection's transfer is the connection's: not its client's
+    /// datagram socket's, not another connection's from the same address,
+    /// and the other way round.
+    #[test]
+    fn a_transfer_stays_on_the_link_it_was_begun_on() {
+        let mut engine = Engine::new();
+        let (connection, _client) = stream();
+        let (reconnected, _client_again) = stream();
+        let datagrams = datagram(40021);
+
+        assert_eq!(engine.begin(&connection, "set.sofa", 8), Handled);
+        assert_eq!(engine.chunk(&connection, 0, b"0123"), Handled);
+        for other in [&reconnected, &datagrams] {
+            assert!(not_allowed(&engine.chunk(other, 1, b"4567")), "{other}");
+            assert!(not_allowed(&engine.end(other, -1)), "{other}");
+        }
+        assert_eq!(engine.upload.received_bytes(), 4);
+
+        assert_eq!(engine.begin(&datagrams, "set.sofa", 8), Handled);
+        assert_eq!(engine.chunk(&datagrams, 0, b"0123"), Handled);
+        assert!(not_allowed(&engine.chunk(&connection, 1, b"4567")));
+        assert!(not_allowed(&engine.end(&connection, -1)));
+        assert_eq!(engine.upload.received_bytes(), 4);
+    }
+
+    /// Refused arguments are answered, open nothing and leave an open
+    /// transfer usable; the owner's bad chunk or `end` drops its transfer
+    /// and says so.
+    #[test]
+    fn refused_upload_controls_are_answered() {
         let mut engine = Engine::new();
         let peer = datagram(40003);
         let begin = osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN;
-        engine.send(&peer, begin, Vec::new());
-        engine.send(&peer, begin, vec![OscType::String("a.sofa".into())]);
-        engine.begin(&peer, "a.sofa", -5);
-        engine.begin(&peer, "../a.txt", 8);
+        assert!(invalid(&engine.send(&peer, begin, Vec::new())));
+        assert!(invalid(&engine.send(
+            &peer,
+            begin,
+            vec![OscType::String("a.sofa".into())]
+        )));
+        assert!(invalid(&engine.begin(&peer, "a.sofa", -5)));
+        assert!(invalid(&engine.begin(&peer, "../a.txt", 8)));
         assert!(!engine.upload.is_open());
 
-        engine.begin(&peer, "a.sofa", 8);
+        assert_eq!(engine.begin(&peer, "a.sofa", 8), Handled);
         let chunk = osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK;
-        engine.send(&peer, chunk, Vec::new());
-        engine.send(&peer, chunk, vec![OscType::Int(0)]);
-        engine.send(
+        assert!(invalid(&engine.send(&peer, chunk, Vec::new())));
+        assert!(invalid(&engine.send(&peer, chunk, vec![OscType::Int(0)])));
+        assert!(invalid(&engine.send(
             &peer,
             chunk,
             vec![OscType::Int(-1), OscType::Blob(vec![0; 4])],
-        );
+        )));
+        let end = osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END;
+        assert!(invalid(&engine.send(&peer, end, Vec::new())));
         assert!(engine.upload.is_open());
         assert_eq!(engine.upload.received_bytes(), 0);
-    }
 
-    /// A stream client that disconnects mid-upload: the listener's next pass
-    /// with an empty queue drops the transfer, without waiting for the idle
-    /// time — and not before, since what the client sent before hanging up
-    /// may still be queued. A datagram peer has no connection to lose and is
-    /// left to the idle time.
-    #[test]
-    fn a_closed_connection_drops_its_transfer_once_the_queue_is_empty() {
-        let mut engine = Engine::new();
-        let now = std::time::Instant::now();
-        let (owner, _client) = stream();
-        engine.begin(&owner, "set.sofa", 8);
-        engine.chunk(&owner, 0, b"0123");
-        hrtf_upload_owner_pass(&mut engine.upload, now);
-        assert!(
-            engine.upload.is_open(),
-            "a live connection keeps its transfer"
-        );
-
-        let Peer::Tcp(connection) = &owner else {
-            unreachable!()
+        assert_eq!(engine.chunk(&peer, 0, b"0123"), Handled);
+        let ControlOutcome::Invalid(reason) = engine.end(&peer, 3) else {
+            panic!("an end that does not match is refused");
         };
-        connection.close();
-        // Packets still queued: the per-turn pass leaves it, and the rest of
-        // what the client sent is taken.
-        hrtf_upload_idle_pass(&mut engine.upload, std::time::Duration::ZERO, now);
-        engine.chunk(&owner, 1, b"4567");
-        assert_eq!(engine.upload.received_bytes(), 8);
-        hrtf_upload_owner_pass(&mut engine.upload, now);
+        assert!(reason.contains("4/8 bytes, 1/3 chunks"), "{reason}");
         assert!(!engine.upload.is_open());
 
-        let owner = datagram(40004);
-        engine.begin(&owner, "set.sofa", 8);
-        hrtf_upload_owner_pass(&mut engine.upload, now);
-        assert!(engine.upload.is_open());
-    }
-
-    /// A Studio on this machine starts on datagrams and moves to its stream
-    /// connection when it is up (`upload_chunks_follow_the_link` on its side):
-    /// the transfer follows it, and another machine's messages do not pass
-    /// for it.
-    #[test]
-    fn a_transfer_follows_the_studio_onto_its_stream_connection() {
-        let mut engine = Engine::new();
-        let (stream, _client) = stream();
-        let datagrams = datagram(40005);
-        let elsewhere = Peer::Udp(([192, 0, 2, 7], 40005).into());
-
-        engine.begin(&elsewhere, "set.sofa", 8);
-        engine.chunk(&stream, 0, b"0123");
-        assert_eq!(engine.upload.received_bytes(), 0, "another host's transfer");
-
-        engine.begin(&datagrams, "set.sofa", 8);
-        engine.chunk(&datagrams, 0, b"0123");
-        engine.chunk(&stream, 1, b"4567");
-        assert_eq!(engine.upload.received_bytes(), 8);
-        // Now the connection's: its closing drops it.
-        let Peer::Tcp(connection) = &stream else {
-            unreachable!()
-        };
-        connection.close();
-        hrtf_upload_owner_pass(&mut engine.upload, std::time::Instant::now());
+        assert_eq!(engine.begin(&peer, "a.sofa", 8), Handled);
+        assert!(invalid(&engine.chunk(&peer, 1, b"0123")));
         assert!(!engine.upload.is_open());
     }
 
-    /// The idle pass credits the listener's busy time before it compares
-    /// the clock: an upload whose chunks waited behind a slow message
-    /// survives it, and one the listener waited for in vain is dropped.
+    /// With a host — the engine embedded in a player — the upload controls
+    /// are still the engine's: none is passed on to the host, whatever
+    /// becomes of it, and the binding is the same.
     #[test]
-    fn the_idle_pass_drops_an_idle_upload_and_spares_a_delayed_one() {
+    fn an_embedded_host_is_never_handed_an_upload_control() {
+        let mut engine = Engine::new();
+        let host = Arc::new(CountingHost::default());
+        engine.host = Some(host.clone());
+        let (owner, other) = (datagram(40031), datagram(40032));
+
+        assert_eq!(engine.begin(&owner, "set.sofa", 8), Handled);
+        assert_eq!(engine.chunk(&owner, 0, b"0123"), Handled);
+        assert!(not_allowed(&engine.chunk(&other, 1, b"4567")));
+        assert!(not_allowed(&engine.end(&other, -1)));
+        assert!(invalid(&engine.begin(&other, "set.txt", 8)));
+        assert_eq!(engine.upload.received_bytes(), 4);
+        assert_eq!(engine.end(&owner, -1), Handled);
+        assert!(invalid(&engine.chunk(&owner, 1, b"4567")));
+        assert_eq!(host.handled.load(Ordering::Relaxed), 0);
+    }
+
+    /// The listener's two reports to the slot: the waits add up to the idle
+    /// time, and a closed connection takes its own transfer only.
+    #[test]
+    fn the_listener_drops_an_idle_upload_and_a_closed_connections() {
         let mut engine = Engine::new();
         let owner = datagram(40006);
-        let long = hrtf_upload::IDLE_TIMEOUT * 2;
-        let later = std::time::Instant::now() + long;
+        let half = hrtf_upload::IDLE_TIMEOUT / 2;
 
-        engine.begin(&owner, "set.sofa", 8);
-        hrtf_upload_idle_pass(&mut engine.upload, long, later);
-        assert!(
-            engine.upload.is_open(),
-            "the listener was busy all that time"
-        );
-
-        engine.begin(&owner, "set.sofa", 8);
-        hrtf_upload_idle_pass(&mut engine.upload, std::time::Duration::ZERO, later);
+        assert_eq!(engine.begin(&owner, "set.sofa", 8), Handled);
+        hrtf_upload_waited(&mut engine.upload, half);
+        assert!(engine.upload.is_open());
+        hrtf_upload_waited(&mut engine.upload, half);
         assert!(!engine.upload.is_open());
+        assert!(invalid(&engine.chunk(&owner, 0, b"0123")));
+
+        let (connection, _client) = stream();
+        let (bystander, _other_client) = stream();
+        assert_eq!(engine.begin(&connection, "set.sofa", 8), Handled);
+        hrtf_upload_peer_closed(&mut engine.upload, &bystander);
+        hrtf_upload_peer_closed(&mut engine.upload, &owner);
+        assert!(engine.upload.is_open());
+        hrtf_upload_peer_closed(&mut engine.upload, &connection);
+        assert!(!engine.upload.is_open());
+    }
+
+    fn scratch_dir(test: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("orender-hrtf-upload-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     #[test]
     fn a_received_file_is_written_in_order() {
-        let dir = std::env::temp_dir().join(format!("orender-hrtf-upload-{}", std::process::id()));
+        let dir = scratch_dir("order");
+        let hrtf = dir.join("hrtf");
         let segments = vec![b"0123".to_vec(), b"4567".to_vec(), b"89".to_vec()];
-        let path = write_hrtf_file(&dir.join("hrtf"), "set.sofa", &segments).unwrap();
-        assert_eq!(path, dir.join("hrtf").join("set.sofa"));
+        let path = write_hrtf_file(&hrtf, "set.sofa", &segments).unwrap();
+        assert_eq!(path, hrtf.join("set.sofa"));
         assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
-        // A second upload of the same name replaces the file.
-        write_hrtf_file(&dir.join("hrtf"), "set.sofa", &segments[..1]).unwrap();
+        // A second upload of the same name replaces the file, and nothing
+        // else is left beside it.
+        write_hrtf_file(&hrtf, "set.sofa", &segments[..1]).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"0123");
+        assert_eq!(names_in(&hrtf), ["set.sofa"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A write that fails leaves the file of that name as it was, and no
+    /// partial file behind. The failure here is the last step — the name is
+    /// taken by a directory — after every byte was written.
+    #[test]
+    fn a_failed_write_leaves_the_previous_file_and_no_partial_one() {
+        let dir = scratch_dir("failed");
+        let hrtf = dir.join("hrtf");
+        // A partial file left by a killed engine of this process id is
+        // neither written into nor removed.
+        std::fs::create_dir_all(&hrtf).unwrap();
+        let stale: Vec<PathBuf> = (0..64)
+            .map(|serial| hrtf.join(format!(".upload-{}-{serial}.part", std::process::id())))
+            .collect();
+        for path in &stale {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map(|mut file| std::io::Write::write_all(&mut file, b"stale"));
+        }
+        std::fs::create_dir_all(hrtf.join("set.sofa")).unwrap();
+        std::fs::write(hrtf.join("set.sofa").join("kept"), b"kept").unwrap();
+        assert!(write_hrtf_file(&hrtf, "set.sofa", &[b"0123".to_vec()]).is_err());
+        let mut left = names_in(&hrtf);
+        left.retain(|name| !stale.iter().any(|path| path.ends_with(name)));
+        assert_eq!(left, ["set.sofa"], "no partial file of this write");
+        for path in stale.iter().filter(|path| path.exists()) {
+            assert_eq!(std::fs::read(path).unwrap(), b"stale");
+        }
+        // And a name as long as a file name may be still gets written (where
+        // the whole path may be that long).
+        if cfg!(unix) {
+            let long = format!("{}.sofa", "n".repeat(250));
+            let path = write_hrtf_file(&hrtf, &long, &[b"0123".to_vec()]).unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), b"0123");
+        }
+        assert_eq!(
+            std::fs::read(hrtf.join("set.sofa").join("kept")).unwrap(),
+            b"kept"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Writers of one name at once — a second engine on this machine — each
+    /// write a file of their own before taking the name: what is there at
+    /// the end is one of the uploads, whole, never a mix.
+    #[test]
+    fn concurrent_writes_of_one_name_leave_one_whole_file() {
+        let dir = scratch_dir("concurrent");
+        let hrtf = dir.join("hrtf");
+        let uploads: Vec<Vec<Vec<u8>>> = (0..8u8).map(|n| vec![vec![n; 4 << 10]; 8]).collect();
+        // Where a rename onto a name being replaced can fail (Windows), a
+        // writer may be refused: it then leaves nothing.
+        let wrote = std::thread::scope(|scope| {
+            let writers: Vec<_> = uploads
+                .iter()
+                .map(|segments| {
+                    let hrtf = &hrtf;
+                    scope.spawn(move || write_hrtf_file(hrtf, "set.sofa", segments).is_ok())
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|writer| writer.join().unwrap())
+                .filter(|wrote| *wrote)
+                .count()
+        });
+        assert!(wrote > 0);
+        let written = std::fs::read(hrtf.join("set.sofa")).unwrap();
+        assert!(
+            uploads.iter().any(|segments| segments.concat() == written),
+            "the file is one upload's, whole"
+        );
+        assert_eq!(names_in(&hrtf), ["set.sofa"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
