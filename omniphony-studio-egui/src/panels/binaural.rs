@@ -133,10 +133,20 @@ impl StudioSpike {
         else {
             return;
         };
-        if self.hrir_params_seen.as_ref() == Some(params) {
+        // Seen under the session and profile shown: the same parameters
+        // reported by another profile are that profile's, and replace what
+        // was chosen for the one before (sent or not).
+        let same_owner = self
+            .hrir_params_owner
+            .as_ref()
+            .is_some_and(|owner| owner.is_current(&self.host));
+        if same_owner && self.hrir_params_seen.as_ref() == Some(params) {
             return;
         }
         self.hrir_params_seen = Some(params.clone());
+        self.hrir_params_owner = Some(crate::host::commands::layout_io::DraftContext::of(
+            &self.host,
+        ));
         let pct = |key: &str| params.get(key).and_then(serde_json::Value::as_f64);
         if let Some(preset) = params.get("preset").and_then(serde_json::Value::as_str) {
             self.pinna_preset = preset.to_owned();

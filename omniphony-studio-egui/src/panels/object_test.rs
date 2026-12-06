@@ -330,11 +330,17 @@ impl StudioSpike {
             } else {
                 theme::FILL
             });
-            let response = ui.add(button).on_hover_text(t(if playing {
-                "objectTest.stop"
-            } else {
-                "objectTest.play"
-            }));
+            // Not started while a connection is being made: it would be
+            // for the renderer of before, and is not sent to the next.
+            let settled =
+                crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+            let response =
+                ui.add_enabled(playing || settled, button)
+                    .on_hover_text(t(if playing {
+                        "objectTest.stop"
+                    } else {
+                        "objectTest.play"
+                    }));
             if response.clicked() {
                 if playing {
                     self.stop_object_test();
@@ -715,11 +721,13 @@ impl StudioSpike {
     /// `send()`: muted counts as off, since the renderer has no separate mute
     /// for a source it does not otherwise know about.
     pub(crate) fn send_object_test(&mut self) {
+        self.follow_object_test_end();
         let o = &self.prefs.object_test;
         let level = 10f64.powf(o.level_db / 20.0) as f32;
         let on = self.object_test_playing && !self.object_test_muted;
-        gain::control_object_test(
+        let sent = gain::control_object_test(
             &self.host,
+            self.object_test_ended_seen,
             on,
             o.position[0] as f32,
             o.position[1] as f32,
@@ -729,6 +737,13 @@ impl StudioSpike {
             o.isolation.clone(),
             o.signal.clone(),
         );
+        if !sent {
+            // Not started: ended for the view meanwhile, or a connection
+            // is being made. The transport shows it.
+            self.object_test_playing = false;
+            self.object_test_muted = false;
+            self.follow_object_test_end();
+        }
     }
 
     fn send_object_test_rotation(&mut self) {
@@ -741,6 +756,17 @@ impl StudioSpike {
             r.azimuth as f32,
             r.elevation as f32,
         );
+    }
+
+    /// Ended by the core on the renderer it played on (a connection to
+    /// another one, a renderer that came back): the transport shows it.
+    pub(crate) fn follow_object_test_end(&mut self) {
+        let ended = gain::object_test_ended(&self.host);
+        if ended != self.object_test_ended_seen {
+            self.object_test_ended_seen = ended;
+            self.object_test_playing = false;
+            self.object_test_muted = false;
+        }
     }
 
     pub(crate) fn stop_object_test(&mut self) {
@@ -766,6 +792,7 @@ impl StudioSpike {
     /// put it. Publishing it — and taking it away again — is the core service's
     /// job, so it keeps happening while nothing is being drawn.
     pub(crate) fn declare_object_test_marker(&mut self) {
+        self.follow_object_test_end();
         set_object_test_marker(
             &self.host,
             ObjectTestMarker {

@@ -385,8 +385,21 @@ pub fn apply_layout_domain_state(s: &mut AppState, value: &str) -> bool {
         .map(normalized_layout_domain_speaker)
         .collect::<Vec<_>>();
     if speakers.is_empty() {
-        return false;
+        // Said empty (a `speakers` list with nothing in it), not left
+        // unsaid: the layout shown stays (an empty one has nothing to
+        // draw), and what follows one of its speakers is told it is gone.
+        let said = serde_json::from_str::<serde_json::Value>(value)
+            .ok()
+            .and_then(|v| v.get("speakers").map(serde_json::Value::is_array))
+            .unwrap_or(false);
+        if !said {
+            return false;
+        }
+        s.last_layout_state_hash = Some(new_hash);
+        let was = std::mem::replace(&mut s.live_layout_empty, true);
+        return !was;
     }
+    s.live_layout_empty = false;
 
     let layout = Layout {
         key: "omniphony-live".to_string(),
