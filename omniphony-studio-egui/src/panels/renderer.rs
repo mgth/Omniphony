@@ -528,7 +528,10 @@ impl StudioSpike {
                 .get("requires")
                 .and_then(|v| v.as_str())
                 .and_then(&gate);
-            let row = ui.scope(|ui| {
+            // Of this plugin's parameter: a press or a drag begun on a row
+            // that another plugin's or another parameter's row replaced
+            // (the form follows the renderer's schema) is not one on that.
+            let row = ui.push_id(("plugin-param-row", salt, key), |ui| {
                 if gated.is_some() {
                     ui.multiply_opacity(0.7);
                 }

@@ -268,6 +268,59 @@ pub fn path_badge(app: &crate::model::app_state::AppState) -> PathBadge {
     }
 }
 
+/// The settings of the parametric HRIR sources as the panel shows them:
+/// the pinna model's preset, scale and depth, the PRTF's frequency scale
+/// and depth (percent).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParametricHrir {
+    pub pinna_preset: String,
+    pub pinna_d_scale: f32,
+    pub pinna_depth: f32,
+    pub prtf_freq_scale: f32,
+    pub prtf_depth: f32,
+}
+
+impl Default for ParametricHrir {
+    fn default() -> Self {
+        Self {
+            pinna_preset: "pbnh".to_owned(),
+            pinna_d_scale: 100.0,
+            pinna_depth: 100.0,
+            prtf_freq_scale: 100.0,
+            prtf_depth: 100.0,
+        }
+    }
+}
+
+/// What the renderer's `hrirParams` says of them. It reports the active
+/// algorithm's only, or nothing: whatever it does not report is the
+/// default, never what an earlier report (another profile's, another
+/// algorithm's) left behind.
+pub fn parametric_hrir(reported: Option<&Value>) -> ParametricHrir {
+    let mut settings = ParametricHrir::default();
+    let Some(params) = reported.filter(|p| p.is_object()) else {
+        return settings;
+    };
+    let pct = |key: &str| params.get(key).and_then(Value::as_f64).map(|v| v as f32);
+    if let Some(preset) = params.get("preset").and_then(Value::as_str) {
+        settings.pinna_preset = preset.to_owned();
+        if let Some(v) = pct("dScalePct") {
+            settings.pinna_d_scale = v;
+        }
+        if let Some(v) = pct("depthPct") {
+            settings.pinna_depth = v;
+        }
+    } else {
+        if let Some(v) = pct("freqScalePct") {
+            settings.prtf_freq_scale = v;
+        }
+        if let Some(v) = pct("depthPct") {
+            settings.prtf_depth = v;
+        }
+    }
+    settings
+}
+
 /// The file a bare `sofa` / `brir` choice reopens, by name: the renderer
 /// keeps the last file each source named (`hrtfSofaPathLast`,
 /// `brirSofaPathLast`). `None` for the other sources, and while none was
@@ -285,6 +338,35 @@ pub fn last_hrir_file(binaural: Option<&Value>, id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `hrirParams` does not report is the default, whatever was
+    /// reported before: a profile with no parametric source, or with the
+    /// other algorithm, leaves nothing of the previous one to be sent.
+    #[test]
+    fn unreported_parametric_settings_are_the_defaults() {
+        let defaults = ParametricHrir::default();
+        assert_eq!(parametric_hrir(None), defaults);
+        assert_eq!(parametric_hrir(Some(&Value::Null)), defaults);
+        let pinna = serde_json::json!({"preset": "rd", "dScalePct": 124, "depthPct": 67});
+        assert_eq!(
+            parametric_hrir(Some(&pinna)),
+            ParametricHrir {
+                pinna_preset: "rd".into(),
+                pinna_d_scale: 124.0,
+                pinna_depth: 67.0,
+                ..defaults.clone()
+            }
+        );
+        let prtf = serde_json::json!({"freqScalePct": 90, "depthPct": 40});
+        assert_eq!(
+            parametric_hrir(Some(&prtf)),
+            ParametricHrir {
+                prtf_freq_scale: 90.0,
+                prtf_depth: 40.0,
+                ..defaults
+            }
+        );
+    }
     use serde_json::json;
 
     fn doc(output: &str, mode: &str, effective: Option<&str>, source: &str) -> Value {

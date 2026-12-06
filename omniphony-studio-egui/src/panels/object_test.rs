@@ -738,8 +738,9 @@ impl StudioSpike {
             o.signal.clone(),
         );
         if !sent {
-            // Not started: ended for the view meanwhile, or a connection
-            // is being made. The transport shows it.
+            // No test is playing: ended for the view meanwhile, or not
+            // started while a connection is being made. The transport
+            // shows it.
             self.object_test_playing = false;
             self.object_test_muted = false;
             self.follow_object_test_end();
