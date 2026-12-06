@@ -435,6 +435,24 @@ pub const CONTROL_SPREAD_SIZE_TO_SPREAD_MODE: &str =
 /// fell behind the engine's. Unlike a re-registration it resends nothing else
 /// (no log backlog, no metering state), and leaves the registration as it is.
 pub const CONTROL_STATE_REFRESH: &str = "/omniphony/control/state/refresh";
+/// Revision 12: the first message of a guarded bundle, args
+/// `[instance_epoch (int), profile_generation (int)]`: the engine instance
+/// (the epoch of [`HEARTBEAT_ACK`]) and the profile generation (`generation`
+/// in [`STATE_PROFILES`]) the bundle's controls were validated for. The engine
+/// applies the bundle's other messages, in order, only while both are still
+/// current; otherwise it applies none of them and answers its sender with
+/// [`CONTROL_ERROR_STALE_DESTINATION`]. The other messages must all be
+/// `/omniphony/control/…` controls, none of them a guard, a state refresh or a
+/// measurement request, and only the last may change what the guard
+/// validated (a profile operation, a reload, the engine's lifecycle); the
+/// bundle must decode whole and carry the immediate timetag or one not in the
+/// future; otherwise it is refused whole ([`CONTROL_ERROR_INVALID_ARGUMENTS`]).
+/// A bundle holding a guard anywhere but first is refused the same way. An
+/// engine about to restart, stand by or stop refuses every guarded bundle as
+/// stale. Sent alone, outside a bundle, it is refused as invalid. An engine older than revision 12 does not dispatch
+/// controls from a bundle at all: a client sends guarded bundles only to an
+/// engine whose `contractRevision` is 12 or more.
+pub const CONTROL_GUARD: &str = "/omniphony/control/guard";
 pub const CONTROL_YIELD_PORT: &str = "/omniphony/control/yield_port";
 /// Sent to a standing-by instance (on the dynamic resume port it advertised in
 /// reply to a yield) to ask it to re-acquire the OSC port + audio and resume.
@@ -493,6 +511,10 @@ pub const CONTROL_ERROR_UNDECODABLE: &str = "undecodable";
 /// tracking from a phone, a remote Studio), but only a client on this
 /// machine may stop the engine or take its port.
 pub const CONTROL_ERROR_NOT_ALLOWED: &str = "not_allowed";
+/// Revision 12: a guarded bundle ([`CONTROL_GUARD`]) built for another engine
+/// instance or another profile generation than the current ones. None of its
+/// controls was applied; the reply's address is the guard's.
+pub const CONTROL_ERROR_STALE_DESTINATION: &str = "stale_destination";
 
 // ── State: engine → clients ─────────────────────────────────────────────────
 
@@ -572,8 +594,13 @@ pub const STATE_OPTIONS_SCHEMA: &str = "/omniphony/state/options_schema";
 /// the `/state/renderer` `options` block.
 pub const STATE_HOST_OPTIONS: &str = "/omniphony/state/host_options";
 pub const STATE_PHANTOM: &str = "/omniphony/state/phantom";
-/// Named config profiles view as JSON: `{"active": "...", "names": ["..."]}`.
-/// Broadcast in the state snapshot and after every profile mutation.
+/// Named config profiles view as JSON: `{"active": "...", "names": ["..."],
+/// "generation": n, "instance_epoch": e}`. Broadcast in the state snapshot and
+/// after every profile mutation. `generation` (revision 12, an unsigned 32-bit
+/// count that wraps) moves with every profile operation the engine carries
+/// out, every config reload and every resume from standby; `instance_epoch`
+/// (revision 12) is the engine instance, as in [`HEARTBEAT_ACK`]. The pair is
+/// what [`CONTROL_GUARD`] checks. Compare for equality only.
 pub const STATE_PROFILES: &str = "/omniphony/state/profiles";
 pub const STATE_OSC_DIAG: &str = "/omniphony/state/osc/diag";
 pub const STATE_OSC_METERING: &str = "/omniphony/state/osc/metering";
@@ -821,6 +848,7 @@ pub const ALL_CONTROL: &[&str] = &[
     CONTROL_SPREAD_MIN,
     CONTROL_SPREAD_SIZE_TO_SPREAD_MODE,
     CONTROL_STATE_REFRESH,
+    CONTROL_GUARD,
     CONTROL_YIELD_PORT,
     CONTROL_BINAURAL_AIR_ABSORPTION,
     CONTROL_BINAURAL_BRIR_HEAD_TRACKING,
@@ -1148,7 +1176,7 @@ mod tests {
     /// `(revision, fingerprint)`. Change both together, and only together with
     /// a bump: a new fingerprint under the old revision tells clients nothing
     /// changed when it did.
-    const PINNED_ADDRESS_SET: (u32, u64) = (13, 0x2a4694371ab3752c);
+    const PINNED_ADDRESS_SET: (u32, u64) = (13, 0x7082ee046a069366);
 
     /// FNV-1a over the sorted catalogue, so the fingerprint follows the set
     /// and not the order the lists happen to be written in.

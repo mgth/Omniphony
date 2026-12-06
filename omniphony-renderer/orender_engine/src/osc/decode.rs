@@ -18,10 +18,63 @@ use rosc::{OscError, OscPacket};
 use runtime_control::osc_contract::nesting;
 
 /// Decode a datagram received from the network: `rosc::decoder::decode_udp`,
-/// refusing first what nests deeper than [`nesting::MAX_NESTING`].
+/// refusing first what nests deeper than [`nesting::MAX_NESTING`], and then a
+/// bundle that does not decode whole ([`bundle_whole`]).
 pub(crate) fn decode_datagram(datagram: &[u8]) -> Result<(&[u8], OscPacket), OscError> {
     nesting::check(datagram).map_err(OscError::BadPacket)?;
-    rosc::decoder::decode_udp(datagram)
+    let decoded = rosc::decoder::decode_udp(datagram)?;
+    if let (_, OscPacket::Bundle(_)) = &decoded {
+        bundle_whole(datagram).map_err(OscError::BadPacket)?;
+    }
+    Ok(decoded)
+}
+
+const BUNDLE_TAG: &[u8] = b"#bundle\0";
+
+/// Refuse a bundle that is not framed whole, at any depth: one whose last
+/// element is cut short or followed by stray bytes, or holding an element
+/// that leaves bytes of its own frame unread. `rosc` decodes such a bundle
+/// as the elements before the break, or takes an element without looking at
+/// the rest of its frame, so what follows the break would go unseen: a guard
+/// further on, or the end of what a guard was meant to cover. A bundle is
+/// applied whole or not at all, by the guard and by every other route
+/// (head tracking among them).
+///
+/// Called after the nesting check, so its recursion is bounded by
+/// [`nesting::MAX_NESTING`]. Decodes each message a second time, on the
+/// control path only.
+fn bundle_whole(bundle: &[u8]) -> Result<(), &'static str> {
+    // The tag, padded to four bytes as it is, and the time tag.
+    let mut at = BUNDLE_TAG.len() + 8;
+    if bundle.len() < at || !bundle.starts_with(BUNDLE_TAG) {
+        return Err("a bundle cut short in its header");
+    }
+    while at < bundle.len() {
+        let Some(size) = bundle.get(at..at + 4) else {
+            return Err("a bundle element cut short in its size");
+        };
+        let size = u32::from_be_bytes(size.try_into().expect("four bytes")) as usize;
+        let start = at + 4;
+        let Some(element) = start
+            .checked_add(size)
+            .and_then(|end| bundle.get(start..end))
+        else {
+            return Err("a bundle element runs past its bundle");
+        };
+        if element.starts_with(BUNDLE_TAG) {
+            bundle_whole(element)?;
+        } else {
+            match rosc::decoder::decode_udp(element) {
+                Ok(([], OscPacket::Message(_))) => {}
+                Ok((_, OscPacket::Message(_))) => {
+                    return Err("a bundle element leaves bytes of its frame unread");
+                }
+                _ => return Err("a bundle element does not decode"),
+            }
+        }
+        at = start + size;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -194,5 +247,101 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `bundle(content)` encoded, its element `index` given `extra` bytes
+    /// more of frame than it fills (zeros, after the message): what `rosc`
+    /// decodes as the message alone, the outer bundle reporting nothing
+    /// left over.
+    fn with_slack(content: Vec<OscPacket>, index: usize, extra: usize) -> Vec<u8> {
+        let mut datagram = b"#bundle\0".to_vec();
+        datagram.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        for (i, packet) in content.iter().enumerate() {
+            let mut element = encoded(packet);
+            if i == index {
+                element.extend(std::iter::repeat_n(0, extra));
+            }
+            datagram.extend_from_slice(&(element.len() as u32).to_be_bytes());
+            datagram.extend_from_slice(&element);
+        }
+        datagram
+    }
+
+    fn sensor(x: f32) -> OscPacket {
+        OscPacket::Message(OscMessage {
+            addr: "/android/rotationvector".into(),
+            args: vec![OscType::Float(x), OscType::Float(0.0), OscType::Float(0.0)],
+        })
+    }
+
+    /// A message element whose frame holds bytes the message leaves unread
+    /// is refused, though `rosc` alone decodes the bundle with nothing left
+    /// over.
+    #[test]
+    fn an_element_with_bytes_left_in_its_frame_is_refused() {
+        let datagram = with_slack(vec![message(vec![]), message(vec![OscType::Int(1)])], 0, 4);
+        let (rest, _) = rosc::decoder::decode_udp(&datagram).expect("rosc takes it");
+        assert!(rest.is_empty(), "rosc reports nothing left over");
+        assert!(refusal(&datagram).is_some());
+        assert!(decode_datagram(&with_slack(vec![message(vec![])], 0, 0)).is_ok());
+    }
+
+    /// A bundle whose later element is cut short decodes, with `rosc`, as
+    /// its earlier elements: refused whole, whatever was cut.
+    #[test]
+    fn a_bundle_cut_in_a_later_element_is_refused() {
+        let whole = encoded(&bundle(vec![
+            message(vec![]),
+            message(vec![OscType::Int(1)]),
+        ]));
+        assert!(decode_datagram(&whole).is_ok());
+        for cut in 1..12 {
+            assert!(
+                refusal(&whole[..whole.len() - cut]).is_some(),
+                "cut by {cut}"
+            );
+        }
+        // Stray bytes after the last element: as much refused.
+        let mut stray = whole.clone();
+        stray.extend_from_slice(&[0, 0, 0, 1]);
+        assert!(refusal(&stray).is_some());
+    }
+
+    /// The same, one bundle down: an element with slack, or cut short,
+    /// inside a nested bundle refuses the datagram.
+    #[test]
+    fn a_nested_bundle_not_framed_whole_is_refused() {
+        let inner = with_slack(vec![message(vec![])], 0, 4);
+        let mut datagram = encoded(&bundle(vec![message(vec![])]));
+        datagram.extend_from_slice(&(inner.len() as u32).to_be_bytes());
+        datagram.extend_from_slice(&inner);
+        assert!(refusal(&datagram).is_some());
+
+        let whole_inner = encoded(&bundle(vec![
+            message(vec![]),
+            message(vec![OscType::Int(1)]),
+        ]));
+        let mut datagram = encoded(&bundle(vec![message(vec![])]));
+        let cut_inner = &whole_inner[..whole_inner.len() - 4];
+        datagram.extend_from_slice(&(cut_inner.len() as u32).to_be_bytes());
+        datagram.extend_from_slice(cut_inner);
+        assert!(refusal(&datagram).is_some());
+
+        let nested = encoded(&bundle(vec![
+            message(vec![]),
+            bundle(vec![message(vec![])]),
+        ]));
+        assert!(decode_datagram(&nested).is_ok());
+    }
+
+    /// A head-tracking feed comes as bundles too, and is routed by what
+    /// decodes: a sensor reading followed by a broken element is refused
+    /// before any route sees the reading, as a guarded bundle is.
+    #[test]
+    fn a_sensor_bundle_not_framed_whole_is_refused() {
+        let whole = encoded(&bundle(vec![sensor(0.5), sensor(0.6)]));
+        assert!(decode_datagram(&whole).is_ok());
+        assert!(refusal(&whole[..whole.len() - 4]).is_some());
+        assert!(refusal(&with_slack(vec![sensor(0.5), sensor(0.6)], 0, 8)).is_some());
     }
 }

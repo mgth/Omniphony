@@ -86,7 +86,7 @@ than discarded.
 UDP loses datagrams and the engine answers nothing by default, so the session
 carries what a client needs to notice either. The contract crate's
 `CONTRACT_REVISION` (`osc-contract`) is the revision this section describes:
-**7**.
+**12**. Each entry names the revision that introduced it.
 
 - **Stream transport** (revision 2) — the engine also listens on TCP, on
   loopback, on the OSC/UDP control port's number. A connection carries the
@@ -152,8 +152,10 @@ carries what a client needs to notice either. The contract crate's
   process-lifecycle control, `quit`, `yield_port` or `resume`, from another
   machine: the OSC/UDP socket listens on the network for head tracking and
   remote clients, but only a client on this machine may stop the engine or
-  take its port). `message` is for a person. A control
-  taken and found to change nothing is not answered.
+  take its port) and, from revision 12, `stale_destination` (a guarded
+  bundle built for another engine instance or profile generation: none of
+  its controls applied; `address` is the guard's). `message` is for a
+  person. A control taken and found to change nothing is not answered.
 - **Sync** (revision 2) — `/omniphony/sync [args…]` is answered with
   `/omniphony/sync/ack [args…]` (the same arguments) once every packet the
   client sent before it has been dispatched. On a stream connection, whose
@@ -168,6 +170,51 @@ carries what a client needs to notice either. The contract crate's
   runs queues one follow-up build, which starts right after the first one's
   `0`: a `0` says that a build ended, not that every earlier change is built.
   Over UDP the ack only says the engine heard the sync.
+- **Guarded bundles** (revision 12) — a client that validated an edit against
+  what it was shown (an engine instance, a profile) can have the engine check
+  that this is still current when the edit is applied. It sends the edit's
+  controls in one OSC bundle opened by `/omniphony/control/guard
+  [instance_epoch, profile_generation]`: the `instance_epoch` and `generation`
+  of the `/state/profiles` it validated against, kept as one pair (the epoch
+  is also the heartbeat acknowledgement's). The engine checks both in the
+  thread that also carries out profile operations. If both are current it
+  applies the bundle's other messages in order, each answered as a lone
+  control would be (a refused one does not stop the others). If either has
+  moved, or the engine is about to restart, stand by or stop, it applies none
+  of them and answers the sender only with `control_error
+  [/omniphony/control/guard, stale_destination, message]`. A guarded bundle is
+  applied on receipt: a client sends it with the immediate timetag (a dated
+  one later than the engine's clock, a client's "now" a little ahead included,
+  is refused). A bundle that is not framed whole, at any depth (an element cut
+  short, stray bytes after the last one, an element that leaves bytes of its
+  own frame unread), is not decoded at all, guarded or not: it is answered as
+  `undecodable` (empty `address`, at the rate it is logged), and nothing in it
+  is applied, head tracking included. A guarded bundle is refused whole with
+  `invalid_arguments`, before its guard is compared, when its guard does not
+  open it or does not carry two ints, when its timetag is in the future, when
+  it holds anything but `/omniphony/control/…` controls (a nested bundle,
+  another guard, `state/refresh`, a measurement request), or when a control
+  that changes what the guard validated (a profile operation, `reload_config`,
+  `save_config`, `restart`, `quit`, `yield_port`, `resume`) is followed by
+  another. A `save_config` that writes a new bridge does not restart the
+  engine, and the epoch and generation stay as they were: a client that wants
+  the saved bridge in use sends `restart` (keeping the live state) or
+  `reload_config` afterwards, on its own, and validates its next guard against
+  the instance that answers. A bundle holding a guard anywhere but first is
+  refused the same way, nothing in it applied. A guard sent alone is refused
+  as `invalid_arguments`, whatever the engine is doing. The profile generation
+  moves with every profile operation the engine carries out (switch, create,
+  delete, rename to another name), every config reload (moved when a restart
+  from config is requested, before it happens) and every resume from standby,
+  including those other clients asked for. To edit another profile, a client
+  sends the switch on its own, waits for `/state/profiles` to show that
+  profile active, and guards the edits with that state's pair: a switch can be
+  refused (its layout missing, say), and edits sent with it would land on the
+  profile still active. An engine older than revision 12 dispatches no control
+  from a bundle (a bundle there feeds head tracking only), so a client sends
+  guarded bundles only to an engine whose `contractRevision` is 12 or more,
+  and plain messages otherwise. A client older than revision 12 sends none,
+  and is served as before.
 - **Evaluation grid** (revision 5) — the grid the gain table is sampled on
   follows the active bridge or is forced (option `evaluation_grid`,
   `docs/multi-bridge.md`). `/state/renderer` carries `evaluationGrid`
@@ -571,7 +618,9 @@ option whose group asks for no rebuild is read where it is used, as with
 Named profiles (`docs/config-profiles.md`). Every mutation writes the profile
 list to `config.yaml` and re-broadcasts `/state/profiles` and the live-state
 snapshot, but none commits the user's unsaved edits
-(`docs/persistence-policy.md`).
+(`docs/persistence-policy.md`). Each one carried out, each config reload and
+each resume from standby moves the profile generation `/state/profiles` publishes (revision 12): a
+guarded bundle validated before it is refused (`/control/guard`).
 
 | Address | Args | Meaning |
 |---|---|---|
@@ -720,6 +769,7 @@ and heatmap configuration.
 | `/control/yield_port` | — | Ask this instance to free the OSC RX port. Honoured only by instances started with `--osc-yield` (a Studio-launched standby renderer); ignored otherwise, so an embedded (mpv) renderer can never be evicted. Sent automatically by a starting instance that finds the port busy. The instance replies `/omniphony/yield/resume_port [port]` and stands by. |
 | `/control/resume` | — | Sent to a standing-by instance, on the resume port it advertised, to re-acquire the OSC port and audio. |
 | `/control/state/refresh` | int reply port (optional) | Resend the live-state snapshot to the sender, and nothing else: for a client whose state generation fell behind (see [Session and reliability](#session-and-reliability)). |
+| `/control/guard` | int instance epoch, int profile generation | Revision 12. Opens a guarded bundle: the bundle's other controls are applied only while both are current, else none is and the sender gets `stale_destination` (see [Session and reliability](#session-and-reliability)). Refused when sent alone. |
 
 `/control/unknown` is a sentinel for tests (an address no handler takes).
 
@@ -779,7 +829,10 @@ exhaustive machine-readable list.
 - **Schemas & profiles** — `options_schema`, `object_generators` (the height
   generators' plugin listings: id, label, `ParamSpec` params — the format of
   `availableBackends`), `phantom` (the phantom-extraction stage's listing),
-  `profiles` (`{"active", "names"}`). See `docs/plugin-contract.md`.
+  `profiles` (`{"active", "names", "generation", "instance_epoch"}`, the last
+  two revision 12: the profile generation, which moves with every profile
+  operation carried out, config reload and resume from standby, and the
+  engine instance; together, the pair `/control/guard` checks). See `docs/plugin-contract.md`.
 - **Overlay** — `overlay` (display preferences as JSON, republished whenever
   they change, including from mpv keybinds).
 - **Object test** — `object_test/position` (`x, y, z, peak dB, rms dB` of the
@@ -944,6 +997,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/control/distance_model`
 - `/omniphony/control/distance_model_metric`
 - `/omniphony/control/gain`
+- `/omniphony/control/guard`
 - `/omniphony/control/head/calibrate`
 - `/omniphony/control/head/orientation`
 - `/omniphony/control/head/quat`

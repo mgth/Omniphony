@@ -232,7 +232,7 @@ pub(crate) fn save_live_config(
             if result.restart_required {
                 if sys::shutdown::is_restartable() {
                     log::info!("OSC: render.bridge_path changed, requesting reload_config");
-                    sys::shutdown::request_restart_from_config();
+                    super::guard::request_restart_from_config(control);
                 } else {
                     // An embedded host cannot swap its bridge in place, and a
                     // restart request nobody consumes would stay latched and
