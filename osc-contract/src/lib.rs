@@ -697,19 +697,24 @@ pub const YIELD_RESUME_PORT: &str = "/omniphony/yield/resume_port";
 
 // ── Address catalogues (handy for clients / tests) ──────────────────────────
 
+/// The control families matched by prefix: their members have a dynamic
+/// tail and are not catalogued in [`ALL_CONTROL`].
+pub const CONTROL_FAMILIES: &[&str] = &[
+    CONTROL_OBJECT_PREFIX,
+    CONTROL_DISTANCE_DIFFUSE_PREFIX,
+    CONTROL_HYBRID_PREFIX,
+    CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
+    CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
+];
+
 /// Whether `address` is a control this contract defines: catalogued (the test
 /// sentinel [`CONTROL_UNKNOWN`] aside), or under one of the families matched by
 /// prefix. A linear search, for the error path.
 pub fn is_known_control(address: &str) -> bool {
-    const FAMILIES: &[&str] = &[
-        CONTROL_OBJECT_PREFIX,
-        CONTROL_DISTANCE_DIFFUSE_PREFIX,
-        CONTROL_HYBRID_PREFIX,
-        CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
-        CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
-    ];
     (address != CONTROL_UNKNOWN && ALL_CONTROL.contains(&address))
-        || FAMILIES.iter().any(|family| address.starts_with(family))
+        || CONTROL_FAMILIES
+            .iter()
+            .any(|family| address.starts_with(family))
 }
 
 pub const ALL_CONTROL: &[&str] = &[

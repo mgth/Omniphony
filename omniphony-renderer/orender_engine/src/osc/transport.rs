@@ -492,15 +492,8 @@ mod tests {
             );
             assert!(address.len() <= ECHOED_ADDRESS_MAX, "{address}");
         }
-        // Every family the contract names by prefix only is exercised by a
-        // member, the longest hand-wired one among them.
-        for prefix in [
-            osc_contract::CONTROL_OBJECT_PREFIX,
-            osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
-            osc_contract::CONTROL_HYBRID_PREFIX,
-            osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
-            osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
-        ] {
+        // Every family the contract matches by prefix is exercised by a member.
+        for prefix in osc_contract::CONTROL_FAMILIES {
             assert!(
                 addresses
                     .iter()

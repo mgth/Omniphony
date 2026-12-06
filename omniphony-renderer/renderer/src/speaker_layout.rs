@@ -458,7 +458,7 @@ impl Speaker {
         if self.azimuth < -180.0 || self.azimuth > 180.0 {
             anyhow::bail!(
                 "Speaker '{}': azimuth {:.1}° out of range [-180, 180]",
-                self.name,
+                crate::diag::name(&self.name),
                 self.azimuth
             );
         }
@@ -466,7 +466,7 @@ impl Speaker {
         if self.elevation < -90.0 || self.elevation > 90.0 {
             anyhow::bail!(
                 "Speaker '{}': elevation {:.1}° out of range [-90, 90]",
-                self.name,
+                crate::diag::name(&self.name),
                 self.elevation
             );
         }
@@ -525,7 +525,10 @@ impl SpeakerLayout {
         let mut names = std::collections::HashSet::new();
         for speaker in &layout.speakers {
             if !names.insert(speaker.name.as_str()) {
-                anyhow::bail!("Duplicate channel entry: '{}'", speaker.name);
+                anyhow::bail!(
+                    "Duplicate channel entry: '{}'",
+                    crate::diag::name(&speaker.name)
+                );
             }
         }
         Ok(layout)
@@ -775,7 +778,10 @@ impl SpeakerLayout {
         let mut names = std::collections::HashSet::new();
         for speaker in &self.speakers {
             if !names.insert(speaker.name.as_str()) {
-                anyhow::bail!("Duplicate speaker name: '{}'", speaker.name);
+                anyhow::bail!(
+                    "Duplicate speaker name: '{}'",
+                    crate::diag::name(&speaker.name)
+                );
             }
         }
 

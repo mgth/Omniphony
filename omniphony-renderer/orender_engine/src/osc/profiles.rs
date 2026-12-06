@@ -280,12 +280,15 @@ fn resolve_profile_layout(
     match render.speaker_layout.as_ref() {
         // Read and parsed here rather than through `from_file`, whose causes
         // quote the whole path again: the path is quoted once, shortened,
-        // and what failed (open or parse) stays next to it.
+        // and what failed (open or parse) stays next to it. A file that is
+        // not UTF-8 was read: it is not a valid layout.
         Some(path) => {
             let shown = renderer::diag::path(path);
-            let text = std::fs::read_to_string(path)
+            let bytes = std::fs::read(path)
                 .map_err(|e| anyhow::anyhow!("layout '{shown}' cannot be read: {e}"))?;
-            renderer::speaker_layout::SpeakerLayout::from_yaml_str(&text)
+            std::str::from_utf8(&bytes)
+                .map_err(anyhow::Error::from)
+                .and_then(renderer::speaker_layout::SpeakerLayout::from_yaml_str)
                 .map(Some)
                 .map_err(|e| anyhow::anyhow!("layout '{shown}' is not a valid layout: {e:#}"))
         }
@@ -768,7 +771,7 @@ mod tests {
         let name = long_name();
         let line = said(format_args!(
             "profile operation '{}' refused: cannot create /x/{name}/room-correction: é too long",
-            super::super::transport::bounded(&name, super::super::transport::ECHOED_ADDRESS_MAX)
+            renderer::diag::name(&name)
         ));
         assert!(line.len() <= renderer::diag::LINE_MAX);
         assert!(line.contains('…'));
@@ -878,8 +881,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// A layout path long enough to fill a line: a missing file and a file
-    /// that does not parse are refused with different reasons, each kept.
+    /// A layout under a long path (it filled a line when it was quoted
+    /// twice): a missing file and a file that does not parse are refused
+    /// with different reasons, each kept.
     #[test]
     fn a_missing_and_a_malformed_layout_are_told_apart() {
         let (path, control) = two_profiles_with_an_unsaved_edit("layout-reasons");
@@ -889,8 +893,13 @@ mod tests {
         }
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::write(deep.join("bad.yaml"), "speakers: [ unterminated\n").unwrap();
+        std::fs::write(deep.join("binary.yaml"), [0xff, 0xfe, 0x00]).unwrap();
         let mut config = Config::load_or_default(&path);
-        for (profile, file) in [("missing", "gone.yaml"), ("malformed", "bad.yaml")] {
+        for (profile, file) in [
+            ("missing", "gone.yaml"),
+            ("malformed", "bad.yaml"),
+            ("binary", "binary.yaml"),
+        ] {
             config.profiles.insert(
                 profile.into(),
                 RenderConfig {
@@ -919,6 +928,12 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("is not a valid layout")),
             "{malformed:?}"
+        );
+        // Read, but not text: not a valid layout either.
+        let binary = run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["binary"]);
+        assert!(
+            binary.iter().any(|e| e.contains("is not a valid layout")),
+            "{binary:?}"
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

@@ -330,11 +330,17 @@ pub(crate) fn export_current_layout(control: &Arc<RendererControl>, requested_na
     };
     let out_path = out_dir.join(file_name);
     match layout.save_to_file(&out_path) {
-        Ok(()) => log::info!("OSC: layout exported to {}", out_path.display()),
+        // The file name is the one a client asked for.
+        Ok(()) => log::info!(
+            "OSC: layout exported to {}",
+            renderer::diag::path(&out_path)
+        ),
         Err(e) => log::error!(
-            "OSC: failed to export layout to {}: {}",
-            out_path.display(),
-            e
+            "{}",
+            renderer::diag::line(format!(
+                "OSC: failed to export layout to {}: {e}",
+                renderer::diag::path(&out_path)
+            ))
         ),
     }
 }

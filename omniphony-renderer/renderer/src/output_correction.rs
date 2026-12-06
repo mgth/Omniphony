@@ -954,7 +954,7 @@ impl OutputCorrectionStage {
                 Err(e) => {
                     log::warn!(
                         "output correction: output {output} plays unfiltered: {e} ({})",
-                        status.source
+                        crate::diag::path(std::path::Path::new(&status.source))
                     );
                     status.error = Some(e);
                     loaded.push(None);
