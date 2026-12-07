@@ -351,13 +351,21 @@ impl TrackingSource {
         self == TrackingSource::Osc || tracking_text(binaural, "source").is_some()
     }
 
+    /// Whether choosing this source changes the published one: always for a
+    /// source this build does not know, so OSC can be chosen over it.
+    pub fn replaces(self, published: Result<TrackingSource, &str>) -> bool {
+        published != Ok(self)
+    }
+
     /// The source the document reports. An engine from before the helper
-    /// sources publishes none, and only knows OSC; a newer engine's source
-    /// this build does not know reads as OSC too.
-    pub fn from_state(binaural: Option<&Value>) -> Self {
-        tracking_text(binaural, "source")
-            .and_then(Self::from_code)
-            .unwrap_or(TrackingSource::Osc)
+    /// sources publishes none, and only knows OSC. `Err` carries the code of
+    /// a newer engine's source this build does not know: it is shown as
+    /// published, and any choice here replaces it.
+    pub fn from_state(binaural: Option<&Value>) -> Result<Self, &str> {
+        match tracking_text(binaural, "source") {
+            None => Ok(TrackingSource::Osc),
+            Some(code) => Self::from_code(code).ok_or(code),
+        }
     }
 }
 
@@ -919,7 +927,7 @@ mod tests {
     fn an_engine_without_the_helper_reads_as_osc() {
         let old = json!({ "tracking": { "address": "/x", "format": "auto" } });
         for doc in [None, Some(&old)] {
-            assert_eq!(TrackingSource::from_state(doc), TrackingSource::Osc);
+            assert_eq!(TrackingSource::from_state(doc), Ok(TrackingSource::Osc));
             for source in TrackingSource::ALL {
                 assert_eq!(source.offered_by(doc), source == TrackingSource::Osc);
             }
@@ -932,10 +940,14 @@ mod tests {
             assert_eq!(sony_port(doc), DEFAULT_SONY_PORT);
         }
         let newer = json!({ "tracking": { "source": "future" } });
-        assert_eq!(
-            TrackingSource::from_state(Some(&newer)),
-            TrackingSource::Osc
-        );
+        assert_eq!(TrackingSource::from_state(Some(&newer)), Err("future"));
+        // Shown by its code, and every choice replaces it, OSC included.
+        for source in TrackingSource::ALL {
+            assert!(source.replaces(TrackingSource::from_state(Some(&newer))));
+        }
+        let osc = TrackingSource::from_state(None);
+        assert!(!TrackingSource::Osc.replaces(osc));
+        assert!(TrackingSource::Nx.replaces(osc));
         assert!(TrackingSource::Nx.offered_by(Some(&newer)));
     }
 
@@ -949,7 +961,7 @@ mod tests {
             },
         }});
         let doc = Some(&d);
-        assert_eq!(TrackingSource::from_state(doc), TrackingSource::Sony);
+        assert_eq!(TrackingSource::from_state(doc), Ok(TrackingSource::Sony));
         assert_eq!(sony_port(doc), 5000);
         let status = HelperStatus::from_state(doc);
         assert_eq!(status.state, HelperState::Receiving);

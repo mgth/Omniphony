@@ -901,7 +901,12 @@ impl StudioSpike {
         }
 
         let source = TrackingSource::from_state(doc);
-        let mut chosen_source = source;
+        let shown = match source {
+            Ok(source) => t(source.i18n_key()).to_owned(),
+            // A newer engine's source: its code, until one is chosen here.
+            Err(code) => code.to_owned(),
+        };
+        let mut chosen_source = None;
         widgets::label_row_help(
             ui,
             t("binaural.trackSourceLabel"),
@@ -909,36 +914,44 @@ impl StudioSpike {
             |ui| {
                 widgets::bounded_combo(ui, 170.0, |ui, w| {
                     egui::ComboBox::from_id_salt("track-source")
-                        .selected_text(t(source.i18n_key()))
+                        .selected_text(shown)
                         .width(w)
                         .truncate()
                         .show_ui(ui, |ui| {
                             for option in TrackingSource::ALL {
                                 ui.add_enabled_ui(option.offered_by(doc), |ui| {
-                                    ui.selectable_value(
-                                        &mut chosen_source,
-                                        option,
-                                        t(option.i18n_key()),
-                                    );
+                                    let replaces = option.replaces(source);
+                                    if ui
+                                        .selectable_label(!replaces, t(option.i18n_key()))
+                                        .clicked()
+                                        && replaces
+                                    {
+                                        chosen_source = Some(option);
+                                    }
                                 });
                             }
                         })
                 });
             },
         );
-        if chosen_source != source {
-            cmd::control_head_tracking_source(&self.host, chosen_source);
+        if let Some(chosen) = chosen_source {
+            cmd::control_head_tracking_source(&self.host, chosen);
         }
 
         // The rows the source reads, in the place of one another so the rows
         // below move as little as possible: the OSC address and format (two
         // rows), or the helper's status (two lines) and the Sony app's port.
         // The engine keeps the OSC settings while a helper source is chosen.
-        match source.helper_help_key() {
+        // A source this build does not know shows the helper's status alone.
+        let helper_help = match source {
+            Ok(source) => source.helper_help_key(),
+            Err(_) => Some("help.binaural.trackSource"),
+        };
+        match helper_help {
             None => self.tracking_osc_rows(ui, doc),
             Some(help) => {
                 tracker_status(ui, &HelperStatus::from_state(doc), help);
-                if source == TrackingSource::Sony {
+                if source == Ok(TrackingSource::Sony) {
                     let port = sony_port(doc).to_string();
                     let typed = widgets::label_row_help(
                         ui,
