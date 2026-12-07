@@ -1797,7 +1797,7 @@ impl Config {
     }
 
     /// [`Config::sync_active_profile`] for an operation that takes the
-    /// active profile out of `render` (a switch away, a rename): the active
+    /// active profile out of `render` (a switch away, a rename of it): the active
     /// profile named without a `render` is the defaults, which its mirror
     /// gets, not a stale copy of an older section, nor nothing at all.
     fn mirror_active_profile(&mut self) {
@@ -1898,7 +1898,14 @@ impl Config {
         if old != self.active_profile_name() && !self.profiles.contains_key(old) {
             anyhow::bail!("unknown profile '{old}'");
         }
-        self.mirror_active_profile();
+        // Only a rename of the active profile takes it out of `render`, and
+        // makes its defaults; any other rename leaves its section, and a
+        // `profiles` entry it has without one, as they are.
+        if old == self.active_profile_name() {
+            self.mirror_active_profile();
+        } else {
+            self.sync_active_profile();
+        }
         let Some(content) = self.profiles.remove(old) else {
             anyhow::bail!("unknown profile '{old}'");
         };

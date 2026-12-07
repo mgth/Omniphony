@@ -133,13 +133,15 @@ that is the profile it runs.
   present and writable, in a writable or a read-only directory; present
   and read-only, in either; present and failing to parse, unreadable, or
   from a newer build) against every way the file can have the running
-  profile, writes, and compares the outcome with the table. Rows that
+  profile, for a control seeded with the running profile and one not
+  seeded, writes, and compares the outcome with the table. Rows that
   behave the same are merged only where the test shows they do. Each row
-  is one write: `head/calibrate`, which stores a recenter and the axes in
-  one call, takes the worse of their two outcomes. A pending sidecar of
-  the running profile is amended whatever the row (it never sets
-  `saved`), and a control no host seeded with a running profile writes
-  nothing.
+  is one write, and a calibration step makes at most one: the recenter on
+  `front`, the axes on a completed `up` or on `reset`, nothing on `left`.
+  A pending sidecar of the running profile is amended whatever the row
+  (it never sets `saved`). A control no host seeded with a running
+  profile runs the file's active one: the tables hold with that profile
+  as the running one.
 
   **A cadence change** (`metering/rate_hz`, `diag/rate_hz`), checked by
   `a_cadence_write_follows_whether_the_file_has_the_running_profile`
@@ -178,16 +180,12 @@ that is the profile it runs.
   A file that does not exist, or has the running profile without
   `head_tracking`, names the default Sony port and Nx, never an OSC
   sensor. So does a file whose running profile is active with no
-  `render` and has its keys only under `profiles`: those keys, and a
-  frame held there, are not read, and a write that lands in that
-  profile (a cadence, a capture, the Save), a switch away from it, a
-  rename of it, or the CLI save replaces that `profiles` entry with the
-  new `render`, dropping what else it held. This is a known defect, not
-  intended behaviour. It predates #914 (the same on `main` at f3ca5376),
-  follows from the load rule in `docs/config-profiles.md` (`render:` wins,
-  the mirror is realigned on the next write), and is reached only by
-  editing the file by hand: no writer produces that file. It is tracked
-  for its own fix.
+  `render` and keeps its keys only under `profiles` (only a hand edit
+  makes one): those keys, and a frame held there, are not read. A write
+  that lands in that profile starts from the defaults and replaces the
+  entry, dropping what it held alone: a known defect, the same on `main`
+  at f3ca5376, tracked for its own fix. What every other operation does
+  with that entry is listed in `docs/config-profiles.md`.
 
   | The file | Turned capture | Neutral capture (identity) |
   |---|---|---|
@@ -223,8 +221,10 @@ active, it is not what the next start reads, and a switch to that profile
 carries the outgoing `render`'s over it (`docs/config-profiles.md`).
 
 A control no host seeded (no profiles view set) runs no profile of its own:
-its writes follow the file's active one. Any write realigns the `profiles`
-mirror of the file's active profile with its `render`, as before.
+its writes follow the file's active one. A write into the file's active
+profile realigns its `profiles` mirror with its `render`, as before; what
+other operations do with that mirror is listed in
+`docs/config-profiles.md`.
 `--save-config` is not a live write: it saves the configuration the command
 line resolved, as the active profile of the file.
 

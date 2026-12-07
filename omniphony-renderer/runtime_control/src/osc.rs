@@ -2447,6 +2447,35 @@ mod head_capture_tests {
         assert_eq!(state().0, HeadPose::from_quat(0.0, 0.0, 1.0, 0.0));
     }
 
+    /// What each calibration step writes (docs/persistence-policy.md): the
+    /// recenter on `front`, nothing on `left`, the axes on the `up` that
+    /// completes it and on `reset`; no step writes both.
+    #[test]
+    fn each_calibration_step_writes_at_most_one_frame() {
+        let ctx = RuntimeControlContext::new(crate::test_support::fixture_control());
+        ctx.renderer.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
+        let step = |name: &str, yaw: f32, pitch: f32| {
+            ctx.renderer.live.write().binaural.tracking.ingest(
+                HeadPose::from_euler_deg(yaw, pitch, 0.0),
+                HeadPose::identity(),
+                std::time::Instant::now(),
+            );
+            let msg = message(
+                osc_contract::CONTROL_HEAD_CALIBRATE,
+                vec![OscType::String(name.into())],
+            );
+            let effects = head_calibrate(&msg, &ctx).unwrap();
+            assert_eq!(effects.rejected, None, "{name}");
+            effects.persist.iter().map(|op| op.what).collect::<Vec<_>>()
+        };
+        let center = crate::persist::PersistOp::HEAD_CENTER.what;
+        let axes = crate::persist::PersistOp::HEAD_AXES.what;
+        assert_eq!(step("front", 0.0, 0.0), [center]);
+        assert!(step("left", 90.0, 0.0).is_empty());
+        assert_eq!(step("up", 0.0, 90.0), [axes]);
+        assert_eq!(step("reset", 0.0, 0.0), [axes]);
+    }
+
     /// After a switch to another source, neither a recenter nor a calibration
     /// step takes (or writes to the file) a pose of the source before.
     #[test]

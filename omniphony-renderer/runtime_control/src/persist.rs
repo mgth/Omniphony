@@ -3388,16 +3388,27 @@ mod tests {
                         mode(dir, 0o555);
                     }
                     Disk::MissingUncreatable => mode(dir, 0o555),
-                    Disk::Unreadable => {
-                        mode(path, 0o000);
-                        return std::fs::read(path).is_err();
-                    }
+                    Disk::Unreadable => mode(path, 0o000),
                     _ => return true,
                 }
-                if disk != Disk::FileReadOnly {
-                    return std::fs::File::create(dir.join("probe")).is_err();
+                // Each restriction must hold for this user (root, in a user
+                // namespace too, passes them): probe it without changing
+                // anything, and skip the state when it does not hold.
+                let file_refuses_writes =
+                    || std::fs::OpenOptions::new().write(true).open(path).is_err();
+                let dir_refuses_files = || {
+                    let probe = dir.join("probe");
+                    let made = std::fs::File::create(&probe).is_ok();
+                    let _ = std::fs::remove_file(&probe);
+                    !made
+                };
+                match disk {
+                    Disk::FileReadOnly => file_refuses_writes(),
+                    Disk::DirReadOnly | Disk::MissingUncreatable => dir_refuses_files(),
+                    Disk::ReadOnly => file_refuses_writes() && dir_refuses_files(),
+                    Disk::Unreadable => std::fs::read(path).is_err(),
+                    _ => true,
                 }
-                true
             }
             #[cfg(not(unix))]
             {
@@ -3422,7 +3433,18 @@ mod tests {
             }
         }
 
-        /// The cadence table, generated: every file state and section,
+        /// A control no host seeded with a running profile runs the file's
+        /// active one: the section a write meets is that profile's.
+        fn as_unseeded(section: Section) -> Section {
+            match section {
+                // The file's active `b`, with its `render`.
+                Section::InProfiles | Section::Absent => Section::ActiveWithRender,
+                other => other,
+            }
+        }
+
+        /// The cadence table, generated: every file state and section, for
+        /// a control seeded with the running profile and one not seeded,
         /// against the table's model. (Its rows for a file that does not
         /// load, and for a read-only file that has the running
         /// profile, leave `saved` as it was although nothing was written:
@@ -3456,28 +3478,46 @@ mod tests {
             let mut wrong = Vec::new();
             let mut ran = 0;
             for (disk, section) in cases {
-                let (running, text) = file_for(section, "");
-                if !lay_out(&path, disk, &text) {
-                    continue;
-                }
-                ran += 1;
-                let before = std::fs::read(&path).ok();
-                let control = crate::test_support::fixture_control();
-                control.set_config_path(path.clone());
-                control.set_profiles_info(Config::default().profiles_info_running(running));
-                control.set_meter_rate_hz(7.0);
-                let saved = persist_ops(&control, &[PersistOp::METER_RATE]);
-                let after = std::fs::read(&path).ok();
-                restore_modes(&path);
-                let value = Config::load(&path)
-                    .ok()
-                    .and_then(|c| c.profile_render(running).and_then(|r| r.meter_rate));
-                let got = (saved, value == Some(7.0));
-                if got != model(disk, section) {
-                    wrong.push(format!("{disk:?} {section:?}: got {got:?}"));
-                }
-                if !got.1 && after != before {
-                    wrong.push(format!("{disk:?} {section:?}: the file changed"));
+                for seeded in [true, false] {
+                    let (running, text) = file_for(section, "");
+                    if !lay_out(&path, disk, &text) {
+                        continue;
+                    }
+                    ran += 1;
+                    let before = std::fs::read(&path).ok();
+                    let control = crate::test_support::fixture_control();
+                    control.set_config_path(path.clone());
+                    if seeded {
+                        control.set_profiles_info(Config::default().profiles_info_running(running));
+                    }
+                    control.set_meter_rate_hz(7.0);
+                    let saved = persist_ops(&control, &[PersistOp::METER_RATE]);
+                    let after = std::fs::read(&path).ok();
+                    restore_modes(&path);
+                    let value = Config::load(&path).ok().and_then(|c| {
+                        let name = if seeded {
+                            running.to_string()
+                        } else {
+                            c.active_profile_name().to_string()
+                        };
+                        c.profile_render(&name).and_then(|r| r.meter_rate)
+                    });
+                    let got = (saved, value == Some(7.0));
+                    let expected = if seeded {
+                        model(disk, section)
+                    } else {
+                        model(disk, as_unseeded(section))
+                    };
+                    if got != expected {
+                        wrong.push(format!(
+                            "{disk:?} {section:?} seeded {seeded}: got {got:?}, the table says {expected:?}"
+                        ));
+                    }
+                    if !got.1 && after != before {
+                        wrong.push(format!(
+                            "{disk:?} {section:?} seeded {seeded}: the file changed"
+                        ));
+                    }
                 }
             }
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -3500,7 +3540,8 @@ mod tests {
         /// an `osc_sensor`, a Sony port, against a default and another live
         /// port, odd values included; Nx), held frame (none, another, the
         /// same), turned or neutral, for a recenter and a calibration's
-        /// axes, against the table's model.
+        /// axes, on a control seeded with the running profile and one not
+        /// seeded, against the table's model.
         #[test]
         fn a_capture_write_follows_the_running_profile_and_its_sensor() {
             use renderer::binaural::{HeadPose, HeadTrackingSource as Src};
@@ -3641,15 +3682,23 @@ mod tests {
                     }
                 }
             }
-            let control = crate::test_support::fixture_control();
-            control.set_config_path(path.clone());
+            let seeded_control = crate::test_support::fixture_control();
+            seeded_control.set_config_path(path.clone());
+            // Never seeded: it runs the file's active profile.
+            let unseeded_control = crate::test_support::fixture_control();
+            unseeded_control.set_config_path(path.clone());
             let mut wrong = Vec::new();
             let mut ran = 0;
             for (disk, section, source, port, keys, stored, held, turned) in cases {
-                for axes in [false, true] {
-                    control.set_profiles_info(
-                        Config::default().profiles_info_running(file_for(section, "").0),
-                    );
+                for (axes, seeded) in [(false, true), (true, true), (false, false), (true, false)] {
+                    let control = if seeded {
+                        seeded_control.set_profiles_info(
+                            Config::default().profiles_info_running(file_for(section, "").0),
+                        );
+                        &seeded_control
+                    } else {
+                        &unseeded_control
+                    };
                     let pose = if turned {
                         HeadPose::from_euler_deg(36.0, 0.0, 0.0)
                     } else {
@@ -3699,14 +3748,30 @@ mod tests {
                     } else {
                         PersistOp::HEAD_CENTER
                     };
-                    let saved = persist_ops(&control, &[op]);
+                    let saved = persist_ops(control, &[op]);
                     let after = std::fs::read(&path).ok();
                     restore_modes(&path);
                     let got = (saved, after != before);
-                    let expected = model(disk, section, stored, held, turned);
+                    // Unseeded, the write meets the file's active profile,
+                    // `b` for these two: over `Absent` its `render` holds
+                    // the keys; over `InProfiles` it holds none (the
+                    // default sensors, no frame).
+                    let expected = match section {
+                        Section::Absent if !seeded => {
+                            model(disk, as_unseeded(section), stored, held, turned)
+                        }
+                        Section::InProfiles if !seeded => model(
+                            disk,
+                            as_unseeded(section),
+                            names_by_default(source, port),
+                            Held::Nothing,
+                            turned,
+                        ),
+                        _ => model(disk, section, stored, held, turned),
+                    };
                     if got != expected {
                         wrong.push(format!(
-                            "{disk:?} {section:?} {source:?} port {port} keys {keys:?} held {held:?} turned {turned} axes {axes}: got {got:?}, the table says {expected:?}"
+                            "{disk:?} {section:?} seeded {seeded} {source:?} port {port} keys {keys:?} held {held:?} turned {turned} axes {axes}: got {got:?}, the table says {expected:?}"
                         ));
                     }
                 }

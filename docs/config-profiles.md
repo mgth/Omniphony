@@ -143,9 +143,31 @@ from it plays.
 
 A profile plays as an engine starting on it would otherwise, whichever way
 it comes to run: the file's active profile named without a `render:` is
-the defaults. A switch
-away from that profile, or a rename of it, keeps it as the defaults (an
-empty section), not as a stale mirror.
+the defaults. A `profiles` entry it has (only a hand edit makes one: no
+writer leaves the active profile without a `render` next to its entry) is
+not what it plays. One rule decides what happens to that entry, whichever
+profile runs: an operation that takes the file's active profile out of
+`render`, or writes into it, replaces the entry; every other operation
+leaves it as stored, unknown keys included, and makes no `render`. Checked over such a file, one test
+per operation (`orender_engine/src/osc/profiles.rs`, from
+`a_rename_of_another_profile_keeps_the_active_profiles_entry` on):
+
+| Operation | The entry afterwards | On `main` (f3ca5376) |
+|---|---|---|
+| create; delete or rename of another profile | as stored, no `render` made | the same |
+| a view write into another running profile | as stored | (main wrote into the file's active profile) |
+| switch away from it | the defaults (an empty section), not the stale entry | kept as stored |
+| rename of it | the defaults, under the new name | moved as stored |
+| the Save, alone or before a switch | the running state, written into it | the same |
+| a view write or capture into it | started from the defaults, the entry realigned: a known defect | the same |
+| `--save-config` running it | the state the command line resolved | the same |
+| `--save-config` running another profile | the defaults | (main ran the file's active profile) |
+
+Switch away and rename of it differ from `main` on purpose (asked for on
+#914): a profile taken out of `render` keeps what it played, not a mirror
+it never ran, also while another profile runs. The two rows about another
+running profile have no `main` counterpart: `main` always ran the file's
+active profile.
 
 1. **Unsaved edits** of the outgoing profile are discarded: a profile
    operation never saves behind the user's back

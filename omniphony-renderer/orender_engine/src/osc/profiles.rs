@@ -1766,6 +1766,216 @@ mod tests {
         }
     }
 
+    /// A file whose active profile `a` has no `render` and keeps its keys,
+    /// one this build does not know included, only under `profiles.a`.
+    const A_ONLY_IN_PROFILES: &str = "active_profile: a\nprofiles:\n  a:\n    master_gain: -9.0\n    zz_unknown: 1\n  b:\n    osc: true\n";
+
+    /// [`A_ONLY_IN_PROFILES`] on disk, with `running` running.
+    fn a_only_in_profiles(tag: &str, running: &str) -> (std::path::PathBuf, Arc<RendererControl>) {
+        let (path, control) = two_profiles_with_an_unsaved_edit(tag);
+        std::fs::write(&path, A_ONLY_IN_PROFILES).unwrap();
+        control.set_profiles_info(Config::load(&path).unwrap().profiles_info_running(running));
+        (path, control)
+    }
+
+    /// Profile `name`'s `profiles` entry as the file has it (unknown keys
+    /// included), and whether the file has a `render`.
+    fn stored_entry(path: &std::path::Path, name: &str) -> (Option<serde_yaml_ng::Value>, bool) {
+        let file: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        (
+            file.get("profiles").and_then(|p| p.get(name)).cloned(),
+            file.get("render").is_some(),
+        )
+    }
+
+    fn a_as_stored() -> Option<serde_yaml_ng::Value> {
+        Some(serde_yaml_ng::from_str("master_gain: -9.0\nzz_unknown: 1").unwrap())
+    }
+
+    fn the_defaults() -> Option<serde_yaml_ng::Value> {
+        Some(serde_yaml_ng::to_value(RenderConfig::default()).unwrap())
+    }
+
+    /// Renaming another profile does not take the active one out of
+    /// `render`: its `profiles` entry stays as stored, and no `render` is
+    /// made (as on main before #914).
+    #[test]
+    fn a_rename_of_another_profile_keeps_the_active_profiles_entry() {
+        let (path, control) = a_only_in_profiles("keep-rename-other", "a");
+        run(&control, osc_contract::CONTROL_PROFILE_RENAME, &["b", "c"]);
+        assert_eq!(stored_entry(&path, "a"), (a_as_stored(), false));
+        assert!(stored_entry(&path, "c").0.is_some());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Deleting another profile keeps the active one's entry (as on main).
+    #[test]
+    fn a_delete_of_another_profile_keeps_the_active_profiles_entry() {
+        let (path, control) = a_only_in_profiles("keep-delete", "a");
+        run(&control, osc_contract::CONTROL_PROFILE_DELETE, &["b"]);
+        assert_eq!(stored_entry(&path, "a"), (a_as_stored(), false));
+        assert!(stored_entry(&path, "b").0.is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Creating a profile keeps the active one's entry (as on main).
+    #[test]
+    fn a_create_keeps_the_active_profiles_entry() {
+        let (path, control) = a_only_in_profiles("keep-create", "a");
+        run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["c"]);
+        assert_eq!(stored_entry(&path, "a"), (a_as_stored(), false));
+        assert!(stored_entry(&path, "c").0.is_some());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A view write while another profile runs lands in that profile and
+    /// keeps the active one's entry.
+    #[test]
+    fn a_view_write_into_another_profile_keeps_the_active_profiles_entry() {
+        let (path, _control) = a_only_in_profiles("keep-write-other", "b");
+        runtime_control::persist::persist_render_fields_to_path(&path, Some("b"), |r| {
+            r.meter_rate = Some(7.0)
+        });
+        assert_eq!(stored_entry(&path, "a"), (a_as_stored(), false));
+        let b = Config::load(&path).unwrap().profiles["b"].clone();
+        assert_eq!(b.meter_rate, Some(7.0));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A switch away takes the active profile out of `render`: it is kept
+    /// as what it ran, the defaults, not its stale entry (main kept the
+    /// entry; the defaults were asked for on #914, review 4823740801).
+    #[test]
+    fn a_switch_away_keeps_the_active_profile_as_the_defaults() {
+        let (path, control) = a_only_in_profiles("defaults-switch", "a");
+        run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
+        assert_eq!(control.running_profile().as_deref(), Some("b"));
+        assert_eq!(stored_entry(&path, "a").0, the_defaults());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A rename of the active profile takes it out of `render` too: the
+    /// new name holds the defaults (main moved the entry as stored; the
+    /// defaults were asked for on #914, review 4823740801).
+    #[test]
+    fn a_rename_of_the_active_profile_keeps_it_as_the_defaults() {
+        let (path, control) = a_only_in_profiles("defaults-rename", "a");
+        run(&control, osc_contract::CONTROL_PROFILE_RENAME, &["a", "z"]);
+        assert_eq!(stored_entry(&path, "z").0, the_defaults());
+        assert!(stored_entry(&path, "a").0.is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The rule is about the file's active profile, whichever profile
+    /// runs. Running `b`: a rename of `a`, and a switch from `b` to `c`,
+    /// take `a` out of `render` and keep it as the defaults; a switch to
+    /// `a` keeps its entry as stored.
+    #[test]
+    fn the_rule_holds_for_the_files_active_profile_while_another_runs() {
+        for (way, kept_as) in [
+            ("rename", the_defaults()),
+            ("switch-to-c", the_defaults()),
+            ("switch-to-a", a_as_stored()),
+        ] {
+            let (path, control) = a_only_in_profiles(&format!("other-runs-{way}"), "b");
+            std::fs::write(&path, format!("{A_ONLY_IN_PROFILES}  c:\n    osc: true\n")).unwrap();
+            let name = match way {
+                "rename" => {
+                    run(&control, osc_contract::CONTROL_PROFILE_RENAME, &["a", "z"]);
+                    "z"
+                }
+                "switch-to-c" => {
+                    run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["c"]);
+                    assert_eq!(control.running_profile().as_deref(), Some("c"));
+                    "a"
+                }
+                _ => {
+                    run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["a"]);
+                    assert_eq!(control.running_profile().as_deref(), Some("a"));
+                    "a"
+                }
+            };
+            assert_eq!(stored_entry(&path, name).0, kept_as, "{way}");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// The Save, alone or before a switch, writes the running state into
+    /// the active profile: it edits that profile (as on main).
+    #[test]
+    fn the_save_writes_the_running_state_into_the_active_profile() {
+        for way in ["save", "save-and-switch"] {
+            let (path, control) = a_only_in_profiles(&format!("save-{way}"), "a");
+            if way == "save" {
+                runtime_control::persist::save_live_config(&control, None).unwrap();
+            } else {
+                run(
+                    &control,
+                    osc_contract::CONTROL_PROFILE_SWITCH,
+                    &["b", "save"],
+                );
+            }
+            let a = Config::load(&path).unwrap().profiles["a"].clone();
+            assert_eq!(
+                a.options.surround_placement,
+                Some(renderer::live_params::SurroundPlacement::Back),
+                "{way}"
+            );
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// A view write into the active profile starts from its `render`, the
+    /// defaults, and realigns the entry: what the entry held alone is lost.
+    /// A known defect, the same on main at f3ca5376 (docs/persistence-policy.md);
+    /// pinned so a change to it is deliberate.
+    #[test]
+    fn a_view_write_into_the_active_profile_realigns_its_entry() {
+        let (path, _control) = a_only_in_profiles("realign-write", "a");
+        runtime_control::persist::persist_render_fields_to_path(&path, Some("a"), |r| {
+            r.meter_rate = Some(7.0)
+        });
+        assert_eq!(
+            stored_entry(&path, "a"),
+            (
+                Some(serde_yaml_ng::from_str("meter_rate: 7.0").unwrap()),
+                true
+            )
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The command-line save over this file: running another profile, it
+    /// keeps `a` as what it ran, the defaults (review 4811163487); running
+    /// `a`, it writes its own state there.
+    #[test]
+    fn the_command_line_save_keeps_the_active_profile_as_what_it_ran() {
+        let permanent: Config = serde_yaml_ng::from_str(A_ONLY_IN_PROFILES).unwrap();
+        let mut out = Config {
+            active_profile: Some("b".into()),
+            render: Some(RenderConfig::default()),
+            ..Default::default()
+        };
+        out.keep_inactive_profiles(&permanent);
+        assert_eq!(
+            serde_yaml_ng::to_value(&out.profiles["a"]).ok(),
+            the_defaults()
+        );
+        let mut out = Config {
+            active_profile: Some("a".into()),
+            render: Some(RenderConfig {
+                meter_rate: Some(7.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        out.keep_inactive_profiles(&permanent);
+        out.sync_active_profile();
+        assert_eq!(out.profiles["a"].meter_rate, Some(7.0));
+        assert_eq!(out.profiles["b"].osc, Some(true));
+    }
+
     /// Operations about a running profile the file does not have: a create
     /// after the file went away makes it as the running profile's (not a
     /// `default` one's), and a rename of a profile only a handoff holds
