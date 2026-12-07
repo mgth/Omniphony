@@ -348,8 +348,22 @@ pub(crate) fn send_message_to_client(
     }
 }
 
+/// Most bytes of the received address a control error echoes.
+pub(crate) const ECHOED_ADDRESS_MAX: usize = 64;
+/// Most bytes of a control error's explanation, which can quote what the
+/// client sent.
+pub(crate) const ERROR_MESSAGE_MAX: usize = 256;
+
+/// `text` if it fits in `max` bytes, else its start cut on a character and
+/// marked with `…`, `max` bytes at most in all.
+pub(crate) fn bounded(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    renderer::diag::bounded(text, max)
+}
+
 /// `/omniphony/state/control_error [address, code, message]` to the sender of
-/// a control the engine did not apply.
+/// a control the engine did not apply. The address and the message are what
+/// the client sent or are built from it: both are bounded, so the reply is
+/// small and always fits a datagram.
 pub(crate) fn send_control_error(
     socket: &UdpSocket,
     client: &Peer,
@@ -362,9 +376,9 @@ pub(crate) fn send_control_error(
         client,
         osc_contract::STATE_CONTROL_ERROR,
         vec![
-            OscType::String(address.to_string()),
+            OscType::String(bounded(address, ECHOED_ADDRESS_MAX).into_owned()),
             OscType::String(code.to_string()),
-            OscType::String(message.to_string()),
+            OscType::String(bounded(message, ERROR_MESSAGE_MAX).into_owned()),
         ],
     );
 }
@@ -393,6 +407,139 @@ pub(crate) fn resolve_register_addr(src: &Peer, args: &[OscType]) -> Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a client gets back for a refused control sent to `address`
+    /// with the explanation `message`.
+    fn control_error_for(address: &str, message: &str) -> (usize, Vec<OscType>) {
+        let engine = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let peer = Peer::Udp(client.local_addr().unwrap());
+        send_control_error(&engine, &peer, address, "unknown_address", message);
+        let mut buf = vec![0u8; 1 << 17];
+        let len = client.recv(&mut buf).expect("the refusal is sent");
+        let (_, packet) = rosc::decoder::decode_udp(&buf[..len]).unwrap();
+        let OscPacket::Message(reply) = packet else {
+            panic!("a message: {packet:?}");
+        };
+        assert_eq!(reply.addr, osc_contract::STATE_CONTROL_ERROR);
+        (len, reply.args)
+    }
+
+    /// Every control address the engine knows is echoed whole when refused:
+    /// the exact ones, the registry's rows under a prefix family, the
+    /// hand-wired family members (the contract names them by prefix only),
+    /// and the object mute at the largest index it parses.
+    #[test]
+    fn every_known_control_address_fits_the_echo() {
+        let mut addresses: Vec<String> = osc_contract::ALL_CONTROL
+            .iter()
+            .map(|address| address.to_string())
+            .collect();
+        addresses.extend(renderer::options::LIVE_OPTIONS.iter().filter_map(|spec| {
+            match spec.legacy_control_addr {
+                renderer::options::LegacyAddr::Prefixed { prefix, tail } => {
+                    Some(format!("{prefix}{tail}"))
+                }
+                _ => None,
+            }
+        }));
+        let families: [(&str, &[&str]); 4] = [
+            (
+                osc_contract::CONTROL_HYBRID_PREFIX,
+                &[
+                    "external_backend",
+                    "internal_backend",
+                    "metric",
+                    "curve",
+                    "curve_smoothing",
+                ],
+            ),
+            (
+                osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
+                &["enabled", "threshold", "curve", "metric", "mirror_axes"],
+            ),
+            (
+                osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
+                &["x_size", "y_size", "z_size", "z_neg_size"],
+            ),
+            (
+                osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
+                &[
+                    "azimuth_resolution",
+                    "elevation_resolution",
+                    "distance_res",
+                    "distance_max",
+                ],
+            ),
+        ];
+        for (prefix, tails) in families {
+            addresses.extend(tails.iter().map(|tail| format!("{prefix}{tail}")));
+        }
+        // The index is parsed as a `usize`.
+        addresses.push(format!(
+            "{}{}/mute",
+            osc_contract::CONTROL_OBJECT_PREFIX,
+            usize::MAX
+        ));
+        for address in &addresses {
+            // (The test sentinel `CONTROL_UNKNOWN` is catalogued, not known.)
+            assert!(
+                osc_contract::is_known_control(address) || address == osc_contract::CONTROL_UNKNOWN,
+                "{address}"
+            );
+            assert!(address.len() <= ECHOED_ADDRESS_MAX, "{address}");
+        }
+        // Every family the contract matches by prefix is exercised by a member.
+        for prefix in osc_contract::CONTROL_FAMILIES {
+            assert!(
+                addresses
+                    .iter()
+                    .any(|a| a.len() > prefix.len() && a.starts_with(prefix)),
+                "no member of {prefix}"
+            );
+        }
+        let polar_elevation = format!(
+            "{}elevation_resolution",
+            osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX
+        );
+        assert!(addresses.contains(&polar_elevation), "{polar_elevation}");
+    }
+
+    /// A short address and message are echoed as sent; a long one, up to
+    /// the largest a datagram holds, comes back cut and marked, and the
+    /// refusal is still sent and small.
+    #[test]
+    fn a_control_error_echoes_a_bounded_address_and_message() {
+        let short = osc_contract::CONTROL_ROOM_RATIO_REAR;
+        let (_, args) = control_error_for(short, "unknown control address");
+        assert_eq!(args[0], OscType::String(short.into()));
+        assert_eq!(args[2], OscType::String("unknown control address".into()));
+
+        for size in [400, 65_000] {
+            // Multi-byte characters, so a cut must find a boundary.
+            let long = format!(
+                "{}{}",
+                osc_contract::CONTROL_OBJECT_PREFIX,
+                "é".repeat(size / 2)
+            );
+            let (len, args) = control_error_for(&long, &long);
+            assert!(len < 1024, "{size}: a {len}-byte reply");
+            let OscType::String(echoed) = &args[0] else {
+                panic!("{args:?}");
+            };
+            assert!(echoed.len() <= ECHOED_ADDRESS_MAX, "{}", echoed.len());
+            assert!(echoed.ends_with('…'));
+            assert!(long.starts_with(echoed.trim_end_matches('…')));
+            let OscType::String(message) = &args[2] else {
+                panic!("{args:?}");
+            };
+            assert!(message.len() <= ERROR_MESSAGE_MAX, "{}", message.len());
+            assert!(message.ends_with('…'));
+        }
+    }
 
     fn send_buffer(socket: &UdpSocket) -> usize {
         socket2::SockRef::from(socket).send_buffer_size().unwrap()

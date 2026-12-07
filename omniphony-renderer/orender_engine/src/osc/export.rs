@@ -244,7 +244,10 @@ pub(crate) fn save_live_config(
             }
         }
         Err(e) => {
-            let message = format!("config save failed: {e}");
+            // The cause can quote paths built from a client-chosen profile
+            // name (a correction filter's directory): bounded as a whole,
+            // as a profile operation's refusal is.
+            let message = renderer::diag::line(format!("config save failed: {e}"));
             log::error!("OSC: {message}");
             broadcast_string(
                 socket,
@@ -327,11 +330,17 @@ pub(crate) fn export_current_layout(control: &Arc<RendererControl>, requested_na
     };
     let out_path = out_dir.join(file_name);
     match layout.save_to_file(&out_path) {
-        Ok(()) => log::info!("OSC: layout exported to {}", out_path.display()),
+        // The file name is the one a client asked for.
+        Ok(()) => log::info!(
+            "OSC: layout exported to {}",
+            renderer::diag::path(&out_path)
+        ),
         Err(e) => log::error!(
-            "OSC: failed to export layout to {}: {}",
-            out_path.display(),
-            e
+            "{}",
+            renderer::diag::line(format!(
+                "OSC: failed to export layout to {}: {e}",
+                renderer::diag::path(&out_path)
+            ))
         ),
     }
 }

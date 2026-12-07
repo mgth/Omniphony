@@ -9,6 +9,7 @@ pub mod config;
 pub mod config_fields;
 pub mod crossover;
 pub mod delay_line;
+pub mod diag;
 pub mod dsp;
 pub mod evaluation_grid;
 pub mod live_cell;
