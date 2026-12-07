@@ -2105,7 +2105,7 @@ pub struct RendererControl {
     /// The layout this host was given explicitly (a layout file), if any.
     /// Host policy too: it wins at a reload as at a start, and a profile
     /// switched to without a layout of its own plays on it.
-    host_layout: Mutex<Option<crate::speaker_layout::SpeakerLayout>>,
+    host_layout: Mutex<Option<(std::path::PathBuf, crate::speaker_layout::SpeakerLayout)>>,
 
     /// Available render backends, queried by `prepare_topology_rebuild_for_layout`
     /// to build the active backend by id. Defaults to the built-ins; a host
@@ -2661,16 +2661,32 @@ impl RendererControl {
     }
 
     /// Record the layout this host was given explicitly (the mpv layout
-    /// option, the CLI's `--speaker-layout`), once, at boot.
-    pub fn set_host_layout(&self, layout: crate::speaker_layout::SpeakerLayout) {
-        *self.host_layout.lock() = Some(layout);
+    /// option, the CLI's `--speaker-layout`), once, at boot: the file, and
+    /// the layout read from it then.
+    pub fn set_host_layout(
+        &self,
+        path: std::path::PathBuf,
+        layout: crate::speaker_layout::SpeakerLayout,
+    ) {
+        *self.host_layout.lock() = Some((path, layout));
     }
 
     /// The layout this host was given explicitly at its start, if any: it
     /// wins at a reload, and stands in for a profile switched to without a
-    /// layout of its own (see `orender_engine::layout_choice`).
+    /// layout of its own (see `orender_engine::layout_choice`). Read from
+    /// its file again, as a start would read it now; the layout last read
+    /// when the file no longer loads.
     pub fn host_layout(&self) -> Option<crate::speaker_layout::SpeakerLayout> {
-        self.host_layout.lock().clone()
+        let mut host = self.host_layout.lock();
+        let (path, layout) = host.as_mut()?;
+        match crate::speaker_layout::SpeakerLayout::from_file(&*path) {
+            Ok(read) => *layout = read,
+            Err(e) => log::warn!(
+                "host speaker layout '{}' did not load ({e:#}); the one read before plays",
+                path.display()
+            ),
+        }
+        Some(layout.clone())
     }
 
     /// Record this host's fallback cadences, once, at boot.

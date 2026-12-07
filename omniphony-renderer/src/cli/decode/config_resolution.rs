@@ -272,25 +272,65 @@ pub(super) fn effective_to_config(
     // layout path is supplied on the CLI; otherwise keep the config's existing
     // embedded `current_layout` (Studio-saved) intact. Before the options
     // below: the room is stored in metres against this layout's radius.
+    // The path is the `--speaker-layout` flag, or the link of the profile
+    // (merged into the same argument): a link that no longer loads leaves
+    // the section as it is when it embeds a layout, which is what plays
+    // (`orender_engine::layout_choice`), as a flag that does not load is an
+    // error.
     if let Some(ref layout_path) = args.speaker_layout {
-        render.current_layout = Some(SpeakerLayout::from_file(layout_path)?);
-        render.speaker_layout = None;
+        match SpeakerLayout::from_file(layout_path) {
+            Ok(layout) => {
+                render.current_layout = Some(layout);
+                render.speaker_layout = None;
+            }
+            Err(e) if !sources.is_explicit("speaker_layout") && render.current_layout.is_some() => {
+                log::warn!(
+                    "speaker layout '{}' did not load ({e:#}); the embedded layout is kept",
+                    layout_path.display()
+                );
+            }
+            Err(e) => return Err(e),
+        }
     }
     render.vbap_table = args.vbap_table.clone();
     renderer::config_fields::vbap_spread::store(&mut render, args.vbap_spread);
-    // The room was loaded as ratios (metres are derived into them at load);
-    // drop the metre fields so the ratios stay authoritative, unless a room
-    // flag below stores the room again (in metres, as a live save does).
-    render.room_width_m = None;
-    render.room_front_m = None;
-    render.room_rear_m = None;
-    render.room_height_m = None;
-    render.room_lower_m = None;
+    // The layout written plays at the radius the file's room in metres
+    // stands for (a layout file given as a flag, or the link embedded,
+    // included), whether or not a room flag replaces the metres below.
+    if let Some(mut layout) = render.current_layout.take() {
+        render.fit_layout_to_room(&mut layout);
+        render.current_layout = Some(layout);
+    }
+    // The room was loaded as ratios (metres are derived into them at load).
+    // A room flag is pinned as ratio keys, which the metres the file held
+    // would override at the next load: they are dropped for it. Without one
+    // the file's room in metres stays, the only place it is kept for a
+    // layout the section does not embed.
+    let room_in_metres = (
+        render.room_width_m.take(),
+        render.room_front_m.take(),
+        render.room_rear_m.take(),
+        render.room_height_m.take(),
+        render.room_lower_m.take(),
+    );
+    let given = sources.option_values();
+    let room_flag = given
+        .iter()
+        .any(|(key, _)| matches!(*key, "room_ratio" | "room_ratio_rear" | "room_ratio_lower"));
     // The registered options given as flags, through their rows.
-    crate::cli::options::store_given_values(&mut render, &sources.option_values())?;
+    crate::cli::options::store_given_values(&mut render, &given)?;
     // The other renderer flags over the file's values — the same effective
     // config the run builds its renderer from.
     apply_explicit_renderer_args(&mut render, args, sources);
+    if !room_flag {
+        (
+            render.room_width_m,
+            render.room_front_m,
+            render.room_rear_m,
+            render.room_height_m,
+            render.room_lower_m,
+        ) = room_in_metres;
+    }
     if render.room_ratio.as_deref() == Some(DEFAULT_ROOM_RATIO) {
         render.room_ratio = None;
     }

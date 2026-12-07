@@ -1500,7 +1500,7 @@ mod tests {
                     _ => c.current_layout = None,
                 }
                 if layout == "host" {
-                    control.set_host_layout(one_metre.clone());
+                    control.set_host_layout(linked.clone(), one_metre.clone());
                 }
                 if way == "reload" {
                     config.switch_profile("c").unwrap();
@@ -1566,8 +1566,11 @@ mod tests {
                         }
                         _ => {}
                     }
+                    let host_file = path.with_file_name("host.yaml");
                     if host {
-                        control.set_host_layout(SpeakerLayout::preset("7.1").unwrap());
+                        let seven_one = SpeakerLayout::preset("7.1").unwrap();
+                        seven_one.save_to_file(&host_file).unwrap();
+                        control.set_host_layout(host_file.clone(), seven_one);
                     }
                     if way != "switch" {
                         config.switch_profile("c").unwrap();
@@ -1610,6 +1613,17 @@ mod tests {
                             names("7.1"),
                             "{tag}: reload after the switch"
                         );
+                        // The host's file as it is now, as a start reads it.
+                        SpeakerLayout::preset("9.1.6")
+                            .unwrap()
+                            .save_to_file(&host_file)
+                            .unwrap();
+                        reload_config_in_place(&control, None, &socket, &clients, &cache);
+                        assert_eq!(
+                            control.editable_layout().speaker_names().len(),
+                            names("9.1.6"),
+                            "{tag}: reload after the host's file changed"
+                        );
                     }
                     let _ = std::fs::remove_dir_all(path.parent().unwrap());
                 }
@@ -1626,7 +1640,10 @@ mod tests {
         config.render = None;
         config.profiles.remove("b");
         std::fs::write(&path, serde_yaml_ng::to_string(&config).unwrap()).unwrap();
-        control.set_host_layout(SpeakerLayout::preset("5.1").unwrap());
+        let host_file = path.with_file_name("host.yaml");
+        let five_one = SpeakerLayout::preset("5.1").unwrap();
+        five_one.save_to_file(&host_file).unwrap();
+        control.set_host_layout(host_file, five_one);
         run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
         assert_eq!(control.running_profile().as_deref(), Some("b"));
         assert_eq!(

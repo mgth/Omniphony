@@ -141,8 +141,12 @@ pub struct OrenderConfig {
     /// all render params). NULL → the shared default config used by the orender
     /// CLI + studio (`~/.config/omniphony/config.yaml`).
     pub config_yaml_path: *const c_char,
-    /// Optional speaker-layout YAML path overriding the config. NULL → use the
-    /// config's embedded layout, else the 7.1.4 preset.
+    /// Optional speaker-layout YAML path: the host's explicit layout, which
+    /// wins over the config's at start and at a reload, and stands in for a
+    /// profile switched to without a layout of its own. NULL → the active
+    /// profile's own layout (the file its `speaker_layout` links, else the
+    /// one it embeds; the embedded one when the link no longer loads), else
+    /// the 7.1.4 preset. See docs/config-profiles.md, "Speaker layout".
     pub speaker_layout_path: *const c_char,
     /// Optional decoder bridge plugins (the `*_bridge.so` files of the input
     /// formats' bridges) overriding the config: one path, or a path list in

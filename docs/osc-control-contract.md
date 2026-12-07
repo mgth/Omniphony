@@ -85,7 +85,10 @@ what it does to the Save button:
   entry, and leaves nothing unsaved. A failed write of a cadence is only logged. Any of
   these writes, a cadence included, also marks the config dirty when the
   file has no section for the profile the engine runs: it is not written,
-  and the Save, which makes that section, carries it
+  and the Save, which makes that section, carries it. When the file does not
+  exist (any more), the write makes it, as the running profile's with that
+  value alone, and marks the config dirty all the same: the rest of the
+  running state reaches the file with the Save
   (`docs/persistence-policy.md`, "Which profile a write lands in").
 - **Transient** — mutes, a manual head pose, test signals, subscriptions,
   actions: published when they carry state, never written, never dirtying.
@@ -381,8 +384,9 @@ that, a recenter or calibration step that would calibrate a 17th is refused
 with an error, and a rebuild that reads a 17th sensor's frame from the file
 applies none to it and logs a warning (no frame learnt is dropped). Neutral
 frames (the sensors the running config names but never calibrated, one
-captured back to neutral) are kept apart, up to 16 of them, and take no room
-from calibrated ones. A profile switch starts
+captured neutral, e.g. a sensor already aligned with the head) are kept
+apart, up to 16 captured plus one seeded per source, and take no room from
+calibrated ones. A profile switch starts
 a fresh table from the incoming profile's file entries: its calibrated
 sensors are applied, and the frames the outgoing profile's table held are
 not carried over. An engine start builds a fresh table from the config it runs

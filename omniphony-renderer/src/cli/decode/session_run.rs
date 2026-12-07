@@ -547,6 +547,138 @@ mod tests {
         }
     }
 
+    /// A CLI save that sets no room keeps the room in metres, whichever
+    /// layout the section plays on (a link, none, a layout flag): the next
+    /// start plays at the radius that room stands for. And a link that no
+    /// longer loads, next to an embedded layout, does not refuse the save:
+    /// the section keeps both, as it plays.
+    #[test]
+    fn a_save_keeps_the_room_and_the_layout_the_section_plays() {
+        let dir = std::env::temp_dir().join(format!("orender-cli-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("config.yaml");
+        let linked = dir.join("five-one.yaml");
+        let mut one_metre = renderer::speaker_layout::SpeakerLayout::preset("5.1").unwrap();
+        one_metre.radius_m = 1.0;
+        one_metre.save_to_file(&linked).unwrap();
+        let path_arg = path.display().to_string();
+        let linked_arg = linked.display().to_string();
+        let start_radius = || {
+            let saved = renderer::config::Config::load(&path).unwrap();
+            orender_engine::layout_choice::resolve_layout(
+                saved.render.as_ref(),
+                None,
+                orender_engine::layout_choice::LayoutChoice::Start,
+                false,
+            )
+            .unwrap()
+            .radius_m
+        };
+        for (layout, flag) in [("linked", false), ("none", false), ("none", true)] {
+            let link = if layout == "linked" {
+                format!("  speaker_layout: {}\n", linked.display())
+            } else {
+                String::new()
+            };
+            std::fs::write(&path, format!("render:\n  room_width_m: 8.0\n{link}")).unwrap();
+            assert_eq!(start_radius(), 4.0, "{layout} {flag}: before");
+            let mut argv = vec!["orender", "--config", &path_arg, "--save-config", "render"];
+            if flag {
+                argv.extend(["--speaker-layout", &linked_arg]);
+            }
+            argv.extend(["--osc-port", "9123", "in.thd"]);
+            let parsed = ParsedCli::parse_from(argv).expect("parse render args");
+            let Commands::Render(args) = &parsed.cli.command else {
+                unreachable!("render subcommand")
+            };
+            let sources = parsed.render_sources();
+            let run = resolve_effective_decode_args(args, &parsed.cli, &sources).expect("resolved");
+            assert!(maybe_save_effective_config(&parsed.cli, &run, &sources).expect("saved"));
+            assert_eq!(start_radius(), 4.0, "{layout} {flag}: after the save");
+        }
+        // A room flag replaces the metres; the layout the save embeds keeps
+        // the radius the file's room stood for.
+        std::fs::write(
+            &path,
+            format!(
+                "render:\n  room_width_m: 8.0\n  speaker_layout: {}\n",
+                linked.display()
+            ),
+        )
+        .unwrap();
+        let argv = [
+            "orender",
+            "--config",
+            &path_arg,
+            "--save-config",
+            "render",
+            "--room-ratio-rear",
+            "0.5",
+            "in.thd",
+        ];
+        let parsed = ParsedCli::parse_from(argv).expect("parse render args");
+        let Commands::Render(args) = &parsed.cli.command else {
+            unreachable!("render subcommand")
+        };
+        let sources = parsed.render_sources();
+        let run = resolve_effective_decode_args(args, &parsed.cli, &sources).expect("resolved");
+        assert!(maybe_save_effective_config(&parsed.cli, &run, &sources).expect("saved"));
+        let saved = renderer::config::Config::load(&path)
+            .unwrap()
+            .render
+            .unwrap();
+        assert_eq!(saved.room_width_m, None);
+        assert_eq!(saved.room_ratio_rear, Some(0.5));
+        assert_eq!(start_radius(), 4.0, "room flag");
+
+        // A stale link next to an embedded layout.
+        let gone = dir.join("gone.yaml");
+        let embedded = serde_yaml_ng::to_string(
+            &renderer::speaker_layout::SpeakerLayout::preset("9.1.6").unwrap(),
+        )
+        .unwrap();
+        let file = renderer::config::Config {
+            render: Some(renderer::config::RenderConfig {
+                speaker_layout: Some(gone.clone()),
+                current_layout: Some(serde_yaml_ng::from_str(&embedded).unwrap()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        file.save(&path).unwrap();
+        let argv = [
+            "orender",
+            "--config",
+            &path_arg,
+            "--save-config",
+            "render",
+            "--osc-port",
+            "9124",
+            "in.thd",
+        ];
+        let parsed = ParsedCli::parse_from(argv).expect("parse render args");
+        let Commands::Render(args) = &parsed.cli.command else {
+            unreachable!("render subcommand")
+        };
+        let sources = parsed.render_sources();
+        let run = resolve_effective_decode_args(args, &parsed.cli, &sources).expect("resolved");
+        assert!(maybe_save_effective_config(&parsed.cli, &run, &sources).expect("saved"));
+        let saved = renderer::config::Config::load(&path)
+            .unwrap()
+            .render
+            .unwrap();
+        assert_eq!(saved.speaker_layout.as_deref(), Some(gone.as_path()));
+        assert_eq!(
+            saved.current_layout.unwrap().speaker_names().len(),
+            renderer::speaker_layout::SpeakerLayout::preset("9.1.6")
+                .unwrap()
+                .speaker_names()
+                .len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_host_is_given_what_the_render_run_resolved() {
         use crate::cli::sync_host::Source;
