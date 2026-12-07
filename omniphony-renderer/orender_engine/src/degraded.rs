@@ -335,6 +335,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A cold start on a saved mono or stereo layout plays it, not the
+    /// next layout: one or two speakers are a layout (the degenerate
+    /// panner); only one without a speaker is skipped.
+    #[test]
+    fn a_cold_start_plays_a_saved_mono_or_stereo_layout() {
+        for speakers in [1, 2, 0] {
+            let (path, mut render_cfg) = temp_config(&format!("small-start-{speakers}"));
+            let mut small = SpeakerLayout::preset("7.1.4").unwrap();
+            small.speakers.truncate(speakers);
+            render_cfg.current_layout = Some(small);
+            let setup = NoBridgeSetup::embedded(
+                Some(path.clone()),
+                Some(render_cfg),
+                None,
+                Vec::new(),
+                48_000,
+                String::new(),
+                None,
+            );
+            let runtime = NoBridgeRuntime::build(setup).expect("no-bridge runtime");
+            let expected = if speakers == 0 {
+                SpeakerLayout::preset("7.1.4").unwrap().speakers.len()
+            } else {
+                speakers
+            };
+            assert_eq!(
+                runtime.control().editable_layout().speakers.len(),
+                expected,
+                "{speakers}"
+            );
+            assert_eq!(
+                runtime.control().active_layout().speakers.len(),
+                expected,
+                "{speakers}: active"
+            );
+        }
+    }
+
     /// A config with a bridge that is not there, a small evaluation grid (the
     /// renderer builds in a debug test run in no time) and one seeded field.
     const CONFIG: &str = "render:

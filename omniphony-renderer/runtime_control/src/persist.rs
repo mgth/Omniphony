@@ -392,8 +392,16 @@ fn store_live(
         }
     }
     layout_snapshot.radius_m = round6(layout_snapshot.radius_m);
-    render.current_layout = Some(layout_snapshot);
-    render.speaker_layout = None;
+    // A layout without a speaker cannot play (no start, switch or reload
+    // takes it), so no write keeps one: the section's layout stays. Every
+    // live writer comes through here (the Save, a save-and-switch, a
+    // Create, the handoff); the OSC layout edits refuse to empty it first.
+    if layout_snapshot.speakers.is_empty() {
+        log::warn!("the live layout has no speaker; the configured layout is kept");
+    } else {
+        render.current_layout = Some(layout_snapshot);
+        render.speaker_layout = None;
+    }
 
     // Every plugin's param values — backends, object generators, the phantom
     // stage — persisted verbatim (an empty map is skipped); the legacy keys
@@ -850,6 +858,64 @@ mod tests {
         for key in absent {
             assert!(!text.contains(key), "sidecar still has {key:?}: {text}");
         }
+    }
+
+    /// No live writer stores a layout without a speaker: the Save, the
+    /// handoff and a Create keep the section's layout. (The OSC layout
+    /// edits refuse to empty it; this is the write side of the same rule.)
+    #[test]
+    fn no_write_stores_a_layout_without_a_speaker() {
+        let path = temp_config_path("no-empty-layout");
+        let stereo = {
+            let mut l = renderer::speaker_layout::SpeakerLayout::preset("stereo").unwrap();
+            l.speakers.truncate(2);
+            l
+        };
+        let file = renderer::config::Config {
+            render: Some(RenderConfig {
+                current_layout: Some(stereo.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        file.save(&path).unwrap();
+        let control = crate::test_support::fixture_control();
+        *control.config_path.lock() = Some(path.clone());
+        control.with_editable_layout(|layout| layout.speakers.clear());
+        let stored = |config: &renderer::config::Config| {
+            config
+                .render
+                .as_ref()
+                .and_then(|r| r.current_layout.clone())
+        };
+        // The Save.
+        save_live_config(&control, None).expect("save");
+        assert_eq!(
+            stored(&renderer::config::Config::load(&path).unwrap()),
+            Some(stereo.clone()),
+            "save"
+        );
+        // The handoff.
+        let out = path.with_file_name("handoff.yaml");
+        save_live_config_to_path(&control, None, &path, &out).expect("handoff");
+        assert_eq!(
+            stored(&renderer::config::Config::load(&out).unwrap()),
+            Some(stereo.clone()),
+            "handoff"
+        );
+        // A Create, a copy into a new section.
+        let mut created = renderer::config::Config::default();
+        store_live_copy_into_config(&control, &mut created);
+        assert_eq!(stored(&created), None, "create");
+        // A stereo live layout is stored as it is.
+        control.with_editable_layout(|layout| *layout = stereo.clone());
+        save_live_config(&control, None).expect("save");
+        assert_eq!(
+            stored(&renderer::config::Config::load(&path).unwrap()).map(|l| l.speakers.len()),
+            Some(2),
+            "stereo"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// The realtime speaker gain lights the Save button, so the Save writes
@@ -3187,6 +3253,78 @@ mod tests {
                     let _ = std::fs::remove_dir_all(path.parent().unwrap());
                 }
             }
+        }
+
+        /// A cadence change goes into the file at once when the file has
+        /// the running profile, as its active one (with or without a
+        /// `render`, which it then gets) or in `profiles`, and is saved; it
+        /// makes a missing file, the running profile's with that value
+        /// alone, and leaves the rest unsaved; a file without the running
+        /// profile is left as it is, the value unsaved. (docs/persistence-
+        /// policy.md, "View state", writes this table out.)
+        #[test]
+        fn a_cadence_write_follows_whether_the_file_has_the_running_profile() {
+            let path = temp_config_path("cadence-table");
+            let default = renderer::config::DEFAULT_PROFILE;
+            // (file, running, saved, the value in the file afterwards)
+            let rows: [(Option<&str>, &str, bool, bool); 6] = [
+                (None, "a", false, true),
+                (Some("active_profile: a\n"), "a", true, true),
+                (Some("{}\n"), default, true, true),
+                (
+                    Some("active_profile: b\nrender:\n  osc: true\n"),
+                    "a",
+                    false,
+                    false,
+                ),
+                (
+                    Some("active_profile: b\nprofiles:\n  b: {}\n"),
+                    "a",
+                    false,
+                    false,
+                ),
+                (
+                    Some("active_profile: b\nrender:\n  osc: true\nprofiles:\n  a: {}\n"),
+                    "a",
+                    true,
+                    true,
+                ),
+            ];
+            for (file, running, saved, written) in rows {
+                let what = format!("{file:?} running {running}");
+                let _ = std::fs::remove_file(&path);
+                renderer::config::discard_live_sidecar(&path);
+                if let Some(text) = file {
+                    std::fs::write(&path, text).unwrap();
+                }
+                let before = std::fs::read_to_string(&path).ok();
+                let control = crate::test_support::fixture_control();
+                control.set_config_path(path.clone());
+                control.set_profiles_info(Config::default().profiles_info_running(running));
+                control.set_meter_rate_hz(7.0);
+                assert_eq!(
+                    persist_ops(&control, &[PersistOp::METER_RATE]),
+                    saved,
+                    "{what}"
+                );
+                let after = Config::load(&path).ok();
+                let value = after
+                    .as_ref()
+                    .and_then(|c| c.profile_render(running))
+                    .and_then(|r| r.meter_rate);
+                assert_eq!(value == Some(7.0), written, "{what}");
+                if !written {
+                    assert_eq!(
+                        std::fs::read_to_string(&path).ok(),
+                        before,
+                        "{what}: untouched"
+                    );
+                }
+                if file.is_none() {
+                    assert_eq!(after.unwrap().active_profile_name(), running, "{what}");
+                }
+            }
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
 
         /// A file that does not exist has no active profile to leave

@@ -660,8 +660,9 @@ mod tests {
             }
             assert_eq!(start_radius(), 4.0, "{what}");
         }
-        // Edited to a width other than 1, which metres cannot hold: the room
-        // stays in ratios, as the run played it.
+        // Edited to a width other than 1: a wider room, in metres at the
+        // file's scale, as a live Save stores it (every layout source and
+        // flag: `a_cli_save_keeps_the_physical_room_on_every_path`).
         std::fs::write(&path, "render:\n  room_width_m: 8.0\n").unwrap();
         let argv = [
             "orender",
@@ -684,13 +685,11 @@ mod tests {
             .unwrap()
             .render
             .unwrap();
-        assert_eq!(saved.room_width_m, None);
         assert_eq!(
-            renderer::config_fields::room::resolve(&saved)
-                .unwrap()
-                .ratio,
-            [2.0, 3.0, 1.0]
+            (saved.room_width_m, saved.room_front_m),
+            (Some(16.0), Some(12.0))
         );
+        assert_eq!(start_radius(), 8.0);
 
         // A stale link next to an embedded layout.
         let gone = dir.join("gone.yaml");
@@ -757,6 +756,253 @@ mod tests {
         let run = resolve_effective_decode_args(args, &parsed.cli, &sources).expect("resolved");
         assert!(maybe_save_effective_config(&parsed.cli, &run, &sources).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A room stored in metres keeps its physical size through any CLI save
+    /// and the next start, as the same edit through a live Save does: every
+    /// room flag (none, the three ratios, rear, lower) on every layout the
+    /// section plays (embedded, the 7.1.4 default, a link that loads, a link
+    /// stale at the save and restored before the start, the host's
+    /// `--speaker-layout`). The physical room is the resolved ratios times
+    /// the radius of the layout the start plays; the live Save's is the
+    /// edited ratios times the radius the run played (the file's scale),
+    /// stored by `config_fields::room`.
+    #[test]
+    fn a_cli_save_keeps_the_physical_room_on_every_path() {
+        use orender_engine::layout_choice::{LayoutChoice, resolve_layout};
+        use renderer::config::RenderConfig;
+        use renderer::speaker_layout::SpeakerLayout;
+        let dir =
+            std::env::temp_dir().join(format!("orender-cli-room-matrix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("config.yaml");
+        let link = dir.join("five-one.yaml");
+        let host = dir.join("seven-one.yaml");
+        let path_arg = path.display().to_string();
+        let host_arg = host.display().to_string();
+        let mut one_metre = SpeakerLayout::preset("5.1").unwrap();
+        one_metre.radius_m = 1.0;
+        let mut host_layout = SpeakerLayout::preset("7.1").unwrap();
+        host_layout.radius_m = 1.0;
+        host_layout.save_to_file(&host).unwrap();
+        // [width, front, height, rear, lower] in metres: the file's room.
+        let file_room = [8.0f32, 10.0, 5.0, 3.0, 1.0];
+        let scale = file_room[0] / 2.0;
+        // The physical room a section plays at a start, with `host`.
+        let physical = |render: &RenderConfig, host: Option<&SpeakerLayout>| {
+            let radius = resolve_layout(Some(render), host, LayoutChoice::Start, false)
+                .expect("a start plays")
+                .radius_m;
+            let room = renderer::config_fields::room::resolve(render).unwrap();
+            [
+                room.ratio[0] * 2.0 * radius,
+                room.ratio[1] * radius,
+                room.ratio[2] * radius,
+                room.rear * radius,
+                room.lower * radius,
+            ]
+        };
+        let flags: [(&str, &[&str]); 6] = [
+            ("none", &[]),
+            ("ratio 1,3,1", &["--room-ratio", "1,3,1"]),
+            ("ratio 2,3,1", &["--room-ratio", "2,3,1"]),
+            ("ratio 1.5,2,0.75", &["--room-ratio", "1.5,2,0.75"]),
+            ("rear", &["--room-ratio-rear", "0.5"]),
+            ("lower", &["--room-ratio-lower", "0.5"]),
+        ];
+        let sources = ["embedded", "default", "link", "restored link", "host"];
+        let mut failed = Vec::new();
+        for (flag, flag_args) in flags {
+            for source in sources {
+                let cell = format!("{flag} × {source}");
+                let _ = std::fs::remove_file(&link);
+                if source == "link" {
+                    one_metre.save_to_file(&link).unwrap();
+                }
+                let render = RenderConfig {
+                    room_width_m: Some(file_room[0]),
+                    room_front_m: Some(file_room[1]),
+                    room_height_m: Some(file_room[2]),
+                    room_rear_m: Some(file_room[3]),
+                    room_lower_m: Some(file_room[4]),
+                    current_layout: matches!(source, "embedded" | "restored link")
+                        .then(|| one_metre.clone()),
+                    speaker_layout: matches!(source, "link" | "restored link")
+                        .then(|| link.clone()),
+                    ..Default::default()
+                };
+                renderer::config::Config {
+                    render: Some(render),
+                    ..Default::default()
+                }
+                .save(&path)
+                .unwrap();
+                // The live Save's room: the run's ratios, edited, stored
+                // against the radius the run played.
+                let loaded = renderer::config::Config::load(&path)
+                    .unwrap()
+                    .render
+                    .unwrap();
+                let mut live = loaded.clone();
+                live.current_layout = Some(SpeakerLayout {
+                    radius_m: scale,
+                    ..one_metre.clone()
+                });
+                let room = renderer::config_fields::room::resolve(&loaded).unwrap();
+                let (mut ratio, mut rear, mut lower) = (room.ratio, room.rear, room.lower);
+                match flag_args {
+                    ["--room-ratio", value] => {
+                        let v: Vec<f32> = value.split(',').map(|x| x.parse().unwrap()).collect();
+                        ratio = [v[0], v[1], v[2]];
+                    }
+                    ["--room-ratio-rear", value] => rear = value.parse().unwrap(),
+                    ["--room-ratio-lower", value] => lower = value.parse().unwrap(),
+                    _ => {}
+                }
+                renderer::config_fields::room::store_ratio(&mut live, ratio);
+                renderer::config_fields::room::store_rear(&mut live, rear);
+                renderer::config_fields::room::store_lower(&mut live, lower);
+                let expected = live
+                    .room_ratios_from_meters()
+                    .map(|derived| {
+                        let r = derived.radius;
+                        let parts: Vec<f32> = derived
+                            .ratio
+                            .split(',')
+                            .map(|x| x.parse().unwrap())
+                            .collect();
+                        [
+                            parts[0] * 2.0 * r,
+                            parts[1] * r,
+                            parts[2] * r,
+                            derived.rear * r,
+                            derived.lower * r,
+                        ]
+                    })
+                    .unwrap();
+
+                let mut argv = vec!["orender", "--config", &path_arg, "--save-config", "render"];
+                if source == "host" {
+                    argv.extend(["--speaker-layout", host_arg.as_str()]);
+                }
+                argv.extend(flag_args.iter().copied());
+                argv.push("in.thd");
+                let parsed = ParsedCli::parse_from(argv.clone()).expect("parse render args");
+                let Commands::Render(args) = &parsed.cli.command else {
+                    unreachable!("render subcommand")
+                };
+                let run_sources = parsed.render_sources();
+                let run = resolve_effective_decode_args(args, &parsed.cli, &run_sources)
+                    .expect("resolved");
+                if let Err(e) = maybe_save_effective_config(&parsed.cli, &run, &run_sources) {
+                    failed.push(format!("{cell}: save failed: {e:#}"));
+                    continue;
+                }
+                if source == "restored link" {
+                    one_metre.save_to_file(&link).unwrap();
+                }
+                let saved = renderer::config::Config::load(&path)
+                    .unwrap()
+                    .render
+                    .unwrap();
+                let host_at_start =
+                    (source == "host").then(|| SpeakerLayout::from_file(&host).unwrap());
+                let got = physical(&saved, host_at_start.as_ref());
+                if got.iter().zip(expected).any(|(g, e)| (g - e).abs() > 1e-3) {
+                    failed.push(format!(
+                        "{cell}: restarted with {got:?}, a live Save keeps {expected:?}"
+                    ));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            failed.is_empty(),
+            "{} cell(s) lose the room:\n{}",
+            failed.len(),
+            failed.join("\n")
+        );
+    }
+
+    /// A port-only CLI save keeps a mono or stereo layout the file embeds,
+    /// with or without a link that no longer loads, and refuses to keep one
+    /// without a speaker, which no start would play: the file is left as
+    /// it was.
+    #[test]
+    fn a_cli_save_keeps_small_layouts_and_refuses_an_empty_one() {
+        let dir =
+            std::env::temp_dir().join(format!("orender-cli-layout-floor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("config.yaml");
+        let path_arg = path.display().to_string();
+        let argv = [
+            "orender",
+            "--config",
+            &path_arg,
+            "--save-config",
+            "render",
+            "--osc-port",
+            "9124",
+            "in.thd",
+        ];
+        for stale in [false, true] {
+            for speakers in [0, 1, 2] {
+                let mut layout = renderer::speaker_layout::SpeakerLayout::preset("7.1.4").unwrap();
+                layout.speakers.truncate(speakers);
+                let file = renderer::config::Config {
+                    render: Some(renderer::config::RenderConfig {
+                        speaker_layout: stale.then(|| dir.join("gone.yaml")),
+                        current_layout: Some(layout),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                file.save(&path).unwrap();
+                let before = std::fs::read_to_string(&path).unwrap();
+                let parsed = ParsedCli::parse_from(argv).expect("parse render args");
+                let Commands::Render(args) = &parsed.cli.command else {
+                    unreachable!("render subcommand")
+                };
+                let sources = parsed.render_sources();
+                let what = format!("stale {stale}, {speakers} speaker(s)");
+                let saved = resolve_effective_decode_args(args, &parsed.cli, &sources)
+                    .and_then(|run| maybe_save_effective_config(&parsed.cli, &run, &sources));
+                if speakers == 0 {
+                    assert!(saved.is_err(), "{what}");
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "{what}");
+                    continue;
+                }
+                assert!(saved.expect(&what), "{what}");
+                let render = renderer::config::Config::load(&path)
+                    .unwrap()
+                    .render
+                    .unwrap();
+                assert_eq!(
+                    render.current_layout.map(|l| l.speakers.len()),
+                    Some(speakers),
+                    "{what}"
+                );
+                // And a start plays it.
+                let played = orender_engine::layout_choice::resolve_layout(
+                    Some(&render_with_link(&path)),
+                    None,
+                    orender_engine::layout_choice::LayoutChoice::Start,
+                    false,
+                )
+                .expect(&what);
+                assert_eq!(played.speakers.len(), speakers, "{what}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn render_with_link(path: &std::path::Path) -> renderer::config::RenderConfig {
+        renderer::config::Config::load(path)
+            .unwrap()
+            .render
+            .unwrap()
     }
 
     #[test]

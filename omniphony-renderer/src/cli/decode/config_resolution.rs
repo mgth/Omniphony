@@ -283,12 +283,7 @@ pub(super) fn effective_to_config(
                 render.current_layout = Some(layout);
                 render.speaker_layout = None;
             }
-            Err(e)
-                if !sources.is_explicit("speaker_layout")
-                    && render.current_layout.as_ref().is_some_and(|l| {
-                        orender_engine::layout_choice::check_playable(l).is_ok()
-                    }) =>
-            {
+            Err(e) if !sources.is_explicit("speaker_layout") && render.current_layout.is_some() => {
                 log::warn!(
                     "speaker layout '{}' did not load ({e:#}); the embedded layout is kept",
                     layout_path.display()
@@ -296,6 +291,13 @@ pub(super) fn effective_to_config(
             }
             Err(e) => return Err(e),
         }
+    }
+    // The layout the save keeps (the file's, a flag's, a link it embeds)
+    // must be one a start can play: no write keeps a layout without a
+    // speaker (`orender_engine::layout_choice::check_playable`).
+    if let Some(layout) = render.current_layout.as_ref() {
+        orender_engine::layout_choice::check_playable(layout)
+            .map_err(|e| e.context("the configured speaker layout cannot be saved"))?;
     }
     render.vbap_table = args.vbap_table.clone();
     renderer::config_fields::vbap_spread::store(&mut render, args.vbap_spread);
@@ -311,9 +313,8 @@ pub(super) fn effective_to_config(
     // its scale is kept for a layout the section does not embed. A room flag
     // is pinned as ratio keys, which the metres the file held would override
     // at the next load: the room so edited is stored back in metres, at the
-    // scale the file's metres had (a file with its room in ratios keeps it
-    // in ratios, and so does a room edited to a width other than 1, which
-    // metres cannot hold).
+    // scale the file's metres had, as a live Save would (a file with its
+    // room in ratios keeps it in ratios).
     let file_scale = render.room_ratios_from_meters().map(|room| room.radius);
     let room_in_metres = (
         render.room_width_m.take(),
@@ -341,10 +342,11 @@ pub(super) fn effective_to_config(
         ) = room_in_metres;
     } else if let Some(radius) = file_scale
         && let Ok(room) = renderer::config_fields::room::resolve(&render)
-        // Metres hold a width of 1 (the width is the scale): a room edited
-        // to another width keeps its ratio keys, as before.
-        && (room.ratio[0] - 1.0).abs() <= 1e-6
     {
+        // Stored as the live Save stores it (`config_fields::room`): each
+        // ratio times the radius the run played, the width included (a
+        // width other than 1 is a wider room, whose own width is the scale
+        // the next load derives).
         let metres = |ratio: f32| Some((ratio * radius * 1e6).round() / 1e6);
         render.room_width_m = metres(room.ratio[0] * 2.0);
         render.room_front_m = metres(room.ratio[1]);

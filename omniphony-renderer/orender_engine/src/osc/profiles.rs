@@ -1631,6 +1631,65 @@ mod tests {
         }
     }
 
+    /// A mono or a stereo layout a profile embeds plays like any other: a
+    /// switch to it, away and back, a Save and a reload keep it. A live
+    /// layout without a speaker is never written: a save-and-switch and a
+    /// Create from it keep the layout of the profile they write or copy.
+    #[test]
+    fn mono_and_stereo_profiles_switch_save_and_reload() {
+        for speakers in [1, 2] {
+            let tag = format!("small-{speakers}");
+            let (path, control) = running_a_over_a_file_on_b(&tag);
+            let mut small = SpeakerLayout::preset("7.1.4").unwrap();
+            small.speakers.truncate(speakers);
+            let mut config = Config::load(&path).unwrap();
+            let c = config.profiles.get_mut("c").unwrap();
+            c.speaker_layout = None;
+            c.current_layout = Some(small.clone());
+            config.save(&path).unwrap();
+            let count = || control.editable_layout().speakers.len();
+            let stored = |name: &str| {
+                Config::load(&path)
+                    .unwrap()
+                    .profile_render(name)
+                    .and_then(|r| r.current_layout.as_ref().map(|l| l.speakers.len()))
+            };
+            run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["c"]);
+            assert_eq!(control.running_profile().as_deref(), Some("c"), "{tag}");
+            assert_eq!(count(), speakers, "{tag}: switch");
+            run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
+            assert_eq!(control.running_profile().as_deref(), Some("b"), "{tag}");
+            assert_ne!(count(), speakers, "{tag}: away");
+            run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["c"]);
+            assert_eq!(count(), speakers, "{tag}: back");
+            runtime_control::persist::save_live_config(&control, None).expect("save");
+            assert_eq!(stored("c"), Some(speakers), "{tag}: save");
+            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+            let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+            let cache = Arc::new(GaintableCache::new());
+            reload_config_in_place(&control, None, &socket, &clients, &cache);
+            assert_eq!(control.running_profile().as_deref(), Some("c"), "{tag}");
+            assert_eq!(count(), speakers, "{tag}: reload");
+            // A live layout without a speaker (no OSC edit leaves one; this
+            // is the write side of the rule): a Create from it keeps the
+            // layout of the profile it copies, a save-and-switch keeps the
+            // profile's.
+            control.with_editable_layout(|layout| layout.speakers.clear());
+            run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["d"]);
+            assert_eq!(stored("d"), Some(speakers), "{tag}: create");
+            run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["c"]);
+            control.with_editable_layout(|layout| layout.speakers.clear());
+            run(
+                &control,
+                osc_contract::CONTROL_PROFILE_SWITCH,
+                &["b", "save"],
+            );
+            assert_eq!(control.running_profile().as_deref(), Some("b"), "{tag}");
+            assert_eq!(stored("c"), Some(speakers), "{tag}: save-and-switch");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
     /// A host given a layout explicitly plays a profile without a layout on
     /// it, as at its start, not on 7.1.4.
     #[test]

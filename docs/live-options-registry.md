@@ -395,7 +395,12 @@ on a blank `HostIo`): validated and bounded as an OSC write, refused with an
 error naming the flag, kept by `--save-config`. A room flag is pinned as its
 ratio key rather than stored in metres as a save does: the metres carry a
 width other than 1 in the layout radius, folded in only when the file is
-loaded again, and a launch reads the ratio keys.
+loaded again, and a launch reads the ratio keys. What `--save-config` writes is
+the file's form: over a room the file stores in metres, the edited room is
+stored back in metres at the scale the run played (half the file's width),
+as a live Save stores it, so the next start keeps its physical size on
+whichever layout it plays (a width other than 1 is a wider room); a room the
+file stores as ratios stays ratios.
 
 ### Outside the registry: the command tables
 

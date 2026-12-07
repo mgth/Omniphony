@@ -118,19 +118,24 @@ that is the profile it runs.
   file's own active profile kept as a `profiles` entry, so the next instance
   runs, and saves, the same profile.
 - **A targeted view write** (recenter, calibration, the cadences) goes to the
-  running profile's section, and never makes one in an existing file: where
-  the file has no such profile, the file is left as it is, the value stays in
-  the live state, marked unsaved, and the Save writes it. A file that does not
-  exist (any more) is made by a cadence write, as the running profile's,
-  holding that value alone (and what a new file starts from): the rest of the
-  running state is not in it, so it is marked unsaved too, and the Save writes
-  it. A capture (recenter, calibration) makes it only where a new file names
-  the captured sensor (the default Sony port, Nx), never for an OSC address,
-  which a new file does not name (a capture that makes it leaves the rest of
-  the running state unsaved, as a cadence write does): the capture is
-  otherwise unsaved like any other
-  without a place in the file, or leaves nothing to save when it is neutral. A
-  pending sidecar is amended only when it is that profile's.
+  running profile's section. What it does depends only on whether the file
+  has the running profile, not on whether that profile has a `render` yet:
+
+  | The file | A cadence change | `/state/config/saved` |
+  |---|---|---|
+  | does not exist (any more) | makes it, the running profile active, holding that value alone (and what a new file starts from) | `0`: the rest of the running state is not in it, and the Save writes it |
+  | has the running profile active, with or without a `render` (`active_profile: a` alone; `{}` for the implicit default) | writes it, making `render` when there is none | unchanged (`1` when nothing else is unsaved) |
+  | has the running profile in `profiles`, another one active | writes it into that entry | unchanged |
+  | does not have the running profile (only others) | leaves the file as it is; the value stays in the live state | `0`: the Save, which makes the profile, writes it |
+
+  (`runtime_control::persist` test
+  `a_cadence_write_follows_whether_the_file_has_the_running_profile`.) A
+  capture (recenter, calibration) follows the same table, except that over a
+  missing file it makes the file only for a sensor a new file names (the
+  default Sony port, Nx), never for an OSC address, which a new file does not
+  name: the capture is then unsaved like any other without a place in the
+  file. A neutral capture leaves nothing to save. A pending sidecar is amended
+  only when it is that profile's.
 - **Profile operations** are about the running profile: switching to it is
   the no-op, the profile the file has active is a target like any other,
   create copies the live state over the running profile's section, a rename

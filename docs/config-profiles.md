@@ -116,10 +116,14 @@ one (`orender_engine::layout_choice`). The sources are:
   a CLI start always has; a link that no longer loads is logged and the
   embedded layout plays instead. With no embedded layout to stand in, a
   link that no longer loads refuses a switch or a reload (nothing changes)
-  and fails an engine start. A layout with fewer than three speakers (an
-  embedded one, which is not checked as it loads) is refused the same way,
-  never played: an embedded layout does not stand in for a link unless it
-  can play;
+  and fails an engine start. A layout without a speaker (an embedded one,
+  which is not checked as it loads) is refused the same way, never played:
+  an embedded layout does not stand in for a link unless it has one. A mono
+  or stereo layout (one or two speakers, which a client can apply and save)
+  plays like any other, although a layout *file* needs three to load. No
+  write keeps a layout without a speaker: the layout edits over OSC refuse
+  to empty it, a Save, a save-and-switch, a Create and the handoff keep the
+  section's layout instead, and a CLI save over one is refused;
 - 7.1.4.
 
 | Path | Order |

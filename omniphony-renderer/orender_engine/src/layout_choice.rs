@@ -117,22 +117,19 @@ pub fn resolve_layout(
     Ok(layout)
 }
 
-/// Whether the renderer can play `layout`: a panner needs at least three
-/// speakers ([`SpeakerLayout::validate`]'s first rules, which a layout
-/// file passes as it loads). An embedded layout was never checked as it
-/// loads: one with fewer speakers is an error wherever it is chosen (a
-/// start fails, a switch or a reload is refused, a CLI save that would
-/// keep it in place of a link that no longer loads is refused), not a host
-/// playing no channel; the decoder-less runtime plays the next layout
-/// instead. The other rules of
-/// `validate` (angle ranges, unique names) are not applied to it: a
-/// layout that played before keeps playing.
+/// Whether the renderer can play `layout`: it needs a speaker. One or two
+/// play through the degenerate panner (a mono or stereo layout a client
+/// applied and saved), so this is not [`SpeakerLayout::validate`], whose
+/// three-speaker floor only a layout file is held to as it loads (a rule
+/// older than that panner). An embedded layout was never checked as it
+/// loads: one with no speaker is an error wherever it is chosen (a start
+/// fails, a switch or a reload is refused, a CLI save that would keep it is
+/// refused), not a host playing no channel; the decoder-less runtime plays
+/// the next layout instead. Its other rules (angle ranges, unique names)
+/// are not applied either: a layout that played before keeps playing.
 pub fn check_playable(layout: &SpeakerLayout) -> Result<()> {
-    if layout.speakers.len() < 3 {
-        anyhow::bail!(
-            "speaker layout has {} speaker(s); at least 3 are needed",
-            layout.speakers.len()
-        );
+    if layout.speakers.is_empty() {
+        anyhow::bail!("speaker layout has no speaker");
     }
     Ok(())
 }
@@ -231,11 +228,11 @@ mod tests {
                 "link {link} embedded {embedded} host {with_host} {choice:?}"
             );
         }
-        // An embedded layout that cannot play is an error, never a
+        // An embedded layout without a speaker is an error, never a
         // stand-in: on its own, or behind a link that no longer loads. The
         // decoder-less runtime plays the next layout instead (the host's,
         // else 7.1.4).
-        for (link, speakers) in [(None, 0), (None, 2), (Some(dir.join("gone.yaml")), 0)] {
+        for (link, speakers) in [(None, 0), (Some(dir.join("gone.yaml")), 0)] {
             let mut empty = layout("9.1.6");
             empty.speakers.truncate(speakers);
             let render = RenderConfig {
@@ -253,6 +250,26 @@ mod tests {
                     names(layout("7.1.4")),
                     "{speakers} {choice:?} skipped"
                 );
+            }
+        }
+        // A mono or a stereo layout plays wherever it is chosen, on its own
+        // or behind a link that no longer loads, in either mode.
+        for (link, speakers) in [(None, 1), (None, 2), (Some(dir.join("gone.yaml")), 1)] {
+            let mut small = layout("9.1.6");
+            small.speakers.truncate(speakers);
+            let render = RenderConfig {
+                speaker_layout: link,
+                current_layout: Some(small.clone()),
+                ..Default::default()
+            };
+            for choice in [Start, Switch] {
+                for skip in [false, true] {
+                    assert_eq!(
+                        names(resolve_layout(Some(&render), None, choice, skip).unwrap()),
+                        names(small.clone()),
+                        "{speakers} {choice:?} {skip}"
+                    );
+                }
             }
         }
         // No section at all: the host's, else 7.1.4.
