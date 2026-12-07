@@ -200,3 +200,17 @@ is accepted, and what would close it.
   stacked on #914: a substituted layout is marked as such and is kept out
   of saves, profile copies and handoffs until the configured layout loads
   or one is chosen explicitly.
+- **Embedded host: room scale lost with a non-unit width ratio** (accepted
+  2026-12-07, mgth/Omniphony#914). A configuration saved from the command
+  line with a non-unit room ratio (`--room-ratio 2,3,1` for an 8 m room)
+  does not carry the physical scale: an embedded host that restarts from it
+  with an implicit layout, a restored layout link or an explicit host
+  layout comes back at a 1 m radius, and the next live Save writes the
+  shrunken dimensions (a 4 m width and a 3 m front distance where 16 m and
+  12 m were expected). An embedded layout or a working link keeps the
+  scale. Accepted because it needs a non-unit width ratio, a command-line
+  save and an embedded restart before the next live Save, a unit ratio
+  loses nothing, and keeping the scale takes a stored value of its own for
+  every layout source, which is a new mechanism rather than a fix to what
+  #914 changes. Closed by a follow-up stacked on #914 that stores the
+  physical scale alongside the ratios.
