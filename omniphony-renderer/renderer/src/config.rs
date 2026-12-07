@@ -179,6 +179,15 @@ pub struct RenderConfig {
     pub room_height_m: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_lower_m: Option<f32>,
+    /// The room scale in metres per ratio unit (the layout radius), for a
+    /// room kept in the `room_ratio*` keys: a width other than 1, which the
+    /// metre fields cannot hold (their width is the scale). Whichever layout
+    /// the section plays on gets this radius
+    /// ([`RenderConfig::fit_layout_to_room`]). Ignored next to
+    /// `room_width_m`, which carries the scale itself; absent in a config
+    /// written before it existed, whose scale is its layout's own radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_scale_m: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_ratio: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1354,26 +1363,42 @@ impl RenderConfig {
     /// renderer-facing ratios + the layout radius from them so the rest of the
     /// pipeline keeps consuming `room_ratio` + `current_layout.radius_m`
     /// unchanged. Width is the reference: `radius = Width/2` (so width ratio is
-    /// always 1). A no-op when the metre fields are absent (legacy config).
+    /// always 1). A room kept in ratios with a scale of its own
+    /// (`room_scale_m`) keeps its ratios and gives the layout that scale. A
+    /// no-op when both are absent (legacy config).
     pub fn normalize_room_meters(&mut self) {
-        let Some(derived) = self.room_ratios_from_meters() else {
-            return;
-        };
-        self.room_ratio = Some(derived.ratio);
-        self.room_ratio_rear = Some(derived.rear);
-        self.room_ratio_lower = Some(derived.lower);
-        if let Some(layout) = self.current_layout.as_mut() {
-            layout.radius_m = derived.radius;
+        if let Some(derived) = self.room_ratios_from_meters() {
+            self.room_ratio = Some(derived.ratio);
+            self.room_ratio_rear = Some(derived.rear);
+            self.room_ratio_lower = Some(derived.lower);
+        }
+        if let Some(scale) = self.room_scale()
+            && let Some(layout) = self.current_layout.as_mut()
+        {
+            layout.radius_m = scale;
         }
     }
 
     /// Give `layout`, whichever this section plays on (its own, the file it
-    /// links, the host's, 7.1.4), the radius its room in metres stands for:
-    /// half the width. Unchanged when the room is not stored in metres.
+    /// links, the host's, 7.1.4), the radius its room stands for
+    /// ([`Self::room_scale`]). Unchanged when the section stores no scale.
     pub fn fit_layout_to_room(&self, layout: &mut crate::speaker_layout::SpeakerLayout) {
-        if let Some(derived) = self.room_ratios_from_meters() {
-            layout.radius_m = derived.radius;
+        if let Some(scale) = self.room_scale() {
+            layout.radius_m = scale;
         }
+    }
+
+    /// The room scale this section stores, in metres per ratio unit: half
+    /// the width of a room in metres, else `room_scale_m` (a room kept in
+    /// ratios). `None` when the section stores neither: its scale is then
+    /// the radius of the layout it plays on.
+    pub fn room_scale(&self) -> Option<f32> {
+        if let Some(derived) = self.room_ratios_from_meters() {
+            return Some(derived.radius);
+        }
+        self.room_scale_m
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .map(|scale| scale.max(MIN_ROOM_SCALE_M))
     }
 
     /// The ratio keys and layout radius the metre fields stand for, without
@@ -1381,7 +1406,7 @@ impl RenderConfig {
     /// room is not stored in metres.
     pub fn room_ratios_from_meters(&self) -> Option<RoomFromMeters> {
         let width_m = self.room_width_m?;
-        let radius = (width_m / 2.0).max(0.01);
+        let radius = (width_m / 2.0).max(MIN_ROOM_SCALE_M);
         let front = self.room_front_m.unwrap_or(2.0 * radius).max(0.0);
         let rear = self.room_rear_m.unwrap_or(radius).max(0.0);
         let height = self.room_height_m.unwrap_or(radius).max(0.0);
@@ -1394,6 +1419,10 @@ impl RenderConfig {
         })
     }
 }
+
+/// Floor of a stored room scale (half a room width in metres, or
+/// `room_scale_m`).
+const MIN_ROOM_SCALE_M: f32 = 0.01;
 
 /// The renderer-facing room derived from the metre fields
 /// ([`RenderConfig::room_ratios_from_meters`]).
@@ -2932,6 +2961,133 @@ mod tests {
         rc.normalize_room_meters();
         assert_eq!(rc.room_ratio.as_deref(), Some("1.0,2.0,1.0"));
         assert_eq!(rc.room_ratio_rear, Some(1.0));
+    }
+
+    /// A room kept in ratios with a scale of its own: the ratios stay, the
+    /// embedded layout and any layout fitted to the section get the scale.
+    /// Next to a room in metres the scale is ignored (the width is the
+    /// scale); a scale that is no length is ignored too.
+    #[test]
+    fn room_scale_of_its_own_fits_the_layout_and_keeps_the_ratios() {
+        let layout = |radius_m| crate::speaker_layout::SpeakerLayout {
+            radius_m,
+            speakers: vec![],
+        };
+        let mut rc = RenderConfig {
+            room_ratio: Some("2,3,1".to_string()),
+            room_ratio_rear: Some(1.5),
+            room_scale_m: Some(4.0),
+            current_layout: Some(layout(1.0)),
+            ..Default::default()
+        };
+        rc.normalize_room_meters();
+        assert_eq!(rc.room_scale(), Some(4.0));
+        assert_eq!(rc.current_layout.as_ref().unwrap().radius_m, 4.0);
+        assert_eq!(rc.room_ratio.as_deref(), Some("2,3,1"));
+        assert_eq!(rc.room_ratio_rear, Some(1.5));
+        assert_eq!(rc.room_ratio_lower, None);
+        let mut other = layout(1.0);
+        rc.fit_layout_to_room(&mut other);
+        assert_eq!(other.radius_m, 4.0);
+
+        // Metres win: the width is the scale.
+        rc.room_width_m = Some(6.0);
+        assert_eq!(rc.room_scale(), Some(3.0));
+        rc.fit_layout_to_room(&mut other);
+        assert_eq!(other.radius_m, 3.0);
+
+        for not_a_length in [0.0, -2.0, f32::NAN, f32::INFINITY] {
+            let rc = RenderConfig {
+                room_scale_m: Some(not_a_length),
+                ..Default::default()
+            };
+            assert_eq!(rc.room_scale(), None, "{not_a_length}");
+            let mut kept = layout(1.5);
+            rc.fit_layout_to_room(&mut kept);
+            assert_eq!(kept.radius_m, 1.5, "{not_a_length}");
+        }
+    }
+
+    /// A config written before `room_scale_m` existed loads as it did: a
+    /// room in ratios leaves every layout at its own radius, a room in
+    /// metres gives half its width, and neither grows a scale key when
+    /// written back.
+    #[test]
+    fn a_config_without_a_room_scale_loads_as_before() {
+        let dir =
+            std::env::temp_dir().join(format!("orender-room-scale-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let layout = "  current_layout:\n    radius_m: 2.5\n    speakers: []\n";
+        for (room, ratio, rear, lower, radius) in [
+            (
+                "  room_ratio: 2,3,1\n  room_ratio_rear: 1.5\n",
+                Some("2,3,1"),
+                Some(1.5),
+                None,
+                2.5,
+            ),
+            (
+                "  room_width_m: 8.0\n  room_front_m: 12.0\n",
+                Some("1.0,3.000000,1.000000"),
+                Some(1.0),
+                Some(0.5),
+                4.0,
+            ),
+            ("", None, None, None, 2.5),
+        ] {
+            std::fs::write(
+                &path,
+                format!("render:\n  future_key: kept\n{room}{layout}"),
+            )
+            .unwrap();
+            let config = Config::load(&path).unwrap();
+            let render = config.render.as_ref().unwrap();
+            assert_eq!(render.room_scale_m, None, "{room}");
+            assert_eq!(render.room_ratio.as_deref(), ratio, "{room}");
+            assert_eq!(render.room_ratio_rear, rear, "{room}");
+            assert_eq!(render.room_ratio_lower, lower, "{room}");
+            assert_eq!(
+                render.current_layout.as_ref().unwrap().radius_m,
+                radius,
+                "{room}"
+            );
+            // A layout the section does not embed keeps its own radius
+            // unless the room is in metres.
+            let mut other = crate::speaker_layout::SpeakerLayout {
+                radius_m: 1.25,
+                speakers: vec![],
+            };
+            render.fit_layout_to_room(&mut other);
+            let expected = if room.contains("room_width_m") {
+                4.0
+            } else {
+                1.25
+            };
+            assert_eq!(other.radius_m, expected, "{room}");
+            let back = config.to_yaml().unwrap();
+            assert!(!back.contains("room_scale_m"), "{back}");
+            assert!(back.contains("future_key: kept"), "{back}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stored scale and the unknown keys next to it survive a load and
+    /// a write, at the top level and inside a profile.
+    #[test]
+    fn a_room_scale_round_trips_with_unknown_keys() {
+        let yaml = "render:\n  room_ratio: 2,3,1\n  room_scale_m: 4.0\n  future_key: kept\n\
+                    profiles:\n  b:\n    room_ratio: 1.5,2,1\n    room_scale_m: 2.5\n    other_future_key: 7\n";
+        let config: Config = serde_yaml_ng::from_str(yaml).unwrap();
+        let back: Config = serde_yaml_ng::from_str(&config.to_yaml().unwrap()).unwrap();
+        let render = back.render.as_ref().unwrap();
+        assert_eq!(render.room_scale_m, Some(4.0));
+        assert_eq!(render.room_ratio.as_deref(), Some("2,3,1"));
+        assert_eq!(render.extra.len(), 1);
+        let b = back.profiles.get("b").unwrap();
+        assert_eq!(b.room_scale_m, Some(2.5));
+        assert_eq!(b.extra.len(), 1);
     }
 
     #[test]

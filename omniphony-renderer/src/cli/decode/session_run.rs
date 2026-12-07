@@ -661,37 +661,57 @@ mod tests {
             assert_eq!(start_radius(), 4.0, "{what}");
         }
         // Edited to a width other than 1, which metres cannot hold: the room
-        // stays in ratios, as the run played it (every layout source and
-        // flag: `a_cli_save_restarts_on_the_room_the_run_played`).
-        std::fs::write(&path, "render:\n  room_width_m: 8.0\n").unwrap();
-        let argv = [
-            "orender",
-            "--config",
-            &path_arg,
-            "--save-config",
-            "render",
-            "--room-ratio",
-            "2,3,1",
-            "in.thd",
+        // stays in ratios, as the run played it, next to its scale (every
+        // layout source and flag:
+        // `a_cli_save_restarts_on_the_room_the_run_played`). The saves
+        // that follow keep that scale: one that sets no room, one that
+        // edits the rear; a width of 1 goes back to metres at that scale.
+        std::fs::write(&path, "render:\n  room_width_m: 8.0\n  future_key: kept\n").unwrap();
+        // (flags, the room the file holds after the save: its ratio keys
+        // or its width in metres)
+        let saves: [(&[&str], Result<[f32; 3], f32>); 4] = [
+            (&["--room-ratio", "2,3,1"], Ok([2.0, 3.0, 1.0])),
+            (&["--osc-port", "9123"], Ok([2.0, 3.0, 1.0])),
+            (&["--room-ratio-rear", "0.5"], Ok([2.0, 3.0, 1.0])),
+            (&["--room-ratio", "1,3,1"], Err(8.0)),
         ];
-        let parsed = ParsedCli::parse_from(argv).expect("parse render args");
-        let Commands::Render(args) = &parsed.cli.command else {
-            unreachable!("render subcommand")
-        };
-        let sources = parsed.render_sources();
-        let run = resolve_effective_decode_args(args, &parsed.cli, &sources).expect("resolved");
-        assert!(maybe_save_effective_config(&parsed.cli, &run, &sources).expect("saved"));
-        let saved = renderer::config::Config::load(&path)
-            .unwrap()
-            .render
-            .unwrap();
-        assert_eq!(saved.room_width_m, None);
-        assert_eq!(
-            renderer::config_fields::room::resolve(&saved)
+        for (flags, held) in saves {
+            let mut argv = vec!["orender", "--config", &path_arg, "--save-config", "render"];
+            argv.extend(flags.iter().copied());
+            argv.push("in.thd");
+            let parsed = ParsedCli::parse_from(argv).expect("parse render args");
+            let Commands::Render(args) = &parsed.cli.command else {
+                unreachable!("render subcommand")
+            };
+            let sources = parsed.render_sources();
+            let run = resolve_effective_decode_args(args, &parsed.cli, &sources).expect("resolved");
+            assert!(maybe_save_effective_config(&parsed.cli, &run, &sources).expect("saved"));
+            let saved = renderer::config::Config::load(&path)
                 .unwrap()
-                .ratio,
-            [2.0, 3.0, 1.0]
-        );
+                .render
+                .unwrap();
+            match held {
+                Ok(ratio) => {
+                    assert_eq!(saved.room_width_m, None, "{flags:?}");
+                    assert_eq!(saved.room_scale_m, Some(4.0), "{flags:?}");
+                    assert_eq!(
+                        renderer::config_fields::room::resolve(&saved)
+                            .unwrap()
+                            .ratio,
+                        ratio,
+                        "{flags:?}"
+                    );
+                }
+                Err(width_m) => {
+                    assert_eq!(saved.room_width_m, Some(width_m), "{flags:?}");
+                    assert_eq!(saved.room_front_m, Some(12.0), "{flags:?}");
+                    assert_eq!(saved.room_rear_m, Some(2.0), "{flags:?}");
+                    assert_eq!(saved.room_scale_m, None, "{flags:?}");
+                }
+            }
+            assert_eq!(saved.extra.len(), 1, "{flags:?}: the unknown key");
+            assert_eq!(start_radius(), 4.0, "{flags:?}");
+        }
 
         // A stale link next to an embedded layout.
         let gone = dir.join("gone.yaml");
@@ -768,25 +788,14 @@ mod tests {
     /// (embedded, the 7.1.4 default, a link that loads, a link stale at the
     /// save and restored before the start, the host's `--speaker-layout`).
     ///
-    /// The cells in `NEEDS_A_ROOM_SCALE` do not hold: a width other than 1
-    /// stays in ratio keys (metres hold a width of 1), whose scale lives
-    /// only in a layout the section embeds; a section that plays the 7.1.4
-    /// default, a link or the host's layout at the next start loses it.
-    /// Keeping it needs a room scale stored of its own. The test pins that
-    /// set: a cell leaving it, either way, fails.
+    /// A width other than 1 stays in ratio keys (metres hold a width of 1),
+    /// next to the scale the run played at (`room_scale_m`), which every
+    /// layout the next start resolves is fitted to.
     #[test]
     fn a_cli_save_restarts_on_the_room_the_run_played() {
         use orender_engine::layout_choice::{LayoutChoice, resolve_layout};
         use renderer::config::RenderConfig;
         use renderer::speaker_layout::SpeakerLayout;
-        const NEEDS_A_ROOM_SCALE: [&str; 6] = [
-            "ratio 2,3,1 × default",
-            "ratio 2,3,1 × restored link",
-            "ratio 2,3,1 × host",
-            "ratio 1.5,2,0.75 × default",
-            "ratio 1.5,2,0.75 × restored link",
-            "ratio 1.5,2,0.75 × host",
-        ];
         let dir =
             std::env::temp_dir().join(format!("orender-cli-room-matrix-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -920,13 +929,7 @@ mod tests {
                 let restarted = format!(
                     "restarted on {ratios:?} at {radius} m, the run played {played:?} at {run_radius} m"
                 );
-                if NEEDS_A_ROOM_SCALE.contains(&cell.as_str()) {
-                    // Pinned: the run's ratios kept, its scale lost, and
-                    // nothing else.
-                    if !same_ratios || same_radius {
-                        failed.push(format!("{cell} (pinned, not as expected): {restarted}"));
-                    }
-                } else if !same_ratios || !same_radius {
+                if !same_ratios || !same_radius {
                     failed.push(format!("{cell}: {restarted}"));
                 }
             }

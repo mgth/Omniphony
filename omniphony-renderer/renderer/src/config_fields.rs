@@ -465,6 +465,8 @@ pub mod room {
         cfg.room_front_m = Some(round6(l * radius));
         cfg.room_height_m = Some(round6(h * radius));
         cfg.room_ratio = None;
+        // The width in metres is the scale from here on.
+        cfg.room_scale_m = None;
     }
 
     /// Store the rear ratio as `room_rear_m`.

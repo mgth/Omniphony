@@ -1545,6 +1545,101 @@ mod tests {
         }
     }
 
+    /// A profile whose room is kept in ratios with its scale stored
+    /// (`room_scale_m`, a width other than 1) is played at that scale with
+    /// those ratios, whichever layout it plays on: 7.1.4, a link, a link
+    /// with an embedded layout behind it, the host's, the embedded one. On
+    /// a plain switch, a save-and-switch and a reload. The Save that
+    /// follows writes the same room in metres (16 m wide, 12 m to the
+    /// front), and a start on what it wrote plays a room of that size.
+    #[test]
+    fn a_stored_room_scale_is_played_and_saved_back_on_every_layout() {
+        for layout in ["implicit", "link", "restored link", "host", "embedded"] {
+            for way in ["switch", "save", "reload"] {
+                let tag = format!("scale-{}-{way}", layout.replace(' ', "-"));
+                let (path, control) = running_a_over_a_file_on_b(&tag);
+                let mut config = Config::load(&path).unwrap();
+                let linked = path.with_file_name("linked.yaml");
+                let mut one_metre = SpeakerLayout::preset("5.1").unwrap();
+                one_metre.radius_m = 1.0;
+                one_metre.save_to_file(&linked).unwrap();
+                let c = config.profiles.get_mut("c").unwrap();
+                c.room_ratio = Some("2,3,1".into());
+                c.room_ratio_rear = Some(1.5);
+                c.room_ratio_lower = Some(0.25);
+                c.room_scale_m = Some(4.0);
+                c.speaker_layout =
+                    matches!(layout, "link" | "restored link").then(|| linked.clone());
+                c.current_layout =
+                    matches!(layout, "embedded" | "restored link").then(|| one_metre.clone());
+                let host = (layout == "host").then(|| one_metre.clone());
+                if let Some(host) = host.clone() {
+                    control.set_host_layout(linked.clone(), Some(host));
+                }
+                if way == "reload" {
+                    config.switch_profile("c").unwrap();
+                }
+                config.save(&path).unwrap();
+                let errors = match way {
+                    "reload" => {
+                        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+                        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+                        let cache = Arc::new(GaintableCache::new());
+                        reload_config_in_place(&control, None, &socket, &clients, &cache);
+                        Vec::new()
+                    }
+                    "save" => run(
+                        &control,
+                        osc_contract::CONTROL_PROFILE_SWITCH,
+                        &["c", "save"],
+                    ),
+                    _ => run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["c"]),
+                };
+                assert_eq!(
+                    control.running_profile().as_deref(),
+                    Some("c"),
+                    "{tag}: {errors:?}"
+                );
+                assert_eq!(control.editable_layout().radius_m, 4.0, "{tag}");
+                {
+                    let live = control.live.read();
+                    assert_eq!(live.room_ratio, [2.0, 3.0, 1.0], "{tag}");
+                    assert_eq!(live.room_ratio_rear, 1.5, "{tag}");
+                    assert_eq!(live.room_ratio_lower, 0.25, "{tag}");
+                }
+
+                // The Save writes the room in metres at the scale played.
+                runtime_control::persist::save_live_config(&control, None).expect("save");
+                let saved = Config::load(&path).unwrap();
+                assert_eq!(saved.active_profile_name(), "c", "{tag}");
+                let section = saved.render.as_ref().unwrap();
+                assert_eq!(section.room_width_m, Some(16.0), "{tag}");
+                assert_eq!(section.room_front_m, Some(12.0), "{tag}");
+                assert_eq!(section.room_rear_m, Some(6.0), "{tag}");
+                assert_eq!(section.room_height_m, Some(4.0), "{tag}");
+                assert_eq!(section.room_lower_m, Some(1.0), "{tag}");
+                assert_eq!(section.room_scale_m, None, "{tag}");
+                assert_eq!(saved.profiles.get("c").unwrap().room_scale_m, None, "{tag}");
+                // A start on it: the same size.
+                let started = crate::layout_choice::resolve_layout(
+                    Some(section),
+                    host.as_ref(),
+                    crate::layout_choice::LayoutChoice::Start,
+                    false,
+                )
+                .unwrap();
+                let room = renderer::config_fields::room::resolve(section).unwrap();
+                let metres = |ratio: f32| (ratio * started.radius_m * 1e3).round() / 1e3;
+                assert_eq!(metres(room.ratio[0] * 2.0), 16.0, "{tag}");
+                assert_eq!(metres(room.ratio[1]), 12.0, "{tag}");
+                assert_eq!(metres(room.rear), 6.0, "{tag}");
+                assert_eq!(metres(room.ratio[2]), 4.0, "{tag}");
+                assert_eq!(metres(room.lower), 1.0, "{tag}");
+                let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            }
+        }
+    }
+
     /// One layout rule (`layout_choice`) on each path that installs a
     /// profile: a switch plays the target's own layout (its link, else its
     /// embedded one), the host's explicit layout only standing in for a

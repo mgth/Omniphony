@@ -333,4 +333,56 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// A room kept in ratios with a scale of its own (`room_scale_m`) is
+    /// played at that scale whichever layout is chosen (7.1.4, a link that
+    /// loads with or without an embedded layout behind it, the host's, the
+    /// embedded one), on a start and on a switch; a section without one
+    /// plays each layout at its own radius, as before.
+    #[test]
+    fn the_stored_room_scale_fits_every_layout_source() {
+        let dir = std::env::temp_dir().join(format!("orender-layout-scale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let linked = dir.join("linked.yaml");
+        let at = |preset: &str, radius_m: f32| {
+            let mut l = layout(preset);
+            l.radius_m = radius_m;
+            l
+        };
+        at("5.1", 1.0).save_to_file(&linked).unwrap();
+        let host = at("7.1", 1.5);
+        for scale in [Some(4.0), None] {
+            for source in ["implicit", "link", "restored link", "host", "embedded"] {
+                let render = RenderConfig {
+                    room_ratio: Some("2,3,1".into()),
+                    room_scale_m: scale,
+                    speaker_layout: matches!(source, "link" | "restored link")
+                        .then(|| linked.clone()),
+                    current_layout: matches!(source, "embedded" | "restored link")
+                        .then(|| at("9.1.6", 2.0)),
+                    ..Default::default()
+                };
+                let own = match source {
+                    "implicit" => layout("7.1.4").radius_m,
+                    "link" | "restored link" => 1.0,
+                    "host" => 1.5,
+                    _ => 2.0,
+                };
+                for choice in [LayoutChoice::Start, LayoutChoice::Switch] {
+                    let got = resolve_layout(
+                        Some(&render),
+                        (source == "host").then_some(&host),
+                        choice,
+                        false,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        got.radius_m,
+                        scale.unwrap_or(own),
+                        "{source} {choice:?} {scale:?}"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

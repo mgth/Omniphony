@@ -100,7 +100,8 @@ whose render options a live re-seed refuses (a malformed room or distance
 model), refuses the switch outright, before anything is written or
 published (the Save of a save-and-switch included), instead of
 half-applying its parameters. The target is checked as the switch installs
-it, its room in metres derived into its layout and ratios. A target the
+it, its room in metres derived into its layout and ratios (or its layout
+given the scale stored next to a room in ratios, `room_scale_m`). A target the
 file does not have is refused the same way. A reload in place and
 a standby resume check the state they apply the same way: one the engine
 cannot run changes nothing.
@@ -136,7 +137,9 @@ takes the target's own layout, and the host's only stands in for a target
 without one. A reload after a switch is a reload: the host's layout wins
 again, and so does a standby resume, which re-reads the handed-over state
 as a start would. Never the layout of the profile left. Whichever layout is chosen
-gets the radius the profile's room in metres stands for. The host's layout
+gets the radius the profile's room stands for: half its width in metres,
+or the scale stored next to a room kept in ratios (`room_scale_m`); a
+profile that stores neither plays the layout at its own radius. The host's layout
 file is read again each time it is chosen (a reload, a switch, a resume), as
 a start would read it now; when it no longer loads, the layout last read
 from it plays.
