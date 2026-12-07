@@ -828,10 +828,9 @@ pub fn seed_host_state(control: &RendererControl, seed: &HostStateSeed<'_>) {
         // docs/config-profiles.md. The active one is the profile this host
         // runs, the handed-over state's when it restored one, which every
         // later write lands in.
-        let file = renderer::config::Config::load_or_default(path);
         control.set_profiles_info(match renderer::config::running_profile_name(path) {
-            Some(running) => file.profiles_info_running(&running),
-            None => file.profiles_info(),
+            Some(running) => renderer::config::running_profiles_info(path, &running),
+            None => renderer::config::Config::load_or_default(path).profiles_info(),
         });
     }
     // Declared before the seed, which falls back to it; a later profile
@@ -846,6 +845,19 @@ pub fn seed_host_state(control: &RendererControl, seed: &HostStateSeed<'_>) {
     }
 }
 
+/// What [`apply_render_config_live`] refuses, checked on its own: a
+/// malformed room or distance model fails a live re-seed, as it fails a
+/// build (both are declared options, reset and seeded with the others).
+/// A caller that commits something before re-seeding (a profile switch
+/// writes the file, publishes the profile's name) checks first.
+pub fn check_render_config(render_cfg: &RenderConfig) -> Result<()> {
+    let params = SpatialRendererParams::from_render_config(Some(render_cfg));
+    parse_room_ratio(&params)?;
+    DistanceModel::from_str(&params.vbap_distance_model)
+        .map_err(|e| anyhow!("Invalid distance model: {}", e))?;
+    Ok(())
+}
+
 /// Re-apply a render config to a RUNNING engine — the live profile switch
 /// (docs/config-profiles.md). Covers the construction-path seeding minus what
 /// needs a new renderer instance (input plumbing, output device, bridge):
@@ -856,13 +868,8 @@ pub fn apply_render_config_live(
     control: &RendererControl,
     render_cfg: &RenderConfig,
 ) -> Result<()> {
+    check_render_config(render_cfg)?;
     let params = SpatialRendererParams::from_render_config(Some(render_cfg));
-    // A malformed room or distance model fails the switch, as it fails a
-    // build; both are declared options, reset and seeded with the others
-    // below.
-    parse_room_ratio(&params)?;
-    DistanceModel::from_str(&params.vbap_distance_model)
-        .map_err(|e| anyhow!("Invalid distance model: {}", e))?;
     {
         let mut live = control.live.write();
         // Absent-means-default first: the shared seeds below only assign the
@@ -1290,6 +1297,22 @@ mod tests {
     /// those of the address the config names, also when that address is
     /// another one than the profile before had (whose captures do not carry
     /// over), and a config without any starts neutral.
+    /// Axes stored as identity's other sign (`[-1, 0, 0, 0]`) seed no
+    /// calibration: what `axesCalibrated` reads is identity.
+    #[test]
+    fn stored_axes_in_identitys_other_sign_are_no_calibration() {
+        let render: RenderConfig = serde_yaml_ng::from_str(
+            "binaural:\n  head_tracking:\n    osc_address: /a\n    axes_quat: [-1.0, 0.0, 0.0, 0.0]\n",
+        )
+        .unwrap();
+        let renderer = built_with(None);
+        let control = renderer.renderer_control();
+        apply_render_config_live(&control, &render).expect("seeded");
+        let tracking = &control.live.read().binaural.tracking;
+        assert_eq!(tracking.address.as_deref(), Some("/a"));
+        assert_eq!(tracking.axes(), renderer::binaural::HeadPose::identity());
+    }
+
     #[test]
     fn a_profile_switch_brings_each_sensors_captures_with_its_address() {
         use renderer::binaural::{HeadPose, HeadTrackingSource, SensorFrame};

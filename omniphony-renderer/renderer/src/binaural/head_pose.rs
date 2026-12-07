@@ -10,12 +10,22 @@
 //! the minimal vector helpers in `spatial_vbap::vbap_native`.
 
 /// Unit quaternion describing the listener's head orientation.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// Equal poses are the same rotation: `q` and `-q` turn the same way (a
+/// sensor may send either), so they compare equal, identity included.
+#[derive(Debug, Clone, Copy)]
 pub struct HeadPose {
     pub w: f32,
     pub x: f32,
     pub y: f32,
     pub z: f32,
+}
+
+impl PartialEq for HeadPose {
+    fn eq(&self, other: &Self) -> bool {
+        let [a, b] = [self.to_quat_array(), other.to_quat_array()];
+        a == b || a == b.map(|c| -c)
+    }
 }
 
 impl Default for HeadPose {
@@ -241,6 +251,22 @@ mod tests {
         for i in 0..3 {
             assert!((a[i] - b[i]).abs() < 1e-6, "{a:?} != {b:?}");
         }
+    }
+
+    /// `q` and `-q` are one rotation: equal, identity's two signs included,
+    /// and no other pose equals either.
+    #[test]
+    fn a_rotation_equals_its_opposite_quaternion() {
+        let turned = HeadPose::from_euler_deg(30.0, 10.0, 0.0);
+        let opposite = HeadPose::from_quat(-turned.w, -turned.x, -turned.y, -turned.z);
+        assert_eq!(turned, opposite);
+        assert_eq!(
+            HeadPose::from_quat(-1.0, 0.0, 0.0, 0.0),
+            HeadPose::identity()
+        );
+        assert_ne!(turned, HeadPose::identity());
+        let conjugate = HeadPose::from_quat(turned.w, -turned.x, -turned.y, -turned.z);
+        assert_ne!(turned, conjugate);
     }
 
     #[test]
