@@ -183,7 +183,13 @@ or no longer parsing), the running state is unsaved (`/state/config/saved
 its target as the file says, saved; a rename of the running profile the
 file did not have leaves it unsaved under its new name. A file a newer
 build wrote is read for this like any other: holding the running profile,
-it keeps it saved. Tested over every operation and each of those file
+it keeps it saved. A live state that is only the built-in defaults (a start, reload or
+adoption on a missing or broken file, nothing restored or edited since)
+has nothing of the user's to keep, so this check leaves it saved: a
+handoff of it would hide the file installed or repaired before the next
+start (`a_start_on_built_in_defaults_has_nothing_to_hand_over`). A
+create, or a rename of the running profile, that writes the missing file
+still marks it unsaved. Tested over every operation and each of those file
 states (`no_profile_operation_leaves_saved_while_the_running_profile_is_off_disk`,
 `orender_engine/src/osc/profiles.rs`). The check is about an entry, not
 its content: a file replaced by one whose entry for the running profile

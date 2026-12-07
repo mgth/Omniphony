@@ -370,13 +370,20 @@ pub(crate) fn handle_profile_message(
 /// a `render`, or in `profiles`). A file gone, one that fails to parse or
 /// cannot be read, and one holding only other profiles all keep nothing of
 /// what runs. A file a newer build wrote is read like any other: it may
-/// hold the running profile, which this build only cannot write.
+/// hold the running profile, which this build only cannot write. A live
+/// state that is only the built-in defaults (a start, reload or adoption
+/// on a missing or broken file, nothing restored or edited since) has
+/// nothing of the user's to keep, so this check skips it: a handoff of it
+/// would hide the file installed or repaired before the next start.
 fn mark_unsaved_unless_on_disk(
     control: &RendererControl,
     path: &std::path::Path,
     socket: &UdpSocket,
     clients: &OscClientRegistry,
 ) {
+    if control.runs_built_in_defaults() {
+        return;
+    }
     let on_disk = path.exists()
         && renderer::config::Config::load(path).is_ok_and(|config| {
             let running = control
@@ -2105,6 +2112,63 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// Started clean on a missing or malformed file, the engine runs only
+    /// the built-in defaults: selecting the running `default` (or any
+    /// operation the file refuses) leaves it saved, and no handoff hides
+    /// the file installed or repaired before the next start. Once the
+    /// user's state runs (an edit, here saved into a file made for it), a
+    /// file found gone again leaves it unsaved, as for a saved profile.
+    #[test]
+    fn a_start_on_built_in_defaults_has_nothing_to_hand_over() {
+        for status in [ConfigLoadStatus::Missing, ConfigLoadStatus::ParseError] {
+            for (addr, args) in [
+                (osc_contract::CONTROL_PROFILE_SWITCH, &["default"][..]),
+                (osc_contract::CONTROL_PROFILE_SWITCH, &[][..]),
+                (osc_contract::CONTROL_PROFILE_DELETE, &["x"][..]),
+            ] {
+                let (path, control) =
+                    two_profiles_with_an_unsaved_edit(&format!("defaults-{}", status.as_str()));
+                if status == ConfigLoadStatus::Missing {
+                    std::fs::remove_file(&path).unwrap();
+                } else {
+                    std::fs::write(&path, "render: [\n").unwrap();
+                }
+                control.set_profiles_info(Config::default().profiles_info());
+                control.set_config_status(Some(status.as_str().into()));
+                control.mark_clean();
+                run(&control, addr, args);
+                assert!(
+                    !control
+                        .config_dirty
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    "{status:?} {addr} {args:?}"
+                );
+                let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            }
+        }
+
+        // The user's state, saved into the file the Save made, then gone.
+        let (path, control) = two_profiles_with_an_unsaved_edit("defaults-then-saved");
+        std::fs::remove_file(&path).unwrap();
+        control.set_profiles_info(Config::default().profiles_info());
+        control.set_config_status(Some(ConfigLoadStatus::Missing.as_str().into()));
+        control.mark_dirty();
+        runtime_control::persist::save_live_config(&control, None).unwrap();
+        assert!(
+            !control
+                .config_dirty
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        std::fs::remove_file(&path).unwrap();
+        run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["default"]);
+        assert!(
+            control
+                .config_dirty
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// A switch runs its target as the file has it: saved, whether or not

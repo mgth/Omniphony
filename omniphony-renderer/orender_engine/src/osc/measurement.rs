@@ -432,7 +432,7 @@ impl Service {
         }
         drop(live);
         control.mark_speaker_params_dirty();
-        control.config_dirty.store(true, Ordering::Release);
+        control.mark_dirty();
         control.bump_live_state();
         Reply::Snapshot {
             snapshot: self.snapshot(),
@@ -670,7 +670,7 @@ impl Service {
                     }
                 }
             });
-            control.config_dirty.store(true, Ordering::Release);
+            control.mark_dirty();
             control.bump_live_state();
         }
         let applied: Vec<&String> = settings.iter().filter_map(|s| s.filter.as_ref()).collect();

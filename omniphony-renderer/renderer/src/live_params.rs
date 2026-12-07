@@ -1954,6 +1954,13 @@ pub struct RendererControl {
     /// `true` when live params have been changed via OSC since the last save.
     /// Reset to `false` by a successful `/omniphony/control/save_config`.
     pub config_dirty: AtomicBool,
+    /// The live state is the built-in defaults the engine fell back to (the
+    /// config missing or failing to parse when it was loaded) and nothing
+    /// since: no edit, no restored handoff. Nothing of the user's runs, so
+    /// a file found gone or broken leaves nothing unsaved to hand over.
+    /// Set from the load status ([`Self::set_config_status`]), cleared by
+    /// [`Self::mark_dirty`].
+    built_in_defaults: AtomicBool,
 
     /// What the last binaural HRIR grid build produced: the requested
     /// source, the one actually in use, and the error when they differ (a
@@ -2278,6 +2285,7 @@ impl RendererControl {
             recomputing: AtomicBool::new(false),
             recompute_pending: AtomicBool::new(false),
             config_dirty: AtomicBool::new(false),
+            built_in_defaults: AtomicBool::new(false),
             binaural_hrir_status: ArcSwap::from_pointee(crate::binaural::HrirStatus::default()),
             binaural_brir_status: ArcSwap::from_pointee(crate::binaural::BrirStatus::default()),
             head_tracker_status: ArcSwap::from_pointee(
@@ -2748,7 +2756,12 @@ impl RendererControl {
     }
 
     /// Record whether the active config path actually loaded (see field docs).
+    /// A missing or unparsable file means the live state now is the
+    /// built-in defaults; a later [`Self::mark_dirty`] (a restored handoff,
+    /// an edit) says it is not.
     pub fn set_config_status(&self, status: Option<String>) {
+        let defaults = matches!(status.as_deref(), Some("missing" | "parse_error"));
+        self.built_in_defaults.store(defaults, Ordering::Relaxed);
         *self.config_status.lock() = status;
     }
 
@@ -3389,6 +3402,12 @@ impl RendererControl {
     /// `/state/config/saved`.
     pub fn mark_dirty(&self) {
         self.config_dirty.store(true, Ordering::Relaxed);
+        self.built_in_defaults.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether the live state is only the built-in defaults (see the field).
+    pub fn runs_built_in_defaults(&self) -> bool {
+        self.built_in_defaults.load(Ordering::Relaxed)
     }
 
     /// Mark live params as clean: they match the config file (just saved, or

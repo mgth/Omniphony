@@ -805,20 +805,8 @@ pub struct HostStateSeed<'a> {
 /// hosts ([`crate::degraded::NoBridgeRuntime`]), so a renderer that came up
 /// without a decoder publishes — and saves — the same state as one that did.
 pub fn seed_host_state(control: &RendererControl, seed: &HostStateSeed<'_>) {
-    record_bridge_paths(
-        control,
-        seed.requested_bridge_paths,
-        &seed
-            .render_cfg
-            .map(RenderConfig::bridges)
-            .unwrap_or_default(),
-    );
     record_input_path(control, seed.render_cfg);
     if let Some(path) = seed.config_path {
-        // State restored from a live-handoff sidecar is by definition unsaved.
-        if renderer::config::live_overlay_active(path) {
-            control.mark_dirty();
-        }
         control.set_config_path(path.to_path_buf());
         // Whether the config actually loaded, so Studio's About can compare
         // hosts; `render_cfg` can't tell, `load_or_default` collapses a
@@ -829,6 +817,11 @@ pub fn seed_host_state(control: &RendererControl, seed: &HostStateSeed<'_>) {
                 .as_str()
                 .to_string(),
         ));
+        // State restored from a live-handoff sidecar is by definition unsaved
+        // (and not the built-in defaults: after the status, which sets them).
+        if renderer::config::live_overlay_active(path) {
+            control.mark_dirty();
+        }
         // Client-visible profiles view (active name + list); see
         // docs/config-profiles.md. The active one is the profile this host
         // runs, the handed-over state's when it restored one, which every
@@ -838,6 +831,16 @@ pub fn seed_host_state(control: &RendererControl, seed: &HostStateSeed<'_>) {
             None => renderer::config::Config::load_or_default(path).profiles_info(),
         });
     }
+    // After the load status, which resets the built-in-defaults flag: a
+    // requested bridge override is the host's own unsaved state.
+    record_bridge_paths(
+        control,
+        seed.requested_bridge_paths,
+        &seed
+            .render_cfg
+            .map(RenderConfig::bridges)
+            .unwrap_or_default(),
+    );
     // Declared before the seed, which falls back to it; a later profile
     // switch, which replays the same seed, falls back to it too.
     let (meter_hz, diag_hz) = seed.cadence_defaults_hz;
@@ -1633,6 +1636,43 @@ mod tests {
         assert_eq!(control.profiles_info().names, ["a", "b"]);
 
         renderer::config::discard_live_sidecar(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A host started on a missing file runs the built-in defaults, unless it
+    /// was asked for a bridge the file does not name: that override is its own
+    /// unsaved state, whatever order the seed records it in.
+    #[test]
+    fn a_requested_bridge_is_not_the_built_in_defaults() {
+        use std::sync::atomic::Ordering;
+        let dir = std::env::temp_dir().join(format!(
+            "orender-seed-defaults-bridge-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let seeded = |bridges: &[std::path::PathBuf]| {
+            let renderer = test_renderer();
+            let control = renderer.renderer_control();
+            seed_host_state(
+                &control,
+                &HostStateSeed {
+                    config_path: Some(&path),
+                    render_cfg: None,
+                    requested_bridge_paths: bridges,
+                    cadence_defaults_hz: (10.0, 10.0),
+                },
+            );
+            control
+        };
+        let control = seeded(&[]);
+        assert!(control.runs_built_in_defaults());
+        assert!(!control.config_dirty.load(Ordering::Relaxed));
+
+        let control = seeded(&[dir.join("libbridge.so")]);
+        assert!(!control.runs_built_in_defaults());
+        assert!(control.config_dirty.load(Ordering::Relaxed));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
