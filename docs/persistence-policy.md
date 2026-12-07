@@ -179,9 +179,15 @@ that is the profile it runs.
   `head_tracking`, names the default Sony port and Nx, never an OSC
   sensor. So does a file whose running profile is active with no
   `render` and has its keys only under `profiles`: those keys, and a
-  frame held there, are not read, and any write replaces that `profiles`
-  entry with the new `render`, dropping what else it held. That is what
-  the code does today (reported, not a promise).
+  frame held there, are not read, and a write that lands in that
+  profile (a cadence, a capture, the Save), a switch away from it, a
+  rename of it, or the CLI save replaces that `profiles` entry with the
+  new `render`, dropping what else it held. This is a known defect, not
+  intended behaviour. It predates #914 (the same on `main` at f3ca5376),
+  follows from the load rule in `docs/config-profiles.md` (`render:` wins,
+  the mirror is realigned on the next write), and is reached only by
+  editing the file by hand: no writer produces that file. It is tracked
+  for its own fix.
 
   | The file | Turned capture | Neutral capture (identity) |
   |---|---|---|
