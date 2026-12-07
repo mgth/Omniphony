@@ -15,6 +15,8 @@ mod dispatch;
 mod export;
 mod gaintable;
 mod guard;
+#[cfg(test)]
+mod handoff_tests;
 mod inbound;
 mod measurement;
 mod metadata_emit;
@@ -148,11 +150,80 @@ static PORT_RESERVATION: Mutex<Option<(u16, UdpSocket)>> = Mutex::new(None);
 /// same-process, non-`--osc-yield` holder would just ignore (the cause of the
 /// seconds-long stall on track change). External standby holders live in another
 /// process and are handled by the UDP yield dance below, untouched.
-static LOCAL_RX_RELEASE: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+static LOCAL_RX_RELEASE: Mutex<Option<Arc<LocalRelease>>> = Mutex::new(None);
 
-/// How long to wait for the local listener to notice its stop-flag, exit, and
-/// drop its socket (its read timeout is 200 ms). Far below [`YIELD_REBIND_BUDGET`].
+/// How long to wait for the local listener to notice its stop-flag, exit,
+/// hand its unsaved live state over (one config write, only when there is
+/// something unsaved) and drop its socket (its read timeout is 200 ms). Far
+/// below [`YIELD_REBIND_BUDGET`].
 const LOCAL_RELEASE_GRACE: Duration = Duration::from_millis(800);
+
+/// What a successor in this process reaches of the listener it replaces: the
+/// listener's stop flag, and the handoff of what that listener accepted.
+///
+/// The successor reads its configuration as soon as it holds the port, while
+/// the engine it replaces is still alive (mpv creates the new track's engine
+/// before it destroys the old one). So the handoff cannot wait for that
+/// engine's `Drop`: the listener thread itself closes the guard gate and
+/// writes the live sidecar before it lets go of the port, and the successor,
+/// which polls the bind, cannot read before that.
+struct LocalRelease {
+    /// The listener's stop flag ([`OscSender::listener_stop`]).
+    stop: Arc<AtomicBool>,
+    /// Raised with `stop` by a same-process successor: the listener hands
+    /// its live state over before it releases the port.
+    handoff_requested: AtomicBool,
+    /// Whether this listener's state has been handed over (or deliberately
+    /// not, on a reload), held for the duration of the capture. One capture
+    /// per listener: once its port went to someone else with the handoff,
+    /// that someone owns the live state, and a later write by this sender (its
+    /// teardown, a standby entered again after a resume that could not rebind)
+    /// would put an older state on disk for whatever starts next. Re-armed
+    /// only when the sender binds the port again for a new listener.
+    handed_off: Mutex<bool>,
+}
+
+impl LocalRelease {
+    fn new(stop: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Self {
+            stop,
+            handoff_requested: AtomicBool::new(false),
+            handed_off: Mutex::new(false),
+        })
+    }
+
+    /// Run `capture` unless this listener's state was already handed over,
+    /// and count it as handed over from then on. Whoever comes second waits
+    /// for the capture in progress: the listener thread does so before it
+    /// releases the port.
+    fn hand_off_once(&self, capture: impl FnOnce()) {
+        let mut handed_off = self.handed_off.lock().unwrap_or_else(|e| e.into_inner());
+        if !*handed_off {
+            capture();
+            *handed_off = true;
+        }
+    }
+
+    /// The sender took its entry out of the registry to start a listener of
+    /// its own: whatever a successor asked of the listener that is gone
+    /// (its stop, its handoff) is not asked of the next one. Called under the
+    /// registry's lock, after which no successor reaches these flags.
+    fn withdraw_request(&self) {
+        self.handoff_requested.store(false, Ordering::SeqCst);
+        self.stop.store(false, Ordering::Release);
+    }
+
+    /// This sender holds the port again, for a new listener: whatever that
+    /// one accepts is handed over when it gives the port up.
+    fn rearm(&self) {
+        *self.handed_off.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+
+    #[cfg(test)]
+    fn is_handed_off(&self) -> bool {
+        *self.handed_off.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// Bind the OSC RX socket. On `AddrInUse` with `request_yield`, ask the local
 /// holder to yield (honoured only by `--osc-yield` instances) and poll for the
@@ -182,10 +253,23 @@ fn bind_rx_socket(
     // engine still holds the port). It won't honour the UDP yield (not a
     // `--osc-yield` standby), so signal its listener to drop the port directly —
     // it exits within a poll and frees the port in ~250 ms instead of stalling
-    // the new engine (and playback) for the full yield budget.
-    let local_release = LOCAL_RX_RELEASE.lock().unwrap().clone();
-    if let Some(stop) = local_release {
-        stop.store(true, Ordering::Relaxed);
+    // the new engine (and playback) for the full yield budget. The listener
+    // hands its unsaved live state over before it lets go (`LocalRelease`),
+    // so the caller may read its configuration as soon as this returns.
+    let local_release = {
+        let registry = LOCAL_RX_RELEASE.lock().unwrap();
+        // Under the registry's lock: a sender restarting its own listener
+        // takes its entry out and withdraws what was asked of it under the
+        // same lock. The request before the stop flag, which the listener
+        // reads first (`Release` here, `Acquire` there): a listener that
+        // sees the flag sees the request.
+        if let Some(release) = registry.as_ref() {
+            release.handoff_requested.store(true, Ordering::SeqCst);
+            release.stop.store(true, Ordering::Release);
+        }
+        registry.is_some()
+    };
+    if local_release {
         let deadline = std::time::Instant::now() + LOCAL_RELEASE_GRACE;
         loop {
             std::thread::sleep(YIELD_REBIND_POLL);
@@ -196,6 +280,16 @@ fn bind_rx_socket(
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                     if std::time::Instant::now() >= deadline {
+                        // Not fatal: the port is still polled below, and the
+                        // listener, when it does let go, has written its
+                        // handoff first.
+                        log::warn!(
+                            "OSC RX port {}: the local listener did not hand over within {} ms; \
+                             an engine that starts before the port frees reads its configuration \
+                             from the file, without the unsaved live state of the one it replaces",
+                            rx_port,
+                            LOCAL_RELEASE_GRACE.as_millis()
+                        );
                         break; // fall through to the external-holder yield dance
                     }
                 }
@@ -394,6 +488,9 @@ pub struct OscSender {
     instance_epoch: i32,
     /// Stop flag for the background OSC listener thread.
     listener_stop: Arc<AtomicBool>,
+    /// This sender's entry in [`LOCAL_RX_RELEASE`] while it listens: the
+    /// stop flag above and the one handoff of what the listener accepted.
+    local_release: Arc<LocalRelease>,
     /// Closed to guarded bundles while a standby or the teardown captures
     /// the live state (`guard::GuardGate`).
     guard_gate: Arc<guard::GuardGate>,
@@ -628,6 +725,7 @@ impl OscSender {
             Arc::clone(&clients),
             Arc::clone(&force_full_next),
         )?;
+        let listener_stop = Arc::new(AtomicBool::new(false));
         Ok(Self {
             socket,
             clients,
@@ -636,7 +734,8 @@ impl OscSender {
             force_full_next,
             telemetry,
             instance_epoch,
-            listener_stop: Arc::new(AtomicBool::new(false)),
+            local_release: LocalRelease::new(Arc::clone(&listener_stop)),
+            listener_stop,
             guard_gate: Default::default(),
             listener_thread: Mutex::new(None),
             rx_port: 0,
@@ -702,10 +801,11 @@ impl OscSender {
             let mut local = LOCAL_RX_RELEASE.lock().unwrap();
             if local
                 .as_ref()
-                .is_some_and(|flag| Arc::ptr_eq(flag, &self.listener_stop))
+                .is_some_and(|entry| Arc::ptr_eq(entry, &self.local_release))
             {
                 *local = None;
             }
+            self.local_release.withdraw_request();
         }
         // Whatever listener ran before is gone, and with it its stream port.
         self.stream_bound = false;
@@ -744,7 +844,15 @@ impl OscSender {
         )?;
         // Register this listener so a same-process successor (mpv track switch)
         // can reclaim the port instantly instead of timing out the UDP yield.
-        *LOCAL_RX_RELEASE.lock().unwrap() = Some(Arc::clone(&stop));
+        {
+            let mut local = LOCAL_RX_RELEASE.lock().unwrap();
+            // The port is this sender's again: what the listener about to
+            // start accepts is handed over afresh, before the entry is
+            // there for a successor to find.
+            self.local_release.rearm();
+            *local = Some(Arc::clone(&self.local_release));
+        }
+        let local_release = Arc::clone(&self.local_release);
         log::info!("OSC listener ready on port {}", rx_port);
 
         // Taken only once the bind above succeeded: a resume that could not
@@ -818,7 +926,7 @@ impl OscSender {
                 let mut decode_errors = WarnLimiter::default();
                 let mut control_errors = WarnLimiter::default();
                 loop {
-                    if stop.load(Ordering::Relaxed) {
+                    if stop.load(Ordering::Acquire) {
                         break;
                     }
                     if let Some(service) = measurement.as_mut() {
@@ -1162,6 +1270,21 @@ impl OscSender {
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
+                // A successor in this process asked for the port
+                // (`bind_rx_socket`): it reads its configuration as soon as
+                // it binds, long before this sender is dropped. Nothing is
+                // dispatched any more, so what was accepted is final: close
+                // the gate (as a standby and the teardown do), write the
+                // handoff once, and only then let go of the port. What still
+                // arrives on the port is dropped with it, never half applied.
+                if stop.load(Ordering::Acquire)
+                    && local_release.handoff_requested.load(Ordering::SeqCst)
+                {
+                    guard_gate.close();
+                    local_release.hand_off_once(|| {
+                        write_live_handoff_sidecar(control.as_ref(), host_handler.as_deref());
+                    });
+                }
                 // Release the ports before this thread ends: whoever joins it
                 // (a standby, a successor in this process) binds them next.
                 feeds.join();
@@ -1174,40 +1297,12 @@ impl OscSender {
         Ok(())
     }
 
-    /// Write the unsaved live-state handoff sidecar so a successor instance
-    /// (a restarting CLI, or the mpv-embedded renderer taking the RX port over)
-    /// picks the changes up. Best-effort and a no-op when there's nothing dirty
-    /// or no config path. Callers must invoke this **while the RX port is still
-    /// held**: the FFI host settles port ownership before reading the config
-    /// (`negotiate_rx_port` → `from_paths` → `load_or_default_with_live`), so a
-    /// sidecar written before the port frees is guaranteed to be consumed.
-    fn write_live_handoff_sidecar(&self) {
-        let Some(control) = self.control.as_ref() else {
-            return;
-        };
-        // Only unsaved changes are worth handing over; a clean state would just
-        // make the successor flag a phantom "unsaved" diff.
-        if !control.config_dirty.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(path) = control.config_path.lock().as_ref().cloned() else {
-            return;
-        };
-        let sidecar = renderer::config::live_sidecar_path(&path);
-        match runtime_control::persist::save_live_config_to_path(
-            control,
-            self.host_handler.as_deref(),
-            &path,
-            &sidecar,
-        ) {
-            Ok(()) => {
-                // A fresh sidecar invalidates any overlay this process consumed
-                // earlier (destroy→create cycles of the FFI host re-read it).
-                renderer::config::clear_live_overlay_cache(&path);
-                log::info!("live state handed off to {}", sidecar.display());
-            }
-            Err(e) => log::warn!("failed to write live-state sidecar: {e}"),
-        }
+    /// Hand this sender's unsaved live state over ([`write_live_handoff_sidecar`]),
+    /// unless it already was since the sender last bound its port.
+    fn hand_off_live_state(&self) {
+        self.local_release.hand_off_once(|| {
+            write_live_handoff_sidecar(self.control.as_ref(), self.host_handler.as_deref());
+        });
     }
 
     /// Enter standby: stop the OSC RX listener (freeing `rx_port` for an
@@ -1231,7 +1326,7 @@ impl OscSender {
         // the gate together leave no moment open between the request and
         // the listener's exit.
         self.guard_gate.close();
-        self.write_live_handoff_sidecar();
+        self.hand_off_live_state();
 
         // Release the RX port: stop + join the listener thread.
         self.listener_stop.store(true, Ordering::Relaxed);
@@ -1358,7 +1453,7 @@ impl Drop for OscSender {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|s| Arc::ptr_eq(s, &self.listener_stop));
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.local_release));
 
         // If we took the RX port over from a standby instance, wake it back up
         // as we release the port (e.g. mpv quitting). Done while the port is
@@ -1383,10 +1478,20 @@ impl Drop for OscSender {
         // the time the port frees up. Skipped on reload_config, whose contract
         // is "discard live state and re-read the config"; kept on a restart
         // that hands the live state over to the next pipeline.
+        //
+        // Not when this sender's state was already handed over with its port
+        // (`LocalRelease`: to a successor in this process, or at a standby it
+        // has not resumed from): whoever took the port owns the live state
+        // now, so a second sidecar would hold a state it never saw, or an
+        // older one than it left, and be picked up by whatever starts next.
+        // If the listener is handing over right now, this waits for it.
         let reloading = sys::ShutdownHandle::is_restart_from_config_requested();
-        if !reloading || sys::ShutdownHandle::is_restart_keeping_live() {
-            self.write_live_handoff_sidecar();
-        }
+        let keep_live = !reloading || sys::ShutdownHandle::is_restart_keeping_live();
+        self.local_release.hand_off_once(|| {
+            if keep_live {
+                write_live_handoff_sidecar(self.control.as_ref(), self.host_handler.as_deref());
+            }
+        });
         if !reloading {
             // Goodbye broadcast: lets clients reconnect to the next instance
             // immediately instead of waiting out their heartbeat timeout.
@@ -1417,6 +1522,44 @@ impl Drop for OscSender {
         if still_port_owner {
             *LOCAL_RX_RELEASE.lock().unwrap() = None;
         }
+    }
+}
+
+/// Write the unsaved live-state handoff sidecar so a successor instance
+/// (a restarting CLI, or the mpv-embedded renderer taking the RX port over)
+/// picks the changes up. Best-effort and a no-op when there's nothing dirty
+/// or no config path. Callers must invoke this **while the RX port is still
+/// held**: the FFI host settles port ownership before reading the config
+/// (`negotiate_rx_port` → `from_paths` → `load_or_default_with_live`), so a
+/// sidecar written before the port frees is guaranteed to be consumed. Called
+/// through [`LocalRelease::hand_off_once`], so one listener's state is
+/// written once: by its own thread for a successor in this process, else by
+/// the standby or the teardown, whichever gives the port up.
+fn write_live_handoff_sidecar(
+    control: Option<&Arc<RendererControl>>,
+    host_handler: Option<&dyn HostControlHandler>,
+) {
+    let Some(control) = control else {
+        return;
+    };
+    // Only unsaved changes are worth handing over; a clean state would just
+    // make the successor flag a phantom "unsaved" diff.
+    if !control.config_dirty.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(path) = control.config_path.lock().as_ref().cloned() else {
+        return;
+    };
+    let sidecar = renderer::config::live_sidecar_path(&path);
+    match runtime_control::persist::save_live_config_to_path(control, host_handler, &path, &sidecar)
+    {
+        Ok(()) => {
+            // A fresh sidecar invalidates any overlay this process consumed
+            // earlier (destroy→create cycles of the FFI host re-read it).
+            renderer::config::clear_live_overlay_cache(&path);
+            log::info!("live state handed off to {}", sidecar.display());
+        }
+        Err(e) => log::warn!("failed to write live-state sidecar: {e}"),
     }
 }
 
@@ -1657,7 +1800,7 @@ mod yield_tests {
             }
             drop(holder);
         });
-        *LOCAL_RX_RELEASE.lock().unwrap() = Some(Arc::clone(&stop));
+        *LOCAL_RX_RELEASE.lock().unwrap() = Some(LocalRelease::new(Arc::clone(&stop)));
 
         let socket = bind_rx_socket(port, true, YIELD_REBIND_BUDGET)
             .expect("reclaims the port from the local listener");
@@ -1832,7 +1975,7 @@ mod yield_tests {
         // A successor reclaimed the port: the registry points at a *different*
         // stop flag than this (now superseded) sender's.
         let successor_stop = Arc::new(AtomicBool::new(false));
-        *LOCAL_RX_RELEASE.lock().unwrap() = Some(Arc::clone(&successor_stop));
+        *LOCAL_RX_RELEASE.lock().unwrap() = Some(LocalRelease::new(successor_stop));
         *RESUME_TARGET.lock().unwrap() = Some(12345);
 
         drop(sender);
@@ -1859,7 +2002,7 @@ mod yield_tests {
         let sender = OscSender::new(target).unwrap();
 
         // This sender is still the current registrant (no handoff happened).
-        *LOCAL_RX_RELEASE.lock().unwrap() = Some(Arc::clone(&sender.listener_stop));
+        *LOCAL_RX_RELEASE.lock().unwrap() = Some(Arc::clone(&sender.local_release));
         let (standby, standby_addr) = sink();
         standby
             .set_read_timeout(Some(Duration::from_secs(5)))
