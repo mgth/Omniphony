@@ -1579,6 +1579,7 @@ dependencies = [
  "anyhow",
  "bridge_api",
  "example_backend",
+ "libc",
  "live_log",
  "log",
  "omniphony-osc-contract",
@@ -1594,6 +1595,7 @@ dependencies = [
  "serde_yaml_ng",
  "socket2",
  "sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

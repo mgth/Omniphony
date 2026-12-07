@@ -72,6 +72,9 @@ serde_yaml_ng = "0.10"
 socket2 = "0.6"
 # The build scripts' BUILD_TIMESTAMP. Already in the build graph through
 # vergen; replaces chrono (unmaintained, RUSTSEC-2026-0543).
+# Windows API bindings (the head-tracker helper lookup asks the loader which
+# module holds the engine). Already in the lockfile through socket2.
+windows-sys = "0.61"
 time = { version = "0.3.47", default-features = false, features = ["std"] }
 vergen-gitcl = { version = "1.0.8", default-features = false, features = ["build"] }
 # Feature level v0_3_49: what cargo's feature unification made effective for
