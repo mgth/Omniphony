@@ -732,6 +732,92 @@ live_input:
         state
     }
 
+    /// The standalone host's run without a bridge names the profile of the
+    /// config the run resolved, the one whose settings it runs: a handed-over
+    /// state stays the running one, and unsaved, when the handoff cached for
+    /// the path is gone by the time the runtime is built.
+    #[test]
+    fn a_run_without_a_bridge_names_the_profile_of_its_resolved_config() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                renderer::config::discard_live_sidecar(&self.0.join("config.yaml"));
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "orender-cli-no-bridge-profile-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).expect("temp dir");
+        let config = dir.0.join("config.yaml");
+        const GRID: &str = "evaluation_cartesian_x_size: 9\n  evaluation_cartesian_y_size: 9\n  evaluation_cartesian_z_size: 5\n";
+        std::fs::write(
+            &config,
+            format!(
+                "active_profile: b\nrender:\n  {GRID}  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  a:\n    binaural:\n      head_tracking:\n        source: nx\n"
+            ),
+        )
+        .expect("write config");
+        std::fs::write(
+            renderer::config::live_sidecar_path(&config),
+            format!(
+                "active_profile: a\nrender:\n  {GRID}  binaural:\n    head_tracking:\n      source: nx\n"
+            ),
+        )
+        .expect("write handoff");
+        // Ports of the test's own, never the default ones a live instance
+        // may be listening on.
+        let rx_port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .and_then(|socket| socket.local_addr())
+            .expect("free port")
+            .port()
+            .to_string();
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("sink socket");
+        let tx_port = sink.local_addr().expect("sink address").port().to_string();
+        let parsed = ParsedCli::parse_from([
+            "orender",
+            "--config",
+            config.to_str().expect("utf-8 path"),
+            "render",
+            "--output-backend",
+            "file",
+            "--bridge-path",
+            "/nonexistent/libnone_bridge.so",
+            "--osc",
+            "--osc-port",
+            &tx_port,
+            "--osc-rx-port",
+            &rx_port,
+            "in.thd",
+        ])
+        .expect("parse render args");
+        let Commands::Render(args) = &parsed.cli.command else {
+            unreachable!("render subcommand")
+        };
+        let run = resolve_effective_decode_args(args, &parsed.cli, &parsed.render_sources())
+            .expect("resolved");
+        assert!(run.live_restored);
+        let host_config = host_config(&run).expect("a run's config");
+        renderer::config::clear_live_overlay_cache(&config);
+
+        let (runtime, _controls) =
+            crate::cli::sync_host::no_bridge_runtime(&host_config, "no bridge")
+                .expect("CLI no-bridge runtime");
+        let control = runtime.control();
+        assert_eq!(control.running_profile().as_deref(), Some("a"));
+        assert_eq!(
+            control.live.read().binaural.tracking.source,
+            renderer::binaural::HeadTrackingSource::Nx
+        );
+        assert!(
+            control
+                .config_dirty
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+
     /// Both hosts come up without a bridge through the same runtime
     /// (`orender_engine::degraded::NoBridgeRuntime`) and publish the same
     /// state — layout, bridge error and path, config path/status/profiles,
@@ -813,9 +899,8 @@ live_input:
         let embedded =
             orender_engine::NoBridgeRuntime::build(orender_engine::NoBridgeSetup::embedded(
                 Some(config.clone()),
-                renderer::config::Config::load_or_default_with_live(&config)
-                    .0
-                    .render,
+                Some(renderer::config::Config::load_or_default_with_live(&config).0),
+                false,
                 None,
                 vec![bridge.into()],
                 48_000,

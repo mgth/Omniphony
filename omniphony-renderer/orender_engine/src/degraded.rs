@@ -20,7 +20,7 @@ use crate::renderer_build::{
     HostStateSeed, SpatialRendererParams, build_spatial_renderer, seed_host_state,
 };
 use anyhow::{Result, anyhow};
-use renderer::config::RenderConfig;
+use renderer::config::Config;
 use renderer::live_params::RendererControl;
 use renderer::spatial_renderer::SpatialRenderer;
 use runtime_control::HostControlHandler;
@@ -48,11 +48,17 @@ pub const NO_BRIDGE_COORDINATE_FORMAT: bridge_api::RCoordinateFormat =
 pub struct NoBridgeSetup {
     /// The config file the host runs on (About, profiles, Save).
     pub config_path: Option<PathBuf>,
-    /// The render section the host resolved: the file with any live-handoff
-    /// sidecar, plus the host's own overrides.
-    pub render_cfg: Option<RenderConfig>,
-    /// Renderer construction params, resolved from `render_cfg` by the host
-    /// (the CLI folds its flags in).
+    /// The config the host runs: the file, or the live handoff restored in
+    /// its place, with the host's own overrides folded into its render
+    /// section. Whole, because the profile published as running and the
+    /// settings it runs are both read from it ([`seed_host_state`]): a
+    /// render section passed apart from the name it belongs to is how a
+    /// fallback came to advertise one profile over another's settings.
+    pub config: Option<Config>,
+    /// `config` came from a live handoff: what runs is unsaved.
+    pub live_restored: bool,
+    /// Renderer construction params, resolved from `config`'s render section
+    /// by the host (the CLI folds its flags in).
     pub renderer_params: SpatialRendererParams,
     /// The host's explicit speaker layout file, if it has one.
     pub speaker_layout_path: Option<PathBuf>,
@@ -61,7 +67,7 @@ pub struct NoBridgeSetup {
     /// plays on it, also one that comes to run later.
     pub speaker_layout_from_host: bool,
     /// The bridge paths the host itself was asked for; the config's come from
-    /// `render_cfg`. Recorded as the live `render.bridge_path(s)`, so a Save
+    /// `config`. Recorded as the live `render.bridge_path(s)`, so a Save
     /// from Studio keeps them instead of erasing them.
     pub requested_bridge_paths: Vec<PathBuf>,
     pub sample_rate: u32,
@@ -76,12 +82,14 @@ pub struct NoBridgeSetup {
 }
 
 impl NoBridgeSetup {
-    /// The embedded host's setup (liborender inside mpv): the inputs it gave
-    /// `Engine::from_paths`, renderer params straight from the config (this
-    /// host has no flags) and the embedded monitoring cadence fallback.
+    /// The embedded host's setup (liborender inside mpv) on a config it has
+    /// in hand: renderer params straight from the config (this host has no
+    /// flags) and the embedded monitoring cadence fallback.
+    #[allow(clippy::too_many_arguments)]
     pub fn embedded(
         config_path: Option<PathBuf>,
-        render_cfg: Option<RenderConfig>,
+        config: Option<Config>,
+        live_restored: bool,
         speaker_layout_path: Option<PathBuf>,
         requested_bridge_paths: Vec<PathBuf>,
         sample_rate: u32,
@@ -89,9 +97,12 @@ impl NoBridgeSetup {
         host_abi: Option<(u32, u32)>,
     ) -> Self {
         Self {
-            renderer_params: SpatialRendererParams::from_render_config(render_cfg.as_ref()),
+            renderer_params: SpatialRendererParams::from_render_config(
+                config.as_ref().and_then(|config| config.render.as_ref()),
+            ),
             config_path,
-            render_cfg,
+            config,
+            live_restored,
             speaker_layout_path,
             speaker_layout_from_host: true,
             requested_bridge_paths,
@@ -103,6 +114,41 @@ impl NoBridgeSetup {
             bridge_error,
             host_abi,
         }
+    }
+
+    /// The embedded host's setup once `Engine::from_paths` has failed on
+    /// `config_path`: the config is read here, after that attempt, as the
+    /// engine read it ([`Config::load_or_default_with_live`]). The attempt
+    /// consumed any live handoff first thing, whatever failed afterwards
+    /// (the layout, the bridge), so this read returns that same handed-over
+    /// state, or a newer one handed over since. A config the host read
+    /// before negotiating the OSC port is not that state: the instance that
+    /// yielded the port wrote its handoff in between.
+    pub fn embedded_after_failed_start(
+        config_path: Option<PathBuf>,
+        speaker_layout_path: Option<PathBuf>,
+        requested_bridge_paths: Vec<PathBuf>,
+        sample_rate: u32,
+        bridge_error: String,
+        host_abi: Option<(u32, u32)>,
+    ) -> Self {
+        let (config, live_restored) = match config_path.as_deref() {
+            Some(path) => {
+                let (config, restored) = Config::load_or_default_with_live(path);
+                (Some(config), restored)
+            }
+            None => (None, false),
+        };
+        Self::embedded(
+            config_path,
+            config,
+            live_restored,
+            speaker_layout_path,
+            requested_bridge_paths,
+            sample_rate,
+            bridge_error,
+            host_abi,
+        )
     }
 }
 
@@ -122,7 +168,10 @@ impl NoBridgeRuntime {
     /// ([`seed_host_state`]) and the bridge error. No OSC yet: a host attaches
     /// its own controls to [`control`](Self::control) first.
     pub fn build(setup: NoBridgeSetup) -> Result<Self> {
-        let render_cfg = setup.render_cfg.as_ref();
+        let render_cfg = setup
+            .config
+            .as_ref()
+            .and_then(|config| config.render.as_ref());
         // As the real engine starts (`layout_choice`), a file that does not
         // load skipped rather than fatal: this runtime exists to report the
         // bridge error, and the host's normal start reports the layout error
@@ -161,7 +210,8 @@ impl NoBridgeRuntime {
             &control,
             &HostStateSeed {
                 config_path: setup.config_path.as_deref(),
-                render_cfg,
+                config: setup.config.as_ref(),
+                live_restored: setup.live_restored,
                 requested_bridge_paths: &setup.requested_bridge_paths,
                 cadence_defaults_hz: setup.cadence_defaults_hz,
             },
@@ -295,6 +345,7 @@ fn truncate_at_char_boundary(s: &mut String, max: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use renderer::config::RenderConfig;
     use renderer::speaker_layout::SpeakerLayout;
     use std::path::Path;
 
@@ -343,17 +394,15 @@ mod tests {
   evaluation_cartesian_z_size: 5
 ";
 
-    fn temp_config(tag: &str) -> (PathBuf, RenderConfig) {
+    fn temp_config(tag: &str) -> (PathBuf, Config) {
         let dir =
             std::env::temp_dir().join(format!("orender-no-bridge-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("config.yaml");
         std::fs::write(&path, CONFIG).expect("write config");
-        let render_cfg = renderer::config::Config::load(&path)
-            .expect("parse config")
-            .render
-            .expect("render section");
-        (path, render_cfg)
+        let config = Config::load(&path).expect("parse config");
+        assert!(config.render.is_some(), "render section");
+        (path, config)
     }
 
     /// The embedded host's no-bridge runtime publishes what the engine would
@@ -366,14 +415,15 @@ mod tests {
     /// starts on is not, but plays at the start, as the profile's own.
     #[test]
     fn only_the_hosts_own_layout_is_the_host_layout() {
-        let (path, render_cfg) = temp_config("host-layout");
+        let (path, config) = temp_config("host-layout");
         let file = path.with_file_name("five-one.yaml");
         let five_one = SpeakerLayout::preset("5.1").unwrap();
         std::fs::write(&file, serde_yaml_ng::to_string(&five_one).unwrap()).unwrap();
         for from_host in [true, false] {
             let mut setup = NoBridgeSetup::embedded(
                 Some(path.clone()),
-                Some(render_cfg.clone()),
+                Some(config.clone()),
+                false,
                 Some(file.clone()),
                 Vec::new(),
                 48_000,
@@ -399,10 +449,11 @@ mod tests {
 
     #[test]
     fn the_embedded_setup_publishes_the_engine_state_and_the_bridge_error() {
-        let (path, render_cfg) = temp_config("embedded");
+        let (path, config) = temp_config("embedded");
         let runtime = NoBridgeRuntime::build(NoBridgeSetup::embedded(
             Some(path.clone()),
-            Some(render_cfg),
+            Some(config),
+            false,
             None,
             vec![PathBuf::from("/nonexistent/libhost_bridge.so")],
             44_100,
@@ -439,13 +490,18 @@ mod tests {
     /// and a layout file that does not load does not keep the runtime down.
     #[test]
     fn the_config_bridge_path_and_layout_stand_in_for_the_host_s() {
-        let (path, mut render_cfg) = temp_config("config-bridge");
+        let (path, mut config) = temp_config("config-bridge");
         let layout = SpeakerLayout::preset("5.1").expect("preset layout");
         let speakers = layout.num_speakers();
-        render_cfg.current_layout = Some(layout);
+        config
+            .render
+            .as_mut()
+            .expect("render section")
+            .current_layout = Some(layout);
         let runtime = NoBridgeRuntime::build(NoBridgeSetup::embedded(
             Some(path),
-            Some(render_cfg),
+            Some(config),
+            false,
             Some(PathBuf::from("/nonexistent/layout.yaml")),
             Vec::new(),
             48_000,
@@ -460,6 +516,226 @@ mod tests {
         );
         assert_eq!(control.editable_layout().num_speakers(), speakers);
         assert_eq!(control.host_abi(), None);
+    }
+
+    /// A directory of the test's own, removed when the test ends, passed or
+    /// not, with whatever handoff is still cached for its config.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("orender-no-bridge-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            Self(dir)
+        }
+
+        fn config(&self) -> PathBuf {
+            self.0.join("config.yaml")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            renderer::config::discard_live_sidecar(&self.config());
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const GRID: &str = "evaluation_cartesian_x_size: 9\n  evaluation_cartesian_y_size: 9\n  evaluation_cartesian_z_size: 5\n";
+
+    fn saved_source(path: &Path, profile: &str) -> Option<String> {
+        Config::load(path)
+            .expect("saved config")
+            .profile_render(profile)
+            .and_then(|render| render.binaural.as_ref())
+            .and_then(|binaural| binaural.head_tracking.as_ref())
+            .and_then(|tracking| tracking.source.clone())
+    }
+
+    /// The embedded host's sequence when its start makes another instance
+    /// yield and then fails: the file has B active (Sony head tracking), the
+    /// host reads it to resolve OSC, the yielding instance hands over A (Nx,
+    /// unsaved), the engine start consumes the handoff and fails, and the
+    /// decoder-less fallback comes up. It runs A: name, settings and unsaved
+    /// mark, and a Save writes A's own source into A. Whatever fails the
+    /// start, the bridge or (before it is even looked for) the layout.
+    #[test]
+    fn the_fallback_of_a_failed_start_runs_the_handed_over_state() {
+        use renderer::binaural::HeadTrackingSource;
+        for failure in ["bridge", "layout"] {
+            let dir = TempDir::new(&format!("post-yield-{failure}"));
+            let path = dir.config();
+            std::fs::write(
+                &path,
+                format!(
+                    "active_profile: b\nrender:\n  {GRID}  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  a:\n    binaural:\n      head_tracking:\n        source: nx\n"
+                ),
+            )
+            .unwrap();
+            // The host's read before it negotiates the port: B.
+            let (before, restored) = Config::load_or_default_with_live(&path);
+            assert_eq!(before.active_profile_name(), "b");
+            assert!(!restored);
+            // The instance that yields the port hands A over.
+            let sidecar = renderer::config::live_sidecar_path(&path);
+            std::fs::write(
+                &sidecar,
+                format!(
+                    "active_profile: a\nrender:\n  {GRID}  binaural:\n    head_tracking:\n      source: nx\n"
+                ),
+            )
+            .unwrap();
+            // The start that fails, after it consumed the handoff.
+            let layout = (failure == "layout").then(|| dir.0.join("missing-layout.yaml"));
+            let bridges = [dir.0.join("missing_bridge.so")];
+            let error =
+                crate::Engine::from_paths(Some(&path), layout.as_deref(), &bridges, None, 48_000)
+                    .err()
+                    .unwrap_or_else(|| panic!("{failure}: the start fails"));
+            let error = format!("{error:#}");
+            assert_eq!(
+                error.contains("missing-layout.yaml"),
+                failure == "layout",
+                "{failure}: {error}"
+            );
+            assert!(
+                !sidecar.exists(),
+                "{failure}: the start consumed the handoff"
+            );
+
+            let runtime = NoBridgeRuntime::build(NoBridgeSetup::embedded_after_failed_start(
+                Some(path.clone()),
+                layout,
+                bridges.to_vec(),
+                48_000,
+                error,
+                None,
+            ))
+            .expect("no-bridge runtime");
+            let control = runtime.control();
+            assert_eq!(control.running_profile().as_deref(), Some("a"), "{failure}");
+            assert_eq!(control.profiles_info().names, ["a", "b"], "{failure}");
+            assert_eq!(
+                control.live.read().binaural.tracking.source,
+                HeadTrackingSource::Nx,
+                "{failure}: the handed-over profile's source"
+            );
+            assert!(
+                control
+                    .config_dirty
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                "{failure}: a handed-over state is unsaved"
+            );
+
+            runtime_control::persist::save_live_config(&control, None).expect("save");
+            assert_eq!(saved_source(&path, "a").as_deref(), Some("nx"), "{failure}");
+            assert_eq!(
+                saved_source(&path, "b").as_deref(),
+                Some("sony"),
+                "{failure}"
+            );
+        }
+    }
+
+    /// Without a handoff the same call runs the file as saved, clean.
+    #[test]
+    fn the_fallback_of_a_failed_start_without_a_handoff_runs_the_file() {
+        use renderer::binaural::HeadTrackingSource;
+        let dir = TempDir::new("no-yield");
+        let path = dir.config();
+        std::fs::write(
+            &path,
+            format!(
+                "active_profile: b\nrender:\n  {GRID}  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  a: {{}}\n"
+            ),
+        )
+        .unwrap();
+        let runtime = NoBridgeRuntime::build(NoBridgeSetup::embedded_after_failed_start(
+            Some(path),
+            None,
+            Vec::new(),
+            48_000,
+            "no bridge".into(),
+            None,
+        ))
+        .expect("no-bridge runtime");
+        let control = runtime.control();
+        assert_eq!(control.running_profile().as_deref(), Some("b"));
+        assert_eq!(
+            control.live.read().binaural.tracking.source,
+            HeadTrackingSource::Sony
+        );
+        assert!(
+            !control
+                .config_dirty
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+
+    /// The runtime is built off the host's thread, some time after the host
+    /// loaded its config: the handoff cached for the path may be another by
+    /// then (a later start consumed a newer one) or gone (a Save). What the
+    /// runtime runs and names is the config it was given, both ways.
+    #[test]
+    fn the_runtime_names_the_profile_of_the_config_it_was_given() {
+        use renderer::binaural::HeadTrackingSource;
+        let dir = TempDir::new("given-config");
+        let path = dir.config();
+        std::fs::write(
+            &path,
+            format!(
+                "active_profile: b\nrender:\n  {GRID}  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  a:\n    binaural:\n      head_tracking:\n        source: nx\n"
+            ),
+        )
+        .unwrap();
+        let handoff = format!(
+            "active_profile: a\nrender:\n  {GRID}  binaural:\n    head_tracking:\n      source: nx\n"
+        );
+        let sidecar = renderer::config::live_sidecar_path(&path);
+        let build = |config: Config, restored: bool| {
+            NoBridgeRuntime::build(NoBridgeSetup::embedded(
+                Some(path.clone()),
+                Some(config),
+                restored,
+                None,
+                Vec::new(),
+                48_000,
+                "no bridge".into(),
+                None,
+            ))
+            .expect("no-bridge runtime")
+            .control()
+        };
+        let state = |control: &RendererControl| {
+            (
+                control.running_profile(),
+                control.live.read().binaural.tracking.source,
+                control
+                    .config_dirty
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+        };
+
+        // Loaded from the file; a handoff naming A is consumed afterwards.
+        let (file, restored) = Config::load_or_default_with_live(&path);
+        assert!(!restored);
+        std::fs::write(&sidecar, &handoff).unwrap();
+        assert!(Config::load_or_default_with_live(&path).1);
+        assert_eq!(
+            state(&build(file, false)),
+            (Some("b".into()), HeadTrackingSource::Sony, false)
+        );
+
+        // Loaded from the handoff, which is forgotten afterwards.
+        let (handed_over, restored) = Config::load_or_default_with_live(&path);
+        assert!(restored);
+        renderer::config::clear_live_overlay_cache(&path);
+        assert_eq!(
+            state(&build(handed_over, true)),
+            (Some("a".into()), HeadTrackingSource::Nx, true)
+        );
     }
 
     #[test]

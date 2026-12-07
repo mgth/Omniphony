@@ -1740,19 +1740,24 @@ pub fn no_bridge_runtime(
     config: &HostConfig,
     bridge_error: &str,
 ) -> Result<(orender_engine::NoBridgeRuntime, Controls)> {
-    let render_cfg = config
-        .resolved_config
-        .as_ref()
-        .and_then(|(resolved, _)| resolved.render.clone());
+    // The config the run resolved, whole: the profile it names and its
+    // render section are published and saved together.
+    let (resolved, live_restored) = match &config.resolved_config {
+        Some((resolved, live_restored)) => (Some(resolved.clone()), *live_restored),
+        None => (None, false),
+    };
     let mut renderer_params =
         orender_engine::renderer_build::SpatialRendererParams::from_render_config(
-            render_cfg.as_ref(),
+            resolved
+                .as_ref()
+                .and_then(|resolved| resolved.render.as_ref()),
         );
     renderer_params.vbap_table = config.vbap_table.clone();
     renderer_params.log_object_positions = config.log_object_positions;
     let mut runtime = orender_engine::NoBridgeRuntime::build(orender_engine::NoBridgeSetup {
         config_path: config.config_path.clone(),
-        render_cfg,
+        config: resolved,
+        live_restored,
         renderer_params,
         speaker_layout_path: config.speaker_layout.clone(),
         speaker_layout_from_host: config.speaker_layout_from_host,

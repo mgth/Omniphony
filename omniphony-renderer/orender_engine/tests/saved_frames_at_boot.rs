@@ -103,7 +103,11 @@ fn a_decoder_less_start_keeps_the_saved_sensors_frames() {
         serde_yaml_ng::from_str("binaural:\n  head_tracking:\n    osc_address: /second\n").unwrap();
     let runtime = orender_engine::NoBridgeRuntime::build(orender_engine::NoBridgeSetup::embedded(
         Some(path),
-        Some(running),
+        Some(Config {
+            render: Some(running),
+            ..Default::default()
+        }),
+        true,
         None,
         vec![],
         48_000,
