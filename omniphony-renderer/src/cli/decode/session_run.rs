@@ -823,9 +823,9 @@ live_input:
     /// state — layout, bridge error and path, config path/status/profiles,
     /// seeded runtime state, catalogues — save for what is each host's own:
     /// the embedded host's C-ABI, the CLI's input pipe, audio/input domains
-    /// and faster monitoring cadence. The embedded setup is the one liborender
-    /// builds (`NoBridgeSetup::embedded`); this host's is the one its run
-    /// without a bridge keeps up.
+    /// and faster monitoring cadence. The embedded setup is liborender's
+    /// (`NoBridgeSetup::embedded`, on the config it reads after its failed
+    /// start); this host's is the one its run without a bridge keeps up.
     #[test]
     fn both_hosts_publish_the_same_no_bridge_state() {
         const HOST_SPECIFIC: &[&str] = &[

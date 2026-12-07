@@ -555,12 +555,13 @@ mod tests {
     }
 
     /// The embedded host's sequence when its start makes another instance
-    /// yield and then fails: the file has B active (Sony head tracking), the
-    /// host reads it to resolve OSC, the yielding instance hands over A (Nx,
-    /// unsaved), the engine start consumes the handoff and fails, and the
-    /// decoder-less fallback comes up. It runs A: name, settings and unsaved
-    /// mark, and a Save writes A's own source into A. Whatever fails the
-    /// start, the bridge or (before it is even looked for) the layout.
+    /// yield and then fails: the file has B active (Sony head tracking) and
+    /// A on OSC, the host reads it to resolve OSC, the yielding instance
+    /// hands over A with an unsaved change (Nx), the engine start consumes
+    /// the handoff and fails, and the decoder-less fallback comes up. It
+    /// runs A: name, settings and unsaved mark, and a Save writes the
+    /// running source into A. Whatever fails the start, the bridge or
+    /// (before it is even looked for) the layout.
     #[test]
     fn the_fallback_of_a_failed_start_runs_the_handed_over_state() {
         use renderer::binaural::HeadTrackingSource;
@@ -570,7 +571,7 @@ mod tests {
             std::fs::write(
                 &path,
                 format!(
-                    "active_profile: b\nrender:\n  {GRID}  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  a:\n    binaural:\n      head_tracking:\n        source: nx\n"
+                    "active_profile: b\nrender:\n  {GRID}  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  a:\n    binaural:\n      head_tracking:\n        source: osc\n"
                 ),
             )
             .unwrap();
@@ -629,6 +630,11 @@ mod tests {
                 "{failure}: a handed-over state is unsaved"
             );
 
+            assert_eq!(
+                saved_source(&path, "a").as_deref(),
+                Some("osc"),
+                "{failure}"
+            );
             runtime_control::persist::save_live_config(&control, None).expect("save");
             assert_eq!(saved_source(&path, "a").as_deref(), Some("nx"), "{failure}");
             assert_eq!(
@@ -686,7 +692,7 @@ mod tests {
         std::fs::write(
             &path,
             format!(
-                "active_profile: b\nrender:\n  {GRID}  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  a:\n    binaural:\n      head_tracking:\n        source: nx\n"
+                "active_profile: b\nrender:\n  {GRID}  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  a:\n    binaural:\n      head_tracking:\n        source: osc\n"
             ),
         )
         .unwrap();

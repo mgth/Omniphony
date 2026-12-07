@@ -333,8 +333,10 @@ fn build_engine(cfg: &OrenderConfig) -> Result<Engine> {
     // sidecar was already consumed in this process (the OSC fields
     // themselves are never live-modified, so either source is correct).
     // It is NOT the state this host ends up running: an instance that yields
-    // the port below hands its live state over after this read. Nothing
-    // that runs or is published may be taken from it.
+    // the port below hands its live state over after this read. Only what
+    // decides the negotiation itself is taken from it (the OSC options, and
+    // whether a bridge resolves); the settings a runtime runs and the
+    // profile it names come from a read made after the negotiation.
     let render_cfg = config_path
         .as_deref()
         .map(|p| orender_engine::Config::load_or_default_with_live(p).0)
@@ -388,11 +390,12 @@ fn build_engine(cfg: &OrenderConfig) -> Result<Engine> {
             // OSC reporter so Studio can show *why* spatial didn't engage —
             // Studio registers normally, so its address is known (no guessing).
             if let Some(opts) = osc_opts {
-                // The config is read again there, as `Engine::from_paths`
-                // just read it: after a yield it is the handed-over state,
-                // which the read before the negotiation (`render_cfg`) is
-                // not. The banner then comes with the profile and the
-                // settings the engine would have run, from one config.
+                // `embedded_after_failed_start` reads the config again, as
+                // `Engine::from_paths` just read it: after a yield it is the
+                // handed-over state, which the read before the negotiation
+                // (`render_cfg`) is not. The banner then comes with the
+                // profile and the settings the engine would have run, from
+                // one config.
                 start_degraded_reporter_global(
                     NoBridgeSetup::embedded_after_failed_start(
                         config_path.clone(),
@@ -1696,22 +1699,25 @@ mod degraded_reporter_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A directory of the test's own, removed when the test ends, passed or
-    /// not.
+    /// A directory of the test's own. When the test ends, passed or not,
+    /// the degraded reporter is stopped (it would keep the port, and the
+    /// module's other test would find it) and the directory removed.
     struct TempDir(PathBuf);
 
     impl Drop for TempDir {
         fn drop(&mut self) {
+            stop_degraded_reporter_global();
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
     /// The decoder-less fallback of a start that made another instance yield
     /// runs the handed-over state, name and settings alike. The file has B
-    /// active (Sony head tracking); the instance holding the port runs A (Nx)
-    /// and hands it over as it yields; the bridge then fails to load. The
-    /// fallback must not advertise A over B's settings from before the
-    /// yield: a Save would write B's source into A.
+    /// active (Sony head tracking) and A on OSC; the instance holding the
+    /// port runs A with an unsaved change (Nx) and hands it over as it
+    /// yields; the bridge then fails to load. The fallback must not
+    /// advertise A over B's settings from before the yield: a Save would
+    /// write B's source into A.
     #[test]
     fn the_fallback_after_a_yield_runs_the_handed_over_state() {
         const GRID: &str = "evaluation_cartesian_x_size: 9\n  evaluation_cartesian_y_size: 9\n  evaluation_cartesian_z_size: 5\n";
@@ -1725,7 +1731,7 @@ mod degraded_reporter_tests {
         std::fs::write(
             &config_path,
             format!(
-                "active_profile: b\nrender:\n  {GRID}  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  a:\n    binaural:\n      head_tracking:\n        source: nx\n"
+                "active_profile: b\nrender:\n  {GRID}  binaural:\n    head_tracking:\n      source: sony\nprofiles:\n  a:\n    binaural:\n      head_tracking:\n        source: osc\n"
             ),
         )
         .expect("write config");
@@ -1790,7 +1796,7 @@ mod degraded_reporter_tests {
             "a handed-over state is unsaved"
         );
 
-        // A Save writes A's own settings into A, and leaves B's alone.
+        // A Save writes A's running settings into A, and leaves B's alone.
         runtime_control::persist::save_live_config(&control, None).expect("save");
         let saved = orender_engine::Config::load(&config_path).expect("saved config");
         let saved_source = |profile: &str| {
@@ -1803,7 +1809,8 @@ mod degraded_reporter_tests {
         assert_eq!(saved_source("a").as_deref(), Some("nx"));
         assert_eq!(saved_source("b").as_deref(), Some("sony"));
 
-        // The Save discarded the consumed handoff with its file.
+        assert!(!dir.0.join("config.live.yaml").exists());
         stop_degraded_reporter_global();
+        assert!(DEGRADED_REPORTER.lock().unwrap().is_none());
     }
 }
