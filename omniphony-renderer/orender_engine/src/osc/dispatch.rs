@@ -215,7 +215,7 @@ pub(crate) fn handle_control_message(
             RuntimeCommand::ReloadConfig => {
                 log::info!("OSC reload_config requested");
                 if sys::shutdown::is_restartable() {
-                    sys::shutdown::request_restart_from_config();
+                    super::guard::request_restart_from_config(control);
                 } else {
                     super::profiles::reload_config_in_place(
                         control,
@@ -1586,6 +1586,185 @@ mod notify_tests {
             !messages.iter().any(|m| m.addr == osc_contract::LOG),
             "and nothing else"
         );
+
+        drop(sender);
+    }
+
+    /// Through the real listener: a guarded bundle is applied whole, in
+    /// order, while the engine instance and profile generation it names are
+    /// current; once either moved (another profile operation, another
+    /// instance) none of it is, and its sender alone is told why. A
+    /// malformed one is refused whole, and a guard alone guards nothing.
+    #[test]
+    fn a_guarded_bundle_is_applied_whole_or_not_at_all() {
+        use crate::osc::test_support::{SERIAL, listening_sender};
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let control = fixture_control();
+        let (sender, port) = listening_sender(&control);
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let send = |packet: rosc::OscPacket| {
+            let bytes = rosc::encoder::encode(&packet).unwrap();
+            client.send_to(&bytes, ("127.0.0.1", port)).unwrap();
+        };
+        let message = |addr: &str, args: Vec<OscType>| {
+            rosc::OscPacket::Message(OscMessage {
+                addr: addr.to_string(),
+                args,
+            })
+        };
+        let guarded = |epoch: i32, generation: i32, content: Vec<rosc::OscPacket>| {
+            let mut all = vec![message(
+                osc_contract::CONTROL_GUARD,
+                vec![OscType::Int(epoch), OscType::Int(generation)],
+            )];
+            all.extend(content);
+            rosc::OscPacket::Bundle(rosc::OscBundle {
+                timetag: rosc::OscTime {
+                    seconds: 0,
+                    fractional: 1,
+                },
+                content: all,
+            })
+        };
+        let rear = |value: f32| {
+            message(
+                osc_contract::CONTROL_ROOM_RATIO_REAR,
+                vec![OscType::Float(value)],
+            )
+        };
+        let applied = || control.live.read().room_ratio_rear;
+        // Everything sent before it has been dispatched once its ack is in.
+        let barrier = |token: i32| {
+            send(message(osc_contract::SYNC, vec![OscType::Int(token)]));
+            awaited(&client, osc_contract::SYNC_ACK).expect("the sync is acked");
+        };
+        let refused = |code: &str| {
+            let reply = awaited(&client, osc_contract::STATE_CONTROL_ERROR)
+                .expect("a refused bundle is answered");
+            assert_eq!(
+                reply.args.first(),
+                Some(&OscType::String(osc_contract::CONTROL_GUARD.into()))
+            );
+            assert_eq!(reply.args.get(1), Some(&OscType::String(code.to_string())));
+            assert_conforms(&reply);
+        };
+
+        let local_port = i32::from(client.local_addr().unwrap().port());
+        send(message(
+            osc_contract::REGISTER,
+            vec![OscType::Int(local_port)],
+        ));
+        send(message(
+            osc_contract::HEARTBEAT,
+            vec![OscType::Int(local_port)],
+        ));
+        let ack = awaited(&client, osc_contract::HEARTBEAT_ACK).expect("the heartbeat is acked");
+        let OscType::Int(epoch) = ack.args[0] else {
+            panic!("an epoch: {:?}", ack.args);
+        };
+        let generation = control.profile_generation() as i32;
+        // Published with the profiles, which is where a client reads it.
+        let profiles: serde_json::Value =
+            serde_json::from_str(&runtime_control::snapshot::profiles_state_json(&control))
+                .unwrap();
+        assert_eq!(profiles["generation"], serde_json::json!(generation as u32));
+        // With the instance it belongs to: the pair a guard carries.
+        assert_eq!(profiles["instance_epoch"], serde_json::json!(epoch));
+
+        // Current: every control, in order.
+        send(guarded(epoch, generation, vec![rear(2.5), rear(3.0)]));
+        barrier(1);
+        assert_eq!(applied(), 3.0);
+
+        // A profile operation carried out since (by anyone), or another
+        // instance: none of it.
+        control.set_profiles_info(control.profiles_info());
+        assert_ne!(control.profile_generation() as i32, generation);
+        send(guarded(epoch, generation, vec![rear(4.0), rear(5.0)]));
+        refused(osc_contract::CONTROL_ERROR_STALE_DESTINATION);
+        let generation = control.profile_generation() as i32;
+        send(guarded(epoch.wrapping_add(1), generation, vec![rear(4.0)]));
+        refused(osc_contract::CONTROL_ERROR_STALE_DESTINATION);
+        barrier(2);
+        assert_eq!(applied(), 3.0);
+
+        // Malformed: refused whole, the valid control in it included.
+        send(guarded(
+            epoch,
+            generation,
+            vec![rear(6.0), message(osc_contract::REGISTER, vec![])],
+        ));
+        refused(osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS);
+        // A guard alone guards nothing.
+        send(message(
+            osc_contract::CONTROL_GUARD,
+            vec![OscType::Int(epoch), OscType::Int(generation)],
+        ));
+        refused(osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS);
+        barrier(3);
+        assert_eq!(applied(), 3.0);
+
+        // Validated again against the current generation: applied.
+        send(guarded(epoch, generation, vec![rear(7.0)]));
+        barrier(4);
+        assert_eq!(applied(), 7.0);
+
+        // A guard that does not open its bundle: refused, and the controls
+        // before it, head tracking's included, are not applied.
+        send(rosc::OscPacket::Bundle(rosc::OscBundle {
+            timetag: rosc::OscTime {
+                seconds: 0,
+                fractional: 1,
+            },
+            content: vec![
+                rear(8.0),
+                message(
+                    osc_contract::CONTROL_GUARD,
+                    vec![OscType::Int(epoch), OscType::Int(generation)],
+                ),
+            ],
+        }));
+        refused(osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS);
+        barrier(5);
+        assert_eq!(applied(), 7.0);
+
+        // Cut short in its last control: none of it, the first included.
+        let whole =
+            rosc::encoder::encode(&guarded(epoch, generation, vec![rear(8.0), rear(9.0)])).unwrap();
+        for cut in [4, 8, 12] {
+            client
+                .send_to(&whole[..whole.len() - cut], ("127.0.0.1", port))
+                .unwrap();
+            barrier(6 + cut as i32);
+            assert_eq!(applied(), 7.0, "cut by {cut}");
+        }
+        // An element whose frame holds bytes it leaves unread, the bundle
+        // reporting nothing left over: none of it either.
+        let mut slack = b"#bundle\0".to_vec();
+        slack.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        let guard = rosc::encoder::encode(&message(
+            osc_contract::CONTROL_GUARD,
+            vec![OscType::Int(epoch), OscType::Int(generation)],
+        ))
+        .unwrap();
+        let mut edit = rosc::encoder::encode(&rear(8.0)).unwrap();
+        edit.extend_from_slice(&[0, 0, 0, 0]);
+        for element in [guard, edit] {
+            slack.extend_from_slice(&(element.len() as u32).to_be_bytes());
+            slack.extend_from_slice(&element);
+        }
+        client.send_to(&slack, ("127.0.0.1", port)).unwrap();
+        barrier(20);
+        assert_eq!(applied(), 7.0, "slack in a framed element");
+
+        // A standby's handoff or the sender's teardown has begun capturing
+        // the live state (the host loop took the standby request, or no flag
+        // is up at all): a bundle validated for what is current is refused.
+        sender.guard_gate.close();
+        send(guarded(epoch, generation, vec![rear(9.5)]));
+        refused(osc_contract::CONTROL_ERROR_STALE_DESTINATION);
+        barrier(30);
+        assert_eq!(applied(), 7.0, "closed for the capture");
 
         drop(sender);
     }

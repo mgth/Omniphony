@@ -14,6 +14,7 @@ mod decode;
 mod dispatch;
 mod export;
 mod gaintable;
+mod guard;
 mod inbound;
 mod measurement;
 mod metadata_emit;
@@ -393,6 +394,9 @@ pub struct OscSender {
     instance_epoch: i32,
     /// Stop flag for the background OSC listener thread.
     listener_stop: Arc<AtomicBool>,
+    /// Closed to guarded bundles while a standby or the teardown captures
+    /// the live state (`guard::GuardGate`).
+    guard_gate: Arc<guard::GuardGate>,
     /// Join handle for the background OSC listener thread.
     listener_thread: Mutex<Option<JoinHandle<()>>>,
     /// RX port the listener last bound, so `resume` re-acquires the same one.
@@ -495,6 +499,79 @@ impl WarnLimiter {
     }
 }
 
+/// Apply one control message from `src` and tell it what became of it: the
+/// path of a lone control and of each control of a guarded bundle. While a
+/// measurement session owns the renderer (`measuring`), none is applied. A
+/// guard alone, outside a bundle, guards nothing and is refused.
+/// A control refused before it reaches its handler. A lone guard is
+/// malformed whatever the engine is doing: said first, so a client is not
+/// told to retry what can never be valid.
+fn refused_before_dispatch(addr: &str, measuring: bool) -> Option<ControlOutcome> {
+    if addr == osc_contract::CONTROL_GUARD {
+        Some(ControlOutcome::Invalid(
+            "a guard opens a bundle; sent alone it guards nothing".into(),
+        ))
+    } else if measuring {
+        Some(ControlOutcome::NotAllowed(
+            "a measurement session owns the renderer; end it before changing settings".into(),
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod refused_before_dispatch_tests {
+    use super::*;
+
+    /// A lone guard is invalid, a measurement running or not; other
+    /// controls are refused only while one runs.
+    #[test]
+    fn a_lone_guard_is_invalid_before_the_measurement_lock() {
+        for measuring in [false, true] {
+            assert!(matches!(
+                refused_before_dispatch(osc_contract::CONTROL_GUARD, measuring),
+                Some(ControlOutcome::Invalid(_))
+            ));
+        }
+        assert!(refused_before_dispatch(osc_contract::CONTROL_ROOM_RATIO_REAR, false).is_none());
+        assert!(matches!(
+            refused_before_dispatch(osc_contract::CONTROL_ROOM_RATIO_REAR, true),
+            Some(ControlOutcome::NotAllowed(_))
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_control(
+    msg: &OscMessage,
+    src: &Peer,
+    ctrl: &Arc<RendererControl>,
+    measuring: bool,
+    host: Option<&Arc<dyn HostControlHandler>>,
+    realtime_seq: &mut RealtimeSeqState,
+    socket: &Arc<UdpSocket>,
+    clients: &Arc<OscClientRegistry>,
+    gaintable_cache: &Arc<GaintableCache>,
+    control_errors: &mut WarnLimiter,
+) {
+    let outcome = if let Some(refused) = refused_before_dispatch(&msg.addr, measuring) {
+        refused
+    } else {
+        handle_control_message(
+            msg,
+            src,
+            ctrl,
+            host,
+            realtime_seq,
+            socket,
+            clients,
+            gaintable_cache,
+        )
+    };
+    report_control_outcome(socket, src, &msg.addr, outcome, control_errors);
+}
+
 /// Tell the sender of a control message what became of it, when it was not
 /// applied ([`osc_contract::STATE_CONTROL_ERROR`]). Every refusal is answered:
 /// the reply goes to the one sender, the way the message came. The log is held
@@ -560,6 +637,7 @@ impl OscSender {
             telemetry,
             instance_epoch,
             listener_stop: Arc::new(AtomicBool::new(false)),
+            guard_gate: Default::default(),
             listener_thread: Mutex::new(None),
             rx_port: 0,
             standby_stop: Arc::new(AtomicBool::new(false)),
@@ -603,6 +681,9 @@ impl OscSender {
         let host_handler = self.host_handler.clone();
         let force_full_next = Arc::clone(&self.force_full_next);
         let instance_epoch = self.instance_epoch;
+        if let Some(ctrl) = &control {
+            ctrl.set_instance_epoch(instance_epoch);
+        }
         let stop = Arc::clone(&self.listener_stop);
 
         if let Some(handle) = self.listener_thread.lock().unwrap().take() {
@@ -670,6 +751,9 @@ impl OscSender {
         // re-acquire the port re-arms standby, and the next attempt must still
         // adopt the handoff.
         let adopt_live = std::mem::take(&mut self.adopt_live_on_listen);
+        // A listener of its own from here on, serving what is current.
+        self.guard_gate.open();
+        let guard_gate = Arc::clone(&self.guard_gate);
 
         let handle = std::thread::Builder::new()
             .name("osc-listener".into())
@@ -963,25 +1047,85 @@ impl OscSender {
                                     if msg.addr.starts_with("/omniphony/control/") =>
                                 {
                                     if let Some(ref ctrl) = control {
-                                        let outcome = if measurement.as_ref().is_some_and(|service| service.active()) {
-                                            ControlOutcome::NotAllowed("a measurement session owns the renderer; end it before changing settings".into())
-                                        } else { handle_control_message(
+                                        let measuring = measurement.as_ref().is_some_and(|service| service.active());
+                                        apply_control(
                                             &msg,
                                             src,
                                             ctrl,
+                                            measuring,
                                             host_handler.as_ref(),
                                             &mut realtime_seq,
                                             &socket,
                                             &clients,
                                             &gaintable_cache,
-                                        ) };
-                                        report_control_outcome(
-                                            &socket,
-                                            src,
-                                            &msg.addr,
-                                            outcome,
                                             &mut control_errors,
                                         );
+                                    }
+                                }
+
+                                // A guarded bundle (osc_contract::CONTROL_GUARD):
+                                // its controls, all of them in order, only
+                                // while the engine instance and the profile
+                                // generation they were validated for are
+                                // current. Checked here, in the thread that
+                                // also carries out profile operations.
+                                // Any bundle holding a guard comes here, a
+                                // misplaced one included: refused before
+                                // anything in it is applied.
+                                Ok((unconsumed, OscPacket::Bundle(bundle))) if guard::holds_guard(&bundle) => {
+                                    if let Some(ref ctrl) = control {
+                                        // Held to the bundle's last control: a
+                                        // capture that closes the gate waits.
+                                        let _applying = guard_gate.applying();
+                                        let current = guard::Current {
+                                            instance_epoch,
+                                            profile_generation: ctrl.profile_generation(),
+                                            ending: guard_gate.is_closed()
+                                                || guard::ending(
+                                                    sys::ShutdownHandle::is_restart_from_config_requested(),
+                                                    sys::shutdown::is_standby_requested(),
+                                                    sys::ShutdownHandle::is_requested(),
+                                                    sys::shutdown::is_restartable(),
+                                                ),
+                                            // A clock that cannot be read
+                                            // takes every dated bundle as
+                                            // future: only immediate ones
+                                            // pass.
+                                            now: rosc::OscTime::try_from(std::time::SystemTime::now())
+                                                .unwrap_or(rosc::OscTime { seconds: 0, fractional: 0 }),
+                                        };
+                                        match guard::check(&bundle, unconsumed, current) {
+                                            Ok(controls) => {
+                                                let measuring = measurement.as_ref().is_some_and(|service| service.active());
+                                                for msg in controls {
+                                                    apply_control(
+                                                        msg,
+                                                        src,
+                                                        ctrl,
+                                                        measuring,
+                                                        host_handler.as_ref(),
+                                                        &mut realtime_seq,
+                                                        &socket,
+                                                        &clients,
+                                                        &gaintable_cache,
+                                                        &mut control_errors,
+                                                    );
+                                                }
+                                            }
+                                            Err(refusal) => {
+                                                control_errors.report(format_args!(
+                                                    "OSC: guarded bundle from {src}: {}",
+                                                    refusal.message
+                                                ));
+                                                send_control_error(
+                                                    &socket,
+                                                    src,
+                                                    osc_contract::CONTROL_GUARD,
+                                                    refusal.code,
+                                                    &refusal.message,
+                                                );
+                                            }
+                                        }
                                     }
                                 }
 
@@ -1081,6 +1225,12 @@ impl OscSender {
         // (or any unsaved edit) made in this instance was stranded in memory and
         // mpv came up on the stale on-disk config. Mirrors the `Drop` handoff,
         // except we stay alive and keep our in-memory state for a later resume.
+        // The gate closes the listener to guarded bundles from before the
+        // capture until the listener has exited. The host loop takes the
+        // standby request only after this returns, so the pending flag and
+        // the gate together leave no moment open between the request and
+        // the listener's exit.
+        self.guard_gate.close();
         self.write_live_handoff_sidecar();
 
         // Release the RX port: stop + join the listener thread.
@@ -1222,6 +1372,12 @@ impl Drop for OscSender {
             send_resume_to_standby();
         }
 
+        // Whatever ends this sender (a quit, a restart, the end of a run, an
+        // embedded host destroying its engine), no guarded bundle is applied
+        // from here on: not into the state being handed off, nor after it.
+        // Closed before the restart mode is read: a bundle being applied may
+        // end with `reload_config`, and its request must be seen here.
+        self.guard_gate.close();
         // Graceful-shutdown handoff, done while the RX port is still held so a
         // successor polling for the port is guaranteed to see the sidecar by
         // the time the port frees up. Skipped on reload_config, whose contract
@@ -1552,7 +1708,10 @@ mod yield_tests {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let control = renderer::test_support::fixture_control();
         let (mut sender, port) = super::test_support::listening_sender(&control);
+        assert!(!sender.guard_gate.is_closed());
         sender.enter_standby();
+        // Closed to guarded bundles from before the handoff was captured.
+        assert!(sender.guard_gate.is_closed());
 
         // The taker: still on the port for a moment after its "resume".
         let taker = UdpSocket::bind(("0.0.0.0", port)).expect("the standby released the port");
@@ -1564,6 +1723,10 @@ mod yield_tests {
         release.join().unwrap();
 
         assert!(sender.is_listening());
+        assert!(
+            !sender.guard_gate.is_closed(),
+            "the resumed listener serves guards"
+        );
         // A listener started on a raised stop flag would be gone by now.
         std::thread::sleep(Duration::from_millis(600));
         assert!(
@@ -1574,6 +1737,10 @@ mod yield_tests {
             UdpSocket::bind(("0.0.0.0", port)).is_err(),
             "the resumed listener let go of the port"
         );
+        // The teardown closes it before it captures the handoff.
+        let gate = Arc::clone(&sender.guard_gate);
+        drop(sender);
+        assert!(gate.is_closed());
     }
 
     /// A resume that cannot re-acquire the port re-arms standby and tries again

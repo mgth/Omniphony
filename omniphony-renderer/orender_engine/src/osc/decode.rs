@@ -18,10 +18,104 @@ use rosc::{OscError, OscPacket};
 use runtime_control::osc_contract::nesting;
 
 /// Decode a datagram received from the network: `rosc::decoder::decode_udp`,
-/// refusing first what nests deeper than [`nesting::MAX_NESTING`].
+/// refusing first what nests deeper than [`nesting::MAX_NESTING`], then a
+/// bundle that does not decode whole ([`bundle_whole`]), and any message
+/// whose type tags are malformed ([`type_tags_well_formed`]).
 pub(crate) fn decode_datagram(datagram: &[u8]) -> Result<(&[u8], OscPacket), OscError> {
     nesting::check(datagram).map_err(OscError::BadPacket)?;
-    rosc::decoder::decode_udp(datagram)
+    let decoded = rosc::decoder::decode_udp(datagram)?;
+    match &decoded {
+        (_, OscPacket::Bundle(_)) => bundle_whole(datagram),
+        (_, OscPacket::Message(_)) => type_tags_well_formed(datagram),
+    }
+    .map_err(OscError::BadPacket)?;
+    Ok(decoded)
+}
+
+/// Refuse a message whose type-tag string does not open with `,`, or opens
+/// an array it never closes. `rosc` skips the first character of the string
+/// whatever it is, and drops the frames of arrays left open, keeping their
+/// content as top-level arguments: `[ii` decodes as two integers. A control
+/// (a guard among them) would then take arguments its sender never wrote.
+/// An unknown tag, or a `]` with no `[`, `rosc` already refuses.
+///
+/// Called on a message `rosc` has decoded, so its address and type-tag
+/// strings are terminated.
+fn type_tags_well_formed(message: &[u8]) -> Result<(), &'static str> {
+    let Some(address_end) = message.iter().position(|&b| b == 0) else {
+        return Err("a message with no address");
+    };
+    // The address, its terminator and its padding to four bytes.
+    let tags_start = (address_end + 4) & !3;
+    let tags = message.get(tags_start..).unwrap_or_default();
+    let tags = &tags[..tags.iter().position(|&b| b == 0).unwrap_or(tags.len())];
+    let Some((b',', tags)) = tags.split_first() else {
+        return Err("a message whose type tags do not open with ','");
+    };
+    let mut open = 0usize;
+    for &tag in tags {
+        match tag {
+            b'[' => open += 1,
+            b']' => {
+                open = open
+                    .checked_sub(1)
+                    .ok_or("a message closing an array it never opened")?;
+            }
+            _ => {}
+        }
+    }
+    if open != 0 {
+        return Err("a message opening an array it never closes");
+    }
+    Ok(())
+}
+
+const BUNDLE_TAG: &[u8] = b"#bundle\0";
+
+/// Refuse a bundle that is not framed whole, at any depth: one whose last
+/// element is cut short or followed by stray bytes, or holding an element
+/// that leaves bytes of its own frame unread. `rosc` decodes such a bundle
+/// as the elements before the break, or takes an element without looking at
+/// the rest of its frame, so what follows the break would go unseen: a guard
+/// further on, or the end of what a guard was meant to cover. A bundle is
+/// applied whole or not at all, by the guard and by every other route
+/// (head tracking among them).
+///
+/// Called after the nesting check, so its recursion is bounded by
+/// [`nesting::MAX_NESTING`]. Decodes each message a second time, on the
+/// control path only.
+fn bundle_whole(bundle: &[u8]) -> Result<(), &'static str> {
+    // The tag, padded to four bytes as it is, and the time tag.
+    let mut at = BUNDLE_TAG.len() + 8;
+    if bundle.len() < at || !bundle.starts_with(BUNDLE_TAG) {
+        return Err("a bundle cut short in its header");
+    }
+    while at < bundle.len() {
+        let Some(size) = bundle.get(at..at + 4) else {
+            return Err("a bundle element cut short in its size");
+        };
+        let size = u32::from_be_bytes(size.try_into().expect("four bytes")) as usize;
+        let start = at + 4;
+        let Some(element) = start
+            .checked_add(size)
+            .and_then(|end| bundle.get(start..end))
+        else {
+            return Err("a bundle element runs past its bundle");
+        };
+        if element.starts_with(BUNDLE_TAG) {
+            bundle_whole(element)?;
+        } else {
+            match rosc::decoder::decode_udp(element) {
+                Ok(([], OscPacket::Message(_))) => type_tags_well_formed(element)?,
+                Ok((_, OscPacket::Message(_))) => {
+                    return Err("a bundle element leaves bytes of its frame unread");
+                }
+                _ => return Err("a bundle element does not decode"),
+            }
+        }
+        at = start + size;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -193,6 +287,172 @@ mod tests {
                     check(&corrupted);
                 }
             }
+        }
+    }
+
+    /// `bundle(content)` encoded, its element `index` given `extra` bytes
+    /// more of frame than it fills (zeros, after the message): what `rosc`
+    /// decodes as the message alone, the outer bundle reporting nothing
+    /// left over.
+    fn with_slack(content: Vec<OscPacket>, index: usize, extra: usize) -> Vec<u8> {
+        let mut datagram = b"#bundle\0".to_vec();
+        datagram.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        for (i, packet) in content.iter().enumerate() {
+            let mut element = encoded(packet);
+            if i == index {
+                element.extend(std::iter::repeat_n(0, extra));
+            }
+            datagram.extend_from_slice(&(element.len() as u32).to_be_bytes());
+            datagram.extend_from_slice(&element);
+        }
+        datagram
+    }
+
+    fn sensor(x: f32) -> OscPacket {
+        OscPacket::Message(OscMessage {
+            addr: "/android/rotationvector".into(),
+            args: vec![OscType::Float(x), OscType::Float(0.0), OscType::Float(0.0)],
+        })
+    }
+
+    /// A message element whose frame holds bytes the message leaves unread
+    /// is refused, though `rosc` alone decodes the bundle with nothing left
+    /// over.
+    #[test]
+    fn an_element_with_bytes_left_in_its_frame_is_refused() {
+        let datagram = with_slack(vec![message(vec![]), message(vec![OscType::Int(1)])], 0, 4);
+        let (rest, _) = rosc::decoder::decode_udp(&datagram).expect("rosc takes it");
+        assert!(rest.is_empty(), "rosc reports nothing left over");
+        assert!(refusal(&datagram).is_some());
+        assert!(decode_datagram(&with_slack(vec![message(vec![])], 0, 0)).is_ok());
+    }
+
+    /// A bundle whose later element is cut short decodes, with `rosc`, as
+    /// its earlier elements: refused whole, whatever was cut.
+    #[test]
+    fn a_bundle_cut_in_a_later_element_is_refused() {
+        let whole = encoded(&bundle(vec![
+            message(vec![]),
+            message(vec![OscType::Int(1)]),
+        ]));
+        assert!(decode_datagram(&whole).is_ok());
+        for cut in 1..12 {
+            assert!(
+                refusal(&whole[..whole.len() - cut]).is_some(),
+                "cut by {cut}"
+            );
+        }
+        // Stray bytes after the last element: as much refused.
+        let mut stray = whole.clone();
+        stray.extend_from_slice(&[0, 0, 0, 1]);
+        assert!(refusal(&stray).is_some());
+    }
+
+    /// The same, one bundle down: an element with slack, or cut short,
+    /// inside a nested bundle refuses the datagram.
+    #[test]
+    fn a_nested_bundle_not_framed_whole_is_refused() {
+        let inner = with_slack(vec![message(vec![])], 0, 4);
+        let mut datagram = encoded(&bundle(vec![message(vec![])]));
+        datagram.extend_from_slice(&(inner.len() as u32).to_be_bytes());
+        datagram.extend_from_slice(&inner);
+        assert!(refusal(&datagram).is_some());
+
+        let whole_inner = encoded(&bundle(vec![
+            message(vec![]),
+            message(vec![OscType::Int(1)]),
+        ]));
+        let mut datagram = encoded(&bundle(vec![message(vec![])]));
+        let cut_inner = &whole_inner[..whole_inner.len() - 4];
+        datagram.extend_from_slice(&(cut_inner.len() as u32).to_be_bytes());
+        datagram.extend_from_slice(cut_inner);
+        assert!(refusal(&datagram).is_some());
+
+        let nested = encoded(&bundle(vec![
+            message(vec![]),
+            bundle(vec![message(vec![])]),
+        ]));
+        assert!(decode_datagram(&nested).is_ok());
+    }
+
+    /// A head-tracking feed comes as bundles too, and is routed by what
+    /// decodes: a sensor reading followed by a broken element is refused
+    /// before any route sees the reading, as a guarded bundle is.
+    #[test]
+    fn a_sensor_bundle_not_framed_whole_is_refused() {
+        let whole = encoded(&bundle(vec![sensor(0.5), sensor(0.6)]));
+        assert!(decode_datagram(&whole).is_ok());
+        assert!(refusal(&whole[..whole.len() - 4]).is_some());
+        assert!(refusal(&with_slack(vec![sensor(0.5), sensor(0.6)], 0, 8)).is_some());
+    }
+
+    /// `message` encoded, its type-tag string replaced by `tags` (padded as
+    /// the encoder pads it), the arguments left as they were.
+    fn with_tags(message: &OscPacket, tags: &[u8]) -> Vec<u8> {
+        let encoded = encoded(message);
+        let address_end = encoded.iter().position(|&b| b == 0).unwrap();
+        let tags_start = (address_end + 4) & !3;
+        let old_end = encoded[tags_start..].iter().position(|&b| b == 0).unwrap() + tags_start;
+        let args_start = (old_end + 4) & !3;
+        let mut out = encoded[..tags_start].to_vec();
+        out.extend_from_slice(tags);
+        out.push(0);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        out.extend_from_slice(&encoded[args_start..]);
+        out
+    }
+
+    fn element_of(element: &[u8]) -> Vec<u8> {
+        let mut datagram = encoded(&bundle(vec![message(vec![])]));
+        datagram.extend_from_slice(&(element.len() as u32).to_be_bytes());
+        datagram.extend_from_slice(element);
+        datagram
+    }
+
+    /// `rosc` reads type tags leniently: it skips their first character
+    /// whatever it is, and an array left open hands its content up as
+    /// top-level arguments. Both would give a control (a guard among them)
+    /// arguments its sender never wrote: refused, alone, as a bundle's
+    /// element, and one bundle down.
+    #[test]
+    fn malformed_type_tags_are_refused() {
+        let two = message(vec![OscType::Int(1), OscType::Int(2)]);
+        for tags in [&b"[ii"[..], b",[ii", b",i[i", b"xii", b"ii", b"", b"[[ii]"] {
+            let lone = with_tags(&two, tags);
+            if let Ok((_, OscPacket::Message(m))) = rosc::decoder::decode_udp(&lone) {
+                // What rosc alone would let through.
+                assert!(m.args.len() <= 2, "{m:?}");
+            }
+            let shown = String::from_utf8_lossy(tags);
+            assert!(refusal(&lone).is_some(), "alone: {shown}");
+            assert!(refusal(&element_of(&lone)).is_some(), "element: {shown}");
+            let nested = element_of(&element_of(&lone));
+            assert!(refusal(&nested).is_some(), "nested: {shown}");
+        }
+        // The shapes rosc itself refuses stay refused.
+        assert!(refusal(&with_tags(&two, b",ii]")).is_some());
+        // What a well-formed sender writes still decodes.
+        assert_eq!(decode_datagram(&with_tags(&two, b",ii")).unwrap().1, two);
+        let array = message(vec![OscType::Array(OscArray {
+            content: vec![OscType::Int(1), OscType::Int(2)],
+        })]);
+        assert!(decode_datagram(&encoded(&array)).is_ok());
+        assert!(decode_datagram(&element_of(&encoded(&array))).is_ok());
+        assert!(decode_datagram(&encoded(&message(vec![]))).is_ok());
+    }
+
+    /// Why the check is needed: `rosc` alone decodes both shapes as two
+    /// integers, a guard's arguments, from an array left open and from tags
+    /// whose comma was replaced.
+    #[test]
+    fn rosc_alone_takes_the_malformed_shapes() {
+        let two = message(vec![OscType::Int(1), OscType::Int(2)]);
+        for tags in [&b",[ii"[..], b"xii"] {
+            let (_, packet) = rosc::decoder::decode_udp(&with_tags(&two, tags)).unwrap();
+            assert_eq!(packet, two, "{}", String::from_utf8_lossy(tags));
+            assert!(refusal(&with_tags(&two, tags)).is_some());
         }
     }
 }
