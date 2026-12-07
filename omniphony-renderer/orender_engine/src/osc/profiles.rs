@@ -355,19 +355,20 @@ pub(crate) fn handle_profile_message(
 /// layout it was given, else 7.1.4), not the layout of the profile left.
 /// Errors instead of falling back so the switch handler can refuse a
 /// profile whose layout file is gone rather than half-applying its params
-/// on the previous layout.
+/// on the previous layout. Whichever it is, it gets the radius the
+/// profile's room in metres stands for.
 fn resolve_profile_layout(
     render: &renderer::config::RenderConfig,
     control: &RendererControl,
 ) -> anyhow::Result<renderer::speaker_layout::SpeakerLayout> {
-    if let Some(layout) = render.current_layout.clone() {
-        return Ok(layout);
-    }
-    match render.speaker_layout.as_ref() {
-        Some(path) => renderer::speaker_layout::SpeakerLayout::from_file(path)
-            .map_err(|e| anyhow::anyhow!("layout '{}' failed to load: {e}", path.display())),
-        None => control.default_layout(),
-    }
+    let mut layout = match (&render.current_layout, &render.speaker_layout) {
+        (Some(layout), _) => layout.clone(),
+        (None, Some(path)) => renderer::speaker_layout::SpeakerLayout::from_file(path)
+            .map_err(|e| anyhow::anyhow!("layout '{}' failed to load: {e}", path.display()))?,
+        (None, None) => control.default_layout()?,
+    };
+    render.fit_layout_to_room(&mut layout);
+    Ok(layout)
 }
 
 /// Everything about a profile's section a switch to it can fail on, checked
@@ -1472,32 +1473,67 @@ mod tests {
     }
 
     /// A profile stored with its room in metres is switched to as it loads:
-    /// its layout's radius derived from the room, not the radius its
-    /// section was copied with; and an obsolete ratio next to valid metres
-    /// does not refuse it.
+    /// whichever layout it plays on (its own, the file it links, 7.1.4, the
+    /// host's) gets the radius derived from the room, not the radius it was
+    /// stored or loaded with; and an obsolete ratio next to valid metres
+    /// does not refuse it. On a plain switch, a save-and-switch, a reload.
     #[test]
     fn a_switch_stages_the_targets_room_as_it_loads() {
-        let (path, control) = running_a_over_a_file_on_b("room");
-        let mut config = Config::load(&path).unwrap();
-        let c = config.profiles.get_mut("c").unwrap();
-        c.room_width_m = Some(8.0);
-        c.room_ratio = Some("not a ratio".into());
-        if let Some(layout) = c.current_layout.as_mut() {
-            layout.radius_m = 1.0;
+        for layout in ["embedded", "linked", "none", "host"] {
+            for way in ["switch", "save", "reload"] {
+                let tag = format!("room-{layout}-{way}");
+                let (path, control) = running_a_over_a_file_on_b(&tag);
+                let mut config = Config::load(&path).unwrap();
+                let linked = path.with_file_name("linked.yaml");
+                let mut one_metre = SpeakerLayout::preset("5.1").unwrap();
+                one_metre.radius_m = 1.0;
+                one_metre.save_to_file(&linked).unwrap();
+                let c = config.profiles.get_mut("c").unwrap();
+                c.room_width_m = Some(8.0);
+                c.room_ratio = Some("not a ratio".into());
+                match layout {
+                    "embedded" => {
+                        if let Some(layout) = c.current_layout.as_mut() {
+                            layout.radius_m = 1.0;
+                        }
+                    }
+                    "linked" => {
+                        c.current_layout = None;
+                        c.speaker_layout = Some(linked.clone());
+                    }
+                    _ => c.current_layout = None,
+                }
+                if layout == "host" {
+                    control.set_default_layout(one_metre.clone());
+                }
+                if way == "reload" {
+                    config.switch_profile("c").unwrap();
+                }
+                config.save(&path).unwrap();
+                let errors = match way {
+                    "reload" => {
+                        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+                        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+                        let cache = Arc::new(GaintableCache::new());
+                        reload_config_in_place(&control, None, &socket, &clients, &cache);
+                        Vec::new()
+                    }
+                    "save" => run(
+                        &control,
+                        osc_contract::CONTROL_PROFILE_SWITCH,
+                        &["c", "save"],
+                    ),
+                    _ => run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["c"]),
+                };
+                assert_eq!(
+                    control.running_profile().as_deref(),
+                    Some("c"),
+                    "{tag}: {errors:?}"
+                );
+                assert_eq!(control.editable_layout().radius_m, 4.0, "{tag}");
+                let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            }
         }
-        config.save(&path).unwrap();
-        let errors = run(
-            &control,
-            osc_contract::CONTROL_PROFILE_SWITCH,
-            &["c", "save"],
-        );
-        assert_eq!(
-            control.running_profile().as_deref(),
-            Some("c"),
-            "{errors:?}"
-        );
-        assert_eq!(control.editable_layout().radius_m, 4.0);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// A host given a layout explicitly plays a profile without a layout on

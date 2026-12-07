@@ -625,7 +625,8 @@ fn seed_stored_frames(
         if !live.binaural.tracking.frames.set(sensor.clone(), frame) {
             log::warn!(
                 "head tracking: the frame stored for {sensor:?} is not applied: \
-                 {} sensors are calibrated in this session already",
+                 {} sensors of its kind (calibrated, or neutral) are recorded in this session \
+                 already",
                 renderer::binaural::KnownFrames::MAX
             );
         }

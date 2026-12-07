@@ -667,7 +667,7 @@ impl Engine {
         };
         let mut render_cfg = loaded_cfg.and_then(|c| c.render);
 
-        let layout = if let Some(p) = speaker_layout_path {
+        let mut layout = if let Some(p) = speaker_layout_path {
             SpeakerLayout::from_file(p)?
         } else if let Some(l) = render_cfg.as_ref().and_then(|c| c.current_layout.clone()) {
             l
@@ -675,10 +675,14 @@ impl Engine {
             SpeakerLayout::preset("7.1.4")?
         };
         // A layout given explicitly is the one this host plays a profile
-        // without a layout on, also when one comes to run later.
+        // without a layout on, also when one comes to run later (as given:
+        // each profile fits it to its own room).
         let host_layout = speaker_layout_path
             .filter(|_| speaker_layout_from_host)
             .map(|_| layout.clone());
+        if let Some(render) = render_cfg.as_ref() {
+            render.fit_layout_to_room(&mut layout);
+        }
 
         // Resolve the bridges with the shared strict policy (identical for
         // the CLI and this FFI/mpv host): explicitly requested paths (FFI

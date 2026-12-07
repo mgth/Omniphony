@@ -217,19 +217,24 @@ fn resolve_layout(
     explicit: Option<&Path>,
     render_cfg: Option<&RenderConfig>,
 ) -> Result<SpeakerLayout> {
+    let mut layout = None;
     if let Some(path) = explicit {
         match SpeakerLayout::from_file(path) {
-            Ok(layout) => return Ok(layout),
+            Ok(loaded) => layout = Some(loaded),
             Err(e) => log::warn!(
                 "speaker layout '{}' did not load ({e:#}); the no-bridge runtime uses the configured layout",
                 path.display()
             ),
         }
     }
-    match render_cfg.and_then(|c| c.current_layout.clone()) {
-        Some(layout) => Ok(layout),
-        None => SpeakerLayout::preset("7.1.4"),
+    let mut layout = match layout.or_else(|| render_cfg.and_then(|c| c.current_layout.clone())) {
+        Some(layout) => layout,
+        None => SpeakerLayout::preset("7.1.4")?,
+    };
+    if let Some(render) = render_cfg {
+        render.fit_layout_to_room(&mut layout);
     }
+    Ok(layout)
 }
 
 /// Upper bound of the bridge error text carried in the live state. abi_stable
@@ -311,6 +316,32 @@ fn truncate_at_char_boundary(s: &mut String, max: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The layout a start plays on, whichever it is (the host's file, the
+    /// config's own, 7.1.4), has the radius the room in metres stands for.
+    #[test]
+    fn the_start_layout_fits_the_room_in_metres() {
+        let dir = std::env::temp_dir().join(format!("orender-start-room-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("layout.yaml");
+        let mut one_metre = SpeakerLayout::preset("5.1").unwrap();
+        one_metre.radius_m = 1.0;
+        one_metre.save_to_file(&file).unwrap();
+        let mut render = RenderConfig {
+            room_width_m: Some(8.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_layout(Some(&file), Some(&render)).unwrap().radius_m,
+            4.0
+        );
+        assert_eq!(resolve_layout(None, Some(&render)).unwrap().radius_m, 4.0);
+        render.current_layout = Some(one_metre.clone());
+        assert_eq!(resolve_layout(None, Some(&render)).unwrap().radius_m, 4.0);
+        // No room in metres: the layout's own.
+        assert_eq!(resolve_layout(Some(&file), None).unwrap().radius_m, 1.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A config with a bridge that is not there, a small evaluation grid (the
     /// renderer builds in a debug test run in no time) and one seeded field.
