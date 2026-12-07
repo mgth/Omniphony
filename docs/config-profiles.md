@@ -174,15 +174,27 @@ what it ran: its `render` in the file, or the defaults without one. A view write
 of another profile wrote into the file's active profile on `main`; here
 it lands in the running profile.
 
-Every profile operation (create, rename, delete, switch) checks that the
-running profile is on disk: found missing from an existing file (the file
-replaced meanwhile, holding only other profiles), the running state is
-unsaved (`/state/config/saved 0`) and the shutdown hands it over, whether
-the operation goes through or is refused; a rename of the running profile
-the file did not have leaves it unsaved too. A switch that goes through runs
-its target as the file says, saved. Tested one operation each
-(`orender_engine/src/osc/profiles.rs`, from
-`a_create_without_the_running_profile_on_disk_leaves_it_unsaved` on).
+Every profile operation (create, rename, delete, switch), accepted or
+refused, malformed included, first checks that the running profile is
+durably on disk: the file exists, parses, and has an entry for it. When it
+does not (the file deleted, replaced by one holding only other profiles,
+or no longer parsing), the running state is unsaved (`/state/config/saved
+0`) and the shutdown hands it over. A switch that goes through then runs
+its target as the file says, saved; a rename of the running profile the
+file did not have leaves it unsaved under its new name. A file a newer
+build wrote is read for this like any other: holding the running profile,
+it keeps it saved. Tested over every operation and each of those file
+states (`no_profile_operation_leaves_saved_while_the_running_profile_is_off_disk`,
+`orender_engine/src/osc/profiles.rs`). The check is about an entry, not
+its content: a file replaced by one whose entry for the running profile
+holds something else still counts. It runs when a profile operation
+arrives, not when the file changes: a file deleted with no operation after
+it is found by the next Save or profile operation. A reload, and the
+adoption of a handoff at a standby resume, are not profile operations:
+they replace what runs with the file's state (the defaults for a missing
+or unparsable file, as a start on it would), which is then saved by
+definition, and handing those defaults over would replace the user's
+unsaved state at the next start.
 
 1. **Unsaved edits** of the outgoing profile are discarded: a profile
    operation never saves behind the user's back
