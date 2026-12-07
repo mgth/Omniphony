@@ -210,7 +210,9 @@ is accepted, and what would close it.
   12 m were expected). An embedded layout or a working link keeps the
   scale. Accepted because it needs a non-unit width ratio, a command-line
   save and an embedded restart before the next live Save, a unit ratio
-  loses nothing, and keeping the scale takes a stored value of its own for
-  every layout source, which is a new mechanism rather than a fix to what
-  #914 changes. Closed by a follow-up stacked on #914 that stores the
-  physical scale alongside the ratios.
+  loses nothing, it predates #914 (on main every command-line save drops
+  the metres, whatever the ratio), and keeping the scale takes a stored
+  value of its own for every layout source, which is a new mechanism
+  rather than a fix to what #914 changes. Closed by mgth/Omniphony#955
+  (the scale is stored next to a room kept in ratios and read by every
+  layout source), stacked on #914.
