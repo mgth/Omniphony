@@ -1435,8 +1435,12 @@ mod pose_packet_tests {
     }
 
     /// A component that is not a number is refused on the pose address in
-    /// every format, alone or batched in a bundle, and after a change of
-    /// address: the rendered pose and the last sample stay as they were.
+    /// every format, alone or batched in a bundle, including the first
+    /// packet after a change of address: the rendered pose and the last
+    /// sample stay as they were. A value after the components a format
+    /// reads is metadata, so the fourth slot is checked only where it is
+    /// read (`quat`; `auto` reads three numbers then a non-number as a
+    /// rotation vector, by design).
     #[test]
     fn a_non_numeric_component_is_refused_on_every_pose_route() {
         use renderer::binaural::HeadTrackingFormat::{Auto, Euler, Quat, RotVec};
@@ -1452,6 +1456,9 @@ mod pose_packet_tests {
             let live = control.live.read();
             (live.binaural.head_pose, live.binaural.tracking.last_raw)
         };
+        // A turn about one axis that every format reads as a turn.
+        let (s, c) = (15f32.to_radians().sin(), 15f32.to_radians().cos());
+        let mut previous: Option<&str> = None;
         for addr in ["/rot", "/sensor/quat"] {
             for format in [Auto, Quat, RotVec, Euler] {
                 {
@@ -1459,31 +1466,56 @@ mod pose_packet_tests {
                     live.binaural.tracking.address = Some(addr.into());
                     live.binaural.tracking.format = format;
                 }
-                // A good pose first, so the refusal has a state to keep.
-                let good = vec![Float(0.0), Float(0.0), Float(0.0), Float(1.0)];
+                let good = match format {
+                    Euler => vec![Float(30.0), Float(0.0), Float(0.0)],
+                    RotVec => vec![Float(0.0), Float(0.0), Float(2.0 * s)],
+                    _ => vec![Float(0.0), Float(0.0), Float(s), Float(c)],
+                };
+                let slots = if format == Quat { 4 } else { 3 };
+                let refused = |what: &str| {
+                    let before = state();
+                    for at in 0..slots {
+                        let mut args = good.clone();
+                        args.resize(4, Float(1.0));
+                        args[at] = OscType::String("bad".into());
+                        let alone = message(addr, args.clone());
+                        let batched = OscPacket::Bundle(OscBundle {
+                            timetag: OscTime::from((0, 1)),
+                            content: vec![message(addr, args)],
+                        });
+                        for packet in [alone, batched] {
+                            assert!(
+                                !apply_head_tracking_packet(&packet, &control),
+                                "{what} {addr} {format:?} at {at}"
+                            );
+                            assert_eq!(state(), before, "{what} {addr} {format:?} at {at}");
+                        }
+                    }
+                };
+                // Right after the change, before any pose on this address.
+                refused("first");
+                // The old address no longer turns the head.
+                if let Some(old) = previous.filter(|old| *old != addr) {
+                    let before = state();
+                    assert!(!apply_head_tracking_packet(
+                        &message(old, good.clone()),
+                        &control
+                    ));
+                    assert_eq!(state(), before, "old {old}");
+                }
                 assert!(
-                    apply_head_tracking_packet(&message(addr, good), &control),
+                    apply_head_tracking_packet(&message(addr, good.clone()), &control),
                     "{addr} {format:?}"
                 );
-                let before = state();
-                let bad = OscType::String("bad".into());
-                for at in 0..3 {
-                    let mut args = vec![Float(0.0), Float(0.0), Float(0.0), Float(1.0)];
-                    args[at] = bad.clone();
-                    let alone = message(addr, args.clone());
-                    let batched = OscPacket::Bundle(OscBundle {
-                        timetag: OscTime::from((0, 1)),
-                        content: vec![message(addr, args)],
-                    });
-                    for packet in [alone, batched] {
-                        assert!(
-                            !apply_head_tracking_packet(&packet, &control),
-                            "{addr} {format:?} at {at}"
-                        );
-                        assert_eq!(state(), before, "{addr} {format:?} at {at}");
-                    }
-                }
+                assert!(
+                    state()
+                        .1
+                        .is_some_and(|p| p != renderer::binaural::HeadPose::identity()),
+                    "{addr} {format:?} turned"
+                );
+                refused("after a pose");
             }
+            previous = Some(addr);
         }
     }
 }

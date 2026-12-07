@@ -599,19 +599,37 @@ mod tests {
         }
         // A room flag edits the room, which is stored back in metres at the
         // file's scale: the next start keeps the radius, whichever layout
-        // it plays on (a link the save embeds, none at all).
+        // it plays on (a link the save embeds, none at all, an embedded
+        // layout standing in for a link that no longer loads).
         for (layout, flag, value) in [
             ("linked", "--room-ratio-rear", "0.5"),
             ("none", "--room-ratio-rear", "0.5"),
             ("none", "--room-ratio-lower", "0.25"),
             ("none", "--room-ratio", "1,3,1"),
+            ("stale", "--room-ratio-rear", "0.5"),
+            ("stale", "--room-ratio-lower", "0.25"),
         ] {
-            let link = if layout == "linked" {
-                format!("  speaker_layout: {}\n", linked.display())
+            if layout == "stale" {
+                renderer::config::Config {
+                    render: Some(renderer::config::RenderConfig {
+                        room_width_m: Some(8.0),
+                        speaker_layout: Some(dir.join("stale.yaml")),
+                        current_layout: Some(one_metre.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+                .save(&path)
+                .unwrap();
             } else {
-                String::new()
-            };
-            std::fs::write(&path, format!("render:\n  room_width_m: 8.0\n{link}")).unwrap();
+                let link = if layout == "linked" {
+                    format!("  speaker_layout: {}\n", linked.display())
+                } else {
+                    String::new()
+                };
+                std::fs::write(&path, format!("render:\n  room_width_m: 8.0\n{link}")).unwrap();
+            }
+            assert_eq!(start_radius(), 4.0, "{layout} {flag}: before");
             let argv = [
                 "orender",
                 "--config",
