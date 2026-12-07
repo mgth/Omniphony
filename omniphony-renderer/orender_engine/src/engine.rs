@@ -331,6 +331,10 @@ pub struct HostSetup<'a> {
     pub config: Option<Config>,
     pub live_restored: bool,
     pub speaker_layout_path: Option<&'a Path>,
+    /// `speaker_layout_path` is the host's own (an mpv option, a flag), not
+    /// the link of the profile it starts on: a profile without a layout
+    /// plays on it, also one that comes to run later.
+    pub speaker_layout_from_host: bool,
     pub bridge_paths: &'a [PathBuf],
     pub input_codec: Option<&'a str>,
     pub sample_rate: u32,
@@ -662,6 +666,7 @@ impl Engine {
             config,
             live_restored,
             speaker_layout_path,
+            speaker_layout_from_host: true,
             bridge_paths,
             input_codec,
             sample_rate,
@@ -678,6 +683,7 @@ impl Engine {
             config,
             live_restored,
             speaker_layout_path,
+            speaker_layout_from_host,
             bridge_paths,
             input_codec,
             sample_rate,
@@ -710,7 +716,9 @@ impl Engine {
         };
         // A layout given explicitly is the one this host plays a profile
         // without a layout on, also when one comes to run later.
-        let host_layout = speaker_layout_path.map(|_| layout.clone());
+        let host_layout = speaker_layout_path
+            .filter(|_| speaker_layout_from_host)
+            .map(|_| layout.clone());
 
         // Resolve the bridges with the shared strict policy (identical for
         // the CLI and this FFI/mpv host): explicitly requested paths (FFI

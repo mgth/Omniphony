@@ -12,7 +12,9 @@
 /// Unit quaternion describing the listener's head orientation.
 ///
 /// Equal poses are the same rotation: `q` and `-q` turn the same way (a
-/// sensor may send either), so they compare equal, identity included.
+/// sensor may send either), so they compare equal, identity included, and
+/// so do two that differ by normalisation rounding only (`[0.99, 0, 0, 0]`
+/// is identity): within [`HeadPose::SAME_ROTATION_DOT`].
 #[derive(Debug, Clone, Copy)]
 pub struct HeadPose {
     pub w: f32,
@@ -23,8 +25,15 @@ pub struct HeadPose {
 
 impl PartialEq for HeadPose {
     fn eq(&self, other: &Self) -> bool {
-        let [a, b] = [self.to_quat_array(), other.to_quat_array()];
-        a == b || a == b.map(|c| -c)
+        // Against the norms as computed, not 1: a normalised pose is unit
+        // only to a few `f32` steps, and a pose equals itself.
+        let dot = |a: &Self, b: &Self| a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
+        let d = dot(self, other);
+        d * d
+            >= Self::SAME_ROTATION_DOT
+                * Self::SAME_ROTATION_DOT
+                * dot(self, self)
+                * dot(other, other)
     }
 }
 
@@ -35,6 +44,13 @@ impl Default for HeadPose {
 }
 
 impl HeadPose {
+    /// `|q1 · q2| / (|q1| |q2|)` at or above which two quaternions are one
+    /// rotation:
+    /// they differ by less than about 0.08° (`cos(θ/2) ≥ 1 - 2.5e-7`, a
+    /// few `f32` steps below 1): the rounding of a normalisation and of
+    /// this product, not a turn anyone makes.
+    pub const SAME_ROTATION_DOT: f32 = 1.0 - 2.5e-7;
+
     /// No rotation (listener facing ADM front).
     pub const fn identity() -> Self {
         Self {
@@ -267,6 +283,42 @@ mod tests {
         assert_ne!(turned, HeadPose::identity());
         let conjugate = HeadPose::from_quat(turned.w, -turned.x, -turned.y, -turned.z);
         assert_ne!(turned, conjugate);
+        // Normalisation rounding is no turn: a pure-real 0.99, either sign,
+        // is identity; a stored value normalised again is itself.
+        for w in [0.99, -0.99, 1.0000001, -0.9999999] {
+            assert_eq!(
+                HeadPose::from_quat(w, 0.0, 0.0, 0.0),
+                HeadPose::identity(),
+                "{w}"
+            );
+        }
+        let q = HeadPose::from_euler_deg(30.0, 0.0, 0.0);
+        let renormalised = HeadPose::from_quat_array(q.to_quat_array().map(|c| -c));
+        assert_eq!(renormalised, q);
+        // A pose equals itself, one whose normalisation rounds far from
+        // unit included.
+        let p = HeadPose::from_quat(-0.861_174_1, -0.348_142_2, -0.208_176_5, -0.132_269_9);
+        assert_eq!(p, p);
+        for i in 0..2000 {
+            let f = i as f32;
+            let p = HeadPose::from_quat(
+                (f * 0.37).sin(),
+                (f * 1.3).cos(),
+                (f * 0.71).sin(),
+                (f * 2.9).cos(),
+            );
+            assert_eq!(p, p, "{p:?}");
+            assert_eq!(
+                p,
+                HeadPose::from_quat_array(p.to_quat_array().map(|c| -c)),
+                "{p:?}"
+            );
+        }
+        // A turn of a fifth of a degree is one.
+        assert_ne!(
+            HeadPose::from_euler_deg(0.2, 0.0, 0.0),
+            HeadPose::identity()
+        );
     }
 
     #[test]

@@ -97,16 +97,19 @@ name is a strict no-op (state re-broadcast only), and the target profile is
 preflighted first: a profile whose `speaker_layout` file no longer loads, or
 whose render options a live re-seed refuses (a malformed room or distance
 model), refuses the switch outright, before anything is written or
-published, instead of half-applying its parameters. A reload in place and
+published (the Save of a save-and-switch included), instead of
+half-applying its parameters. The target is checked as the switch installs
+it, its room in metres derived into its layout and ratios. A target the
+file does not have is refused the same way. A reload in place and
 a standby resume check the state they apply the same way: one the engine
 cannot run changes nothing.
 
 A profile plays as an engine starting on it would, whichever way it comes
 to run (a switch, a reload in place, a standby resume): a profile without
 a layout plays on the layout the host was given explicitly at its start
-(an mpv layout file), else on 7.1.4, not on the layout of the profile left,
-and the
-file's active profile named without a `render:` is the defaults. A switch
+(an mpv layout file, a `--speaker-layout` flag; not the layout file the
+profile it started on links), else on 7.1.4, not on the layout of the
+profile left, and the file's active profile named without a `render:` is the defaults. A switch
 away from that profile, or a rename of it, keeps it as the defaults (an
 empty section), not as a stale mirror.
 
