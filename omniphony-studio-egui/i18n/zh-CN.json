@@ -148,7 +148,7 @@
   "help.binaural.calibrateAxes": "三个姿势告诉渲染器传感器的安装方向：正视前方时按下，把头转向左侧再按一次，抬头向上再按一次。当场景绕错误的轴旋转时需要；若只是朝向不对，重新居中即可。",
   "help.binaural.oscAddress": "承载头部朝向数据的 OSC 地址（例如 Sensors2OSC 的 /gamerotationvector）。留空以禁用头部跟踪。",
   "help.binaural.trackFormat": "传入朝向的编码方式：自动检测，或强制使用四元数、旋转向量或欧拉角以匹配你的发送端。",
-  "help.binaural.trackSource": "头部朝向的来源。外部 OSC：由程序发送到下方的 OSC 地址，例如安卓应用 Sensors2OSC（官方仓库：https://github.com/SensorApps/Sensors2OSC ；F-Droid 上为 org.sensors2.osc），将其 Game Rotation Vector 传感器指向本机的 OSC 端口。Waves Nx Head Tracker 和 Sony Head Tracker：由引擎通过其辅助程序 omniphony-tracker 自行读取，但此版本尚未启动该辅助程序：选择会被保留，但不会读取任何跟踪器。此时 OSC 地址和格式会被忽略，并保留到你切回外部 OSC 时使用。",
+  "help.binaural.trackSource": "头部朝向的来源。外部 OSC：由程序发送到下方的 OSC 地址，例如安卓应用 Sensors2OSC（官方仓库：https://github.com/SensorApps/Sensors2OSC ；F-Droid 上为 org.sensors2.osc），将其 Game Rotation Vector 传感器指向本机的 OSC 端口。Waves Nx Head Tracker 和 Sony Head Tracker：引擎通过其辅助程序 omniphony-tracker 自行读取跟踪器；此时 OSC 地址和格式会被忽略，并保留到你切回外部 OSC 时使用。",
   "help.binaural.trackSonyPort": "Sony Head Tracker 应用发送数据的 UDP 端口。仅当你在应用中改过它时才需修改。",
   "help.binaural.trackSmoothing": "头部姿态的低通平滑。越高越稳定但越滞后；越低越灵敏但越抖动。",
   "help.binaural.invertRotation": "如果场景相对于你的头部转动方向相反，则反转跟踪方向。",

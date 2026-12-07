@@ -114,7 +114,7 @@ smaller.
 | `brir_tail_floor_db` | `60` | decibels below a response's total energy at which its tail is cut |
 | `head_tracking.osc_address` | — | OSC address carrying the orientation (empty disables tracking) |
 | `head_tracking.format` | `auto` | `auto` / `quat` / `rotvec` / `euler` |
-| `head_tracking.source` | `osc` | `osc` (the address above), `nx` or `sony` (tracker hardware through the `omniphony-tracker` helper, which this version does not start yet: OSC poses are then ignored and nothing feeds the head). A value this build does not know is kept in the file until a source is chosen. Saved with the Save button, like every render setting |
+| `head_tracking.source` | `osc` | `osc` (the address above), `nx` or `sony` (tracker hardware through the `omniphony-tracker` helper, which the engine starts while one of them is selected with the binaural output; OSC poses are then ignored). A value this build does not know is kept in the file until a source is chosen. Saved with the Save button, like every render setting |
 | `head_tracking.sony_port` | `4243` | UDP port of the Sony Head Tracker app (`sony` source); a stored value out of [1, 65535] is brought into it |
 | `reflections.enabled` | `false` | shoebox early reflections (externalization) |
 | `reflections.room_width_m` | `4.0` | room extent, x (clamped 1–20 m). The three extents are minimums: the room grows to contain the scene (see *Scale* below) |
@@ -205,10 +205,11 @@ follow the same reading (the cartesian columns stay the room position).
 
 `head_tracking.source` says where poses come from. `osc` (the default) is
 described below. `nx` (Waves Nx Head Tracker) and `sony` (Sony's Head Tracker
-app) are read by the `omniphony-tracker` helper, which this version stores and
-publishes as a choice but does not start yet: under them OSC poses are
-ignored, a recenter or calibration step is refused for want of a pose, and
-`binaural.tracking.helper.state` stays `off`. The helper is found where it is
+app) are read by the `omniphony-tracker` helper, which the engine starts,
+restarts and stops itself while one of them is selected with the binaural
+output, and whose state it publishes as `binaural.tracking.helper`. Under
+them OSC poses are ignored, and a recenter or calibration step is refused
+until the helper has sent a pose. The helper is found where it is
 installed (next to the executable, next to the engine library, the
 folder of `$ORENDER_LIBRARY`, the per-user engine directory, then
 `PATH`) or at the full path in the environment variable

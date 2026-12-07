@@ -134,7 +134,22 @@ pub fn build_renderer_state_json(
     // headphone render pans onto (`RendererControl::brir_layout`). Read
     // by the caller before it takes the live params' lock.
     brir_layout_error: Option<String>,
+    // The head-tracker helper's last status and the helper it is about
+    // (`RendererControl::head_tracker_status`).
+    head_tracker: &renderer::binaural::HeadTrackerReport,
 ) -> String {
+    // The helper's status only while the live params call for that very
+    // helper (its source and port, the binaural output): switched to the
+    // OSC source, to another helper or to the speakers, the old helper is
+    // `off` from the option change on, though the supervisor thread stops
+    // it a moment later, and the new one has said nothing yet.
+    let helper_off = renderer::binaural::HeadTrackerStatus::default();
+    let head_tracker = head_tracker
+        .shown_for(
+            &live.binaural.tracking,
+            live.binaural.output_mode == renderer::live_params::OutputMode::Binaural,
+        )
+        .unwrap_or(&helper_off);
     let effective_backend = active_topology.backend.backend_id();
     let effective_evaluation_mode = active_topology.backend.evaluation_mode().as_str();
     // The spread addresses write the "vbap" param bag, not the live fields, so
@@ -390,14 +405,13 @@ pub fn build_renderer_state_json(
                 // address and format below are kept whatever it is.
                 "source": live.binaural.tracking.source.as_str(),
                 "sonyPort": live.binaural.tracking.sony_port,
-                // The tracker helper's status. This version starts no
-                // helper, so it is always `off`; the field is the contract
-                // clients read from the version that runs it.
+                // The tracker helper the engine runs for a hardware source:
+                // `off` when none runs, `missing` when it was not found.
                 "helper": {
-                    "state": "off",
-                    "device": null,
-                    "battery": null,
-                    "message": null,
+                    "state": head_tracker.state.as_str(),
+                    "device": head_tracker.device,
+                    "battery": head_tracker.battery,
+                    "message": head_tracker.message,
                 },
                 "address": live.binaural.tracking.address.as_deref(),
                 "format": live.binaural.tracking.format.as_str(),
@@ -819,6 +833,7 @@ pub fn build_live_state_bundle_with_host(
         &control.binaural_hrir_status(),
         &control.binaural_brir_status(),
         brir_layout_error,
+        &control.head_tracker_status(),
     );
 
     let mut messages = vec![

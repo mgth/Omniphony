@@ -49,7 +49,8 @@ mod validation;
 pub use brir_stage::{BrirStage, BrirStatus, BrirSummary};
 pub use head_pose::HeadPose;
 pub use tracking::{
-    CalibrationStep, DEFAULT_SONY_PORT, HeadTracking, HeadTrackingFormat, HeadTrackingSource,
+    CalibrationStep, DEFAULT_SONY_PORT, HeadTrackerReport, HeadTrackerStatus, HeadTracking,
+    HeadTrackingFormat, HeadTrackingSource, HelperSpec, HelperState,
 };
 
 use itd_delay::ItdDelay;

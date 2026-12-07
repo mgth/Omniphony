@@ -41,10 +41,9 @@
 //! launched by its absolute path: a relative `$ORENDER_TRACKER_HELPER` names
 //! the file checked, not whatever `PATH` would find under that name.
 //!
-//! Nothing calls [`resolve`] in this revision. The supervisor that starts
-//! the helper (next part of the series) is to call it on its own thread at
-//! each start, never on the audio path, so a helper installed while the
-//! engine runs is found at the next retry.
+//! The supervisor calls [`resolve`] on its own thread at each start, never on
+//! the audio path, so a helper installed while the engine runs is found at
+//! the next retry.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -239,9 +238,9 @@ fn module_path() -> Option<PathBuf> {
 /// would unmap the code they resume in. A no-op for a host that links the
 /// engine into its executable. Returns whether the module is pinned.
 ///
-/// Nothing calls it in this revision: the helper supervisor, which keeps
-/// such a thread, calls it once before starting it (next part of the
-/// series). It sits here with the other questions to the dynamic loader.
+/// The process-wide helper supervisor, which keeps such a thread, calls it
+/// once when it is created (`head_tracker::global`). It sits here with the
+/// other questions to the dynamic loader.
 #[cfg(unix)]
 pub fn pin_module() -> bool {
     let addr = pin_module as fn() -> bool as *const libc::c_void;

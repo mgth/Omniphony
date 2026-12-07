@@ -548,9 +548,8 @@ pub struct ReflectionsConfig {
 pub struct HeadTrackingConfig {
     /// Where poses come from: `"osc"` (default: the OSC address below),
     /// `"nx"` or `"sony"` (tracker hardware, read by the `omniphony-tracker`
-    /// helper; this version stores the choice but starts no helper, so those
-    /// two feed no pose yet). A value this build does not know is kept as
-    /// written.
+    /// helper, which the engine starts with the binaural output). A value
+    /// this build does not know is kept as written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// UDP port of the Sony Head Tracker app (`sony` source). Absent → 4243.
