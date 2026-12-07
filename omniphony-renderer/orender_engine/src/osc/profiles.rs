@@ -128,7 +128,13 @@ pub(crate) fn handle_profile_message(
             switched.switch_profile(&name).map(|()| switched)
         };
         if let Err(e) = target
-            .and_then(|switched| preflight_profile(switched.render.as_ref(), control))
+            .and_then(|switched| {
+                preflight_profile(
+                    switched.render.as_ref(),
+                    control,
+                    crate::layout_choice::LayoutChoice::Switch,
+                )
+            })
             .map(|layout| switched_layout = Some(layout))
         {
             let message = format!("profile switch '{name}' refused: {e}");
@@ -348,36 +354,16 @@ pub(crate) fn handle_profile_message(
     true
 }
 
-/// Resolve the speaker layout a profile's render section describes, as an
-/// engine starting on it would: the embedded layout wins, a
-/// `speaker_layout` path reference must load, and no layout at all is the
-/// one this host starts on ([`RendererControl::default_layout`]: the
-/// layout it was given, else 7.1.4), not the layout of the profile left.
-/// Errors instead of falling back so the switch handler can refuse a
-/// profile whose layout file is gone rather than half-applying its params
-/// on the previous layout. Whichever it is, it gets the radius the
-/// profile's room in metres stands for.
-fn resolve_profile_layout(
-    render: &renderer::config::RenderConfig,
-    control: &RendererControl,
-) -> anyhow::Result<renderer::speaker_layout::SpeakerLayout> {
-    let mut layout = match (&render.current_layout, &render.speaker_layout) {
-        (Some(layout), _) => layout.clone(),
-        (None, Some(path)) => renderer::speaker_layout::SpeakerLayout::from_file(path)
-            .map_err(|e| anyhow::anyhow!("layout '{}' failed to load: {e}", path.display()))?,
-        (None, None) => control.default_layout()?,
-    };
-    render.fit_layout_to_room(&mut layout);
-    Ok(layout)
-}
-
-/// Everything about a profile's section a switch to it can fail on, checked
-/// before anything is committed: its layout ([`resolve_profile_layout`])
+/// Everything about a profile's section installing it can fail on, checked
+/// before anything is committed: its layout, chosen as `choice` says
+/// ([`crate::layout_choice::resolve_layout`]: the target's own on a switch,
+/// the host's explicit one first on a reload or a resume, as at a start),
 /// and the render options a live re-seed refuses. A profile without a
 /// section is the defaults.
 fn preflight_profile(
     render: Option<&renderer::config::RenderConfig>,
     control: &RendererControl,
+    choice: crate::layout_choice::LayoutChoice,
 ) -> anyhow::Result<renderer::speaker_layout::SpeakerLayout> {
     let defaults;
     let render = match render {
@@ -388,7 +374,12 @@ fn preflight_profile(
         }
     };
     crate::renderer_build::check_render_config(render)?;
-    resolve_profile_layout(render, control)
+    crate::layout_choice::resolve_layout(
+        Some(render),
+        control.host_layout().as_ref(),
+        choice,
+        false,
+    )
 }
 
 /// Adopt the live state a departing host handed off, when resuming from standby.
@@ -544,8 +535,9 @@ pub(crate) fn reload_config_in_place(
 /// rebuild failure surfaces through the standard recompute_error broadcast.
 ///
 /// Checked first ([`preflight_profile`]): a section the engine cannot run
-/// changes nothing and is the error. `layout`: the one a preflight already
-/// resolved for it.
+/// changes nothing and is the error. `layout`: the one a switch's preflight
+/// already resolved for it; `None` for a reload or a resume, which resolve
+/// it as a start does (the host's explicit layout first).
 fn apply_switched_profile(
     config: &renderer::config::Config,
     layout: Option<renderer::speaker_layout::SpeakerLayout>,
@@ -561,7 +553,11 @@ fn apply_switched_profile(
     // unsaved edits included).
     let layout = match layout {
         Some(layout) => layout,
-        None => preflight_profile(config.render.as_ref(), control)?,
+        None => preflight_profile(
+            config.render.as_ref(),
+            control,
+            crate::layout_choice::LayoutChoice::Start,
+        )?,
     };
     let defaults;
     let render = match config.render.as_ref() {
@@ -1504,7 +1500,7 @@ mod tests {
                     _ => c.current_layout = None,
                 }
                 if layout == "host" {
-                    control.set_default_layout(one_metre.clone());
+                    control.set_host_layout(one_metre.clone());
                 }
                 if way == "reload" {
                     config.switch_profile("c").unwrap();
@@ -1536,6 +1532,91 @@ mod tests {
         }
     }
 
+    /// One layout rule (`layout_choice`) on each path that installs a
+    /// profile: a switch plays the target's own layout (its link, else its
+    /// embedded one), the host's explicit layout only standing in for a
+    /// target without one; a reload and a standby resume play the host's
+    /// explicit layout first, as a start does. A reload after a switch is a
+    /// reload: the host's layout again.
+    #[test]
+    fn one_layout_rule_on_switch_reload_and_resume() {
+        let names = |preset: &str| SpeakerLayout::preset(preset).unwrap().speaker_names().len();
+        for own in ["embedded", "link", "none"] {
+            for host in [false, true] {
+                for way in ["switch", "reload", "resume"] {
+                    let tag = format!("rule-{own}-{host}-{way}");
+                    let (path, control) = running_a_over_a_file_on_b(&tag);
+                    let linked = path.with_file_name("linked.yaml");
+                    SpeakerLayout::preset("5.1")
+                        .unwrap()
+                        .save_to_file(&linked)
+                        .unwrap();
+                    let mut config = Config::load(&path).unwrap();
+                    let c = config.profiles.get_mut("c").unwrap();
+                    c.current_layout = None;
+                    c.speaker_layout = None;
+                    match own {
+                        "embedded" => {
+                            c.current_layout = Some(SpeakerLayout::preset("9.1.6").unwrap())
+                        }
+                        "link" => {
+                            // Both: the link is the profile's layout.
+                            c.speaker_layout = Some(linked.clone());
+                            c.current_layout = Some(SpeakerLayout::preset("9.1.6").unwrap());
+                        }
+                        _ => {}
+                    }
+                    if host {
+                        control.set_host_layout(SpeakerLayout::preset("7.1").unwrap());
+                    }
+                    if way != "switch" {
+                        config.switch_profile("c").unwrap();
+                    }
+                    config.save(&path).unwrap();
+                    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+                    let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+                    let cache = Arc::new(GaintableCache::new());
+                    match way {
+                        "switch" => {
+                            run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["c"]);
+                        }
+                        "reload" => {
+                            reload_config_in_place(&control, None, &socket, &clients, &cache)
+                        }
+                        _ => adopt_handoff_live_state(&control, &socket, &clients, &cache),
+                    }
+                    assert_eq!(control.running_profile().as_deref(), Some("c"), "{tag}");
+                    let own_layout = match own {
+                        "embedded" => Some("9.1.6"),
+                        "link" => Some("5.1"),
+                        _ => None,
+                    };
+                    let expected = match (way, host, own_layout) {
+                        ("switch", _, Some(own)) => own,
+                        (_, true, _) => "7.1",
+                        (_, false, Some(own)) => own,
+                        (_, false, None) => "7.1.4",
+                    };
+                    assert_eq!(
+                        control.editable_layout().speaker_names().len(),
+                        names(expected),
+                        "{tag}"
+                    );
+                    if way == "switch" && host {
+                        // Reloaded after the switch: the host's layout wins.
+                        reload_config_in_place(&control, None, &socket, &clients, &cache);
+                        assert_eq!(
+                            control.editable_layout().speaker_names().len(),
+                            names("7.1"),
+                            "{tag}: reload after the switch"
+                        );
+                    }
+                    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+                }
+            }
+        }
+    }
+
     /// A host given a layout explicitly plays a profile without a layout on
     /// it, as at its start, not on 7.1.4.
     #[test]
@@ -1545,7 +1626,7 @@ mod tests {
         config.render = None;
         config.profiles.remove("b");
         std::fs::write(&path, serde_yaml_ng::to_string(&config).unwrap()).unwrap();
-        control.set_default_layout(SpeakerLayout::preset("5.1").unwrap());
+        control.set_host_layout(SpeakerLayout::preset("5.1").unwrap());
         run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
         assert_eq!(control.running_profile().as_deref(), Some("b"));
         assert_eq!(

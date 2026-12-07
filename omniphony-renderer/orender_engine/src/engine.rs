@@ -22,7 +22,6 @@ use bridge_api::{RChannelLabel, RDecodedFrame, RInputTransport};
 use renderer::config::{Config, RenderConfig};
 use renderer::metering::AudioMeter;
 use renderer::spatial_renderer::SpatialRenderer;
-use renderer::speaker_layout::SpeakerLayout;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -567,7 +566,9 @@ impl Engine {
     }
 
     /// Build a session from file paths: load the omniphony YAML config (if any),
-    /// resolve the speaker layout (explicit path → config layout → 7.1.4 preset),
+    /// resolve the speaker layout as a start does (`layout_choice`: the host's
+    /// explicit layout, else the profile's link, else its embedded layout,
+    /// else the 7.1.4 preset),
     /// load + configure the decoder bridge, and build the renderer. This is the
     /// path both the FFI and the test harness use.
     /// `bridge_paths`: the decoder bridges asked for, in load order, or empty
@@ -667,22 +668,25 @@ impl Engine {
         };
         let mut render_cfg = loaded_cfg.and_then(|c| c.render);
 
-        let mut layout = if let Some(p) = speaker_layout_path {
-            SpeakerLayout::from_file(p)?
-        } else if let Some(l) = render_cfg.as_ref().and_then(|c| c.current_layout.clone()) {
-            l
-        } else {
-            SpeakerLayout::preset("7.1.4")?
-        };
-        // A layout given explicitly is the one this host plays a profile
-        // without a layout on, also when one comes to run later (as given:
-        // each profile fits it to its own room).
-        let host_layout = speaker_layout_path
-            .filter(|_| speaker_layout_from_host)
-            .map(|_| layout.clone());
-        if let Some(render) = render_cfg.as_ref() {
-            render.fit_layout_to_room(&mut layout);
-        }
+        // The host's explicit layout wins at a start, and is the one a
+        // profile without a layout plays on later (kept as given: each
+        // profile fits it to its own room). See `layout_choice`.
+        let host_layout = crate::layout_choice::host_layout_from_path(
+            speaker_layout_path,
+            speaker_layout_from_host,
+            false,
+        )?;
+        let layout = crate::layout_choice::resolve_layout(
+            crate::layout_choice::start_section(
+                render_cfg.as_ref(),
+                speaker_layout_path,
+                speaker_layout_from_host,
+            )
+            .as_ref(),
+            host_layout.as_ref(),
+            crate::layout_choice::LayoutChoice::Start,
+            false,
+        )?;
 
         // Resolve the bridges with the shared strict policy (identical for
         // the CLI and this FFI/mpv host): explicitly requested paths (FFI
@@ -764,7 +768,7 @@ impl Engine {
         // `render.bridge_path` from the YAML because `control.bridge_path()`
         // returns None and gets serialised verbatim.
         if let Some(layout) = host_layout {
-            control.set_default_layout(layout);
+            control.set_host_layout(layout);
         }
         if let Some(path) = config_yaml_path {
             control.set_config_path(path.to_path_buf());

@@ -2102,11 +2102,10 @@ pub struct RendererControl {
     /// whichever literal the shared seed happened to carry.
     meter_rate_default_hz_bits: std::sync::atomic::AtomicU32,
     diag_rate_default_hz_bits: std::sync::atomic::AtomicU32,
-    /// The layout this host starts a config without one on: the one it was
-    /// given explicitly (a layout file), else none (7.1.4). Host policy too,
-    /// so that a profile switched to, reloaded or adopted without a layout
-    /// plays on what an engine start would give it.
-    default_layout: Mutex<Option<crate::speaker_layout::SpeakerLayout>>,
+    /// The layout this host was given explicitly (a layout file), if any.
+    /// Host policy too: it wins at a reload as at a start, and a profile
+    /// switched to without a layout of its own plays on it.
+    host_layout: Mutex<Option<crate::speaker_layout::SpeakerLayout>>,
 
     /// Available render backends, queried by `prepare_topology_rebuild_for_layout`
     /// to build the active backend by id. Defaults to the built-ins; a host
@@ -2310,7 +2309,7 @@ impl RendererControl {
             diag_rate_hz_bits: Arc::new(std::sync::atomic::AtomicU32::new(50.0_f32.to_bits())),
             meter_rate_default_hz_bits: std::sync::atomic::AtomicU32::new(50.0_f32.to_bits()),
             diag_rate_default_hz_bits: std::sync::atomic::AtomicU32::new(50.0_f32.to_bits()),
-            default_layout: Mutex::new(None),
+            host_layout: Mutex::new(None),
             backend_registry: RwLock::new(BackendRegistry::builtin()),
             plugin_params: RwLock::new(Default::default()),
             plugin_params_generation: std::sync::atomic::AtomicU64::new(0),
@@ -2661,19 +2660,17 @@ impl RendererControl {
             .store(hz.clamp(1.0, 1000.0).to_bits(), Ordering::Relaxed);
     }
 
-    /// Record the layout this host was given explicitly, once, at boot
-    /// (see [`Self::default_layout`]).
-    pub fn set_default_layout(&self, layout: crate::speaker_layout::SpeakerLayout) {
-        *self.default_layout.lock() = Some(layout);
+    /// Record the layout this host was given explicitly (the mpv layout
+    /// option, the CLI's `--speaker-layout`), once, at boot.
+    pub fn set_host_layout(&self, layout: crate::speaker_layout::SpeakerLayout) {
+        *self.host_layout.lock() = Some(layout);
     }
 
-    /// The layout a config without one plays on in this host: the one it
-    /// was given explicitly at its start, else 7.1.4, as an engine starts.
-    pub fn default_layout(&self) -> Result<crate::speaker_layout::SpeakerLayout> {
-        match self.default_layout.lock().clone() {
-            Some(layout) => Ok(layout),
-            None => crate::speaker_layout::SpeakerLayout::preset("7.1.4"),
-        }
+    /// The layout this host was given explicitly at its start, if any: it
+    /// wins at a reload, and stands in for a profile switched to without a
+    /// layout of its own (see `orender_engine::layout_choice`).
+    pub fn host_layout(&self) -> Option<crate::speaker_layout::SpeakerLayout> {
+        self.host_layout.lock().clone()
     }
 
     /// Record this host's fallback cadences, once, at boot.
