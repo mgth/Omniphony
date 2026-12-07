@@ -23,10 +23,9 @@ use anyhow::{Result, anyhow};
 use renderer::config::RenderConfig;
 use renderer::live_params::RendererControl;
 use renderer::spatial_renderer::SpatialRenderer;
-use renderer::speaker_layout::SpeakerLayout;
 use runtime_control::HostControlHandler;
 use std::net::SocketAddrV4;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -124,7 +123,19 @@ impl NoBridgeRuntime {
     /// its own controls to [`control`](Self::control) first.
     pub fn build(setup: NoBridgeSetup) -> Result<Self> {
         let render_cfg = setup.render_cfg.as_ref();
-        let layout = resolve_layout(setup.speaker_layout_path.as_deref(), render_cfg)?;
+        // As the real engine starts (`layout_choice`), a file that does not
+        // load skipped rather than fatal: this runtime exists to report the
+        // bridge error, and the host's normal start reports the layout error
+        // once a bridge loads.
+        let path = setup.speaker_layout_path.as_deref();
+        let from_host = setup.speaker_layout_from_host;
+        let host_layout = crate::layout_choice::host_layout_from_path(path, from_host, true)?;
+        let layout = crate::layout_choice::resolve_layout(
+            crate::layout_choice::start_section(render_cfg, path, from_host).as_ref(),
+            host_layout.as_ref(),
+            crate::layout_choice::LayoutChoice::Start,
+            true,
+        )?;
         let renderer = build_spatial_renderer(
             &setup.renderer_params,
             layout,
@@ -135,14 +146,10 @@ impl NoBridgeRuntime {
         )?;
 
         let control = renderer.renderer_control();
-        // The host's own layout, which a profile without one plays on.
-        if setup.speaker_layout_from_host
-            && let Some(layout) = setup
-                .speaker_layout_path
-                .as_deref()
-                .and_then(|path| SpeakerLayout::from_file(path).ok())
-        {
-            control.set_default_layout(layout);
+        // The host's own layout: it wins at a reload, and a profile without
+        // one plays on it.
+        if let Some(layout) = host_layout {
+            control.set_host_layout(layout);
         }
         // No bridge hint: the grid is not migrated here, and a save keeps the
         // file's grid keys for the next start with a bridge.
@@ -206,29 +213,6 @@ impl NoBridgeRuntime {
     /// own loop around them (the CLI's idle runtime).
     pub fn into_parts(self) -> (SpatialRenderer, Option<OscSender>) {
         (self.renderer, self.osc)
-    }
-}
-
-/// The layout the real engine would start on: the host's explicit file, else
-/// the config's, else the 7.1.4 preset. A file that does not load is logged and
-/// skipped rather than fatal: this runtime exists to report the bridge error,
-/// and the host's normal start reports the layout error once a bridge loads.
-fn resolve_layout(
-    explicit: Option<&Path>,
-    render_cfg: Option<&RenderConfig>,
-) -> Result<SpeakerLayout> {
-    if let Some(path) = explicit {
-        match SpeakerLayout::from_file(path) {
-            Ok(layout) => return Ok(layout),
-            Err(e) => log::warn!(
-                "speaker layout '{}' did not load ({e:#}); the no-bridge runtime uses the configured layout",
-                path.display()
-            ),
-        }
-    }
-    match render_cfg.and_then(|c| c.current_layout.clone()) {
-        Some(layout) => Ok(layout),
-        None => SpeakerLayout::preset("7.1.4"),
     }
 }
 
@@ -311,6 +295,43 @@ fn truncate_at_char_boundary(s: &mut String, max: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use renderer::speaker_layout::SpeakerLayout;
+    use std::path::Path;
+
+    /// The layout a start plays on, whichever it is (the host's file, the
+    /// config's own, 7.1.4), has the radius the room in metres stands for.
+    #[test]
+    fn the_start_layout_fits_the_room_in_metres() {
+        let dir = std::env::temp_dir().join(format!("orender-start-room-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("layout.yaml");
+        let mut one_metre = SpeakerLayout::preset("5.1").unwrap();
+        one_metre.radius_m = 1.0;
+        one_metre.save_to_file(&file).unwrap();
+        let mut render = RenderConfig {
+            room_width_m: Some(8.0),
+            ..Default::default()
+        };
+        let radius = |path: Option<&Path>, render: Option<&RenderConfig>| {
+            let section = crate::layout_choice::start_section(render, path, true);
+            let host = crate::layout_choice::host_layout_from_path(path, true, true).unwrap();
+            crate::layout_choice::resolve_layout(
+                section.as_ref(),
+                host.as_ref(),
+                crate::layout_choice::LayoutChoice::Start,
+                true,
+            )
+            .unwrap()
+            .radius_m
+        };
+        assert_eq!(radius(Some(&file), Some(&render)), 4.0);
+        assert_eq!(radius(None, Some(&render)), 4.0);
+        render.current_layout = Some(one_metre.clone());
+        assert_eq!(radius(None, Some(&render)), 4.0);
+        // No room in metres: the layout's own.
+        assert_eq!(radius(Some(&file), None), 1.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A config with a bridge that is not there, a small evaluation grid (the
     /// renderer builds in a debug test run in no time) and one seeded field.
@@ -341,10 +362,10 @@ mod tests {
     /// fallback and its ABI. The reporter this replaces published only the
     /// error, the ABI and the config path/status: a Save from it wrote an
     /// empty `render.bridge_path` and unseeded runtime state into the config.
-    /// A layout the host gives is the one a profile without a layout plays
-    /// on; the link of the profile it starts on is not.
+    /// A layout the host gives is the host's; the link of the profile it
+    /// starts on is not, but plays at the start, as the profile's own.
     #[test]
-    fn only_the_hosts_own_layout_is_the_default_layout() {
+    fn only_the_hosts_own_layout_is_the_host_layout() {
         let (path, render_cfg) = temp_config("host-layout");
         let file = path.with_file_name("five-one.yaml");
         let five_one = SpeakerLayout::preset("5.1").unwrap();
@@ -361,14 +382,17 @@ mod tests {
             );
             setup.speaker_layout_from_host = from_host;
             let runtime = NoBridgeRuntime::build(setup).expect("no-bridge runtime");
-            let layout = runtime.control().default_layout().unwrap();
-            let expected = if from_host {
-                five_one.clone()
-            } else {
-                SpeakerLayout::preset("7.1.4").unwrap()
-            };
-            let (names, expected) = (layout.speaker_names(), expected.speaker_names());
-            assert_eq!(names, expected, "from host: {from_host}");
+            let host = runtime.control().host_layout();
+            assert_eq!(
+                host.map(|l| l.speaker_names().len()),
+                from_host.then(|| five_one.speaker_names().len()),
+                "from host: {from_host}"
+            );
+            assert_eq!(
+                runtime.control().editable_layout().speaker_names(),
+                five_one.speaker_names(),
+                "from host: {from_host}"
+            );
         }
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

@@ -665,7 +665,8 @@ fn non_identity_quat(pose: renderer::binaural::HeadPose) -> Option<[f32; 4]> {
 /// a capture did not reach the file: it has no place there yet (the file
 /// names another sensor, or none), or the write failed (a file that does not
 /// parse, one that cannot be written). `false` too for any write, a cadence
-/// included, when the file has no section for the running profile. The
+/// included, when the file has no section for the running profile, or did
+/// not exist (the write makes it with these fields alone). The
 /// caller marks the change unsaved, so the Save that covers it is offered. A
 /// view value (a cadence) that fails to reach the file is only logged. A
 /// destination nothing changes is not rewritten.
@@ -770,7 +771,8 @@ struct Written {
 
 /// The file half of [`persist_render_fields_to_path`]. A failed load or
 /// write is logged. A file `store` leaves as it was is not rewritten (nor
-/// created): its comments and layout stay. A file that cannot be loaded
+/// created): its comments and layout stay. A file made by the write leaves
+/// the values unplaced: the rest of the running profile is not in it. A file that cannot be loaded
 /// (it fails to parse, a newer build wrote it) is a failure whatever
 /// `store` would have done: what it holds, and so whether the value is
 /// already there, is unknown. A file that has no section for the running
@@ -795,6 +797,7 @@ fn write_render_fields(
     };
     // Before the snapshot: neither naming a file that does not exist yet
     // after the running profile nor an empty section is a change by itself.
+    let missing = !path.exists();
     own_a_missing_file(&mut config, path, running);
     let name = running.unwrap_or(config.active_profile_name()).to_string();
     if config.profile_render_mut(&name).is_none() {
@@ -822,7 +825,13 @@ fn write_render_fields(
         .save_without_backup(path)
         .inspect_err(|e| warn(e))
         .is_err();
-    Written { placed, failed }
+    // A file this write made holds these fields and nothing else of the
+    // running profile (its source, its layout): that state is unsaved until
+    // the Save writes it.
+    Written {
+        placed: placed && !missing,
+        failed,
+    }
 }
 
 #[cfg(test)]
@@ -3227,9 +3236,25 @@ mod tests {
             assert!(persist_ops(&control, &[PersistOp::HEAD_CENTER]));
             assert!(!path.exists(), "a neutral capture made the file");
 
+            // A write that makes the file puts its value there, and leaves
+            // the rest of what runs unsaved (the caller marks it so): the
+            // file holds that value alone. Either cadence.
+            for op in [PersistOp::METER_RATE, PersistOp::DIAG_RATE] {
+                let _ = std::fs::remove_file(&path);
+                let control = fresh();
+                control.set_meter_rate_hz(7.0);
+                control.set_diag_rate_hz(3.0);
+                assert!(!persist_ops(&control, &[op]), "{}", op.what);
+                assert!(path.exists(), "{}", op.what);
+                // The file made, the next one is placed.
+                control.set_meter_rate_hz(8.0);
+                control.set_diag_rate_hz(4.0);
+                assert!(persist_ops(&control, &[op]), "{}", op.what);
+            }
             let control = fresh();
             control.set_meter_rate_hz(7.0);
-            assert!(persist_ops(&control, &[PersistOp::METER_RATE]));
+            let _ = std::fs::remove_file(&path);
+            assert!(!persist_ops(&control, &[PersistOp::METER_RATE]));
             let written = Config::load(&path).unwrap();
             assert_studio(&written, "targeted write");
             assert_eq!(written.render.as_ref().unwrap().meter_rate, Some(7.0));
