@@ -141,7 +141,11 @@ carries what a client needs to notice either. The contract crate's
   `/control/options` write reports the pairs it dropped and applies the
   rest), `not_applied` (a catalogued address nothing on this engine took: its
   arguments were refused without a reason, or the host does not implement it,
-  such as an audio-output control sent to an engine embedded in mpv) and
+  such as an audio-output control sent to an engine embedded in mpv; from
+  revision 12, also a well-formed command the engine's current state does
+  not support, such as a head recenter or calibration step the tracker's poses
+  do not support: no pose yet, a step out of order, no turn or no nod; the
+  reason is in `message`) and
   `undecodable` (not OSC the engine can read; `address` is empty, and these
   are answered at most once per 5 s) and, from revision 3, `not_allowed` (a
   process-lifecycle control, `quit`, `yield_port` or `resume`, from another
@@ -359,8 +363,8 @@ nothing and arms no capture.
 |---|---|---|
 | `/control/head/orientation` | f×3 (euler °) | Set head pose directly (yaw, pitch, roll). Transient, like the tracker feed. |
 | `/control/head/quat` | f×4 | Set head pose directly (quaternion). Transient. |
-| `/control/head/recenter` | — | Capture the current orientation as "front" (persisted to `config.yaml` right away). Refused until the tracking source in use has sent a pose; with no tracking in use, only the manual pose goes back to front. |
-| `/control/head/calibrate` | s | Three-pose sensor-axis calibration, one step per message: `front` (also recenters), `left`, `up`, or `reset`. The result is persisted right away. A step other than `reset` is refused until the tracking source in use has sent a pose. |
+| `/control/head/recenter` | — | Capture the current orientation as "front" (persisted to `config.yaml` right away). Refused with `not_applied` until the tracking source in use has sent a pose; with no tracking in use, only the manual pose goes back to front. |
+| `/control/head/calibrate` | s | Three-pose sensor-axis calibration, one step per message: `front` (also recenters), `left`, `up`, or `reset`. The result is persisted right away. A step other than `reset` is refused with `not_applied` (the reason in the message) until the tracking source in use has sent a pose, when a step comes out of order, or when the measured poses show no turn or no nod; a missing or unknown step is `invalid_arguments`. |
 | `/control/head/tracking/address` | s | Feed address the engine listens on with the `osc` source (`""` disables tracking there; the `nx` and `sony` sources ignore it). Registry option `head_tracking_osc_address` (group `head_tracking`). |
 | `/control/head/tracking/format` | s | `auto` \| `quat` \| `rotvec` \| `euler`. Registry option `head_tracking_format` (group `head_tracking`). |
 | `/control/head/tracking/smoothing` | f `[0,0.999]` | Pose smoothing (higher = smoother/laggier). Registry option `head_tracking_smoothing` (group `head_tracking`). |
@@ -896,9 +900,15 @@ Contract revision 12 adds `/omniphony/control/head/tracking/source` and
 `/omniphony/control/head/tracking/sony_port` (registry options
 `head_tracking_source`, `head_tracking_sony_port`), and the `/state/renderer`
 keys `binaural.tracking.source`, `sonyPort` and `helper`
-([Head tracking](#head-tracking-binaural)). An older engine ignores the
-addresses and publishes none of the keys, which a client reads as the `osc`
-source with no helper.
+([Head tracking](#head-tracking-binaural)). An older engine answers each of
+the two addresses with `/omniphony/state/control_error … unknown_address` and
+applies nothing, and publishes none of the keys, which a client reads as the
+`osc` source with no helper. From this revision, a head recenter or
+calibration step the tracker's poses do not support (no pose yet, a step out
+of order, no turn or no nod) is answered `not_applied`, and a missing or
+unknown calibration step `invalid_arguments`. An older engine answered none of
+these: it applied a recenter even before any pose had arrived, and only logged
+a refused or malformed calibration step.
 
 ## Address index
 

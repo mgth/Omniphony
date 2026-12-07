@@ -489,8 +489,12 @@ pub const CONTROL_ERROR_UNKNOWN_ADDRESS: &str = "unknown_address";
 /// one, a value out of range or not one it accepts.
 pub const CONTROL_ERROR_INVALID_ARGUMENTS: &str = "invalid_arguments";
 /// The address is in the contract, but nothing on this engine applied it: its
-/// handler refused the arguments without saying which, or this host does not
-/// implement it (an audio-output control sent to an engine embedded in mpv).
+/// handler refused the arguments without saying which, this host does not
+/// implement it (an audio-output control sent to an engine embedded in mpv),
+/// or, from revision 12, a well-formed command the engine's current state
+/// does not support (a head recenter or calibration step the tracker's poses
+/// do not support: no pose yet, a step out of order, no turn or no nod; the
+/// reason in the message).
 pub const CONTROL_ERROR_NOT_APPLIED: &str = "not_applied";
 /// The datagram is not OSC the engine can decode, or nests deeper than
 /// [`nesting::MAX_NESTING`]. Its address is unknown, so the reply's is empty.
@@ -1172,7 +1176,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("guard is stale: cannot read {path}: {e}"))
             .replace("\r\n", "\n");
         // Never in CI, where a rewritten index would pass unseen.
-        let update = std::env::var_os("UPDATE_OSC_CONTRACT_INDEX").is_some()
+        let update = std::env::var_os("UPDATE_OSC_CONTRACT_INDEX").is_some_and(|v| v == "1")
             && std::env::var_os("CI").is_none();
         let mut stale = Vec::new();
         for (title, catalogue) in INDEX {
