@@ -116,7 +116,10 @@ one (`orender_engine::layout_choice`). The sources are:
   a CLI start always has; a link that no longer loads is logged and the
   embedded layout plays instead. With no embedded layout to stand in, a
   link that no longer loads refuses a switch or a reload (nothing changes)
-  and fails an engine start;
+  and fails an engine start. A layout with fewer than three speakers (an
+  embedded one, which is not checked as it loads) is refused the same way,
+  never played: an embedded layout does not stand in for a link unless it
+  can play;
 - 7.1.4.
 
 | Path | Order |

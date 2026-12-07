@@ -121,9 +121,15 @@ that is the profile it runs.
   running profile's section, and never makes one in an existing file: where
   the file has no such profile, the file is left as it is, the value stays in
   the live state, marked unsaved, and the Save writes it. A file that does not
-  exist (any more) is made by the write, as the running profile's, holding
-  that value alone (and what a new file starts from): the rest of the running
-  state is not in it, so it is marked unsaved too, and the Save writes it. A
+  exist (any more) is made by a cadence write, as the running profile's,
+  holding that value alone (and what a new file starts from): the rest of the
+  running state is not in it, so it is marked unsaved too, and the Save writes
+  it. A capture (recenter, calibration) makes it only where a new file names
+  the captured sensor (the default Sony port, Nx), never for an OSC address,
+  which a new file does not name (a capture that makes it leaves the rest of
+  the running state unsaved, as a cadence write does): the capture is
+  otherwise unsaved like any other
+  without a place in the file, or leaves nothing to save when it is neutral. A
   pending sidecar is amended only when it is that profile's.
 - **Profile operations** are about the running profile: switching to it is
   the no-op, the profile the file has active is a target like any other,

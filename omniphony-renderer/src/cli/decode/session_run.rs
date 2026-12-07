@@ -597,24 +597,62 @@ mod tests {
             assert!(maybe_save_effective_config(&parsed.cli, &run, &sources).expect("saved"));
             assert_eq!(start_radius(), 4.0, "{layout} {flag}: after the save");
         }
-        // A room flag replaces the metres; the layout the save embeds keeps
-        // the radius the file's room stood for.
-        std::fs::write(
-            &path,
-            format!(
-                "render:\n  room_width_m: 8.0\n  speaker_layout: {}\n",
-                linked.display()
-            ),
-        )
-        .unwrap();
+        // A room flag edits the room, which is stored back in metres at the
+        // file's scale: the next start keeps the radius, whichever layout
+        // it plays on (a link the save embeds, none at all).
+        for (layout, flag, value) in [
+            ("linked", "--room-ratio-rear", "0.5"),
+            ("none", "--room-ratio-rear", "0.5"),
+            ("none", "--room-ratio-lower", "0.25"),
+            ("none", "--room-ratio", "1,3,1"),
+        ] {
+            let link = if layout == "linked" {
+                format!("  speaker_layout: {}\n", linked.display())
+            } else {
+                String::new()
+            };
+            std::fs::write(&path, format!("render:\n  room_width_m: 8.0\n{link}")).unwrap();
+            let argv = [
+                "orender",
+                "--config",
+                &path_arg,
+                "--save-config",
+                "render",
+                flag,
+                value,
+                "in.thd",
+            ];
+            let parsed = ParsedCli::parse_from(argv).expect("parse render args");
+            let Commands::Render(args) = &parsed.cli.command else {
+                unreachable!("render subcommand")
+            };
+            let sources = parsed.render_sources();
+            let run = resolve_effective_decode_args(args, &parsed.cli, &sources).expect("resolved");
+            assert!(maybe_save_effective_config(&parsed.cli, &run, &sources).expect("saved"));
+            let saved = renderer::config::Config::load(&path)
+                .unwrap()
+                .render
+                .unwrap();
+            let what = format!("{layout} {flag}");
+            assert_eq!(saved.room_width_m, Some(8.0), "{what}");
+            match flag {
+                "--room-ratio-rear" => assert_eq!(saved.room_rear_m, Some(2.0), "{what}"),
+                "--room-ratio-lower" => assert_eq!(saved.room_lower_m, Some(1.0), "{what}"),
+                _ => assert_eq!(saved.room_front_m, Some(12.0), "{what}"),
+            }
+            assert_eq!(start_radius(), 4.0, "{what}");
+        }
+        // Edited to a width other than 1, which metres cannot hold: the room
+        // stays in ratios, as the run played it.
+        std::fs::write(&path, "render:\n  room_width_m: 8.0\n").unwrap();
         let argv = [
             "orender",
             "--config",
             &path_arg,
             "--save-config",
             "render",
-            "--room-ratio-rear",
-            "0.5",
+            "--room-ratio",
+            "2,3,1",
             "in.thd",
         ];
         let parsed = ParsedCli::parse_from(argv).expect("parse render args");
@@ -629,8 +667,12 @@ mod tests {
             .render
             .unwrap();
         assert_eq!(saved.room_width_m, None);
-        assert_eq!(saved.room_ratio_rear, Some(0.5));
-        assert_eq!(start_radius(), 4.0, "room flag");
+        assert_eq!(
+            renderer::config_fields::room::resolve(&saved)
+                .unwrap()
+                .ratio,
+            [2.0, 3.0, 1.0]
+        );
 
         // A stale link next to an embedded layout.
         let gone = dir.join("gone.yaml");
@@ -676,6 +718,26 @@ mod tests {
                 .speaker_names()
                 .len()
         );
+        // An embedded layout that cannot play does not stand in: the save
+        // is refused, as the link that does not load.
+        let mut unplayable = renderer::speaker_layout::SpeakerLayout::preset("9.1.6").unwrap();
+        unplayable.speakers.clear();
+        let file = renderer::config::Config {
+            render: Some(renderer::config::RenderConfig {
+                speaker_layout: Some(gone.clone()),
+                current_layout: Some(unplayable),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        file.save(&path).unwrap();
+        let parsed = ParsedCli::parse_from(argv).expect("parse render args");
+        let Commands::Render(args) = &parsed.cli.command else {
+            unreachable!("render subcommand")
+        };
+        let sources = parsed.render_sources();
+        let run = resolve_effective_decode_args(args, &parsed.cli, &sources).expect("resolved");
+        assert!(maybe_save_effective_config(&parsed.cli, &run, &sources).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

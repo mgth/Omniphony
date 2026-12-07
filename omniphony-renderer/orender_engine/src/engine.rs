@@ -767,8 +767,8 @@ impl Engine {
         // available", or — worse — succeeds while erasing
         // `render.bridge_path` from the YAML because `control.bridge_path()`
         // returns None and gets serialised verbatim.
-        if let (Some(layout), Some(path)) = (host_layout, speaker_layout_path) {
-            control.set_host_layout(path.to_path_buf(), layout);
+        if let Some(path) = speaker_layout_path.filter(|_| speaker_layout_from_host) {
+            control.set_host_layout(path.to_path_buf(), host_layout);
         }
         if let Some(path) = config_yaml_path {
             control.set_config_path(path.to_path_buf());

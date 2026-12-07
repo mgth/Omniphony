@@ -63,6 +63,8 @@ pub fn resolve_layout(
         LayoutChoice::Start => [host_source, link, embedded],
         LayoutChoice::Switch => [link, embedded, host_source],
     };
+    // Why the sources tried before the one chosen did not play.
+    let mut passed: Vec<String> = Vec::new();
     let mut layout = None;
     for source in order.into_iter().flatten() {
         let found = match source {
@@ -77,6 +79,7 @@ pub fn resolve_layout(
                         "speaker layout '{}' did not load ({e:#}); trying the next layout",
                         path.display()
                     );
+                    passed.push(format!("layout '{}' failed to load: {e}", path.display()));
                     None
                 }
                 Err(e) => {
@@ -84,9 +87,24 @@ pub fn resolve_layout(
                 }
             },
         };
-        if found.is_some() {
-            layout = found;
-            break;
+        let Some(found) = found else {
+            continue;
+        };
+        match check_playable(&found) {
+            Ok(()) => {
+                layout = Some(found);
+                break;
+            }
+            // A runtime that exists to report another error plays the next
+            // layout, down to 7.1.4.
+            Err(e) if skip_unloadable => {
+                log::warn!("{e:#}; trying the next layout");
+                passed.push(format!("{e:#}"));
+            }
+            Err(e) => {
+                passed.push(format!("{e:#}"));
+                anyhow::bail!("no playable speaker layout: {}", passed.join("; "))
+            }
         }
     }
     let mut layout = match layout {
@@ -97,6 +115,26 @@ pub fn resolve_layout(
         render.fit_layout_to_room(&mut layout);
     }
     Ok(layout)
+}
+
+/// Whether the renderer can play `layout`: a panner needs at least three
+/// speakers ([`SpeakerLayout::validate`]'s first rules, which a layout
+/// file passes as it loads). An embedded layout was never checked as it
+/// loads: one with fewer speakers is an error wherever it is chosen (a
+/// start fails, a switch or a reload is refused, a CLI save that would
+/// keep it in place of a link that no longer loads is refused), not a host
+/// playing no channel; the decoder-less runtime plays the next layout
+/// instead. The other rules of
+/// `validate` (angle ranges, unique names) are not applied to it: a
+/// layout that played before keeps playing.
+pub fn check_playable(layout: &SpeakerLayout) -> Result<()> {
+    if layout.speakers.len() < 3 {
+        anyhow::bail!(
+            "speaker layout has {} speaker(s); at least 3 are needed",
+            layout.speakers.len()
+        );
+    }
+    Ok(())
 }
 
 /// The host's explicit layout, from the path a host was started with.
@@ -192,6 +230,30 @@ mod tests {
                 names(layout(expected)),
                 "link {link} embedded {embedded} host {with_host} {choice:?}"
             );
+        }
+        // An embedded layout that cannot play is an error, never a
+        // stand-in: on its own, or behind a link that no longer loads. The
+        // decoder-less runtime plays the next layout instead (the host's,
+        // else 7.1.4).
+        for (link, speakers) in [(None, 0), (None, 2), (Some(dir.join("gone.yaml")), 0)] {
+            let mut empty = layout("9.1.6");
+            empty.speakers.truncate(speakers);
+            let render = RenderConfig {
+                speaker_layout: link,
+                current_layout: Some(empty),
+                ..Default::default()
+            };
+            for choice in [Start, Switch] {
+                assert!(
+                    resolve_layout(Some(&render), None, choice, false).is_err(),
+                    "{speakers} {choice:?}"
+                );
+                assert_eq!(
+                    names(resolve_layout(Some(&render), None, choice, true).unwrap()),
+                    names(layout("7.1.4")),
+                    "{speakers} {choice:?} skipped"
+                );
+            }
         }
         // No section at all: the host's, else 7.1.4.
         assert_eq!(

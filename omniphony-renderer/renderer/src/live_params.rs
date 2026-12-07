@@ -2105,7 +2105,12 @@ pub struct RendererControl {
     /// The layout this host was given explicitly (a layout file), if any.
     /// Host policy too: it wins at a reload as at a start, and a profile
     /// switched to without a layout of its own plays on it.
-    host_layout: Mutex<Option<(std::path::PathBuf, crate::speaker_layout::SpeakerLayout)>>,
+    host_layout: Mutex<
+        Option<(
+            std::path::PathBuf,
+            Option<crate::speaker_layout::SpeakerLayout>,
+        )>,
+    >,
 
     /// Available render backends, queried by `prepare_topology_rebuild_for_layout`
     /// to build the active backend by id. Defaults to the built-ins; a host
@@ -2662,11 +2667,12 @@ impl RendererControl {
 
     /// Record the layout this host was given explicitly (the mpv layout
     /// option, the CLI's `--speaker-layout`), once, at boot: the file, and
-    /// the layout read from it then.
+    /// the layout read from it then (`None` when it did not load, a start
+    /// that went on without it: it is tried again when chosen).
     pub fn set_host_layout(
         &self,
         path: std::path::PathBuf,
-        layout: crate::speaker_layout::SpeakerLayout,
+        layout: Option<crate::speaker_layout::SpeakerLayout>,
     ) {
         *self.host_layout.lock() = Some((path, layout));
     }
@@ -2675,18 +2681,23 @@ impl RendererControl {
     /// wins at a reload, and stands in for a profile switched to without a
     /// layout of its own (see `orender_engine::layout_choice`). Read from
     /// its file again, as a start would read it now; the layout last read
-    /// when the file no longer loads.
+    /// when the file no longer loads, none when it never did.
     pub fn host_layout(&self) -> Option<crate::speaker_layout::SpeakerLayout> {
         let mut host = self.host_layout.lock();
         let (path, layout) = host.as_mut()?;
         match crate::speaker_layout::SpeakerLayout::from_file(&*path) {
-            Ok(read) => *layout = read,
+            Ok(read) => *layout = Some(read),
             Err(e) => log::warn!(
-                "host speaker layout '{}' did not load ({e:#}); the one read before plays",
-                path.display()
+                "host speaker layout '{}' did not load ({e:#}); {}",
+                path.display(),
+                if layout.is_some() {
+                    "the one read before plays"
+                } else {
+                    "the profile's layout plays (else 7.1.4)"
+                }
             ),
         }
-        Some(layout.clone())
+        layout.clone()
     }
 
     /// Record this host's fallback cadences, once, at boot.

@@ -1500,7 +1500,7 @@ mod tests {
                     _ => c.current_layout = None,
                 }
                 if layout == "host" {
-                    control.set_host_layout(linked.clone(), one_metre.clone());
+                    control.set_host_layout(linked.clone(), Some(one_metre.clone()));
                 }
                 if way == "reload" {
                     config.switch_profile("c").unwrap();
@@ -1570,7 +1570,7 @@ mod tests {
                     if host {
                         let seven_one = SpeakerLayout::preset("7.1").unwrap();
                         seven_one.save_to_file(&host_file).unwrap();
-                        control.set_host_layout(host_file.clone(), seven_one);
+                        control.set_host_layout(host_file.clone(), Some(seven_one));
                     }
                     if way != "switch" {
                         config.switch_profile("c").unwrap();
@@ -1643,7 +1643,7 @@ mod tests {
         let host_file = path.with_file_name("host.yaml");
         let five_one = SpeakerLayout::preset("5.1").unwrap();
         five_one.save_to_file(&host_file).unwrap();
-        control.set_host_layout(host_file, five_one);
+        control.set_host_layout(host_file, Some(five_one));
         run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
         assert_eq!(control.running_profile().as_deref(), Some("b"));
         assert_eq!(

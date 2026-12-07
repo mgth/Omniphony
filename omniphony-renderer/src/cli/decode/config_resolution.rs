@@ -283,7 +283,12 @@ pub(super) fn effective_to_config(
                 render.current_layout = Some(layout);
                 render.speaker_layout = None;
             }
-            Err(e) if !sources.is_explicit("speaker_layout") && render.current_layout.is_some() => {
+            Err(e)
+                if !sources.is_explicit("speaker_layout")
+                    && render.current_layout.as_ref().is_some_and(|l| {
+                        orender_engine::layout_choice::check_playable(l).is_ok()
+                    }) =>
+            {
                 log::warn!(
                     "speaker layout '{}' did not load ({e:#}); the embedded layout is kept",
                     layout_path.display()
@@ -302,10 +307,14 @@ pub(super) fn effective_to_config(
         render.current_layout = Some(layout);
     }
     // The room was loaded as ratios (metres are derived into them at load).
-    // A room flag is pinned as ratio keys, which the metres the file held
-    // would override at the next load: they are dropped for it. Without one
-    // the file's room in metres stays, the only place it is kept for a
-    // layout the section does not embed.
+    // Without a room flag the file's room in metres stays, the only place
+    // its scale is kept for a layout the section does not embed. A room flag
+    // is pinned as ratio keys, which the metres the file held would override
+    // at the next load: the room so edited is stored back in metres, at the
+    // scale the file's metres had (a file with its room in ratios keeps it
+    // in ratios, and so does a room edited to a width other than 1, which
+    // metres cannot hold).
+    let file_scale = render.room_ratios_from_meters().map(|room| room.radius);
     let room_in_metres = (
         render.room_width_m.take(),
         render.room_front_m.take(),
@@ -330,6 +339,21 @@ pub(super) fn effective_to_config(
             render.room_height_m,
             render.room_lower_m,
         ) = room_in_metres;
+    } else if let Some(radius) = file_scale
+        && let Ok(room) = renderer::config_fields::room::resolve(&render)
+        // Metres hold a width of 1 (the width is the scale): a room edited
+        // to another width keeps its ratio keys, as before.
+        && (room.ratio[0] - 1.0).abs() <= 1e-6
+    {
+        let metres = |ratio: f32| Some((ratio * radius * 1e6).round() / 1e6);
+        render.room_width_m = metres(room.ratio[0] * 2.0);
+        render.room_front_m = metres(room.ratio[1]);
+        render.room_height_m = metres(room.ratio[2]);
+        render.room_rear_m = metres(room.rear);
+        render.room_lower_m = metres(room.lower);
+        render.room_ratio = None;
+        render.room_ratio_rear = None;
+        render.room_ratio_lower = None;
     }
     if render.room_ratio.as_deref() == Some(DEFAULT_ROOM_RATIO) {
         render.room_ratio = None;

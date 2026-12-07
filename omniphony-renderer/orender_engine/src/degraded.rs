@@ -148,8 +148,10 @@ impl NoBridgeRuntime {
         let control = renderer.renderer_control();
         // The host's own layout: it wins at a reload, and a profile without
         // one plays on it.
-        if let (Some(layout), Some(path)) = (host_layout, path) {
-            control.set_host_layout(path.to_path_buf(), layout);
+        // Its file is kept even when it did not load at this start: a reload,
+        // a switch or a resume tries it again.
+        if let Some(path) = path.filter(|_| from_host) {
+            control.set_host_layout(path.to_path_buf(), host_layout);
         }
         // No bridge hint: the grid is not migrated here, and a save keeps the
         // file's grid keys for the next start with a bridge.
@@ -394,6 +396,31 @@ mod tests {
                 "from host: {from_host}"
             );
         }
+        // The host's file missing at this start: the runtime plays the
+        // configured layout, and keeps the file to try again, so that once
+        // it is back a reload, a switch or a resume plays it.
+        let missing = path.with_file_name("seven-one.yaml");
+        let mut setup = NoBridgeSetup::embedded(
+            Some(path.clone()),
+            Some(render_cfg.clone()),
+            Some(missing.clone()),
+            Vec::new(),
+            48_000,
+            String::new(),
+            None,
+        );
+        setup.speaker_layout_from_host = true;
+        let runtime = NoBridgeRuntime::build(setup).expect("no-bridge runtime");
+        assert!(runtime.control().host_layout().is_none());
+        let seven_one = SpeakerLayout::preset("7.1").unwrap();
+        seven_one.save_to_file(&missing).unwrap();
+        assert_eq!(
+            runtime
+                .control()
+                .host_layout()
+                .map(|l| l.speaker_names().len()),
+            Some(seven_one.speaker_names().len())
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

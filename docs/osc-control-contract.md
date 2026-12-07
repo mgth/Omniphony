@@ -86,9 +86,12 @@ what it does to the Save button:
   these writes, a cadence included, also marks the config dirty when the
   file has no section for the profile the engine runs: it is not written,
   and the Save, which makes that section, carries it. When the file does not
-  exist (any more), the write makes it, as the running profile's with that
-  value alone, and marks the config dirty all the same: the rest of the
-  running state reaches the file with the Save
+  exist (any more), a cadence write makes it, as the running profile's with
+  that value alone, and marks the config dirty all the same: the rest of the
+  running state reaches the file with the Save. A capture makes it only for a
+  sensor a new file names (the default Sony port, Nx; not an OSC address),
+  marking the config dirty the same way, and is otherwise unsaved like a capture the file has no place for (nothing
+  to save when it is neutral)
   (`docs/persistence-policy.md`, "Which profile a write lands in").
 - **Transient** — mutes, a manual head pose, test signals, subscriptions,
   actions: published when they carry state, never written, never dirtying.
@@ -674,7 +677,7 @@ snapshot, but none commits the user's unsaved edits
 
 | Address | Args | Meaning |
 |---|---|---|
-| `/control/profile/switch` | name s, mode s? | Switch to a profile (refused if its layout file is missing). The outgoing profile's unsaved edits are discarded, unless `mode` is `"save"`: then they are saved into it first (the full Save), and a failed save cancels the switch. |
+| `/control/profile/switch` | name s, mode s? | Switch to a profile (refused if its linked layout file no longer loads and it embeds no layout to stand in for it, or its layout has fewer than three speakers; see `docs/config-profiles.md`, "Speaker layout"). The outgoing profile's unsaved edits are discarded, unless `mode` is `"save"`: then they are saved into it first (the full Save), and a failed save cancels the switch. |
 | `/control/profile/create` | name s | Create a profile from the current state, unsaved edits included (the tracking source is the one in use, also where the active profile stores one this build does not know); the active profile's file and unsaved state are untouched. |
 | `/control/profile/delete` | name s | Delete a profile; refused for the active one (the profile this engine runs, and the one the file has active). Unsaved edits stay pending. |
 | `/control/profile/rename` | old s, new s | Rename a profile. Unsaved edits stay pending. |
