@@ -2925,8 +2925,8 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
             // Left for another address or none: the sensor of before is the
             // one the OSC frames belong to, if this state holds a frame of
             // it other than neutral; one only tried (or captured neutral)
-            // keeps the sensor remembered so far. (Read
-            // only while the address is off.)
+            // keeps the sensor remembered so far, for when tracking is
+            // turned off.
             if let Some(before) = tracking.address.take()
                 && address_now.as_deref() != Some(&*before)
                 && crate::binaural::SensorId::of(
@@ -2955,15 +2955,53 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
         },
         // Turned off, the address goes and the sensor the OSC captures
         // belong to stays named (`osc_sensor`), so that they come back with
-        // it, and apply to no other.
+        // it, and apply to no other. On an address that is not that sensor
+        // (one being tried), the sensor remembered stays named next to it,
+        // so that turning tracking off finds it again after a handoff or a
+        // restart.
         config_store: |render, live, _env| {
             let ht = head_tracking_cfg_mut(render);
             let address = live.binaural.tracking.address.as_deref().map(str::trim);
             let stored = stored_sensor(ht, crate::binaural::HeadTrackingSource::Osc);
             match address.filter(|a| !a.is_empty()) {
                 Some(address) => {
+                    let identity = crate::binaural::HeadPose::identity();
+                    // The frames the config holds belong to the sensor it
+                    // names; whether one is a calibration.
+                    let stored_address = stored.as_ref().and_then(|s| s.address());
+                    let (reference, axes) =
+                        ht.frame_quats(crate::binaural::HeadTrackingSource::Osc.as_str());
+                    let slots_calibrated = [reference, axes]
+                        .into_iter()
+                        .flatten()
+                        .any(|q| crate::binaural::HeadPose::from_quat_array(q) != identity);
+                    // An address calibrated itself is the sensor calibrated
+                    // last: none other to remember next to it. Its frame as
+                    // this state knows it, else as the config holds it (a
+                    // config edited without its frames read: the command
+                    // line's).
+                    let own = crate::binaural::SensorId::of(
+                        crate::binaural::HeadTrackingSource::Osc,
+                        Some(address),
+                        0,
+                    )
+                    .and_then(|sensor| live.binaural.tracking.frames.get(&sensor));
+                    let calibrated_itself = match own {
+                        Some(frame) => frame.reference != identity || frame.axes != identity,
+                        None => stored_address == Some(address) && slots_calibrated,
+                    };
+                    // Else the sensor this state remembers, else the one
+                    // the config names when it holds a calibration of it.
+                    let remembered = live
+                        .binaural
+                        .tracking
+                        .osc_sensor
+                        .as_deref()
+                        .or(stored_address.filter(|_| slots_calibrated))
+                        .filter(|sensor| !calibrated_itself && *sensor != address)
+                        .map(str::to_string);
                     ht.osc_address = Some(address.to_string());
-                    ht.osc_sensor = None;
+                    ht.osc_sensor = remembered;
                 }
                 None => {
                     ht.osc_address = None;
@@ -2980,8 +3018,9 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
             }
         },
         // Read like a value set: trimmed, and blank is off, so that the
-        // listener matches the address the sensor and the Save use. Off,
-        // the sensor the config names for the OSC frames is remembered.
+        // listener matches the address the sensor and the Save use. The
+        // sensor the config remembers for the OSC frames is remembered,
+        // whether tracking is off or on an address being tried.
         config_seed: |live, render, _env| {
             let Some(ht) = head_tracking_cfg(render) else {
                 return;
@@ -2991,15 +3030,12 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
                 let address = address.trim();
                 tracking.address = (!address.is_empty()).then(|| address.into());
             }
-            tracking.osc_sensor = match tracking.address {
-                Some(_) => None,
-                None => ht
-                    .osc_sensor
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|a| !a.is_empty())
-                    .map(Into::into),
-            };
+            tracking.osc_sensor = ht
+                .osc_sensor
+                .as_deref()
+                .map(str::trim)
+                .filter(|a| !a.is_empty() && Some(*a) != tracking.address.as_deref())
+                .map(Into::into);
         },
     },
     OptionSpec {

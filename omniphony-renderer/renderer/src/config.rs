@@ -579,8 +579,13 @@ pub struct HeadTrackingConfig {
     pub osc_address: Option<String>,
     /// While tracking over OSC is off (no `osc_address`), the address whose
     /// sensor the OSC reference and calibration below belong to: they come
-    /// back when that address is set again, and apply to no other. Absent
-    /// whenever `osc_address` names the sensor itself.
+    /// back when that address is set again, and apply to no other. Next to
+    /// an `osc_address` being tried (not calibrated itself), the sensor
+    /// calibrated last, which tracking turned off names again. The file
+    /// keeps one sensor's frames per source, the address's: that sensor's
+    /// calibration comes back with it from a handoff, or from a file not
+    /// saved since, but not from a Save made on the address tried. Absent
+    /// when `osc_address` names that sensor itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub osc_sensor: Option<String>,
     /// Orientation value format: `"auto"` (default), `"quat"`, `"rotvec"`, `"euler"`.
@@ -1772,6 +1777,15 @@ impl Config {
         self.active_profile = Some(name);
     }
 
+    /// [`Config::sync_active_profile`] for an operation that takes the
+    /// active profile out of `render` (a switch away, a rename): the active
+    /// profile named without a `render` is the defaults, which its mirror
+    /// gets, not a stale copy of an older section, nor nothing at all.
+    fn mirror_active_profile(&mut self) {
+        self.render.get_or_insert_with(Default::default);
+        self.sync_active_profile();
+    }
+
     /// Switch the active profile to `name`: mirror the current `render:` into
     /// the outgoing profile, install the target profile's content as the new
     /// `render:` — carrying over the machine-level input plumbing
@@ -1791,7 +1805,7 @@ impl Config {
         if !self.profiles.contains_key(name) {
             anyhow::bail!("unknown profile '{name}'");
         }
-        self.sync_active_profile();
+        self.mirror_active_profile();
         let Some(mut incoming) = self.profiles.get(name).cloned() else {
             // Unreachable behind the contains_key check above, but never fall
             // back to a default render section: that would silently replace
@@ -1861,7 +1875,11 @@ impl Config {
         if new == self.active_profile_name() || self.profiles.contains_key(new) {
             anyhow::bail!("profile '{new}' already exists");
         }
-        self.sync_active_profile();
+        // Before the mirror: a refused rename changes nothing.
+        if old != self.active_profile_name() && !self.profiles.contains_key(old) {
+            anyhow::bail!("unknown profile '{old}'");
+        }
+        self.mirror_active_profile();
         let Some(content) = self.profiles.remove(old) else {
             anyhow::bail!("unknown profile '{old}'");
         };
@@ -2157,6 +2175,17 @@ pub fn running_profile_name(config_path: &Path) -> Option<String> {
     Config::load(config_path)
         .ok()
         .map(|cfg| cfg.active_profile_name().to_string())
+}
+
+/// The client-visible profiles view of a host running profile `running`
+/// on `config_path`: the profiles the file has as saved (a handed-over state
+/// may list one deleted since, or miss one created since), and the running
+/// one, active.
+pub fn running_profiles_info(
+    config_path: &Path,
+    running: &str,
+) -> crate::live_params::ProfilesInfo {
+    Config::load_or_default(config_path).profiles_info_running(running)
 }
 
 /// The `config_status` a host booting on `config_path` publishes: the file's
@@ -3540,6 +3569,20 @@ mod profile_tests {
             cfg.render.as_ref().unwrap().render_backend.as_deref(),
             Some("vbap")
         );
+    }
+
+    /// A refused rename changes nothing: a file whose active profile has
+    /// no `render` gains neither one nor a mirror of it (an overlay so
+    /// amended would be rewritten for nothing).
+    #[test]
+    fn a_refused_rename_changes_nothing() {
+        let mut config = Config {
+            active_profile: Some("default".into()),
+            ..Default::default()
+        };
+        let before = yaml_of(&config);
+        assert!(config.rename_profile("x", "y").is_err());
+        assert!(yaml_unchanged(&before, &yaml_of(&config)));
     }
 
     #[test]

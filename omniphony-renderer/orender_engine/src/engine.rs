@@ -686,12 +686,19 @@ impl Engine {
         } = setup;
         let t_total = std::time::Instant::now();
         let loaded_cfg = config;
-        // Client-visible profiles view (active name + list), applied to the
-        // control below once it exists; see docs/config-profiles.md.
-        let profiles_info = loaded_cfg.as_ref().map(Config::profiles_info);
         let running_profile = loaded_cfg
             .as_ref()
             .map(|c| c.active_profile_name().to_string());
+        // Client-visible profiles view (active name + list), applied to the
+        // control below once it exists; see docs/config-profiles.md. The
+        // running profile is the loaded state's (a handoff's, when one was
+        // restored), the names the file's as saved.
+        let profiles_info = match (config_yaml_path, running_profile.as_deref()) {
+            (Some(path), Some(running)) => {
+                Some(renderer::config::running_profiles_info(path, running))
+            }
+            _ => loaded_cfg.as_ref().map(Config::profiles_info),
+        };
         let mut render_cfg = loaded_cfg.and_then(|c| c.render);
 
         let layout = if let Some(p) = speaker_layout_path {
@@ -701,6 +708,9 @@ impl Engine {
         } else {
             SpeakerLayout::preset("7.1.4")?
         };
+        // A layout given explicitly is the one this host plays a profile
+        // without a layout on, also when one comes to run later.
+        let host_layout = speaker_layout_path.map(|_| layout.clone());
 
         // Resolve the bridges with the shared strict policy (identical for
         // the CLI and this FFI/mpv host): explicitly requested paths (FFI
@@ -781,6 +791,9 @@ impl Engine {
         // available", or — worse — succeeds while erasing
         // `render.bridge_path` from the YAML because `control.bridge_path()`
         // returns None and gets serialised verbatim.
+        if let Some(layout) = host_layout {
+            control.set_default_layout(layout);
+        }
         if let Some(path) = config_yaml_path {
             control.set_config_path(path.to_path_buf());
             // The saved profile's frames, under its own sensors: a flag or a

@@ -78,7 +78,10 @@ what it does to the Save button:
   capture marks the config dirty like a render write (`/state/config/saved 0`
   to every client) and reaches the file through `/control/save_config`,
   unless it leaves nothing to save (a neutral capture where a file that
-  loads holds none). A failed write of a cadence is only logged. Any of
+  loads holds none). A rotation is the same in either quaternion sign
+  (`[w,x,y,z]` and its negation, identity's two signs included): a capture
+  of the rotation the file holds changes nothing there and leaves nothing
+  unsaved. A failed write of a cadence is only logged. Any of
   these writes, a cadence included, also marks the config dirty when the
   file has no section for the profile the engine runs: it is not written,
   and the Save, which makes that section, carries it
@@ -371,7 +374,11 @@ then adds the frames the file's entry for that profile keeps for the
 sensors that config does not name. In `config.yaml` the file
 keeps one sensor per source, the one it names: the OSC source's are
 `head_tracking.reference_quat` / `axes_quat`, for `osc_address` (or, while
-tracking is off, for the address `osc_sensor` names), the helper sources'
+tracking is off, for the address `osc_sensor` names; next to an
+`osc_address` being tried and not calibrated itself, `osc_sensor` names the
+sensor calibrated last, which turning tracking off names again: its
+calibration comes back from a handoff or a file not saved since, not from a
+Save made on the address tried, whose frames take the file's place), the helper sources'
 are under `head_tracking.sensors.<source>` (the `sony` one for
 `sony_port`). A recenter or a calibration is written at once only into a
 file that names the sensor it was captured from, and touches no other
