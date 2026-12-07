@@ -673,8 +673,10 @@ fn non_identity_quat(pose: renderer::binaural::HeadPose) -> Option<[f32; 4]> {
 /// a capture did not reach the file: it has no place there yet (the file
 /// names another sensor, or none), or the write failed (a file that does not
 /// parse, one that cannot be written). `false` too for any write, a cadence
-/// included, when the file has no section for the running profile, or did
-/// not exist (the write makes it with these fields alone). The
+/// included, when the file does not have the running profile (only other
+/// ones), or did not exist (the write makes it with these fields alone). A
+/// file that has the running profile active without a `render` gets one,
+/// and the write is placed (the table in docs/persistence-policy.md). The
 /// caller marks the change unsaved, so the Save that covers it is offered. A
 /// view value (a cadence) that fails to reach the file is only logged. A
 /// destination nothing changes is not rewritten.

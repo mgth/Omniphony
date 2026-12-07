@@ -398,9 +398,12 @@ width other than 1 in the layout radius, folded in only when the file is
 loaded again, and a launch reads the ratio keys. What `--save-config` writes is
 the file's form: over a room the file stores in metres, the edited room is
 stored back in metres at the scale the run played (half the file's width),
-as a live Save stores it, so the next start keeps its physical size on
-whichever layout it plays (a width other than 1 is a wider room); a room the
-file stores as ratios stays ratios.
+so the next start plays the same room on whichever layout it plays. A room
+the file stores as ratios stays ratios, and so does one edited to a width
+other than 1, which metres cannot hold: its scale then lives only in a
+layout the section embeds, and a section that plays the 7.1.4 default, a
+link or the host's layout at the next start loses it (keeping it needs a
+room scale stored of its own).
 
 ### Outside the registry: the command tables
 

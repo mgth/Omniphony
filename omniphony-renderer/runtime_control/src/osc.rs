@@ -1373,17 +1373,22 @@ mod persistence_class_tests {
     }
 
     /// A layout keeps a speaker: a replacement with none and the removal of
-    /// the last one are refused, the layout left as it was. A mono or a
+    /// the last one are refused, the layout left as it was, and the sender
+    /// told. A mono or a
     /// stereo layout is a layout like any other.
     #[test]
     fn no_layout_edit_leaves_the_layout_without_a_speaker() {
         let ctx = RuntimeControlContext::new(crate::test_support::fixture_control());
+        // Whether the sender is told the edit was refused.
         let send = |json: &str| {
             let msg = OscMessage {
                 addr: osc_contract::CONTROL_CONFIG_LAYOUT.to_string(),
                 args: vec![OscType::String(json.into())],
             };
-            apply_simple_osc_control(&msg, &ctx).expect("handled");
+            apply_simple_osc_control(&msg, &ctx)
+                .expect("handled")
+                .rejected
+                .is_some()
         };
         let names = || -> Vec<String> {
             ctx.renderer
@@ -1395,23 +1400,25 @@ mod persistence_class_tests {
         };
         let before = names();
         assert!(!before.is_empty());
-        send(r#"{"replaceLayout":{"speakers":[]}}"#);
+        assert!(send(r#"{"replaceLayout":{"speakers":[]}}"#), "refused");
         assert_eq!(names(), before, "an empty replacement");
-        send(
+        assert!(!send(
             r#"{"replaceLayout":{"speakers":[{"name":"L","azimuth":30},{"name":"R","azimuth":-30}]}}"#,
-        );
+        ));
         assert_eq!(names(), ["L", "R"], "stereo");
-        send(r#"{"removeSpeaker":1}"#);
+        assert!(!send(r#"{"removeSpeaker":1}"#));
         assert_eq!(names(), ["L"], "mono");
-        send(r#"{"removeSpeaker":0}"#);
+        assert!(send(r#"{"removeSpeaker":0}"#), "refused");
         assert_eq!(names(), ["L"], "the last speaker");
-        send(r#"{"replaceLayout":{"speakers":[{"name":"C","azimuth":0}]}}"#);
+        assert!(!send(
+            r#"{"replaceLayout":{"speakers":[{"name":"C","azimuth":0}]}}"#
+        ));
         assert_eq!(names(), ["C"], "a mono replacement");
     }
 }
 
 fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffects> {
-    let effects = ControlEffects::default();
+    let mut effects = ControlEffects::default();
     let patch = parse_json_string_arg::<LayoutConfigPatch>(msg.args.first());
     if let Some(patch) = patch {
         let mut changed = false;
@@ -1422,14 +1429,19 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
         // keeps the semantics well-defined).
         // A layout needs a speaker: an edit that would leave none is
         // refused here, at the door, rather than played (no channel) and
-        // saved (docs/config-profiles.md, "Speaker layout").
-        if let Some(replace) = patch.replace_layout.filter(|replace| {
-            let keep = !replace.speakers.is_empty();
-            if !keep {
-                log::warn!("OSC: a layout without a speaker is refused");
+        // saved (docs/config-profiles.md, "Speaker layout"), and its sender
+        // is told (`/state/control_error`), so a client that shows the
+        // layout it sent can show the engine's again.
+        const NEEDS_A_SPEAKER: &str = "a layout needs a speaker";
+        let replace_layout = match patch.replace_layout {
+            Some(replace) if replace.speakers.is_empty() => {
+                log::warn!("OSC: {NEEDS_A_SPEAKER}: the replacement is refused");
+                effects.rejected = Some(format!("{NEEDS_A_SPEAKER}: the replacement is refused"));
+                None
             }
-            keep
-        }) {
+            other => other,
+        };
+        if let Some(replace) = replace_layout {
             let new_speakers: Vec<renderer::speaker_layout::Speaker> = replace
                 .speakers
                 .into_iter()
@@ -1488,17 +1500,22 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
         }
 
         if let Some(remove_idx) = patch.remove_speaker {
+            let mut last = false;
             let removed = ctx.renderer.with_editable_layout(|layout| {
                 if remove_idx >= layout.speakers.len() {
                     false
                 } else if layout.speakers.len() == 1 {
-                    log::warn!("OSC: the last speaker of a layout is not removed");
+                    last = true;
                     false
                 } else {
                     layout.speakers.remove(remove_idx);
                     true
                 }
             });
+            if last {
+                log::warn!("OSC: {NEEDS_A_SPEAKER}: the last one is not removed");
+                effects.rejected = Some(format!("{NEEDS_A_SPEAKER}: the last one is not removed"));
+            }
             if removed {
                 {
                     let mut live = ctx.renderer.live.write();

@@ -660,9 +660,9 @@ mod tests {
             }
             assert_eq!(start_radius(), 4.0, "{what}");
         }
-        // Edited to a width other than 1: a wider room, in metres at the
-        // file's scale, as a live Save stores it (every layout source and
-        // flag: `a_cli_save_keeps_the_physical_room_on_every_path`).
+        // Edited to a width other than 1, which metres cannot hold: the room
+        // stays in ratios, as the run played it (every layout source and
+        // flag: `a_cli_save_restarts_on_the_room_the_run_played`).
         std::fs::write(&path, "render:\n  room_width_m: 8.0\n").unwrap();
         let argv = [
             "orender",
@@ -685,11 +685,13 @@ mod tests {
             .unwrap()
             .render
             .unwrap();
+        assert_eq!(saved.room_width_m, None);
         assert_eq!(
-            (saved.room_width_m, saved.room_front_m),
-            (Some(16.0), Some(12.0))
+            renderer::config_fields::room::resolve(&saved)
+                .unwrap()
+                .ratio,
+            [2.0, 3.0, 1.0]
         );
-        assert_eq!(start_radius(), 8.0);
 
         // A stale link next to an embedded layout.
         let gone = dir.join("gone.yaml");
@@ -758,20 +760,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A room stored in metres keeps its physical size through any CLI save
-    /// and the next start, as the same edit through a live Save does: every
-    /// room flag (none, the three ratios, rear, lower) on every layout the
-    /// section plays (embedded, the 7.1.4 default, a link that loads, a link
-    /// stale at the save and restored before the start, the host's
-    /// `--speaker-layout`). The physical room is the resolved ratios times
-    /// the radius of the layout the start plays; the live Save's is the
-    /// edited ratios times the radius the run played (the file's scale),
-    /// stored by `config_fields::room`.
+    /// A room stored in metres comes back after a CLI save and a restart as
+    /// the run played it: the same ratios and the same layout radius, so the
+    /// same render (distances are measured in ratio units) and the same
+    /// size in metres. Every room flag (none, the three ratios with a width
+    /// of 1 and other than 1, rear, lower) on every layout the section plays
+    /// (embedded, the 7.1.4 default, a link that loads, a link stale at the
+    /// save and restored before the start, the host's `--speaker-layout`).
+    ///
+    /// The cells in `NEEDS_A_ROOM_SCALE` do not hold: a width other than 1
+    /// stays in ratio keys (metres hold a width of 1), whose scale lives
+    /// only in a layout the section embeds; a section that plays the 7.1.4
+    /// default, a link or the host's layout at the next start loses it.
+    /// Keeping it needs a room scale stored of its own. The test pins that
+    /// set: a cell leaving it, either way, fails.
     #[test]
-    fn a_cli_save_keeps_the_physical_room_on_every_path() {
+    fn a_cli_save_restarts_on_the_room_the_run_played() {
         use orender_engine::layout_choice::{LayoutChoice, resolve_layout};
         use renderer::config::RenderConfig;
         use renderer::speaker_layout::SpeakerLayout;
+        const NEEDS_A_ROOM_SCALE: [&str; 6] = [
+            "ratio 2,3,1 × default",
+            "ratio 2,3,1 × restored link",
+            "ratio 2,3,1 × host",
+            "ratio 1.5,2,0.75 × default",
+            "ratio 1.5,2,0.75 × restored link",
+            "ratio 1.5,2,0.75 × host",
+        ];
         let dir =
             std::env::temp_dir().join(format!("orender-cli-room-matrix-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -786,22 +801,27 @@ mod tests {
         let mut host_layout = SpeakerLayout::preset("7.1").unwrap();
         host_layout.radius_m = 1.0;
         host_layout.save_to_file(&host).unwrap();
-        // [width, front, height, rear, lower] in metres: the file's room.
+        // [width, front, height, rear, lower] in metres: the file's room,
+        // which the run plays at a radius of half the width.
         let file_room = [8.0f32, 10.0, 5.0, 3.0, 1.0];
-        let scale = file_room[0] / 2.0;
-        // The physical room a section plays at a start, with `host`.
-        let physical = |render: &RenderConfig, host: Option<&SpeakerLayout>| {
+        let run_radius = file_room[0] / 2.0;
+        // [width, length, height, rear, lower] ratios and the radius a
+        // start plays the section at, with `host`.
+        let started = |render: &RenderConfig, host: Option<&SpeakerLayout>| {
             let radius = resolve_layout(Some(render), host, LayoutChoice::Start, false)
                 .expect("a start plays")
                 .radius_m;
             let room = renderer::config_fields::room::resolve(render).unwrap();
-            [
-                room.ratio[0] * 2.0 * radius,
-                room.ratio[1] * radius,
-                room.ratio[2] * radius,
-                room.rear * radius,
-                room.lower * radius,
-            ]
+            (
+                [
+                    room.ratio[0],
+                    room.ratio[1],
+                    room.ratio[2],
+                    room.rear,
+                    room.lower,
+                ],
+                radius,
+            )
         };
         let flags: [(&str, &[&str]); 6] = [
             ("none", &[]),
@@ -813,8 +833,10 @@ mod tests {
         ];
         let sources = ["embedded", "default", "link", "restored link", "host"];
         let mut failed = Vec::new();
+        let mut cells = 0;
         for (flag, flag_args) in flags {
             for source in sources {
+                cells += 1;
                 let cell = format!("{flag} × {source}");
                 let _ = std::fs::remove_file(&link);
                 if source == "link" {
@@ -838,49 +860,30 @@ mod tests {
                 }
                 .save(&path)
                 .unwrap();
-                // The live Save's room: the run's ratios, edited, stored
-                // against the radius the run played.
+                // The room the run plays: the file's ratios, edited by the
+                // flag, at the file's scale.
                 let loaded = renderer::config::Config::load(&path)
                     .unwrap()
                     .render
                     .unwrap();
-                let mut live = loaded.clone();
-                live.current_layout = Some(SpeakerLayout {
-                    radius_m: scale,
-                    ..one_metre.clone()
-                });
                 let room = renderer::config_fields::room::resolve(&loaded).unwrap();
-                let (mut ratio, mut rear, mut lower) = (room.ratio, room.rear, room.lower);
+                let mut played = [
+                    room.ratio[0],
+                    room.ratio[1],
+                    room.ratio[2],
+                    room.rear,
+                    room.lower,
+                ];
                 match flag_args {
                     ["--room-ratio", value] => {
-                        let v: Vec<f32> = value.split(',').map(|x| x.parse().unwrap()).collect();
-                        ratio = [v[0], v[1], v[2]];
+                        for (slot, v) in played.iter_mut().zip(value.split(',')) {
+                            *slot = v.parse().unwrap();
+                        }
                     }
-                    ["--room-ratio-rear", value] => rear = value.parse().unwrap(),
-                    ["--room-ratio-lower", value] => lower = value.parse().unwrap(),
+                    ["--room-ratio-rear", value] => played[3] = value.parse().unwrap(),
+                    ["--room-ratio-lower", value] => played[4] = value.parse().unwrap(),
                     _ => {}
                 }
-                renderer::config_fields::room::store_ratio(&mut live, ratio);
-                renderer::config_fields::room::store_rear(&mut live, rear);
-                renderer::config_fields::room::store_lower(&mut live, lower);
-                let expected = live
-                    .room_ratios_from_meters()
-                    .map(|derived| {
-                        let r = derived.radius;
-                        let parts: Vec<f32> = derived
-                            .ratio
-                            .split(',')
-                            .map(|x| x.parse().unwrap())
-                            .collect();
-                        [
-                            parts[0] * 2.0 * r,
-                            parts[1] * r,
-                            parts[2] * r,
-                            derived.rear * r,
-                            derived.lower * r,
-                        ]
-                    })
-                    .unwrap();
 
                 let mut argv = vec!["orender", "--config", &path_arg, "--save-config", "render"];
                 if source == "host" {
@@ -908,21 +911,26 @@ mod tests {
                     .unwrap();
                 let host_at_start =
                     (source == "host").then(|| SpeakerLayout::from_file(&host).unwrap());
-                let got = physical(&saved, host_at_start.as_ref());
-                if got.iter().zip(expected).any(|(g, e)| (g - e).abs() > 1e-3) {
+                let (ratios, radius) = started(&saved, host_at_start.as_ref());
+                let same = ratios
+                    .iter()
+                    .zip(played)
+                    .all(|(g, e)| (g - e).abs() <= 1e-4)
+                    && (radius - run_radius).abs() <= 1e-4;
+                if !same {
                     failed.push(format!(
-                        "{cell}: restarted with {got:?}, a live Save keeps {expected:?}"
+                        "{cell}: restarted on {ratios:?} at {radius} m, the run played {played:?} at {run_radius} m"
                     ));
                 }
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            failed.is_empty(),
-            "{} cell(s) lose the room:\n{}",
-            failed.len(),
-            failed.join("\n")
-        );
+        assert_eq!(cells, 30);
+        let lost: Vec<&str> = failed
+            .iter()
+            .map(|f| f.split(':').next().unwrap())
+            .collect();
+        assert_eq!(lost, NEEDS_A_ROOM_SCALE, "\n{}", failed.join("\n"));
     }
 
     /// A port-only CLI save keeps a mono or stereo layout the file embeds,
