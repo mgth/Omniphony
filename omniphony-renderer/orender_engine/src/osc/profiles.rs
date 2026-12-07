@@ -56,6 +56,11 @@ pub(crate) fn handle_profile_message(
     {
         return false;
     }
+    // Before anything can refuse the operation: what runs is saved only
+    // while it is durably on disk.
+    if let Some(path) = control.config_path() {
+        mark_unsaved_unless_on_disk(control, &path, socket, clients);
+    }
 
     let Some(OscType::String(name)) = msg.args.first() else {
         log::warn!("OSC {addr}: missing profile name");
@@ -102,14 +107,6 @@ pub(crate) fn handle_profile_message(
     // The running profile may live in a handoff only, the file having no
     // section for it: there is nothing of it there to rename.
     let file_has_running = config.profile_names().contains(&running);
-    // What runs must be on disk to be saved. Found missing from an existing
-    // file, it is unsaved whatever this operation then does, a refused one
-    // included, and the shutdown hands it over. (A switch that goes through
-    // runs its target as the file says, saved.)
-    if !file_was_missing && !file_has_running {
-        control.mark_dirty();
-        broadcast_int(socket, clients, osc_contract::STATE_CONFIG_SAVED, 0);
-    }
 
     // The target's layout as the preflight read it, which the switch then
     // stages: the file it names is not read a second time.
@@ -365,6 +362,32 @@ pub(crate) fn handle_profile_message(
     broadcast_live_state(control, host, socket, clients);
     log::info!("OSC {addr}: '{name}' done (running profile '{running}')");
     true
+}
+
+/// Mark the running state unsaved (`saved 0`, handed over at shutdown)
+/// unless the running profile is durably on disk: the file at `path`
+/// exists, parses, and has an entry for it (named active, with or without
+/// a `render`, or in `profiles`). A file gone, one that fails to parse or
+/// cannot be read, and one holding only other profiles all keep nothing of
+/// what runs. A file a newer build wrote is read like any other: it may
+/// hold the running profile, which this build only cannot write.
+fn mark_unsaved_unless_on_disk(
+    control: &RendererControl,
+    path: &std::path::Path,
+    socket: &UdpSocket,
+    clients: &OscClientRegistry,
+) {
+    let on_disk = path.exists()
+        && renderer::config::Config::load(path).is_ok_and(|config| {
+            let running = control
+                .running_profile()
+                .unwrap_or_else(|| config.active_profile_name().to_string());
+            config.profile_names().contains(&running)
+        });
+    if !on_disk {
+        control.mark_dirty();
+        broadcast_int(socket, clients, osc_contract::STATE_CONFIG_SAVED, 0);
+    }
 }
 
 /// Everything about a profile's section installing it can fail on, checked
@@ -2079,6 +2102,108 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
+    }
+
+    /// Every profile operation, accepted or refused, over a file that does
+    /// not durably hold the running profile `a` (only other profiles in it,
+    /// no file, a file that does not parse) leaves the running state
+    /// unsaved, and the shutdown hands it over (written here as the engine
+    /// writes it, gated on the same flag). Only a switch that goes through
+    /// runs its target saved. A file a newer build wrote that has `a` holds
+    /// it: saved.
+    #[test]
+    fn no_profile_operation_leaves_saved_while_the_running_profile_is_off_disk() {
+        let ops: &[(&str, &[&str])] = &[
+            (osc_contract::CONTROL_PROFILE_SWITCH, &[]),
+            (osc_contract::CONTROL_PROFILE_SWITCH, &["a"]),
+            (osc_contract::CONTROL_PROFILE_SWITCH, &["x"]),
+            (osc_contract::CONTROL_PROFILE_SWITCH, &["b"]),
+            (osc_contract::CONTROL_PROFILE_SWITCH, &["b", "save"]),
+            (osc_contract::CONTROL_PROFILE_CREATE, &["a"]),
+            (osc_contract::CONTROL_PROFILE_CREATE, &["d"]),
+            (osc_contract::CONTROL_PROFILE_RENAME, &["a", "z"]),
+            (osc_contract::CONTROL_PROFILE_RENAME, &["c", "e"]),
+            (osc_contract::CONTROL_PROFILE_RENAME, &["x", "y"]),
+            (osc_contract::CONTROL_PROFILE_RENAME, &["c", "a"]),
+            (osc_contract::CONTROL_PROFILE_DELETE, &["a"]),
+            (osc_contract::CONTROL_PROFILE_DELETE, &["x"]),
+            (osc_contract::CONTROL_PROFILE_DELETE, &["c"]),
+        ];
+        let others = "active_profile: b\nrender:\n  osc: true\nprofiles:\n  b:\n    osc: true\n  c:\n    osc: true\n";
+        let newer = format!(
+            "schema_version: {}\nactive_profile: a\nrender:\n  osc: true\nprofiles:\n  a:\n    osc: true\n  c:\n    osc: true\n",
+            renderer::config::CONFIG_SCHEMA_VERSION + 1
+        );
+        let mut wrong = Vec::new();
+        for state in [
+            "entry-absent",
+            "file-missing",
+            "unparsable",
+            "unreadable",
+            "newer-with-a",
+        ] {
+            for (i, &(addr, args)) in ops.iter().enumerate() {
+                let (path, control) =
+                    two_profiles_with_an_unsaved_edit(&format!("off-disk-{state}-{i}"));
+                // `a` saved, then the file changes under the engine.
+                control.set_profiles_info(Config::load(&path).unwrap().profiles_info_running("a"));
+                control.mark_clean();
+                match state {
+                    "entry-absent" => std::fs::write(&path, others).unwrap(),
+                    "file-missing" => std::fs::remove_file(&path).unwrap(),
+                    "unparsable" => std::fs::write(&path, "render: [\n").unwrap(),
+                    "unreadable" => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+                                .unwrap();
+                        }
+                        // Root (in a user namespace too) reads it anyway.
+                        if std::fs::read(&path).is_ok() {
+                            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+                            continue;
+                        }
+                    }
+                    _ => std::fs::write(&path, &newer).unwrap(),
+                }
+                renderer::config::discard_live_sidecar(&path);
+                run(&control, addr, args);
+                let dirty = control
+                    .config_dirty
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let switched = state == "entry-absent"
+                    && addr == osc_contract::CONTROL_PROFILE_SWITCH
+                    && args.first() == Some(&"b");
+                let expected = !(switched || state == "newer-with-a");
+                if dirty != expected {
+                    wrong.push(format!("{state} {addr} {args:?}: saved {}", !dirty));
+                }
+                if dirty {
+                    // The shutdown handoff, as the engine writes it.
+                    let sidecar = renderer::config::live_sidecar_path(&path);
+                    let handed = runtime_control::persist::save_live_config_to_path(
+                        &control, None, &path, &sidecar,
+                    );
+                    let running = control.running_profile().unwrap();
+                    match handed.and_then(|()| Config::load(&sidecar)) {
+                        Ok(h) if h.active_profile_name() == running => {}
+                        other => wrong.push(format!(
+                            "{state} {addr} {args:?}: no handoff of {running}: {:?}",
+                            other.map(|h| h.active_profile_name().to_string())
+                        )),
+                    }
+                }
+                renderer::config::discard_live_sidecar(&path);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+                }
+                let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 
     /// A switch runs its target as the file has it: saved, whether or not
