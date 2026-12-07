@@ -122,8 +122,9 @@ fn options(
 /// Monitoring cadences live on RendererControl (the source of truth): both
 /// CLI and embedded engine read them, and they are broadcast in the
 /// live-state bundle. They shape what clients display, not what anyone
-/// hears, so they are view state: written to config at once, never behind
-/// the Save button. Studio re-sends the diag rate every second while its
+/// hears, so they are view state: written to config at once, or left for
+/// the Save, as the cadence table says (docs/persistence-policy.md, "Which profile a write lands in").
+/// Studio re-sends the diag rate every second while its
 /// plot is open, so an unchanged value must cost nothing.
 fn monitoring_rate(
     msg: &OscMessage,

@@ -20,7 +20,7 @@ class decides the plumbing.
 
 | Class | What it is | Stored in | Written when | Save button |
 |---|---|---|---|---|
-| **View** | How Studio (or the mpv overlay) shows things: layout, camera, toggles, colours, plots, tabs, test-tool settings, monitoring cadences | Studio: `studio-egui-prefs.json`. Engine: `config.yaml` for the cadences, `overlay-prefs.conf` for the overlay | At once (Studio debounces 600 ms) | Never lights it |
+| **View** | How Studio (or the mpv overlay) shows things: layout, camera, toggles, colours, plots, tabs, test-tool settings, monitoring cadences | Studio: `studio-egui-prefs.json`. Engine: `config.yaml` for the cadences, `overlay-prefs.conf` for the overlay | At once (Studio debounces 600 ms); the engine's cadences where the file can take them | Never lights it, except an engine cadence the file cannot take at once ("Which profile a write lands in") |
 | **App** | How Studio reaches and launches the engine: host, ports, auto-start, keep-alive, last folders | `osc_config.json` | At once (200 ms debounce) | Never lights it |
 | **Render / engine** | Anything that changes what is heard or how the engine behaves: backend, layout, gains, delays, room correction filters, binaural, placement, input, output, latency, options, profiles | `config.yaml` | **Only** on `/control/save_config` | Lights it on a real change |
 | **Action** | A button that writes a file it names: layout export, backend script save, SOFA upload, installing the service | The file the action names | On the click | Never lights it |
@@ -115,8 +115,10 @@ that is the profile it runs.
   active and holds the live state over that profile's section, with the
   file's own active profile kept as a `profiles` entry, so the next instance
   runs, and saves, the same profile.
-- **A targeted view write** (the cadences; a recenter or a calibration
-  step, "a capture") goes to the running profile's section at once, or
+- **A targeted view write** (the cadences; a recenter, the `front` step of
+  a calibration, which recenters, and a calibration's axes, written when
+  `up` completes it or `reset` clears it: "a capture"; `left` writes
+  nothing) goes to the running profile's section at once, or
   waits for the Save, marked unsaved. Which one depends on the file, as the
   two tables below say. This is the one statement of that rule; the rest of
   the documentation points here. A pending sidecar is amended only when it
@@ -138,7 +140,8 @@ that is the profile it runs.
   | does not load (fails to parse, a newer build wrote it), or cannot be written | untouched | unchanged: a failed cadence write is only logged |
 
   **A capture**, checked by
-  `a_capture_write_follows_the_running_profile_and_its_sensor`. "Stores the
+  `a_capture_write_follows_the_running_profile_and_its_sensor` (a recenter
+  and a calibration's axes, each row). "Stores the
   sensor" means the file names, for the captured source, the sensor that
   supplied the capture: its OSC address (`osc_address`), its Sony port, or
   Nx, which has one sensor. A file with the running profile and no
@@ -148,10 +151,11 @@ that is the profile it runs.
   |---|---|---|
   | does not exist (any more), the sensor one a new file names (the default Sony port, Nx) | made, the capture in it; `saved 0`, as for a cadence | nothing to write; unchanged |
   | does not exist (any more), an OSC address | untouched; `saved 0` | untouched; unchanged |
-  | has the running profile and stores the sensor | written; unchanged | the frame cleared if it held one; unchanged |
+  | has the running profile and stores the sensor | written; unchanged | the frame cleared if it held one, else untouched; unchanged |
   | has the running profile, another sensor or none for that source | untouched; `saved 0` | untouched; unchanged |
   | does not have the running profile (only others) | untouched; `saved 0` | untouched; `saved 0`: the Save makes the profile, and writes the frame with it |
-  | does not load, or cannot be written | untouched; `saved 0` | untouched; `saved 0` |
+  | does not load (fails to parse, a newer build wrote it) | untouched; `saved 0` | untouched; `saved 0` |
+  | cannot be written (read-only) | untouched; `saved 0` | untouched; `saved 0` when it would clear a held frame, else unchanged (nothing to write) |
 
   A rotation is the same in either quaternion sign (`[w,x,y,z]` and its
   negation, identity's two signs included) and short of normalisation

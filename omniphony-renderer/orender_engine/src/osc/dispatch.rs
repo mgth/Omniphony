@@ -353,10 +353,8 @@ fn apply_control_effects(
     // Persist before notifying, so a client reacting to the notification by
     // reading the config finds the change already there.
     let persisted = runtime_control::persist::persist_ops(control, &effects.persist);
-    // A capture that did not reach the file (no place for it there yet, or a
-    // failed write) is unsaved: the Save is offered for it. A cadence that
-    // failed to reach it is only logged. Either one is unsaved when the file
-    // has no section for the running profile: the Save makes it.
+    // A view write `persist` reports unsaved is offered to the Save, like a
+    // render write (the tables of docs/persistence-policy.md, "Which profile a write lands in").
     if effects.mark_dirty || !persisted {
         notify_changed(control, host, socket, clients, effects.notify);
     } else if effects.publish_only {

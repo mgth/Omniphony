@@ -69,12 +69,10 @@ what it does to the Save button:
   The value reaches `config.yaml` only through `/control/save_config`.
 - **View** — the monitoring cadences (`metering/rate_hz`, `diag/rate_hz`) and
   the head-tracker recenter and calibration: published, and written to
-  `config.yaml` at once where the file can take them, the config staying
-  clean. Where it cannot, the write waits for `/control/save_config` and
-  marks the config dirty like a render write (`/state/config/saved 0` to
-  every client). Which case applies (a missing file, a file without the
-  running profile, a capture of a sensor the file does not store, a file
-  that does not load) is given by the two tables in
+  `config.yaml` at once where the file can take them. Whether a given write
+  reaches the file, and whether `/state/config/saved` drops to `0` to every
+  client (the write then reaches the file through `/control/save_config`),
+  depends on the file and is given by the two tables in
   `docs/persistence-policy.md`, "Which profile a write lands in", and only
   there. The mpv overlay's display switches are written to
   `overlay-prefs.conf` at once.
@@ -389,10 +387,10 @@ sensor calibrated last, which turning tracking off names again: its
 calibration comes back from a handoff or a file not saved since, not from a
 Save made on the address tried, whose frames take the file's place), the helper sources'
 are under `head_tracking.sensors.<source>` (the `sony` one for
-`sony_port`). A recenter or a calibration is written at once only into a
-file that names the sensor it was captured from, and touches no other
-sensor's keys; one taken under an address or port not saved yet waits for
-the Save, which writes it with what names its sensor. An entry of `sensors` under a name this build has no source
+`sony_port`). A recenter or a calibration touches no other sensor's keys;
+whether it is written at once or waits for the Save, which writes it with
+what names its sensor, is the capture table of `docs/persistence-policy.md`,
+"Which profile a write lands in". An entry of `sensors` under a name this build has no source
 for is kept, whatever its value (the value, not its spelling or its place
 in the map).
 
@@ -414,8 +412,8 @@ nor counts as the pose a recenter needs.
 |---|---|---|
 | `/control/head/orientation` | f×3 (euler °) | Set head pose directly (yaw, pitch, roll). Transient, like the tracker feed. A missing angle is 0; one given that is not a finite number refuses the message, which leaves the pose as it was. |
 | `/control/head/quat` | f×4 | Set head pose directly (quaternion `w, x, y, z`; missing components are those of identity). Transient. Refused, the pose left as it was, when a component given is not a finite number or the quaternion cannot be normalized (a norm below 1e-9 or not finite, where the renderer would read identity). |
-| `/control/head/recenter` | — | Capture the current orientation as "front", persisted to `config.yaml` right away when the file names the sensor and can be written; otherwise, unless it leaves nothing to save, `/state/config/saved` drops to `0` and the Save writes it (see Notification). Refused until the tracking source in use has sent a pose; with no tracking in use, only the manual pose goes back to front. |
-| `/control/head/calibrate` | s | Three-pose sensor-axis calibration, one step per message: `front` (also recenters), `left`, `up`, or `reset`. The result is persisted right away under the same condition as the recenter's; otherwise, unless it leaves nothing to save, `/state/config/saved` drops to `0` and the Save writes it (see Notification). Refused with no tracking in use (no sensor to calibrate). |
+| `/control/head/recenter` | — | Capture the current orientation as "front", written to `config.yaml` at once or left for the Save, as the capture table of `docs/persistence-policy.md` ("Which profile a write lands in") says. Refused until the tracking source in use has sent a pose; with no tracking in use, only the manual pose goes back to front. |
+| `/control/head/calibrate` | s | Three-pose sensor-axis calibration, one step per message: `front` (also recenters), `left`, `up`, or `reset`. `front` writes the recenter, `up` (completing) and `reset` write the axes, as the recenter is written (the capture table); `left` writes nothing. Refused with no tracking in use (no sensor to calibrate). |
 | `/control/head/tracking/address` | s | Feed address the engine listens on with the `osc` source (`""` disables tracking there; the `nx` and `sony` sources take no pose from it, but until their helper has sent one it still decides which room-response orientations stay resident with `/control/binaural/brir/head_tracking` `auto`). Registry option `head_tracking_osc_address` (group `head_tracking`). |
 | `/control/head/tracking/format` | s | `auto` \| `quat` \| `rotvec` \| `euler`. Registry option `head_tracking_format` (group `head_tracking`). |
 | `/control/head/tracking/smoothing` | f `[0,0.999]` | Pose smoothing (higher = smoother/laggier). Registry option `head_tracking_smoothing` (group `head_tracking`). |
@@ -789,7 +787,7 @@ and heatmap configuration.
 | Address | Args | Meaning |
 |---|---|---|
 | `/control/metering` | int bool | Subscribe (or not) the sending client to the meter stream; acknowledged on `/state/osc/metering`. |
-| `/control/metering/rate_hz` | f `[1,1000]` | Metering publication rate. View state: written to `config.yaml` at once, never dirties the config; resending the current value does nothing. |
+| `/control/metering/rate_hz` | f `[1,1000]` | Metering publication rate. View state: written to `config.yaml` at once, or left for the Save, as the cadence table of `docs/persistence-policy.md` ("Which profile a write lands in") says; resending the current value does nothing. |
 | `/control/diag/rate_hz` | f `[1,1000]` | Diagnostics publication rate. View state, like the metering rate. |
 | `/control/diag/enabled` | int bool | Subscribe (or not) the sending client to diagnostics; acknowledged on `/state/osc/diag`. |
 | `/control/debug/speaker_gaintable/subscribe` | have_version int, speaker int | Subscribe to a speaker's gain-table field. |

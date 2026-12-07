@@ -433,8 +433,9 @@ fn store_live(
     render.diag_rate = Some(round6(control.diag_rate_hz()));
     // Binaural: the options are registry rows (stored above). Kept here: the
     // ear mutes, and the head-tracking recenter reference and axis
-    // calibration, which the recenter writes at once (the persistence
-    // policy's exception) and an explicit Save carries through; both are
+    // calibration, which a capture writes itself (the persistence policy's
+    // exception, at once or left for the Save: its capture table) and an
+    // explicit Save carries through; both are
     // omitted when back at identity to keep the YAML clean.
     let bin = render.binaural.get_or_insert_with(Default::default);
     bin.ear_mutes = Some([live.binaural.ears[0].muted, live.binaural.ears[1].muted]);
@@ -564,7 +565,8 @@ impl PersistOp {
         store: PersistStore::Live(|render, live| store_capture(render, live, true)),
     };
 
-    /// The meter publication cadence: view state, it never waits for a Save.
+    /// The meter publication cadence: view state (when it waits for a Save:
+    /// the cadence table of docs/persistence-policy.md, "Which profile a write lands in").
     pub const METER_RATE: Self = Self {
         what: "meter rate",
         store: PersistStore::Control(|render, control| {
@@ -3352,102 +3354,140 @@ mod tests {
         }
 
         /// Every row of the capture table in docs/persistence-policy.md,
-        /// "Which profile a write lands in" (a recenter, turned or neutral):
-        /// whether it is saved, and whether the file changed.
+        /// "Which profile a write lands in", for both captures that write (a
+        /// recenter, `HEAD_CENTER`; a calibration's axes, `HEAD_AXES`),
+        /// turned and neutral: whether it is saved, and whether the file
+        /// changed.
         #[test]
         fn a_capture_write_follows_the_running_profile_and_its_sensor() {
-            use renderer::binaural::{HeadPose, HeadTrackingSource};
+            use renderer::binaural::{HeadPose, HeadTrackingSource as Src};
             let path = temp_config_path("capture-table");
-            let stores_rot = "active_profile: a\nrender:\n  binaural:\n    head_tracking:\n      osc_address: /rot\n";
-            let only_b = "active_profile: b\nrender:\n  osc: true\n";
-            // (file, source, turned, saved, the file written)
-            let rows: [(Option<&str>, HeadTrackingSource, bool, bool, bool); 14] = [
-                (None, HeadTrackingSource::Osc, true, false, false),
-                // A file that does not load: unsaved, the file untouched.
-                (
-                    Some("render: [\n"),
-                    HeadTrackingSource::Osc,
-                    true,
-                    false,
-                    false,
-                ),
-                (None, HeadTrackingSource::Osc, false, true, false),
-                (None, HeadTrackingSource::Sony, true, false, true),
-                (None, HeadTrackingSource::Sony, false, true, false),
-                (
-                    Some("render: [\n"),
-                    HeadTrackingSource::Osc,
-                    false,
-                    false,
-                    false,
-                ),
-                (Some(stores_rot), HeadTrackingSource::Osc, true, true, true),
-                // Neutral over a stored sensor that holds no frame.
-                (
-                    Some(stores_rot),
-                    HeadTrackingSource::Osc,
-                    false,
-                    true,
-                    false,
-                ),
-                (
-                    Some("active_profile: a\n"),
-                    HeadTrackingSource::Osc,
-                    true,
-                    false,
-                    false,
-                ),
-                (
-                    Some("active_profile: a\n"),
-                    HeadTrackingSource::Osc,
-                    false,
-                    true,
-                    false,
-                ),
-                (
-                    Some("active_profile: a\n"),
-                    HeadTrackingSource::Sony,
-                    true,
-                    true,
-                    true,
-                ),
-                (Some(only_b), HeadTrackingSource::Osc, true, false, false),
-                (Some(only_b), HeadTrackingSource::Osc, false, false, false),
-                (Some(only_b), HeadTrackingSource::Sony, true, false, false),
+            let default = renderer::config::DEFAULT_PROFILE;
+            const STORES: &str = "active_profile: a\nrender:\n  binaural:\n    head_tracking:\n      osc_address: /rot\n";
+            const HELD: &str = "active_profile: a\nrender:\n  binaural:\n    head_tracking:\n      osc_address: /rot\n      reference_quat: [0.8660254, 0.0, 0.0, 0.5]\n      axes_quat: [0.8660254, 0.0, 0.0, 0.5]\n";
+            const A_ONLY: &str = "active_profile: a\n";
+            const IN_PROFILES: &str =
+                "active_profile: b\nrender:\n  osc: true\nprofiles:\n  a: {}\n";
+            const ONLY_B: &str = "active_profile: b\nrender:\n  osc: true\n";
+            const BROKEN: &str = "render: [\n";
+            // (file, running, source, turned, read-only, saved, file changed)
+            type Row = (
+                Option<&'static str>,
+                &'static str,
+                Src,
+                bool,
+                bool,
+                bool,
+                bool,
+            );
+            #[rustfmt::skip]
+            let rows: &[Row] = &[
+                // Missing: made only for a sensor a new file names.
+                (None, "a", Src::Osc, true, false, false, false),
+                (None, "a", Src::Osc, false, false, true, false),
+                (None, "a", Src::Sony, true, false, false, true),
+                (None, "a", Src::Sony, false, false, true, false),
+                (None, "a", Src::Nx, true, false, false, true),
+                // The running profile, the sensor stored.
+                (Some(STORES), "a", Src::Osc, true, false, true, true),
+                (Some(STORES), "a", Src::Osc, false, false, true, false),
+                (Some(HELD), "a", Src::Osc, false, false, true, true),
+                // The running profile, another sensor or none stored.
+                (Some(A_ONLY), "a", Src::Osc, true, false, false, false),
+                (Some(A_ONLY), "a", Src::Osc, false, false, true, false),
+                (Some(A_ONLY), "a", Src::Sony, true, false, true, true),
+                (Some(A_ONLY), "a", Src::Nx, true, false, true, true),
+                (Some("{}\n"), default, Src::Sony, true, false, true, true),
+                (Some("{}\n"), default, Src::Osc, true, false, false, false),
+                (Some(IN_PROFILES), "a", Src::Sony, true, false, true, true),
+                (Some(IN_PROFILES), "a", Src::Osc, true, false, false, false),
+                // Without the running profile.
+                (Some(ONLY_B), "a", Src::Osc, true, false, false, false),
+                (Some(ONLY_B), "a", Src::Osc, false, false, false, false),
+                (Some(ONLY_B), "a", Src::Sony, true, false, false, false),
+                (Some(ONLY_B), "a", Src::Sony, false, false, false, false),
+                // Does not load.
+                (Some(BROKEN), "a", Src::Osc, true, false, false, false),
+                (Some(BROKEN), "a", Src::Osc, false, false, false, false),
+                (Some(BROKEN), "a", Src::Sony, true, false, false, false),
+                // Cannot be written: unsaved where there was something to
+                // write; a neutral capture with nothing to clear is no write.
+                (Some(STORES), "a", Src::Osc, true, true, false, false),
+                (Some(HELD), "a", Src::Osc, false, true, false, false),
+                (Some(STORES), "a", Src::Osc, false, true, true, false),
+                (Some(A_ONLY), "a", Src::Osc, false, true, true, false),
             ];
-            for (file, source, turned, saved, written) in rows {
-                let what = format!("{file:?} {source:?} turned {turned}");
-                let _ = std::fs::remove_file(&path);
-                renderer::config::discard_live_sidecar(&path);
-                if let Some(text) = file {
-                    std::fs::write(&path, text).unwrap();
+            let dir = path.parent().unwrap().to_path_buf();
+            #[cfg(unix)]
+            let read_only = |on: bool| {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = |p: &Path, m: u32| {
+                    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+                };
+                if on {
+                    mode(&path, 0o444);
+                    mode(&dir, 0o555);
+                } else {
+                    mode(&dir, 0o755);
+                    mode(&path, 0o644);
                 }
-                let before = std::fs::read_to_string(&path).ok();
-                let control = crate::test_support::fixture_control();
-                control.set_config_path(path.clone());
-                control.set_profiles_info(Config::default().profiles_info_running("a"));
-                {
-                    let mut live = control.live.write();
-                    let tracking = &mut live.binaural.tracking;
-                    tracking.address = Some("/rot".into());
-                    tracking.source = source;
+                // Not enforced for every user (root): nothing to observe.
+                on && std::fs::File::create(dir.join("probe")).is_err()
+            };
+            #[cfg(not(unix))]
+            let read_only = |_: bool| false;
+            for &(file, running, source, turned, ro, saved, written) in rows {
+                for axes in [false, true] {
+                    let what = format!(
+                        "{file:?} running {running} {source:?} turned {turned} read-only {ro} axes {axes}"
+                    );
+                    read_only(false);
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(dir.join("probe"));
+                    renderer::config::discard_live_sidecar(&path);
+                    if let Some(text) = file {
+                        std::fs::write(&path, text).unwrap();
+                    }
+                    let before = std::fs::read_to_string(&path).ok();
+                    let control = crate::test_support::fixture_control();
+                    control.set_config_path(path.clone());
+                    control.set_profiles_info(Config::default().profiles_info_running(running));
                     let pose = if turned {
                         HeadPose::from_euler_deg(36.0, 0.0, 0.0)
                     } else {
                         HeadPose::identity()
                     };
-                    tracking.ingest(pose, HeadPose::identity(), std::time::Instant::now());
-                    tracking.recenter().unwrap();
+                    {
+                        let mut live = control.live.write();
+                        let tracking = &mut live.binaural.tracking;
+                        tracking.address = Some("/rot".into());
+                        tracking.source = source;
+                        tracking.ingest(pose, HeadPose::identity(), std::time::Instant::now());
+                        tracking.recenter().unwrap();
+                        if axes {
+                            let sensor = tracking.captured.clone().expect("captured");
+                            let mut frame = tracking.frames.get(&sensor).expect("frame");
+                            frame.axes = pose;
+                            tracking.frames.set(sensor, frame);
+                        }
+                    }
+                    if ro && !read_only(true) {
+                        read_only(false);
+                        continue;
+                    }
+                    let op = if axes {
+                        PersistOp::HEAD_AXES
+                    } else {
+                        PersistOp::HEAD_CENTER
+                    };
+                    let got = persist_ops(&control, &[op]);
+                    read_only(false);
+                    assert_eq!(got, saved, "{what}");
+                    let after = std::fs::read_to_string(&path).ok();
+                    assert_eq!(after != before, written, "{what}: {after:?}");
                 }
-                assert_eq!(
-                    persist_ops(&control, &[PersistOp::HEAD_CENTER]),
-                    saved,
-                    "{what}"
-                );
-                let after = std::fs::read_to_string(&path).ok();
-                assert_eq!(after != before, written, "{what}: {after:?}");
             }
-            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         /// A file that does not exist has no active profile to leave

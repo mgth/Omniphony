@@ -76,10 +76,11 @@ pub struct ControlEffects {
     /// the clients, the way [`ControlEffects::notify`] says.
     pub mark_dirty: bool,
     /// The write changed live state that no Save is for
-    /// (docs/persistence-policy.md): view state, which `persist` writes right
-    /// away, or transient state, which is never written (a mute, a manual head
-    /// pose). Publish it the way [`ControlEffects::notify`] says and leave the
-    /// config clean.
+    /// (docs/persistence-policy.md): view state, which `persist` writes, or
+    /// transient state, which is never written (a mute, a manual head pose).
+    /// Publish it the way [`ControlEffects::notify`] says; the config stays
+    /// clean unless `persist` reports the write unsaved (the tables of
+    /// docs/persistence-policy.md, "Which profile a write lands in").
     pub publish_only: bool,
     /// How clients learn about a `mark_dirty` or `publish_only` change.
     /// Ignored otherwise.
@@ -121,8 +122,9 @@ impl ControlEffects {
         }
     }
 
-    /// A view change announced the way `notify` says, persisted right away by
-    /// `persist` and never marking the config dirty.
+    /// A view change announced the way `notify` says, written by `persist`:
+    /// the config stays clean unless that write is left for the Save (the
+    /// tables of docs/persistence-policy.md, "Which profile a write lands in").
     pub fn view(notify: Notify, persist: crate::persist::PersistOp) -> Self {
         Self {
             publish_only: true,
@@ -2190,9 +2192,9 @@ fn head_calibrate(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
             if done || step == renderer::binaural::CalibrationStep::Reset {
                 effects.persist.push(crate::persist::PersistOp::HEAD_AXES);
             }
-            // A calibration of the sensor on the listener's head: written
-            // at once, never behind the Save button
-            // (docs/persistence-policy.md).
+            // A calibration of the sensor on the listener's head: view
+            // state, written at once or left for the Save as the capture
+            // table says (docs/persistence-policy.md, "Which profile a write lands in").
             effects.publish_only = true;
             effects.log_message = Some(format!(
                 "OSC: head/calibrate {step:?}{}",

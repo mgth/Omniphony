@@ -301,8 +301,8 @@ declare `LegacyAddr::None` and are reached through the generic setters only.
 
 Kept hand-wired on purpose (docs/persistence-policy.md): the ear mutes and
 the manual head pose (transient state), the head-tracking recenter and axis
-calibration (written at once, the policy's exception, or left for the Save
-and marked unsaved when the file cannot take them; `persist` still
+calibration (view state, the policy's exception: written at once or left
+for the Save, per its capture table; `persist` still
 carries them through an explicit Save and `seed_control_from_render_config`
 still seeds them) and the SOFA upload.
 
@@ -434,9 +434,10 @@ Why these are not options:
   never saved (`docs/persistence-policy.md`).
 - **Per-client subscriptions**: metering, diag, gain tables. They belong to
   the client that asked, not to the renderer.
-- **View state**: the overlay switches and the monitoring cadences. Saved as
-  they change, never behind the Save button, which is the only way an option
-  reaches the file.
+- **View state**: the overlay switches and the monitoring cadences, written
+  as they change (a cadence the file cannot take waits for the Save, per the
+  cadence table of `docs/persistence-policy.md`), not through the option
+  rows, whose only way to the file is the Save.
 - **Values of another shape**: a gain per speaker (`realtime/speaker_gain`,
   the speaker patch's delay), a mode or a layout per family (placement), a
   point list (the hybrid curve), a dynamic key/value bag (backend, generator
