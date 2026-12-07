@@ -579,8 +579,13 @@ pub struct HeadTrackingConfig {
     pub osc_address: Option<String>,
     /// While tracking over OSC is off (no `osc_address`), the address whose
     /// sensor the OSC reference and calibration below belong to: they come
-    /// back when that address is set again, and apply to no other. Absent
-    /// whenever `osc_address` names the sensor itself.
+    /// back when that address is set again, and apply to no other. Next to
+    /// an `osc_address` being tried (not calibrated itself), the sensor
+    /// calibrated last, which tracking turned off names again. The file
+    /// keeps one sensor's frames per source, the address's: that sensor's
+    /// calibration comes back with it from a handoff, or from a file not
+    /// saved since, but not from a Save made on the address tried. Absent
+    /// when `osc_address` names that sensor itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub osc_sensor: Option<String>,
     /// Orientation value format: `"auto"` (default), `"quat"`, `"rotvec"`, `"euler"`.
@@ -1793,6 +1798,15 @@ impl Config {
         self.active_profile = Some(name);
     }
 
+    /// [`Config::sync_active_profile`] for an operation that takes the
+    /// active profile out of `render` (a switch away, a rename): the active
+    /// profile named without a `render` is the defaults, which its mirror
+    /// gets, not a stale copy of an older section, nor nothing at all.
+    fn mirror_active_profile(&mut self) {
+        self.render.get_or_insert_with(Default::default);
+        self.sync_active_profile();
+    }
+
     /// Switch the active profile to `name`: mirror the current `render:` into
     /// the outgoing profile, install the target profile's content as the new
     /// `render:` — carrying over the machine-level input plumbing
@@ -1817,7 +1831,9 @@ impl Config {
     /// Nothing is carried, and `name` keeps its own plumbing, where there is
     /// no saved section on either side: the file does not have `running`
     /// (it was never saved; its unsaved plumbing is not the switch's to
-    /// write), or it names `name` active without a `render`.
+    /// write), or it names `running` or `name` active without a `render`
+    /// (the section the mirror then makes for `running` holds no plumbing
+    /// anyone saved).
     pub fn switch_profile_from(&mut self, running: &str, name: &str) -> anyhow::Result<()> {
         let name = name.trim();
         if name.is_empty() {
@@ -1830,17 +1846,23 @@ impl Config {
         if !stays_active && !self.profiles.contains_key(name) {
             anyhow::bail!("unknown profile '{name}'");
         }
-        self.sync_active_profile();
+        // Before the mirror below makes one: a section nobody saved has no
+        // plumbing to carry.
+        let running_is_saved = self.profile_render(running).is_some();
         let incoming = if stays_active {
+            // Not taken out of `render`: an active profile without one keeps
+            // none, and runs the defaults.
+            self.sync_active_profile();
             self.render.clone()
         } else {
+            self.mirror_active_profile();
             // Present, by the check above. Never fall back to a default
             // render section: that would silently replace the user's setup
             // instead of erroring.
             self.profiles.get(name).cloned()
         };
         if let Some(mut incoming) = incoming {
-            if let Some(outgoing) = self.profile_render(running) {
+            if let Some(outgoing) = self.profile_render(running).filter(|_| running_is_saved) {
                 incoming.carry_input_plumbing(outgoing);
             }
             incoming.normalize_room_meters();
@@ -1896,7 +1918,11 @@ impl Config {
         if new == self.active_profile_name() || self.profiles.contains_key(new) {
             anyhow::bail!("profile '{new}' already exists");
         }
-        self.sync_active_profile();
+        // Before the mirror: a refused rename changes nothing.
+        if old != self.active_profile_name() && !self.profiles.contains_key(old) {
+            anyhow::bail!("unknown profile '{old}'");
+        }
+        self.mirror_active_profile();
         let Some(content) = self.profiles.remove(old) else {
             anyhow::bail!("unknown profile '{old}'");
         };
@@ -2194,6 +2220,19 @@ pub fn running_profile_name(config_path: &Path) -> Option<String> {
         .map(|cfg| cfg.active_profile_name().to_string())
 }
 
+/// The client-visible profiles view of a host running profile `running`
+/// on `config_path`: the profiles the file has as saved (a handed-over state
+/// may list one deleted since, or miss one created since), and the running
+/// one, active. Where the file has another profile active (a handoff
+/// restored over a file switched meanwhile), the view names it too
+/// ([`Config::profiles_info_running`]).
+pub fn running_profiles_info(
+    config_path: &Path,
+    running: &str,
+) -> crate::live_params::ProfilesInfo {
+    Config::load_or_default(config_path).profiles_info_running(running)
+}
+
 /// The `config_status` a host booting on `config_path` publishes: the file's
 /// own [`Config::load_status`], unless the live state it restored from a
 /// handoff sidecar was the parse-error fallback of the previous instance
@@ -2217,24 +2256,6 @@ pub fn live_load_status(config_path: &Path, loaded: &Config, restored: bool) -> 
         ConfigLoadStatus::ParseError
     } else {
         Config::load_status(config_path)
-    }
-}
-
-/// The profiles view of a host whose live state is `loaded`, from
-/// [`Config::load_or_default_with_live`] on `config_path` (`restored` as it
-/// returned): the profile it runs is `loaded`'s active one, and a restored
-/// handoff may run another profile than the file has active, which the view
-/// then names ([`Config::profiles_info_running`]). For a host at its start
-/// and one adopting the state after it (a standby resume).
-pub fn live_profiles_info(
-    config_path: &Path,
-    loaded: &Config,
-    restored: bool,
-) -> crate::live_params::ProfilesInfo {
-    if restored {
-        Config::load_or_default(config_path).profiles_info_running(loaded.active_profile_name())
-    } else {
-        loaded.profiles_info()
     }
 }
 
@@ -3595,6 +3616,20 @@ mod profile_tests {
         );
     }
 
+    /// A refused rename changes nothing: a file whose active profile has
+    /// no `render` gains neither one nor a mirror of it (an overlay so
+    /// amended would be rewritten for nothing).
+    #[test]
+    fn a_refused_rename_changes_nothing() {
+        let mut config = Config {
+            active_profile: Some("default".into()),
+            ..Default::default()
+        };
+        let before = yaml_of(&config);
+        assert!(config.rename_profile("x", "y").is_err());
+        assert!(yaml_unchanged(&before, &yaml_of(&config)));
+    }
+
     #[test]
     fn create_delete_rename_enforce_name_rules() {
         let mut cfg = Config {
@@ -3636,9 +3671,9 @@ mod profile_tests {
         assert!(out.contains("some_future_key: keep-me"));
     }
 
-    /// A host that restored a handoff for another profile than the file has
-    /// active says which profile the file starts on; one that read the file
-    /// itself has nothing to say.
+    /// A host running another profile than the file has active (a restored
+    /// handoff) says which profile the file starts on; one running the
+    /// file's has nothing to say.
     #[test]
     fn a_restored_handoffs_view_says_where_the_file_starts() {
         struct Scratch(PathBuf);
@@ -3656,19 +3691,15 @@ mod profile_tests {
         std::fs::write(&path, "active_profile: b\nrender: {}\nprofiles:\n  a: {}\n").unwrap();
         let file = Config::load(&path).unwrap();
 
-        let read = live_profiles_info(&path, &file, false);
+        let read = running_profiles_info(&path, file.active_profile_name());
         assert_eq!((read.active.as_str(), read.file_active), ("b", None));
 
         let mut handed = file.clone();
         handed.seat_profile("a");
-        let restored = live_profiles_info(&path, &handed, true);
+        let restored = running_profiles_info(&path, handed.active_profile_name());
         assert_eq!(restored.active, "a");
         assert_eq!(restored.file_active.as_deref(), Some("b"));
         assert_eq!(restored.names, ["a", "b"]);
-
-        // A handoff for the profile the file has active: nothing apart.
-        let same = live_profiles_info(&path, &file, true);
-        assert_eq!((same.active.as_str(), same.file_active), ("b", None));
     }
 
     /// The input plumbing a switch carries is that of the profile left: the
@@ -3877,6 +3908,29 @@ mod profile_tests {
             assert_eq!(config.active_profile_name(), "f");
             assert!(config.render.is_none());
             assert!(!config.profiles.contains_key("f"));
+        }
+
+        /// A running profile the file names active without a `render` has
+        /// no saved plumbing either: the target keeps its own, and the
+        /// profile left is mirrored as the defaults.
+        #[test]
+        fn a_running_profile_without_a_render_carries_nothing() {
+            let mut config: Config = serde_yaml_ng::from_str(
+                "active_profile: r\nprofiles:\n  t:\n    input_pipe: /run/t.pipe\n    bridge_path: /lib/t.so\n",
+            )
+            .expect("the fixture parses");
+            config.switch_profile_from("r", "t").unwrap();
+            let render = config.render.clone().expect("the target's section");
+            assert_eq!(
+                render.input_pipe.as_deref(),
+                Some(std::path::Path::new("/run/t.pipe"))
+            );
+            assert_eq!(
+                render.bridge_path.as_deref(),
+                Some(std::path::Path::new("/lib/t.so"))
+            );
+            assert_eq!(config.active_profile_name(), "t");
+            assert!(config.profiles.contains_key("r"));
         }
 
         /// Switching to the profile that runs is the no-op, an unknown
