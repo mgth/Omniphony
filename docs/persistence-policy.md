@@ -128,34 +128,71 @@ that is the profile it runs.
   a `render`: `active_profile: a` alone, or `{}` for the implicit default)
   or holds it in `profiles`. A `render` the write needs is made.
 
+  Each table is generated: its test lays out every file state the code
+  branches on (missing, in a directory that takes a file or refuses one;
+  present and writable, in a writable or a read-only directory; present
+  and read-only, in either; present and failing to parse, unreadable, or
+  from a newer build) against every way the file can have the running
+  profile, writes, and compares the outcome with the table. Rows that
+  behave the same are merged only where the test shows they do. Each row
+  is one write: `head/calibrate`, which stores a recenter and the axes in
+  one call, takes the worse of their two outcomes. A pending sidecar of
+  the running profile is amended whatever the row (it never sets
+  `saved`), and a control no host seeded with a running profile writes
+  nothing.
+
   **A cadence change** (`metering/rate_hz`, `diag/rate_hz`), checked by
   `a_cadence_write_follows_whether_the_file_has_the_running_profile`
   (`runtime_control::persist`):
 
   | The file | The file afterwards | `/state/config/saved` |
   |---|---|---|
-  | does not exist (any more) | made: the running profile active, holding that value alone (and what a new file starts from) | `0`: the rest of the running state is not in it; the Save writes it |
-  | has the running profile | the value written | unchanged |
-  | does not have the running profile (only others) | untouched | `0`: the Save, which makes the profile, writes it |
-  | does not load (fails to parse, a newer build wrote it), or cannot be written | untouched | unchanged: a failed cadence write is only logged |
+  | does not exist (any more), its directory takes a file | made: the running profile active, holding that value alone (and what a new file starts from) | `0`: the rest of the running state is not in it; the Save writes it |
+  | does not exist, its directory refuses a file | still does not exist | `0` |
+  | has the running profile, the file writable (its directory either way: a save that cannot make its temporary file writes in place) | the value written | unchanged |
+  | has the running profile, the file read-only | untouched | unchanged (the failure is only logged) |
+  | does not have the running profile (only others), writable or not | untouched | `0`: the Save, which makes the profile, writes it |
+  | does not load (fails to parse, cannot be read, a newer build wrote it) | untouched | unchanged (the failure is only logged) |
+
+  The two "unchanged" rows over a write that did not happen are what the
+  code does today, not a promise: `saved` can stay `1` with the new
+  cadence nowhere on disk.
 
   **A capture**, checked by
   `a_capture_write_follows_the_running_profile_and_its_sensor` (a recenter
-  and a calibration's axes, each row). "Stores the
-  sensor" means the file names, for the captured source, the sensor that
-  supplied the capture: its OSC address (`osc_address`), its Sony port, or
-  Nx, which has one sensor. A file with the running profile and no
-  `head_tracking` names the default Sony port and Nx, never an OSC address.
+  and a calibration's axes, each row; turned 36° or neutral; with and
+  without a frame held for the sensor). "Stores the sensor" means the file
+  names, for the captured source, the sensor that supplied the capture:
+
+  - OSC: `osc_address` when set (blank counts as unset; spaces around it
+    are ignored), else `osc_sensor`; when both are set, `osc_address`
+    decides, even if `osc_sensor` names the captured one. Neither: no OSC
+    sensor.
+  - Sony: `sony_port` as the port it reads as (a quoted number parsed, a
+    fraction rounded, clamped to 1–65535; a value that is not a number
+    counts as absent), else the default port (4243). A live port other
+    than the default is not stored over a file without `sony_port`, nor
+    over a file that does not exist.
+  - Nx: always stored (it has one sensor).
+
+  A file that does not exist, or has the running profile without
+  `head_tracking`, names the default Sony port and Nx, never an OSC
+  sensor. So does a file whose running profile is active with no
+  `render` and has its keys only under `profiles`: those keys, and a
+  frame held there, are not read, and any write replaces that `profiles`
+  entry with the new `render`, dropping what else it held. That is what
+  the code does today (reported, not a promise).
 
   | The file | Turned capture | Neutral capture (identity) |
   |---|---|---|
-  | does not exist (any more), the sensor one a new file names (the default Sony port, Nx) | made, the capture in it; `saved 0`, as for a cadence | nothing to write; unchanged |
-  | does not exist (any more), an OSC address | untouched; `saved 0` | untouched; unchanged |
-  | has the running profile and stores the sensor | written; unchanged | the frame cleared if it held one, else untouched; unchanged |
-  | has the running profile, another sensor or none for that source | untouched; `saved 0` | untouched; unchanged |
-  | does not have the running profile (only others) | untouched; `saved 0` | untouched; `saved 0`: the Save makes the profile, and writes the frame with it |
-  | does not load (fails to parse, a newer build wrote it) | untouched; `saved 0` | untouched; `saved 0` |
-  | cannot be written (read-only) | untouched; `saved 0` | untouched; `saved 0` when it would clear a held frame, else unchanged (nothing to write) |
+  | does not load (fails to parse, cannot be read, a newer build wrote it) | untouched; `saved 0` | untouched; `saved 0` |
+  | exists, does not have the running profile (only others), writable or not | untouched; `saved 0` | untouched; `saved 0`: the Save makes the profile, and writes the frame with it |
+  | does not exist, or has the running profile, and does not store the sensor | untouched; `saved 0` | untouched; unchanged |
+  | does not exist, stores the sensor, its directory takes a file | made, the capture in it; `saved 0`, as for a cadence | nothing to write; unchanged |
+  | does not exist, stores the sensor, its directory refuses a file | still does not exist; `saved 0` | nothing to write; unchanged |
+  | has the running profile, stores the sensor, and already holds the captured rotation (identity: none, or identity written out), writable or not | untouched; unchanged | untouched; unchanged |
+  | has the running profile, stores the sensor, holds another rotation or none, the file writable (its directory either way) | written; unchanged | the frame cleared if it held one, else untouched; unchanged |
+  | has the running profile, stores the sensor, holds another rotation or none, the file read-only | untouched; `saved 0` | untouched; `saved 0` when it would clear a held frame, else unchanged (nothing to write) |
 
   A rotation is the same in either quaternion sign (`[w,x,y,z]` and its
   negation, identity's two signs included) and short of normalisation

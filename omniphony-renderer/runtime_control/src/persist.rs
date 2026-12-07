@@ -3255,239 +3255,470 @@ mod tests {
             }
         }
 
-        /// Every row of the cadence table in docs/persistence-policy.md,
-        /// "Which profile a write lands in": whether the change is saved,
-        /// and whether the value is in the file.
+        /// The state of the file a view write meets: what the code branches
+        /// on (docs/persistence-policy.md, "Which profile a write lands in").
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Disk {
+            /// No file; its directory takes one.
+            Missing,
+            /// No file, and its directory refuses one.
+            MissingUncreatable,
+            /// A file that loads, in a directory that takes writes.
+            Writable,
+            /// A read-only file in a directory that takes writes.
+            FileReadOnly,
+            /// A writable file in a read-only directory (a save that cannot
+            /// make its temporary file writes the file in place).
+            DirReadOnly,
+            /// A read-only file in a read-only directory.
+            ReadOnly,
+            /// A file that does not parse.
+            Unloadable,
+            /// A file that cannot be read (mode 000).
+            Unreadable,
+            /// A file a newer build wrote (a later `schema_version`).
+            Newer,
+        }
+
+        /// Whether, and how, the file has the running profile (`a`, or the
+        /// implicit default for `{}`).
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Section {
+            ActiveWithRender,
+            ActiveWithoutRender,
+            /// Active without a `render`, its keys only in `profiles`.
+            ActiveInProfilesOnly,
+            ImplicitDefault,
+            InProfiles,
+            Absent,
+        }
+
+        const EXISTING: [Disk; 4] = [
+            Disk::Writable,
+            Disk::FileReadOnly,
+            Disk::DirReadOnly,
+            Disk::ReadOnly,
+        ];
+        const UNLOADABLE: [Disk; 3] = [Disk::Unloadable, Disk::Unreadable, Disk::Newer];
+        const SECTIONS: [Section; 6] = [
+            Section::ActiveWithRender,
+            Section::ActiveWithoutRender,
+            Section::ActiveInProfilesOnly,
+            Section::ImplicitDefault,
+            Section::InProfiles,
+            Section::Absent,
+        ];
+
+        /// The running profile, and the file for `section` holding
+        /// `head_tracking` (its keys, one per line, unindented) where the
+        /// running profile's section is.
+        fn file_for(section: Section, head_tracking: &str) -> (&'static str, String) {
+            let block = |indent: &str| -> String {
+                if head_tracking.is_empty() {
+                    return String::new();
+                }
+                let keys: String = head_tracking
+                    .lines()
+                    .map(|l| format!("{indent}    {l}\n"))
+                    .collect();
+                format!("{indent}binaural:\n{indent}  head_tracking:\n{keys}")
+            };
+            match section {
+                Section::ActiveWithRender => (
+                    "a",
+                    format!("active_profile: a\nrender:\n  osc: true\n{}", block("  ")),
+                ),
+                Section::ActiveWithoutRender => ("a", "active_profile: a\n".into()),
+                Section::ActiveInProfilesOnly => (
+                    "a",
+                    format!(
+                        "active_profile: a\nprofiles:\n  a:\n    osc: true\n{}",
+                        block("    ")
+                    ),
+                ),
+                Section::ImplicitDefault => (renderer::config::DEFAULT_PROFILE, "{}\n".into()),
+                Section::InProfiles => (
+                    "a",
+                    format!(
+                        "active_profile: b\nrender:\n  osc: true\nprofiles:\n  a:\n    osc: true\n{}",
+                        block("    ")
+                    ),
+                ),
+                // The keys go to the profile that is not running.
+                Section::Absent => (
+                    "a",
+                    format!("active_profile: b\nrender:\n  osc: true\n{}", block("  ")),
+                ),
+            }
+        }
+
+        /// Put `path` (and its directory) in `disk`'s state, from `text`.
+        /// `false` when the state cannot be made here (permissions not
+        /// enforced for this user: root).
+        fn lay_out(path: &Path, disk: Disk, text: &str) -> bool {
+            let dir = path.parent().unwrap();
+            restore_modes(path);
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(dir.join("probe"));
+            renderer::config::discard_live_sidecar(path);
+            match disk {
+                Disk::Missing | Disk::MissingUncreatable => {}
+                Disk::Unloadable => std::fs::write(path, "render: [\n").unwrap(),
+                Disk::Newer => std::fs::write(
+                    path,
+                    format!(
+                        "schema_version: {}\n{text}",
+                        renderer::config::CONFIG_SCHEMA_VERSION + 1
+                    ),
+                )
+                .unwrap(),
+                _ => std::fs::write(path, text).unwrap(),
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = |p: &Path, m: u32| {
+                    std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+                };
+                match disk {
+                    Disk::FileReadOnly => mode(path, 0o444),
+                    Disk::DirReadOnly => mode(dir, 0o555),
+                    Disk::ReadOnly => {
+                        mode(path, 0o444);
+                        mode(dir, 0o555);
+                    }
+                    Disk::MissingUncreatable => mode(dir, 0o555),
+                    Disk::Unreadable => {
+                        mode(path, 0o000);
+                        return std::fs::read(path).is_err();
+                    }
+                    _ => return true,
+                }
+                if disk != Disk::FileReadOnly {
+                    return std::fs::File::create(dir.join("probe")).is_err();
+                }
+                true
+            }
+            #[cfg(not(unix))]
+            {
+                !matches!(
+                    disk,
+                    Disk::FileReadOnly
+                        | Disk::DirReadOnly
+                        | Disk::ReadOnly
+                        | Disk::MissingUncreatable
+                        | Disk::Unreadable
+                )
+            }
+        }
+
+        fn restore_modes(path: &Path) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let dir = path.parent().unwrap();
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+
+        /// The cadence table, generated: every file state and section,
+        /// against the table's model. (Its rows for a file that does not
+        /// load, and for a read-only file that has the running
+        /// profile, leave `saved` as it was although nothing was written:
+        /// reported, not endorsed.)
         #[test]
         fn a_cadence_write_follows_whether_the_file_has_the_running_profile() {
             let path = temp_config_path("cadence-table");
-            let default = renderer::config::DEFAULT_PROFILE;
-            // (file, running, saved, the value in the file afterwards)
-            let rows: [(Option<&str>, &str, bool, bool); 7] = [
-                (None, "a", false, true),
-                // A file that does not load: only logged.
-                (Some("render: [\n"), "a", true, false),
-                (Some("active_profile: a\n"), "a", true, true),
-                (Some("{}\n"), default, true, true),
-                (
-                    Some("active_profile: b\nrender:\n  osc: true\n"),
-                    "a",
-                    false,
-                    false,
-                ),
-                (
-                    Some("active_profile: b\nprofiles:\n  b: {}\n"),
-                    "a",
-                    false,
-                    false,
-                ),
-                (
-                    Some("active_profile: b\nrender:\n  osc: true\nprofiles:\n  a: {}\n"),
-                    "a",
-                    true,
-                    true,
-                ),
-            ];
-            for (file, running, saved, written) in rows {
-                let what = format!("{file:?} running {running}");
-                let _ = std::fs::remove_file(&path);
-                renderer::config::discard_live_sidecar(&path);
-                if let Some(text) = file {
-                    std::fs::write(&path, text).unwrap();
+            // (saved, the value in the file afterwards)
+            let model = |disk: Disk, section: Section| -> (bool, bool) {
+                match disk {
+                    Disk::Unloadable | Disk::Unreadable | Disk::Newer => (true, false),
+                    Disk::Missing => (false, true),
+                    Disk::MissingUncreatable => (false, false),
+                    _ if section == Section::Absent => (false, false),
+                    Disk::ReadOnly | Disk::FileReadOnly => (true, false),
+                    _ => (true, true),
                 }
-                let before = std::fs::read_to_string(&path).ok();
+            };
+            let mut cases: Vec<(Disk, Section)> = vec![
+                (Disk::Missing, Section::Absent),
+                (Disk::MissingUncreatable, Section::Absent),
+            ];
+            for disk in UNLOADABLE {
+                cases.push((disk, Section::ActiveWithRender));
+            }
+            for disk in EXISTING {
+                for section in SECTIONS {
+                    cases.push((disk, section));
+                }
+            }
+            let mut wrong = Vec::new();
+            let mut ran = 0;
+            for (disk, section) in cases {
+                let (running, text) = file_for(section, "");
+                if !lay_out(&path, disk, &text) {
+                    continue;
+                }
+                ran += 1;
+                let before = std::fs::read(&path).ok();
                 let control = crate::test_support::fixture_control();
                 control.set_config_path(path.clone());
                 control.set_profiles_info(Config::default().profiles_info_running(running));
                 control.set_meter_rate_hz(7.0);
-                assert_eq!(
-                    persist_ops(&control, &[PersistOp::METER_RATE]),
-                    saved,
-                    "{what}"
-                );
-                let after = Config::load(&path).ok();
-                let value = after
-                    .as_ref()
-                    .and_then(|c| c.profile_render(running))
-                    .and_then(|r| r.meter_rate);
-                assert_eq!(value == Some(7.0), written, "{what}");
-                if !written {
-                    assert_eq!(
-                        std::fs::read_to_string(&path).ok(),
-                        before,
-                        "{what}: untouched"
-                    );
-                }
-                if file.is_none() {
-                    assert_eq!(after.unwrap().active_profile_name(), running, "{what}");
-                }
-            }
-            // A file that cannot be written: only logged, the file as it
-            // was. (Not enforced for every user, root: nothing to observe.)
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::write(&path, "active_profile: a\n").unwrap();
-                let dir = path.parent().unwrap();
-                let mode = |p: &Path, m: u32| {
-                    std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
-                };
-                mode(&path, 0o444);
-                mode(dir, 0o555);
-                let enforced = std::fs::File::create(dir.join("probe")).is_err();
-                let control = crate::test_support::fixture_control();
-                control.set_config_path(path.clone());
-                control.set_profiles_info(Config::default().profiles_info_running("a"));
-                control.set_meter_rate_hz(7.0);
                 let saved = persist_ops(&control, &[PersistOp::METER_RATE]);
-                mode(dir, 0o755);
-                mode(&path, 0o644);
-                if enforced {
-                    assert!(saved, "a read-only file");
-                    assert_eq!(
-                        std::fs::read_to_string(&path).unwrap(),
-                        "active_profile: a\n"
-                    );
+                let after = std::fs::read(&path).ok();
+                restore_modes(&path);
+                let value = Config::load(&path)
+                    .ok()
+                    .and_then(|c| c.profile_render(running).and_then(|r| r.meter_rate));
+                let got = (saved, value == Some(7.0));
+                if got != model(disk, section) {
+                    wrong.push(format!("{disk:?} {section:?}: got {got:?}"));
+                }
+                if !got.1 && after != before {
+                    wrong.push(format!("{disk:?} {section:?}: the file changed"));
                 }
             }
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            assert!(ran >= 3, "ran {ran}");
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
         }
 
-        /// Every row of the capture table in docs/persistence-policy.md,
-        /// "Which profile a write lands in", for both captures that write (a
-        /// recenter, `HEAD_CENTER`; a calibration's axes, `HEAD_AXES`),
-        /// turned and neutral: whether it is saved, and whether the file
-        /// changed.
+        /// What the file holds for the captured sensor's frame.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Held {
+            Nothing,
+            /// Another rotation than the capture.
+            Other,
+            /// The capture's own rotation (written out).
+            Same,
+        }
+
+        /// The capture table, generated: every file state, section, sensor
+        /// key the file may hold for the captured source (an OSC address,
+        /// an `osc_sensor`, a Sony port, against a default and another live
+        /// port, odd values included; Nx), held frame (none, another, the
+        /// same), turned or neutral, for a recenter and a calibration's
+        /// axes, against the table's model.
         #[test]
         fn a_capture_write_follows_the_running_profile_and_its_sensor() {
             use renderer::binaural::{HeadPose, HeadTrackingSource as Src};
             let path = temp_config_path("capture-table");
-            let default = renderer::config::DEFAULT_PROFILE;
-            const STORES: &str = "active_profile: a\nrender:\n  binaural:\n    head_tracking:\n      osc_address: /rot\n";
-            const HELD: &str = "active_profile: a\nrender:\n  binaural:\n    head_tracking:\n      osc_address: /rot\n      reference_quat: [0.8660254, 0.0, 0.0, 0.5]\n      axes_quat: [0.8660254, 0.0, 0.0, 0.5]\n";
-            const A_ONLY: &str = "active_profile: a\n";
-            const IN_PROFILES: &str =
-                "active_profile: b\nrender:\n  osc: true\nprofiles:\n  a: {}\n";
-            const ONLY_B: &str = "active_profile: b\nrender:\n  osc: true\n";
-            const BROKEN: &str = "render: [\n";
-            // (file, running, source, turned, read-only, saved, file changed)
-            type Row = (
-                Option<&'static str>,
-                &'static str,
-                Src,
-                bool,
-                bool,
-                bool,
-                bool,
-            );
-            #[rustfmt::skip]
-            let rows: &[Row] = &[
-                // Missing: made only for a sensor a new file names.
-                (None, "a", Src::Osc, true, false, false, false),
-                (None, "a", Src::Osc, false, false, true, false),
-                (None, "a", Src::Sony, true, false, false, true),
-                (None, "a", Src::Sony, false, false, true, false),
-                (None, "a", Src::Nx, true, false, false, true),
-                // The running profile, the sensor stored.
-                (Some(STORES), "a", Src::Osc, true, false, true, true),
-                (Some(STORES), "a", Src::Osc, false, false, true, false),
-                (Some(HELD), "a", Src::Osc, false, false, true, true),
-                // The running profile, another sensor or none stored.
-                (Some(A_ONLY), "a", Src::Osc, true, false, false, false),
-                (Some(A_ONLY), "a", Src::Osc, false, false, true, false),
-                (Some(A_ONLY), "a", Src::Sony, true, false, true, true),
-                (Some(A_ONLY), "a", Src::Nx, true, false, true, true),
-                (Some("{}\n"), default, Src::Sony, true, false, true, true),
-                (Some("{}\n"), default, Src::Osc, true, false, false, false),
-                (Some(IN_PROFILES), "a", Src::Sony, true, false, true, true),
-                (Some(IN_PROFILES), "a", Src::Osc, true, false, false, false),
-                // Without the running profile.
-                (Some(ONLY_B), "a", Src::Osc, true, false, false, false),
-                (Some(ONLY_B), "a", Src::Osc, false, false, false, false),
-                (Some(ONLY_B), "a", Src::Sony, true, false, false, false),
-                (Some(ONLY_B), "a", Src::Sony, false, false, false, false),
-                // Does not load.
-                (Some(BROKEN), "a", Src::Osc, true, false, false, false),
-                (Some(BROKEN), "a", Src::Osc, false, false, false, false),
-                (Some(BROKEN), "a", Src::Sony, true, false, false, false),
-                // Cannot be written: unsaved where there was something to
-                // write; a neutral capture with nothing to clear is no write.
-                (Some(STORES), "a", Src::Osc, true, true, false, false),
-                (Some(HELD), "a", Src::Osc, false, true, false, false),
-                (Some(STORES), "a", Src::Osc, false, true, true, false),
-                (Some(A_ONLY), "a", Src::Osc, false, true, true, false),
+            const OTHER: [f32; 4] = [0.8660254, 0.0, 0.0, 0.5];
+            // The default Sony port, which a file without `sony_port` names.
+            const D: u16 = renderer::binaural::DEFAULT_SONY_PORT;
+            // (source, live Sony port, the keys the file holds, whether
+            // they name the captured sensor)
+            let sensors: Vec<(Src, u16, &str, bool)> = vec![
+                (Src::Osc, D, "", false),
+                (Src::Osc, D, "osc_address: /rot", true),
+                (Src::Osc, D, "osc_address: \" /rot \"", true),
+                (Src::Osc, D, "osc_address: /other", false),
+                (Src::Osc, D, "osc_sensor: /rot", true),
+                (Src::Osc, D, "osc_sensor: /other", false),
+                (Src::Osc, D, "osc_address: /other\nosc_sensor: /rot", false),
+                (Src::Osc, D, "osc_address: \"  \"\nosc_sensor: /rot", true),
+                (Src::Sony, D, "", true),
+                (Src::Sony, 5001, "", false),
+                (Src::Sony, D, "sony_port: 4243", true),
+                (Src::Sony, 5001, "sony_port: 4243", false),
+                (Src::Sony, D, "sony_port: 5001", false),
+                (Src::Sony, 5001, "sony_port: 5001", true),
+                (Src::Sony, 5001, "sony_port: \"5001\"", true),
+                (Src::Sony, 5001, "sony_port: 5000.6", true),
+                (Src::Sony, 1, "sony_port: 0", true),
+                (Src::Sony, 65535, "sony_port: 70000", true),
+                (Src::Sony, D, "sony_port: true", true),
+                (Src::Nx, D, "", true),
             ];
-            let dir = path.parent().unwrap().to_path_buf();
-            #[cfg(unix)]
-            let read_only = |on: bool| {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = |p: &Path, m: u32| {
-                    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
-                };
-                if on {
-                    mode(&path, 0o444);
-                    mode(&dir, 0o555);
-                } else {
-                    mode(&dir, 0o755);
-                    mode(&path, 0o644);
-                }
-                // Not enforced for every user (root): nothing to observe.
-                on && std::fs::File::create(dir.join("probe")).is_err()
+            // What a file without `head_tracking` names for the source.
+            let names_by_default = |source: Src, port: u16| match source {
+                Src::Osc => false,
+                Src::Sony => port == D,
+                Src::Nx => true,
             };
-            #[cfg(not(unix))]
-            let read_only = |_: bool| false;
-            for &(file, running, source, turned, ro, saved, written) in rows {
-                for axes in [false, true] {
-                    let what = format!(
-                        "{file:?} running {running} {source:?} turned {turned} read-only {ro} axes {axes}"
-                    );
-                    read_only(false);
-                    let _ = std::fs::remove_file(&path);
-                    let _ = std::fs::remove_file(dir.join("probe"));
-                    renderer::config::discard_live_sidecar(&path);
-                    if let Some(text) = file {
-                        std::fs::write(&path, text).unwrap();
+            let quat = |q: [f32; 4]| format!("[{}, {}, {}, {}]", q[0], q[1], q[2], q[3]);
+            // The frame the file holds for `source`'s sensor.
+            let held_keys = |source: Src, reference: [f32; 4], axes: [f32; 4]| -> String {
+                let keys = format!(
+                    "reference_quat: {}\naxes_quat: {}",
+                    quat(reference),
+                    quat(axes)
+                );
+                match source {
+                    Src::Osc => keys,
+                    Src::Sony | Src::Nx => {
+                        let name = if source == Src::Sony { "sony" } else { "nx" };
+                        let keys: String = keys.lines().map(|l| format!("    {l}\n")).collect();
+                        format!("sensors:\n  {name}:\n{}", keys.trim_end())
                     }
-                    let before = std::fs::read_to_string(&path).ok();
-                    let control = crate::test_support::fixture_control();
-                    control.set_config_path(path.clone());
-                    control.set_profiles_info(Config::default().profiles_info_running(running));
+                }
+            };
+            // (saved, the file changed)
+            let model = |disk: Disk, section: Section, stored: bool, held: Held, turned: bool| {
+                let missing = matches!(disk, Disk::Missing | Disk::MissingUncreatable);
+                if UNLOADABLE.contains(&disk) || (!missing && section == Section::Absent) {
+                    return (false, false);
+                }
+                if !stored {
+                    return (!turned, false);
+                }
+                if held == Held::Same || !(turned || held == Held::Other) {
+                    return (true, false);
+                }
+                match disk {
+                    Disk::Missing => (false, true),
+                    Disk::MissingUncreatable | Disk::ReadOnly | Disk::FileReadOnly => {
+                        (false, false)
+                    }
+                    _ => (true, true),
+                }
+            };
+            let mut cases = Vec::new();
+            for &(source, port, keys, names) in &sensors {
+                for turned in [true, false] {
+                    if keys.is_empty() {
+                        // A new file holds no keys.
+                        for disk in [Disk::Missing, Disk::MissingUncreatable] {
+                            cases.push((
+                                disk,
+                                Section::Absent,
+                                source,
+                                port,
+                                keys,
+                                names,
+                                Held::Nothing,
+                                turned,
+                            ));
+                        }
+                        for disk in UNLOADABLE {
+                            cases.push((
+                                disk,
+                                Section::ActiveWithRender,
+                                source,
+                                port,
+                                keys,
+                                names,
+                                Held::Nothing,
+                                turned,
+                            ));
+                        }
+                    }
+                    for disk in EXISTING {
+                        for section in SECTIONS {
+                            let keyless = matches!(
+                                section,
+                                Section::ActiveWithoutRender | Section::ImplicitDefault
+                            );
+                            if keyless && !keys.is_empty() {
+                                continue;
+                            }
+                            // Keys only in `profiles` for the active profile
+                            // are not read: the default sensors are named.
+                            let stored = if section == Section::ActiveInProfilesOnly {
+                                names_by_default(source, port)
+                            } else {
+                                names
+                            };
+                            let helds: &[Held] = if names && !keyless {
+                                &[Held::Nothing, Held::Other, Held::Same]
+                            } else {
+                                &[Held::Nothing]
+                            };
+                            for &held in helds {
+                                // A held frame in `profiles` for the active
+                                // profile is not read either.
+                                if section == Section::ActiveInProfilesOnly && held != Held::Nothing
+                                {
+                                    continue;
+                                }
+                                cases.push((
+                                    disk, section, source, port, keys, stored, held, turned,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            let control = crate::test_support::fixture_control();
+            control.set_config_path(path.clone());
+            let mut wrong = Vec::new();
+            let mut ran = 0;
+            for (disk, section, source, port, keys, stored, held, turned) in cases {
+                for axes in [false, true] {
+                    control.set_profiles_info(
+                        Config::default().profiles_info_running(file_for(section, "").0),
+                    );
                     let pose = if turned {
                         HeadPose::from_euler_deg(36.0, 0.0, 0.0)
                     } else {
                         HeadPose::identity()
                     };
-                    {
+                    let frame = {
                         let mut live = control.live.write();
                         let tracking = &mut live.binaural.tracking;
+                        *tracking = Default::default();
                         tracking.address = Some("/rot".into());
                         tracking.source = source;
+                        tracking.sony_port = port;
                         tracking.ingest(pose, HeadPose::identity(), std::time::Instant::now());
                         tracking.recenter().unwrap();
+                        let sensor = tracking.captured.clone().expect("captured");
+                        let mut frame = tracking.frames.get(&sensor).expect("frame");
                         if axes {
-                            let sensor = tracking.captured.clone().expect("captured");
-                            let mut frame = tracking.frames.get(&sensor).expect("frame");
                             frame.axes = pose;
                             tracking.frames.set(sensor, frame);
                         }
+                        frame
+                    };
+                    let mut text = keys.to_string();
+                    let held_text = match held {
+                        Held::Nothing => None,
+                        Held::Other => Some(held_keys(source, OTHER, OTHER)),
+                        Held::Same => Some(held_keys(
+                            source,
+                            frame.reference.to_quat_array(),
+                            frame.axes.to_quat_array(),
+                        )),
+                    };
+                    if let Some(h) = held_text {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&h);
                     }
-                    if ro && !read_only(true) {
-                        read_only(false);
+                    let (_, file) = file_for(section, &text);
+                    if !lay_out(&path, disk, &file) {
                         continue;
                     }
+                    ran += 1;
+                    let before = std::fs::read(&path).ok();
                     let op = if axes {
                         PersistOp::HEAD_AXES
                     } else {
                         PersistOp::HEAD_CENTER
                     };
-                    let got = persist_ops(&control, &[op]);
-                    read_only(false);
-                    assert_eq!(got, saved, "{what}");
-                    let after = std::fs::read_to_string(&path).ok();
-                    assert_eq!(after != before, written, "{what}: {after:?}");
+                    let saved = persist_ops(&control, &[op]);
+                    let after = std::fs::read(&path).ok();
+                    restore_modes(&path);
+                    let got = (saved, after != before);
+                    let expected = model(disk, section, stored, held, turned);
+                    if got != expected {
+                        wrong.push(format!(
+                            "{disk:?} {section:?} {source:?} port {port} keys {keys:?} held {held:?} turned {turned} axes {axes}: got {got:?}, the table says {expected:?}"
+                        ));
+                    }
                 }
             }
-            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            assert!(ran > 100, "ran {ran}");
+            assert!(
+                wrong.is_empty(),
+                "{} row(s):\n{}",
+                wrong.len(),
+                wrong.join("\n")
+            );
         }
 
         /// A file that does not exist has no active profile to leave
