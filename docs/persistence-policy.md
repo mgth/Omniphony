@@ -121,8 +121,10 @@ that is the profile it runs.
   nothing) goes to the running profile's section at once, or
   waits for the Save, marked unsaved. Which one depends on the file, as the
   two tables below say. This is the one statement of that rule; the rest of
-  the documentation points here. A pending sidecar is amended only when it
-  is the running profile's.
+  the documentation points here. A pending or cached handoff is amended
+  only when it is the profile the file write resolved to: the running one,
+  or, for a control no host seeded, the file's active one (none when the
+  file does not load); never another profile's.
 
   "Has the running profile" means the file names it active (with or without
   a `render`: `active_profile: a` alone, or `{}` for the implicit default)
@@ -138,10 +140,11 @@ that is the profile it runs.
   behave the same are merged only where the test shows they do. Each row
   is one write, and a calibration step makes at most one: the recenter on
   `front`, the axes on a completed `up` or on `reset`, nothing on `left`.
-  A pending sidecar of the running profile is amended whatever the row
-  (it never sets `saved`). A control no host seeded with a running
-  profile runs the file's active one: the tables hold with that profile
-  as the running one.
+  The handoff of the profile the write resolved to (above) is amended
+  whatever the row, a file that does not load included when a running
+  profile is known; it never sets `saved`. A control no host seeded with
+  a running profile runs the file's active one: the tables hold with
+  that profile as the running one.
 
   **A cadence change** (`metering/rate_hz`, `diag/rate_hz`), checked by
   `a_cadence_write_follows_whether_the_file_has_the_running_profile`

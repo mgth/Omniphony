@@ -161,13 +161,28 @@ per operation (`orender_engine/src/osc/profiles.rs`, from
 | the Save, alone or before a switch | the running state, written into it | the same |
 | a view write or capture into it | started from the defaults, the entry realigned: a known defect | the same |
 | `--save-config` running it | the state the command line resolved | the same |
-| `--save-config` running another profile | the defaults | (main ran the file's active profile) |
+| `--save-config` running another profile (a handoff of it restored) | the defaults | the entry the handoff carried, whatever the file held |
 
 Switch away and rename of it differ from `main` on purpose (asked for on
 #914): a profile taken out of `render` keeps what it played, not a mirror
-it never ran, also while another profile runs. The two rows about another
-running profile have no `main` counterpart: `main` always ran the file's
-active profile.
+it never ran, also while another profile runs. So does `--save-config`
+over a restored handoff of another profile: on `main` it wrote that
+profile active and copied the file's active profile from the handoff's
+copy (probed with the `orender` binary of f3ca5376: `profiles.a` took the
+handoff's keys and lost the file's); here the file's active profile keeps
+what it ran: its `render` in the file, or the defaults without one. A view write while the engine runs a restored handoff
+of another profile wrote into the file's active profile on `main`; here
+it lands in the running profile.
+
+Every profile operation (create, rename, delete, switch) checks that the
+running profile is on disk: found missing from an existing file (the file
+replaced meanwhile, holding only other profiles), the running state is
+unsaved (`/state/config/saved 0`) and the shutdown hands it over, whether
+the operation goes through or is refused; a rename of the running profile
+the file did not have leaves it unsaved too. A switch that goes through runs
+its target as the file says, saved. Tested one operation each
+(`orender_engine/src/osc/profiles.rs`, from
+`a_create_without_the_running_profile_on_disk_leaves_it_unsaved` on).
 
 1. **Unsaved edits** of the outgoing profile are discarded: a profile
    operation never saves behind the user's back

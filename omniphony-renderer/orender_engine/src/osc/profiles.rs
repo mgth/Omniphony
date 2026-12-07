@@ -102,6 +102,14 @@ pub(crate) fn handle_profile_message(
     // The running profile may live in a handoff only, the file having no
     // section for it: there is nothing of it there to rename.
     let file_has_running = config.profile_names().contains(&running);
+    // What runs must be on disk to be saved. Found missing from an existing
+    // file, it is unsaved whatever this operation then does, a refused one
+    // included, and the shutdown hands it over. (A switch that goes through
+    // runs its target as the file says, saved.)
+    if !file_was_missing && !file_has_running {
+        control.mark_dirty();
+        broadcast_int(socket, clients, osc_contract::STATE_CONFIG_SAVED, 0);
+    }
 
     // The target's layout as the preflight read it, which the switch then
     // stages: the file it names is not read a second time.
@@ -322,7 +330,12 @@ pub(crate) fn handle_profile_message(
     };
     control.set_profiles_info(config.profiles_info_running(&running));
 
-    if file_was_missing && !is_switch {
+    // Checked again after the operation: a file this operation made holds
+    // none of what runs, and a rename of the running profile the file did
+    // not have leaves it under no entry. A switch runs the target as its
+    // file says.
+    let running_on_disk = config.profile_names().contains(&running);
+    if !is_switch && (file_was_missing || !running_on_disk) {
         control.mark_dirty();
         broadcast_int(socket, clients, osc_contract::STATE_CONFIG_SAVED, 0);
     }
@@ -1865,6 +1878,116 @@ mod tests {
         assert_eq!(stored_entry(&path, "z").0, the_defaults());
         assert!(stored_entry(&path, "a").0.is_none());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Clean `a` running over an existing file that holds only other
+    /// profiles (`b` active, `c`): a bookkeeping operation that leaves `a`
+    /// with no entry there marks the running state unsaved (`saved 0`, and
+    /// the shutdown hands it over); a switch runs its target as the file
+    /// says; and over a file that has `a`, the operation leaves it saved.
+    fn bookkeeping_without_the_running_profile(way: &str, file_has_a: bool) -> bool {
+        let (path, control) =
+            two_profiles_with_an_unsaved_edit(&format!("absent-{way}-{file_has_a}"));
+        let others = "active_profile: b\nrender:\n  osc: true\nprofiles:\n  b:\n    osc: true\n  c:\n    osc: true\n";
+        let text = if file_has_a {
+            format!("{others}  a:\n    osc: true\n")
+        } else {
+            others.to_string()
+        };
+        std::fs::write(&path, text).unwrap();
+        control.set_profiles_info(Config::load(&path).unwrap().profiles_info_running("a"));
+        control.mark_clean();
+        let (addr, args): (&str, &[&str]) = match way {
+            "create" => (osc_contract::CONTROL_PROFILE_CREATE, &["d"]),
+            "rename-it" => (osc_contract::CONTROL_PROFILE_RENAME, &["a", "z"]),
+            "rename-another" => (osc_contract::CONTROL_PROFILE_RENAME, &["c", "e"]),
+            "delete-another" => (osc_contract::CONTROL_PROFILE_DELETE, &["c"]),
+            _ => (osc_contract::CONTROL_PROFILE_SWITCH, &["c"]),
+        };
+        assert!(
+            run(&control, addr, args).iter().all(String::is_empty),
+            "{way}"
+        );
+        let dirty = control
+            .config_dirty
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        dirty
+    }
+
+    #[test]
+    fn a_create_without_the_running_profile_on_disk_leaves_it_unsaved() {
+        assert!(bookkeeping_without_the_running_profile("create", false));
+        assert!(!bookkeeping_without_the_running_profile("create", true));
+    }
+
+    #[test]
+    fn a_rename_of_the_running_profile_absent_from_disk_leaves_it_unsaved() {
+        assert!(bookkeeping_without_the_running_profile("rename-it", false));
+        assert!(!bookkeeping_without_the_running_profile("rename-it", true));
+    }
+
+    #[test]
+    fn a_rename_of_another_profile_without_the_running_one_leaves_it_unsaved() {
+        assert!(bookkeeping_without_the_running_profile(
+            "rename-another",
+            false
+        ));
+        assert!(!bookkeeping_without_the_running_profile(
+            "rename-another",
+            true
+        ));
+    }
+
+    #[test]
+    fn a_delete_without_the_running_profile_on_disk_leaves_it_unsaved() {
+        assert!(bookkeeping_without_the_running_profile(
+            "delete-another",
+            false
+        ));
+        assert!(!bookkeeping_without_the_running_profile(
+            "delete-another",
+            true
+        ));
+    }
+
+    /// Refused operations find the running profile missing too: unsaved.
+    #[test]
+    fn a_refused_operation_without_the_running_profile_on_disk_leaves_it_unsaved() {
+        for (addr, args) in [
+            (osc_contract::CONTROL_PROFILE_DELETE, &["a"][..]),
+            (osc_contract::CONTROL_PROFILE_DELETE, &["x"][..]),
+            (osc_contract::CONTROL_PROFILE_CREATE, &["a"][..]),
+            (osc_contract::CONTROL_PROFILE_CREATE, &["b"][..]),
+            (osc_contract::CONTROL_PROFILE_RENAME, &["c", "a"][..]),
+            (osc_contract::CONTROL_PROFILE_RENAME, &["a", "b"][..]),
+            (osc_contract::CONTROL_PROFILE_SWITCH, &["x"][..]),
+        ] {
+            let (path, control) = two_profiles_with_an_unsaved_edit("absent-refused");
+            std::fs::write(
+                &path,
+                "active_profile: b\nrender:\n  osc: true\nprofiles:\n  b:\n    osc: true\n  c:\n    osc: true\n",
+            )
+            .unwrap();
+            control.set_profiles_info(Config::load(&path).unwrap().profiles_info_running("a"));
+            control.mark_clean();
+            run(&control, addr, args);
+            assert!(
+                control
+                    .config_dirty
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                "{addr} {args:?}"
+            );
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// A switch runs its target as the file has it: saved, whether or not
+    /// the file had the profile left.
+    #[test]
+    fn a_switch_away_from_a_profile_absent_from_disk_runs_its_target_saved() {
+        assert!(!bookkeeping_without_the_running_profile("switch", false));
+        assert!(!bookkeeping_without_the_running_profile("switch", true));
     }
 
     /// The rule is about the file's active profile, whichever profile

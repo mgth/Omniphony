@@ -702,7 +702,7 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
         placed
     };
     let written = write_render_fields(&path, running, store);
-    amend_overlay_of(&path, running, |render| {
+    amend_overlay_of(&path, written.profile.as_deref(), |render| {
         store(render);
     });
     let what: Vec<&str> = ops.iter().map(|op| op.what).collect();
@@ -724,7 +724,8 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
 /// `profiles` entry. When the file is left as it is, and when it is made
 /// ([`running_profile_for_write`]): the tables of docs/persistence-policy.md,
 /// "Which profile a write lands in". A pending overlay is amended only when
-/// it is that profile's.
+/// it is that same profile's (none when the file does not load and no
+/// running profile is known).
 ///
 /// The same fields are written into a pending live-handoff overlay, if there
 /// is one, rather than discarding it: the overlay holds the *other* edits the
@@ -736,21 +737,21 @@ pub fn persist_render_fields_to_path(
     running: Option<&str>,
     store: impl Fn(&mut RenderConfig),
 ) {
-    let _ = write_render_fields(path, running, |render| {
+    let written = write_render_fields(path, running, |render| {
         store(render);
         true
     });
-    amend_overlay_of(path, running, store);
+    amend_overlay_of(path, written.profile.as_deref(), store);
 }
 
 /// The overlay half of [`persist_render_fields_to_path`]: an overlay is one
-/// profile's unsaved state, in its `render`, and only the running
-/// profile's is amended.
+/// profile's unsaved state, in its `render`, and only the one of `profile`,
+/// the profile the file write resolved to, is amended; none without one.
 /// An overlay without a `render` gets one only when `store` puts something
 /// in it: an empty section is no change, and would rewrite the sidecar.
-fn amend_overlay_of(path: &Path, running: Option<&str>, store: impl Fn(&mut RenderConfig)) {
+fn amend_overlay_of(path: &Path, profile: Option<&str>, store: impl Fn(&mut RenderConfig)) {
     renderer::config::amend_live_overlay(path, |overlay| {
-        if running.is_none_or(|name| overlay.active_profile_name() == name) {
+        if profile == Some(overlay.active_profile_name()) {
             let made = overlay.render.is_none();
             let render = overlay.render.get_or_insert_with(Default::default);
             store(render);
@@ -773,6 +774,11 @@ struct Written {
     /// The file could not be read or written: a value `store` changed (or
     /// would have, the file unread) is not there.
     failed: bool,
+    /// The profile the write was for: the running one, or, for a control
+    /// no host seeded, the file's active one. `None` when the file does not
+    /// load (no active profile to follow). A pending overlay is amended
+    /// only when it is this profile's.
+    profile: Option<String>,
 }
 
 /// The file half of [`persist_render_fields_to_path`]. A failed load or
@@ -800,6 +806,7 @@ fn write_render_fields(
             return Written {
                 placed: true,
                 failed: true,
+                profile: running.map(str::to_string),
             };
         }
     };
@@ -816,6 +823,7 @@ fn write_render_fields(
         return Written {
             placed: false,
             failed: false,
+            profile: Some(name),
         };
     }
     let before = renderer::config::yaml_of(&config);
@@ -825,6 +833,7 @@ fn write_render_fields(
         return Written {
             placed,
             failed: false,
+            profile: Some(name),
         };
     }
     // No `.bak`: a view write must not rotate away the file as it was
@@ -839,6 +848,7 @@ fn write_render_fields(
     Written {
         placed: placed && !missing,
         failed,
+        profile: Some(name),
     }
 }
 
@@ -3192,6 +3202,61 @@ mod tests {
                         sidecar_of == "a",
                         "{}: the handoff of {sidecar_of}",
                         op.what
+                    );
+                    renderer::config::discard_live_sidecar(&path);
+                    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+                }
+            }
+        }
+
+        /// A control no host seeded writes into the file's active profile,
+        /// and amends a pending or cached handoff only when it is that same
+        /// profile's: one resolved name for both, never another profile's
+        /// handoff.
+        #[test]
+        fn an_unseeded_write_amends_only_the_handoff_of_the_profile_it_wrote() {
+            for (i, (op, change, written)) in targeted_writes().into_iter().enumerate() {
+                for (sidecar_of, cached) in [("a", false), ("b", false), ("a", true), ("b", true)] {
+                    let path =
+                        two_profile_file(&format!("unseeded-{i}-{sidecar_of}-{cached}"), "a", true);
+                    let sidecar = live_sidecar_path(&path);
+                    std::fs::write(
+                        &sidecar,
+                        format!(
+                            "active_profile: {sidecar_of}\nrender:\n  binaural:\n    head_tracking:\n      osc_address: /rot\n"
+                        ),
+                    )
+                    .unwrap();
+                    if cached {
+                        // Consumed: the sidecar is gone, the overlay cached.
+                        let (_, restored) = Config::load_or_default_with_live(&path);
+                        assert!(restored && !sidecar.exists());
+                    }
+                    let control = crate::test_support::fixture_control();
+                    control.set_config_path(path.clone());
+                    control.live.write().binaural.tracking.address = Some("/rot".into());
+                    change(&control);
+
+                    let _ = persist_ops(&control, &[op]);
+
+                    let after = Config::load(&path).unwrap();
+                    assert!(
+                        written(after.render.as_ref().unwrap()),
+                        "{}: not in the file's active a",
+                        op.what
+                    );
+                    let pending = if cached {
+                        Config::load_or_default_with_live(&path).0
+                    } else {
+                        Config::load(&sidecar).unwrap()
+                    };
+                    assert_eq!(pending.active_profile_name(), sidecar_of);
+                    assert_eq!(
+                        written(pending.render.as_ref().unwrap()),
+                        sidecar_of == "a",
+                        "{}: the {} handoff of {sidecar_of}",
+                        op.what,
+                        if cached { "cached" } else { "pending" }
                     );
                     renderer::config::discard_live_sidecar(&path);
                     let _ = std::fs::remove_dir_all(path.parent().unwrap());
