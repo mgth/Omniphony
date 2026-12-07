@@ -1401,6 +1401,93 @@ mod pose_argument_tests {
     }
 }
 
+#[cfg(test)]
+mod pose_packet_tests {
+    use super::apply_head_tracking_packet;
+    use rosc::{OscMessage, OscPacket, OscType::Float};
+
+    /// A pose message whose fourth number is not finite is refused in
+    /// `auto` before anything changes: the rendered pose and the last
+    /// sample stay those of the message before.
+    #[test]
+    fn a_non_finite_fourth_component_leaves_the_pose_as_it_was() {
+        let control = renderer::test_support::fixture_control();
+        control.live.write().binaural.tracking.address = Some("/rot".into());
+        let send = |args: Vec<f32>| {
+            let packet = OscPacket::Message(OscMessage {
+                addr: "/rot".into(),
+                args: args.into_iter().map(Float).collect(),
+            });
+            apply_head_tracking_packet(&packet, &control)
+        };
+        let state = || {
+            let live = control.live.read();
+            (live.binaural.head_pose, live.binaural.tracking.last_raw)
+        };
+        // A quarter turn about z, as a rotation vector (the quaternion's
+        // vector part, sin 45°): not the half turn `[0, 0, 1]` would read as.
+        assert!(send(vec![0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2]));
+        let before = state();
+        for last in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!send(vec![0.0, 0.0, 1.0, last]), "{last}");
+            assert_eq!(state(), before, "{last}");
+        }
+    }
+
+    /// A component that is not a number is refused on the pose address in
+    /// every format, alone or batched in a bundle, and after a change of
+    /// address: the rendered pose and the last sample stay as they were.
+    #[test]
+    fn a_non_numeric_component_is_refused_on_every_pose_route() {
+        use renderer::binaural::HeadTrackingFormat::{Auto, Euler, Quat, RotVec};
+        use rosc::{OscBundle, OscTime, OscType};
+        let control = renderer::test_support::fixture_control();
+        let message = |addr: &str, args: Vec<OscType>| {
+            OscPacket::Message(OscMessage {
+                addr: addr.into(),
+                args,
+            })
+        };
+        let state = || {
+            let live = control.live.read();
+            (live.binaural.head_pose, live.binaural.tracking.last_raw)
+        };
+        for addr in ["/rot", "/sensor/quat"] {
+            for format in [Auto, Quat, RotVec, Euler] {
+                {
+                    let mut live = control.live.write();
+                    live.binaural.tracking.address = Some(addr.into());
+                    live.binaural.tracking.format = format;
+                }
+                // A good pose first, so the refusal has a state to keep.
+                let good = vec![Float(0.0), Float(0.0), Float(0.0), Float(1.0)];
+                assert!(
+                    apply_head_tracking_packet(&message(addr, good), &control),
+                    "{addr} {format:?}"
+                );
+                let before = state();
+                let bad = OscType::String("bad".into());
+                for at in 0..3 {
+                    let mut args = vec![Float(0.0), Float(0.0), Float(0.0), Float(1.0)];
+                    args[at] = bad.clone();
+                    let alone = message(addr, args.clone());
+                    let batched = OscPacket::Bundle(OscBundle {
+                        timetag: OscTime::from((0, 1)),
+                        content: vec![message(addr, args)],
+                    });
+                    for packet in [alone, batched] {
+                        assert!(
+                            !apply_head_tracking_packet(&packet, &control),
+                            "{addr} {format:?} at {at}"
+                        );
+                        assert_eq!(state(), before, "{addr} {format:?} at {at}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Apply a head-tracking packet if its address matches the configured tracking
 /// address while the OSC source is selected (`HeadTracking::accepts_osc`): a
 /// hardware source owns the pose alone, so an OSC feed left running neither
