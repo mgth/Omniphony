@@ -1385,6 +1385,15 @@ impl RenderConfig {
         }
     }
 
+    /// Give `layout`, whichever this section plays on (its own, the file it
+    /// links, the host's, 7.1.4), the radius its room in metres stands for:
+    /// half the width. Unchanged when the room is not stored in metres.
+    pub fn fit_layout_to_room(&self, layout: &mut crate::speaker_layout::SpeakerLayout) {
+        if let Some(derived) = self.room_ratios_from_meters() {
+            layout.radius_m = derived.radius;
+        }
+    }
+
     /// The ratio keys and layout radius the metre fields stand for, without
     /// writing them (see [`Self::normalize_room_meters`]). `None` when the
     /// room is not stored in metres.

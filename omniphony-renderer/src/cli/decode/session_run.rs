@@ -113,11 +113,17 @@ fn maybe_save_effective_config(
             permanent.profile_render(run.config.active_profile_name()),
         );
     }
-    config.keep_unchosen_source(&permanent);
-    // No file: no profile to keep (an empty file has the implicit
-    // `default` one).
+    // No file: nothing in it to keep, neither a source for the profile
+    // running (whatever its name, `default` included) nor another profile
+    // (an empty file has the implicit `default` one). The file is made as
+    // the running profile's: the inactive ones a handoff lists are its
+    // copy of a file that is gone.
     if path.exists() {
+        config.keep_unchosen_source(&permanent);
         config.keep_inactive_profiles(&permanent);
+    } else {
+        let running = config.active_profile_name().to_string();
+        config.profiles.retain(|name, _| *name == running);
     }
     config.save(&path)?;
     log::info!("Config written to: {}", path.display());
@@ -488,6 +494,57 @@ mod tests {
         }
         renderer::config::discard_live_sidecar(&path);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save over no file, from a handoff that lists an inactive profile
+    /// and runs Sony unsaved: the file is the running profile's alone,
+    /// with its source, whether it is A or `default`.
+    #[test]
+    fn a_save_over_no_file_keeps_the_running_state_only() {
+        for running in ["a", "default"] {
+            let dir = std::env::temp_dir().join(format!(
+                "orender-cli-no-file-{running}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let path = dir.join("config.yaml");
+            std::fs::write(
+                renderer::config::live_sidecar_path(&path),
+                format!(
+                    "active_profile: {running}\nrender:\n  binaural:\n    head_tracking:\n      source: sony\n      live_source:\n        source: sony\nprofiles:\n  desk: {{}}\n"
+                ),
+            )
+            .unwrap();
+            let path_arg = path.display().to_string();
+            let argv = [
+                "orender",
+                "--config",
+                &path_arg,
+                "--save-config",
+                "render",
+                "--osc-port",
+                "9123",
+                "in.thd",
+            ];
+            let parsed = ParsedCli::parse_from(argv).expect("parse render args");
+            let Commands::Render(args) = &parsed.cli.command else {
+                unreachable!("render subcommand")
+            };
+            let sources = parsed.render_sources();
+            let run = resolve_effective_decode_args(args, &parsed.cli, &sources).expect("resolved");
+            assert!(maybe_save_effective_config(&parsed.cli, &run, &sources).expect("saved"));
+            let saved = renderer::config::Config::load(&path).unwrap();
+            assert_eq!(saved.profile_names(), [running], "{running}");
+            let source = saved
+                .render
+                .and_then(|r| r.binaural)
+                .and_then(|b| b.head_tracking)
+                .and_then(|ht| ht.source);
+            assert_eq!(source.as_deref(), Some("sony"), "{running}");
+            renderer::config::discard_live_sidecar(&path);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

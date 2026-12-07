@@ -114,12 +114,35 @@ file does not have is refused the same way. A reload in place and
 a standby resume check the state they apply the same way: one the engine
 cannot run changes nothing.
 
-A profile plays as an engine starting on it would, whichever way it comes
-to run (a switch, a reload in place, a standby resume): a profile without
-a layout plays on the layout the host was given explicitly at its start
-(an mpv layout file, a `--speaker-layout` flag; not the layout file the
-profile it started on links), else on 7.1.4, not on the layout of the
-profile left, and the file's active profile named without a `render:` is the defaults. A switch
+**Speaker layout.** One rule chooses the layout a profile plays on, on every path that installs
+one (`orender_engine::layout_choice`). The sources are:
+
+- the host's explicit layout: the mpv layout option, the CLI's
+  `--speaker-layout` flag (not the file a profile links, which the CLI
+  reads through the same argument);
+- the profile's own layout: the file its `speaker_layout` links, else the
+  one it embeds (`current_layout`). A section with both plays the link, as
+  a CLI start always has; a link that no longer loads is logged and the
+  embedded layout plays instead. With no embedded layout to stand in, a
+  link that no longer loads refuses a switch or a reload (nothing changes)
+  and fails an engine start;
+- 7.1.4.
+
+| Path | Order |
+|---|---|
+| Engine start (CLI, mpv / liborender, decoder-less fallback), reload in place, standby resume | host, profile's own, 7.1.4 |
+| Profile switch | profile's own, host, 7.1.4 |
+
+So the host's explicit layout wins at a start and at a reload; a switch
+takes the target's own layout, and the host's only stands in for a target
+without one. A reload after a switch is a reload: the host's layout wins
+again, and so does a standby resume, which re-reads the handed-over state
+as a start would. Never the layout of the profile left. Whichever layout is chosen
+gets the radius the profile's room in metres stands for.
+
+A profile plays as an engine starting on it would otherwise, whichever way
+it comes to run: the file's active profile named without a `render:` is
+the defaults. A switch
 away from that profile, or a rename of it, keeps it as the defaults (an
 empty section), not as a stale mirror.
 
