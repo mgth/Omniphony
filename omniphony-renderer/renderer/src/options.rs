@@ -911,6 +911,22 @@ pub fn adopt_saved_frames(
         let slots = ht.frame_quats_mut(source.as_str());
         *slots.0 = reference;
         *slots.1 = axes;
+        // An address that comes with a calibration is the sensor
+        // calibrated last: no other one to remember next to it, as when
+        // it is captured from. (Tracking off, the sensor named is the one
+        // remembered, which stays.)
+        let identity = crate::binaural::HeadPose::identity();
+        let calibrated = [reference, axes]
+            .into_iter()
+            .flatten()
+            .any(|q| crate::binaural::HeadPose::from_quat_array(q) != identity);
+        let on_an_address = ht
+            .osc_address
+            .as_deref()
+            .is_some_and(|a| !a.trim().is_empty());
+        if source == crate::binaural::HeadTrackingSource::Osc && calibrated && on_an_address {
+            ht.osc_sensor = None;
+        }
         ht.prune_sensors();
     }
 }
@@ -4569,6 +4585,23 @@ mod tests {
             ht(&render).frame_quats("sony"),
             (None, Some([0.0, 1.0, 0.0, 0.0]))
         );
+        // The sensor remembered next to the address tried before (a
+        // calibrated handoff on /second) goes once the saved address comes
+        // back calibrated: that address is the sensor calibrated last.
+        let mut render = config(
+            "binaural:\n  head_tracking:\n    osc_address: /first\n    osc_sensor: /second\n",
+        );
+        adopt_saved_frames(&mut render, Some(&handed_over), Some(&saved));
+        assert_eq!(ht(&render).frame_quats("osc"), (Some([0.5; 4]), None));
+        assert_eq!(ht(&render).osc_sensor, None);
+        // Back without a calibration (the file names it, neutral): the one
+        // remembered stays.
+        let neutral = config("binaural:\n  head_tracking:\n    osc_address: /first\n");
+        let mut render = config(
+            "binaural:\n  head_tracking:\n    osc_address: /first\n    osc_sensor: /second\n",
+        );
+        adopt_saved_frames(&mut render, Some(&handed_over), Some(&neutral));
+        assert_eq!(ht(&render).osc_sensor.as_deref(), Some("/second"));
         // Another sensor than the saved one stays neutral.
         let mut render = config("binaural:\n  head_tracking:\n    osc_address: /third\n");
         adopt_saved_frames(&mut render, Some(&handed_over), Some(&saved));

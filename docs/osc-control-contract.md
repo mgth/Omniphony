@@ -363,10 +363,13 @@ aside), for the `sony` source its port. Selecting another sensor, or none
 (tracking off), applies none of them to it: a sensor never captured from is
 neutral, and one selected again (`/a` → `/b` → `/a`, also in one batch, or
 with tracking off in between) gets its own back. The engine keeps the
-frames of the running profile in one table of 16 sensors: past that, a
-recenter or calibration step of a 17th is refused with an error, and a
-rebuild that reads a 17th sensor's frame from the file applies none to it
-and logs a warning (no frame learnt is dropped). A profile switch starts
+frames of the running profile in one table of 16 calibrated sensors: past
+that, a recenter or calibration step that would calibrate a 17th is refused
+with an error, and a rebuild that reads a 17th sensor's frame from the file
+applies none to it and logs a warning (no frame learnt is dropped). Neutral
+frames (the sensors the running config names but never calibrated, one
+captured back to neutral) are kept apart, up to 16 of them, and take no room
+from calibrated ones. A profile switch starts
 a fresh table from the incoming profile's file entries: its calibrated
 sensors are applied, and the frames the outgoing profile's table held are
 not carried over. An engine start builds a fresh table from the config it runs
