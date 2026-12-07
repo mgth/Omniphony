@@ -178,14 +178,12 @@ const ENGINE_HANDOFF_LINGER: Duration = Duration::from_secs(5);
 /// on first use; its thread starts only when a helper is first wanted. It
 /// is never shut down: at process exit the helper's stdin closes with the
 /// process, and the helper exits on that EOF. Since its threads outlive the
-/// last engine, the library they run in is pinned in memory
-/// ([`resolve::pin_module`]): a host may unload it after that engine.
+/// last engine, the library they run in is pinned in memory when the first
+/// one starts ([`resolve::pin_module`]): a host may unload it after that
+/// engine. With the OSC source, nothing is pinned.
 pub fn global() -> &'static Supervisor {
     static GLOBAL: OnceLock<Supervisor> = OnceLock::new();
     GLOBAL.get_or_init(|| {
-        if !resolve::pin_module() {
-            log::debug!("head tracker: the engine's module could not be pinned in memory");
-        }
         Supervisor::new(SupervisorConfig {
             linger: ENGINE_HANDOFF_LINGER,
             ..SupervisorConfig::default()
@@ -209,15 +207,16 @@ impl EngineLink {
     pub fn new(supervisor: &'static Supervisor, control: Arc<RendererControl>) -> Self {
         // Set before the attach, so that no write between the two goes
         // unnoticed: a wake before the attach finds nothing to do, and the
-        // attach reads the options after it. One watch per control: a later
+        // attach reads the options under the supervisor's lock, after it. One watch per control: a later
         // engine on the same control is followed through the first one's,
         // which wakes the same process-wide supervisor in production.
-        let watching = control.live.set_on_published(move |before, after| {
-            if before.binaural.tracking.helper_selection != after.binaural.tracking.helper_selection
-            {
-                supervisor.options_changed();
-            }
-        });
+        let watching = control.live.set_on_published(
+            |before, after| {
+                before.binaural.tracking.helper_selection
+                    != after.binaural.tracking.helper_selection
+            },
+            move || supervisor.options_changed(),
+        );
         if !watching {
             log::debug!("head tracker: the live params already have a watch");
         }

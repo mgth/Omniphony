@@ -238,8 +238,8 @@ fn module_path() -> Option<PathBuf> {
 /// would unmap the code they resume in. A no-op for a host that links the
 /// engine into its executable. Returns whether the module is pinned.
 ///
-/// The process-wide helper supervisor, which keeps such a thread, calls it
-/// once when it is created (`head_tracker::global`). It sits here with the
+/// The helper supervisor calls it when it starts such a thread, so an
+/// engine that never runs a helper pins nothing. It sits here with the
 /// other questions to the dynamic loader.
 #[cfg(unix)]
 pub fn pin_module() -> bool {

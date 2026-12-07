@@ -418,7 +418,7 @@ impl Supervisor {
         spec: Option<HelperSpec>,
     ) -> u64 {
         let selection = selection_of(&control);
-        self.attach_sink(control, publisher, (spec, selection), false)
+        self.attach_sink(control, publisher, Some((spec, selection)), false)
     }
 
     /// Attach an engine whose wishes its own live params tell (the helper
@@ -433,19 +433,23 @@ impl Supervisor {
         control: Arc<RendererControl>,
         publisher: Option<PosePublisher>,
     ) -> u64 {
-        let wanted = wanted(&control);
-        self.attach_sink(control, publisher, wanted, true)
+        self.attach_sink(control, publisher, None, true)
     }
 
     fn attach_sink(
         &self,
         control: Arc<RendererControl>,
         publisher: Option<PosePublisher>,
-        (spec, selection): (Option<HelperSpec>, u64),
+        requested: Option<(Option<HelperSpec>, u64)>,
         follows: bool,
     ) -> u64 {
         let (id, start_thread, left_behind) = {
             let mut state = self.shared.lock();
+            // An engine that follows its options reads them under the lock:
+            // a write published after this read has its watch
+            // ([`Self::options_changed`]) wait for the lock, and then finds
+            // this engine attached.
+            let (spec, selection) = requested.unwrap_or_else(|| wanted(&control));
             state.next_id += 1;
             let id = state.next_id;
             // The previous active engine gets no more poses: say so there,
@@ -677,6 +681,12 @@ impl Supervisor {
     }
 
     fn start_thread(&self) {
+        // The thread outlives the engines: the library it runs in stays
+        // loaded from now on (a host may unload it after its last engine).
+        // Only here, so an engine that never wants a helper pins nothing.
+        if !super::resolve::pin_module() {
+            log::debug!("head tracker: the engine's module could not be pinned in memory");
+        }
         let shared = Arc::clone(&self.shared);
         let config = self.config.clone();
         match std::thread::Builder::new()
@@ -691,15 +701,19 @@ impl Supervisor {
                 *self.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
             }
             Err(e) => {
+                // Retried at the next wish for a helper. The status is about
+                // the helper the active engine asks for, so that it is not
+                // shown under another choice.
                 let mut state = self.shared.lock();
                 state.thread_started = false;
-                publish_locked(
-                    &mut state,
-                    HeadTrackerStatus::engine(
-                        HelperState::Error,
-                        Some(format!("could not start the head-tracker thread: {e}")),
-                    ),
+                let status = HeadTrackerStatus::engine(
+                    HelperState::Error,
+                    Some(format!("could not start the head-tracker thread: {e}")),
                 );
+                match state.sinks.last().and_then(|sink| sink.spec) {
+                    Some(spec) => publish_for_locked(&mut state, spec, status),
+                    None => publish_locked(&mut state, status),
+                }
             }
         }
     }
@@ -1510,6 +1524,49 @@ mod tests {
                 "{what}: the status is not restored"
             );
         }
+    }
+
+    /// An engine attached while a write of its options selects a helper
+    /// wants that helper: it reads its options under the supervisor's
+    /// lock, so the write's watch, waiting for that lock, finds the engine
+    /// attached, or the attach finds the write published. Never neither
+    /// (a helper wanted with no thread to follow it).
+    #[test]
+    fn an_engine_attached_during_a_write_of_its_options_follows_it() {
+        let supervisor: &'static Supervisor =
+            Box::leak(Box::new(Supervisor::new(SupervisorConfig::default())));
+        // No thread in this test: what is checked is what the engine asks.
+        supervisor.shared.lock().shutdown = true;
+        let control = renderer::test_support::fixture_control();
+        control.live.write().binaural.output_mode = renderer::live_params::OutputMode::Binaural;
+        let held = supervisor.shared.lock();
+        let attach = {
+            let control = Arc::clone(&control);
+            std::thread::spawn(move || super::super::EngineLink::new(supervisor, control))
+        };
+        // The attach waits for the lock; then the write is published and
+        // its watch waits for the lock too.
+        std::thread::sleep(Duration::from_millis(50));
+        let write = {
+            let control = Arc::clone(&control);
+            std::thread::spawn(move || {
+                control.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        drop(held);
+        let link = attach.join().unwrap();
+        write.join().unwrap();
+        assert_eq!(
+            supervisor
+                .shared
+                .lock()
+                .sinks
+                .last()
+                .and_then(|sink| sink.spec),
+            Some(spec(HeadTrackingSource::Nx))
+        );
+        drop(link);
     }
 
     #[test]

@@ -46,7 +46,10 @@ pub struct LiveCell<T> {
 }
 
 /// See [`LiveCell::set_on_published`].
-type PublishedWatch<T> = Box<dyn Fn(&T, &T) + Send + Sync>;
+struct PublishedWatch<T> {
+    concerns: fn(&T, &T) -> bool,
+    act: Box<dyn Fn() + Send + Sync>,
+}
 
 /// A published value, held for as long as the guard lives. Later writes do
 /// not change what it shows.
@@ -89,15 +92,25 @@ impl<T> LiveCell<T> {
         }
     }
 
-    /// Have `watch(before, after)` run after every published write, with
-    /// the value the write replaced and the one it published, on the
-    /// writer's thread once the writer mutex is released: it may lock, take
-    /// a write of its own or start a thread, but it runs for every write,
-    /// the render thread's rare ones included, so it must decide cheaply
-    /// that a write is none of its business. Set once; `false`, and `watch`
-    /// dropped, if a watch is already set.
-    pub fn set_on_published(&self, watch: impl Fn(&T, &T) + Send + Sync + 'static) -> bool {
-        self.on_published.set(Box::new(watch)).is_ok()
+    /// Have `act` run after every published write that `concerns(before,
+    /// after)` (the value the write started from, the one it publishes),
+    /// on the writer's thread once the write is published and the writer
+    /// mutex released: `act` may lock, take a write of its own or start a
+    /// thread. `concerns` runs for every write, the render thread's rare
+    /// ones included, under the writer mutex: it must be cheap, and it
+    /// keeps no copy, so a writer still frees the value it replaced. Set
+    /// once; `false`, and both dropped, if a watch is already set.
+    pub fn set_on_published(
+        &self,
+        concerns: fn(&T, &T) -> bool,
+        act: impl Fn() + Send + Sync + 'static,
+    ) -> bool {
+        self.on_published
+            .set(PublishedWatch {
+                concerns,
+                act: Box::new(act),
+            })
+            .is_ok()
     }
 
     /// A cell whose every published write first goes through `hook(base,
@@ -189,35 +202,33 @@ impl<T: Clone> Drop for LiveWrite<'_, T> {
         let Some(mut retired) = self.retired.take() else {
             return;
         };
-        let watch = self.cell.on_published.get();
-        let mut published = None;
+        let mut watched = None;
         if let Some(mut draft) = self.draft.take() {
             if let (Some(hook), Some(base)) = (self.cell.on_publish, self.base.as_deref()) {
                 hook(base, &mut draft);
             }
-            let draft = Arc::new(draft);
+            if let (Some(watch), Some(base)) = (self.cell.on_published.get(), self.base.as_deref())
+            {
+                watched = (watch.concerns)(base, &draft).then_some(&watch.act);
+            }
             // `swap` returns once every reader of the replaced value holds
             // a counted reference to it (arc-swap settles its borrowed
             // loads), so the counts below see all of them; and a replaced
             // value is never handed out again, so no count can grow.
-            let replaced = self.cell.current.swap(Arc::clone(&draft));
-            if watch.is_some() {
-                published = Some((Arc::clone(&replaced), draft));
-            }
+            let replaced = self.cell.current.swap(Arc::new(draft));
             retired.push(replaced);
         }
         self.base = None;
         // Free, here on the writer's thread, every replaced value only the
         // cell still holds. A value a reader holds stays until a later
-        // write finds it released (the watch's copies below are released
-        // before the next write can look). The mutex is released after
-        // this, so the next writer sees the new value.
+        // write finds it released. The mutex is released after this, so
+        // the next writer sees the new value.
         retired.retain(|value| Arc::strong_count(value) > 1);
         drop(retired);
         #[cfg(debug_assertions)]
         WRITES_HELD.with(|held| held.set(held.get() - 1));
-        if let (Some(watch), Some((before, after))) = (watch, published) {
-            watch(&before, &after);
+        if let Some(act) = watched {
+            act();
         }
     }
 }
@@ -399,40 +410,50 @@ mod tests {
         assert_eq!(seen, Ok(7));
     }
 
-    /// The watch runs once per published write, after it, with the value
-    /// replaced and the one published, and with the writer mutex released:
-    /// it may take a write of its own. A guard only read through publishes
-    /// nothing and runs no watch; a second watch is refused.
+    /// The watch acts once per published write it is concerned with, after
+    /// it, with the writer mutex released: it may take a write of its own.
+    /// A guard only read through publishes nothing and runs no watch; a
+    /// write it is not concerned with runs no action; a second watch is
+    /// refused.
     #[test]
-    fn the_published_watch_runs_after_the_write_with_the_lock_released() {
-        use std::sync::atomic::{AtomicU32, Ordering};
+    fn the_published_watch_acts_after_the_write_with_the_lock_released() {
         let cell = Arc::new(LiveCell::new(0u32));
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let nested = Arc::new(AtomicU32::new(0));
         {
-            let (weak, seen, nested) = (
-                Arc::downgrade(&cell),
-                Arc::clone(&seen),
-                Arc::clone(&nested),
-            );
-            assert!(cell.set_on_published(move |before: &u32, after: &u32| {
-                seen.lock().push((*before, *after));
+            let (weak, seen) = (Arc::downgrade(&cell), Arc::clone(&seen));
+            let concerns = |before: &u32, after: &u32| before / 10 != after / 10;
+            assert!(cell.set_on_published(concerns, move || {
                 assert!(!write_held_on_this_thread());
+                let cell = weak.upgrade().unwrap();
+                let now = *cell.read();
+                seen.lock().push(now);
                 // A write of its own, which would deadlock under the lock.
-                if *after == 1 && nested.fetch_add(1, Ordering::SeqCst) == 0 {
-                    let cell = weak.upgrade().unwrap();
-                    *cell.write() = 2;
+                if now == 10 {
+                    *cell.write() = 20;
                 }
             }));
         }
-        assert!(!cell.set_on_published(|_: &u32, _: &u32| {}));
+        assert!(!cell.set_on_published(|_, _| true, || {}));
         drop(cell.write());
-        assert!(
-            seen.lock().is_empty(),
-            "a read-only guard publishes nothing"
-        );
-        *cell.write() = 1;
-        assert_eq!(*seen.lock(), [(0, 1), (1, 2)]);
-        assert_eq!(*cell.read(), 2);
+        *cell.write() = 5;
+        assert!(seen.lock().is_empty(), "nothing it is concerned with");
+        *cell.write() = 10;
+        assert_eq!(*seen.lock(), [10, 20]);
+        assert_eq!(*cell.read(), 20);
+    }
+
+    /// A watched write still frees the value it replaced, on its own
+    /// thread: the watch keeps no copy of it.
+    #[test]
+    fn a_watched_write_frees_what_it_replaced() {
+        let drops: Arc<std::sync::Mutex<Vec<(u32, String)>>> = Arc::default();
+        let cell = LiveCell::new(Tracked {
+            id: 0,
+            drops: Arc::clone(&drops),
+        });
+        assert!(cell.set_on_published(|_, _| true, || {}));
+        cell.write().id = 1;
+        let dropped: Vec<u32> = drops.lock().unwrap().iter().map(|(id, _)| *id).collect();
+        assert_eq!(dropped, [0]);
     }
 }
