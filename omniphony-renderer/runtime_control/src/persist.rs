@@ -392,6 +392,9 @@ fn store_live(
         }
     }
     layout_snapshot.radius_m = round6(layout_snapshot.radius_m);
+    // The layout in use, also where it only stands in for the configured
+    // one: the room below is written in metres against its radius. The
+    // stand-in itself is taken out again at the end.
     render.current_layout = Some(layout_snapshot);
     render.speaker_layout = None;
 
@@ -492,6 +495,13 @@ fn store_live(
     // core never references those fields directly.
     if let Some(h) = host {
         h.amend_saved_config(render);
+    }
+    // The layout in use stands in for the configured one, which did not
+    // load (`SubstituteLayout`): the configured one is written, as the
+    // runtime found it, never the stand-in.
+    if let Some(configured) = control.layout_substitute() {
+        render.speaker_layout = configured.link;
+        render.current_layout = None;
     }
 }
 

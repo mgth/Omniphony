@@ -1410,7 +1410,9 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
 
         if let Some(radius_m) = patch.radius_m {
             let radius_m = radius_m.max(0.01);
-            changed |= ctx.renderer.with_editable_layout(|layout| {
+            // The room's size, not the speakers: no edit of a stand-in
+            // layout's own (see below).
+            let _ = ctx.renderer.with_editable_layout(|layout| {
                 if (layout.radius_m - radius_m).abs() > f32::EPSILON {
                     layout.radius_m = radius_m;
                     true
@@ -1502,13 +1504,20 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
             });
         }
 
+        // The user's own edit of the speakers in use (another layout put in
+        // their place, one added, removed, moved, changed): where that
+        // layout stood in for a configured one that did not load, it is
+        // theirs from here on, and saved like any layout.
+        if changed {
+            ctx.renderer.adopt_layout_in_use();
+        }
+
         // Stage-only: do NOT broadcast the full state bundle here. The change is
         // pending until /omniphony/control/config/layout/apply commits it; the
         // apply path is responsible for the broadcast. This avoids a 3x
         // amplification (stage → broadcast, apply → broadcast, recompute →
         // broadcast) for a single user edit, which previously fed back into the
         // studio's heatmap pull and saturated the renderer.
-        let _ = changed;
     }
     Some(effects)
 }
@@ -1552,6 +1561,7 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
     let patch = parse_json_string_arg::<SpeakersConfigPatch>(msg.args.first());
     if let Some(patch) = patch {
         let mut changed = false;
+        let mut adopted = false;
         if let Some(speaker_edits) = patch.speaker_edits {
             for speaker_patch in speaker_edits {
                 if let Some(delay_ms) = speaker_patch.delay_ms.map(|value| value.max(0.0)) {
@@ -1562,9 +1572,14 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
                         .entry(speaker_patch.id)
                         .or_default()
                         .delay_ms = delay_ms;
-                    ctx.renderer.with_editable_layout(|layout| {
-                        if let Some(speaker) = layout.speakers.get_mut(speaker_patch.id) {
-                            speaker.delay_ms = delay_ms;
+                    adopted |= ctx.renderer.with_editable_layout(|layout| {
+                        match layout.speakers.get_mut(speaker_patch.id) {
+                            Some(speaker) => {
+                                let edited = speaker.delay_ms != delay_ms;
+                                speaker.delay_ms = delay_ms;
+                                edited
+                            }
+                            None => false,
                         }
                     });
                     ctx.renderer.mark_speaker_params_dirty();
@@ -1597,6 +1612,7 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
                     if edited || dropped_inline {
                         sync_output_filters(ctx);
                         changed = true;
+                        adopted = true;
                     }
                 }
                 // A mute is a listening gesture, not a setting: it is
@@ -1616,6 +1632,11 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
         }
         if changed {
             effects.mark_dirty = true;
+        }
+        // A delay or a filter changed on a speaker of a stand-in layout:
+        // the user's own from here on (see `config_layout`).
+        if adopted {
+            ctx.renderer.adopt_layout_in_use();
         }
     }
     Some(effects)

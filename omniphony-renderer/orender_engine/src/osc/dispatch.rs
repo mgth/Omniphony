@@ -2225,7 +2225,17 @@ fn realtime_speaker_gain(d: &mut Dispatch) -> ControlOutcome {
         return ControlOutcome::invalid("the gain must be finite and non-negative");
     }
     realtime_seq.speaker_gain.insert(idx, seq);
-    control.live.write().speakers.entry(idx).or_default().gain = value;
+    let trimmed = {
+        let mut live = control.live.write();
+        let params = live.speakers.entry(idx).or_default();
+        let trimmed = params.gain != value;
+        params.gain = value;
+        trimmed
+    };
+    // A trim of a speaker of a stand-in layout makes it the user's own.
+    if trimmed && idx < control.editable_layout().num_speakers() {
+        control.adopt_layout_in_use();
+    }
     control.mark_speaker_params_dirty();
     notify_changed(control, host, socket, clients, Notify::CoalescedSnapshot);
     if let Ok(bytes) = rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {

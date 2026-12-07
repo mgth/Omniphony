@@ -52,6 +52,29 @@ pub fn resolve_layout(
     choice: LayoutChoice,
     skip_unloadable: bool,
 ) -> Result<SpeakerLayout> {
+    resolve_layout_reporting(render, host, choice, skip_unloadable).map(|chosen| chosen.layout)
+}
+
+/// What [`resolve_layout_reporting`] chose, and how it came to it.
+#[derive(Debug, Clone)]
+pub struct ChosenLayout {
+    pub layout: SpeakerLayout,
+    /// No source had a layout: this is 7.1.4.
+    pub defaulted: bool,
+    /// The linked file that did not load and was skipped only because
+    /// `skip_unloadable` asked: `layout` stands in for it, and is not the
+    /// section's to save (`renderer::live_params::SubstituteLayout`). Not
+    /// set for a link the section's own embedded layout stands in for.
+    pub skipped: Option<String>,
+}
+
+/// [`resolve_layout`], with what the choice was made of.
+pub fn resolve_layout_reporting(
+    render: Option<&RenderConfig>,
+    host: Option<&SpeakerLayout>,
+    choice: LayoutChoice,
+    skip_unloadable: bool,
+) -> Result<ChosenLayout> {
     let link = render
         .and_then(|r| r.speaker_layout.as_deref())
         .map(Source::Link);
@@ -64,6 +87,7 @@ pub fn resolve_layout(
         LayoutChoice::Switch => [link, embedded, host_source],
     };
     let mut layout = None;
+    let mut skipped = None;
     for source in order.into_iter().flatten() {
         let found = match source {
             Source::Host => host.cloned(),
@@ -77,6 +101,12 @@ pub fn resolve_layout(
                         "speaker layout '{}' did not load ({e:#}); trying the next layout",
                         path.display()
                     );
+                    if embedded.is_none() {
+                        skipped = Some(format!(
+                            "speaker layout '{}' did not load: {e:#}",
+                            path.display()
+                        ));
+                    }
                     None
                 }
                 Err(e) => {
@@ -89,6 +119,7 @@ pub fn resolve_layout(
             break;
         }
     }
+    let defaulted = layout.is_none();
     let mut layout = match layout {
         Some(layout) => layout,
         None => SpeakerLayout::preset("7.1.4")?,
@@ -96,7 +127,11 @@ pub fn resolve_layout(
     if let Some(render) = render {
         render.fit_layout_to_room(&mut layout);
     }
-    Ok(layout)
+    Ok(ChosenLayout {
+        layout,
+        defaulted,
+        skipped,
+    })
 }
 
 /// The host's explicit layout, from the path a host was started with.

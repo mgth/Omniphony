@@ -764,6 +764,34 @@ fn correction_json(
 /// `{"active": "...", "names": ["..."]}`.
 /// `/omniphony/state/render/bridges`: the bridges asked for, then what the
 /// host loaded and what failed.
+/// Upper bound of what [`error_notice`] quotes of a layout load error.
+const NOTICE_REASON_MAX_CHARS: usize = 600;
+
+/// The text of `/omniphony/state/render/bridge_error`: why the renderer runs
+/// without a decoder, followed, while the layout it shows stands in for the
+/// configured one, by what did not load and that the stand-in is not saved
+/// ([`renderer::live_params::SubstituteLayout`]; only a renderer in that
+/// degraded state has one).
+pub fn error_notice(control: &RendererControl) -> String {
+    let mut text = control.bridge_error().unwrap_or_default();
+    if let Some(substitute) = control.layout_substitute() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        // Bounded, like the bridge error it follows: a path and an I/O or
+        // parse error, cut at a character.
+        let reason: String = substitute
+            .reason
+            .chars()
+            .take(NOTICE_REASON_MAX_CHARS)
+            .collect();
+        text.push_str(&format!(
+            "Stand-in speaker layout: {reason}. The layout shown is not saved; the configured one is kept."
+        ));
+    }
+    text
+}
+
 pub fn bridges_state_json(control: &RendererControl) -> String {
     json!({
         "requested": control
@@ -1061,7 +1089,7 @@ pub fn build_live_state_bundle_with_host(
             // reporter still serves OSC so Studio can show a red banner with this
             // message. Empty in normal operation.
             addr: crate::osc_contract::STATE_RENDER_BRIDGE_ERROR.to_string(),
-            args: vec![OscType::String(control.bridge_error().unwrap_or_default())],
+            args: vec![OscType::String(error_notice(control))],
         }),
     ];
     if let Some(host_options) = host.and_then(host_options_json) {

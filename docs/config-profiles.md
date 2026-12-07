@@ -134,6 +134,32 @@ file is read again each time it is chosen (a reload, a switch, a resume), as
 a start would read it now; when it no longer loads, the layout last read
 from it plays.
 
+**Stand-in layout.** Only the decoder-less fallback comes up on a layout a
+real start refuses: it exists to report an error, so a host file or a link
+that does not load is skipped and the next source plays, down to 7.1.4.
+Where that leaves 7.1.4 in place of a layout that did not load (a linked
+file, in a section that embeds none; the host's own file, over a section
+without a layout), it is a stand-in, not configuration
+(`renderer::live_params::SubstituteLayout`). A section's own layout playing
+because the host's file did not load is not one: it is that section's, and
+saved as ever. While a stand-in is in use:
+
+- a Save, a save-and-switch, a profile created from the live state and the
+  handoff to the next instance write the section's `speaker_layout` link as
+  the runtime found it and no embedded layout, never the stand-in. The room
+  is still written in metres, as it is live;
+- `/omniphony/state/render/bridge_error` says, after the error itself,
+  which layout did not load and that the one shown is not saved.
+
+It ends when a configured layout loads (a reload once the file is back, a
+switch to a profile with a layout of its own, the next start) or when the
+user makes the layout shown theirs: another layout put in its place, a
+speaker added, removed, moved or changed, a speaker's delay, gain or
+correction filter set, speakers calibrated or filters applied by a
+measurement client. From then on it is saved like any layout. Where the
+host's own file did not load, a profile without a layout of its own is on a
+stand-in for as long as that runtime lives, whichever way it comes to run.
+
 A profile plays as an engine starting on it would otherwise, whichever way
 it comes to run: the file's active profile named without a `render:` is
 the defaults. A switch
