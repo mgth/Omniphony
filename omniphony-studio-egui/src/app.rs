@@ -95,6 +95,9 @@ pub struct StudioSpike {
     pub(crate) output_path_edit: crate::ui::text_draft::TextDraft,
     pub(crate) speaker_name_edit: crate::ui::text_draft::TextDraft,
     pub(crate) head_address_edit: crate::ui::text_draft::TextDraft,
+    /// The head tracker's helper setting: the Sony app's port, committed on
+    /// Enter or blur.
+    pub(crate) tracker_port_edit: crate::ui::text_draft::TextDraft,
     /// Speaker editor: tab, and the test pane's own settings (the web keeps
     /// these in `localStorage`, keyed `speakerTest.*`).
     pub(crate) speaker_tab: crate::panels::speaker_editor::SpeakerTab,
@@ -465,6 +468,7 @@ impl StudioSpike {
             output_path_edit: Default::default(),
             speaker_name_edit: Default::default(),
             head_address_edit: Default::default(),
+            tracker_port_edit: Default::default(),
             speaker_tab: Default::default(),
             speaker_test_mode: "toggle".to_owned(),
             speaker_test_isolation: "test_only".to_owned(),

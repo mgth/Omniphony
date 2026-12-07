@@ -1,12 +1,12 @@
 //! Binaural (headphone) output controls: output-mode toggle, HRIR source, and
-//! the Sensors2OSC head-tracking settings (address, format, smoothing, invert,
-//! recenter).
+//! the head-tracking settings (source, OSC address and format, Sony port,
+//! smoothing, invert, recenter).
 //!
 //! Each command forwards a value to the renderer over OSC.
 
 use super::OscControlMsg;
 use super::{SharedState, send_control};
-use crate::model::binaural::{BRIR, OutputMode, hrir_source};
+use crate::model::binaural::{BRIR, OutputMode, TrackingSource, hrir_source};
 use crate::osc_contract;
 
 /// The output-mode select's choice as one command: the output, the binaural
@@ -383,6 +383,34 @@ pub fn control_head_tracking_invert(state: &SharedState, enable: i32) {
     );
 }
 
+/// Where head poses come from. The hardware sources make the engine start
+/// its tracker helper; the OSC address and format stay as they are.
+pub fn control_head_tracking_source(state: &SharedState, source: TrackingSource) {
+    send_control(
+        &state.osc_tx,
+        OscControlMsg::SendString {
+            address: osc_contract::CONTROL_HEAD_TRACKING_SOURCE.to_string(),
+            value: source.as_str().to_string(),
+        },
+    );
+}
+
+/// The Sony Head Tracker app's UDP port, as typed. Anything but a port in
+/// 1..=65535 is not sent; returns whether it was.
+pub fn control_head_tracking_sony_port(state: &SharedState, typed: &str) -> bool {
+    let Some(port) = typed.trim().parse::<u16>().ok().filter(|p| *p != 0) else {
+        return false;
+    };
+    send_control(
+        &state.osc_tx,
+        OscControlMsg::SendInt {
+            address: osc_contract::CONTROL_HEAD_TRACKING_SONY_PORT.to_string(),
+            value: i32::from(port),
+        },
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,6 +509,40 @@ mod tests {
                     "direct".to_owned()
                 ),
             ]
+        );
+    }
+
+    /// The source goes as its code; the port only when it is one, as an
+    /// int.
+    #[test]
+    fn the_tracker_helper_settings_send_what_the_engine_takes() {
+        let (state, rx) = state_with(serde_json::json!({}));
+        control_head_tracking_source(&state, TrackingSource::Nx);
+        assert_eq!(
+            sent(&rx),
+            vec![(
+                osc_contract::CONTROL_HEAD_TRACKING_SOURCE.to_owned(),
+                "nx".to_owned()
+            )]
+        );
+
+        for bad in ["", "0", "65536", "-1", "port"] {
+            assert!(!control_head_tracking_sony_port(&state, bad), "{bad}");
+        }
+        assert!(control_head_tracking_sony_port(&state, " 5000 "));
+        let ports: Vec<_> = rx
+            .try_iter()
+            .map(|control| match control {
+                Control::Send { address, args } => (address, args),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            ports,
+            vec![(
+                osc_contract::CONTROL_HEAD_TRACKING_SONY_PORT.to_owned(),
+                vec![OscType::Int(5000)]
+            )]
         );
     }
 }
