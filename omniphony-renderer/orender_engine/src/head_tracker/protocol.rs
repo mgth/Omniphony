@@ -102,13 +102,8 @@ fn parse_pose(rest: &str) -> Option<HeadPose> {
     if fields.next().is_some() {
         return None;
     }
-    // A zero quaternion carries no orientation: drop it rather than let it
-    // snap the head to identity. One whose squared norm overflows would do the
-    // same when normalized.
-    let norm2: f32 = values.iter().map(|v| v * v).sum();
-    if !norm2.is_finite() || norm2 < 1e-6 {
-        return None;
-    }
+    // The OSC rule: a zero quaternion, or one whose norm overflows, carries
+    // no orientation and is no pose.
     HeadTrackingFormat::Quat.parse(&values)
 }
 

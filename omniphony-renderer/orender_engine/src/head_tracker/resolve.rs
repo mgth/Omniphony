@@ -13,8 +13,9 @@
 //! 2. Next to the current executable (`orender`, or the player embedding the
 //!    engine): the "one folder" install and the build tree.
 //! 3. Next to the engine library: first the directory of the module this
-//!    code was actually loaded from, as the dynamic loader reports it
-//!    (`dladdr` on Unix and macOS, `GetModuleHandleExW` on Windows), so a
+//!    code was actually loaded from (on Linux the file the kernel maps it
+//!    from, `/proc/self/maps`; elsewhere the dynamic loader's answer,
+//!    `dladdr` on macOS and other Unix, `GetModuleHandleExW` on Windows), so a
 //!    host that loads a standalone `liborender` by its absolute path (mpv's
 //!    `--ad-orender-library`) finds the helper shipped beside it; then the
 //!    directory of `$ORENDER_LIBRARY` (how a player is pointed at a given
@@ -31,12 +32,8 @@
 //! `$ORENDER_TRACKER_HELPER` file is taken as it is, and a file there that
 //! cannot run is reported when it fails to start.
 //!
-//! Nothing here narrows the search for a host that runs with more
-//! privileges than the users who can reach it (a Windows service): this
-//! revision ships no such host. The check it would need (run only the
-//! helper installed next to the service binary, and only once its
-//! permissions let administrators alone modify it) is deferred to the
-//! change that ships one.
+//! The search is the same for every host: this revision ships none that
+//! runs with more privileges than the users who can reach it.
 //!
 //! The search only looks in absolute directories: a bare library name in
 //! `$ORENDER_LIBRARY`, one the loader searches for, or a relative `PATH`
@@ -118,19 +115,15 @@ pub fn resolve() -> Result<PathBuf, String> {
 
 /// The directory of the module (shared library, or executable when the
 /// engine is linked in) this code was loaded from, as the dynamic loader
-/// reports it. The loader may report the path the module was opened by,
-/// relative (`dlopen("./bundle/liborender.so")`, or glibc's `argv[0]` for
-/// the main program): on Linux the file mapped at this code's address is
-/// read from `/proc/self/maps` instead, which is absolute; elsewhere a
-/// relative answer is dropped (`None`), the working directory having
-/// possibly changed since the load.
+/// reports it. The loader reports the path the module was opened by, which
+/// may be relative (`dlopen("./bundle/liborender.so")`) or, for the main
+/// program under glibc, whatever `argv[0]` its launcher passed: on Linux the
+/// file mapped at this code's address is read from `/proc/self/maps` first,
+/// which the kernel names absolute; the loader's answer is the fallback, and
+/// a relative one is dropped (`None`), the working directory having possibly
+/// changed since the load.
 pub fn engine_module_dir() -> Option<PathBuf> {
-    let path = module_path()?;
-    let path = if path.is_absolute() {
-        path
-    } else {
-        mapped_module_path()?
-    };
+    let path = mapped_module_path().or_else(|| module_path().filter(|p| p.is_absolute()))?;
     path.parent().map(Path::to_path_buf)
 }
 
@@ -156,6 +149,10 @@ fn mapped_module_path() -> Option<PathBuf> {
         }
         let raw = fields.nth(4)?;
         let raw = &raw[raw.iter().position(|&b| b != b' ')?..];
+        // A file replaced since it was mapped (an upgrade, a rebuild) is
+        // named with this suffix; its folder is still where it was loaded
+        // from.
+        let raw = raw.strip_suffix(b" (deleted)").unwrap_or(raw);
         let path = PathBuf::from(std::ffi::OsStr::from_bytes(raw));
         path.is_absolute().then_some(path)
     })
@@ -460,9 +457,12 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let scratch = super::super::ScratchDir::new("orender-tracker-resolve-relative");
         let dir = scratch.path().to_path_buf();
-        std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(helper_file_name());
         std::fs::write(&file, b"").unwrap();
+        // No relative path joins two Windows drives: nothing to check then.
+        if file.components().next() != cwd.components().next() {
+            return;
+        }
         // Relative to the working directory, without touching it.
         let relative = pathdiff(&file, &cwd);
         let env = env_of(&[(HELPER_ENV, relative.into_os_string())]);
@@ -594,10 +594,22 @@ mod tests {
         unsafe { libc::munmap(map, 4096) };
         drop(file);
         assert!(mapped.is_absolute(), "{}", mapped.display());
-        assert_eq!(
-            mapped.canonicalize().unwrap(),
-            std::env::current_exe().unwrap().canonicalize().unwrap()
-        );
+        // Both are the kernel's names for this executable; compared without
+        // reading the file, which a rebuild may have replaced meanwhile.
+        assert_eq!(mapped, running_exe());
+    }
+
+    /// The kernel's absolute name for this test executable, without the
+    /// suffix it adds once the file was replaced.
+    #[cfg(target_os = "linux")]
+    fn running_exe() -> PathBuf {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let exe = std::fs::read_link("/proc/self/exe")
+            .unwrap()
+            .into_os_string()
+            .into_vec();
+        let exe = exe.strip_suffix(b" (deleted)").unwrap_or(&exe);
+        PathBuf::from(std::ffi::OsStr::from_bytes(exe))
     }
 
     /// The loader names the module holding this code (here the test
@@ -607,18 +619,14 @@ mod tests {
         if let Some(dir) = engine_module_dir() {
             assert!(dir.is_absolute() && dir.is_dir(), "{}", dir.display());
         }
+        // The loader knows this module (its name for it depends on how the
+        // test binary was launched, so only its presence is checked).
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        {
-            let exe = std::env::current_exe().unwrap();
-            let module = module_path().expect("the loader knows this module");
-            assert_eq!(
-                module.file_name(),
-                exe.file_name(),
-                "{} vs {}",
-                module.display(),
-                exe.display()
-            );
-        }
+        assert!(module_path().is_some());
+        // On Linux the folder is the one the kernel maps this executable
+        // from, whatever `argv[0]` says.
+        #[cfg(target_os = "linux")]
+        assert_eq!(engine_module_dir().as_deref(), running_exe().parent());
     }
 
     #[test]

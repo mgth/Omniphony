@@ -906,8 +906,8 @@ port are shared by every local account, so neither may choose what another
 account's player runs. The engine finds `omniphony-tracker` where it is
 installed: next to the executable, next to the engine library (the loaded
 module's folder, the folder of `$ORENDER_LIBRARY`, then the per-user engine
-directory), then `PATH`, only in absolute folders and skipping a file it
-cannot execute. A developer points it at another build with the environment
+directory), then `PATH`, only in absolute folders and, on Unix, skipping a
+file it cannot execute. A developer points it at another build with the environment
 variable `ORENDER_TRACKER_HELPER` (the helper's full path), which only the
 user who launches the engine controls and which is then the only place
 looked at. This revision has that lookup but starts no helper with what it
