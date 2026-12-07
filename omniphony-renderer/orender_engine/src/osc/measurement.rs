@@ -431,6 +431,8 @@ impl Service {
             params.delay_ms = setting.delay_ms;
         }
         drop(live);
+        // Speakers calibrated on a stand-in layout: the user's own now.
+        control.adopt_layout_in_use();
         control.mark_speaker_params_dirty();
         control.config_dirty.store(true, Ordering::Release);
         control.bump_live_state();
@@ -670,6 +672,8 @@ impl Service {
                     }
                 }
             });
+            // Filters measured on a stand-in layout: the user's own now.
+            control.adopt_layout_in_use();
             control.config_dirty.store(true, Ordering::Release);
             control.bump_live_state();
         }

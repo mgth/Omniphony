@@ -129,16 +129,44 @@ impl NoBridgeRuntime {
         // once a bridge loads.
         let path = setup.speaker_layout_path.as_deref();
         let from_host = setup.speaker_layout_from_host;
-        let host_layout = crate::layout_choice::host_layout_from_path(path, from_host, true)?;
-        let layout = crate::layout_choice::resolve_layout(
-            crate::layout_choice::start_section(render_cfg, path, from_host).as_ref(),
+        // What a real start refuses is noted: the layout this runtime shows
+        // in its place is a stand-in, never saved nor handed over as the
+        // section's (`SubstituteLayout`).
+        let section = crate::layout_choice::start_section(render_cfg, path, from_host);
+        let (host_layout, host_failure) =
+            match crate::layout_choice::host_layout_from_path(path, from_host, false) {
+                Ok(layout) => (layout, None),
+                Err(e) => {
+                    let reason = format!(
+                        "speaker layout '{}' did not load: {e:#}",
+                        path.unwrap_or(std::path::Path::new("")).display()
+                    );
+                    log::warn!("{reason}; the configured layout is used");
+                    (None, Some(reason))
+                }
+            };
+        let chosen = crate::layout_choice::resolve_layout_reporting(
+            section.as_ref(),
             host_layout.as_ref(),
             crate::layout_choice::LayoutChoice::Start,
             true,
         )?;
+        // A stand-in only where no layout of the section's own plays: the
+        // link was skipped (the section embeds nothing then), or nothing
+        // stood in for the host's file but 7.1.4.
+        let reasons: Vec<String> = host_failure
+            .iter()
+            .filter(|_| chosen.defaulted)
+            .chain(chosen.skipped.iter())
+            .cloned()
+            .collect();
+        let substitute = (!reasons.is_empty()).then(|| renderer::live_params::SubstituteLayout {
+            link: section.as_ref().and_then(|s| s.speaker_layout.clone()),
+            reason: reasons.join("; "),
+        });
         let renderer = build_spatial_renderer(
             &setup.renderer_params,
-            layout,
+            chosen.layout,
             setup.sample_rate,
             NO_BRIDGE_VBAP_DEFAULTS,
             NO_BRIDGE_PREFERRED_MODE,
@@ -170,6 +198,10 @@ impl NoBridgeRuntime {
             control.set_host_abi(major, minor);
         }
         control.set_bridge_error(Some(summarize_bridge_error(&setup.bridge_error)));
+        if let Some(reason) = host_failure {
+            control.set_host_layout_unavailable(reason);
+        }
+        control.set_layout_substitute(substitute);
 
         Ok(Self {
             osc: None,

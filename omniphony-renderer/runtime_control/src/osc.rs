@@ -1410,7 +1410,9 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
 
         if let Some(radius_m) = patch.radius_m {
             let radius_m = radius_m.max(0.01);
-            changed |= ctx.renderer.with_editable_layout(|layout| {
+            // The room's size, not the speakers: no edit of a stand-in
+            // layout's own (see below).
+            let _ = ctx.renderer.with_editable_layout(|layout| {
                 if (layout.radius_m - radius_m).abs() > f32::EPSILON {
                     layout.radius_m = radius_m;
                     true
@@ -1502,13 +1504,20 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
             });
         }
 
+        // The user's own edit of the speakers in use (another layout put in
+        // their place, one added, removed, moved, changed): where that
+        // layout stood in for a configured one that did not load, it is
+        // theirs from here on, and saved like any layout.
+        if changed {
+            ctx.renderer.adopt_layout_in_use();
+        }
+
         // Stage-only: do NOT broadcast the full state bundle here. The change is
         // pending until /omniphony/control/config/layout/apply commits it; the
         // apply path is responsible for the broadcast. This avoids a 3x
         // amplification (stage → broadcast, apply → broadcast, recompute →
         // broadcast) for a single user edit, which previously fed back into the
         // studio's heatmap pull and saturated the renderer.
-        let _ = changed;
     }
     Some(effects)
 }
@@ -1616,6 +1625,9 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
         }
         if changed {
             effects.mark_dirty = true;
+            // A delay or a filter set on a speaker of a stand-in layout:
+            // the user's own from here on (see `config_layout`).
+            ctx.renderer.adopt_layout_in_use();
         }
     }
     Some(effects)

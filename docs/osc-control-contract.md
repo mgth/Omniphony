@@ -867,7 +867,9 @@ exhaustive machine-readable list.
   stays in the renderer log; it contains `no decoder bridge found`
   (`BRIDGE_ERROR_NONE_FOUND`) when none was asked for and auto-discovery found
   none, a normal state for a standby renderer, and anything else is a failed
-  load), `vbap/allow_negative_z` (the live value the gain models are built
+  load; while the layout shown stands in for a configured one that did not
+  load, a last line starting with `Stand-in speaker layout:` says which and
+  that it is not saved, see docs/config-profiles.md), `vbap/allow_negative_z` (the live value the gain models are built
   with, see the option),
   `render_evaluation/*` (mirrors of the control resolutions), `speakers`,
   `speakers/recomputing`, `speakers/recompute_error`, `layout`.
