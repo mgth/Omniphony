@@ -35,16 +35,13 @@ stand:
   once, as view state. They measure where the sensor sits on the listener's
   head, not a choice about the mix: a Save prompt after every recenter would be
   noise, and losing a calibration to a crash would be a chore. A capture the
-  file cannot take at once (it names another sensor for that source, or none;
-  the write fails) is render state again: unless it leaves nothing to save (a
-  neutral capture where a file that loads holds none), it marks the config dirty and
-  waits for the Save, which writes it with what names its sensor.
+  file cannot take at once is render state again: marked unsaved, written by
+  the Save (when, in "Which profile a write lands in").
 - **Monitoring cadences** (`metering/rate_hz`, `diag/rate_hz`) live in
   `config.yaml` because the CLI and the embedded engine both start from them,
-  but they only shape what clients display, so they are view state.
-  Where the file has no section for the running profile, neither a capture
-  nor a cadence is written: both wait for the Save, marked unsaved, a
-  neutral capture included (see "Which profile a write lands in").
+  but they only shape what clients display, so they are view state. When a
+  cadence write waits for the Save instead: "Which profile a write lands
+  in".
 - **The live-handoff sidecar** (`config.live.yaml`) carries the *unsaved*
   render state across an engine handoff (mpv track change, standby renderer
   resuming, a `/control/restart`) for up to ten minutes. It never touches
@@ -78,7 +75,8 @@ A control handler returns `ControlEffects`, and the class picks its shape:
   re-sending the current value (keepalives, echoes, slider settle) must cost
   nothing.
 - **View** — `ControlEffects::view(notify, PersistOp::…)`: publishes, writes
-  that one field at once, leaves the config clean. The targeted write amends a
+  that one field at once, leaves the config clean (or, where the file cannot
+  take it, leaves it unsaved: "Which profile a write lands in"). The targeted write amends a
   pending handoff sidecar instead of discarding it, so the user's *other*
   unsaved edits are neither committed nor lost.
 - **Transient** — `ControlEffects::transient(notify)` when the state must reach
@@ -117,25 +115,50 @@ that is the profile it runs.
   active and holds the live state over that profile's section, with the
   file's own active profile kept as a `profiles` entry, so the next instance
   runs, and saves, the same profile.
-- **A targeted view write** (recenter, calibration, the cadences) goes to the
-  running profile's section. What it does depends only on whether the file
-  has the running profile, not on whether that profile has a `render` yet:
+- **A targeted view write** (the cadences; a recenter or a calibration
+  step, "a capture") goes to the running profile's section at once, or
+  waits for the Save, marked unsaved. Which one depends on the file, as the
+  two tables below say. This is the one statement of that rule; the rest of
+  the documentation points here. A pending sidecar is amended only when it
+  is the running profile's.
 
-  | The file | A cadence change | `/state/config/saved` |
+  "Has the running profile" means the file names it active (with or without
+  a `render`: `active_profile: a` alone, or `{}` for the implicit default)
+  or holds it in `profiles`. A `render` the write needs is made.
+
+  **A cadence change** (`metering/rate_hz`, `diag/rate_hz`), checked by
+  `a_cadence_write_follows_whether_the_file_has_the_running_profile`
+  (`runtime_control::persist`):
+
+  | The file | The file afterwards | `/state/config/saved` |
   |---|---|---|
-  | does not exist (any more) | makes it, the running profile active, holding that value alone (and what a new file starts from) | `0`: the rest of the running state is not in it, and the Save writes it |
-  | has the running profile active, with or without a `render` (`active_profile: a` alone; `{}` for the implicit default) | writes it, making `render` when there is none | unchanged (`1` when nothing else is unsaved) |
-  | has the running profile in `profiles`, another one active | writes it into that entry | unchanged |
-  | does not have the running profile (only others) | leaves the file as it is; the value stays in the live state | `0`: the Save, which makes the profile, writes it |
+  | does not exist (any more) | made: the running profile active, holding that value alone (and what a new file starts from) | `0`: the rest of the running state is not in it; the Save writes it |
+  | has the running profile | the value written | unchanged |
+  | does not have the running profile (only others) | untouched | `0`: the Save, which makes the profile, writes it |
+  | does not load (fails to parse, a newer build wrote it), or cannot be written | untouched | unchanged: a failed cadence write is only logged |
 
-  (`runtime_control::persist` test
-  `a_cadence_write_follows_whether_the_file_has_the_running_profile`.) A
-  capture (recenter, calibration) follows the same table, except that over a
-  missing file it makes the file only for a sensor a new file names (the
-  default Sony port, Nx), never for an OSC address, which a new file does not
-  name: the capture is then unsaved like any other without a place in the
-  file. A neutral capture leaves nothing to save. A pending sidecar is amended
-  only when it is that profile's.
+  **A capture**, checked by
+  `a_capture_write_follows_the_running_profile_and_its_sensor`. "Stores the
+  sensor" means the file names, for the captured source, the sensor that
+  supplied the capture: its OSC address (`osc_address`), its Sony port, or
+  Nx, which has one sensor. A file with the running profile and no
+  `head_tracking` names the default Sony port and Nx, never an OSC address.
+
+  | The file | Turned capture | Neutral capture (identity) |
+  |---|---|---|
+  | does not exist (any more), the sensor one a new file names (the default Sony port, Nx) | made, the capture in it; `saved 0`, as for a cadence | nothing to write; unchanged |
+  | does not exist (any more), an OSC address | untouched; `saved 0` | untouched; unchanged |
+  | has the running profile and stores the sensor | written; unchanged | the frame cleared if it held one; unchanged |
+  | has the running profile, another sensor or none for that source | untouched; `saved 0` | untouched; unchanged |
+  | does not have the running profile (only others) | untouched; `saved 0` | untouched; `saved 0`: the Save makes the profile, and writes the frame with it |
+  | does not load, or cannot be written | untouched; `saved 0` | untouched; `saved 0` |
+
+  A rotation is the same in either quaternion sign (`[w,x,y,z]` and its
+  negation, identity's two signs included) and short of normalisation
+  rounding (under about 0.08°): a capture of the rotation the file holds
+  changes nothing there, not even another sensor's empty entry, and leaves
+  nothing unsaved. A capture that waits for the Save is written by it, with
+  what names its sensor.
 - **Profile operations** are about the running profile: switching to it is
   the no-op, the profile the file has active is a target like any other,
   create copies the live state over the running profile's section, a rename

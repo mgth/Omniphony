@@ -68,34 +68,16 @@ what it does to the Save button:
   gains) let it ride the OSC loop's poll, at most one snapshot per 200 ms tick.
   The value reaches `config.yaml` only through `/control/save_config`.
 - **View** — the monitoring cadences (`metering/rate_hz`, `diag/rate_hz`) and
-  the head-tracker recenter and calibration: written to `config.yaml` at once,
-  published, and the config stays clean. The mpv overlay's display switches
-  are written to `overlay-prefs.conf` the same way. A recenter or a
-  calibration step the file cannot take at once is the exception: when the
-  file names another sensor for that source or none (an OSC address or Sony
-  port not saved yet, one given on the command line), or the write fails (a
-  read-only file, one that fails to parse or that a newer build wrote), the
-  capture marks the config dirty like a render write (`/state/config/saved 0`
-  to every client) and reaches the file through `/control/save_config`,
-  unless it leaves nothing to save (a neutral capture where a file that
-  loads holds none). A rotation is the same in either quaternion sign
-  (`[w,x,y,z]` and its negation, identity's two signs included) and short
-  of normalisation rounding (under about 0.08°): a capture of the rotation
-  the file holds changes nothing there, not even another sensor's empty
-  entry, and leaves nothing unsaved. A failed write of a cadence is only logged. Any of
-  these writes, a cadence included, also marks the config dirty when the
-  file does not have the profile the engine runs (only other profiles): it
-  is not written, and the Save, which makes that profile, carries it. A file
-  that has the running profile active without a `render` (`active_profile: a`
-  alone, or `{}` for the implicit default) is written at once, `render` made,
-  and stays saved. When the file does not exist (any more), a cadence write
-  makes it, as the running profile's with that value alone, and marks the
-  config dirty all the same: the rest of the running state reaches the file
-  with the Save. A capture makes it only for a sensor a new file names (the
-  default Sony port, Nx; not an OSC address), marking the config dirty the
-  same way, and is otherwise unsaved like a capture the file has no place
-  for (nothing to save when it is neutral)
-  (`docs/persistence-policy.md`, "Which profile a write lands in").
+  the head-tracker recenter and calibration: published, and written to
+  `config.yaml` at once where the file can take them, the config staying
+  clean. Where it cannot, the write waits for `/control/save_config` and
+  marks the config dirty like a render write (`/state/config/saved 0` to
+  every client). Which case applies (a missing file, a file without the
+  running profile, a capture of a sensor the file does not store, a file
+  that does not load) is given by the two tables in
+  `docs/persistence-policy.md`, "Which profile a write lands in", and only
+  there. The mpv overlay's display switches are written to
+  `overlay-prefs.conf` at once.
 - **Transient** — mutes, a manual head pose, test signals, subscriptions,
   actions: published when they carry state, never written, never dirtying.
 

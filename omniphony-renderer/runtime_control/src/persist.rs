@@ -668,18 +668,13 @@ fn non_identity_quat(pose: renderer::binaural::HeadPose) -> Option<[f32; 4]> {
 }
 
 /// Perform targeted write-backs against the control's config file, if it has
-/// one. Best-effort: a failure is logged, never raised — the live change has
-/// already been applied, and the explicit Save still covers it. `false` when
-/// a capture did not reach the file: it has no place there yet (the file
-/// names another sensor, or none), or the write failed (a file that does not
-/// parse, one that cannot be written). `false` too for any write, a cadence
-/// included, when the file does not have the running profile (only other
-/// ones), or did not exist (the write makes it with these fields alone). A
-/// file that has the running profile active without a `render` gets one,
-/// and the write is placed (the table in docs/persistence-policy.md). The
-/// caller marks the change unsaved, so the Save that covers it is offered. A
-/// view value (a cadence) that fails to reach the file is only logged. A
-/// destination nothing changes is not rewritten.
+/// one. Best-effort: a failure is logged, never raised; the live change has
+/// already been applied. Returns whether the change is saved: `false` when it
+/// waits for the Save, which the caller then marks unsaved. Which writes
+/// those are is the two tables of docs/persistence-policy.md, "Which profile
+/// a write lands in" (tested by `a_cadence_write_follows_whether_the_file_
+/// has_the_running_profile` and `a_capture_write_follows_the_running_profile_
+/// and_its_sensor`). A destination nothing changes is not rewritten.
 #[must_use]
 pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
     if ops.is_empty() {
@@ -724,10 +719,9 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
 /// `running` is the profile the writing engine runs
 /// ([`RendererControl::running_profile`]; `None` follows the file's active
 /// one): the fields go into that profile's section, `render` or its
-/// `profiles` entry. A file that has no such profile is left as it is — the
-/// value stays in the live state, unsaved, and the Save, which makes the
-/// profile, writes it — while a file that does not exist is made, as that profile's
-/// ([`running_profile_for_write`]). A pending overlay is amended only when
+/// `profiles` entry. When the file is left as it is, and when it is made
+/// ([`running_profile_for_write`]): the tables of docs/persistence-policy.md,
+/// "Which profile a write lands in". A pending overlay is amended only when
 /// it is that profile's.
 ///
 /// The same fields are written into a pending live-handoff overlay, if there
@@ -785,8 +779,10 @@ struct Written {
 /// the values unplaced: the rest of the running profile is not in it. A file that cannot be loaded
 /// (it fails to parse, a newer build wrote it) is a failure whatever
 /// `store` would have done: what it holds, and so whether the value is
-/// already there, is unknown. A file that has no section for the running
-/// profile is left as it is, the value unplaced.
+/// already there, is unknown. A file that does not have the running
+/// profile (named active, with or without a `render`, or in `profiles`) is
+/// left as it is, the value unplaced. (The tables of
+/// docs/persistence-policy.md, "Which profile a write lands in".)
 fn write_render_fields(
     path: &Path,
     running: Option<&str>,
@@ -3257,20 +3253,18 @@ mod tests {
             }
         }
 
-        /// A cadence change goes into the file at once when the file has
-        /// the running profile, as its active one (with or without a
-        /// `render`, which it then gets) or in `profiles`, and is saved; it
-        /// makes a missing file, the running profile's with that value
-        /// alone, and leaves the rest unsaved; a file without the running
-        /// profile is left as it is, the value unsaved. (docs/persistence-
-        /// policy.md, "View state", writes this table out.)
+        /// Every row of the cadence table in docs/persistence-policy.md,
+        /// "Which profile a write lands in": whether the change is saved,
+        /// and whether the value is in the file.
         #[test]
         fn a_cadence_write_follows_whether_the_file_has_the_running_profile() {
             let path = temp_config_path("cadence-table");
             let default = renderer::config::DEFAULT_PROFILE;
             // (file, running, saved, the value in the file afterwards)
-            let rows: [(Option<&str>, &str, bool, bool); 6] = [
+            let rows: [(Option<&str>, &str, bool, bool); 7] = [
                 (None, "a", false, true),
+                // A file that does not load: only logged.
+                (Some("render: [\n"), "a", true, false),
                 (Some("active_profile: a\n"), "a", true, true),
                 (Some("{}\n"), default, true, true),
                 (
@@ -3325,6 +3319,133 @@ mod tests {
                 if file.is_none() {
                     assert_eq!(after.unwrap().active_profile_name(), running, "{what}");
                 }
+            }
+            // A file that cannot be written: only logged, the file as it
+            // was. (Not enforced for every user, root: nothing to observe.)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(&path, "active_profile: a\n").unwrap();
+                let dir = path.parent().unwrap();
+                let mode = |p: &Path, m: u32| {
+                    std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+                };
+                mode(&path, 0o444);
+                mode(dir, 0o555);
+                let enforced = std::fs::File::create(dir.join("probe")).is_err();
+                let control = crate::test_support::fixture_control();
+                control.set_config_path(path.clone());
+                control.set_profiles_info(Config::default().profiles_info_running("a"));
+                control.set_meter_rate_hz(7.0);
+                let saved = persist_ops(&control, &[PersistOp::METER_RATE]);
+                mode(dir, 0o755);
+                mode(&path, 0o644);
+                if enforced {
+                    assert!(saved, "a read-only file");
+                    assert_eq!(
+                        std::fs::read_to_string(&path).unwrap(),
+                        "active_profile: a\n"
+                    );
+                }
+            }
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+
+        /// Every row of the capture table in docs/persistence-policy.md,
+        /// "Which profile a write lands in" (a recenter, turned or neutral):
+        /// whether it is saved, and whether the file changed.
+        #[test]
+        fn a_capture_write_follows_the_running_profile_and_its_sensor() {
+            use renderer::binaural::{HeadPose, HeadTrackingSource};
+            let path = temp_config_path("capture-table");
+            let stores_rot = "active_profile: a\nrender:\n  binaural:\n    head_tracking:\n      osc_address: /rot\n";
+            let only_b = "active_profile: b\nrender:\n  osc: true\n";
+            // (file, source, turned, saved, the file written)
+            let rows: [(Option<&str>, HeadTrackingSource, bool, bool, bool); 14] = [
+                (None, HeadTrackingSource::Osc, true, false, false),
+                // A file that does not load: unsaved, the file untouched.
+                (
+                    Some("render: [\n"),
+                    HeadTrackingSource::Osc,
+                    true,
+                    false,
+                    false,
+                ),
+                (None, HeadTrackingSource::Osc, false, true, false),
+                (None, HeadTrackingSource::Sony, true, false, true),
+                (None, HeadTrackingSource::Sony, false, true, false),
+                (
+                    Some("render: [\n"),
+                    HeadTrackingSource::Osc,
+                    false,
+                    false,
+                    false,
+                ),
+                (Some(stores_rot), HeadTrackingSource::Osc, true, true, true),
+                // Neutral over a stored sensor that holds no frame.
+                (
+                    Some(stores_rot),
+                    HeadTrackingSource::Osc,
+                    false,
+                    true,
+                    false,
+                ),
+                (
+                    Some("active_profile: a\n"),
+                    HeadTrackingSource::Osc,
+                    true,
+                    false,
+                    false,
+                ),
+                (
+                    Some("active_profile: a\n"),
+                    HeadTrackingSource::Osc,
+                    false,
+                    true,
+                    false,
+                ),
+                (
+                    Some("active_profile: a\n"),
+                    HeadTrackingSource::Sony,
+                    true,
+                    true,
+                    true,
+                ),
+                (Some(only_b), HeadTrackingSource::Osc, true, false, false),
+                (Some(only_b), HeadTrackingSource::Osc, false, false, false),
+                (Some(only_b), HeadTrackingSource::Sony, true, false, false),
+            ];
+            for (file, source, turned, saved, written) in rows {
+                let what = format!("{file:?} {source:?} turned {turned}");
+                let _ = std::fs::remove_file(&path);
+                renderer::config::discard_live_sidecar(&path);
+                if let Some(text) = file {
+                    std::fs::write(&path, text).unwrap();
+                }
+                let before = std::fs::read_to_string(&path).ok();
+                let control = crate::test_support::fixture_control();
+                control.set_config_path(path.clone());
+                control.set_profiles_info(Config::default().profiles_info_running("a"));
+                {
+                    let mut live = control.live.write();
+                    let tracking = &mut live.binaural.tracking;
+                    tracking.address = Some("/rot".into());
+                    tracking.source = source;
+                    let pose = if turned {
+                        HeadPose::from_euler_deg(36.0, 0.0, 0.0)
+                    } else {
+                        HeadPose::identity()
+                    };
+                    tracking.ingest(pose, HeadPose::identity(), std::time::Instant::now());
+                    tracking.recenter().unwrap();
+                }
+                assert_eq!(
+                    persist_ops(&control, &[PersistOp::HEAD_CENTER]),
+                    saved,
+                    "{what}"
+                );
+                let after = std::fs::read_to_string(&path).ok();
+                assert_eq!(after != before, written, "{what}: {after:?}");
             }
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
