@@ -24,6 +24,9 @@ struct ResolvedRun {
     live_restored: bool,
     /// The render section this run uses: the file with the CLI flags applied.
     render_cfg: renderer::config::RenderConfig,
+    /// `--speaker-layout` was given: the layout is the command line's, not
+    /// a link of the profile the config runs.
+    speaker_layout_from_host: bool,
 }
 
 fn resolve_effective_decode_args(
@@ -73,6 +76,7 @@ fn resolve_effective_decode_args(
         config,
         live_restored,
         render_cfg,
+        speaker_layout_from_host: arg_sources.is_explicit("speaker_layout"),
     })
 }
 
@@ -110,7 +114,11 @@ fn maybe_save_effective_config(
         );
     }
     config.keep_unchosen_source(&permanent);
-    config.keep_inactive_profiles(&permanent);
+    // No file: no profile to keep (an empty file has the implicit
+    // `default` one).
+    if path.exists() {
+        config.keep_inactive_profiles(&permanent);
+    }
     config.save(&path)?;
     log::info!("Config written to: {}", path.display());
     Ok(true)
@@ -204,6 +212,7 @@ fn host_config_from(
         config_path: config_path.map(std::path::Path::to_path_buf),
         resolved_config: Some((resolved, live_restored)),
         speaker_layout: args.speaker_layout.clone(),
+        speaker_layout_from_host: false,
         channel_render_mode: Some(args.channel_render_mode.into()),
         bridge_paths: args.bridge_paths.clone(),
         source,
@@ -254,13 +263,15 @@ fn device_quantum(args: &RenderArgs) -> u32 {
 
 /// [`host_config_from`] for a resolved run.
 fn host_config(run: &ResolvedRun) -> Result<crate::cli::sync_host::HostConfig> {
-    host_config_from(
+    let mut host = host_config_from(
         &run.args,
         &run.config,
         run.live_restored,
         &run.render_cfg,
         run.config_path.as_deref(),
-    )
+    )?;
+    host.speaker_layout_from_host = run.speaker_layout_from_host;
+    Ok(host)
 }
 
 /// Say once, for the life of the process, which keys of the config are no
@@ -428,6 +439,53 @@ mod tests {
             frames(saved.render.as_ref().unwrap()),
             Some((Some([0.5; 4]), None))
         );
+        renderer::config::discard_live_sidecar(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With only a handoff for A and no file, `--save-config` makes the
+    /// file as A's, with no `default` profile beside it. And the layout a
+    /// profile links is not the host's: only `--speaker-layout` is.
+    #[test]
+    fn a_save_over_no_file_and_the_layout_flags_source() {
+        let dir = std::env::temp_dir().join(format!("orender-cli-no-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("config.yaml");
+        let layout = dir.join("five-one.yaml");
+        let five_one = renderer::speaker_layout::SpeakerLayout::preset("5.1").unwrap();
+        std::fs::write(&layout, serde_yaml_ng::to_string(&five_one).unwrap()).unwrap();
+        std::fs::write(
+            renderer::config::live_sidecar_path(&path),
+            format!(
+                "active_profile: a\nrender:\n  speaker_layout: {}\n",
+                layout.display()
+            ),
+        )
+        .unwrap();
+        let path_arg = path.display().to_string();
+        let layout_arg = layout.display().to_string();
+        for flag in [false, true] {
+            let mut argv = vec!["orender", "--config", &path_arg, "--save-config", "render"];
+            if flag {
+                argv.extend(["--speaker-layout", &layout_arg]);
+            }
+            argv.push("in.thd");
+            let parsed = ParsedCli::parse_from(argv).expect("parse render args");
+            let Commands::Render(args) = &parsed.cli.command else {
+                unreachable!("render subcommand")
+            };
+            let sources = parsed.render_sources();
+            let run = resolve_effective_decode_args(args, &parsed.cli, &sources).expect("resolved");
+            assert_eq!(run.args.speaker_layout.as_deref(), Some(layout.as_path()));
+            assert_eq!(host_config(&run).unwrap().speaker_layout_from_host, flag);
+            if !flag {
+                assert!(maybe_save_effective_config(&parsed.cli, &run, &sources).expect("saved"));
+                let saved = renderer::config::Config::load(&path).unwrap();
+                assert_eq!(saved.profile_names(), ["a"]);
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
         renderer::config::discard_live_sidecar(&path);
         let _ = std::fs::remove_dir_all(&dir);
     }
