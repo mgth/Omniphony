@@ -114,6 +114,8 @@ smaller.
 | `brir_tail_floor_db` | `60` | decibels below a response's total energy at which its tail is cut |
 | `head_tracking.osc_address` | — | OSC address carrying the orientation (empty disables tracking) |
 | `head_tracking.format` | `auto` | `auto` / `quat` / `rotvec` / `euler` |
+| `head_tracking.source` | `osc` | `osc` (the address above), `nx` or `sony` (tracker hardware through the `omniphony-tracker` helper, which this version does not start yet: OSC poses are then ignored and nothing feeds the head). A value this build does not know is kept in the file until a source is chosen. Saved with the Save button, like every render setting |
+| `head_tracking.sony_port` | `4243` | UDP port of the Sony Head Tracker app (`sony` source); a stored value out of [1, 65535] is brought into it |
 | `reflections.enabled` | `false` | shoebox early reflections (externalization) |
 | `reflections.room_width_m` | `4.0` | room extent, x (clamped 1–20 m). The three extents are minimums: the room grows to contain the scene (see *Scale* below) |
 | `reflections.room_depth_m` | `5.0` | room extent, y |
@@ -200,6 +202,15 @@ and the object list's polar readout, the channel editor's and its gizmo
 follow the same reading (the cartesian columns stay the room position).
 
 ## Head tracking
+
+`head_tracking.source` says where poses come from. `osc` (the default) is
+described below. `nx` (Waves Nx Head Tracker) and `sony` (Sony's Head Tracker
+app) are read by the `omniphony-tracker` helper, which this version stores and
+publishes as a choice but does not start yet: under them OSC poses are
+ignored, a recenter or calibration step is refused for want of a pose, and
+`binaural.tracking.helper.state` stays `off`. Changing the source, the OSC
+address under `osc` or the Sony port under `sony` returns the head to the
+front unless the pose was set by hand.
 
 Any app or device that sends an orientation over OSC works; the address and
 format are free. The reference setup is the Android app **Sensors2OSC** with
@@ -484,6 +495,8 @@ carry no license at all). Accordingly:
 | `/omniphony/control/head/tracking/format` | `s` | `auto\|quat\|rotvec\|euler` |
 | `/omniphony/control/head/tracking/smoothing` | `f` (0–0.99) | pose smoothing |
 | `/omniphony/control/head/tracking/invert` | `i` (bool) | mirror the rotation |
+| `/omniphony/control/head/tracking/source` | `s` | `osc\|nx\|sony` |
+| `/omniphony/control/head/tracking/sony_port` | `i` (1–65535) | Sony Head Tracker app port |
 
 State broadcast: the `binaural` object inside `/omniphony/state/renderer`
 (10 Hz when the pose moves) — including `reflections.roomEffectiveM`, the

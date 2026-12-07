@@ -230,7 +230,6 @@ fn snapshot_json(control: &Arc<RendererControl>) -> serde_json::Value {
         &control.binaural_hrir_status(),
         &control.binaural_brir_status(),
         brir_layout_error,
-        &control.head_tracker_status(),
     );
     serde_json::from_str(&json).expect("snapshot is valid JSON")
 }

@@ -37,8 +37,8 @@ pub struct LiveCell<T> {
     writer: Mutex<Vec<Arc<T>>>,
     /// Run on the writer's thread before a write is published, with the
     /// value the write started from and the one about to be published: how
-    /// a value keeps a revision of some of its fields that no writer has to
-    /// remember to bump ([`with_publish_hook`](Self::with_publish_hook)).
+    /// a value derives some of its fields from a change no writer has to
+    /// remember to report ([`with_publish_hook`](Self::with_publish_hook)).
     on_publish: Option<fn(&T, &mut T)>,
 }
 

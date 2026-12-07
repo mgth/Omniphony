@@ -442,9 +442,8 @@ pub struct BinauralConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brir_sofa_path: Option<PathBuf>,
     /// Keep every measured head orientation of the BRIR resident (head
-    /// tracking). Default: only when head tracking is in use
-    /// (`head_tracking.osc_address` set, or a helper `source`); otherwise
-    /// the single orientation nearest straight ahead is loaded.
+    /// tracking). Default: only when `head_tracking.osc_address` is set;
+    /// otherwise the single orientation nearest straight ahead is loaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brir_head_tracking: Option<bool>,
     /// Longest BRIR kept, in seconds (default 2.0; 0 = whole responses).
@@ -548,17 +547,17 @@ pub struct ReflectionsConfig {
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct HeadTrackingConfig {
     /// Where poses come from: `"osc"` (default: the OSC address below),
-    /// `"nx"` or `"sony"` (the `omniphony-tracker` helper the engine
-    /// launches). A value this build does not know is kept as written.
+    /// `"nx"` or `"sony"` (tracker hardware, read by the `omniphony-tracker`
+    /// helper; this version stores the choice but starts no helper, so those
+    /// two feed no pose yet). A value this build does not know is kept as
+    /// written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    // There is no `helper_path`: the engine finds the `omniphony-tracker`
-    // helper only where it is installed (or `$ORENDER_TRACKER_HELPER`, a
-    // developer override), never from this machine-wide file. A file that
-    // still has the key keeps it in `extra`, unread.
     /// UDP port of the Sony Head Tracker app (`sony` source). Absent → 4243.
+    /// Read wider than a port, so a value out of range does not fail the
+    /// file: the option brings it into [1, 65535].
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sony_port: Option<u16>,
+    pub sony_port: Option<i64>,
     /// OSC address carrying the head orientation. Empty/None → tracking disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_address: Option<String>,
@@ -1840,17 +1839,15 @@ mod tests {
         );
     }
 
-    /// `helper_path` was removed (the helper is found where it is installed,
-    /// or from `$ORENDER_TRACKER_HELPER`): a file that still has it loads,
-    /// and keeps the key as an unknown one, unread.
+    /// A port out of a port's range still loads the file (the option brings
+    /// it into range).
     #[test]
-    fn head_tracking_removed_helper_path_is_kept_as_unknown() {
-        let yaml = "source: sony\nhelper_path: /opt/omniphony-tracker\n";
-        let ht: HeadTrackingConfig = serde_yaml_ng::from_str(yaml).unwrap();
-        assert_eq!(ht.source.as_deref(), Some("sony"));
-        assert_eq!(ht.extra.len(), 1);
-        let back = serde_yaml_ng::to_string(&ht).unwrap();
-        assert!(back.contains("helper_path"), "old key dropped: {back}");
+    fn head_tracking_port_out_of_range_still_loads_the_file() {
+        for port in ["0", "65536", "-5", "9999999999"] {
+            let yaml = format!("source: sony\nsony_port: {port}\n");
+            let ht: HeadTrackingConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+            assert_eq!(ht.sony_port, Some(port.parse().unwrap()));
+        }
     }
 
     #[test]

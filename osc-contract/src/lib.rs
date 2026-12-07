@@ -61,7 +61,7 @@ pub mod stream;
 /// a change to arguments only is for the author to remember.
 ///
 /// An engine that predates this advertises none, which a client reads as 0.
-pub const CONTRACT_REVISION: u32 = 13;
+pub const CONTRACT_REVISION: u32 = 12;
 
 /// Versioned local TCP measurement requests; one JSON string. See docs/measurement-protocol.md.
 pub const CONTROL_MEASUREMENT: &str = "/omniphony/control/measurement";
@@ -177,8 +177,10 @@ pub const CONTROL_HEAD_TRACKING_ADDRESS: &str = "/omniphony/control/head/trackin
 pub const CONTROL_HEAD_TRACKING_FORMAT: &str = "/omniphony/control/head/tracking/format";
 pub const CONTROL_HEAD_TRACKING_INVERT: &str = "/omniphony/control/head/tracking/invert";
 pub const CONTROL_HEAD_TRACKING_SMOOTHING: &str = "/omniphony/control/head/tracking/smoothing";
-/// `s`: `osc` | `nx` | `sony` — where poses come from; the two hardware
-/// sources run the `omniphony-tracker` helper, which the engine launches.
+/// `s`: `osc` | `nx` | `sony` — where poses come from. The two hardware
+/// sources are read by the `omniphony-tracker` helper, which this version
+/// does not start yet: the choice is stored and published, OSC poses are
+/// ignored under it, and the helper status stays `off`.
 pub const CONTROL_HEAD_TRACKING_SOURCE: &str = "/omniphony/control/head/tracking/source";
 /// `i`: UDP port of the Sony Head Tracker app (`sony` source).
 pub const CONTROL_HEAD_TRACKING_SONY_PORT: &str = "/omniphony/control/head/tracking/sony_port";
@@ -1223,7 +1225,7 @@ mod tests {
     /// `(revision, fingerprint)`. Change both together, and only together with
     /// a bump: a new fingerprint under the old revision tells clients nothing
     /// changed when it did.
-    const PINNED_ADDRESS_SET: (u32, u64) = (13, 0x74d8cb323f62e07c);
+    const PINNED_ADDRESS_SET: (u32, u64) = (12, 0x74d8cb323f62e07c);
 
     /// FNV-1a over the sorted catalogue, so the fingerprint follows the set
     /// and not the order the lists happen to be written in.

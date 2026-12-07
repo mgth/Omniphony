@@ -288,10 +288,8 @@ The binaural groups' effect is `Reload`: the HRIR grid, the BRIR set and
 the crossover bank are rebuilt by the stage that uses them when it sees the
 value change, so the engine has nothing to trigger — the effect is declared
 so a client knows the change is not instant. `head_tracking` has none: each
-incoming packet is matched against the address as it arrives, and a change of
-the tracker-helper source or port is followed by the engine's helper
-supervisor at the next rendered frame (the helper restarts; its progress is
-published as `binaural.tracking.helper`). Rows whose
+incoming packet is matched against the address and source as it arrives.
+Rows whose
 pre-registry address takes another shape (one ear of the pair, by index)
 declare `LegacyAddr::None` and are reached through the generic setters only.
 

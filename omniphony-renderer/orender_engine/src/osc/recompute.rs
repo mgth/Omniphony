@@ -241,7 +241,6 @@ fn start_recompute(
                                 &control_clone.binaural_hrir_status(),
                                 &control_clone.binaural_brir_status(),
                                 brir_layout_error,
-                                &control_clone.head_tracker_status(),
                             )
                         };
                         let layout_json = {

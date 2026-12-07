@@ -44,35 +44,59 @@ impl HeadTrackingFormat {
         }
     }
 
-    /// Decode a raw orientation from the message's float arguments.
+    /// Decode a raw orientation from the message's float arguments. `None`
+    /// for a payload that is no orientation: too few values, one that is not
+    /// finite, a quaternion with no direction (zero, or too large to
+    /// measure), or a rotation vector longer than one. Such a payload is not
+    /// a sample of the sensor: it must not be taken for the identity, which
+    /// is one.
     pub fn parse(self, args: &[f32]) -> Option<HeadPose> {
         match self {
-            Self::Quat => {
-                let [x, y, z, w] = first4(args)?;
-                Some(HeadPose::from_quat(w, x, y, z))
-            }
-            Self::RotVec => {
-                let [x, y, z] = first3(args)?;
-                Some(rotvec_to_pose(x, y, z))
-            }
+            Self::Quat => quat_pose(first4(args)?),
+            Self::RotVec => rotvec_pose(first3(args)?),
             Self::Euler => {
-                let [yaw, pitch, roll] = first3(args)?;
+                let [yaw, pitch, roll] = finite(first3(args)?)?;
                 Some(HeadPose::from_euler_deg(yaw, pitch, roll))
             }
             Self::Auto => {
                 if args.len() >= 4 {
-                    let [x, y, z, w] = first4(args)?;
-                    Some(HeadPose::from_quat(w, x, y, z))
-                } else if args.len() >= 3 {
-                    let [x, y, z] = first3(args)?;
-                    Some(rotvec_to_pose(x, y, z))
+                    quat_pose(first4(args)?)
                 } else {
-                    None
+                    rotvec_pose(first3(args)?)
                 }
             }
         }
     }
 }
+
+/// The values, if every one is a finite number.
+fn finite<const N: usize>(values: [f32; N]) -> Option<[f32; N]> {
+    values.iter().all(|v| v.is_finite()).then_some(values)
+}
+
+/// An `[x, y, z, w]` quaternion as a pose, if it has a direction.
+fn quat_pose(values: [f32; 4]) -> Option<HeadPose> {
+    let [x, y, z, w] = finite(values)?;
+    let norm = (w * w + x * x + y * y + z * z).sqrt();
+    (norm.is_finite() && norm >= MIN_QUAT_NORM).then(|| HeadPose::from_quat(w, x, y, z))
+}
+
+/// A rotation vector as a pose. All zeros is a genuine one: no rotation.
+fn rotvec_pose(values: [f32; 3]) -> Option<HeadPose> {
+    let [x, y, z] = finite(values)?;
+    // The vector part of a unit quaternion is no longer than one: a longer
+    // one (rounding aside) is some other reading, not a rotation.
+    let length_sq = x * x + y * y + z * z;
+    (length_sq <= MAX_ROTVEC_LENGTH_SQ).then(|| rotvec_to_pose(x, y, z))
+}
+
+/// Longest rotation vector taken for one, squared: one, and the rounding of
+/// a sender that transmits a half turn in single precision.
+const MAX_ROTVEC_LENGTH_SQ: f32 = 1.0 + 1e-3;
+
+/// Shortest quaternion taken for an orientation. Senders give unit ones;
+/// this only tells a rounded one from an empty payload.
+const MIN_QUAT_NORM: f32 = 1e-3;
 
 fn first3(a: &[f32]) -> Option<[f32; 3]> {
     match a {
@@ -99,14 +123,15 @@ fn rotvec_to_pose(x: f32, y: f32, z: f32) -> HeadPose {
 ///
 /// `Osc` is the original input: any program sending OSC to the configured
 /// address. The other sources are tracker hardware read by the separate
-/// `omniphony-tracker` helper executable, which the engine launches and
-/// supervises itself (the Bluetooth / vendor plumbing stays out of the
-/// engine's address space). While a helper source is selected, OSC poses on
-/// the configured address are ignored, so two sources never fight; the
-/// address and format stay as the user set them for when `Osc` comes back.
+/// `omniphony-tracker` helper executable, kept out of the engine's address
+/// space. This version stores and publishes the choice but does not start
+/// the helper yet: a helper source feeds no pose. While one is selected, OSC
+/// poses on the configured address are ignored, so two sources never fight;
+/// the address and format stay as the user set them for when `Osc` comes
+/// back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HeadTrackingSource {
-    /// OSC on `address`, decoded per `format`. Nothing is spawned.
+    /// OSC on `address`, decoded per `format`.
     #[default]
     Osc,
     /// Waves Nx Head Tracker (Bluetooth LE), through the helper.
@@ -142,153 +167,6 @@ impl HeadTrackingSource {
     /// Whether this source is read by the helper executable.
     pub fn uses_helper(self) -> bool {
         self != Self::Osc
-    }
-}
-
-/// What the tracker helper is doing, as published to clients
-/// (`binaural.tracking.helper.state`). The helper reports the states from
-/// `Starting` to `Error` itself; `Off` and `Missing` are the engine's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HelperState {
-    /// No helper runs (OSC source, or tracking not in use).
-    #[default]
-    Off,
-    /// The helper executable was not found.
-    Missing,
-    Starting,
-    Scanning,
-    Connecting,
-    Waiting,
-    Receiving,
-    Stale,
-    Error,
-}
-
-impl HelperState {
-    pub fn parse(s: &str) -> Option<Self> {
-        Some(match s {
-            "off" => Self::Off,
-            "missing" => Self::Missing,
-            "starting" => Self::Starting,
-            "scanning" => Self::Scanning,
-            "connecting" => Self::Connecting,
-            "waiting" => Self::Waiting,
-            "receiving" => Self::Receiving,
-            "stale" => Self::Stale,
-            "error" => Self::Error,
-            _ => return None,
-        })
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Missing => "missing",
-            Self::Starting => "starting",
-            Self::Scanning => "scanning",
-            Self::Connecting => "connecting",
-            Self::Waiting => "waiting",
-            Self::Receiving => "receiving",
-            Self::Stale => "stale",
-            Self::Error => "error",
-        }
-    }
-}
-
-/// The tracker helper's last reported status (see [`HelperState`]), kept on
-/// `RendererControl` and published in the state snapshot.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct HeadTrackerStatus {
-    pub state: HelperState,
-    /// Device name, when the helper knows it.
-    pub device: Option<String>,
-    /// Battery level as the helper reports it (percent), when known.
-    pub battery: Option<f32>,
-    /// Human-readable detail: what failed, what is awaited.
-    pub message: Option<String>,
-}
-
-impl HeadTrackerStatus {
-    /// A status the engine sets itself, with an optional message.
-    pub fn engine(state: HelperState, message: Option<String>) -> Self {
-        Self {
-            state,
-            device: None,
-            battery: None,
-            message,
-        }
-    }
-}
-
-/// Which tracker helper to run: the head-tracking options it depends on.
-/// What the engine's supervisor starts, and what a published status is
-/// about ([`HeadTrackerReport`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HelperSpec {
-    /// A helper source (never [`HeadTrackingSource::Osc`]).
-    pub source: HeadTrackingSource,
-    /// The Sony app's port; 0 for the other sources, so changing it does
-    /// not restart a helper that does not use it.
-    pub sony_port: u16,
-}
-
-impl HelperSpec {
-    /// The spec the options call for, `None` for the OSC source.
-    pub fn from_tracking(tracking: &HeadTracking) -> Option<Self> {
-        tracking.source.uses_helper().then(|| Self {
-            source: tracking.source,
-            sony_port: Self::port_for(tracking),
-        })
-    }
-
-    /// Whether `tracking` calls for this very spec (no allocation).
-    pub fn matches(&self, tracking: &HeadTracking) -> bool {
-        self.source == tracking.source && self.sony_port == Self::port_for(tracking)
-    }
-
-    /// The port a helper for `tracking` is given: the Sony port for the
-    /// Sony source, 0 otherwise.
-    pub fn port_for(tracking: &HeadTracking) -> u16 {
-        if tracking.source == HeadTrackingSource::Sony {
-            tracking.sony_port
-        } else {
-            0
-        }
-    }
-}
-
-/// The helper's status as kept on `RendererControl`, with the helper it is
-/// about: a status outlives the options it was reported for (a paused player
-/// renders no frame, so the helper keeps running after an option change),
-/// and a client must not be shown one helper's status under another's
-/// options ([`shown_for`](Self::shown_for)).
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct HeadTrackerReport {
-    pub status: HeadTrackerStatus,
-    /// The helper `status` is about; `None` for one about no helper in
-    /// particular (`off`, the engine failing to start its thread).
-    pub about: Option<HelperSpec>,
-}
-
-impl HeadTrackerReport {
-    /// The status to show while the options are `tracking` with the binaural
-    /// output on (`binaural`): `off` unless they call for a helper and the
-    /// status is about that very helper (or about none in particular).
-    pub fn shown_for(&self, tracking: &HeadTracking, binaural: bool) -> Option<&HeadTrackerStatus> {
-        let wanted = binaural
-            && tracking.source.uses_helper()
-            && self
-                .about
-                .as_ref()
-                .is_none_or(|spec| spec.matches(tracking));
-        wanted.then_some(&self.status)
-    }
-}
-
-impl std::ops::Deref for HeadTrackerReport {
-    type Target = HeadTrackerStatus;
-    fn deref(&self) -> &HeadTrackerStatus {
-        &self.status
     }
 }
 
@@ -331,19 +209,12 @@ pub struct HeadTracking {
     pub axes: HeadPose,
     /// Poses captured so far by an in-progress calibration.
     pub calibration: Calibration,
-    /// Bumped by every published write of the live params that changes an
-    /// option the tracker helper depends on (the source, the Sony port, the
-    /// output mode): see
-    /// `live_params::note_tracking_writes`. Writers never set it; the
-    /// live cell does, from the value the write started from, so it only
-    /// ever grows. The render thread compares this one integer per frame
-    /// instead of the options themselves, and the
-    /// engine's supervisor records the revision it applied, so a later edit
-    /// that returns to an earlier value is still a change.
-    pub helper_revision: u64,
-    /// The oldest tracker-helper session whose poses are still taken
-    /// ([`end_helper_sessions`](Self::end_helper_sessions)).
-    pub helper_session: u64,
+    /// The head pose in use is the stream's: [`ingest`](Self::ingest) sets
+    /// it, a pose set by hand clears it
+    /// (`BinauralLiveParams::set_manual_pose`), whatever its value, and so
+    /// does a change of stream, which retires the pose
+    /// (`live_params::note_tracking_writes`).
+    pub pose_from_stream: bool,
 }
 
 /// The three poses of an axis calibration, captured in order: looking
@@ -409,8 +280,7 @@ impl Default for HeadTracking {
             last_packet: None,
             axes: HeadPose::identity(),
             calibration: Calibration::default(),
-            helper_revision: 0,
-            helper_session: 0,
+            pose_from_stream: false,
         }
     }
 }
@@ -465,17 +335,22 @@ impl HeadTracking {
         }
     }
 
-    /// Whether the poses `other` calls for come from the same stream, read
-    /// the same way: the source, and the options it reads its poses by.
-    pub fn same_stream(&self, other: &Self) -> bool {
+    /// Whether `other` reads the same sensor: the source, and for the OSC
+    /// source the address, for the Sony one the port.
+    pub fn same_sensor(&self, other: &Self) -> bool {
         self.source == other.source
             && match self.source {
-                HeadTrackingSource::Osc => {
-                    same_address(&self.address, &other.address) && self.format == other.format
-                }
+                HeadTrackingSource::Osc => same_address(&self.address, &other.address),
                 HeadTrackingSource::Sony => self.sony_port == other.sony_port,
                 HeadTrackingSource::Nx => true,
             }
+    }
+
+    /// Whether the poses `other` calls for come from the same stream, read
+    /// the same way: the same sensor, and for the OSC source the format.
+    pub fn same_stream(&self, other: &Self) -> bool {
+        self.same_sensor(other)
+            && (self.source != HeadTrackingSource::Osc || self.format == other.format)
     }
 
     /// Forget what the stream in use sent: the last sample and the
@@ -486,20 +361,6 @@ impl HeadTracking {
         self.last_raw = None;
         self.last_packet = None;
         self.calibration = Calibration::default();
-    }
-
-    /// The helper sessions before `session` are over: their poses are refused
-    /// from now on, and what a helper source left here is forgotten. Sessions
-    /// are numbered in the order they start (one helper process following
-    /// one device), so a late call for an older one does nothing.
-    pub fn end_helper_sessions(&mut self, session: u64) {
-        if session <= self.helper_session {
-            return;
-        }
-        self.helper_session = session;
-        if self.source.uses_helper() {
-            self.forget_samples();
-        }
     }
 
     /// Convert a raw device orientation, relative to the recenter reference, into
@@ -607,6 +468,7 @@ impl HeadTracking {
         now: std::time::Instant,
     ) -> HeadPose {
         self.last_raw = Some(raw);
+        self.pose_from_stream = true;
         let target = self.world_to_head(raw);
         let dt = match self.last_packet.replace(now) {
             Some(prev) => now
@@ -659,6 +521,73 @@ mod tests {
         let h = std::f32::consts::FRAC_1_SQRT_2;
         let q = HeadTrackingFormat::Quat.parse(&[0.0, 0.0, h, h]).unwrap();
         approx(q, HeadPose::from_quat(h, 0.0, 0.0, h));
+    }
+
+    /// A payload that is no orientation is not a sample, in any format: it
+    /// must not arm a recenter or a calibration step as the identity would.
+    #[test]
+    fn a_payload_that_is_no_orientation_is_not_a_sample() {
+        use HeadTrackingFormat::{Auto, Euler, Quat, RotVec};
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        let refused: [(HeadTrackingFormat, &[f32]); 20] = [
+            (Quat, &[0.0, 0.0, 0.0, 0.0]),
+            (Auto, &[0.0, 0.0, 0.0, 0.0]),
+            (Quat, &[1e-6, 0.0, 0.0, 1e-6]),
+            (Quat, &[0.0, nan, 0.0, 1.0]),
+            (Quat, &[0.0, 0.0, 0.0, inf]),
+            (Quat, &[f32::MAX, f32::MAX, 0.0, 0.0]),
+            (Auto, &[0.0, 0.0, nan, 1.0]),
+            (Auto, &[nan, 0.0, 0.0]),
+            (RotVec, &[0.0, inf, 0.0]),
+            (RotVec, &[0.0, 0.0]),
+            (Euler, &[nan, 0.0, 0.0]),
+            (Euler, &[0.0, 0.0, -inf]),
+            (Euler, &[10.0, 0.0]),
+            (Quat, &[0.0, 0.0, 1.0]),
+            (RotVec, &[3e19, 3e19, 3e19]),
+            (Auto, &[f32::MAX, 0.0, 0.0]),
+            (RotVec, &[2.0, 0.0, 0.0]),
+            (Auto, &[2.0, 0.0, 0.0]),
+            (RotVec, &[0.6, 0.6, 0.6]),
+            (Auto, &[0.0, 1.01, 0.0]),
+        ];
+        for (format, args) in refused {
+            assert!(format.parse(args).is_none(), "{format:?} {args:?}");
+        }
+        // The genuine identity is an orientation, in every format, and so is
+        // a quaternion that is not quite a unit one.
+        let identity: [(HeadTrackingFormat, &[f32]); 5] = [
+            (Quat, &[0.0, 0.0, 0.0, 1.0]),
+            (Auto, &[0.0, 0.0, 0.0, 1.0]),
+            (Auto, &[0.0, 0.0, 0.0]),
+            (RotVec, &[0.0, 0.0, 0.0]),
+            (Euler, &[0.0, 0.0, 0.0]),
+        ];
+        for (format, args) in identity {
+            approx(format.parse(args).unwrap(), HeadPose::identity());
+        }
+        approx(
+            Quat.parse(&[0.0, 0.0, 0.0, 0.5]).unwrap(),
+            HeadPose::identity(),
+        );
+        // A half turn is the longest rotation vector, rounding included.
+        for half_turn in [[1.0, 0.0, 0.0], [0.0, 1.0002, 0.0], [0.6, 0.0, 0.8]] {
+            let [x, y, z] = half_turn;
+            for format in [RotVec, Auto] {
+                let pose = format.parse(&half_turn).unwrap();
+                assert!(pose.w.abs() < 0.02, "{half_turn:?}: {pose:?}");
+                let n = (x * x + y * y + z * z).sqrt();
+                approx(pose, HeadPose::from_quat(0.0, x / n, y / n, z / n));
+            }
+        }
+        // What was parsed is what a capture needs.
+        let mut ht = HeadTracking {
+            address: Some("/rot".into()),
+            ..Default::default()
+        };
+        let raw = Quat.parse(&[0.0, 0.0, 0.0, 1.0]).unwrap();
+        ht.ingest(raw, HeadPose::identity(), std::time::Instant::now());
+        assert!(ht.recenter().is_ok());
     }
 
     #[test]

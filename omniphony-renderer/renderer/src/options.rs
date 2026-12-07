@@ -293,8 +293,6 @@ pub static CROSSOVER: OptionGroup = OptionGroup {
 
 /// The head-tracking input. Every incoming packet is matched against the
 /// address and decoded with the format as it arrives: nothing to restart.
-/// A change of the helper source, port or path restarts the tracker helper,
-/// which the engine's supervisor does by itself when it sees it.
 pub static HEAD_TRACKING: OptionGroup = OptionGroup {
     key: "head_tracking",
     mode: GroupMode::Live,
@@ -899,8 +897,7 @@ fn hrir_selector(source: &crate::binaural::HrirSource) -> String {
     }
 }
 
-/// `auto` (follow whether head tracking is in use: a helper source, or the
-/// `osc` source with an address), `on` (every orientation) or
+/// `auto` (follow the head-tracking address), `on` (every orientation) or
 /// `off` (the front one only).
 fn brir_head_tracking_str(value: Option<bool>) -> &'static str {
     match value {
@@ -2195,7 +2192,7 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
         i18n_key: "binaural.brirHeadTracking",
         help_i18n_key: Some("help.binaural.brirHeadTracking"),
         legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_BRIR_HEAD_TRACKING),
-        // `auto` follows whether head tracking is in use; a bool (or on / off)
+        // `auto` follows the head-tracking address; a bool (or on / off)
         // forces every orientation resident, or only the front one.
         set: |live, raw, _env| {
             let value = match raw {
@@ -2971,13 +2968,12 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
         config_store: |render, live, _env| {
             let port = live.binaural.tracking.sony_port;
             head_tracking_cfg_mut(render).sony_port =
-                (port != crate::binaural::DEFAULT_SONY_PORT).then_some(port);
+                (port != crate::binaural::DEFAULT_SONY_PORT).then_some(i64::from(port));
         },
+        // Brought into the option's range like a client's value.
         config_seed: |live, render, _env| {
-            if let Some(port) = head_tracking_cfg(render).and_then(|h| h.sony_port)
-                && port != 0
-            {
-                live.binaural.tracking.sony_port = port;
+            if let Some(port) = head_tracking_cfg(render).and_then(|h| h.sony_port) {
+                live.binaural.tracking.sony_port = port.clamp(1, u16::MAX as i64) as u16;
             }
         },
     },
@@ -3997,6 +3993,27 @@ mod tests {
         let bin = render.binaural.as_ref().expect("binaural block");
         assert_eq!(bin.hrir_source.as_deref(), Some("brir"));
         assert!(bin.hrtf_sofa_path.is_none() && bin.brir_sofa_path.is_none());
+    }
+
+    /// A stored Sony port out of a port's range is brought into the option's
+    /// range, as a client's value is; the default is not stored.
+    #[test]
+    fn the_sony_port_from_the_config_is_brought_into_the_option_range() {
+        let env = OptionEnv::detached();
+        let spec = find("head_tracking_sony_port").expect("declared");
+        for (stored, live_port) in [(0, 1), (-5, 1), (65536, 65535), (5000, 5000)] {
+            let mut render = RenderConfig::default();
+            head_tracking_cfg_mut(&mut render).sony_port = Some(stored);
+            let mut live = LiveParams::default();
+            (spec.config_seed)(&mut live, &render, &env);
+            assert_eq!(live.binaural.tracking.sony_port, live_port, "{stored}");
+            let set = (spec.set)(&mut live, &RawOptionValue::Number(stored as f64), &env);
+            assert_eq!(set, Some(live_port.to_string()), "{stored}");
+        }
+        let mut render = RenderConfig::default();
+        let live = LiveParams::default();
+        (spec.config_store)(&mut render, &live, &env);
+        assert_eq!(head_tracking_cfg(&render).and_then(|h| h.sony_port), None);
     }
 
     /// A source this build does not know stays in the file through saves
