@@ -939,6 +939,132 @@ mod tests {
         assert!(failed.is_empty(), "\n{}", failed.join("\n"));
     }
 
+    /// A room the file already keeps in ratios, through a CLI save and a
+    /// restart, on every layout source and room flag. With its scale
+    /// stored (`room_scale_m`) it restarts at that scale: the scale stays
+    /// next to a width other than 1 and goes into the metres for a width
+    /// of 1. Without one (a file from before the key) nothing changes: no
+    /// scale is written, and the layout the start resolves plays at its
+    /// own radius.
+    #[test]
+    fn a_cli_save_keeps_a_room_stored_in_ratios() {
+        use orender_engine::layout_choice::{LayoutChoice, resolve_layout};
+        use renderer::config::RenderConfig;
+        use renderer::speaker_layout::SpeakerLayout;
+        let dir =
+            std::env::temp_dir().join(format!("orender-cli-room-ratios-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("config.yaml");
+        let link = dir.join("five-one.yaml");
+        let host = dir.join("seven-one.yaml");
+        let path_arg = path.display().to_string();
+        let host_arg = host.display().to_string();
+        let mut one_metre = SpeakerLayout::preset("5.1").unwrap();
+        one_metre.radius_m = 1.0;
+        let mut host_layout = SpeakerLayout::preset("7.1").unwrap();
+        host_layout.radius_m = 1.0;
+        host_layout.save_to_file(&host).unwrap();
+        let default_radius = SpeakerLayout::preset("7.1.4").unwrap().radius_m;
+        // (flags, the width the room has after them)
+        let flags: [(&[&str], f32); 4] = [
+            (&[], 2.0),
+            (&["--room-ratio-rear", "0.5"], 2.0),
+            (&["--room-ratio", "1.5,2,0.75"], 1.5),
+            (&["--room-ratio", "1,3,1"], 1.0),
+        ];
+        let mut cells = 0;
+        for scale in [Some(4.0f32), None] {
+            for (flag_args, width) in flags {
+                for source in ["embedded", "default", "link", "restored link", "host"] {
+                    cells += 1;
+                    let cell = format!("{scale:?} × {flag_args:?} × {source}");
+                    let _ = std::fs::remove_file(&link);
+                    if source == "link" {
+                        one_metre.save_to_file(&link).unwrap();
+                    }
+                    renderer::config::Config {
+                        render: Some(RenderConfig {
+                            room_ratio: Some("2,3,1".into()),
+                            room_scale_m: scale,
+                            current_layout: matches!(source, "embedded" | "restored link")
+                                .then(|| one_metre.clone()),
+                            speaker_layout: matches!(source, "link" | "restored link")
+                                .then(|| link.clone()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                    .save(&path)
+                    .unwrap();
+                    let mut argv =
+                        vec!["orender", "--config", &path_arg, "--save-config", "render"];
+                    if source == "host" {
+                        argv.extend(["--speaker-layout", host_arg.as_str()]);
+                    }
+                    argv.extend(flag_args.iter().copied());
+                    argv.push("in.thd");
+                    let parsed = ParsedCli::parse_from(argv).expect("parse render args");
+                    let Commands::Render(args) = &parsed.cli.command else {
+                        unreachable!("render subcommand")
+                    };
+                    let run_sources = parsed.render_sources();
+                    let run = resolve_effective_decode_args(args, &parsed.cli, &run_sources)
+                        .expect("resolved");
+                    assert!(
+                        maybe_save_effective_config(&parsed.cli, &run, &run_sources)
+                            .expect("saved"),
+                        "{cell}"
+                    );
+                    if source == "restored link" {
+                        one_metre.save_to_file(&link).unwrap();
+                    }
+                    let saved = renderer::config::Config::load(&path)
+                        .unwrap()
+                        .render
+                        .unwrap();
+                    let host_at_start =
+                        (source == "host").then(|| SpeakerLayout::from_file(&host).unwrap());
+                    let radius = resolve_layout(
+                        Some(&saved),
+                        host_at_start.as_ref(),
+                        LayoutChoice::Start,
+                        false,
+                    )
+                    .expect("a start plays")
+                    .radius_m;
+                    let room = renderer::config_fields::room::resolve(&saved).unwrap();
+                    assert!((room.ratio[0] - width).abs() <= 1e-4, "{cell}: {room:?}");
+                    match scale {
+                        Some(scale) => {
+                            assert_eq!(radius, scale, "{cell}");
+                            let edited = !flag_args.is_empty();
+                            if edited && width == 1.0 {
+                                assert_eq!(saved.room_width_m, Some(2.0 * scale), "{cell}");
+                                assert_eq!(saved.room_scale_m, None, "{cell}");
+                            } else {
+                                assert_eq!(saved.room_width_m, None, "{cell}");
+                                assert_eq!(saved.room_scale_m, Some(scale), "{cell}");
+                            }
+                        }
+                        None => {
+                            assert_eq!(saved.room_scale_m, None, "{cell}");
+                            assert_eq!(saved.room_width_m, None, "{cell}");
+                            let own = if source == "default" {
+                                default_radius
+                            } else {
+                                1.0
+                            };
+                            assert_eq!(radius, own, "{cell}");
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(cells, 40);
+    }
+
     /// A port-only CLI save keeps a mono or stereo layout the file embeds,
     /// with or without a link that no longer loads, and refuses to keep one
     /// without a speaker, which no start would play: the file is left as

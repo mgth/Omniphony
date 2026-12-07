@@ -410,12 +410,16 @@ given to whichever layout the section plays on (its embedded layout, the
 file it links, the host's, 7.1.4) at a start, a reload and a profile switch
 (`RenderConfig::fit_layout_to_room`). It is read only for a room kept in
 ratios: next to `room_width_m` the width is the scale and the key is
-ignored, and a value that is not a positive length is ignored too. It is
-not an option row (no OSC address, no flag): `--save-config` writes it, and
-the Save, which stores the room in metres against the live layout radius,
-drops it. A config without the key loads as it always did. It is render
-state (`docs/persistence-policy.md`): no live write touches it outside the
-Save.
+ignored, and so is a value that is not a positive finite length (the floor
+is 0.01 m, as for half a width). It is not an option row (no OSC address,
+no flag): `--save-config` writes it when the edited room stays in ratios,
+and whatever stores the room in metres replaces it with them: a
+`--save-config` that edits the room back to a width of 1, and a write of
+the whole live state (the Save, a save-and-switch, a profile created from
+the live state), which stores the room against the live layout radius. A
+config without the key loads as it always did, and a save of one writes no
+scale: its scale stays the radius of the layout it plays on. It is render
+state (`docs/persistence-policy.md`).
 
 ### Outside the registry: the command tables
 

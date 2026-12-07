@@ -29,7 +29,7 @@ enum Source<'a> {
 }
 
 /// The layout `render` plays on, chosen as `choice` says, fitted to the
-/// section's room in metres ([`RenderConfig::fit_layout_to_room`]).
+/// scale the section's room stores ([`RenderConfig::fit_layout_to_room`]).
 ///
 /// - `host`: the layout this host was given explicitly (the mpv layout
 ///   option, the CLI's `--speaker-layout`), if any.

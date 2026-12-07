@@ -231,9 +231,12 @@ other operations do with that mirror is listed in
 `--save-config` is not a live write: it saves the configuration the command
 line resolved, as the active profile of the file. The room scale it may
 write next to a room in ratios (`render.room_scale_m`, the layout radius a
-start plays that room at) is render / engine state like the room itself:
-only `--save-config` writes it, and only the Save, storing the room in
-metres, drops it.
+start plays that room at) is render / engine state like the room itself.
+It is written only by `--save-config`, and replaced by the room in metres
+only where a room is stored: `--save-config` again, or a write of the
+whole live state (the Save, a save-and-switch, a profile created from the
+live state; the handoff sidecar carries the same form). Profile copies and
+renames carry it with the section.
 
 A config read differently than it is written — one from before
 `render.evaluation_grid`, migrated when the bridges load

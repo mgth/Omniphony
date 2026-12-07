@@ -1549,13 +1549,13 @@ mod tests {
     /// (`room_scale_m`, a width other than 1) is played at that scale with
     /// those ratios, whichever layout it plays on: 7.1.4, a link, a link
     /// with an embedded layout behind it, the host's, the embedded one. On
-    /// a plain switch, a save-and-switch and a reload. The Save that
-    /// follows writes the same room in metres (16 m wide, 12 m to the
+    /// a plain switch, a save-and-switch, a reload and a standby resume.
+    /// The Save that follows writes the same room in metres (16 m wide, 12 m to the
     /// front), and a start on what it wrote plays a room of that size.
     #[test]
     fn a_stored_room_scale_is_played_and_saved_back_on_every_layout() {
         for layout in ["implicit", "link", "restored link", "host", "embedded"] {
-            for way in ["switch", "save", "reload"] {
+            for way in ["switch", "save", "reload", "resume"] {
                 let tag = format!("scale-{}-{way}", layout.replace(' ', "-"));
                 let (path, control) = running_a_over_a_file_on_b(&tag);
                 let mut config = Config::load(&path).unwrap();
@@ -1576,16 +1576,20 @@ mod tests {
                 if let Some(host) = host.clone() {
                     control.set_host_layout(linked.clone(), Some(host));
                 }
-                if way == "reload" {
+                if matches!(way, "reload" | "resume") {
                     config.switch_profile("c").unwrap();
                 }
                 config.save(&path).unwrap();
                 let errors = match way {
-                    "reload" => {
+                    "reload" | "resume" => {
                         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
                         let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
                         let cache = Arc::new(GaintableCache::new());
-                        reload_config_in_place(&control, None, &socket, &clients, &cache);
+                        if way == "reload" {
+                            reload_config_in_place(&control, None, &socket, &clients, &cache);
+                        } else {
+                            adopt_handoff_live_state(&control, &socket, &clients, &cache);
+                        }
                         Vec::new()
                     }
                     "save" => run(
