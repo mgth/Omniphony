@@ -2168,6 +2168,12 @@ pub struct RendererControl {
 pub struct ProfilesInfo {
     pub active: String,
     pub names: Vec<String>,
+    /// The profile the file had active when this engine last read or wrote
+    /// it for a start, a reload, a resume, a Save or a profile operation,
+    /// when that is not `active`, the one it runs: what the next start
+    /// runs, whatever a Save wrote meanwhile (docs/persistence-policy.md).
+    /// `None` while the file starts on the running profile.
+    pub file_active: Option<String>,
 }
 
 impl Default for ProfilesInfo {
@@ -2175,6 +2181,7 @@ impl Default for ProfilesInfo {
         Self {
             active: crate::config::DEFAULT_PROFILE.to_string(),
             names: vec![crate::config::DEFAULT_PROFILE.to_string()],
+            file_active: None,
         }
     }
 }

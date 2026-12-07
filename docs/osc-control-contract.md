@@ -808,7 +808,7 @@ and heatmap configuration.
 | `/control/option` | s key, value | Generic setter for any declared live option — see [Live options](#live-options). |
 | `/control/options` | (s key, value)… | Grouped setter: several declared live options applied at once, one rebuild and one notification — see [Live options](#live-options). |
 | `/control/options/apply` | s group | Apply a group of declared options (a `staged` group's staged values; a `live` group is acknowledged) — see [Live options](#live-options). |
-| `/control/save_config` | — | Persist the current config, into the profile this engine runs (`/state/profiles` `active`), whichever profile the file has active (`docs/persistence-policy.md`). |
+| `/control/save_config` | — | Persist the current config, into the profile this engine runs (`/state/profiles` `active`), whichever profile the file has active (`docs/persistence-policy.md`). It never changes which profile the file has active: when that is another one, `/state/profiles` names it (`fileActive`) after the Save. |
 | `/control/reload_config` | — | Discard the live state (including a handoff sidecar) and reload config from disk. The CLI renderer restarts its pipeline; an embedded (mpv) renderer re-applies the config in place — layout, live params, active profile — while host-owned fields (output device, live input, bridge path) wait for the next engine start. |
 | `/control/restart` | — | Restart the render pipeline keeping the unsaved live state, which comes back unsaved (it rides the live-handoff sidecar). For a change only a restart applies, such as a new bridge. CLI renderer only; an embedded renderer ignores it. |
 | `/control/quit` | — | Shut the engine down. |
@@ -874,7 +874,11 @@ exhaustive machine-readable list.
 - **Schemas & profiles** — `options_schema`, `object_generators` (the height
   generators' plugin listings: id, label, `ParamSpec` params — the format of
   `availableBackends`), `phantom` (the phantom-extraction stage's listing),
-  `profiles` (`{"active", "names"}`). See `docs/plugin-contract.md`.
+  `profiles` (`{"active", "names"}`, and `"fileActive"`, the profile
+  `config.yaml` has active, only while that is not `active`, the one this
+  engine runs: a Save then keeps what plays, and a start that restores no
+  live handoff runs `fileActive`; as of this engine's last start, reload,
+  resume, Save or profile operation). See `docs/plugin-contract.md`.
 - **Overlay** — `overlay` (display preferences as JSON, republished whenever
   they change, including from mpv keybinds).
 - **Object test** — `object_test/position` (`x, y, z, peak dB, rms dB` of the

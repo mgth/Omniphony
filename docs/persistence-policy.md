@@ -132,11 +132,22 @@ that is the profile it runs.
 
 What a Save keeps is therefore the running profile's content, not which
 profile the next start runs: a start reads the file's active profile, and a
-running profile saved under `profiles:` is there to switch to. The same goes
-for the machine-level input plumbing (`input_mode`, `input_pipe`,
-`live_input`, the bridge paths): saved into a profile the file does not have
-active, it is not what the next start reads, and a switch to that profile
-carries the outgoing `render`'s over it (`docs/config-profiles.md`).
+running profile saved under `profiles:` is there to switch to. So does
+whatever else reads the file again without a handoff to restore: a Reload, a
+restart or a standby resume once everything is saved (only unsaved state is
+handed over), a relaunch. "Saved" is the engine's word on the content, and
+must not be taken for more: while the file has another profile active than
+the one running, `/state/profiles` names it (`fileActive`), from what the
+engine last read of the file — at a start, a reload, a resume, a profile
+operation, and at every Save, which reads the file as it is then and logs a
+warning. The same goes for the machine-level input plumbing (`input_mode`,
+`input_pipe`, `live_input`, the bridge paths): saved into a profile the file
+does not have active, it is not what the next start reads.
+
+A switch carries the plumbing of the profile left, which is the running
+one's section in the file — after the Save when the switch asks for one —
+and never that of the profile the file has active while another runs
+(`docs/config-profiles.md`).
 
 A control no host seeded (no profiles view set) runs no profile of its own:
 its writes follow the file's active one. Any write realigns the `profiles`
@@ -259,7 +270,9 @@ Written rules drift; these fail the build instead:
   operation tests of `orender_engine` — with one profile running and another
   active in the file, the Save, the handoff, each `PersistOp` and each
   profile operation write the running profile and leave the other as it
-  was.
+  was; a Save says where the file starts, and a switch carries the running
+  profile's input plumbing (`config::profile_tests::switch_from_the_running_profile`
+  in `renderer`, one test per group of fields).
 - `live_options_conformance::every_option_dirties_on_a_change_and_only_then`
   — every registry option lights the Save button on a real change and never
   on a re-send of the current value.

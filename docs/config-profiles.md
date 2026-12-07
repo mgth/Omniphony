@@ -85,6 +85,16 @@ taken from the incoming profile. Profiles describe the *output/listening*
 side; the input side belongs to the machine. Output-side device fields stay
 per-profile on purpose (a different speaker set is often a different DAC).
 
+The outgoing section is that of the profile the engine **runs**
+(`Config::switch_profile_from`). It is `render:` unless the file has another
+profile active; then it is the running profile's `profiles:` entry, and the
+file's active profile's plumbing, which is another setup's, is not carried
+anywhere. That profile is a switch target like any other and receives the
+running profile's plumbing too. Nothing is carried, and the target keeps its
+own, where there is no saved section on one side: the file does not have the
+running profile (a plain switch never writes unsaved state), or it names the
+running profile or the target active without a `render:`.
+
 Fields that are only read at engine construction (input plumbing, output
 backend/device, VBAP grid sizes) still land in `render:` on switch and take
 effect at the next engine start, consistent with the existing
@@ -185,7 +195,7 @@ Primitive operations, composed by Studio:
 | `/omniphony/control/profile/create`  | `s name`       | live state → `profiles[name]` (no switch; the active profile's file untouched) |
 | `/omniphony/control/profile/delete`  | `s name`       | remove; refused for the active profile (the one the engine runs, and the one the file has active) |
 | `/omniphony/control/profile/rename`  | `s old, s new` | rename key; follows `active_profile` if it was active |
-| `/omniphony/state/profiles`          | `s json`       | broadcast `{"active": …, "names": […]}` |
+| `/omniphony/state/profiles`          | `s json`       | broadcast `{"active": …, "names": […]}`, plus `"fileActive": …` while the file has another profile active than the one running (`active`): the one a start without a live handoff runs |
 
 Names are trimmed, non-empty, unique; create refuses an existing name,
 rename refuses a colliding target. Every mutation writes the profile list and

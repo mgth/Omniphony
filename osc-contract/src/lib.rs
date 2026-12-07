@@ -574,7 +574,9 @@ pub const STATE_OPTIONS_SCHEMA: &str = "/omniphony/state/options_schema";
 /// the `/state/renderer` `options` block.
 pub const STATE_HOST_OPTIONS: &str = "/omniphony/state/host_options";
 pub const STATE_PHANTOM: &str = "/omniphony/state/phantom";
-/// Named config profiles view as JSON: `{"active": "...", "names": ["..."]}`.
+/// Named config profiles view as JSON: `{"active": "...", "names": ["..."]}`,
+/// with `"fileActive": "..."` while the file has another profile active than
+/// the one running (`active`): the one a start without a live handoff runs.
 /// Broadcast in the state snapshot and after every profile mutation.
 pub const STATE_PROFILES: &str = "/omniphony/state/profiles";
 pub const STATE_OSC_DIAG: &str = "/omniphony/state/osc/diag";

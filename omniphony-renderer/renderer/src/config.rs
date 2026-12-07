@@ -1164,6 +1164,24 @@ impl RenderConfig {
         }
     }
 
+    /// Take the machine-level input plumbing of `outgoing`, the profile a
+    /// switch leaves: the input mode, the input pipe, the live input and the
+    /// decoder bridges belong to the machine, not to a listening setup
+    /// ([`Config::switch_profile_from`]). The one place that lists them.
+    pub fn carry_input_plumbing(&mut self, outgoing: &RenderConfig) {
+        self.input_mode = outgoing.input_mode.clone();
+        // An input mode only a newer build knows is kept in `extra`
+        // (`live_input` carries its own along).
+        match outgoing.extra.get("input_mode") {
+            Some(kept) => self.extra.insert("input_mode".into(), kept.clone()),
+            None => self.extra.shift_remove("input_mode"),
+        };
+        self.input_pipe = outgoing.input_pipe.clone();
+        self.live_input = outgoing.live_input.clone();
+        self.bridge_path = outgoing.bridge_path.clone();
+        self.bridge_paths = outgoing.bridge_paths.clone();
+    }
+
     /// Store `paths` as [`bridges`](Self::bridges): one path in
     /// `bridge_path`, as every build reads it; several in `bridge_paths`.
     pub fn set_bridges(&mut self, paths: &[PathBuf]) {
@@ -1635,9 +1653,11 @@ impl Config {
             names.push(running.to_string());
             names.sort();
         }
+        let file_active = self.active_profile_name();
         crate::live_params::ProfilesInfo {
             active: running.to_string(),
             names,
+            file_active: (file_active != running).then(|| file_active.to_string()),
         }
     }
 
@@ -1780,6 +1800,7 @@ impl Config {
         crate::live_params::ProfilesInfo {
             active: self.active_profile_name().to_string(),
             names: self.profile_names(),
+            file_active: None,
         }
     }
 
@@ -1814,38 +1835,60 @@ impl Config {
     /// does not exist. The caller re-seeds the live state and rebuilds the
     /// topology from the new `render:` (see docs/config-profiles.md).
     pub fn switch_profile(&mut self, name: &str) -> anyhow::Result<()> {
+        let outgoing = self.active_profile_name().to_string();
+        self.switch_profile_from(&outgoing, name)
+    }
+
+    /// [`Config::switch_profile`] for a host running profile `running`,
+    /// which the file may not have active (docs/persistence-policy.md): the
+    /// profile left is the one that runs, so the input plumbing carried into
+    /// `name` is that of `running`'s section, never the file's active
+    /// profile's, which is another setup's. Switching to `running` is the
+    /// no-op, and the profile the file has active is a target like any
+    /// other: it stays active and receives the plumbing.
+    ///
+    /// Nothing is carried, and `name` keeps its own plumbing, where there is
+    /// no saved section on either side: the file does not have `running`
+    /// (it was never saved; its unsaved plumbing is not the switch's to
+    /// write), or it names `running` or `name` active without a `render`
+    /// (the section the mirror then makes for `running` holds no plumbing
+    /// anyone saved).
+    pub fn switch_profile_from(&mut self, running: &str, name: &str) -> anyhow::Result<()> {
         let name = name.trim();
         if name.is_empty() {
             anyhow::bail!("profile name is empty");
         }
-        if name == self.active_profile_name() {
+        if name == running {
             return Ok(());
         }
-        if !self.profiles.contains_key(name) {
+        let stays_active = name == self.active_profile_name();
+        if !stays_active && !self.profiles.contains_key(name) {
             anyhow::bail!("unknown profile '{name}'");
         }
-        self.mirror_active_profile();
-        let Some(mut incoming) = self.profiles.get(name).cloned() else {
-            // Unreachable behind the contains_key check above, but never fall
-            // back to a default render section: that would silently replace
-            // the user's setup instead of erroring.
-            anyhow::bail!("unknown profile '{name}'");
+        // Before the mirror below makes one: a section nobody saved has no
+        // plumbing to carry.
+        let running_is_saved = self.profile_render(running).is_some();
+        let incoming = if stays_active {
+            // Not taken out of `render`: an active profile without one keeps
+            // none, and runs the defaults.
+            self.sync_active_profile();
+            self.render.clone()
+        } else {
+            self.mirror_active_profile();
+            // Present, by the check above. Never fall back to a default
+            // render section: that would silently replace the user's setup
+            // instead of erroring.
+            self.profiles.get(name).cloned()
         };
-        if let Some(outgoing) = self.render.as_ref() {
-            incoming.input_mode = outgoing.input_mode.clone();
-            // An input mode only a newer build knows is kept in `extra`
-            // (`live_input` carries its own along).
-            match outgoing.extra.get("input_mode") {
-                Some(kept) => incoming.extra.insert("input_mode".into(), kept.clone()),
-                None => incoming.extra.shift_remove("input_mode"),
-            };
-            incoming.input_pipe = outgoing.input_pipe.clone();
-            incoming.live_input = outgoing.live_input.clone();
-            incoming.bridge_path = outgoing.bridge_path.clone();
-            incoming.bridge_paths = outgoing.bridge_paths.clone();
+        if let Some(mut incoming) = incoming {
+            if let Some(outgoing) = self.profile_render(running).filter(|_| running_is_saved) {
+                incoming.carry_input_plumbing(outgoing);
+            }
+            incoming.normalize_room_meters();
+            self.render = Some(incoming);
+        } else if !stays_active {
+            anyhow::bail!("unknown profile '{name}'");
         }
-        incoming.normalize_room_meters();
-        self.render = Some(incoming);
         self.active_profile = Some(name.to_string());
         self.sync_active_profile();
         Ok(())
@@ -2199,7 +2242,10 @@ pub fn running_profile_name(config_path: &Path) -> Option<String> {
 /// The client-visible profiles view of a host running profile `running`
 /// on `config_path`: the profiles the file has as saved (a handed-over state
 /// may list one deleted since, or miss one created since), and the running
-/// one, active. No file is no profile but the running one.
+/// one, active. Where the file has another profile active (a handoff
+/// restored over a file switched meanwhile), the view names it too
+/// ([`Config::profiles_info_running`]). No file is no profile but the
+/// running one.
 pub fn running_profiles_info(
     config_path: &Path,
     running: &str,
@@ -2210,6 +2256,7 @@ pub fn running_profiles_info(
         return crate::live_params::ProfilesInfo {
             active: running.to_string(),
             names: vec![running.to_string()],
+            file_active: None,
         };
     }
     Config::load_or_default(config_path).profiles_info_running(running)
@@ -3665,6 +3712,303 @@ mod profile_tests {
         );
         let out = serde_yaml_ng::to_string(&cfg).expect("serialize");
         assert!(out.contains("some_future_key: keep-me"));
+    }
+
+    /// A host running another profile than the file has active (a restored
+    /// handoff) says which profile the file starts on; one running the
+    /// file's has nothing to say.
+    #[test]
+    fn a_restored_handoffs_view_says_where_the_file_starts() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "omniphony-profile-test-live-view-{}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("config.yaml");
+        std::fs::write(&path, "active_profile: b\nrender: {}\nprofiles:\n  a: {}\n").unwrap();
+        let file = Config::load(&path).unwrap();
+
+        let read = running_profiles_info(&path, file.active_profile_name());
+        assert_eq!((read.active.as_str(), read.file_active), ("b", None));
+
+        let mut handed = file.clone();
+        handed.seat_profile("a");
+        let restored = running_profiles_info(&path, handed.active_profile_name());
+        assert_eq!(restored.active, "a");
+        assert_eq!(restored.file_active.as_deref(), Some("b"));
+        assert_eq!(restored.names, ["a", "b"]);
+    }
+
+    /// The input plumbing a switch carries is that of the profile left: the
+    /// one a host runs, which the file may not have active
+    /// (docs/persistence-policy.md). One test per group of fields, each on
+    /// a file active on `f` while `r` runs, switching to `t`.
+    mod switch_from_the_running_profile {
+        use super::*;
+
+        /// A file active on `f`, with the profiles `r` and `t`; each section
+        /// is its name's backend plus the `plumbing` lines given for it
+        /// (already indented for a key of the section).
+        fn file(plumbing: impl Fn(&str) -> String) -> Config {
+            let section = |name: &str, pad: &str| {
+                let mut text = format!("{pad}render_backend: of_{name}\n");
+                for line in plumbing(name).lines() {
+                    text.push_str(&format!("{pad}{line}\n"));
+                }
+                text
+            };
+            let yaml = format!(
+                "active_profile: f\nrender:\n{}profiles:\n  f:\n{}  r:\n{}  t:\n{}",
+                section("f", "  "),
+                section("f", "    "),
+                section("r", "    "),
+                section("t", "    "),
+            );
+            serde_yaml_ng::from_str(&yaml).expect("the fixture parses")
+        }
+
+        /// `r` runs, the switch goes to `t`: what `t`, now active, holds.
+        fn switched(mut config: Config) -> (Config, RenderConfig) {
+            let f = serde_yaml_ng::to_string(&config.render).unwrap();
+            config.switch_profile_from("r", "t").expect("switch");
+            assert_eq!(config.active_profile_name(), "t");
+            let t = config.render.clone().expect("t installed");
+            assert_eq!(t.render_backend.as_deref(), Some("of_t"));
+            assert_eq!(
+                serde_yaml_ng::to_string(&config.profiles.get("f")).unwrap(),
+                f,
+                "the profile the file had active is kept as it was"
+            );
+            assert_eq!(
+                serde_yaml_ng::to_string(&config.profiles["t"]).unwrap(),
+                serde_yaml_ng::to_string(&t).unwrap(),
+                "the mirror of the profile switched to"
+            );
+            (config, t)
+        }
+
+        #[test]
+        fn the_input_mode_carried_is_the_running_profiles() {
+            let (_, t) = switched(file(|name| match name {
+                "r" => "input_mode: pipewire".into(),
+                _ => "input_mode: pipe_bridge".into(),
+            }));
+            assert_eq!(t.input_mode, Some(InputModeConfig::Pipewire));
+
+            // None where the running profile sets none: not the file's.
+            let (_, t) = switched(file(|name| match name {
+                "r" => String::new(),
+                _ => "input_mode: pipewire".into(),
+            }));
+            assert_eq!(t.input_mode, None);
+        }
+
+        /// A mode only a newer build knows lives in `extra`.
+        #[test]
+        fn an_input_mode_this_build_does_not_know_is_carried_from_the_running_profile() {
+            let kept = |render: &RenderConfig| {
+                render
+                    .extra
+                    .get("input_mode")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            };
+            let (_, t) = switched(file(|name| format!("input_mode: future_of_{name}")));
+            assert_eq!(kept(&t).as_deref(), Some("future_of_r"));
+            assert_eq!(t.input_mode, None);
+
+            let (_, t) = switched(file(|name| match name {
+                "r" => "input_mode: pipewire".into(),
+                _ => format!("input_mode: future_of_{name}"),
+            }));
+            assert_eq!(kept(&t), None, "neither the file's nor its own");
+            assert_eq!(t.input_mode, Some(InputModeConfig::Pipewire));
+        }
+
+        #[test]
+        fn the_input_pipe_carried_is_the_running_profiles() {
+            let (_, t) = switched(file(|name| format!("input_pipe: /run/{name}.pipe")));
+            assert_eq!(t.input_pipe, Some(PathBuf::from("/run/r.pipe")));
+
+            let (_, t) = switched(file(|name| match name {
+                "r" => String::new(),
+                _ => format!("input_pipe: /run/{name}.pipe"),
+            }));
+            assert_eq!(t.input_pipe, None);
+        }
+
+        #[test]
+        fn the_live_input_carried_is_the_running_profiles() {
+            let live = |name: &str, channels: u16| {
+                format!("live_input:\n  channels: {channels}\n  future_key: of_{name}")
+            };
+            let (_, t) = switched(file(|name| match name {
+                "r" => live(name, 12),
+                "f" => live(name, 8),
+                _ => live(name, 2),
+            }));
+            let carried = t.live_input.expect("a live input");
+            assert_eq!(carried.channels, Some(12));
+            assert_eq!(
+                carried.extra.get("future_key").and_then(|v| v.as_str()),
+                Some("of_r"),
+                "with what this build does not model of it"
+            );
+
+            let (_, t) = switched(file(|name| match name {
+                "r" => String::new(),
+                _ => live(name, 8),
+            }));
+            assert!(t.live_input.is_none());
+        }
+
+        /// One bridge is `bridge_path`, several are `bridge_paths`.
+        #[test]
+        fn the_bridges_carried_are_the_running_profiles() {
+            let (_, t) = switched(file(|name| format!("bridge_path: /lib/{name}.so")));
+            assert_eq!(t.bridges(), [PathBuf::from("/lib/r.so")]);
+
+            let (_, t) = switched(file(|name| match name {
+                "r" => "bridge_paths:\n- /lib/r1.so\n- /lib/r2.so".into(),
+                _ => format!("bridge_path: /lib/{name}.so"),
+            }));
+            assert_eq!(
+                t.bridges(),
+                [PathBuf::from("/lib/r1.so"), PathBuf::from("/lib/r2.so")]
+            );
+            assert_eq!(
+                t.bridge_path, None,
+                "not the file's single path beside them"
+            );
+
+            let (_, t) = switched(file(|name| match name {
+                "r" => String::new(),
+                _ => "bridge_paths:\n- /lib/x1.so\n- /lib/x2.so".into(),
+            }));
+            assert!(t.bridges().is_empty(), "auto-discovery, as the running one");
+        }
+
+        const ALL: &str = "input_mode: pipewire\ninput_pipe: /run/NAME.pipe\nbridge_path: /lib/NAME.so\nlive_input:\n  channels: 4\n  future_key: of_NAME";
+
+        /// The profile the file has active is a target like any other: it
+        /// stays active and receives the running profile's plumbing, and
+        /// nothing else of it.
+        #[test]
+        fn a_switch_to_the_files_active_profile_carries_the_running_plumbing() {
+            let mut config = file(|name| ALL.replace("NAME", name));
+            config.switch_profile_from("r", "f").expect("switch");
+            assert_eq!(config.active_profile_name(), "f");
+            let f = config.render.clone().expect("f");
+            assert_eq!(f.render_backend.as_deref(), Some("of_f"));
+            assert_eq!(f.input_pipe, Some(PathBuf::from("/run/r.pipe")));
+            assert_eq!(f.bridges(), [PathBuf::from("/lib/r.so")]);
+            assert_eq!(
+                f.live_input
+                    .and_then(|l| l.extra.get("future_key").cloned()),
+                Some("of_r".into())
+            );
+            assert_eq!(
+                serde_yaml_ng::to_string(&config.profiles["f"]).unwrap(),
+                serde_yaml_ng::to_string(&config.render).unwrap(),
+                "mirrored"
+            );
+        }
+
+        /// A running profile the file does not have was never saved: there
+        /// is no plumbing of it to carry, and the file's active profile's is
+        /// not it. The target keeps its own.
+        #[test]
+        fn a_running_profile_the_file_lacks_carries_nothing() {
+            let mut config = file(|name| ALL.replace("NAME", name));
+            config.profiles.remove("r");
+            let own = config.profiles["t"].clone();
+            config.switch_profile_from("r", "t").expect("switch");
+            let t = config.render.clone().expect("t");
+            assert_eq!(t.input_mode, own.input_mode);
+            assert_eq!(t.input_pipe, Some(PathBuf::from("/run/t.pipe")));
+            assert_eq!(t.bridges(), [PathBuf::from("/lib/t.so")]);
+            assert_eq!(
+                t.live_input
+                    .and_then(|l| l.extra.get("future_key").cloned()),
+                Some("of_t".into())
+            );
+        }
+
+        /// The file names its active profile without a `render`: the switch
+        /// to it makes none, so it still runs on the defaults.
+        #[test]
+        fn a_switch_to_an_active_profile_without_a_render_makes_none() {
+            let mut config = file(|name| ALL.replace("NAME", name));
+            config.render = None;
+            config.profiles.remove("f");
+            config.switch_profile_from("r", "f").expect("switch");
+            assert_eq!(config.active_profile_name(), "f");
+            assert!(config.render.is_none());
+            assert!(!config.profiles.contains_key("f"));
+        }
+
+        /// A running profile the file names active without a `render` has
+        /// no saved plumbing either: the target keeps its own, and the
+        /// profile left is mirrored as the defaults.
+        #[test]
+        fn a_running_profile_without_a_render_carries_nothing() {
+            let mut config: Config = serde_yaml_ng::from_str(
+                "active_profile: r\nprofiles:\n  t:\n    input_pipe: /run/t.pipe\n    bridge_path: /lib/t.so\n",
+            )
+            .expect("the fixture parses");
+            config.switch_profile_from("r", "t").unwrap();
+            let render = config.render.clone().expect("the target's section");
+            assert_eq!(
+                render.input_pipe.as_deref(),
+                Some(std::path::Path::new("/run/t.pipe"))
+            );
+            assert_eq!(
+                render.bridge_path.as_deref(),
+                Some(std::path::Path::new("/lib/t.so"))
+            );
+            assert_eq!(config.active_profile_name(), "t");
+            assert!(config.profiles.contains_key("r"));
+        }
+
+        /// Switching to the profile that runs is the no-op, an unknown
+        /// target fails, and neither touches the file's content.
+        #[test]
+        fn the_running_profile_and_an_unknown_one_leave_the_file_alone() {
+            let config = file(|name| ALL.replace("NAME", name));
+            let before = serde_yaml_ng::to_string(&config).unwrap();
+            let mut same = config.clone();
+            same.switch_profile_from("r", "r").expect("no-op");
+            assert_eq!(serde_yaml_ng::to_string(&same).unwrap(), before);
+            let mut unknown = config.clone();
+            assert!(unknown.switch_profile_from("r", "nope").is_err());
+            assert_eq!(serde_yaml_ng::to_string(&unknown).unwrap(), before);
+            let mut empty = config;
+            assert!(empty.switch_profile_from("r", " ").is_err());
+            assert_eq!(serde_yaml_ng::to_string(&empty).unwrap(), before);
+        }
+
+        /// A host running the file's active profile: as `switch_profile`.
+        #[test]
+        fn a_switch_from_the_files_active_profile_is_unchanged() {
+            let mut by_name = file(|name| ALL.replace("NAME", name));
+            let mut plain = by_name.clone();
+            by_name.switch_profile_from("f", "t").expect("switch");
+            plain.switch_profile("t").expect("switch");
+            assert_eq!(
+                serde_yaml_ng::to_string(&by_name).unwrap(),
+                serde_yaml_ng::to_string(&plain).unwrap()
+            );
+            assert_eq!(
+                plain.render.unwrap().input_pipe,
+                Some(PathBuf::from("/run/f.pipe"))
+            );
+        }
     }
 }
 
