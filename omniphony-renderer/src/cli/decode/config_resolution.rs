@@ -301,21 +301,24 @@ pub(super) fn effective_to_config(
     }
     render.vbap_table = args.vbap_table.clone();
     renderer::config_fields::vbap_spread::store(&mut render, args.vbap_spread);
-    // The layout written plays at the radius the file's room in metres
-    // stands for (a layout file given as a flag, or the link embedded,
-    // included), whether or not a room flag replaces the metres below.
+    // The layout written plays at the scale the file's room stores (half
+    // its width in metres, or its `room_scale_m`): a layout file given as a
+    // flag, or the link embedded, included, whether or not a room flag
+    // replaces the room below.
     if let Some(mut layout) = render.current_layout.take() {
         render.fit_layout_to_room(&mut layout);
         render.current_layout = Some(layout);
     }
     // The room was loaded as ratios (metres are derived into them at load).
-    // Without a room flag the file's room in metres stays, the only place
-    // its scale is kept for a layout the section does not embed. A room flag
-    // is pinned as ratio keys, which the metres the file held would override
-    // at the next load: the room so edited is stored back in metres, at the
-    // scale the file's metres had (a file with its room in ratios keeps it
-    // in ratios, and so does a room edited to a width other than 1, below).
-    let file_scale = render.room_ratios_from_meters().map(|room| room.radius);
+    // Without a room flag the file's room stays as stored (in metres, or in
+    // ratios with their scale), the only place its scale is kept for a
+    // layout the section does not embed. A room flag is pinned as ratio
+    // keys, which the metres the file held would override at the next load:
+    // the room so edited is stored back at the scale the file's room had,
+    // in metres when they can hold it and in ratios next to that scale
+    // otherwise (below). A file that stores no scale keeps its room in
+    // ratios alone: its scale is its layout's own radius.
+    let file_scale = render.room_scale();
     let room_in_metres = (
         render.room_width_m.take(),
         render.room_front_m.take(),
@@ -340,26 +343,29 @@ pub(super) fn effective_to_config(
             render.room_height_m,
             render.room_lower_m,
         ) = room_in_metres;
-    } else if let Some(radius) = file_scale
-        && let Ok(room) = renderer::config_fields::room::resolve(&render)
-        // Metres hold a width of 1 (the width is the scale): a room edited
-        // to another width keeps its ratio keys, which the run played. In
-        // metres it would load at another radius with other ratios: the
-        // same size, but not the same render (distances are measured in
-        // ratio units). Its scale then lives only in a layout the section
-        // embeds; keeping it for a section without one needs a room scale
-        // of its own (`a_cli_save_restarts_on_the_room_the_run_played`).
-        && (room.ratio[0] - 1.0).abs() <= 1e-6
-    {
+    } else if let Some(radius) = file_scale {
         let metres = |ratio: f32| Some((ratio * radius * 1e6).round() / 1e6);
-        render.room_width_m = metres(room.ratio[0] * 2.0);
-        render.room_front_m = metres(room.ratio[1]);
-        render.room_height_m = metres(room.ratio[2]);
-        render.room_rear_m = metres(room.rear);
-        render.room_lower_m = metres(room.lower);
-        render.room_ratio = None;
-        render.room_ratio_rear = None;
-        render.room_ratio_lower = None;
+        match renderer::config_fields::room::resolve(&render) {
+            Ok(room) if (room.ratio[0] - 1.0).abs() <= 1e-6 => {
+                render.room_width_m = metres(room.ratio[0] * 2.0);
+                render.room_front_m = metres(room.ratio[1]);
+                render.room_height_m = metres(room.ratio[2]);
+                render.room_rear_m = metres(room.rear);
+                render.room_lower_m = metres(room.lower);
+                render.room_ratio = None;
+                render.room_ratio_rear = None;
+                render.room_ratio_lower = None;
+                render.room_scale_m = None;
+            }
+            // Metres hold a width of 1 (the width is the scale): a room
+            // edited to another width keeps its ratio keys, which the run
+            // played. In metres it would load at another radius with other
+            // ratios: the same size, but not the same render (distances
+            // are measured in ratio units). Its scale is stored next to
+            // the ratios, so the next start plays it on whichever layout
+            // it resolves (`a_cli_save_restarts_on_the_room_the_run_played`).
+            _ => render.room_scale_m = metres(1.0),
+        }
     }
     if render.room_ratio.as_deref() == Some(DEFAULT_ROOM_RATIO) {
         render.room_ratio = None;

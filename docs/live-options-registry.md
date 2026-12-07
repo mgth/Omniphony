@@ -396,14 +396,30 @@ error naming the flag, kept by `--save-config`. A room flag is pinned as its
 ratio key rather than stored in metres as a save does: the metres carry a
 width other than 1 in the layout radius, folded in only when the file is
 loaded again, and a launch reads the ratio keys. What `--save-config` writes is
-the file's form: over a room the file stores in metres, the edited room is
-stored back in metres at the scale the run played (half the file's width),
-so the next start plays the same room on whichever layout it plays. A room
-the file stores as ratios stays ratios, and so does one edited to a width
-other than 1, which metres cannot hold: its scale then lives only in a
-layout the section embeds, and a section that plays the 7.1.4 default, a
-link or the host's layout at the next start loses it (keeping it needs a
-room scale stored of its own).
+the file's form: over a room the file stores with its scale (in metres, or
+in ratios next to `room_scale_m`), the edited room is stored back at the
+scale the run played, so the next start plays the same room on whichever
+layout it plays. A width of 1 goes in metres (the scale is half the width).
+A room edited to a width other than 1, which metres cannot hold, stays in
+ratios, with the scale written next to them as `room_scale_m`. A room the
+file stores as ratios without a scale stays ratios alone: its scale is the
+radius of the layout it plays on.
+
+`render.room_scale_m` is that scale, in metres per ratio unit: the radius
+given to whichever layout the section plays on (its embedded layout, the
+file it links, the host's, 7.1.4) at a start, a reload and a profile switch
+(`RenderConfig::fit_layout_to_room`). It is read only for a room kept in
+ratios: next to `room_width_m` the width is the scale and the key is
+ignored, and so is a value that is not a positive finite length (the floor
+is 0.01 m, as for half a width). It is not an option row (no OSC address,
+no flag): `--save-config` writes it when the edited room stays in ratios,
+and whatever stores the room in metres replaces it with them: a
+`--save-config` that edits the room back to a width of 1, and a write of
+the whole live state (the Save, a save-and-switch, a profile created from
+the live state), which stores the room against the live layout radius. A
+config without the key loads as it always did, and a save of one writes no
+scale: its scale stays the radius of the layout it plays on. It is render
+state (`docs/persistence-policy.md`).
 
 ### Outside the registry: the command tables
 

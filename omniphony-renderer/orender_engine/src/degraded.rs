@@ -335,6 +335,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The same for a room kept in ratios with its scale stored
+    /// (`room_scale_m`): a start plays it at that scale on 7.1.4, the
+    /// host's file, a link, a link with an embedded layout behind it, and
+    /// the embedded layout.
+    #[test]
+    fn the_start_layout_fits_the_stored_room_scale() {
+        let dir = std::env::temp_dir().join(format!("orender-start-scale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("layout.yaml");
+        let mut one_metre = SpeakerLayout::preset("5.1").unwrap();
+        one_metre.radius_m = 1.0;
+        one_metre.save_to_file(&file).unwrap();
+        // `(path, from_host)`: the path a start was given, the host's own
+        // or the profile's link merged into the same argument.
+        let radius = |render: &RenderConfig, path: Option<(&Path, bool)>| {
+            let (path, from_host) = path.map_or((None, false), |(p, h)| (Some(p), h));
+            let section = crate::layout_choice::start_section(Some(render), path, from_host);
+            let host = crate::layout_choice::host_layout_from_path(path, from_host, true).unwrap();
+            crate::layout_choice::resolve_layout(
+                section.as_ref(),
+                host.as_ref(),
+                crate::layout_choice::LayoutChoice::Start,
+                true,
+            )
+            .unwrap()
+            .radius_m
+        };
+        let mut render = RenderConfig {
+            room_ratio: Some("2,3,1".into()),
+            room_scale_m: Some(4.0),
+            ..Default::default()
+        };
+        assert_eq!(radius(&render, None), 4.0, "implicit");
+        assert_eq!(radius(&render, Some((&file, true))), 4.0, "host");
+        assert_eq!(radius(&render, Some((&file, false))), 4.0, "link");
+        render.current_layout = Some(one_metre.clone());
+        assert_eq!(radius(&render, Some((&file, false))), 4.0, "restored link");
+        assert_eq!(radius(&render, None), 4.0, "embedded");
+        // No stored scale: each layout's own radius, as before.
+        render.room_scale_m = None;
+        assert_eq!(radius(&render, Some((&file, true))), 1.0);
+        assert_eq!(
+            radius(&RenderConfig::default(), None),
+            SpeakerLayout::preset("7.1.4").unwrap().radius_m
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A cold start on a saved mono or stereo layout plays it, not the
     /// next layout: one or two speakers are a layout (the degenerate
     /// panner); only one without a speaker is skipped.
