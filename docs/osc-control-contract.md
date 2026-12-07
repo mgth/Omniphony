@@ -188,9 +188,12 @@ carries what a client needs to notice either. The contract crate's
   one later than the engine's clock, a client's "now" a little ahead included,
   is refused). A bundle that is not framed whole, at any depth (an element cut
   short, stray bytes after the last one, an element that leaves bytes of its
-  own frame unread), is not decoded at all, guarded or not: it is answered as
-  `undecodable` (empty `address`, at the rate it is logged), and nothing in it
-  is applied, head tracking included. A guarded bundle is refused whole with
+  own frame unread), or that holds a message whose type tags are malformed
+  (not opened by `,`, an array opened and never closed), is not decoded at
+  all, guarded or not: it is answered as `undecodable` (empty `address`, at
+  the rate it is logged), and nothing in it is applied, head tracking
+  included. A message sent alone with malformed type tags is answered the
+  same way. A guarded bundle is refused whole with
   `invalid_arguments`, before its guard is compared, when its guard does not
   open it or does not carry two ints, when its timetag is in the future, when
   it holds anything but `/omniphony/control/…` controls (a nested bundle,
@@ -198,10 +201,13 @@ carries what a client needs to notice either. The contract crate's
   that changes what the guard validated (a profile operation, `reload_config`,
   `save_config`, `restart`, `quit`, `yield_port`, `resume`) is followed by
   another. A `save_config` that writes a new bridge does not restart the
-  engine, and the epoch and generation stay as they were: a client that wants
-  the saved bridge in use sends `restart` (keeping the live state) or
-  `reload_config` afterwards, on its own, and validates its next guard against
-  the instance that answers. A bundle holding a guard anywhere but first is
+  engine, and the epoch and generation stay as they were. To have the saved
+  bridge in use, a client of the CLI renderer sends `restart` (keeping the
+  live state) or `reload_config` afterwards, on its own, and validates its
+  next guard against the instance that answers. An embedded engine (mpv)
+  ignores `restart`, and its `reload_config` keeps the bridge it loaded: the
+  saved bridge takes effect when its host creates the engine again, which a
+  client sees as a new instance. A bundle holding a guard anywhere but first is
   refused the same way, nothing in it applied. A guard sent alone is refused
   as `invalid_arguments`, whatever the engine is doing. The profile generation
   moves with every profile operation the engine carries out (switch, create,
