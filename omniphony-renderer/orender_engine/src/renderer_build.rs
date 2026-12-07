@@ -589,7 +589,12 @@ pub fn seed_control_from_render_config(
 
 /// Apply the recenter references and axis calibrations `ht` stores, each
 /// to the sensor that names it (its OSC address, its Sony port). With
-/// `keep_learnt`, a sensor the table already has a frame for keeps it.
+/// `keep_learnt` (another config's frames, added to the running one's), a
+/// sensor the table already has a frame for keeps it, and a sensor `ht`
+/// holds nothing for is not touched. Without (the running config), a
+/// sensor it names with nothing stored is read as neutral, which it is:
+/// a Save then writes that neutral frame, rather than keeping what the
+/// file held for a frame never read (a reset that has not reached it).
 fn seed_stored_frames(
     live: &mut renderer::live_params::LiveParams,
     ht: &renderer::config::HeadTrackingConfig,
@@ -598,7 +603,7 @@ fn seed_stored_frames(
 ) {
     for source in renderer::binaural::HeadTrackingSource::EACH {
         let (reference, axes) = ht.frame_quats(source.as_str());
-        if reference.is_none() && axes.is_none() {
+        if keep_learnt && reference.is_none() && axes.is_none() {
             continue;
         }
         let Some(sensor) = renderer::options::stored_sensor(ht, source) else {
@@ -1301,16 +1306,61 @@ mod tests {
     /// calibration: what `axesCalibrated` reads is identity.
     #[test]
     fn stored_axes_in_identitys_other_sign_are_no_calibration() {
-        let render: RenderConfig = serde_yaml_ng::from_str(
-            "binaural:\n  head_tracking:\n    osc_address: /a\n    axes_quat: [-1.0, 0.0, 0.0, 0.0]\n",
+        for axes in [
+            "[-1.0, 0.0, 0.0, 0.0]",
+            "[-0.99, 0.0, 0.0, 0.0]",
+            "[0.99, 0.0, 0.0, 0.0]",
+        ] {
+            let render: RenderConfig = serde_yaml_ng::from_str(&format!(
+                "binaural:\n  head_tracking:\n    osc_address: /a\n    axes_quat: {axes}\n"
+            ))
+            .unwrap();
+            let renderer = built_with(None);
+            let control = renderer.renderer_control();
+            apply_render_config_live(&control, &render).expect("seeded");
+            let tracking = &control.live.read().binaural.tracking;
+            assert_eq!(tracking.address.as_deref(), Some("/a"));
+            assert_eq!(
+                tracking.axes(),
+                renderer::binaural::HeadPose::identity(),
+                "{axes}"
+            );
+        }
+    }
+
+    /// A running config that names a sensor without a frame holds it
+    /// neutral, which a Save writes: a reset carried by a handoff replaces
+    /// the frame the file still holds, instead of passing for a frame
+    /// never read.
+    #[test]
+    fn a_handed_over_reset_reaches_the_file() {
+        let dir =
+            std::env::temp_dir().join(format!("orender-reset-handoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        std::fs::write(
+            &path,
+            "render:\n  binaural:\n    head_tracking:\n      osc_address: /a\n      reference_quat: [0.5, 0.5, 0.5, 0.5]\n      axes_quat: [0.0, 1.0, 0.0, 0.0]\n",
         )
         .unwrap();
+        // The handoff after the reset: /a named, neutral.
+        let handoff: RenderConfig =
+            serde_yaml_ng::from_str("binaural:\n  head_tracking:\n    osc_address: /a\n").unwrap();
         let renderer = built_with(None);
         let control = renderer.renderer_control();
-        apply_render_config_live(&control, &render).expect("seeded");
-        let tracking = &control.live.read().binaural.tracking;
-        assert_eq!(tracking.address.as_deref(), Some("/a"));
-        assert_eq!(tracking.axes(), renderer::binaural::HeadPose::identity());
+        control.set_config_path(path.clone());
+        apply_render_config_live(&control, &handoff).expect("seeded");
+        seed_saved_frames(&control, &path, "default", Some(&handoff));
+        runtime_control::persist::save_live_config(&control, None).expect("save");
+        let saved = renderer::config::Config::load(&path).unwrap();
+        let ht = saved
+            .render
+            .and_then(|r| r.binaural)
+            .and_then(|b| b.head_tracking)
+            .unwrap();
+        assert_eq!((ht.reference_quat, ht.axes_quat), (None, None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

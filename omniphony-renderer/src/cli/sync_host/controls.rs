@@ -283,6 +283,7 @@ mod tests {
             config_path: None,
             resolved_config: None,
             speaker_layout: None,
+            speaker_layout_from_host: false,
             channel_render_mode: None,
             bridge_paths: Vec::new(),
             source: Source::Pipe {
