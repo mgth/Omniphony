@@ -1561,6 +1561,7 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
     let patch = parse_json_string_arg::<SpeakersConfigPatch>(msg.args.first());
     if let Some(patch) = patch {
         let mut changed = false;
+        let mut adopted = false;
         if let Some(speaker_edits) = patch.speaker_edits {
             for speaker_patch in speaker_edits {
                 if let Some(delay_ms) = speaker_patch.delay_ms.map(|value| value.max(0.0)) {
@@ -1571,9 +1572,14 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
                         .entry(speaker_patch.id)
                         .or_default()
                         .delay_ms = delay_ms;
-                    ctx.renderer.with_editable_layout(|layout| {
-                        if let Some(speaker) = layout.speakers.get_mut(speaker_patch.id) {
-                            speaker.delay_ms = delay_ms;
+                    adopted |= ctx.renderer.with_editable_layout(|layout| {
+                        match layout.speakers.get_mut(speaker_patch.id) {
+                            Some(speaker) => {
+                                let edited = speaker.delay_ms != delay_ms;
+                                speaker.delay_ms = delay_ms;
+                                edited
+                            }
+                            None => false,
                         }
                     });
                     ctx.renderer.mark_speaker_params_dirty();
@@ -1606,6 +1612,7 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
                     if edited || dropped_inline {
                         sync_output_filters(ctx);
                         changed = true;
+                        adopted = true;
                     }
                 }
                 // A mute is a listening gesture, not a setting: it is
@@ -1625,8 +1632,10 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
         }
         if changed {
             effects.mark_dirty = true;
-            // A delay or a filter set on a speaker of a stand-in layout:
-            // the user's own from here on (see `config_layout`).
+        }
+        // A delay or a filter changed on a speaker of a stand-in layout:
+        // the user's own from here on (see `config_layout`).
+        if adopted {
             ctx.renderer.adopt_layout_in_use();
         }
     }

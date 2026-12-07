@@ -1141,10 +1141,10 @@ mod substitute_layout_tests {
             persist::save_live_config(&control, None).expect("save");
             let layout = saved(&dir.config(), "a").current_layout.expect(tag);
             assert_eq!(layout.num_speakers(), 12, "{tag}");
-            assert!(
-                layout.speakers[0].delay_ms == 4.0
-                    || layout.speakers[0].correction_filter.is_some(),
-                "{tag}"
+            assert_eq!(layout.speakers[0].delay_ms == 4.0, tag == "delay");
+            assert_eq!(
+                layout.speakers[0].correction_filter.is_some(),
+                tag == "filter"
             );
         }
     }
@@ -1159,6 +1159,8 @@ mod substitute_layout_tests {
         edit_layout(&control, r#"{"speakerEdits":[{"id":99,"azimuth":1}]}"#);
         edit_layout(&control, r#"{"moveSpeaker":{"from":2,"to":2}}"#);
         speakers_message(&control, r#"{"speakerEdits":[{"id":0,"muted":true}]}"#);
+        speakers_message(&control, r#"{"speakerEdits":[{"id":99,"delayMs":4}]}"#);
+        speakers_message(&control, r#"{"speakerEdits":[{"id":0,"delayMs":0}]}"#);
         assert!(control.layout_substitute().is_some());
         persist::save_live_config(&control, None).expect("save");
         assert_keeps_the_link(&saved(&dir.config(), "a"), &dir);
