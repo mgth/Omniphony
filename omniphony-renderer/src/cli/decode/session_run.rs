@@ -912,25 +912,28 @@ mod tests {
                 let host_at_start =
                     (source == "host").then(|| SpeakerLayout::from_file(&host).unwrap());
                 let (ratios, radius) = started(&saved, host_at_start.as_ref());
-                let same = ratios
+                let same_ratios = ratios
                     .iter()
                     .zip(played)
-                    .all(|(g, e)| (g - e).abs() <= 1e-4)
-                    && (radius - run_radius).abs() <= 1e-4;
-                if !same {
-                    failed.push(format!(
-                        "{cell}: restarted on {ratios:?} at {radius} m, the run played {played:?} at {run_radius} m"
-                    ));
+                    .all(|(g, e)| (g - e).abs() <= 1e-4);
+                let same_radius = (radius - run_radius).abs() <= 1e-4;
+                let restarted = format!(
+                    "restarted on {ratios:?} at {radius} m, the run played {played:?} at {run_radius} m"
+                );
+                if NEEDS_A_ROOM_SCALE.contains(&cell.as_str()) {
+                    // Pinned: the run's ratios kept, its scale lost, and
+                    // nothing else.
+                    if !same_ratios || same_radius {
+                        failed.push(format!("{cell} (pinned, not as expected): {restarted}"));
+                    }
+                } else if !same_ratios || !same_radius {
+                    failed.push(format!("{cell}: {restarted}"));
                 }
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(cells, 30);
-        let lost: Vec<&str> = failed
-            .iter()
-            .map(|f| f.split(':').next().unwrap())
-            .collect();
-        assert_eq!(lost, NEEDS_A_ROOM_SCALE, "\n{}", failed.join("\n"));
+        assert!(failed.is_empty(), "\n{}", failed.join("\n"));
     }
 
     /// A port-only CLI save keeps a mono or stereo layout the file embeds,

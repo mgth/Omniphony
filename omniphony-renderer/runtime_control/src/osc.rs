@@ -1430,8 +1430,8 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
         // A layout needs a speaker: an edit that would leave none is
         // refused here, at the door, rather than played (no channel) and
         // saved (docs/config-profiles.md, "Speaker layout"), and its sender
-        // is told (`/state/control_error`), so a client that shows the
-        // layout it sent can show the engine's again.
+        // is told (`/state/control_error`); the rest of the message still
+        // applies.
         const NEEDS_A_SPEAKER: &str = "a layout needs a speaker";
         let replace_layout = match patch.replace_layout {
             Some(replace) if replace.speakers.is_empty() => {
