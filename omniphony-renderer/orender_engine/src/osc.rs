@@ -1225,9 +1225,11 @@ impl OscSender {
         // (or any unsaved edit) made in this instance was stranded in memory and
         // mpv came up on the stale on-disk config. Mirrors the `Drop` handoff,
         // except we stay alive and keep our in-memory state for a later resume.
-        // The host loop has already taken the standby request, so the flag no
-        // longer closes the listener to guarded bundles: the gate does, from
-        // before the capture until the listener has exited.
+        // The gate closes the listener to guarded bundles from before the
+        // capture until the listener has exited. The host loop takes the
+        // standby request only after this returns, so the pending flag and
+        // the gate together leave no moment open between the request and
+        // the listener's exit.
         self.guard_gate.close();
         self.write_live_handoff_sidecar();
 
@@ -1370,16 +1372,18 @@ impl Drop for OscSender {
             send_resume_to_standby();
         }
 
+        // Whatever ends this sender (a quit, a restart, the end of a run, an
+        // embedded host destroying its engine), no guarded bundle is applied
+        // from here on: not into the state being handed off, nor after it.
+        // Closed before the restart mode is read: a bundle being applied may
+        // end with `reload_config`, and its request must be seen here.
+        self.guard_gate.close();
         // Graceful-shutdown handoff, done while the RX port is still held so a
         // successor polling for the port is guaranteed to see the sidecar by
         // the time the port frees up. Skipped on reload_config, whose contract
         // is "discard live state and re-read the config"; kept on a restart
         // that hands the live state over to the next pipeline.
         let reloading = sys::ShutdownHandle::is_restart_from_config_requested();
-        // Whatever ends this sender (a quit, a restart, the end of a run, an
-        // embedded host destroying its engine), no guarded bundle is applied
-        // from here on: not into the state being handed off, nor after it.
-        self.guard_gate.close();
         if !reloading || sys::ShutdownHandle::is_restart_keeping_live() {
             self.write_live_handoff_sidecar();
         }

@@ -8,11 +8,13 @@
 //! dispatch thread that also carries out profile operations: no other
 //! client's profile operation, reload or standby resume lands between the
 //! check and the bundle's last control. The bundle's own controls are
-//! applied in order after one check: a profile switch inside the bundle
-//! replaces the live state, so edits meant for the new profile follow it.
-//! The guard decides whether the bundle is applied at all; a control in it
-//! that is refused on its own (`invalid_arguments`, `not_allowed`) is
-//! reported as usual and does not undo the ones before it.
+//! applied in order after one check. A control that changes what the guard
+//! validated (a profile operation, a reload, a save, the engine's lifecycle)
+//! may only be last: edits for another profile are sent after the switch,
+//! on their own, guarded by the pair `/state/profiles` publishes once that
+//! profile is active. The guard decides whether the bundle is applied at
+//! all; a control in it that is refused on its own (`invalid_arguments`,
+//! `not_allowed`) is reported as usual and does not undo the ones before it.
 //!
 //! The check runs on the control path, never on the audio thread: it reads
 //! one counter under the profiles' lock and allocates nothing until the
@@ -239,9 +241,10 @@ fn guardable(address: &str) -> bool {
 
 /// A control after which what the guard validated may no longer hold: a
 /// profile operation (it moves the generation, and a refused switch leaves
-/// the old profile active), a reload, a save (a new bridge restarts the
-/// engine), or the engine's own lifecycle. Edits
-/// placed after one would land on whatever it left; so it may only be last.
+/// the old profile active), a reload, a save, or the engine's own lifecycle.
+/// Edits placed after one would land on whatever it left, or, after a save,
+/// stay unsaved while the client takes the bundle as saved; so it may only
+/// be last.
 fn ends_what_is_guarded(address: &str) -> bool {
     [
         osc_contract::CONTROL_PROFILE_SWITCH,
@@ -249,7 +252,7 @@ fn ends_what_is_guarded(address: &str) -> bool {
         osc_contract::CONTROL_PROFILE_DELETE,
         osc_contract::CONTROL_PROFILE_RENAME,
         osc_contract::CONTROL_RELOAD_CONFIG,
-        // A save may change the bridge, which restarts the engine.
+        // It writes what the bundle has set so far: nothing may follow.
         osc_contract::CONTROL_SAVE_CONFIG,
         osc_contract::CONTROL_RESTART,
         osc_contract::CONTROL_QUIT,

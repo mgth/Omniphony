@@ -18,15 +18,56 @@ use rosc::{OscError, OscPacket};
 use runtime_control::osc_contract::nesting;
 
 /// Decode a datagram received from the network: `rosc::decoder::decode_udp`,
-/// refusing first what nests deeper than [`nesting::MAX_NESTING`], and then a
-/// bundle that does not decode whole ([`bundle_whole`]).
+/// refusing first what nests deeper than [`nesting::MAX_NESTING`], then a
+/// bundle that does not decode whole ([`bundle_whole`]), and any message
+/// whose type tags are malformed ([`type_tags_well_formed`]).
 pub(crate) fn decode_datagram(datagram: &[u8]) -> Result<(&[u8], OscPacket), OscError> {
     nesting::check(datagram).map_err(OscError::BadPacket)?;
     let decoded = rosc::decoder::decode_udp(datagram)?;
-    if let (_, OscPacket::Bundle(_)) = &decoded {
-        bundle_whole(datagram).map_err(OscError::BadPacket)?;
+    match &decoded {
+        (_, OscPacket::Bundle(_)) => bundle_whole(datagram),
+        (_, OscPacket::Message(_)) => type_tags_well_formed(datagram),
     }
+    .map_err(OscError::BadPacket)?;
     Ok(decoded)
+}
+
+/// Refuse a message whose type-tag string does not open with `,`, or opens
+/// an array it never closes. `rosc` skips the first character of the string
+/// whatever it is, and drops the frames of arrays left open, keeping their
+/// content as top-level arguments: `[ii` decodes as two integers. A control
+/// (a guard among them) would then take arguments its sender never wrote.
+/// An unknown tag, or a `]` with no `[`, `rosc` already refuses.
+///
+/// Called on a message `rosc` has decoded, so its address and type-tag
+/// strings are terminated.
+fn type_tags_well_formed(message: &[u8]) -> Result<(), &'static str> {
+    let Some(address_end) = message.iter().position(|&b| b == 0) else {
+        return Err("a message with no address");
+    };
+    // The address, its terminator and its padding to four bytes.
+    let tags_start = (address_end + 4) & !3;
+    let tags = message.get(tags_start..).unwrap_or_default();
+    let tags = &tags[..tags.iter().position(|&b| b == 0).unwrap_or(tags.len())];
+    let Some((b',', tags)) = tags.split_first() else {
+        return Err("a message whose type tags do not open with ','");
+    };
+    let mut open = 0usize;
+    for &tag in tags {
+        match tag {
+            b'[' => open += 1,
+            b']' => {
+                open = open
+                    .checked_sub(1)
+                    .ok_or("a message closing an array it never opened")?;
+            }
+            _ => {}
+        }
+    }
+    if open != 0 {
+        return Err("a message opening an array it never closes");
+    }
+    Ok(())
 }
 
 const BUNDLE_TAG: &[u8] = b"#bundle\0";
@@ -65,7 +106,7 @@ fn bundle_whole(bundle: &[u8]) -> Result<(), &'static str> {
             bundle_whole(element)?;
         } else {
             match rosc::decoder::decode_udp(element) {
-                Ok(([], OscPacket::Message(_))) => {}
+                Ok(([], OscPacket::Message(_))) => type_tags_well_formed(element)?,
                 Ok((_, OscPacket::Message(_))) => {
                     return Err("a bundle element leaves bytes of its frame unread");
                 }
@@ -343,5 +384,75 @@ mod tests {
         assert!(decode_datagram(&whole).is_ok());
         assert!(refusal(&whole[..whole.len() - 4]).is_some());
         assert!(refusal(&with_slack(vec![sensor(0.5), sensor(0.6)], 0, 8)).is_some());
+    }
+
+    /// `message` encoded, its type-tag string replaced by `tags` (padded as
+    /// the encoder pads it), the arguments left as they were.
+    fn with_tags(message: &OscPacket, tags: &[u8]) -> Vec<u8> {
+        let encoded = encoded(message);
+        let address_end = encoded.iter().position(|&b| b == 0).unwrap();
+        let tags_start = (address_end + 4) & !3;
+        let old_end = encoded[tags_start..].iter().position(|&b| b == 0).unwrap() + tags_start;
+        let args_start = (old_end + 4) & !3;
+        let mut out = encoded[..tags_start].to_vec();
+        out.extend_from_slice(tags);
+        out.push(0);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        out.extend_from_slice(&encoded[args_start..]);
+        out
+    }
+
+    fn element_of(element: &[u8]) -> Vec<u8> {
+        let mut datagram = encoded(&bundle(vec![message(vec![])]));
+        datagram.extend_from_slice(&(element.len() as u32).to_be_bytes());
+        datagram.extend_from_slice(element);
+        datagram
+    }
+
+    /// `rosc` reads type tags leniently: it skips their first character
+    /// whatever it is, and an array left open hands its content up as
+    /// top-level arguments. Both would give a control (a guard among them)
+    /// arguments its sender never wrote: refused, alone, as a bundle's
+    /// element, and one bundle down.
+    #[test]
+    fn malformed_type_tags_are_refused() {
+        let two = message(vec![OscType::Int(1), OscType::Int(2)]);
+        for tags in [&b"[ii"[..], b",[ii", b",i[i", b"xii", b"ii", b"", b"[[ii]"] {
+            let lone = with_tags(&two, tags);
+            if let Ok((_, OscPacket::Message(m))) = rosc::decoder::decode_udp(&lone) {
+                // What rosc alone would let through.
+                assert!(m.args.len() <= 2, "{m:?}");
+            }
+            let shown = String::from_utf8_lossy(tags);
+            assert!(refusal(&lone).is_some(), "alone: {shown}");
+            assert!(refusal(&element_of(&lone)).is_some(), "element: {shown}");
+            let nested = element_of(&element_of(&lone));
+            assert!(refusal(&nested).is_some(), "nested: {shown}");
+        }
+        // The shapes rosc itself refuses stay refused.
+        assert!(refusal(&with_tags(&two, b",ii]")).is_some());
+        // What a well-formed sender writes still decodes.
+        assert_eq!(decode_datagram(&with_tags(&two, b",ii")).unwrap().1, two);
+        let array = message(vec![OscType::Array(OscArray {
+            content: vec![OscType::Int(1), OscType::Int(2)],
+        })]);
+        assert!(decode_datagram(&encoded(&array)).is_ok());
+        assert!(decode_datagram(&element_of(&encoded(&array))).is_ok());
+        assert!(decode_datagram(&encoded(&message(vec![]))).is_ok());
+    }
+
+    /// Why the check is needed: `rosc` alone decodes both shapes as two
+    /// integers, a guard's arguments, from an array left open and from tags
+    /// whose comma was replaced.
+    #[test]
+    fn rosc_alone_takes_the_malformed_shapes() {
+        let two = message(vec![OscType::Int(1), OscType::Int(2)]);
+        for tags in [&b",[ii"[..], b"xii"] {
+            let (_, packet) = rosc::decoder::decode_udp(&with_tags(&two, tags)).unwrap();
+            assert_eq!(packet, two, "{}", String::from_utf8_lossy(tags));
+            assert!(refusal(&with_tags(&two, tags)).is_some());
+        }
     }
 }

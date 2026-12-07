@@ -843,8 +843,9 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
         if sys::ShutdownHandle::is_restart_from_config_requested() {
             break HostExit::RestartFromConfig;
         }
+        // The request is taken in `stand_by`, once the listener is closed to
+        // guarded bundles: until then the pending flag refuses them.
         if sys::shutdown::is_standby_requested() {
-            sys::shutdown::take_standby_request();
             // The audio output goes with the port: the player that asked for
             // it plays through its own.
             if let Some(mut ep) = epoch.take() {
@@ -1184,6 +1185,9 @@ fn stand_by(engine: &mut Engine, capture: &reader::Capture) {
     loop {
         log::info!("sync host: standby, OSC port and audio output released");
         engine.osc_enter_standby();
+        // Only now: from the request until here the pending flag refused
+        // guarded bundles, and from `osc_enter_standby` on the gate does.
+        sys::shutdown::take_standby_request();
         loop {
             if sys::ShutdownHandle::is_requested()
                 || sys::ShutdownHandle::is_restart_from_config_requested()
@@ -1798,10 +1802,13 @@ pub fn run_without_bridge(config: &HostConfig, bridge_error: &anyhow::Error) -> 
         }
         // An idle holder of the OSC port still yields it to a player's
         // embedded engine, and takes it back.
+        // Taken in `idle_stand_by`, as in `stand_by`.
         if sys::shutdown::is_standby_requested() {
-            sys::shutdown::take_standby_request();
-            if let Some(osc) = osc.as_mut() {
-                idle_stand_by(osc);
+            match osc.as_mut() {
+                Some(osc) => idle_stand_by(osc),
+                None => {
+                    sys::shutdown::take_standby_request();
+                }
             }
             continue;
         }
@@ -1823,6 +1830,8 @@ fn idle_stand_by(osc: &mut orender_engine::osc::OscSender) {
     loop {
         log::info!("sync host: standby, OSC port released");
         osc.enter_standby();
+        // As in `stand_by`: taken once the gate is closed.
+        sys::shutdown::take_standby_request();
         loop {
             if sys::ShutdownHandle::is_requested()
                 || sys::ShutdownHandle::is_restart_from_config_requested()

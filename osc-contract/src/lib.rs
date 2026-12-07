@@ -444,10 +444,15 @@ pub const CONTROL_STATE_REFRESH: &str = "/omniphony/control/state/refresh";
 /// [`CONTROL_ERROR_STALE_DESTINATION`]. The other messages must all be
 /// `/omniphony/control/…` controls, none of them a guard, a state refresh or a
 /// measurement request, and only the last may change what the guard
-/// validated (a profile operation, a reload, the engine's lifecycle); the
-/// bundle must decode whole and carry the immediate timetag or one not in the
-/// future; otherwise it is refused whole ([`CONTROL_ERROR_INVALID_ARGUMENTS`]).
-/// A bundle holding a guard anywhere but first is refused the same way. An
+/// validated (a profile operation, a reload, a save, the engine's
+/// lifecycle); the guard must carry two ints and the bundle the immediate
+/// timetag or one not in the future; otherwise it is refused whole
+/// ([`CONTROL_ERROR_INVALID_ARGUMENTS`]). A bundle holding a guard anywhere
+/// but first is refused the same way. A bundle that is not framed whole at
+/// every depth, or holds a message with malformed type tags, is not decoded
+/// at all, guarded or not: it is answered as
+/// [`CONTROL_ERROR_UNDECODABLE`] with an empty address, at most once per 5 s,
+/// and nothing in it is applied. An
 /// engine about to restart, stand by or stop refuses every guarded bundle as
 /// stale. Sent alone, outside a bundle, it is refused as invalid. An engine older than revision 12 does not dispatch
 /// controls from a bundle at all: a client sends guarded bundles only to an
