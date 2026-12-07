@@ -384,8 +384,16 @@ fn build_engine(cfg: &OrenderConfig) -> Result<Engine> {
             // OSC reporter so Studio can show *why* spatial didn't engage —
             // Studio registers normally, so its address is known (no guessing).
             if let Some(opts) = osc_opts {
-                // The same inputs `Engine::from_paths` just used, so the
-                // banner comes with the state the engine would have shown.
+                // Read again: the negotiation above may have made a listener
+                // of this process hand its unsaved live state over (a track
+                // switch), which `Engine::from_paths` consumed before it
+                // failed. The reporter then shows that state and, being its
+                // holder now, hands it over in turn when it goes; the engine
+                // it came from does not write it a second time.
+                let render_cfg = config_path
+                    .as_deref()
+                    .map(|p| orender_engine::Config::load_or_default_with_live(p).0)
+                    .and_then(|c| c.render);
                 start_degraded_reporter_global(
                     NoBridgeSetup::embedded(
                         config_path.clone(),
