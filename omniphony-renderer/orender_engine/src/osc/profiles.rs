@@ -102,7 +102,9 @@ pub(crate) fn handle_profile_message(
         .running_profile()
         .unwrap_or_else(|| config.active_profile_name().to_string());
     // A file gone since it was loaded is made as the running profile's, as
-    // a live write makes it, not as a `default` profile beside it.
+    // a live write makes it, not as a `default` profile beside it; what
+    // runs is not in it then, and stays unsaved.
+    let file_was_missing = !path.exists();
     runtime_control::persist::own_a_missing_file(&mut config, &path, Some(&running));
     // The running profile may live in a handoff only, the file having no
     // section for it: there is nothing of it there to rename.
@@ -121,13 +123,24 @@ pub(crate) fn handle_profile_message(
             broadcast_profiles_state(control, socket, clients);
             return true;
         }
-        // Preflight the target BEFORE committing anything: a profile whose
-        // layout file went missing, or whose render options a re-seed
+        // Preflight the target BEFORE committing anything (the Save of a
+        // save-and-switch included): a profile the file does not have, one
+        // whose layout file went missing, or whose render options a re-seed
         // refuses, must fail the switch outright, not half-apply its params
-        // while publishing its name and reporting success.
-        if let Err(e) = preflight_profile(config.profile_render(&name), control).map(|layout| {
-            switched_layout = Some(layout);
-        }) {
+        // while publishing its name and reporting success. Checked as the
+        // switch installs it: its room in metres already derived into its
+        // layout and ratios.
+        let target = {
+            let mut switched = config.clone();
+            // From the profile that runs, as the switch below.
+            switched
+                .switch_profile_from(&running, &name)
+                .map(|()| switched)
+        };
+        if let Err(e) = target
+            .and_then(|switched| preflight_profile(switched.render.as_ref(), control))
+            .map(|layout| switched_layout = Some(layout))
+        {
             let message = format!("profile switch '{name}' refused: {e}");
             log::warn!("OSC {addr}: {message}");
             broadcast_string(
@@ -162,6 +175,7 @@ pub(crate) fn handle_profile_message(
                 osc_contract::STATE_CONFIG_SAVE_ERROR,
                 &message,
             );
+            refresh_profiles_view(control, &path, &running);
             broadcast_profiles_state(control, socket, clients);
             return true;
         }
@@ -300,6 +314,9 @@ pub(crate) fn handle_profile_message(
             osc_contract::STATE_CONFIG_SAVE_ERROR,
             &message,
         );
+        // Nothing was written: the view is the file's as it stays.
+        refresh_profiles_view(control, &path, &running);
+        broadcast_profiles_state(control, socket, clients);
         return true;
     }
 
@@ -317,6 +334,10 @@ pub(crate) fn handle_profile_message(
     };
     control.set_profiles_info(config.profiles_info_running(&running));
 
+    if file_was_missing && !is_switch {
+        control.mark_dirty();
+        broadcast_int(socket, clients, osc_contract::STATE_CONFIG_SAVED, 0);
+    }
     if is_switch {
         // Preflighted above: a failure here is unexpected.
         if let Err(e) = apply_switched_profile(
@@ -1778,6 +1799,35 @@ mod tests {
         }
     }
 
+    /// A profile stored with its room in metres is switched to as it loads:
+    /// its layout's radius derived from the room, not the radius its
+    /// section was copied with; and an obsolete ratio next to valid metres
+    /// does not refuse it.
+    #[test]
+    fn a_switch_stages_the_targets_room_as_it_loads() {
+        let (path, control) = running_a_over_a_file_on_b("room");
+        let mut config = Config::load(&path).unwrap();
+        let c = config.profiles.get_mut("c").unwrap();
+        c.room_width_m = Some(8.0);
+        c.room_ratio = Some("not a ratio".into());
+        if let Some(layout) = c.current_layout.as_mut() {
+            layout.radius_m = 1.0;
+        }
+        config.save(&path).unwrap();
+        let errors = run(
+            &control,
+            osc_contract::CONTROL_PROFILE_SWITCH,
+            &["c", "save"],
+        );
+        assert_eq!(
+            control.running_profile().as_deref(),
+            Some("c"),
+            "{errors:?}"
+        );
+        assert_eq!(control.editable_layout().radius_m, 4.0);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     /// A host given a layout explicitly plays a profile without a layout on
     /// it, as at its start, not on 7.1.4.
     #[test]
@@ -1857,14 +1907,51 @@ mod tests {
     /// renames the running one, leaving the file as it was.
     #[test]
     fn operations_on_a_running_profile_the_file_lacks() {
-        let (path, control) = running_a_over_a_file_on_b("gone-create");
-        std::fs::remove_file(&path).unwrap();
-        run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["d"]);
-        let config = Config::load(&path).unwrap();
-        assert_eq!(config.active_profile_name(), "a");
-        assert_eq!(config.profile_names(), ["a", "d"]);
-        assert_eq!(control.profiles_info().names, ["a", "d"]);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        // What runs is not in the file made anew: it stays unsaved, for
+        // a create and a rename alike. A switch to a profile the file does
+        // not have is refused before the Save that comes with it makes it.
+        for way in ["create", "rename", "switch"] {
+            let (path, control) = running_a_over_a_file_on_b(&format!("gone-{way}"));
+            control.mark_clean();
+            std::fs::remove_file(&path).unwrap();
+            match way {
+                "create" => {
+                    run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["d"]);
+                    let config = Config::load(&path).unwrap();
+                    assert_eq!(config.active_profile_name(), "a");
+                    assert_eq!(config.profile_names(), ["a", "d"]);
+                    assert_eq!(control.profiles_info().names, ["a", "d"]);
+                }
+                "rename" => {
+                    run(
+                        &control,
+                        osc_contract::CONTROL_PROFILE_RENAME,
+                        &["a", "main"],
+                    );
+                    assert_eq!(control.running_profile().as_deref(), Some("main"));
+                }
+                _ => {
+                    let errors = run(
+                        &control,
+                        osc_contract::CONTROL_PROFILE_SWITCH,
+                        &["default", "save"],
+                    );
+                    assert!(
+                        errors.iter().any(|e| e.contains("unknown profile")),
+                        "{errors:?}"
+                    );
+                    assert!(!path.exists(), "the refused switch saved");
+                    assert_eq!(control.running_profile().as_deref(), Some("a"));
+                    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+                    continue;
+                }
+            }
+            assert!(
+                control.config_dirty.load(Ordering::Relaxed),
+                "{way}: shown saved"
+            );
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
 
         let (path, control) = running_a_over_a_file_on_b("handoff-only-rename");
         let mut config = Config::load(&path).unwrap();

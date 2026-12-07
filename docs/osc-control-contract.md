@@ -79,9 +79,10 @@ what it does to the Save button:
   to every client) and reaches the file through `/control/save_config`,
   unless it leaves nothing to save (a neutral capture where a file that
   loads holds none). A rotation is the same in either quaternion sign
-  (`[w,x,y,z]` and its negation, identity's two signs included): a capture
-  of the rotation the file holds changes nothing there and leaves nothing
-  unsaved. A failed write of a cadence is only logged. Any of
+  (`[w,x,y,z]` and its negation, identity's two signs included) and short
+  of normalisation rounding (under about 0.08°): a capture of the rotation
+  the file holds changes nothing there, not even another sensor's empty
+  entry, and leaves nothing unsaved. A failed write of a cadence is only logged. Any of
   these writes, a cadence included, also marks the config dirty when the
   file has no section for the profile the engine runs: it is not written,
   and the Save, which makes that section, carries it

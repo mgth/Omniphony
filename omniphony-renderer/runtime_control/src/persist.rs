@@ -615,13 +615,34 @@ fn store_capture(render: &mut RenderConfig, live: &LiveParams, axes: bool) -> bo
     if named.as_ref() != Some(sensor) {
         return value.is_none();
     }
-    if value.is_none() && held.is_none() {
+    // The rotation the file holds already (in the other sign, identity
+    // written out, or none at identity): nothing to touch, not even the
+    // sections around it.
+    let source = sensor.source.as_str();
+    let in_file = held.map_or((None, None), |ht| ht.frame_quats(source));
+    let in_file = if axes { in_file.1 } else { in_file.0 };
+    if in_file.map_or_else(
+        renderer::binaural::HeadPose::identity,
+        renderer::binaural::HeadPose::from_quat_array,
+    ) == pose
+    {
         return true;
     }
     let ht = head_tracking_config(render);
-    let (reference, axes_quat) = ht.frame_quats_mut(sensor.source.as_str());
+    let (reference, axes_quat) = ht.frame_quats_mut(source);
     put_rotation(if axes { axes_quat } else { reference }, pose);
-    ht.prune_sensors();
+    ht.prune_sensor(source);
+    // An address the file names, calibrated itself now, is the sensor
+    // calibrated last: no other is remembered next to it.
+    if value.is_some()
+        && sensor.source == renderer::binaural::HeadTrackingSource::Osc
+        && ht
+            .osc_address
+            .as_deref()
+            .is_some_and(|a| !a.trim().is_empty())
+    {
+        ht.osc_sensor = None;
+    }
     true
 }
 
@@ -2064,14 +2085,39 @@ mod tests {
         assert!(persist_ops(&control, &[PersistOp::HEAD_AXES]));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 
-        // A sensor only the command line names: identity's other sign is
-        // neutral, nothing to save, as identity is.
-        control.live.write().binaural.tracking.address = Some("/cli".into());
-        capture(&|f| f.reference = HeadPose::from_quat(-1.0, 0.0, 0.0, 0.0));
+        // The exact negation of the stored value, normalised again: the
+        // same rotation, short of rounding.
+        capture(&|f| f.reference = HeadPose::from_quat_array(turned).normalized());
+        capture(&|f| {
+            let held = HeadPose::from_quat_array(turned.map(|c| -c));
+            f.reference = HeadPose::from_quat(held.w, held.x, held.y, held.z);
+        });
         assert!(persist_ops(&control, &[PersistOp::HEAD_CENTER]));
-        capture(&|f| f.axes = HeadPose::from_quat(-1.0, 0.0, 0.0, 0.0));
-        assert!(persist_ops(&control, &[PersistOp::HEAD_AXES]));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        // A sensor only the command line names: identity's other sign, and
+        // a pure real part off by rounding, are neutral, nothing to save,
+        // as identity is.
+        control.live.write().binaural.tracking.address = Some("/cli".into());
+        for w in [-1.0, 0.99, -0.99] {
+            capture(&|f| f.reference = HeadPose::from_quat(w, 0.0, 0.0, 0.0));
+            assert!(persist_ops(&control, &[PersistOp::HEAD_CENTER]), "{w}");
+            capture(&|f| f.axes = HeadPose::from_quat(w, 0.0, 0.0, 0.0));
+            assert!(persist_ops(&control, &[PersistOp::HEAD_AXES]), "{w}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        // A neutral recenter of a named sensor, which removes its stored
+        // reference, leaves another sensor's empty entry as the file has
+        // it.
+        let sony = format!("{text}      sensors:\n        sony: {{}}\n");
+        std::fs::write(&path, &sony).unwrap();
+        control.live.write().binaural.tracking.address = Some("/a".into());
+        capture(&|f| f.reference = HeadPose::identity());
+        assert!(persist_ops(&control, &[PersistOp::HEAD_CENTER]));
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("reference_quat"), "{written}");
+        assert!(written.contains("sony: {}"), "{written}");
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -2251,6 +2297,43 @@ mod tests {
         assert_eq!(ht.reference_quat, Some(tried));
         std::fs::write(&path, saved).unwrap();
 
+        // /tried saved while only tried, then calibrated by a targeted write:
+        // it is the sensor calibrated last in the file too, and a flag
+        // turning tracking off keeps it with its calibration.
+        std::fs::write(
+            &path,
+            "render:\n  binaural:\n    head_tracking:\n      osc_address: /tried\n      osc_sensor: /saved\n",
+        )
+        .unwrap();
+        let control = seeded(&path);
+        assert_eq!(
+            control.live.read().binaural.tracking.address.as_deref(),
+            Some("/tried")
+        );
+        recenter_at(&control, 45.0);
+        assert!(persist_ops(&control, &[PersistOp::HEAD_CENTER]));
+        let file = renderer::config::Config::load(&path)
+            .unwrap()
+            .render
+            .unwrap();
+        let ht = tracking_of(&file);
+        assert_eq!(
+            ht.osc_sensor, None,
+            "/saved still remembered next to /tried"
+        );
+        let tried = ht.reference_quat.expect("/tried's reference");
+        let mut render = file.clone();
+        store_client_values(
+            &mut render,
+            &[("head_tracking_osc_address", RawOptionValue::Str(""))],
+            &env,
+        );
+        renderer::options::adopt_saved_frames(&mut render, Some(&file), Some(&file));
+        let ht = tracking_of(&render);
+        assert_eq!(ht.osc_sensor.as_deref(), Some("/tried"));
+        assert_eq!(ht.reference_quat, Some(tried));
+        std::fs::write(&path, saved).unwrap();
+
         // A flag trying /tried over the saved file, whose frames the
         // command line does not read: /saved stays remembered next to it.
         let mut render = renderer::config::Config::load(&path)
@@ -2310,15 +2393,19 @@ mod tests {
             .expect("/new's reference saved");
         set("/tried");
         // A neutral capture there is no frame to remember either, in
-        // either sign of identity.
-        set("/minus");
-        control
-            .live
-            .write()
-            .binaural
-            .tracking
-            .capture(|f| f.reference = renderer::binaural::HeadPose::from_quat(-1.0, 0.0, 0.0, 0.0))
-            .unwrap();
+        // either sign of identity, short of rounding.
+        for (address, w) in [("/minus", -1.0), ("/round", 0.99)] {
+            set(address);
+            control
+                .live
+                .write()
+                .binaural
+                .tracking
+                .capture(|f| {
+                    f.reference = renderer::binaural::HeadPose::from_quat(w, 0.0, 0.0, 0.0)
+                })
+                .unwrap();
+        }
         set("/reset");
         control
             .live

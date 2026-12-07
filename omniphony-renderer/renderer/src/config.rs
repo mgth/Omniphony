@@ -976,6 +976,16 @@ impl HeadTrackingConfig {
         (&mut sensor.reference_quat, &mut sensor.axes_quat)
     }
 
+    /// [`Self::prune_sensors`] for the entry of `source` alone: a write of
+    /// one sensor's frame leaves the others' entries as the file has them.
+    pub fn prune_sensor(&mut self, source: &str) {
+        if self.sensors.known.get(source).is_some_and(|s| {
+            s.reference_quat.is_none() && s.axes_quat.is_none() && s.extra.is_empty()
+        }) {
+            self.sensors.known.remove(source);
+        }
+    }
+
     /// Drop the sensors of this build's sources that hold nothing, to keep
     /// the YAML clean. Another name is not ours to remove.
     pub fn prune_sensors(&mut self) {
@@ -2225,11 +2235,21 @@ pub fn running_profile_name(config_path: &Path) -> Option<String> {
 /// may list one deleted since, or miss one created since), and the running
 /// one, active. Where the file has another profile active (a handoff
 /// restored over a file switched meanwhile), the view names it too
-/// ([`Config::profiles_info_running`]).
+/// ([`Config::profiles_info_running`]). No file is no profile but the
+/// running one.
 pub fn running_profiles_info(
     config_path: &Path,
     running: &str,
 ) -> crate::live_params::ProfilesInfo {
+    // No file: no profile but the running one (an empty file is another
+    // matter, the implicit `default` profile).
+    if !config_path.exists() {
+        return crate::live_params::ProfilesInfo {
+            active: running.to_string(),
+            names: vec![running.to_string()],
+            file_active: None,
+        };
+    }
     Config::load_or_default(config_path).profiles_info_running(running)
 }
 
@@ -3614,6 +3634,20 @@ mod profile_tests {
             cfg.render.as_ref().unwrap().render_backend.as_deref(),
             Some("vbap")
         );
+    }
+
+    /// The profiles of a file that does not exist are the running one
+    /// alone; an empty file has its implicit `default` too.
+    #[test]
+    fn a_missing_file_lists_only_the_running_profile() {
+        let dir = std::env::temp_dir().join(format!("orender-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        assert_eq!(running_profiles_info(&path, "a").names, ["a"]);
+        std::fs::write(&path, "{}\n").unwrap();
+        assert_eq!(running_profiles_info(&path, "a").names, ["a", "default"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A refused rename changes nothing: a file whose active profile has
