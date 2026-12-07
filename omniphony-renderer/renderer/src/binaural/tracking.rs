@@ -526,13 +526,18 @@ impl SensorId {
 /// sensor ([`HeadTracking::frames`]). Shared on copy: a write of the live
 /// params clones them whole, the render thread's rare ones included, and a
 /// clone must not allocate; a capture or a read copies the list on write.
-/// Bounded: past [`KnownFrames::MAX`] sensors a new one is refused, and
-/// every frame learnt stays (a capture reports the refusal).
+/// Bounded: past [`KnownFrames::MAX`] sensors with a frame learnt (not
+/// neutral) a new one is refused, and every frame learnt stays (a capture
+/// reports the refusal). A neutral frame is kept too, so that a Save writes
+/// it over what the file holds (the running config's sensors), but
+/// under its own bound of as many: a sensor never calibrated, seeded neutral
+/// at boot, takes no room from the ones the user calibrates.
 #[derive(Debug, Clone, Default)]
 pub struct KnownFrames(Arc<Vec<(SensorId, SensorFrame)>>);
 
 impl KnownFrames {
-    /// Sensors kept; one per OSC address and Sony port tried in a session.
+    /// Sensors kept with a frame learnt; one per OSC address and Sony port
+    /// calibrated in a session. As many again are kept neutral.
     pub const MAX: usize = 16;
 
     /// The frame of `sensor`, if one was captured or read.
@@ -540,17 +545,27 @@ impl KnownFrames {
         self.0.iter().find(|(id, _)| id == sensor).map(|(_, f)| *f)
     }
 
-    /// Record `frame` as `sensor`'s. `false`, and nothing changed, for a
-    /// sensor not known yet once [`MAX`](Self::MAX) are.
+    /// Record `frame` as `sensor`'s. `false`, and nothing changed, when
+    /// that would keep more than [`MAX`](Self::MAX) frames learnt, or as
+    /// many neutral ones.
     pub fn set(&mut self, sensor: SensorId, frame: SensorFrame) -> bool {
-        if let Some(at) = self.0.iter().position(|(id, _)| *id == sensor) {
-            Arc::make_mut(&mut self.0)[at].1 = frame;
-            return true;
+        let neutral = frame == SensorFrame::default();
+        let at = self.0.iter().position(|(id, _)| *id == sensor);
+        let same_kind = at.is_some_and(|at| (self.0[at].1 == SensorFrame::default()) == neutral);
+        if !same_kind {
+            let alike = self
+                .0
+                .iter()
+                .filter(|(_, f)| (*f == SensorFrame::default()) == neutral)
+                .count();
+            if alike >= Self::MAX {
+                return false;
+            }
         }
-        if self.0.len() >= Self::MAX {
-            return false;
+        match at {
+            Some(at) => Arc::make_mut(&mut self.0)[at].1 = frame,
+            None => Arc::make_mut(&mut self.0).push((sensor, frame)),
         }
-        Arc::make_mut(&mut self.0).push((sensor, frame));
         true
     }
 
@@ -663,7 +678,7 @@ const NO_SAMPLE: &str = "the head tracker has not sent a pose yet";
 /// an address). No sample is kept then, so [`NO_SAMPLE`] comes first.
 const NO_SENSOR: &str = "no head tracker is in use";
 const FRAMES_FULL: &str =
-    "too many head-tracking sensors calibrated in this session; restart to calibrate another";
+    "too many head-tracking sensors recorded in this session; restart to capture from another";
 
 impl HeadTracking {
     /// Whether the next Save replaces the stored source with the live one
@@ -720,8 +735,8 @@ impl HeadTracking {
         let mut frame = known.unwrap_or_default();
         change(&mut frame);
         // Kept like any other, neutral included, so that it is written over
-        // what a file holds for the sensor. No room for a new sensor: the
-        // capture is refused, whatever its frame, before anything changes.
+        // what a file holds for the sensor. No room for it: the capture is
+        // refused before anything changes.
         if !self.frames.set(sensor.clone(), frame) {
             return Err(FRAMES_FULL);
         }
@@ -1427,28 +1442,76 @@ mod tests {
             ht.ingest(turned, HeadPose::identity(), std::time::Instant::now());
             let recentred = ht.recenter();
             assert_eq!(recentred.is_ok(), n < KnownFrames::MAX, "{n}");
-            // Nor does any other capture of the 17th: a neutral one, a
-            // reset, or a calibration step, which does not advance.
-            let ok = n < KnownFrames::MAX;
-            assert_eq!(ht.calibrate(CalibrationStep::Reset).is_ok(), ok, "{n}");
-            if !ok {
-                ht.ingest(
-                    HeadPose::identity(),
-                    HeadPose::identity(),
-                    std::time::Instant::now(),
-                );
-                assert!(ht.recenter().is_err());
-                assert!(ht.calibrate(CalibrationStep::Front).is_err());
-                assert!(ht.calibrate(CalibrationStep::Left).is_err());
+            if n == KnownFrames::MAX {
                 assert_eq!(ht.captured.as_ref().and_then(|s| s.address()), Some("/s15"));
             }
+            // A reset of the 17th, never captured from, leaves it neutral:
+            // kept apart, not refused for the learnt ones (a reset keeps
+            // the reference, so the 16 others stay learnt).
+            assert!(ht.calibrate(CalibrationStep::Reset).is_ok(), "{n}");
         }
+        ht.ingest(
+            HeadPose::identity(),
+            HeadPose::identity(),
+            std::time::Instant::now(),
+        );
+        assert!(ht.recenter().is_ok());
+        assert_eq!(ht.frame(), SensorFrame::default());
+        // Learnt past the bound, from the 17th's neutral frame: refused,
+        // and it stays neutral.
+        ht.ingest(turned, HeadPose::identity(), std::time::Instant::now());
+        assert!(ht.recenter().is_err());
         assert_eq!(ht.frame(), SensorFrame::default());
         ht.address = Some("/s0".into());
         assert_eq!(ht.frame().reference, turned);
         // A copy shares the list.
         let copy = frames.clone();
         assert!(Arc::ptr_eq(&copy.0, &frames.0));
+    }
+
+    /// Neutral frames (the running config's sensors, seeded at boot; a
+    /// reset) take no room from the sensors the user calibrates, and are
+    /// bounded on their own.
+    #[test]
+    fn neutral_frames_are_bounded_apart_from_learnt_ones() {
+        let mut frames = KnownFrames::default();
+        let learnt = SensorFrame {
+            reference: HeadPose::from_euler_deg(10.0, 0.0, 0.0),
+            axes: HeadPose::identity(),
+        };
+        let osc =
+            |n: usize| SensorId::of(HeadTrackingSource::Osc, Some(&format!("/s{n}")), 0).unwrap();
+        let sony = |port| SensorId::of(HeadTrackingSource::Sony, None, port).unwrap();
+        // Seeded neutral: the default Sony port and Nx.
+        assert!(frames.set(sony(0), SensorFrame::default()));
+        let nx = SensorId::of(HeadTrackingSource::Nx, None, 0).unwrap();
+        assert!(frames.set(nx.clone(), SensorFrame::default()));
+        for n in 0..KnownFrames::MAX {
+            assert!(frames.set(osc(n), learnt), "{n}");
+        }
+        assert!(!frames.set(osc(KnownFrames::MAX), learnt));
+        // A seeded sensor calibrated now is one learnt more: refused.
+        assert!(!frames.set(nx.clone(), learnt));
+        assert_eq!(frames.get(&nx), Some(SensorFrame::default()));
+        // A learnt one reset frees its room.
+        assert!(frames.set(osc(0), SensorFrame::default()));
+        assert!(frames.set(nx.clone(), learnt));
+        // Neutral ones stop at as many.
+        let mut port = 1;
+        while frames
+            .iter()
+            .filter(|(_, f)| *f == SensorFrame::default())
+            .count()
+            < KnownFrames::MAX
+        {
+            assert!(frames.set(sony(port), SensorFrame::default()));
+            port += 1;
+        }
+        assert!(!frames.set(sony(port), SensorFrame::default()));
+        // Nor can a learnt frame be reset past it; it stays learnt.
+        assert!(!frames.set(nx.clone(), SensorFrame::default()));
+        assert_eq!(frames.get(&nx), Some(learnt));
+        assert_eq!(frames.iter().count(), 2 * KnownFrames::MAX);
     }
 
     /// A status is about one selection of a helper: the same source and
