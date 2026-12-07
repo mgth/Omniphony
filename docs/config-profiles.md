@@ -93,10 +93,22 @@ restart-required behaviour elsewhere.
 ## Switching semantics
 
 `switch(new_name)` on the control thread. Switching to the already-active
-name is a strict no-op (state re-broadcast only), and the target profile's
-layout is preflighted first: a profile whose `speaker_layout` file no longer
-loads refuses the switch outright instead of half-applying its parameters on
-the previous layout.
+name is a strict no-op (state re-broadcast only), and the target profile is
+preflighted first: a profile whose `speaker_layout` file no longer loads, or
+whose render options a live re-seed refuses (a malformed room or distance
+model), refuses the switch outright, before anything is written or
+published, instead of half-applying its parameters. A reload in place and
+a standby resume check the state they apply the same way: one the engine
+cannot run changes nothing.
+
+A profile plays as an engine starting on it would, whichever way it comes
+to run (a switch, a reload in place, a standby resume): a profile without
+a layout plays on the layout the host was given explicitly at its start
+(an mpv layout file), else on 7.1.4, not on the layout of the profile left,
+and the
+file's active profile named without a `render:` is the defaults. A switch
+away from that profile, or a rename of it, keeps it as the defaults (an
+empty section), not as a stale mirror.
 
 1. **Unsaved edits** of the outgoing profile are discarded: a profile
    operation never saves behind the user's back
