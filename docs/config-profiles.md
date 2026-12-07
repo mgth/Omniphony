@@ -94,7 +94,8 @@ restart-required behaviour elsewhere.
 
 `switch(new_name)` on the control thread. Switching to the already-active
 name is a strict no-op (state re-broadcast only), and the target profile is
-preflighted first: a profile whose `speaker_layout` file no longer loads, or
+preflighted first: a profile whose `speaker_layout` file no longer loads
+and that embeds no layout to stand in for it (see "Speaker layout" below), or
 whose render options a live re-seed refuses (a malformed room or distance
 model), refuses the switch outright, before anything is written or
 published (the Save of a save-and-switch included), instead of
@@ -128,7 +129,10 @@ takes the target's own layout, and the host's only stands in for a target
 without one. A reload after a switch is a reload: the host's layout wins
 again, and so does a standby resume, which re-reads the handed-over state
 as a start would. Never the layout of the profile left. Whichever layout is chosen
-gets the radius the profile's room in metres stands for.
+gets the radius the profile's room in metres stands for. The host's layout
+file is read again each time it is chosen (a reload, a switch, a resume), as
+a start would read it now; when it no longer loads, the layout last read
+from it plays.
 
 **Stand-in layout.** Only the decoder-less fallback comes up on a layout a
 real start refuses: it exists to report an error, so a host file or a link

@@ -176,8 +176,8 @@ impl NoBridgeRuntime {
         let control = renderer.renderer_control();
         // The host's own layout: it wins at a reload, and a profile without
         // one plays on it.
-        if let Some(layout) = host_layout {
-            control.set_host_layout(layout);
+        if let (Some(layout), Some(path)) = (host_layout, path) {
+            control.set_host_layout(path.to_path_buf(), layout);
         }
         // No bridge hint: the grid is not migrated here, and a save keeps the
         // file's grid keys for the next start with a bridge.

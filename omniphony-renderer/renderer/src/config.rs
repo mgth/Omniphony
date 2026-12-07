@@ -2199,20 +2199,21 @@ pub fn running_profile_name(config_path: &Path) -> Option<String> {
 /// The client-visible profiles view of a host running profile `running`
 /// on `config_path`: the profiles the file has as saved (a handed-over state
 /// may list one deleted since, or miss one created since), and the running
-/// one, active. No file is no profile but the running one.
+/// one, active. A file that is missing, cannot be read or does not parse
+/// has no profile to offer: only the running one is listed (a switch to
+/// any other is refused). A file that loads empty has the implicit
+/// `default` profile.
 pub fn running_profiles_info(
     config_path: &Path,
     running: &str,
 ) -> crate::live_params::ProfilesInfo {
-    // No file: no profile but the running one (an empty file is another
-    // matter, the implicit `default` profile).
-    if !config_path.exists() {
-        return crate::live_params::ProfilesInfo {
+    match Config::load_if_present(config_path) {
+        Ok(Some(config)) => config.profiles_info_running(running),
+        Ok(None) | Err(_) => crate::live_params::ProfilesInfo {
             active: running.to_string(),
             names: vec![running.to_string()],
-        };
+        },
     }
-    Config::load_or_default(config_path).profiles_info_running(running)
 }
 
 /// The `config_status` a host booting on `config_path` publishes: the file's
@@ -3601,7 +3602,7 @@ mod profile_tests {
     /// The profiles of a file that does not exist are the running one
     /// alone; an empty file has its implicit `default` too.
     #[test]
-    fn a_missing_file_lists_only_the_running_profile() {
+    fn a_file_without_profiles_to_offer_lists_only_the_running_one() {
         let dir = std::env::temp_dir().join(format!("orender-names-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3609,6 +3610,13 @@ mod profile_tests {
         assert_eq!(running_profiles_info(&path, "a").names, ["a"]);
         std::fs::write(&path, "{}\n").unwrap();
         assert_eq!(running_profiles_info(&path, "a").names, ["a", "default"]);
+        // A file that does not parse, or cannot be read, has no profile to
+        // offer either: not the `default` a parse fallback would invent.
+        std::fs::write(&path, "render: [not, a, section\n").unwrap();
+        assert_eq!(running_profiles_info(&path, "a").names, ["a"]);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(running_profiles_info(&path, "a").names, ["a"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

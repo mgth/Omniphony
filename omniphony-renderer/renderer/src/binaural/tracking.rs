@@ -529,16 +529,20 @@ impl SensorId {
 /// Bounded: past [`KnownFrames::MAX`] sensors with a frame learnt (not
 /// neutral) a new one is refused, and every frame learnt stays (a capture
 /// reports the refusal). A neutral frame is kept too, so that a Save writes
-/// it over what the file holds (the running config's sensors), but
-/// under its own bound of as many: a sensor never calibrated, seeded neutral
-/// at boot, takes no room from the ones the user calibrates.
+/// it over what the file holds (the running config's sensors), but under
+/// its own bound, [`MAX_NEUTRAL`](KnownFrames::MAX_NEUTRAL): as many for
+/// the user's captures, plus one per source for the sensors seeded neutral
+/// at boot, so that neither takes room from the user's captures.
 #[derive(Debug, Clone, Default)]
 pub struct KnownFrames(Arc<Vec<(SensorId, SensorFrame)>>);
 
 impl KnownFrames {
     /// Sensors kept with a frame learnt; one per OSC address and Sony port
-    /// calibrated in a session. As many again are kept neutral.
+    /// calibrated in a session.
     pub const MAX: usize = 16;
+    /// Sensors kept neutral: as many captured neutral (a sensor already
+    /// aligned with the head), plus the one each source seeds at boot.
+    pub const MAX_NEUTRAL: usize = Self::MAX + HeadTrackingSource::COUNT;
 
     /// The frame of `sensor`, if one was captured or read.
     pub fn get(&self, sensor: &SensorId) -> Option<SensorFrame> {
@@ -546,8 +550,8 @@ impl KnownFrames {
     }
 
     /// Record `frame` as `sensor`'s. `false`, and nothing changed, when
-    /// that would keep more than [`MAX`](Self::MAX) frames learnt, or as
-    /// many neutral ones.
+    /// that would keep more than [`MAX`](Self::MAX) frames learnt, or more
+    /// than [`MAX_NEUTRAL`](Self::MAX_NEUTRAL) neutral ones.
     pub fn set(&mut self, sensor: SensorId, frame: SensorFrame) -> bool {
         let neutral = frame == SensorFrame::default();
         let at = self.0.iter().position(|(id, _)| *id == sensor);
@@ -558,7 +562,12 @@ impl KnownFrames {
                 .iter()
                 .filter(|(_, f)| (*f == SensorFrame::default()) == neutral)
                 .count();
-            if alike >= Self::MAX {
+            let bound = if neutral {
+                Self::MAX_NEUTRAL
+            } else {
+                Self::MAX
+            };
+            if alike >= bound {
                 return false;
             }
         }
@@ -1496,13 +1505,13 @@ mod tests {
         // A learnt one reset frees its room.
         assert!(frames.set(osc(0), SensorFrame::default()));
         assert!(frames.set(nx.clone(), learnt));
-        // Neutral ones stop at as many.
+        // Neutral ones stop at their own bound.
         let mut port = 1;
         while frames
             .iter()
             .filter(|(_, f)| *f == SensorFrame::default())
             .count()
-            < KnownFrames::MAX
+            < KnownFrames::MAX_NEUTRAL
         {
             assert!(frames.set(sony(port), SensorFrame::default()));
             port += 1;
@@ -1511,7 +1520,39 @@ mod tests {
         // Nor can a learnt frame be reset past it; it stays learnt.
         assert!(!frames.set(nx.clone(), SensorFrame::default()));
         assert_eq!(frames.get(&nx), Some(learnt));
-        assert_eq!(frames.iter().count(), 2 * KnownFrames::MAX);
+        assert_eq!(
+            frames.iter().count(),
+            KnownFrames::MAX + KnownFrames::MAX_NEUTRAL
+        );
+    }
+
+    /// The sensors seeded neutral at boot (one per source) take no room
+    /// from the user's captures: 16 sensors calibrated to identity (already
+    /// aligned with the head) and 16 calibrated otherwise all fit.
+    #[test]
+    fn seeded_sensors_leave_every_slot_to_the_users_captures() {
+        let mut frames = KnownFrames::default();
+        let neutral = SensorFrame::default();
+        let learnt = SensorFrame {
+            reference: HeadPose::from_euler_deg(10.0, 0.0, 0.0),
+            axes: HeadPose::identity(),
+        };
+        let osc =
+            |n: usize| SensorId::of(HeadTrackingSource::Osc, Some(&format!("/s{n}")), 0).unwrap();
+        // Seeded: the configured address, the default Sony port and Nx.
+        assert!(frames.set(osc(0), neutral));
+        let sony = SensorId::of(HeadTrackingSource::Sony, None, 0).unwrap();
+        assert!(frames.set(sony, neutral));
+        let nx = SensorId::of(HeadTrackingSource::Nx, None, 0).unwrap();
+        assert!(frames.set(nx, neutral));
+        for n in 1..=KnownFrames::MAX {
+            assert!(frames.set(osc(n), neutral), "aligned {n}");
+        }
+        assert!(!frames.set(osc(KnownFrames::MAX + 1), neutral));
+        for n in 100..100 + KnownFrames::MAX {
+            assert!(frames.set(osc(n), learnt), "calibrated {n}");
+        }
+        assert!(!frames.set(osc(200), learnt));
     }
 
     /// A status is about one selection of a helper: the same source and
