@@ -57,6 +57,10 @@ pub struct NoBridgeSetup {
     pub renderer_params: SpatialRendererParams,
     /// The host's explicit speaker layout file, if it has one.
     pub speaker_layout_path: Option<PathBuf>,
+    /// `speaker_layout_path` is the host's own (an mpv option, a flag), not
+    /// the link of the profile it starts on: a profile without a layout
+    /// plays on it, also one that comes to run later.
+    pub speaker_layout_from_host: bool,
     /// The bridge paths the host itself was asked for; the config's come from
     /// `render_cfg`. Recorded as the live `render.bridge_path(s)`, so a Save
     /// from Studio keeps them instead of erasing them.
@@ -90,6 +94,7 @@ impl NoBridgeSetup {
             config_path,
             render_cfg,
             speaker_layout_path,
+            speaker_layout_from_host: true,
             requested_bridge_paths,
             sample_rate,
             cadence_defaults_hz: (
@@ -130,6 +135,15 @@ impl NoBridgeRuntime {
         )?;
 
         let control = renderer.renderer_control();
+        // The host's own layout, which a profile without one plays on.
+        if setup.speaker_layout_from_host
+            && let Some(layout) = setup
+                .speaker_layout_path
+                .as_deref()
+                .and_then(|path| SpeakerLayout::from_file(path).ok())
+        {
+            control.set_default_layout(layout);
+        }
         // No bridge hint: the grid is not migrated here, and a save keeps the
         // file's grid keys for the next start with a bridge.
         control.keep_grid_as_loaded();
@@ -327,6 +341,38 @@ mod tests {
     /// fallback and its ABI. The reporter this replaces published only the
     /// error, the ABI and the config path/status: a Save from it wrote an
     /// empty `render.bridge_path` and unseeded runtime state into the config.
+    /// A layout the host gives is the one a profile without a layout plays
+    /// on; the link of the profile it starts on is not.
+    #[test]
+    fn only_the_hosts_own_layout_is_the_default_layout() {
+        let (path, render_cfg) = temp_config("host-layout");
+        let file = path.with_file_name("five-one.yaml");
+        let five_one = SpeakerLayout::preset("5.1").unwrap();
+        std::fs::write(&file, serde_yaml_ng::to_string(&five_one).unwrap()).unwrap();
+        for from_host in [true, false] {
+            let mut setup = NoBridgeSetup::embedded(
+                Some(path.clone()),
+                Some(render_cfg.clone()),
+                Some(file.clone()),
+                Vec::new(),
+                48_000,
+                String::new(),
+                None,
+            );
+            setup.speaker_layout_from_host = from_host;
+            let runtime = NoBridgeRuntime::build(setup).expect("no-bridge runtime");
+            let layout = runtime.control().default_layout().unwrap();
+            let expected = if from_host {
+                five_one.clone()
+            } else {
+                SpeakerLayout::preset("7.1.4").unwrap()
+            };
+            let (names, expected) = (layout.speaker_names(), expected.speaker_names());
+            assert_eq!(names, expected, "from host: {from_host}");
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn the_embedded_setup_publishes_the_engine_state_and_the_bridge_error() {
         let (path, render_cfg) = temp_config("embedded");

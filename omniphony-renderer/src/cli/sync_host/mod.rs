@@ -587,8 +587,13 @@ pub struct HostConfig {
     /// folded in), with whether a live-handoff sidecar came with it; `None`
     /// lets the engine read `config_path` itself.
     pub resolved_config: Option<(renderer::config::Config, bool)>,
-    /// A speaker layout file that overrides the config's.
+    /// A speaker layout file that overrides the config's: a flag's, or the
+    /// link of the profile the config runs.
     pub speaker_layout: Option<PathBuf>,
+    /// `speaker_layout` is the host's own (a flag), which a profile without
+    /// a layout then plays on, also when it comes to run later; not the
+    /// link of the profile it started on.
+    pub speaker_layout_from_host: bool,
     /// The channel render mode a host pins, over the config's.
     pub channel_render_mode: Option<renderer::live_params::ChannelRenderMode>,
     /// The decoder bridges, in load order; empty takes the config's, else
@@ -767,6 +772,7 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
             config: Some(resolved.clone()),
             live_restored: *live_restored,
             speaker_layout_path: config.speaker_layout.as_deref(),
+            speaker_layout_from_host: config.speaker_layout_from_host,
             bridge_paths: &config.bridge_paths,
             input_codec: None,
             sample_rate: ENGINE_RATE,
@@ -1749,6 +1755,7 @@ pub fn no_bridge_runtime(
         render_cfg,
         renderer_params,
         speaker_layout_path: config.speaker_layout.clone(),
+        speaker_layout_from_host: config.speaker_layout_from_host,
         requested_bridge_paths: config.bridge_paths.clone(),
         sample_rate: ENGINE_RATE,
         cadence_defaults_hz: CADENCE_DEFAULTS_HZ,
@@ -2681,6 +2688,7 @@ mod tests {
             config_path: None,
             resolved_config: None,
             speaker_layout: None,
+            speaker_layout_from_host: false,
             channel_render_mode: None,
             bridge_paths: Vec::new(),
             input_request: InputRequest {
