@@ -546,6 +546,18 @@ pub struct ReflectionsConfig {
 /// the address and the value format are configurable.
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct HeadTrackingConfig {
+    /// Where poses come from: `"osc"` (default: the OSC address below),
+    /// `"nx"` or `"sony"` (tracker hardware, read by the `omniphony-tracker`
+    /// helper; this version stores the choice but starts no helper, so those
+    /// two feed no pose yet). A value this build does not know is kept as
+    /// written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// UDP port of the Sony Head Tracker app (`sony` source). Absent → 4243.
+    /// Read wider than a port, so a value out of range does not fail the
+    /// file: the option brings it into [1, 65535].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sony_port: Option<i64>,
     /// OSC address carrying the head orientation. Empty/None → tracking disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_address: Option<String>,
@@ -1807,6 +1819,35 @@ mod tests {
             !yaml.contains("smoothing") && !yaml.contains("invert"),
             "None should omit the keys: {yaml}"
         );
+    }
+
+    #[test]
+    fn head_tracking_helper_keys_round_trip_and_omit_when_absent() {
+        let yaml = "source: nx\nsony_port: 5000\nosc_address: /rot\nfuture_key: 1\n";
+        let ht: HeadTrackingConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(ht.source.as_deref(), Some("nx"));
+        assert_eq!(ht.sony_port, Some(5000));
+        assert_eq!(ht.osc_address.as_deref(), Some("/rot"));
+        assert_eq!(ht.extra.len(), 1, "only the unknown key lands in extra");
+        let back = serde_yaml_ng::to_string(&ht).unwrap();
+        assert!(back.contains("future_key"), "unknown key dropped: {back}");
+
+        let bare = serde_yaml_ng::to_string(&HeadTrackingConfig::default()).unwrap();
+        assert!(
+            !bare.contains("source") && !bare.contains("sony"),
+            "None should omit the keys: {bare}"
+        );
+    }
+
+    /// A port out of a port's range still loads the file (the option brings
+    /// it into range).
+    #[test]
+    fn head_tracking_port_out_of_range_still_loads_the_file() {
+        for port in ["0", "65536", "-5", "9999999999"] {
+            let yaml = format!("source: sony\nsony_port: {port}\n");
+            let ht: HeadTrackingConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+            assert_eq!(ht.sony_port, Some(port.parse().unwrap()));
+        }
     }
 
     #[test]

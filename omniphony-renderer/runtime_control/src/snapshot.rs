@@ -386,7 +386,20 @@ pub fn build_renderer_state_json(
                 "z": live.binaural.head_pose.z
             },
             "tracking": {
-                "address": live.binaural.tracking.address,
+                // Where poses come from (`osc`, `nx`, `sony`); the OSC
+                // address and format below are kept whatever it is.
+                "source": live.binaural.tracking.source.as_str(),
+                "sonyPort": live.binaural.tracking.sony_port,
+                // The tracker helper's status. This version starts no
+                // helper, so it is always `off`; the field is the contract
+                // clients read from the version that runs it.
+                "helper": {
+                    "state": "off",
+                    "device": null,
+                    "battery": null,
+                    "message": null,
+                },
+                "address": live.binaural.tracking.address.as_deref(),
                 "format": live.binaural.tracking.format.as_str(),
                 "smoothing": live.binaural.tracking.smoothing,
                 "invert": live.binaural.tracking.invert,
@@ -833,6 +846,22 @@ pub fn build_live_state_bundle_with_host(
             args: vec![OscType::String(renderer_state_json)],
         }),
         OscPacket::Message(OscMessage {
+            // The pose in use, with the state it belongs to. The dedicated
+            // channel only speaks while a feed sends poses: a pose a change
+            // of sensor put back to the front, or one set by hand or by a
+            // recenter, has no later packet to tell it.
+            addr: crate::osc_contract::STATE_HEAD_POSE.to_string(),
+            args: [
+                live.binaural.head_pose.w,
+                live.binaural.head_pose.x,
+                live.binaural.head_pose.y,
+                live.binaural.head_pose.z,
+            ]
+            .into_iter()
+            .map(OscType::Float)
+            .collect(),
+        }),
+        OscPacket::Message(OscMessage {
             addr: crate::osc_contract::STATE_LAYOUT.to_string(),
             args: vec![OscType::String(layout_json)],
         }),
@@ -1261,5 +1290,108 @@ mod hrir_params_tests {
         assert_eq!(prtf["freqScalePct"], 95);
         assert_eq!(prtf["depthPct"], 40);
         assert!(hrir_params_json(&HrirSource::SafKemar).is_null());
+    }
+}
+
+#[cfg(test)]
+mod head_pose_tests {
+    use super::*;
+    use renderer::binaural::{HeadPose, HeadTrackingSource};
+
+    /// The pose in the live-state bundle's `/state/head_pose`.
+    fn published(control: &Arc<RendererControl>) -> Vec<f32> {
+        build_live_state_bundle(control, false, false)
+            .into_iter()
+            .find_map(|packet| match packet {
+                OscPacket::Message(m) if m.addr == crate::osc_contract::STATE_HEAD_POSE => Some(
+                    m.args
+                        .into_iter()
+                        .filter_map(|a| a.float())
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .expect("the bundle carries the pose")
+    }
+
+    /// A pose no feed reports reaches the clients with the state: one a
+    /// change of sensor put back to the front, and one set by hand.
+    #[test]
+    fn a_pose_no_feed_reports_reaches_the_clients_with_the_state() {
+        let control = renderer::test_support::fixture_control();
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.address = Some("/rot".into());
+            live.binaural.tracking.smoothing = 0.0;
+        }
+        {
+            let mut live = control.live.write();
+            let current = live.binaural.head_pose;
+            live.binaural.head_pose = live.binaural.tracking.ingest(
+                HeadPose::from_euler_deg(180.0, 0.0, 0.0),
+                current,
+                std::time::Instant::now(),
+            );
+        }
+        assert_ne!(published(&control), vec![1.0, 0.0, 0.0, 0.0]);
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
+        assert_eq!(published(&control), vec![1.0, 0.0, 0.0, 0.0]);
+        let by_hand = HeadPose::from_euler_deg(45.0, 0.0, 0.0);
+        control.live.write().binaural.set_manual_pose(by_hand);
+        assert_eq!(
+            published(&control),
+            vec![by_hand.w, by_hand.x, by_hand.y, by_hand.z]
+        );
+    }
+
+    /// The `binaural.tracking` object of `/state/renderer`, as the bundle
+    /// carries it.
+    fn published_tracking(control: &Arc<RendererControl>) -> serde_json::Value {
+        let json = build_live_state_bundle(control, false, false)
+            .into_iter()
+            .find_map(|packet| match packet {
+                OscPacket::Message(m) if m.addr == crate::osc_contract::STATE_RENDERER => {
+                    m.args.into_iter().find_map(|a| a.string())
+                }
+                _ => None,
+            })
+            .expect("the bundle carries the renderer state");
+        let state: serde_json::Value = serde_json::from_str(&json).unwrap();
+        state["binaural"]["tracking"].clone()
+    }
+
+    /// Revision 12's tracking status reaches the clients: the source in use,
+    /// the Sony port, and the helper object, whole, with its three null
+    /// fields present rather than left out.
+    #[test]
+    fn the_renderer_state_carries_the_tracking_source_port_and_helper() {
+        let control = renderer::test_support::fixture_control();
+        let helper_off = serde_json::json!({
+            "state": "off",
+            "device": null,
+            "battery": null,
+            "message": null,
+        });
+        let tracking = published_tracking(&control);
+        assert_eq!(tracking["source"], "osc");
+        assert_eq!(tracking["sonyPort"], renderer::binaural::DEFAULT_SONY_PORT);
+        assert_eq!(tracking["helper"], helper_off);
+
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.source = HeadTrackingSource::Sony;
+            live.binaural.tracking.sony_port = 5000;
+        }
+        let tracking = published_tracking(&control);
+        assert_eq!(tracking["source"], "sony");
+        assert_eq!(tracking["sonyPort"], 5000);
+        let helper = tracking["helper"].as_object().expect("an object");
+        for key in ["device", "battery", "message"] {
+            assert_eq!(helper.get(key), Some(&serde_json::Value::Null), "{key}");
+        }
+        assert_eq!(tracking["helper"], helper_off);
+
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
+        assert_eq!(published_tracking(&control)["source"], "nx");
     }
 }
