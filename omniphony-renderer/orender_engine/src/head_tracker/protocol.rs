@@ -107,32 +107,76 @@ fn parse_pose(rest: &str) -> Option<HeadPose> {
     HeadTrackingFormat::Quat.parse(&values)
 }
 
+/// Each field is decoded on its own ([`field`]): a value this engine cannot
+/// read (a number beyond an `f64`, a wrong type), in an optional field or in
+/// a field it does not know, loses that field only, never the state.
 fn parse_status(rest: &str) -> Option<HelperStatus> {
-    let json: serde_json::Value = serde_json::from_str(rest.trim()).ok()?;
+    let rest = rest.trim();
     // `off` and `missing` are the engine's own words, never the helper's:
     // `HelperState::parse` does not know them.
-    let state = HelperState::parse(json.get("state")?.as_str()?)?;
+    let state = HelperState::parse(&field::<String>(rest, "state")?)?;
     // Surrounding whitespace is no part of a name or a message, and a text
     // with nothing else is none: a blank device name is no name (the
     // engine compares names to tell devices apart).
     let text = |key: &str| {
-        json.get(key)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().take(MAX_TEXT_CHARS).collect::<String>())
+        let value = field::<String>(rest, key)?;
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.chars().take(MAX_TEXT_CHARS).collect::<String>())
     };
     Some(HelperStatus {
         state,
         device: text("device"),
-        battery: json
-            .get("battery")
-            .and_then(|v| v.as_f64())
+        battery: field::<f64>(rest, "battery")
             .filter(|v| (0.0..=100.0).contains(v))
             // `-0.0` passes the bound: shown as 0, not "-0".
             .map(|v| v.abs() as f32),
         message: text("message"),
     })
+}
+
+/// The value of `key` in the JSON object `json`, read as a `T`; every other
+/// field is skipped unread (its numbers are not converted). `None` when
+/// `json` is no object, `key` is absent, or its value is no `T`. A key given
+/// twice counts by its last value; one of its values that is no `T` makes it
+/// `None`.
+fn field<T: serde::de::DeserializeOwned>(json: &str, key: &str) -> Option<T> {
+    use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+    use std::marker::PhantomData;
+
+    struct Field<'k, T>(&'k str, PhantomData<T>);
+
+    impl<'de, T: serde::de::DeserializeOwned> Visitor<'de> for Field<'_, T> {
+        type Value = Option<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Option<T>, M::Error> {
+            let mut found = None;
+            while let Some(name) = map.next_key::<String>()? {
+                if name == self.0 {
+                    found = Some(map.next_value::<T>()?);
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(found)
+        }
+    }
+
+    impl<'de, T: serde::de::DeserializeOwned> DeserializeSeed<'de> for Field<'_, T> {
+        type Value = Option<T>;
+
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Option<T>, D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(json);
+    let value = Field(key, PhantomData).deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    value
 }
 
 /// A device name or message longer than this is cut: it is shown, not read.
@@ -268,6 +312,37 @@ mod tests {
         ] {
             assert_eq!(parse_line(line), HelperLine::Other, "{line:?}");
         }
+    }
+
+    /// A number too large for an `f64` loses its own field only: in the
+    /// battery it reads as unknown, in a field the engine does not know it
+    /// is skipped, and the state and the other fields are kept.
+    #[test]
+    fn an_unreadable_number_loses_its_field_only() {
+        let HelperLine::Status(status) =
+            parse_line(r#"S {"state":"stale","device":"Nx","battery":1e400}"#)
+        else {
+            panic!("refused");
+        };
+        assert_eq!(status.state, HelperState::Stale);
+        assert_eq!(status.battery, None);
+        assert_eq!(status.device.as_deref(), Some("Nx"));
+        let HelperLine::Status(status) =
+            parse_line(r#"S {"state":"error","later":1e400,"message":"no adapter","battery":50}"#)
+        else {
+            panic!("refused");
+        };
+        assert_eq!(status.state, HelperState::Error);
+        assert_eq!(status.message.as_deref(), Some("no adapter"));
+        assert_eq!(status.battery, Some(50.0));
+        // Nested and of any kind, an unknown field is skipped.
+        let HelperLine::Status(status) =
+            parse_line(r#"S {"extra":{"a":[1e400,"x",null]},"state":"receiving","device":7}"#)
+        else {
+            panic!("refused");
+        };
+        assert_eq!(status.state, HelperState::Receiving);
+        assert_eq!(status.device, None);
     }
 
     /// Every state the helper may report reads back as itself.
