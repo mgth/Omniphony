@@ -207,13 +207,15 @@ follow the same reading (the cartesian columns stay the room position).
 described below. `nx` (Waves Nx Head Tracker) and `sony` (Sony's Head Tracker
 app) are read by the `omniphony-tracker` helper, which this version stores and
 publishes as a choice but does not start yet: under them OSC poses are
-ignored, a recenter or calibration step is refused for want of a pose, and
+ignored, a recenter or calibration step is refused for want of a pose
+(answered `not_applied`), and
 `binaural.tracking.helper.state` stays `off`. The helper is found where it is
 installed (next to the executable, next to the engine library, the
 folder of `$ORENDER_LIBRARY`, the per-user engine directory, then
 `PATH`) or at the full path in the environment variable
 `ORENDER_TRACKER_HELPER`; there is no setting for it (see the
-[control contract](../docs/osc-control-contract.md#tracker-helper)). Changing the source, the OSC
+[control contract](../docs/osc-control-contract.md#tracker-helper)).
+Changing the source, the OSC
 address under `osc` or the Sony port under `sony` returns the head to the
 front unless the pose was set by hand.
 

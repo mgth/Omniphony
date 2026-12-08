@@ -1343,4 +1343,55 @@ mod head_pose_tests {
             vec![by_hand.w, by_hand.x, by_hand.y, by_hand.z]
         );
     }
+
+    /// The `binaural.tracking` object of `/state/renderer`, as the bundle
+    /// carries it.
+    fn published_tracking(control: &Arc<RendererControl>) -> serde_json::Value {
+        let json = build_live_state_bundle(control, false, false)
+            .into_iter()
+            .find_map(|packet| match packet {
+                OscPacket::Message(m) if m.addr == crate::osc_contract::STATE_RENDERER => {
+                    m.args.into_iter().find_map(|a| a.string())
+                }
+                _ => None,
+            })
+            .expect("the bundle carries the renderer state");
+        let state: serde_json::Value = serde_json::from_str(&json).unwrap();
+        state["binaural"]["tracking"].clone()
+    }
+
+    /// Revision 12's tracking status reaches the clients: the source in use,
+    /// the Sony port, and the helper object, whole, with its three null
+    /// fields present rather than left out.
+    #[test]
+    fn the_renderer_state_carries_the_tracking_source_port_and_helper() {
+        let control = renderer::test_support::fixture_control();
+        let helper_off = serde_json::json!({
+            "state": "off",
+            "device": null,
+            "battery": null,
+            "message": null,
+        });
+        let tracking = published_tracking(&control);
+        assert_eq!(tracking["source"], "osc");
+        assert_eq!(tracking["sonyPort"], renderer::binaural::DEFAULT_SONY_PORT);
+        assert_eq!(tracking["helper"], helper_off);
+
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.source = HeadTrackingSource::Sony;
+            live.binaural.tracking.sony_port = 5000;
+        }
+        let tracking = published_tracking(&control);
+        assert_eq!(tracking["source"], "sony");
+        assert_eq!(tracking["sonyPort"], 5000);
+        let helper = tracking["helper"].as_object().expect("an object");
+        for key in ["device", "battery", "message"] {
+            assert_eq!(helper.get(key), Some(&serde_json::Value::Null), "{key}");
+        }
+        assert_eq!(tracking["helper"], helper_off);
+
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
+        assert_eq!(published_tracking(&control)["source"], "nx");
+    }
 }
