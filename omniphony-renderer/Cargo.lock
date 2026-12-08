@@ -1641,6 +1641,7 @@ dependencies = [
  "aws-lc-rs",
  "bridge_api",
  "example_backend",
+ "libc",
  "live_log",
  "log",
  "omniphony-osc-contract",
@@ -1654,10 +1655,12 @@ dependencies = [
  "runtime_control",
  "rustls",
  "script_backend",
+ "serde",
  "serde_json",
  "serde_yaml_ng",
  "socket2",
  "sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

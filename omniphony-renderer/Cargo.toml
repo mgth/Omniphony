@@ -70,6 +70,9 @@ serde_yaml_ng = "0.10"
 # Socket options std does not expose (the UDP send buffer). Pure Rust over
 # libc / windows-sys, both already in the lockfile.
 socket2 = "0.6"
+# Windows API bindings (the head-tracker helper lookup asks the loader which
+# module holds the engine). Already in the lockfile through socket2.
+windows-sys = "0.61"
 # The build scripts' BUILD_TIMESTAMP. Already in the build graph through
 # vergen; replaces chrono (unmaintained, RUSTSEC-2026-0543).
 time = { version = "0.3.47", default-features = false, features = ["std"] }

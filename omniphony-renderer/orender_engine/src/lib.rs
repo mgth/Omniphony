@@ -20,6 +20,7 @@ pub mod diag_cadence;
 pub mod engine;
 pub mod events;
 pub mod frame_pipeline;
+pub mod head_tracker;
 pub mod object_gen;
 pub mod osc;
 pub mod osc_settings;
