@@ -233,3 +233,42 @@ is accepted, and what would close it.
   device's command format, and a longer `--secs` settles the doubt. Closed
   by a verdict based on the measured cadence, saying "inconclusive" when
   the observation is too short.
+- **Embedded host: decoder-less fallback after a yield** (accepted
+  2026-12-07, mgth/Omniphony#914). When an embedded host makes a standalone
+  engine yield from profile A and its decoder or bridge then fails to load,
+  the decoder-less fallback advertises A but runs the settings it read
+  before the yield (those of the file's active profile), and a Save then
+  writes them into A. Accepted because it needs a handoff with unsaved
+  state, a file whose active profile differs, and a decoder that fails to
+  load in the same start; the fallback takes its inputs outside what #914
+  changes, and the mix-up is visible in the Studio before a Save. Closed by
+  mgth/Omniphony#945 (the fallback takes the profile name, the settings and
+  the unsaved mark from one configuration), stacked on #914.
+- **Decoder-less runtime: the diagnostic layout can be saved** (accepted
+  2026-12-07, mgth/Omniphony#914). When the configured speaker-layout file
+  cannot be loaded at an embedded start, the decoder-less runtime shows a
+  7.1.4 layout to report the error; a Save, a save-and-switch, a profile
+  creation or a handoff from that runtime then stores those twelve speakers
+  in place of the configured link. Accepted because it predates #914 (on
+  main the decoder-less runtime already played 7.1.4 and Save embedded it),
+  needs a layout file missing at start and a save before the next restart,
+  and is repaired by restoring the link. Closed by mgth/Omniphony#949,
+  stacked on #914: a substituted layout is marked as such and is kept out
+  of saves, profile copies and handoffs until the configured layout loads
+  or one is chosen explicitly.
+- **Embedded host: room scale lost with a non-unit width ratio** (accepted
+  2026-12-07, mgth/Omniphony#914). A configuration saved from the command
+  line with a non-unit room ratio (`--room-ratio 2,3,1` for an 8 m room)
+  does not carry the physical scale: an embedded host that restarts from it
+  with an implicit layout, a restored layout link or an explicit host
+  layout comes back at a 1 m radius, and the next live Save writes the
+  shrunken dimensions (a 4 m width and a 3 m front distance where 16 m and
+  12 m were expected). An embedded layout or a working link keeps the
+  scale. Accepted because it needs a non-unit width ratio, a command-line
+  save and an embedded restart before the next live Save, a unit ratio
+  loses nothing, it predates #914 (on main every command-line save drops
+  the metres, whatever the ratio), and keeping the scale takes a stored
+  value of its own for every layout source, which is a new mechanism
+  rather than a fix to what #914 changes. Closed by mgth/Omniphony#955
+  (the scale is stored next to a room kept in ratios and read by every
+  layout source), stacked on #914.

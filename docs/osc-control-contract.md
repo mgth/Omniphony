@@ -913,9 +913,10 @@ these: it applied a recenter even before any pose had arrived, and only logged
 a refused or malformed calibration step.
 
 There is no address or `config.yaml` key for the helper's path: the helper is
-an executable the engine starts, and the configuration file and the control
-port are shared by every local account, so neither may choose what another
-account's player runs. The engine finds `omniphony-tracker` where it is
+an executable the engine starts, the control port is open to every local
+account, and the configuration file may be shared too (machine-wide by
+default on Windows; a per-user file by default on Unix), so neither may choose
+what another account's engine runs. The engine finds `omniphony-tracker` where it is
 installed: next to the executable, next to the engine library (the loaded
 module's folder, the folder of `$ORENDER_LIBRARY`, then the per-user engine
 directory), then `PATH`, only in absolute folders and, on Unix, skipping a
