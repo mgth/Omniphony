@@ -60,9 +60,12 @@ pub enum OscControlMsg {
         address: String,
         args: Vec<OscType>,
     },
-    /// A chunk of a large transfer, `bytes` of it reserved in the listener's
-    /// send window (see `crate::osc::SendWindow`).
-    SendArgsCounted {
+    /// One message of the chunked upload `transfer`, its `begin` the `first`
+    /// (see `crate::osc::Control::SendUpload`); `bytes` of it reserved in
+    /// the listener's send window (see `crate::osc::SendWindow`).
+    SendUpload {
+        transfer: u64,
+        first: bool,
         address: String,
         args: Vec<OscType>,
         bytes: usize,
@@ -268,11 +271,15 @@ pub fn send_control(tx: &ControlTx, msg: OscControlMsg) {
             args: vec![OscType::Float(a), OscType::Float(b), OscType::Float(c)],
         },
         OscControlMsg::SendArgs { address, args } => Control::Send { address, args },
-        OscControlMsg::SendArgsCounted {
+        OscControlMsg::SendUpload {
+            transfer,
+            first,
             address,
             args,
             bytes,
-        } => Control::SendCounted {
+        } => Control::SendUpload {
+            transfer,
+            first,
             address,
             args,
             bytes,

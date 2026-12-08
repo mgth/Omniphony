@@ -732,3 +732,353 @@ fn an_uploaded_filter_and_a_session_bypass_reach_the_studio() {
     while speakers(&mut studio)["correctionBypassed"] != false {}
     assert!(!control.measurement.filters_bypass_requested());
 }
+
+// ── The HRTF upload, through the listener ───────────────────────────────────
+//
+// What only the listener does: take the sender from the packet, answer every
+// refusal to it, leave a bundle's content undispatched, and drop a
+// connection's transfer when its reader says it closed. No transfer is ever
+// completed here (that would write under the user's configuration): what
+// became of one is read from the refusal its owner's wrong `end` gets, which
+// says how much of it was received.
+
+/// A datagram client: one socket, as the engine sees one. Not connected:
+/// the engine answers from its sending socket, another port.
+struct Datagrams {
+    socket: std::net::UdpSocket,
+    port: u16,
+}
+
+impl Datagrams {
+    fn new(port: u16) -> Self {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        Self { socket, port }
+    }
+
+    fn send_packet(&self, packet: &OscPacket) {
+        self.socket
+            .send_to(
+                &rosc::encoder::encode(packet).unwrap(),
+                ("127.0.0.1", self.port),
+            )
+            .unwrap();
+    }
+
+    fn send(&self, addr: &str, args: Vec<OscType>) {
+        self.send_packet(&OscPacket::Message(OscMessage {
+            addr: addr.to_string(),
+            args,
+        }));
+    }
+
+    fn until(&self, last: &str) -> Option<Vec<OscMessage>> {
+        let mut messages = Vec::new();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let len = self.socket.recv(&mut buf).ok()?;
+            let (_, packet) = rosc::decoder::decode_udp(&buf[..len]).expect("an OSC packet");
+            let mut found = false;
+            flatten(packet, &mut |msg| {
+                found |= msg.addr == last;
+                messages.push(msg);
+            });
+            if found {
+                return Some(messages);
+            }
+        }
+    }
+}
+
+fn upload_begin(name: &str, total: i32) -> (&'static str, Vec<OscType>) {
+    (
+        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
+        vec![OscType::String(name.into()), OscType::Int(total)],
+    )
+}
+
+fn upload_chunk(seq: i32, data: &[u8]) -> (&'static str, Vec<OscType>) {
+    (
+        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK,
+        vec![OscType::Int(seq), OscType::Blob(data.to_vec())],
+    )
+}
+
+fn upload_end(chunks: i32) -> (&'static str, Vec<OscType>) {
+    (
+        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
+        vec![OscType::Int(chunks)],
+    )
+}
+
+/// The refusals in `messages`, as (address refused, code, message).
+fn refusals(messages: &[OscMessage]) -> Vec<(String, String, String)> {
+    let text = |arg: Option<&OscType>| match arg {
+        Some(OscType::String(text)) => text.clone(),
+        other => panic!("a string, not {other:?}"),
+    };
+    messages
+        .iter()
+        .filter(|m| m.addr == osc_contract::STATE_CONTROL_ERROR)
+        .map(|m| {
+            (
+                text(m.args.first()),
+                text(m.args.get(1)),
+                text(m.args.get(2)),
+            )
+        })
+        .collect()
+}
+
+/// What a stream client is refused of `controls`, sent in order.
+fn stream_refusals(
+    client: &mut Client,
+    controls: Vec<(&'static str, Vec<OscType>)>,
+) -> Vec<(String, String, String)> {
+    for (addr, args) in controls {
+        client.send(addr, args);
+    }
+    client.send(osc_contract::SYNC, vec![]);
+    refusals(
+        &client
+            .until(osc_contract::SYNC_ACK)
+            .expect("the sync is acked"),
+    )
+}
+
+/// What a datagram client is refused of `packets`, sent in order.
+fn datagram_refusals(client: &Datagrams, packets: Vec<OscPacket>) -> Vec<(String, String, String)> {
+    for packet in &packets {
+        client.send_packet(packet);
+    }
+    client.send(osc_contract::SYNC, vec![]);
+    refusals(
+        &client
+            .until(osc_contract::SYNC_ACK)
+            .expect("the sync is acked"),
+    )
+}
+
+fn message((addr, args): (&'static str, Vec<OscType>)) -> OscPacket {
+    OscPacket::Message(OscMessage {
+        addr: addr.to_string(),
+        args,
+    })
+}
+
+fn codes(refusals: &[(String, String, String)]) -> Vec<(&str, &str)> {
+    refusals
+        .iter()
+        .map(|(addr, code, _)| (addr.as_str(), code.as_str()))
+        .collect()
+}
+
+const CHUNK: &str = osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK;
+const END: &str = osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END;
+const NOT_ALLOWED: &str = osc_contract::CONTROL_ERROR_NOT_ALLOWED;
+const INVALID: &str = osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS;
+
+/// The owner's `end` with a count that is not its transfer's: refused, with
+/// what the transfer held (it is dropped by it).
+fn received_by_the_transfer_of(owner: &mut Client) -> String {
+    let refused = stream_refusals(owner, vec![upload_end(99)]);
+    assert_eq!(codes(&refused), [(END, INVALID)]);
+    refused[0].2.clone()
+}
+
+/// A transfer begun on one connection is that connection's: another
+/// connection's and a datagram client's chunks and `end`s — the one that
+/// gives up included — are each refused to their sender as not allowed, a
+/// bundle carrying the same is not dispatched at all, and the transfer holds
+/// exactly what its owner sent.
+#[test]
+fn an_upload_is_its_senders_whoever_else_sends_its_messages() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let control = fixture_control();
+    let before = control.live.read().binaural.hrir_source.clone();
+    let (sender, port) = listening_sender(&control);
+    let mut owner = Client::connect(port);
+    let mut other = Client::connect(port);
+    let datagrams = Datagrams::new(port);
+
+    assert_eq!(
+        stream_refusals(
+            &mut owner,
+            vec![upload_begin("set.sofa", 8), upload_chunk(0, b"0123")]
+        ),
+        []
+    );
+    assert_eq!(
+        codes(&stream_refusals(
+            &mut other,
+            vec![upload_chunk(1, b"XXXX"), upload_end(-1), upload_end(2)]
+        )),
+        [(CHUNK, NOT_ALLOWED), (END, NOT_ALLOWED), (END, NOT_ALLOWED)]
+    );
+    assert_eq!(
+        codes(&datagram_refusals(
+            &datagrams,
+            vec![
+                message(upload_chunk(1, b"XXXX")),
+                message(upload_end(-1)),
+                // The same in a bundle: its content is not dispatched as
+                // controls, so it is neither applied nor refused.
+                OscPacket::Bundle(rosc::OscBundle {
+                    timetag: rosc::OscTime {
+                        seconds: 0,
+                        fractional: 1,
+                    },
+                    content: vec![message(upload_chunk(1, b"XXXX")), message(upload_end(-1))],
+                }),
+            ]
+        )),
+        [(CHUNK, NOT_ALLOWED), (END, NOT_ALLOWED)]
+    );
+    // The owner's own bundle is no way round either: its chunk is not taken.
+    owner
+        .stream
+        .write_all(
+            &runtime_control::osc_contract::stream::frame(
+                &rosc::encoder::encode(&OscPacket::Bundle(rosc::OscBundle {
+                    timetag: rosc::OscTime {
+                        seconds: 0,
+                        fractional: 1,
+                    },
+                    content: vec![message(upload_chunk(1, b"4567")), message(upload_end(2))],
+                }))
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let held = received_by_the_transfer_of(&mut owner);
+    assert!(held.contains("4/8 bytes, 1/99 chunks"), "{held}");
+    assert_eq!(control.live.read().binaural.hrir_source, before);
+    drop(sender);
+}
+
+/// A connection that closes mid-upload takes its transfer with it, at once
+/// and whatever else the listener is busy with: its reader tells the
+/// listener through the queue. Another connection closing takes nothing.
+#[test]
+fn a_closed_connection_drops_its_upload_and_only_its_own() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let control = fixture_control();
+    let (sender, port) = listening_sender(&control);
+    let mut owner = Client::connect(port);
+    let mut watcher = Client::connect(port);
+
+    assert_eq!(
+        stream_refusals(
+            &mut owner,
+            vec![upload_begin("set.sofa", 8), upload_chunk(0, b"0123")]
+        ),
+        []
+    );
+    assert_eq!(
+        codes(&stream_refusals(
+            &mut watcher,
+            vec![upload_chunk(1, b"4567")]
+        )),
+        [(CHUNK, NOT_ALLOWED)],
+        "the transfer is open, and the owner's"
+    );
+    drop(owner);
+    // The watcher keeps the listener busy every few milliseconds — it never
+    // sees its queue empty for long — until its chunk is refused for want
+    // of a transfer rather than for being another's.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let refused = stream_refusals(&mut watcher, vec![upload_chunk(1, b"4567")]);
+        if codes(&refused) == [(CHUNK, INVALID)] {
+            break;
+        }
+        assert_eq!(codes(&refused), [(CHUNK, NOT_ALLOWED)]);
+        assert!(
+            Instant::now() < deadline,
+            "the closed connection's transfer is still open"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // The watcher's own transfer outlives a bystander's connection.
+    assert_eq!(
+        stream_refusals(
+            &mut watcher,
+            vec![upload_begin("set.sofa", 8), upload_chunk(0, b"0123")]
+        ),
+        []
+    );
+    let mut bystander = Client::connect(port);
+    assert_eq!(stream_refusals(&mut bystander, vec![]), []);
+    drop(bystander);
+    // Its close most likely reaches the listener within this time; that it
+    // takes nothing whenever it does is `hrtf_upload`'s test.
+    std::thread::sleep(Duration::from_millis(300));
+    let held = received_by_the_transfer_of(&mut watcher);
+    assert!(held.contains("4/8 bytes"), "{held}");
+    drop(sender);
+}
+
+/// The listener counts its waits against an upload, before it dispatches
+/// what ended them: an upload nothing was accepted of for the idle time is
+/// gone when its owner's next chunk comes, other clients' traffic or not.
+#[test]
+fn the_listener_drops_an_upload_it_waited_the_idle_time_for() {
+    use super::hrtf_upload::TEST_IDLE_TIMEOUT_MS;
+    use std::sync::atomic::Ordering;
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_IDLE_TIMEOUT_MS.store(0, Ordering::Relaxed);
+        }
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = Restore;
+    TEST_IDLE_TIMEOUT_MS.store(400, Ordering::Relaxed);
+    let control = fixture_control();
+    let (sender, port) = listening_sender(&control);
+    let mut owner = Client::connect(port);
+    let mut other = Client::connect(port);
+
+    assert_eq!(
+        stream_refusals(
+            &mut owner,
+            vec![upload_begin("set.sofa", 8), upload_chunk(0, b"0123")]
+        ),
+        []
+    );
+    // Another client's traffic all along, refused each time: no activity
+    // of the upload's. The wait that reaches the idle time is counted
+    // before the chunk that ends it is dispatched.
+    let started = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(20));
+        let refused = stream_refusals(&mut other, vec![upload_chunk(1, b"XXXX")]);
+        if codes(&refused) == [(CHUNK, INVALID)] {
+            break;
+        }
+        assert_eq!(codes(&refused), [(CHUNK, NOT_ALLOWED)]);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the idle upload is still open"
+        );
+    }
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "not before its idle time: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        codes(&stream_refusals(
+            &mut owner,
+            vec![upload_chunk(1, b"4567"), upload_end(2)]
+        )),
+        [(CHUNK, INVALID), (END, INVALID)],
+        "its owner finds no upload, and nothing is selected"
+    );
+    drop(sender);
+}

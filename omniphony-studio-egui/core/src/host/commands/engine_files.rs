@@ -7,15 +7,15 @@
 //! picked here for an engine on another machine is sent whole
 //! (`/control/file/upload/*`), then named.
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rosc::OscType;
 
 use super::{OscControlMsg, SharedState, send_control};
+use crate::osc::UploadFate;
 use crate::osc_contract;
 
 /// One of the engine's stores, by its name on the wire.
@@ -148,58 +148,115 @@ pub fn upload(state: &SharedState, store: &str, path: &Path) -> Result<(String, 
     let tx = &state.osc_tx;
     // A long past 2 GiB: an OSC int is 32 bits.
     let size = i32::try_from(total).map_or(OscType::Long(total as i64), OscType::Int);
-    send_control(
-        tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_FILE_UPLOAD_BEGIN.to_string(),
-            args: vec![
-                OscType::String(store.to_owned()),
-                OscType::String(name.clone()),
-                size,
-            ],
-        },
-    );
+    const STALLED: &str = "the engine link stopped taking data";
+    const SUPERSEDED: &str = "another upload was started meanwhile";
     let window = &state.stats.send_window;
-    let chunks = send_chunks(
-        &mut file,
-        || state.stats.stream_link.load(Ordering::Relaxed),
-        |index, chunk| {
-            // Wait for the listener to have sent enough of what is queued.
-            if !window.reserve(chunk.len(), PATIENCE) {
-                return false;
-            }
+    let link = &state.stats.upload_link;
+    // As for the HRTF upload (`sofa::upload_to_renderer`): the listener
+    // sends nothing of a transfer on another link than its `begin`, and
+    // says so; the transfer is then begun again from the start of the file,
+    // on the link there is now. The engine drops the one it had for it.
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(RETRY_PAUSE);
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        let transfer = link.begin();
+        let queued = std::cell::Cell::new(0u32);
+        let queue = |first: bool, address: &str, args: Vec<OscType>, bytes: usize| {
             send_control(
                 tx,
-                OscControlMsg::SendArgsCounted {
-                    address: osc_contract::CONTROL_FILE_UPLOAD_CHUNK.to_string(),
-                    args: vec![OscType::Int(index), OscType::Blob(chunk.to_vec())],
-                    bytes: chunk.len(),
+                OscControlMsg::SendUpload {
+                    transfer,
+                    first,
+                    address: address.to_string(),
+                    args,
+                    bytes,
                 },
             );
-            true
-        },
-        std::thread::sleep,
-    )?;
-    send_control(
-        tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_FILE_UPLOAD_END.to_string(),
-            args: vec![OscType::Int(chunks)],
-        },
-    );
-    Ok((name, chunks as u32))
+            queued.set(queued.get() + 1);
+        };
+        queue(
+            true,
+            osc_contract::CONTROL_FILE_UPLOAD_BEGIN,
+            vec![
+                OscType::String(store.to_owned()),
+                OscType::String(name.clone()),
+                size.clone(),
+            ],
+            0,
+        );
+        // The chunks are sized for the link the `begin` left on.
+        let on_stream = match link.begun(transfer, PATIENCE) {
+            Ok(on_stream) => on_stream,
+            Err(UploadFate::Superseded) => return Err(SUPERSEDED.to_string()),
+            Err(UploadFate::Stalled) => return Err(STALLED.to_string()),
+            Err(_) => continue,
+        };
+        let mut stalled = false;
+        let chunks = send_chunks(
+            &mut file,
+            || on_stream,
+            |index, chunk| {
+                // The rest of a transfer the link was lost for is not sent.
+                if !link.steady(transfer) {
+                    return false;
+                }
+                // Wait for the listener to have sent enough of what is queued.
+                if !window.reserve(chunk.len(), PATIENCE) {
+                    stalled = true;
+                    return false;
+                }
+                queue(
+                    false,
+                    osc_contract::CONTROL_FILE_UPLOAD_CHUNK,
+                    vec![OscType::Int(index), OscType::Blob(chunk.to_vec())],
+                    chunk.len(),
+                );
+                true
+            },
+            std::thread::sleep,
+        )?;
+        if stalled {
+            return Err(STALLED.to_string());
+        }
+        if let Some(chunks) = chunks {
+            queue(
+                false,
+                osc_contract::CONTROL_FILE_UPLOAD_END,
+                vec![OscType::Int(chunks)],
+                0,
+            );
+        }
+        // Not done until the listener has sent the `end` too, on that link.
+        match (link.settled(transfer, queued.get(), PATIENCE), chunks) {
+            (UploadFate::Delivered, Some(chunks)) => return Ok((name, chunks as u32)),
+            (UploadFate::Delivered | UploadFate::LinkLost, _) => {}
+            (UploadFate::Superseded, _) => return Err(SUPERSEDED.to_string()),
+            (UploadFate::Stalled, _) => return Err(STALLED.to_string()),
+        }
+    }
+    Err("the link to the engine kept changing, or there is no engine".to_string())
 }
+
+/// How many times an upload is begun before it is given up: once, and again
+/// for each change of link under it.
+const ATTEMPTS: u32 = 3;
+/// How long an upload waits before it begins again.
+const RETRY_PAUSE: Duration = Duration::from_millis(250);
 
 /// Read `source` to its end and hand it to `send` as numbered chunks, sized
 /// for the link at the moment each one goes (`stream()`). Over datagrams a
 /// pause every 16 chunks keeps hundreds of them from leaving back to back.
-/// Returns the chunk count.
+/// Returns the chunk count, or `None` when a chunk could not be queued; an
+/// `Err` is a failure to read the file.
 fn send_chunks(
     source: &mut impl Read,
     stream: impl Fn() -> bool,
     mut send: impl FnMut(i32, &[u8]) -> bool,
     mut pause: impl FnMut(Duration),
-) -> Result<i32, String> {
+) -> Result<Option<i32>, String> {
     let mut buffer = vec![0u8; STREAM_CHUNK];
     let mut index: i32 = 0;
     loop {
@@ -220,10 +277,10 @@ fn send_chunks(
             }
         }
         if filled == 0 {
-            return Ok(index);
+            return Ok(Some(index));
         }
         if !send(index, &buffer[..filled]) {
-            return Err("the engine link stopped taking data".into());
+            return Ok(None);
         }
         index += 1;
         if !on_stream && index % 16 == 0 {
@@ -264,7 +321,7 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        assert_eq!(chunks, 3);
+        assert_eq!(chunks, Some(3));
         assert_eq!(sizes, [DATAGRAM_CHUNK, DATAGRAM_CHUNK, 10]);
         assert_eq!(sent, data);
 
@@ -278,14 +335,14 @@ mod tests {
             },
             |_| {},
         );
-        assert_eq!((chunks, count), (Ok(1), 1));
+        assert_eq!((chunks, count), (Ok(Some(1)), 1));
     }
 
     #[test]
     fn a_link_that_stops_taking_data_ends_the_upload() {
         let data = vec![0u8; DATAGRAM_CHUNK * 3];
         let result = send_chunks(&mut data.as_slice(), || false, |index, _| index < 1, |_| {});
-        assert!(result.is_err());
+        assert_eq!(result, Ok(None));
     }
 
     #[test]
