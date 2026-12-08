@@ -1965,6 +1965,12 @@ mod yield_tests {
     use super::test_support::{SERIAL, free_port, test_sender};
     use super::*;
 
+    /// Where these tests hold or probe the control port: the address the
+    /// listener itself binds. Not `0.0.0.0`: Windows lets a socket on one
+    /// address and a socket on every address share a port, so a wildcard
+    /// holder would not be in the listener's way there, as it is on Unix.
+    const HELD: &str = "127.0.0.1";
+
     /// A socket of the test's own to send to, held for the test's duration:
     /// a sender's drop broadcasts its goodbye to its target, which must never
     /// be a port a live instance listens on (9000 is the default one).
@@ -1983,7 +1989,7 @@ mod yield_tests {
     fn local_listener_releases_port_without_yield() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let port = free_port();
-        let holder = UdpSocket::bind(("0.0.0.0", port)).unwrap();
+        let holder = UdpSocket::bind((HELD, port)).unwrap();
         // Simulate the osc-listener thread: drop its socket once the stop-flag is
         // set, freeing the port — like its read-timeout tick does on shutdown.
         let stop = Arc::new(AtomicBool::new(false));
@@ -2048,7 +2054,7 @@ mod yield_tests {
         sender.enter_standby();
 
         // The taker: still on the port for a moment after its "resume".
-        let taker = UdpSocket::bind(("0.0.0.0", port)).expect("the standby released the port");
+        let taker = UdpSocket::bind((HELD, port)).expect("the standby released the port");
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             drop(taker);
@@ -2064,7 +2070,7 @@ mod yield_tests {
             "the resumed listener was told to stop"
         );
         assert!(
-            UdpSocket::bind(("0.0.0.0", port)).is_err(),
+            UdpSocket::bind((HELD, port)).is_err(),
             "the resumed listener let go of the port"
         );
     }
@@ -2078,7 +2084,7 @@ mod yield_tests {
         let port = free_port();
         // A squatter that never answers the yield: bind_rx_socket exhausts its
         // budget and start_listener returns without a listener.
-        let _squatter = UdpSocket::bind(("0.0.0.0", port)).unwrap();
+        let _squatter = UdpSocket::bind((HELD, port)).unwrap();
         *LOCAL_RX_RELEASE.lock().unwrap() = None;
 
         let mut sender = test_sender();
@@ -2230,7 +2236,7 @@ mod yield_tests {
     fn bind_fails_after_budget_when_holder_keeps_port_and_yield_was_sent() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let port = free_port();
-        let holder = UdpSocket::bind(("0.0.0.0", port)).unwrap();
+        let holder = UdpSocket::bind((HELD, port)).unwrap();
         holder
             .set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
@@ -2306,7 +2312,7 @@ mod yield_tests {
         );
         // The reservation keeps the port held: an external bind must fail …
         assert_eq!(
-            UdpSocket::bind(("0.0.0.0", port)).unwrap_err().kind(),
+            UdpSocket::bind((HELD, port)).unwrap_err().kind(),
             std::io::ErrorKind::AddrInUse
         );
         // … but this process's own listener bind releases it and succeeds.
@@ -2319,7 +2325,7 @@ mod yield_tests {
     fn bind_recovers_when_holder_yields() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let port = free_port();
-        let holder = UdpSocket::bind(("0.0.0.0", port)).unwrap();
+        let holder = UdpSocket::bind((HELD, port)).unwrap();
         holder
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();

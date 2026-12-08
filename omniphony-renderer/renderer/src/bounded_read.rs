@@ -18,7 +18,18 @@ use std::path::Path;
 /// `max` bytes. Errors: `InvalidInput` for anything but a regular file (a
 /// device, a FIFO, a folder), `InvalidData` for a file over the bound.
 pub fn read(path: &Path, max: u64) -> io::Result<Vec<u8>> {
-    let file = open_without_waiting(path)?;
+    let file = match open_without_waiting(path) {
+        Ok(file) => file,
+        // Windows does not open a folder as a file at all, and says so in
+        // more than one way: name the reason as everywhere else.
+        Err(_) if path.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(
@@ -113,13 +124,7 @@ mod tests {
     #[test]
     fn a_folder_is_refused() {
         let err = read(&std::env::temp_dir(), 1 << 20).expect_err("a folder was read");
-        assert!(
-            matches!(
-                err.kind(),
-                io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
-            ),
-            "{err}"
-        );
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
     }
 
     #[test]

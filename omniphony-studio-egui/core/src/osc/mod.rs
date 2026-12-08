@@ -1399,7 +1399,12 @@ mod connection_tests {
     /// closes it again and registers there. Seen from outside through
     /// `127.0.0.2`, which a socket on `0.0.0.0` holds and one on `127.0.0.1`
     /// does not.
-    #[cfg(not(target_os = "macos"))] // only 127.0.0.1 is configured there
+    ///
+    /// Not on macOS, where only 127.0.0.1 is configured, nor on Windows,
+    /// where a socket on one address and a socket on every address share a
+    /// port, so the probe binds either way. The test above checks the
+    /// address the socket is bound to, on every platform.
+    #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn a_reconnect_reopens_the_socket_for_the_new_target() {
         let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
