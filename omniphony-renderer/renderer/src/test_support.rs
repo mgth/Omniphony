@@ -135,17 +135,29 @@ pub fn fixture_control() -> Arc<RendererControl> {
 /// content when the value is dropped: a test that takes its files from one
 /// leaves nothing behind, whether it passes or panics.
 ///
-/// The directory is `<name>-<pid>`, emptied if a previous run left it, so
-/// `name` has to be unique among the tests of one binary. It dereferences to
-/// its path: `dir.join("config.yaml")`.
+/// The directory is `<name>-<pid>-<n>`, created by this guard and so empty:
+/// `n` is the first number whose directory does not exist yet. One that is
+/// already there, left by an earlier process of the same id or held by
+/// another guard of the same name, is never reused nor emptied. It
+/// dereferences to its path: `dir.join("config.yaml")`.
 pub struct TempDir(std::path::PathBuf);
 
 impl TempDir {
     pub fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create scratch directory");
-        Self(path)
+        let pid = std::process::id();
+        for n in 0u32.. {
+            let path = Self::candidate(name, pid, n);
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create scratch directory {}: {e}", path.display()),
+            }
+        }
+        unreachable!("every scratch directory name is taken")
+    }
+
+    fn candidate(name: &str, pid: u32, n: u32) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("{name}-{pid}-{n}"))
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -185,12 +197,55 @@ mod tests {
         drop(dir);
         assert!(!path.exists());
 
-        let panicked = std::panic::catch_unwind(|| {
+        let in_panic = std::sync::Mutex::new(None);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let dir = TempDir::new("orender-test-support-temp-dir");
+            *in_panic.lock().unwrap() = Some(dir.to_path_buf());
             std::fs::create_dir_all(dir.join("nested")).unwrap();
             panic!("a failing test");
-        });
+        }));
         assert!(panicked.is_err());
+        let path = in_panic
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the guard was created");
         assert!(!path.exists());
+    }
+
+    /// A directory an earlier process of the same id could not remove (it is
+    /// read-only and not empty) sits where the guard would go: the guard
+    /// takes an empty directory of its own and leaves that one alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_temp_dir_never_takes_over_a_directory_that_is_already_there() {
+        use std::os::unix::fs::PermissionsExt;
+
+        /// The planted leftover, made writable again and removed on drop.
+        struct Leftover(std::path::PathBuf);
+        impl Drop for Leftover {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let name = "orender-test-support-leftover";
+        let planted = TempDir::candidate(name, std::process::id(), 0);
+        std::fs::create_dir(&planted).unwrap();
+        let leftover = Leftover(planted);
+        std::fs::write(leftover.0.join("config.yaml"), b"previous run").unwrap();
+        std::fs::set_permissions(&leftover.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let dir = TempDir::new(name);
+        assert_ne!(dir.path(), leftover.0);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let path = dir.to_path_buf();
+        drop(dir);
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read(leftover.0.join("config.yaml")).unwrap(),
+            b"previous run"
+        );
     }
 }
