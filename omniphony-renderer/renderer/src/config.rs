@@ -1225,6 +1225,12 @@ impl Config {
         names
     }
 
+    /// Whether `name` is a profile of this config: the active one (present
+    /// even before its mirror entry exists) or a listed one.
+    pub fn has_profile(&self, name: &str) -> bool {
+        name == self.active_profile_name() || self.profiles.contains_key(name)
+    }
+
     /// The client-visible profiles view (active name + name list), built here
     /// so the embedded engine, the CLI bootstrap and the OSC profile ops all
     /// derive it from the same accessors.
@@ -1331,6 +1337,10 @@ impl Config {
             anyhow::bail!("profile name is empty");
         }
         if old == new {
+            // A no-op for a profile that exists; no other name is "kept".
+            if !self.has_profile(old) {
+                anyhow::bail!("unknown profile '{old}'");
+            }
             return Ok(());
         }
         check_new_profile_name(new)?;
@@ -2664,6 +2674,12 @@ mod profile_tests {
         cfg.switch_profile(&long).unwrap();
         // Renaming it to itself is the no-op it always was.
         cfg.rename_profile(&long, &long).unwrap();
+        // Which a name the file does not hold never was.
+        assert!(cfg.rename_profile("nope", "nope").is_err());
+        assert!(
+            cfg.rename_profile(&format!("{long}x"), &format!("{long}x"))
+                .is_err()
+        );
         // One over-long name does not license another.
         assert!(
             cfg.rename_profile("desk", &other[..other.len() - 2])

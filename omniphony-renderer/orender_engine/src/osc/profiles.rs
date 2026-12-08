@@ -62,29 +62,32 @@ pub(crate) fn handle_profile_message(
         return true;
     };
     let name = name.trim().to_string();
-    let Some(path) = control.config_path() else {
-        log::warn!("OSC {addr}: no config path available");
-        return true;
-    };
-
     // A name that comes in (create's, rename's target) is checked before
-    // anything is read or written: create writes filter files under the name
-    // ahead of the config. The names the file already holds are not checked,
+    // anything is read or written, the config path included: create writes
+    // filter files under the name ahead of the config, and the check needs
+    // the arguments only. The names the file already holds are not checked,
     // so a profile named before the limit can still be switched to, renamed
-    // and deleted.
+    // and deleted; a rename to the same name is the one case that needs the
+    // file to tell which it is, and is settled once the file is read.
+    let rename_target = match msg.args.get(1) {
+        Some(OscType::String(new)) if addr == osc_contract::CONTROL_PROFILE_RENAME => {
+            Some(new.trim())
+        }
+        _ => None,
+    };
+    // Renaming a profile to its own name changes nothing, whatever its
+    // length — if there is such a profile, which only the file says. An
+    // empty name is never one.
+    let self_rename = !name.is_empty() && rename_target == Some(name.as_str());
     let incoming = if addr == osc_contract::CONTROL_PROFILE_CREATE {
         Some(name.as_str())
-    } else if addr == osc_contract::CONTROL_PROFILE_RENAME {
-        match msg.args.get(1) {
-            // Renaming a profile to its own name stays the no-op it is.
-            Some(OscType::String(new)) if new.trim() != name => Some(new.as_str()),
-            _ => None,
-        }
-    } else {
+    } else if self_rename {
         None
+    } else {
+        rename_target
     };
-    if let Some(Err(e)) = incoming.map(renderer::config::check_new_profile_name) {
-        // The name is not quoted: the refusal has to fit a datagram.
+    // The name is not quoted: the refusal has to fit a datagram.
+    let refuse_name = |e: anyhow::Error| {
         let message = format!("profile operation refused: {e}");
         log::warn!("OSC {addr}: {message}");
         broadcast_string(
@@ -94,11 +97,19 @@ pub(crate) fn handle_profile_message(
             &message,
         );
         broadcast_profiles_state(control, socket, clients);
+    };
+    if let Some(Err(e)) = incoming.map(renderer::config::check_new_profile_name) {
+        refuse_name(e);
         return true;
     }
+    let Some(path) = control.config_path() else {
+        log::warn!("OSC {addr}: no config path available");
+        return true;
+    };
 
     // A file that fails to parse is refused outright: every operation below
-    // ends in a write, which would replace it with defaults.
+    // ends in a write, which would replace it with defaults, or (a rename to
+    // the same name) needs the file to say whether the profile exists.
     let refuse = |e: anyhow::Error| {
         let message = format!("profile operation '{name}' refused: {e}");
         log::warn!("OSC {addr}: {message}");
@@ -117,6 +128,23 @@ pub(crate) fn handle_profile_message(
             return true;
         }
     };
+
+    if self_rename {
+        // A no-op ends here, before the save that would rotate the backup
+        // and the overlay's bookkeeping. A name the file does not hold is
+        // one coming in, as for any other rename.
+        if !config.has_profile(&name) {
+            match renderer::config::check_new_profile_name(&name) {
+                Err(e) => {
+                    refuse_name(e);
+                    return true;
+                }
+                Ok(()) => log::warn!("OSC {addr} '{name}': unknown profile"),
+            }
+        }
+        broadcast_profiles_state(control, socket, clients);
+        return true;
+    }
 
     if is_switch {
         // Switching to the already-active profile must be a true no-op: the
@@ -976,7 +1004,11 @@ mod tests {
                 .contains_key(&at_limit)
         );
 
-        let other = "音".repeat(renderer::config::PROFILE_NAME_MAX_BYTES / 3);
+        let other = format!(
+            "{}x",
+            "音".repeat(renderer::config::PROFILE_NAME_MAX_BYTES / 3)
+        );
+        assert_eq!(other.len(), renderer::config::PROFILE_NAME_MAX_BYTES);
         let errors = run(
             &control,
             osc_contract::CONTROL_PROFILE_RENAME,
@@ -1006,6 +1038,96 @@ mod tests {
                 "{addr}: {errors:?}"
             );
             assert_eq!(tree(dir.path()), before, "{addr}");
+        }
+    }
+
+    /// A rename of a profile to its own name is a no-op only for a profile
+    /// the file holds, and a no-op writes nothing: no save, so the backup
+    /// keeps the file as it was before the last real change. The same two
+    /// arguments naming no profile are a name coming in, and two blank ones
+    /// are a blank name.
+    #[test]
+    fn a_rename_to_the_same_name_is_a_no_op_only_for_a_profile_that_exists() {
+        let (dir, path, control) = two_profiles_in_a_temp_dir();
+        let (_, over) = names_around_the_limit();
+        let mut config = Config::load_or_default(&path);
+        let render = config.render.clone().unwrap();
+        config.profiles.insert(over.clone(), render);
+        // A second save, so there is a backup a further one would replace.
+        config.save(&path).unwrap();
+        control.set_profiles_info(config.profiles_info());
+        assert!(renderer::config::backup_path(&path).exists());
+        let before = tree(dir.path());
+        let absent = format!("{over}y");
+
+        // Profiles that exist: the active one, another, one named before
+        // the limit. Nothing is said, nothing is written.
+        for name in ["a", "b", over.as_str(), &format!(" {over} ")] {
+            let errors = run(
+                &control,
+                osc_contract::CONTROL_PROFILE_RENAME,
+                &[name, name],
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(tree(dir.path()), before, "{} bytes", name.len());
+        }
+        // No such profile, name over the limit: refused as too long.
+        let errors = run(
+            &control,
+            osc_contract::CONTROL_PROFILE_RENAME,
+            &[&absent, &absent],
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("too long") && e.len() < 200),
+            "{errors:?}"
+        );
+        assert_eq!(tree(dir.path()), before);
+        // No such profile, a name that could be one: nothing to rename.
+        let errors = run(
+            &control,
+            osc_contract::CONTROL_PROFILE_RENAME,
+            &["nope", "nope"],
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(tree(dir.path()), before);
+        // Two blank names are not a profile renamed to itself.
+        for blank in ["", " \t "] {
+            let errors = run(
+                &control,
+                osc_contract::CONTROL_PROFILE_RENAME,
+                &[blank, blank],
+            );
+            assert!(
+                errors.iter().any(|e| e.contains("name is empty")),
+                "{errors:?}"
+            );
+            assert_eq!(tree(dir.path()), before);
+        }
+        let after = control.profiles_info();
+        assert_eq!(after.names, config.profile_names());
+    }
+
+    /// The refusal needs the arguments only: an engine started without a
+    /// config file (an embedded host may be) still says why.
+    #[test]
+    fn an_over_long_name_is_refused_without_a_config_path() {
+        let control = fixture_control();
+        assert!(control.config_path().is_none());
+        let (_, over) = names_around_the_limit();
+        for (addr, args) in [
+            (osc_contract::CONTROL_PROFILE_CREATE, vec![over.as_str()]),
+            (osc_contract::CONTROL_PROFILE_RENAME, vec!["a", &over]),
+            (osc_contract::CONTROL_PROFILE_RENAME, vec!["", ""]),
+        ] {
+            let errors = run(&control, addr, &args);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("too long") || e.contains("name is empty")),
+                "{addr}: {errors:?}"
+            );
         }
     }
 
@@ -1078,8 +1200,8 @@ mod tests {
         assert_eq!(control.profiles_info().names, ["a", "b", "main"]);
     }
 
-    /// What the limit is for: the profile list reaches a datagram client
-    /// whatever the names are. A control character costs six bytes in JSON,
+    /// What the limit is for: no name can make the profile list too large
+    /// for a datagram client by itself. A control character costs six bytes in JSON,
     /// the most a byte of a name can; 160 such names of the longest length
     /// still make one datagram.
     #[test]
@@ -1124,10 +1246,7 @@ mod tests {
                     )],
                 }),
                 // The generation message a state publication carries.
-                rosc::OscPacket::Message(OscMessage {
-                    addr: osc_contract::STATE_PROFILES.to_string(),
-                    args: vec![OscType::Long(0); 4],
-                }),
+                super::super::transport::state_generation_message(0, false, 0, 1),
             ],
         });
         let size = rosc::encoder::encode(&bundle).unwrap().len();
