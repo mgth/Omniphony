@@ -844,7 +844,7 @@ mod lifecycle_tests {
 #[cfg(test)]
 mod notify_tests {
     use super::*;
-    use renderer::test_support::fixture_control;
+    use renderer::test_support::{TempDir, fixture_control};
     use std::time::Duration;
 
     /// The engine socket, a registry with two clients (the one that writes
@@ -910,9 +910,7 @@ mod notify_tests {
         // The listener registers in the process-wide port registry and its
         // drop consumes the resume target, like the yield tests.
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("orender-osc-big-put-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("orender-osc-big-put");
         let control = fixture_control();
         control.set_config_path(dir.join("config.yaml"));
         let (sender, port) = listening_sender(&control);
@@ -941,7 +939,6 @@ mod notify_tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), content);
 
         drop(sender);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The first message on `addr` the socket receives. A reply produced on
@@ -1056,13 +1053,9 @@ mod notify_tests {
 
     #[test]
     fn a_registry_option_write_waits_for_save_and_reaches_the_other_clients() {
+        let dir = TempDir::new("orender-dispatch-option-persist");
         let control = fixture_control();
         let wire = wire();
-        let dir = std::env::temp_dir().join(format!(
-            "orender-dispatch-option-persist-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.yaml");
         std::fs::write(&path, "render:\n  some_future_key: 42\n").unwrap();
         control.set_config_path(path.clone());
@@ -1092,8 +1085,6 @@ mod notify_tests {
             vec![OscType::String("back".into())],
         );
         assert!(!saw_dirty(&received(&wire.bystander)));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1315,7 +1306,6 @@ mod notify_tests {
             }
         }
         assert!(sent > 1000, "too few cases to mean anything: {sent}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What may write `config.yaml` without the Save button
@@ -1387,14 +1377,10 @@ mod notify_tests {
             writers_seen.contains(&osc_contract::CONTROL_SAVE_CONFIG),
             "Save never changed the file: the check is not watching the right file"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn tempfile_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("orender-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn tempfile_dir(tag: &str) -> TempDir {
+        TempDir::new(&format!("orender-{tag}"))
     }
 
     /// What a control came to, as its sender is told: taken, refused with a
