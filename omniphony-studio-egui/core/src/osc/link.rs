@@ -59,6 +59,9 @@ pub(super) enum Inbound {
 }
 
 pub(super) struct StreamLink {
+    /// Which connection this is, of all those this process opened: never 0,
+    /// never given twice (see [`Link::id`]).
+    id: u64,
     /// The write half; the reader thread owns a clone.
     stream: TcpStream,
     packets: Receiver<Inbound>,
@@ -90,6 +93,18 @@ pub(super) enum Received {
 impl Link {
     pub(super) fn is_stream(&self) -> bool {
         matches!(self, Self::Stream(_))
+    }
+
+    /// Which way this is: 0 for datagrams (one socket, the same sender to
+    /// the renderer for as long as the listener runs), a stream connection's
+    /// own number otherwise. Two messages sent under one id to one renderer
+    /// reach it from one sender; under two, from two, which is what a
+    /// transfer bound to its sender must not be split across.
+    pub(super) fn id(&self) -> u64 {
+        match self {
+            Self::Datagram => 0,
+            Self::Stream(link) => link.id,
+        }
     }
 
     /// Send one OSC packet to the renderer at `to`. A stream that fails to
@@ -302,7 +317,9 @@ fn connect(target: SocketAddr) -> std::io::Result<StreamLink> {
             }
             let _ = tx.send(Inbound::Closed);
         })?;
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     Ok(StreamLink {
+        id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         stream,
         packets,
         budget,

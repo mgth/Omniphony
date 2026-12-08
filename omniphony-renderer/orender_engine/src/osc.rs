@@ -14,6 +14,7 @@ mod decode;
 mod dispatch;
 mod export;
 mod gaintable;
+mod hrtf_upload;
 mod inbound;
 mod measurement;
 mod metadata_emit;
@@ -30,7 +31,10 @@ mod transport;
 pub use self::telemetry::MeterTimings;
 
 use self::client_registry::OscClientRegistry;
-use self::dispatch::{ControlOutcome, RealtimeSeqState, handle_control_message};
+use self::dispatch::{
+    ControlOutcome, RealtimeSeqState, handle_control_message, hrtf_upload_peer_closed,
+    hrtf_upload_waited,
+};
 use self::export::{broadcast_live_state, send_live_state_to};
 use self::gaintable::GaintableCache;
 use self::peer::Peer;
@@ -676,6 +680,11 @@ impl OscSender {
             .name("osc-listener".into())
             .spawn(move || {
                 let mut realtime_seq = RealtimeSeqState::default();
+                // The SOFA upload in progress, if any: this thread's, so it
+                // goes when the listener does (standby, shutdown).
+                let mut hrtf_upload = hrtf_upload::HrtfUpload::with_idle_timeout(
+                    hrtf_upload::listener_idle_timeout(),
+                );
                 let mut measurement = control.as_ref().map(|ctrl|
                     measurement::Service::new(Arc::clone(ctrl), instance_epoch, host_handler.clone()));
                 // Serialized gain table is cached here and shared with the
@@ -841,8 +850,16 @@ impl OscSender {
                             );
                         }
                     }
-                    match inbound.recv_timeout(Duration::from_millis(200)) {
-                        Ok(inbound::Inbound { bytes, from }) => {
+                    let wait_started = std::time::Instant::now();
+                    let received = inbound.recv_timeout(Duration::from_millis(200));
+                    // Before the packet is dispatched: one that comes after
+                    // an upload's idle time does not revive it.
+                    hrtf_upload_waited(&mut hrtf_upload, wait_started.elapsed());
+                    match received {
+                        Ok(inbound::Inbound::Closed(peer)) => {
+                            hrtf_upload_peer_closed(&mut hrtf_upload, &peer);
+                        }
+                        Ok(inbound::Inbound::Packet { bytes, from }) => {
                             let src = &from;
                             let len = bytes.len();
                             match decode::decode_datagram(&bytes) {
@@ -972,6 +989,7 @@ impl OscSender {
                                             ctrl,
                                             host_handler.as_ref(),
                                             &mut realtime_seq,
+                                            &mut hrtf_upload,
                                             &socket,
                                             &clients,
                                             &gaintable_cache,

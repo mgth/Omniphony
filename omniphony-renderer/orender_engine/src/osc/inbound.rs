@@ -30,10 +30,14 @@ const INBOUND_QUEUE: usize = 1024;
 /// How often the receive and accept threads look at the stop flag.
 const POLL: Duration = Duration::from_millis(50);
 
-/// One packet for the listener, and who sent it.
-pub(crate) struct Inbound {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) from: Peer,
+/// What the listener is fed, in order.
+pub(crate) enum Inbound {
+    /// One packet, and who sent it.
+    Packet { bytes: Vec<u8>, from: Peer },
+    /// A stream connection ended. Queued by its reader after the last packet
+    /// it read, so the listener learns of it once it has dispatched them
+    /// all, and never before.
+    Closed(Peer),
 }
 
 /// The threads feeding the listener. Dropping it does not stop them: the
@@ -106,7 +110,7 @@ fn receive_datagrams(socket: &UdpSocket, tx: SyncSender<Inbound>, stop: Arc<Atom
     while !stop.load(Ordering::Relaxed) {
         match socket.recv_from(&mut buf) {
             Ok((len, src)) => {
-                let packet = Inbound {
+                let packet = Inbound::Packet {
                     bytes: buf[..len].to_vec(),
                     from: Peer::Udp(src),
                 };
@@ -208,7 +212,7 @@ fn read_stream(
     loop {
         match read_frame(&mut stream, STREAM_PACKET_MAX) {
             Ok(Some(bytes)) => {
-                let packet = Inbound {
+                let packet = Inbound::Packet {
                     bytes,
                     from: Peer::Tcp(Arc::clone(&peer)),
                 };
@@ -228,4 +232,8 @@ fn read_stream(
     peer.close();
     clients.remove(&Peer::Tcp(Arc::clone(&peer)));
     log::info!("OSC stream client disconnected: tcp#{}", peer.id());
+    // Last: what the connection holds in the listener (an upload) goes once
+    // the listener has dispatched everything queued above. No listener left
+    // to tell is no state left to drop.
+    let _ = tx.send(Inbound::Closed(Peer::Tcp(peer)));
 }
