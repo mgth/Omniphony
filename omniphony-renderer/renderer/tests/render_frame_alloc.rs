@@ -161,6 +161,106 @@ fn count_steady_state_of(
     allocations
 }
 
+/// How long a test waits for what a background thread is to deliver before
+/// it fails. No wait in this file is shorter, or counted in rendered blocks:
+/// the correction's worker and its reclaimer run in the idle scheduling
+/// class, which a machine busy with the other tests (or a CI runner with
+/// other work) may leave without a core for seconds on end, and a shorter
+/// wait fails there with nothing wrong.
+const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A measurement lease, and a signal deadline, that no test outlives: what
+/// a test of these expects never depends on how fast its blocks render.
+const NEVER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Fails the test once a wait has lasted [`HANG_GUARD`].
+struct HangGuard {
+    what: &'static str,
+    since: std::time::Instant,
+}
+
+impl HangGuard {
+    fn new(what: &'static str) -> Self {
+        Self {
+            what,
+            since: std::time::Instant::now(),
+        }
+    }
+
+    fn check(&self) {
+        assert!(
+            self.since.elapsed() < HANG_GUARD,
+            "still waiting after {HANG_GUARD:?}: {}",
+            self.what
+        );
+    }
+}
+
+/// A host rendering metered block after block while a change makes its way
+/// through the background threads.
+struct Host {
+    pcm: Vec<f32>,
+    evs: Vec<SpatialChannelEvent>,
+    buf: Vec<f32>,
+    block: usize,
+}
+
+impl Host {
+    fn new() -> Self {
+        Self {
+            pcm: (0..BLOCK * CHANNELS)
+                .map(|i| ((i as u32).wrapping_mul(2_654_435_761) >> 16) as f32 / 65535.0 - 0.5)
+                .collect(),
+            evs: Vec::with_capacity(CHANNELS),
+            buf: Vec::new(),
+            block: 0,
+        }
+    }
+
+    /// Render until `done` holds, and `min_blocks` blocks at least: every
+    /// block there is until then, however long the background threads take,
+    /// so what the render thread does when their work lands is always
+    /// inside the count. Returns the render thread's allocations and
+    /// deallocations.
+    fn render_until(
+        &mut self,
+        r: &mut SpatialRenderer,
+        min_blocks: usize,
+        what: &'static str,
+        done: &dyn Fn(&SpatialRenderer) -> bool,
+    ) -> u64 {
+        let guard = HangGuard::new(what);
+        let mut heap = 0;
+        let mut rendered = 0usize;
+        loop {
+            events(self.block, &mut self.evs);
+            self.block += 1;
+            let ((), allocs, frees) = count_heap_events(|| {
+                let frame = r
+                    .render_frame(
+                        &self.pcm,
+                        CHANNELS,
+                        &self.evs,
+                        std::mem::take(&mut self.buf),
+                        true,
+                    )
+                    .unwrap();
+                self.buf = r.recycle_frame(frame);
+            });
+            heap += allocs + frees;
+            rendered += 1;
+            if rendered >= min_blocks && done(r) {
+                return heap;
+            }
+            // Leave the background threads a core, were this the only one.
+            if rendered.is_multiple_of(20) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                guard.check();
+            }
+        }
+    }
+}
+
 #[test]
 fn a_warmed_up_render_does_not_allocate() {
     let (_, counted) = count_allocations(|| vec![0u8; 16]);
@@ -392,10 +492,15 @@ fn measurement_burst_does_not_allocate_in_the_audio_path() {
     use renderer::live_params::RendererControl;
     use renderer::measurement::{Configuration, Signal};
     use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     let r = renderer();
     let control: std::sync::Arc<RendererControl> = r.renderer_control();
     let now = Instant::now();
+    // The signal gives itself its length and two seconds from the instant
+    // it is prepared at, for a host that plays in real time; these blocks
+    // render as fast as the machine goes, and more slowly than that on a
+    // busy one. Prepared as of an instant that never comes, with a lease
+    // as long: every frame is rendered whatever time the blocks take.
     let signal = Signal::prepare_referenced(
         omniphony_osc_contract::measurement::Sweep {
             duration_ms: 1000,
@@ -412,11 +517,11 @@ fn measurement_burst_does_not_allocate_in_the_audio_path() {
             geometry_generation: control.geometry_generation.load(Ordering::Acquire),
             master_gain_bits: control.live.read().master_gain.to_bits(),
         },
-        now,
+        now + NEVER,
     )
     .unwrap();
     control.measurement.install(signal.clone());
-    control.measurement.renew(now, Duration::from_secs(30));
+    control.measurement.renew(now, NEVER);
     assert_eq!(count_steady_state_of(r, false, 5600, 5500), 0);
     assert_eq!(signal.rendered_frames(), signal.total_frames());
 }
@@ -500,7 +605,8 @@ fn a_warmed_up_render_with_output_correction_does_not_allocate() {
 /// it replaces, does neither.
 #[test]
 fn output_correction_transitions_do_not_allocate_on_the_render_thread() {
-    use renderer::output_correction::{FilterSource, OutputFilters};
+    use renderer::output_correction::{FilterSource, OutputFilters, settled_key};
+    use std::sync::atomic::Ordering;
     let long: Vec<f32> = (0..20_000)
         .map(|i| (-(i as f32) / 3000.0).exp() * if i % 2 == 0 { 0.5 } else { -0.4 })
         .collect();
@@ -513,68 +619,47 @@ fn output_correction_transitions_do_not_allocate_on_the_render_thread() {
 
     let mut r = renderer();
     let control = r.renderer_control();
-    let pcm: Vec<f32> = (0..BLOCK * CHANNELS)
-        .map(|i| ((i as u32).wrapping_mul(2_654_435_761) >> 16) as f32 / 65535.0 - 0.5)
-        .collect();
-    let mut evs = Vec::with_capacity(CHANNELS);
-    let mut buf = Vec::new();
-    let mut block = 0;
-    // Render until `done` holds (the worker's set has landed), counting the
-    // render thread's allocations; give the worker time between blocks.
-    let mut run = |r: &mut SpatialRenderer, done: &dyn Fn(&SpatialRenderer) -> bool| -> u64 {
-        let mut allocations = 0;
-        for i in 0..4000 {
-            events(block, &mut evs);
-            block += 1;
-            let ((), allocs, frees) = count_heap_events(|| {
-                let frame = r
-                    .render_frame(&pcm, CHANNELS, &evs, std::mem::take(&mut buf), true)
-                    .unwrap();
-                buf = r.recycle_frame(frame);
-            });
-            allocations += allocs + frees;
-            // Past two periods of the 8192-sample level once it has landed.
-            if i > 1200 && done(r) {
-                return allocations;
-            }
-            if i % 20 == 0 {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        }
-        panic!("the transition never landed");
-    };
+    let mut host = Host::new();
+    // Past two periods of the 8192-sample level, whatever the step.
+    const BLOCKS: usize = 1200;
     // Warm up without any filter: a fresh renderer allocates its first
     // blocks, which is not what this test is about.
-    run(&mut r, &|_| true);
+    host.render_until(&mut r, BLOCKS, "warm-up", &|_| true);
     let base = r.output_latency_samples();
-    let active = move |r: &SpatialRenderer| r.output_latency_samples() == base + 127;
-    let loaded = |filters: &OutputFilters| {
+    // The worker's set for `filters`, with the correction `enabled`, has
+    // landed and every output plays through it alone: the stage says so
+    // itself. Neither the status (reported before the set is handed over)
+    // nor the latency (the same with the correction off) tells that.
+    let landed = |filters: &OutputFilters, enabled: bool| {
         let control = control.clone();
         let generation = filters.generation;
+        let key = settled_key(generation, enabled);
         move |r: &SpatialRenderer| {
-            control.output_correction_status().generation == generation && active(r)
+            control.output_correction_settled.load(Ordering::Acquire) == key
+                && control.output_correction_status().generation == generation
+                && r.output_latency_samples() == base + 127
         }
     };
     type Change = Box<dyn Fn(&mut LiveParams)>;
     type Done = Box<dyn Fn(&SpatialRenderer) -> bool>;
-    let steps: [(&str, Change, Done); 5] = [
+    let steps: [(&'static str, Change, Done); 5] = [
         (
             "first filter",
             Box::new({
                 let f = first.clone();
                 move |live| live.output_filters = f.clone()
             }),
-            Box::new(loaded(&first)),
+            Box::new(landed(&first, true)),
         ),
         (
             "correction off",
             Box::new(|live| live.options.output_correction = false),
-            Box::new(active),
+            Box::new(landed(&first, false)),
         ),
         (
             "correction on",
             Box::new(|live| live.options.output_correction = true),
-            Box::new(active),
+            Box::new(landed(&first, true)),
         ),
         (
             "filter replaced",
@@ -582,7 +667,7 @@ fn output_correction_transitions_do_not_allocate_on_the_render_thread() {
                 let f = replaced.clone();
                 move |live| live.output_filters = f.clone()
             }),
-            Box::new(loaded(&replaced)),
+            Box::new(landed(&replaced, true)),
         ),
         (
             "last filter removed",
@@ -595,7 +680,7 @@ fn output_correction_transitions_do_not_allocate_on_the_render_thread() {
     ];
     for (name, change, done) in steps {
         change(&mut control.live.write());
-        let allocations = run(&mut r, &*done);
+        let allocations = host.render_until(&mut r, BLOCKS, name, &*done);
         assert_eq!(
             allocations, 0,
             "{name}: {allocations} allocation(s) or deallocation(s) on the render thread"
@@ -634,14 +719,16 @@ fn output_correction_with_a_stalled_worker_keeps_off_the_heap() {
         stage.ensure(&filters, enabled, 1);
         stage.process(&mut buf, 1);
     };
-    for _ in 0..2000 {
+    // The worker's first set, however long the worker takes over it.
+    let guard = HangGuard::new("the worker's first set");
+    loop {
         step(&mut stage, true);
         if stage.is_active() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
+        guard.check();
     }
-    assert!(stage.is_active());
     // Settle past the tails' periods.
     for _ in 0..200 {
         step(&mut stage, true);
@@ -683,55 +770,60 @@ fn a_session_bypass_of_inline_filters_stays_off_the_heap() {
 
     let mut r = renderer();
     let control = r.renderer_control();
-    let pcm: Vec<f32> = (0..BLOCK * CHANNELS)
-        .map(|i| ((i as u32).wrapping_mul(2_654_435_761) >> 16) as f32 / 65535.0 - 0.5)
-        .collect();
-    let mut evs = Vec::with_capacity(CHANNELS);
-    let mut buf = Vec::new();
-    let mut block = 0;
-    let mut run = |r: &mut SpatialRenderer, done: &dyn Fn() -> bool| -> u64 {
-        let mut heap = 0;
-        for i in 0..8000 {
-            events(block, &mut evs);
-            block += 1;
-            let ((), allocs, frees) = count_heap_events(|| {
-                let frame = r
-                    .render_frame(&pcm, CHANNELS, &evs, std::mem::take(&mut buf), true)
-                    .unwrap();
-                buf = r.recycle_frame(frame);
-            });
-            heap += allocs + frees;
-            if done() {
-                return heap;
-            }
-            if i % 20 == 0 {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-        panic!("the switch never settled");
+    let mut host = Host::new();
+    // Warm up without any filter, as many blocks whatever the machine: how
+    // soon the worker delivers must not decide how old the renderer is when
+    // the counting starts.
+    host.render_until(&mut r, 200, "warm-up", &|_| true);
+    let mut run = |r: &mut SpatialRenderer, what: &'static str, done: &dyn Fn() -> bool| -> u64 {
+        host.render_until(r, 1, what, &|_| done())
     };
-    run(&mut r, &|| true);
     let settled = |enabled: bool| {
         let control = control.clone();
         let key = settled_key(filters.generation, enabled);
         move || control.output_correction_settled.load(Ordering::Acquire) == key
     };
     control.live.write().output_filters = filters.clone();
-    run(&mut r, &settled(true));
+    run(&mut r, "filter", &settled(true));
 
-    let begin = |lease: Duration| {
-        control.measurement.renew(Instant::now(), lease);
+    // A lease that holds for as long as the worker takes over each switch:
+    // one that could run out first would give the filters back before the
+    // bypass was ever seen settled.
+    let begin = || {
+        control.measurement.renew(Instant::now(), NEVER);
         control.measurement.bypass_filters(true);
     };
-    begin(Duration::from_secs(30));
-    assert_eq!(run(&mut r, &settled(false)), 0, "bypass on");
+    begin();
+    assert_eq!(run(&mut r, "bypass on", &settled(false)), 0, "bypass on");
     control.measurement.end();
-    assert_eq!(run(&mut r, &settled(true)), 0, "session ended");
-    begin(Duration::from_millis(300));
-    assert_eq!(run(&mut r, &settled(false)), 0, "bypass on again");
-    // Nobody ends this session: the lease runs out on the render thread.
-    assert_eq!(run(&mut r, &settled(true)), 0, "lease expired");
+    assert_eq!(
+        run(&mut r, "session ended", &settled(true)),
+        0,
+        "session ended"
+    );
+    begin();
+    assert_eq!(
+        run(&mut r, "bypass on again", &settled(false)),
+        0,
+        "bypass on again"
+    );
+    // Nobody ends this session: its lease, renewed one last time now that
+    // the bypass has settled, runs out on the render thread. The one lease
+    // here that does run out, and its length decides nothing: the blocks
+    // are rendered and counted until the filters are back.
+    control
+        .measurement
+        .renew(Instant::now(), Duration::from_millis(20));
+    assert_eq!(
+        run(&mut r, "lease expired", &settled(true)),
+        0,
+        "lease expired"
+    );
     assert!(!control.measurement.filters_bypassed(Instant::now));
+    assert!(
+        control.measurement.filters_bypass_requested(),
+        "the lease gave the filters back, not the end of the session"
+    );
     control.measurement.end();
 }
 
@@ -743,7 +835,7 @@ fn a_bass_managed_measurement_does_not_allocate_in_the_audio_path() {
     use renderer::live_params::RendererControl;
     use renderer::measurement::{Configuration, Route, Signal};
     use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     let r = renderer();
     let control: std::sync::Arc<RendererControl> = r.renderer_control();
     let topology = control.active_topology();
@@ -752,6 +844,7 @@ fn a_bass_managed_measurement_does_not_allocate_in_the_audio_path() {
         Route::Source([s.x as f64, s.y as f64, s.z as f64])
     };
     let now = Instant::now();
+    // Prepared as of an instant that never comes, as the burst above is.
     let signal = Signal::prepare_routes(
         omniphony_osc_contract::measurement::Sweep {
             duration_ms: 300,
@@ -774,11 +867,11 @@ fn a_bass_managed_measurement_does_not_allocate_in_the_audio_path() {
             geometry_generation: control.geometry_generation.load(Ordering::Acquire),
             master_gain_bits: control.live.read().master_gain.to_bits(),
         },
-        now,
+        now + NEVER,
     )
     .unwrap();
     control.measurement.install(signal.clone());
-    control.measurement.renew(now, Duration::from_secs(30));
+    control.measurement.renew(now, NEVER);
     let total = signal.total_frames() as usize;
     assert_eq!(
         count_steady_state_of(r, false, total / BLOCK + 100, total / BLOCK),
