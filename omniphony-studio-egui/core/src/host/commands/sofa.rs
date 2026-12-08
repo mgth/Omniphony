@@ -276,7 +276,7 @@ pub fn upload_to_renderer(state: &SharedState, dir: &Path, path: &Path) -> Resul
     if path.parent() != Some(dir) {
         return Err("upload source must be a cached file".into());
     }
-    // An engine with stores (contract revision 12): the file goes into its
+    // An engine with stores (contract revision 13): the file goes into its
     // `hrtf` store, read from disk as it is sent, then is selected by name.
     let engine_revision = state
         .inner
@@ -288,7 +288,7 @@ pub fn upload_to_renderer(state: &SharedState, dir: &Path, path: &Path) -> Resul
         .and_then(|caps| caps.get("contractRevision"))
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    if engine_revision >= 12 {
+    if engine_revision >= 13 {
         let (name, chunks) =
             super::engine_files::upload(state, super::engine_files::STORE_HRTF, path)?;
         super::binaural::control_hrir_source(state, format!("sofa:{name}"));

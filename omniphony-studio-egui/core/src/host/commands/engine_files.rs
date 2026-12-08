@@ -33,7 +33,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Whether the engine's capabilities prove it is on this file system: the
 /// probe file it advertises (`locality`) holds the token it advertises.
-/// `None` when the engine advertises no probe (before contract revision 12).
+/// `None` when the engine advertises no probe (before contract revision 13).
 pub fn capabilities_share_files(caps: &serde_json::Value) -> Option<bool> {
     let locality = caps.get("locality")?;
     let path = locality.get("path")?.as_str()?;

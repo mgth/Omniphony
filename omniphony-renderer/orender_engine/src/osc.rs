@@ -438,6 +438,14 @@ pub struct OscSender {
     /// (port re-acquired) from one that failed because the port is still held, so
     /// it can re-arm standby instead of running portless (which strands Studio).
     listener_bound: bool,
+    /// Whether the last `start_listener` also bound the stream transport (TCP,
+    /// loopback) on the same port number. `start_listener` runs on datagrams
+    /// alone when that bind fails, and still reports `listener_bound`. A
+    /// startup result only: a same-process successor that reclaims the port
+    /// stops the acceptor without touching it. Read by the tests, which need
+    /// a listener that took both ports.
+    #[cfg_attr(not(test), allow(dead_code))]
+    stream_bound: bool,
     /// Set by `resume` so the listener it starts adopts the live state the
     /// departing host handed off in the sidecar. Only a resume takes over from
     /// another instance; the first `start_listener` of a process follows the
@@ -533,6 +541,7 @@ fn report_control_outcome(
     let (code, message) = match outcome {
         ControlOutcome::Handled => return,
         ControlOutcome::Invalid(reason) => (osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS, reason),
+        ControlOutcome::NotApplied(reason) => (osc_contract::CONTROL_ERROR_NOT_APPLIED, reason),
         ControlOutcome::NotAllowed(reason) => (osc_contract::CONTROL_ERROR_NOT_ALLOWED, reason),
         ControlOutcome::Unhandled if osc_contract::is_known_control(addr) => (
             osc_contract::CONTROL_ERROR_NOT_APPLIED,
@@ -591,6 +600,7 @@ impl OscSender {
             standby_stop: Arc::new(AtomicBool::new(false)),
             standby_thread: Mutex::new(None),
             listener_bound: false,
+            stream_bound: false,
             adopt_live_on_listen: false,
         })
     }
@@ -672,6 +682,8 @@ impl OscSender {
                 *local = None;
             }
         }
+        // Whatever listener ran before is gone, and with it its stream port.
+        self.stream_bound = false;
 
         if !self.rx_bind.is_loopback() {
             log::warn!(
@@ -717,6 +729,7 @@ impl OscSender {
             inbound::RemoteListener::open(addr, dir.as_deref())
         });
         let pairing = remote_listener.as_ref().map(inbound::RemoteListener::desk);
+        let stream_bound = tcp_listener.is_some();
         let (feeds, inbound) = inbound::spawn_feeds(
             Arc::new(rx_socket),
             tcp_listener,
@@ -1119,6 +1132,7 @@ impl OscSender {
 
         *self.listener_thread.lock().unwrap() = Some(handle);
         self.listener_bound = true;
+        self.stream_bound = stream_bound;
 
         Ok(())
     }
@@ -1183,6 +1197,7 @@ impl OscSender {
         }
         self.listener_stop.store(false, Ordering::Relaxed);
         self.listener_bound = false;
+        self.stream_bound = false;
 
         let resume_socket = RESUME_SOCKET.lock().unwrap().take();
         let rx_port = self.rx_port;
@@ -1252,6 +1267,16 @@ impl OscSender {
     /// by mpv): the caller should re-arm standby rather than run portless.
     pub fn is_listening(&self) -> bool {
         self.listener_bound
+    }
+
+    /// Whether the last `start_listener` bound both transports. `false` with
+    /// a bound datagram port means the stream bind failed (typically: the
+    /// port was held by someone else) and the listener started on datagrams
+    /// only. Not a live status: a
+    /// same-process successor reclaiming the port does not clear it.
+    #[cfg(test)]
+    pub(crate) fn stream_bound_at_start(&self) -> bool {
+        self.listener_bound && self.stream_bound
     }
 
     /// Whether any client is live. Lock-free, for the render path: the
@@ -1347,14 +1372,175 @@ impl Drop for OscSender {
     }
 }
 
-/// Numeric OSC args → `f32`, dropping anything that is not a number.
+/// The orientation components of a pose message: its leading numeric
+/// arguments, at most the four a quaternion takes. The first argument that
+/// is not a number ends them, so a component that is a string leaves too
+/// few for any format instead of letting the next number slide into its
+/// place; arguments after them (a sensor app's metadata) are ignored.
+/// Whether each is finite is for [`parse_pose`], which knows how many the
+/// format reads.
 ///
 /// Sensor apps pick their own tag for the same reading, so this goes through
 /// the shared parser rather than deciding again which tags count.
 fn collect_f32(args: &[rosc::OscType]) -> Vec<f32> {
     args.iter()
-        .filter_map(|a| runtime_control::osc::parse_f32_arg(Some(a)))
+        .map_while(|a| runtime_control::osc::parse_f32_arg(Some(a)))
+        .take(4)
         .collect()
+}
+
+/// The pose `format` reads from `components` ([`collect_f32`]). A component
+/// the format reads that is not finite refuses the message; one past them
+/// (a fourth number after Euler angles or a rotation vector) is metadata.
+/// `auto` and `quat` read four when there are four, so a fourth that is not
+/// finite refuses them, instead of `auto` falling back to the three before
+/// it as a rotation vector.
+fn parse_pose(
+    format: renderer::binaural::HeadTrackingFormat,
+    components: &[f32],
+) -> Option<renderer::binaural::HeadPose> {
+    use renderer::binaural::HeadTrackingFormat::{Euler, RotVec};
+    let read = match format {
+        Euler | RotVec => 3,
+        _ => 4,
+    };
+    let used = &components[..components.len().min(read)];
+    used.iter()
+        .all(|v| v.is_finite())
+        .then(|| format.parse(used))
+        .flatten()
+}
+
+#[cfg(test)]
+mod pose_argument_tests {
+    use super::{collect_f32, parse_pose};
+    use renderer::binaural::HeadTrackingFormat;
+    use rosc::OscType::{self, Double, Float, Int, String as Str};
+
+    fn parse(format: HeadTrackingFormat, args: &[OscType]) -> bool {
+        parse_pose(format, &collect_f32(args)).is_some()
+    }
+
+    /// A component that is not a number, or not finite, refuses the
+    /// message in every format: no later number takes its place. Metadata
+    /// after complete components is still ignored.
+    #[test]
+    fn a_pose_component_out_of_place_refuses_the_message() {
+        use HeadTrackingFormat::{Auto, Euler, Quat, RotVec};
+        let bad = Str("bad".into());
+        for format in [Auto, Quat, RotVec, Euler] {
+            assert!(
+                !parse(format, &[Float(0.0), Float(0.0), bad.clone(), Float(1.0)]),
+                "{format:?}"
+            );
+            assert!(
+                !parse(format, &[bad.clone(), Float(0.0), Float(0.0), Float(1.0)]),
+                "{format:?}"
+            );
+            assert!(
+                !parse(
+                    format,
+                    &[Float(f32::NAN), Float(0.0), Float(0.0), Float(1.0)]
+                ),
+                "{format:?}"
+            );
+            assert!(
+                !parse(
+                    format,
+                    &[
+                        Float(0.0),
+                        Float(f32::INFINITY),
+                        Float(0.0),
+                        Float(1.0),
+                        Float(0.0)
+                    ]
+                ),
+                "{format:?}"
+            );
+        }
+        // A last component that is not finite refuses the message, also in
+        // `auto`, where the three numbers before it would otherwise read as
+        // a rotation vector.
+        for last in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for format in [Auto, Quat] {
+                assert!(
+                    !parse(format, &[Float(0.0), Float(0.0), Float(1.0), Float(last)]),
+                    "{format:?} {last}"
+                );
+            }
+        }
+        // A fourth number after Euler angles or a rotation vector is
+        // metadata, finite or not.
+        for last in [f32::NAN, f32::INFINITY] {
+            assert!(parse(
+                Euler,
+                &[Int(90), Float(0.0), Float(0.0), Float(last)]
+            ));
+            assert!(parse(
+                RotVec,
+                &[Float(0.1), Float(0.0), Float(0.0), Float(last)]
+            ));
+        }
+        // Complete components, then metadata: read.
+        let meta = Str("sensor-7".into());
+        assert!(parse(
+            Quat,
+            &[Float(0.0), Float(0.0), Float(0.0), Float(1.0), meta.clone()]
+        ));
+        assert!(parse(
+            Auto,
+            &[Float(0.0), Float(0.0), Float(0.0), Float(1.0), meta.clone()]
+        ));
+        assert!(parse(
+            RotVec,
+            &[Float(0.1), Float(0.0), Float(0.0), meta.clone()]
+        ));
+        assert!(parse(
+            Euler,
+            &[Int(90), Double(0.0), Float(0.0), meta.clone()]
+        ));
+        // Auto reads three leading numbers as a rotation vector, as before.
+        assert_eq!(
+            collect_f32(&[Float(0.1), Float(0.0), Float(0.0), meta]),
+            vec![0.1, 0.0, 0.0]
+        );
+        // At most four components are kept.
+        assert_eq!(collect_f32(&vec![Float(1.0); 6]).len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod pose_packet_tests {
+    use super::apply_head_tracking_packet;
+    use rosc::{OscMessage, OscPacket, OscType::Float};
+
+    /// A pose message whose fourth number is not finite is refused in
+    /// `auto` before anything changes: the rendered pose and the last
+    /// sample stay those of the message before.
+    #[test]
+    fn a_non_finite_fourth_component_leaves_the_pose_as_it_was() {
+        let control = renderer::test_support::fixture_control();
+        control.live.write().binaural.tracking.address = Some("/rot".into());
+        let send = |args: Vec<f32>| {
+            let packet = OscPacket::Message(OscMessage {
+                addr: "/rot".into(),
+                args: args.into_iter().map(Float).collect(),
+            });
+            apply_head_tracking_packet(&packet, &control)
+        };
+        let state = || {
+            let live = control.live.read();
+            (live.binaural.head_pose, live.binaural.tracking.last_raw)
+        };
+        // A quarter turn about z, as a rotation vector (the quaternion's
+        // vector part, sin 45°): not the half turn `[0, 0, 1]` would read as.
+        assert!(send(vec![0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2]));
+        let before = state();
+        for last in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!send(vec![0.0, 0.0, 1.0, last]), "{last}");
+            assert_eq!(state(), before, "{last}");
+        }
+    }
 }
 
 /// Apply a head-tracking packet if its address matches the configured tracking
@@ -1364,23 +1550,32 @@ fn collect_f32(args: &[rosc::OscType]) -> Vec<f32> {
 fn apply_head_tracking_packet(packet: &OscPacket, ctrl: &RendererControl) -> bool {
     match packet {
         OscPacket::Message(msg) => {
-            let format = {
-                let live = ctrl.live.read();
-                if !live.binaural.tracking.matches(&msg.addr) {
-                    return false;
-                }
-                live.binaural.tracking.format
-            };
+            // Most messages are not poses: leave the write lock to those
+            // that are, which are checked again under it.
+            if !ctrl.live.read().binaural.tracking.accepts_osc(&msg.addr) {
+                return false;
+            }
             let args = collect_f32(&msg.args);
-            if let Some(raw) = format.parse(&args) {
-                {
-                    let mut live = ctrl.live.write();
+            // The check, the decoding and the commit are one write section,
+            // which a change of source or format waits for: no pose read
+            // the old way lands after it.
+            let ingested = {
+                let mut live = ctrl.live.write();
+                let tracking = &live.binaural.tracking;
+                let raw = tracking
+                    .accepts_osc(&msg.addr)
+                    .then(|| parse_pose(tracking.format, &args))
+                    .flatten();
+                if let Some(raw) = raw {
                     let current = live.binaural.head_pose;
                     live.binaural.head_pose =
                         live.binaural
                             .tracking
                             .ingest(raw, current, std::time::Instant::now());
                 }
+                raw.is_some()
+            };
+            if ingested {
                 // The moving pose rides the dedicated ~30 Hz `/state/head_pose`
                 // channel (see `maybe_broadcast_head_pose`); the full live-state
                 // bundle only needs to go out when the *stream* (re)starts, so
@@ -1525,22 +1720,199 @@ mod test_support {
         OscSender::new(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1)).unwrap()
     }
 
-    /// A sender driving `control` whose listener is bound, and its port.
+    /// A sender driving `control` whose listener is bound on both transports
+    /// (datagram and stream), and its port.
     ///
     /// [`free_port`] leaves the port unclaimed until the listener binds it,
     /// and a test that does not hold [`SERIAL`] may be handed it meanwhile.
-    /// `start_listener` reports that as "not listening": take another port.
+    /// It is also only known free for UDP: the same number may be in use on
+    /// TCP (a loopback connection's ephemeral end, from any test), and then
+    /// `start_listener` runs on datagrams alone. Either way, take another port.
     pub(super) fn listening_sender(control: &Arc<RendererControl>) -> (OscSender, u16) {
+        listening_sender_on(control, std::iter::repeat_with(free_port).take(8))
+    }
+
+    /// [`listening_sender`] over the given candidate ports, in order.
+    pub(super) fn listening_sender_on(
+        control: &Arc<RendererControl>,
+        ports: impl IntoIterator<Item = u16>,
+    ) -> (OscSender, u16) {
         let mut sender = test_sender();
         sender.attach_renderer_control(Arc::clone(control));
-        for _ in 0..8 {
-            let port = free_port();
+        let port = listen_on_both(&mut sender, ports)
+            .expect("no port free on both transports for the test listener");
+        (sender, port)
+    }
+
+    /// (Re)start `sender`'s listener on the first of `ports` where it binds
+    /// both transports, and return that port; `None` once they run out.
+    pub(super) fn listen_on_both(
+        sender: &mut OscSender,
+        ports: impl IntoIterator<Item = u16>,
+    ) -> Option<u16> {
+        for port in ports {
+            // Each call stops the listener the previous one started.
             sender.start_listener(port, false).unwrap();
-            if sender.is_listening() {
-                return (sender, port);
+            if sender.is_listening() && sender.stream_bound_at_start() {
+                return Some(port);
             }
         }
-        panic!("no free port for the test listener");
+        None
+    }
+}
+
+#[cfg(test)]
+mod head_tracking_packet_tests {
+    use super::*;
+    use renderer::binaural::{HeadPose, HeadTrackingFormat, HeadTrackingSource};
+    use rosc::{OscBundle, OscTime, OscType};
+
+    fn message(addr: &str, args: &[f32]) -> OscPacket {
+        OscPacket::Message(OscMessage {
+            addr: addr.to_string(),
+            args: args.iter().map(|v| OscType::Float(*v)).collect(),
+        })
+    }
+
+    fn bundle(content: Vec<OscPacket>) -> OscPacket {
+        OscPacket::Bundle(OscBundle {
+            timetag: OscTime {
+                seconds: 0,
+                fractional: 1,
+            },
+            content,
+        })
+    }
+
+    fn control(source: HeadTrackingSource) -> Arc<RendererControl> {
+        let control = renderer::test_support::fixture_control();
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.address = Some("/rot".into());
+            live.binaural.tracking.format = HeadTrackingFormat::Quat;
+            live.binaural.tracking.smoothing = 0.0;
+            live.binaural.tracking.source = source;
+        }
+        control
+    }
+
+    /// What the packet left: the sample a capture would use, and the pose.
+    fn left(control: &RendererControl) -> (bool, HeadPose) {
+        let live = control.live.read();
+        (
+            live.binaural.tracking.last_raw.is_some(),
+            live.binaural.head_pose,
+        )
+    }
+
+    /// A quarter turn about the vertical, as `[x, y, z, w]`.
+    const TURN: [f32; 4] = [
+        0.0,
+        0.0,
+        std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+    ];
+
+    /// While a helper source is selected, an OSC feed left running on the
+    /// configured address neither turns the head nor gives a recenter or a
+    /// calibration step a sample: alone, in a bundle, or in a nested one.
+    #[test]
+    fn a_helper_source_refuses_osc_poses_alone_and_in_bundles() {
+        let packets = || {
+            [
+                message("/rot", &TURN),
+                bundle(vec![message("/rot", &TURN)]),
+                bundle(vec![
+                    message("/other", &TURN),
+                    bundle(vec![message("/rot", &TURN), message("/rot", &TURN)]),
+                ]),
+            ]
+        };
+        for source in [HeadTrackingSource::Nx, HeadTrackingSource::Sony] {
+            let control = control(source);
+            for (i, packet) in packets().iter().enumerate() {
+                assert!(
+                    !apply_head_tracking_packet(packet, &control),
+                    "{source:?} packet {i}"
+                );
+                assert_eq!(left(&control), (false, HeadPose::identity()));
+                let mut live = control.live.write();
+                assert!(live.binaural.tracking.recenter().is_err());
+            }
+        }
+        // The OSC source takes each of them.
+        for (i, packet) in packets().iter().enumerate() {
+            let control = control(HeadTrackingSource::Osc);
+            assert!(apply_head_tracking_packet(packet, &control), "packet {i}");
+            let (sampled, pose) = left(&control);
+            assert!(sampled && pose != HeadPose::identity(), "packet {i}");
+        }
+        // And only on its address.
+        let control = control(HeadTrackingSource::Osc);
+        assert!(!apply_head_tracking_packet(
+            &message("/other", &TURN),
+            &control
+        ));
+        assert_eq!(left(&control), (false, HeadPose::identity()));
+    }
+
+    /// A message that carries no orientation (an empty quaternion, a value
+    /// that is no number, too few values) is not a sample: it arms no
+    /// capture and leaves the pose alone, where the genuine identity does
+    /// count as one.
+    #[test]
+    fn a_message_without_an_orientation_is_no_sample() {
+        let nan = f32::NAN;
+        let invalid: [&[f32]; 5] = [
+            &[0.0, 0.0, 0.0, 0.0],
+            &[0.0, nan, 0.0, 1.0],
+            &[0.0, 0.0, f32::INFINITY, 1.0],
+            &[0.0, 0.0, 1.0],
+            &[],
+        ];
+        for args in invalid {
+            let control = control(HeadTrackingSource::Osc);
+            for packet in [message("/rot", args), bundle(vec![message("/rot", args)])] {
+                assert!(!apply_head_tracking_packet(&packet, &control), "{args:?}");
+                assert_eq!(left(&control), (false, HeadPose::identity()), "{args:?}");
+                let mut live = control.live.write();
+                assert!(live.binaural.tracking.recenter().is_err(), "{args:?}");
+            }
+            // After a real sample, it neither moves the pose nor replaces it.
+            assert!(apply_head_tracking_packet(
+                &message("/rot", &TURN),
+                &control
+            ));
+            let before = left(&control);
+            let raw = control.live.read().binaural.tracking.last_raw;
+            assert!(!apply_head_tracking_packet(
+                &message("/rot", args),
+                &control
+            ));
+            assert_eq!(left(&control), before, "{args:?}");
+            assert_eq!(control.live.read().binaural.tracking.last_raw, raw);
+        }
+        // A non-float argument among the four leaves too few values.
+        let control = control(HeadTrackingSource::Osc);
+        let mixed = OscPacket::Message(OscMessage {
+            addr: "/rot".to_string(),
+            args: vec![
+                OscType::Float(0.0),
+                OscType::String("x".into()),
+                OscType::Float(0.0),
+                OscType::Float(1.0),
+            ],
+        });
+        assert!(!apply_head_tracking_packet(&mixed, &control));
+        assert_eq!(left(&control), (false, HeadPose::identity()));
+
+        // The identity is an orientation: a sample, and a recenter on it.
+        assert!(apply_head_tracking_packet(
+            &message("/rot", &[0.0, 0.0, 0.0, 1.0]),
+            &control
+        ));
+        assert_eq!(left(&control), (true, HeadPose::identity()));
+        assert!(control.live.write().binaural.tracking.recenter().is_ok());
     }
 }
 

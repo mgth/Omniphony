@@ -41,6 +41,9 @@ pub(crate) enum ControlOutcome {
     Handled,
     /// Its handler refused it, for this reason.
     Invalid(String),
+    /// Well formed, but its handler could not apply it now, for this reason
+    /// ([`osc_contract::CONTROL_ERROR_NOT_APPLIED`]).
+    NotApplied(String),
     /// No handler took it.
     Unhandled,
     /// Refused because of who sent it, for this reason
@@ -392,9 +395,10 @@ fn apply_control_effects(
         }
         trigger_layout_recompute(control, socket, clients, gaintable_cache);
     }
-    match effects.rejected {
-        Some(reason) => ControlOutcome::Invalid(reason),
-        None => ControlOutcome::Handled,
+    match (effects.rejected, effects.not_applied) {
+        (Some(reason), _) => ControlOutcome::Invalid(reason),
+        (None, Some(reason)) => ControlOutcome::NotApplied(reason),
+        (None, None) => ControlOutcome::Handled,
     }
 }
 
@@ -1511,6 +1515,31 @@ mod notify_tests {
             ),
             ControlOutcome::Handled
         );
+        // Well formed, but no tracker pose to take yet: not applied, and
+        // only a malformed step is invalid.
+        control.live.write().binaural.tracking.source = renderer::binaural::HeadTrackingSource::Nx;
+        assert!(matches!(
+            send(&wire, &control, osc_contract::CONTROL_HEAD_RECENTER, vec![]),
+            ControlOutcome::NotApplied(_)
+        ));
+        assert!(matches!(
+            send(
+                &wire,
+                &control,
+                osc_contract::CONTROL_HEAD_CALIBRATE,
+                vec![OscType::String("front".into())],
+            ),
+            ControlOutcome::NotApplied(_)
+        ));
+        assert!(matches!(
+            send(
+                &wire,
+                &control,
+                osc_contract::CONTROL_HEAD_CALIBRATE,
+                vec![OscType::String("junk".into())],
+            ),
+            ControlOutcome::Invalid(_)
+        ));
     }
 
     /// A grouped option write applies the pairs it can and reports the ones
@@ -1639,6 +1668,17 @@ mod notify_tests {
             vec![OscType::String("hw:0".into())],
         );
         error(osc_contract::CONTROL_ERROR_NOT_APPLIED);
+        // Well formed, but the tracker has sent no pose to calibrate with.
+        send_to_engine(
+            osc_contract::CONTROL_HEAD_CALIBRATE,
+            vec![OscType::String("left".into())],
+        );
+        let reply = error(osc_contract::CONTROL_ERROR_NOT_APPLIED);
+        assert!(
+            matches!(reply.args.get(2), Some(OscType::String(m)) if m.contains("head/calibrate") && m.contains("not sent a pose")),
+            "the capture's reason comes back: {:?}",
+            reply.args
+        );
 
         let local_port = i32::from(client.local_addr().unwrap().port());
         send_to_engine(osc_contract::REGISTER, vec![OscType::Int(local_port)]);

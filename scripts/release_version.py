@@ -2,7 +2,8 @@
 """The release version, the one number every Omniphony component ships under.
 
 `omniphony-renderer/Cargo.toml`'s `[workspace.package] version` is the source
-of truth; Studio, orender and liborender all carry it. Its
+of truth; Studio, orender, liborender and the head-tracker helper
+(`omniphony-tracker`) all carry it. Its
 copies live in manifests and lockfiles no tool keeps together, so this script
 moves them as one and refuses a tree where they disagree (#676).
 
@@ -37,6 +38,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RENDERER = ROOT / "omniphony-renderer"
 STUDIO_EGUI = ROOT / "omniphony-studio-egui"
+# The head-tracker helper: a workspace of its own, shipped beside orender.
+TRACKER = ROOT / "omniphony-tracker"
 README = ROOT / "README.md"
 
 # Renderer workspace members that keep their own version line.
@@ -109,6 +112,10 @@ def egui_packages() -> list[str]:
     ]
 
 
+def tracker_package() -> str:
+    return load_toml(TRACKER / "Cargo.toml")["package"]["name"]
+
+
 def package_version(manifest: Path, workspace_version: str | None) -> str:
     """A package's version, resolving `version.workspace = true`."""
     version = load_toml(manifest)["package"]["version"]
@@ -140,6 +147,9 @@ def copies() -> list[tuple[str, str]]:
         manifest = STUDIO_EGUI / member / "Cargo.toml"
         found.append((rel(manifest), package_version(manifest, egui_version)))
 
+    found.append(("omniphony-tracker/Cargo.toml [package]",
+                  package_version(TRACKER / "Cargo.toml", None)))
+
     for lockfile, names in lockfiles():
         versions = {p["name"]: p["version"] for p in load_toml(lockfile)["package"]
                     if "source" not in p}
@@ -154,9 +164,10 @@ def lockfiles() -> list[tuple[Path, list[str]]]:
     builds omniphony_geometry from the renderer's tree). Read from the
     lockfile rather than listed, so a new path dependency is moved and
     checked without a change here."""
-    own = set(renderer_followers()) | set(egui_packages())
+    own = set(renderer_followers()) | set(egui_packages()) | {tracker_package()}
     found = []
-    for lockfile in (RENDERER / "Cargo.lock", STUDIO_EGUI / "Cargo.lock"):
+    for lockfile in (RENDERER / "Cargo.lock", STUDIO_EGUI / "Cargo.lock",
+                     TRACKER / "Cargo.lock"):
         names = [p["name"] for p in load_toml(lockfile)["package"]
                  if "source" not in p and p["name"] in own]
         found.append((lockfile, names))
@@ -281,6 +292,7 @@ def set_version(version: str, player: str | None) -> None:
     set_toml_key(RENDERER / "Cargo.toml", "workspace.package", "version", version)
     set_toml_key(RENDERER / "omniphony_geometry" / "Cargo.toml", "package", "version", version)
     set_toml_key(STUDIO_EGUI / "Cargo.toml", "workspace.package", "version", version)
+    set_toml_key(TRACKER / "Cargo.toml", "package", "version", version)
     if player is not None:
         set_toml_key(RENDERER / "Cargo.toml", "workspace.metadata.release", "player", player)
     for lockfile, names in lockfiles():

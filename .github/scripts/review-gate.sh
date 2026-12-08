@@ -18,16 +18,20 @@
 #
 #   - a review counts when it is submitted by an owner, member or
 #     collaborator and the first line of its body is exactly
-#       <!-- review-gate v1 sha=<40-hex head> verdict=<clean|blocking> -->
+#       <!-- review-gate v1 sha=<40-hex head> verdict=<clean|blocking> scope=<full|delta> -->
+#     (no scope means full). The gate passes only on a full review: after a
+#     clean delta review it waits for the final, full one;
 #     Any other review (the author's replies, a maintainer's remark) is not
 #     a review event;
 #   - its findings are its top-level inline comments starting with [P0]-[P3];
-#     [P0]-[P2] block, [P3] never does. Other comments (a contributor's
+#     P0 and P1 block, P2 blocks only on the realtime render and output path
+#     (listened-check.sh's HOT minus COLD), P3 never does. Other comments (a contributor's
 #     "[P1] ..." discussion, a "[P4]") are not the gate's;
 #   - in a finding's thread (replies linked to it, ordered by time then id),
 #     the latest trusted reply starting with "Verified fixed on <40-hex>:",
 #     "Accepted risk on <40-hex>:" (a risk listed under "Accepted risks" in
-#     AGENTS.md) or "Still open on <40-hex>:" decides it; no decision
+#     AGENTS.md), "Accepted risk by maintainer:" or "Still open on <40-hex>:"
+#     decides it; no decision
 #     leaves it open.
 #
 # One pull request's verdict:
@@ -90,6 +94,15 @@ dry="${DRY_RUN:-0}"
 summary="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
 run_url="${GITHUB_SERVER_URL:-https://github.com}/$repo/actions/runs/${GITHUB_RUN_ID:-0}"
 sha_re='^[0-9a-f]{40}$'
+# The realtime render and output path, as the listened check defines it: P2
+# findings there block. Without that file every P2 blocks (fail closed).
+# Read from origin/main, the gate's own revision, never the working tree
+# (the local queue runs the gate in a checkout of the pull request).
+policy="$(git show "origin/main:.github/scripts/listened-check.sh" 2>/dev/null || true)"
+hot_re="$(sed -n "s/^HOT='\(.*\)'$/\1/p" <<<"$policy")"
+cold_re="$(sed -n "s/^COLD='\(.*\)'$/\1/p" <<<"$policy")"
+[ -n "$hot_re" ] || hot_re='.'
+[ -n "$cold_re" ] || cold_re='^$'
 
 tmp="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/review-gate.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
@@ -149,7 +162,7 @@ fetch_reviews() { # <number>
 # without a settling decision, P3 included: the re-review answers them all),
 # findings: [GraphQL node ids of every finding of a marked review]}.
 judge_reviews() {
-  jq -n \
+  jq -n --arg hot "$hot_re" --arg cold "$cold_re" \
     --slurpfile reviews "$tmp/reviews" --slurpfile comments "$tmp/comments" '
     def trusted: (.author_association // "") | IN("OWNER", "MEMBER", "COLLABORATOR");
     # Bodies can be empty or null (a thread reply files an empty review):
@@ -157,21 +170,40 @@ judge_reviews() {
     # Tags and decisions start the body, in column one: an indented line is
     # a Markdown code block (an example), not a decision.
     def tag: ((.body // "") | capture("^\\[P(?<p>[0-3])\\]") | .p | tonumber) // null;
+    # scope is optional (reviews written before it existed were full ones).
     def marker: (.body // "") | (split("\n") | .[0] // "") | sub("\r$"; "")
-      | capture("^<!-- review-gate v1 sha=(?<sha>[0-9a-f]{40}) verdict=(?<verdict>clean|blocking) -->$");
-    def decision: ((.body // "") | capture("^(?<d>Verified fixed on|Still open on|Accepted risk on) [0-9a-f]{40}:") | .d) // null;
+      | capture("^<!-- review-gate v1 sha=(?<sha>[0-9a-f]{40}) verdict=(?<verdict>clean|blocking)( scope=(?<scope>full|delta))? -->$")
+      | .scope //= "full";
+    def decision: ((.body // "")
+      | (capture("^(?<d>Verified fixed on|Still open on|Accepted risk on) [0-9a-f]{40}:")
+         // capture("^(?<d>Accepted risk by maintainer):"))
+      | .d) // null;
+    # Blocking: P0 and P1; P2 only on the realtime render and output path.
+    def blocks($p): $p <= 1 or ($p == 2 and ((.path // "") | test($hot)) and (((.path // "") | test($cold)) | not));
     [ $reviews[]
         | select(.state != "PENDING" and .state != "DISMISSED" and trusted)
         | . as $r
         | marker
-        | {id: $r.id, at: $r.submitted_at, sha, verdict} ]
+        | {id: $r.id, at: $r.submitted_at, sha, verdict, scope,
+           # Findings the queue could not place on a line (a binary-only
+           # change) are listed in the body; their blockers have no thread
+           # to settle, so they stay open until a new review.
+           body_blocking: ([ ($r.body // "") | gsub("\r"; "")
+             | (split("\nFindings outside any commentable line:\n")[1] // "")
+             | split("\n")[]
+             | capture("^- `(?<path>.*):[^:`]*` \\[P(?<p>[0-3])\\]")
+             | select(blocks(.p | tonumber)) ] | length)} ]
     | sort_by(.at) as $marked
     | ($marked | map(.id)) as $ids
     | [ $comments[]
         | select(.in_reply_to_id == null and (.pull_request_review_id as $i | $ids | index($i)))
         | (tag) as $p
         | select($p != null)
-        | {id, node_id, at: .created_at, url: .html_url, blocking: ($p <= 2),
+        # A finding on a file with no commentable line is attached to another
+        # file, with its own path in a note under the title: judge that path.
+        | .path = ((.body // "" | gsub("\r"; "")
+            | capture("^[^\n]*\n\n\\(About `(?<p>[^`]+)` line") | .p) // .path)
+        | {id, node_id, at: .created_at, url: .html_url, blocking: blocks($p),
            title: (.body | split("\n")[0] | .[0:120])} ] as $findings
     | [ $comments[]
         | select(.in_reply_to_id != null and trusted)
@@ -180,7 +212,9 @@ judge_reviews() {
         | {thread: .in_reply_to_id, at: .created_at, id, fixed: ($d != "Still open on")} ] as $decisions
     | { reviewed: ($marked | length > 0),
         verdict: ($marked | last | .verdict),
+        scope: ($marked | last | .scope),
         commit: ($marked | last | .sha),
+        body_blocking: ($marked | last | .body_blocking),
         findings: ($findings | map(.node_id)),
         undecided: [ $findings[]
                 | . as $f
@@ -329,8 +363,17 @@ evaluate() { # <number> <head> <waived>
       # The digest names which findings are open, so a change of thread
       # with the same count still refreshes the status and its link.
       v_state=failure v_desc="$open review finding(s) open, last review on ${commit:0:8} [$(jq -r '[.open[].id] | sort | map(tostring) | join(",")' <<<"$verdict" | sha256sum | cut -c1-8)]"
+    elif [ "$(jq -r .body_blocking <<<"$verdict")" != 0 ]; then
+      v_state=failure v_desc="$(jq -r .body_blocking <<<"$verdict") blocking finding(s) listed in the body of the review of ${commit:0:8}; waiting for a fix and a new review"
     elif [ "$(jq -r .verdict <<<"$verdict")" != clean ]; then
-      v_state=failure v_desc="The review of ${commit:0:8} says blocking"
+      # Blocking verdict, yet nothing blocking is open: decisions (a
+      # maintainer's acceptance, a verification) settled it since. The gate
+      # does not judge which decision accounts for which verdict: a new
+      # review of the same commit confirms it (the local queue starts it).
+      v_state=pending v_desc="Blocking findings of the review of ${commit:0:8} are settled; waiting for a new review to confirm"
+    elif [ "$(jq -r .scope <<<"$verdict")" != full ]; then
+      # Nothing blocks after a delta review: the final, full review is due.
+      v_state=pending v_desc="Nothing blocking after the delta review of ${commit:0:8}; waiting for the final full review"
     elif [ "$commit" = "$head" ]; then
       v_state=success v_desc="Reviewed at the head, no finding open"
     else

@@ -699,6 +699,14 @@ impl Default for BinauralLiveParams {
 }
 
 impl BinauralLiveParams {
+    /// Set the head pose by hand (a client's orientation or quaternion, a
+    /// recenter with no tracker): the pose is then no stream's, also when
+    /// it equals the one a stream left, and a change of sensor leaves it.
+    pub fn set_manual_pose(&mut self, pose: crate::binaural::HeadPose) {
+        self.head_pose = pose;
+        self.tracking.pose_from_stream = false;
+    }
+
     /// Whether the virtual-speaker path feeds the binaural stage: the
     /// `Cascaded` mode, or a BRIR source, which only knows its loudspeakers
     /// and so has everything panned onto them whatever the mode says.
@@ -2168,6 +2176,32 @@ fn debug_assert_bumped_after_publish() {
     );
 }
 
+/// The live cell's publish hook ([`LiveCell::with_publish_hook`]): when a
+/// write changes the head-tracking stream (`HeadTracking::same_stream`),
+/// forget its samples in the same publication, whichever path the option
+/// was written by; when it changes the sensor (`HeadTracking::same_sensor`),
+/// also retire the pose the sensor of before left. The new one may never
+/// send a pose (a helper source does not, on this version), and nothing
+/// else would bring the head back to the front. A pose set by hand, before
+/// or in this write (`BinauralLiveParams::set_manual_pose`), is not the
+/// stream's and stays; the same sensor read in another format keeps its
+/// pose, which its next packet corrects.
+///
+/// Runs on the writer's thread, after the clone of the whole params a
+/// write costs anyway.
+pub fn note_tracking_writes(base: &LiveParams, draft: &mut LiveParams) {
+    let (old, new) = (&base.binaural.tracking, &draft.binaural.tracking);
+    if !old.same_sensor(new) {
+        if new.pose_from_stream {
+            draft.binaural.head_pose = crate::binaural::HeadPose::identity();
+        }
+        draft.binaural.tracking.pose_from_stream = false;
+    }
+    if !base.binaural.tracking.same_stream(&draft.binaural.tracking) {
+        draft.binaural.tracking.forget_samples();
+    }
+}
+
 impl RendererControl {
     /// Create a new `RendererControl` and wrap it in an `Arc`.
     ///
@@ -2183,7 +2217,7 @@ impl RendererControl {
     ) -> Arc<Self> {
         Arc::new(Self {
             measurement: crate::measurement::MeasurementControl::default(),
-            live: LiveCell::new(live),
+            live: LiveCell::with_publish_hook(live, note_tracking_writes),
             topology: ArcSwap::new(Arc::new(initial_topology)),
             editable_layout: Mutex::new(editable_layout),
             backend_rebuild_params: RwLock::new(backend_rebuild_params),
@@ -3212,5 +3246,148 @@ impl RendererControl {
 
     pub fn bridge_supported_drc_modes(&self) -> Vec<String> {
         self.bridge_supported_drc_modes.lock().clone()
+    }
+}
+
+#[cfg(test)]
+mod tracking_write_tests {
+    use crate::binaural::HeadTrackingSource;
+
+    /// Every way to change where poses come from drops the samples of the
+    /// stream before, and the other options keep them.
+    #[test]
+    fn a_change_of_stream_forgets_the_samples_of_the_one_before() {
+        use crate::binaural::{CalibrationStep, HeadPose, HeadTracking, HeadTrackingFormat};
+        let control = crate::test_support::fixture_control();
+        let write = |f: &dyn Fn(&mut HeadTracking)| f(&mut control.live.write().binaural.tracking);
+        let captured = || {
+            let live = control.live.read();
+            let t = &live.binaural.tracking;
+            (t.last_raw.is_some(), t.calibration.step())
+        };
+        let feed = || {
+            write(&|t| {
+                t.ingest(
+                    HeadPose::from_euler_deg(90.0, 0.0, 0.0),
+                    HeadPose::identity(),
+                    std::time::Instant::now(),
+                );
+                t.calibrate(CalibrationStep::Front).unwrap();
+            });
+            assert_eq!(captured(), (true, 1));
+        };
+        let changes: [&dyn Fn(&mut HeadTracking); 5] = [
+            &|t| t.address = Some("/rot".into()),
+            &|t| t.format = HeadTrackingFormat::Euler,
+            &|t| t.source = HeadTrackingSource::Sony,
+            &|t| t.sony_port = 4251,
+            &|t| t.source = HeadTrackingSource::Nx,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            feed();
+            write(change);
+            assert_eq!(captured(), (false, 0), "change {i}");
+            let reference = control.live.read().binaural.tracking.reference;
+            write(&|t| assert!(t.recenter().is_err(), "change {i}"));
+            let live = control.live.read();
+            assert_eq!(live.binaural.tracking.reference, reference, "change {i}");
+        }
+        // An unrelated write shares the address with the copy it started from.
+        let address = || {
+            control
+                .live
+                .read()
+                .binaural
+                .tracking
+                .address
+                .clone()
+                .unwrap()
+        };
+        let before = address();
+        control.live.write().master_gain = 0.25;
+        assert!(std::sync::Arc::ptr_eq(&before, &address()));
+        // Nx reads neither the port nor the OSC options.
+        feed();
+        write(&|t| {
+            t.sony_port = 4243;
+            t.address = None;
+            t.smoothing = 0.5;
+            t.invert = true;
+        });
+        assert_eq!(captured(), (true, 1));
+    }
+    /// A change of sensor retires the pose the sensor of before left: the
+    /// new one may never send any, and nothing else would bring the head
+    /// back. A pose set by hand is not the stream's, and stays, also when it
+    /// is the very value the stream left.
+    #[test]
+    fn a_change_of_stream_retires_the_pose_of_the_one_before() {
+        use crate::binaural::{HeadPose, HeadTracking, HeadTrackingFormat};
+        let turned = HeadPose::from_euler_deg(90.0, 0.0, 0.0);
+        let by_hand = HeadPose::from_euler_deg(-30.0, 0.0, 0.0);
+        type Change<'a> = &'a dyn Fn(&mut HeadTracking);
+        let changes: [Change; 4] = [
+            &|t| t.source = HeadTrackingSource::Nx,
+            &|t| t.source = HeadTrackingSource::Sony,
+            &|t| t.address = Some("/other".into()),
+            &|t| t.address = None,
+        ];
+        let tracked = || HeadTracking {
+            address: Some("/rot".into()),
+            smoothing: 0.0,
+            ..HeadTracking::default()
+        };
+        for (i, change) in changes.iter().enumerate() {
+            let control = crate::test_support::fixture_control();
+            let pose = || control.live.read().binaural.head_pose;
+            let feed = || {
+                let mut live = control.live.write();
+                let current = live.binaural.head_pose;
+                live.binaural.head_pose =
+                    live.binaural
+                        .tracking
+                        .ingest(turned, current, std::time::Instant::now());
+            };
+            // The stream's pose goes with the stream…
+            control.live.write().binaural.tracking = tracked();
+            feed();
+            assert_eq!(pose(), turned.conjugate(), "change {i}");
+            change(&mut control.live.write().binaural.tracking);
+            assert_eq!(pose(), HeadPose::identity(), "change {i}");
+            // …one set by hand after it stays, its value the stream's
+            // included, and so does one set in the same write as the change.
+            for manual in [by_hand, turned.conjugate()] {
+                control.live.write().binaural.tracking = tracked();
+                feed();
+                control.live.write().binaural.set_manual_pose(manual);
+                change(&mut control.live.write().binaural.tracking);
+                assert_eq!(pose(), manual, "by hand, change {i}");
+            }
+            control.live.write().binaural.tracking = tracked();
+            feed();
+            {
+                let mut live = control.live.write();
+                change(&mut live.binaural.tracking);
+                live.binaural.set_manual_pose(by_hand);
+            }
+            assert_eq!(pose(), by_hand, "same write, change {i}");
+        }
+        // What leaves the sensor as it is leaves the pose: the other
+        // options, and the same sensor read in another format.
+        let control = crate::test_support::fixture_control();
+        control.live.write().binaural.tracking = tracked();
+        {
+            let mut live = control.live.write();
+            let current = live.binaural.head_pose;
+            live.binaural.head_pose =
+                live.binaural
+                    .tracking
+                    .ingest(turned, current, std::time::Instant::now());
+        }
+        control.live.write().binaural.tracking.smoothing = 0.5;
+        control.live.write().binaural.tracking.invert = true;
+        control.live.write().master_gain = 0.5;
+        control.live.write().binaural.tracking.format = HeadTrackingFormat::Euler;
+        assert_eq!(control.live.read().binaural.head_pose, turned.conjugate());
     }
 }

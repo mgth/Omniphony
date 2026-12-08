@@ -212,5 +212,14 @@ pipewire = []
 # measurements a caller picks (reader::LazySofa) instead of inflating the whole
 # Data.IR, and reads string attributes written as UTF-8 or padded, which it
 # refused (every IRCAM LISTEN set). Drop once upstream carries all of them.
+#
+# asio-sys (cpal's ASIO host on Windows): 0.2.6 never clears the two output
+# buffer halves after ASIOCreateBuffers. JackRouter allocates them
+# uninitialised and plays the never-written half on the first cycle, a loud
+# burst of garbage (up to 3.3e38 and NaNs) at every stream start. The fork's
+# fix/asio-zero-output-buffers-0.2.6 (0.2.6 + the fix) zeroes both halves of
+# every PCM output channel; its mock-driver test of the first period runs in
+# CI (build-windows). Drop once an upstream release carries it.
 [patch.crates-io]
+asio-sys = { git = "https://github.com/mgth/cpal", rev = "75ee82ee903d79bce93c72aec8bf914cc87ae9ca" }
 sofar = { git = "https://github.com/mgth/sofar", rev = "01a08d71ca6e9576443aed1b68cd122efe0f010e" }
