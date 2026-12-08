@@ -89,6 +89,10 @@ pub struct SupervisorConfig {
     pub stop_grace: Duration,
     /// A helper that ran this long before exiting resets the backoff.
     pub healthy_run: Duration,
+    /// Start no helper at all, each attempt reported as an error instead:
+    /// standalone `orender` running as a Windows service (see
+    /// [`super::refuse_helper_launches`]).
+    pub refuse_launches: bool,
 }
 
 impl Default for SupervisorConfig {
@@ -99,6 +103,7 @@ impl Default for SupervisorConfig {
             backoff_max: Duration::from_secs(15),
             stop_grace: Duration::from_millis(500),
             healthy_run: Duration::from_secs(30),
+            refuse_launches: false,
         }
     }
 }
@@ -838,7 +843,7 @@ fn run(shared: Arc<Shared>, config: SupervisorConfig) {
                     state.helper_error = None;
                     let generation = state.generation;
                     drop(state);
-                    match start(&shared, spec, generation) {
+                    match start(&shared, spec, generation, &config) {
                         Ok(helper) => {
                             running = Some(helper);
                             retry_at = None;
@@ -888,7 +893,14 @@ fn start(
     shared: &Arc<Shared>,
     spec: HelperSpec,
     generation: u64,
+    config: &SupervisorConfig,
 ) -> Result<Running, HeadTrackerStatus> {
+    if config.refuse_launches || super::helper_launches_refused() {
+        return Err(HeadTrackerStatus::engine(
+            HelperState::Error,
+            Some(super::SERVICE_REFUSAL.to_string()),
+        ));
+    }
     let path = super::resolve::resolve()
         .map_err(|message| HeadTrackerStatus::engine(HelperState::Missing, Some(message)))?;
     // An absolute path (see `resolve`): exactly the file found is started.

@@ -33,7 +33,9 @@
 mod common;
 
 use orender_engine::head_tracker::resolve::HELPER_ENV;
-use orender_engine::head_tracker::{EngineLink, HelperSpec, Supervisor, SupervisorConfig};
+use orender_engine::head_tracker::{
+    EngineLink, HelperSpec, SERVICE_REFUSAL, Supervisor, SupervisorConfig,
+};
 use renderer::binaural::{
     HeadPose, HeadTrackerStatus, HeadTrackingFormat, HeadTrackingSource, HelperState,
 };
@@ -176,6 +178,10 @@ fn run_tests(args: &[String]) {
             a_missing_helper_is_a_status_not_a_crash,
         ),
         (
+            "a_refused_launch_is_an_error_and_starts_nothing",
+            a_refused_launch_is_an_error_and_starts_nothing,
+        ),
+        (
             "an_exiting_helper_is_restarted",
             an_exiting_helper_is_restarted,
         ),
@@ -272,6 +278,7 @@ fn quick_config() -> SupervisorConfig {
         backoff_max: Duration::from_millis(200),
         stop_grace: Duration::from_millis(300),
         healthy_run: Duration::from_secs(30),
+        refuse_launches: false,
     }
 }
 
@@ -557,6 +564,29 @@ fn a_missing_helper_is_a_status_not_a_crash() {
     supervisor.shutdown();
     let (spawned, reaped_count) = supervisor.helper_counts();
     assert_eq!(spawned, reaped_count);
+}
+
+/// Under the Windows service, a helper source starts nothing, even with a
+/// helper installed where the lookup finds it: each attempt is an error.
+fn a_refused_launch_is_an_error_and_starts_nothing() {
+    install_fake_helper();
+    let control = tracked_control(HeadTrackingSource::Sony, 4244);
+    let supervisor = Supervisor::new(SupervisorConfig {
+        refuse_launches: true,
+        ..quick_config()
+    });
+    let _id = supervisor.attach(Arc::clone(&control), None, spec_of(&control));
+    assert!(wait_until(WAIT, || state_of(&control) == HelperState::Error));
+    assert_eq!(
+        control.head_tracker_status().message.as_deref(),
+        Some(SERVICE_REFUSAL)
+    );
+    // Retried, still refused, never spawned.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(state_of(&control), HelperState::Error);
+    assert_eq!(supervisor.helper_counts(), (0, 0));
+    supervisor.shutdown();
+    assert_eq!(supervisor.helper_counts(), (0, 0));
 }
 
 fn an_exiting_helper_is_restarted() {

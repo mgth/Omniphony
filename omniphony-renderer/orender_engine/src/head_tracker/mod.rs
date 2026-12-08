@@ -46,6 +46,7 @@ pub mod supervisor;
 
 use renderer::binaural::HeadPose;
 use renderer::live_params::{LiveParams, RendererControl};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -174,6 +175,27 @@ fn ingest_into(live: &mut LiveParams, raw: HeadPose) -> bool {
 /// the start of every track untracked.
 const ENGINE_HANDOFF_LINGER: Duration = Duration::from_secs(5);
 
+/// Set once standalone `orender` runs as a Windows service.
+static HELPER_LAUNCHES_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// What a refused launch publishes (state `error`).
+pub const SERVICE_REFUSAL: &str =
+    "the tracker helper is not started when orender runs as a Windows service";
+
+/// Never start a helper in this process from now on: called by standalone
+/// `orender` when it runs as a Windows service. The service runs as
+/// LocalSystem, with more privileges than the accounts that reach its
+/// control port, and the helper lookup ([`resolve`]) searches places those
+/// accounts may write (`PATH`, the per-user engine directory): a helper
+/// source selected there is reported as an error instead of run.
+pub fn refuse_helper_launches() {
+    HELPER_LAUNCHES_REFUSED.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn helper_launches_refused() -> bool {
+    HELPER_LAUNCHES_REFUSED.load(Ordering::Relaxed)
+}
+
 /// The process-wide supervisor every [`crate::Engine`] attaches to. Created
 /// on first use; its thread starts only when a helper is first wanted. It
 /// is never shut down: at process exit the helper's stdin closes with the
@@ -206,8 +228,12 @@ impl EngineLink {
     /// audio path.
     pub fn new(supervisor: &'static Supervisor, control: Arc<RendererControl>) -> Self {
         // Set before the attach, so that no write between the two goes
-        // unnoticed: a wake before the attach finds nothing to do, and the
-        // attach reads the options under the supervisor's lock, after it. One watch per control: a later
+        // unnoticed: a write either sees the watch or is published before
+        // `set_on_published` returns (it waits on the cell's writer mutex),
+        // a wake before the attach finds nothing to do, and the attach
+        // reads the options under the supervisor's lock, after it. Never
+        // called while holding a write of `control.live`, which it would
+        // wait on. One watch per control: a later
         // engine on the same control is followed through the first one's,
         // which wakes the same process-wide supervisor in production.
         let watching = control.live.set_on_published(

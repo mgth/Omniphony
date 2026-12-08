@@ -938,7 +938,9 @@ directory), then `PATH`, only in absolute folders and, on Unix, skipping a
 file it cannot execute. A developer points it at another build with the environment
 variable `ORENDER_TRACKER_HELPER` (the helper's full path), which only the
 user who launches the engine controls and which is then the only place
-looked at.
+looked at. Standalone `orender` running as a Windows service (LocalSystem)
+starts no helper at all: those folders may be writable by the accounts that
+reach its control port, so a helper source is reported as `error` there.
 
 The engine starts the helper while the options select `nx` or `sony` with the
 binaural output, as
@@ -967,7 +969,7 @@ the `osc` source the engine starts no thread and no process for it.
 | `scanning`, `connecting`, `waiting` | As the helper reports: looking for the device, connecting to it, waiting for its first packet. |
 | `receiving` | Poses arrive; `device` and `battery` when the helper knows them. |
 | `stale` | The device stopped sending for 2 s. |
-| `error` | What the helper reported, or why it exited and when it is retried. |
+| `error` | What the helper reported, or why it exited and when it is retried; under the Windows service, that no helper is started. |
 
 A status is shown only under the options of the helper it is about: from
 the write that changes the source, the Sony port or the output on, the

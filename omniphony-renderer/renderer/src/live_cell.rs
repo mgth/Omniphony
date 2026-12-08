@@ -100,11 +100,18 @@ impl<T> LiveCell<T> {
     /// ones included, under the writer mutex: it must be cheap, and it
     /// keeps no copy, so a writer still frees the value it replaced. Set
     /// once; `false`, and both dropped, if a watch is already set.
+    ///
+    /// Set under the writer mutex, which a writer holds from its look at
+    /// the watch to its publication: a write either sees the watch, or is
+    /// published before this returns, so a caller reading the cell after
+    /// setting the watch misses no change. Waits for a write in progress;
+    /// never call it while holding a write of this cell.
     pub fn set_on_published(
         &self,
         concerns: fn(&T, &T) -> bool,
         act: impl Fn() + Send + Sync + 'static,
     ) -> bool {
+        let _writers = self.writer.lock();
         self.on_published
             .set(PublishedWatch {
                 concerns,
@@ -440,6 +447,43 @@ mod tests {
         *cell.write() = 10;
         assert_eq!(*seen.lock(), [10, 20]);
         assert_eq!(*cell.read(), 20);
+    }
+
+    /// A watch set while a write is in progress waits for its publication:
+    /// whoever sets it and then reads the cell sees that write, never a
+    /// value the write is about to replace without telling the watch.
+    #[test]
+    fn a_watch_set_during_a_write_waits_for_its_publication() {
+        let cell = Arc::new(LiveCell::new(0u32));
+        let (writing, wrote) = (mpsc::channel(), mpsc::channel::<()>());
+        let writer = {
+            let cell = Arc::clone(&cell);
+            let (writing, wrote) = (writing.0, wrote.1);
+            std::thread::spawn(move || {
+                let mut write = cell.write();
+                *write = 1;
+                writing.send(()).unwrap();
+                wrote.recv().unwrap();
+            })
+        };
+        writing.1.recv().unwrap();
+        let (set, was_set) = mpsc::channel();
+        let installer = {
+            let cell = Arc::clone(&cell);
+            std::thread::spawn(move || {
+                let installed = cell.set_on_published(|_, _| true, || {});
+                // Read right after setting: the attach's view of the options.
+                set.send((installed, *cell.read())).unwrap();
+            })
+        };
+        assert!(
+            was_set.recv_timeout(Duration::from_millis(100)).is_err(),
+            "set while the write was still unpublished"
+        );
+        wrote.0.send(()).unwrap();
+        writer.join().unwrap();
+        assert_eq!(was_set.recv().unwrap(), (true, 1));
+        installer.join().unwrap();
     }
 
     /// A watched write still frees the value it replaced, on its own
