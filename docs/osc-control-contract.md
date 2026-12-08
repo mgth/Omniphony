@@ -612,6 +612,21 @@ snapshot, but none commits the user's unsaved edits
 | `/control/profile/delete` | name s | Delete a profile. Unsaved edits stay pending. |
 | `/control/profile/rename` | old s, new s | Rename a profile. Unsaved edits stay pending. |
 
+A name that comes in — `create`'s, `rename`'s `new` — is trimmed, and refused
+when it is then empty or longer than **64 bytes** of UTF-8
+(`PROFILE_NAME_MAX_BYTES`): the refusal goes out on
+`/state/config/save_error`, without the name, and nothing changes. The limit
+bounds what one name adds to `/state/profiles` (387 bytes at most, once JSON
+has escaped it) and keeps the name usable as a directory. It is a limit per
+name, not on the list: the number of profiles is not capped, so a large enough
+list still outgrows a datagram: 160 names of the longest, most escaped kind
+fit, as do about 900 names of 64 bytes that need no escaping, and not many
+more of either.
+Names a `config.yaml` already holds are not checked: a longer one written by
+an earlier build still loads and can be switched to, renamed and deleted, but
+`/state/profiles` may then be too large for a datagram client until it is
+renamed.
+
 ### Layout
 
 | Address | Args | Meaning |

@@ -62,13 +62,54 @@ pub(crate) fn handle_profile_message(
         return true;
     };
     let name = name.trim().to_string();
+    // A name that comes in (create's, rename's target) is checked before
+    // anything is read or written, the config path included: create writes
+    // filter files under the name ahead of the config, and the check needs
+    // the arguments only. The names the file already holds are not checked,
+    // so a profile named before the limit can still be switched to, renamed
+    // and deleted; a rename to the same name is the one case that needs the
+    // file to tell which it is, and is settled once the file is read.
+    let rename_target = match msg.args.get(1) {
+        Some(OscType::String(new)) if addr == osc_contract::CONTROL_PROFILE_RENAME => {
+            Some(new.trim())
+        }
+        _ => None,
+    };
+    // Renaming a profile to its own name changes nothing, whatever its
+    // length — if there is such a profile, which only the file says. An
+    // empty name is never one.
+    let self_rename = !name.is_empty() && rename_target == Some(name.as_str());
+    let incoming = if addr == osc_contract::CONTROL_PROFILE_CREATE {
+        Some(name.as_str())
+    } else if self_rename {
+        None
+    } else {
+        rename_target
+    };
+    // The name is not quoted: the refusal has to fit a datagram.
+    let refuse_name = |e: anyhow::Error| {
+        let message = format!("profile operation refused: {e}");
+        log::warn!("OSC {addr}: {message}");
+        broadcast_string(
+            socket,
+            clients,
+            osc_contract::STATE_CONFIG_SAVE_ERROR,
+            &message,
+        );
+        broadcast_profiles_state(control, socket, clients);
+    };
+    if let Some(Err(e)) = incoming.map(renderer::config::check_new_profile_name) {
+        refuse_name(e);
+        return true;
+    }
     let Some(path) = control.config_path() else {
         log::warn!("OSC {addr}: no config path available");
         return true;
     };
 
     // A file that fails to parse is refused outright: every operation below
-    // ends in a write, which would replace it with defaults.
+    // ends in a write, which would replace it with defaults, or (a rename to
+    // the same name) needs the file to say whether the profile exists.
     let refuse = |e: anyhow::Error| {
         let message = format!("profile operation '{name}' refused: {e}");
         log::warn!("OSC {addr}: {message}");
@@ -87,6 +128,23 @@ pub(crate) fn handle_profile_message(
             return true;
         }
     };
+
+    if self_rename {
+        // A no-op ends here, before the save that would rotate the backup
+        // and the overlay's bookkeeping. A name the file does not hold is
+        // one coming in, as for any other rename.
+        if !config.has_profile(&name) {
+            match renderer::config::check_new_profile_name(&name) {
+                Err(e) => {
+                    refuse_name(e);
+                    return true;
+                }
+                Ok(()) => log::warn!("OSC {addr} '{name}': unknown profile"),
+            }
+        }
+        broadcast_profiles_state(control, socket, clients);
+        return true;
+    }
 
     if is_switch {
         // Switching to the already-active profile must be a true no-op: the
@@ -440,7 +498,7 @@ mod tests {
     use super::*;
     use renderer::config::{Config, RenderConfig};
     use renderer::speaker_layout::SpeakerLayout;
-    use renderer::test_support::fixture_control;
+    use renderer::test_support::{TempDir, fixture_control};
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
@@ -460,9 +518,7 @@ mod tests {
     /// layout is staged, and the state is clean.
     #[test]
     fn reload_in_place_restores_saved_layout_and_drops_sidecar() {
-        let dir =
-            std::env::temp_dir().join(format!("orender-reload-in-place-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("orender-reload-in-place");
         let path = dir.join("config.yaml");
         config_with_layout("9.1.6").save(&path).unwrap();
         let sidecar = renderer::config::live_sidecar_path(&path);
@@ -487,8 +543,6 @@ mod tests {
         assert!(!sidecar.exists(), "stale sidecar not discarded");
         assert!(!control.config_dirty.load(Ordering::Relaxed));
         assert_eq!(control.config_status().as_deref(), Some("loaded"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Reload discards unsaved edits, the inline correction filters a
@@ -497,9 +551,7 @@ mod tests {
     #[test]
     fn reload_drops_unsaved_inline_filters_for_the_saved_files() {
         use renderer::output_correction::{FilterSamples, FilterSource};
-        let dir =
-            std::env::temp_dir().join(format!("orender-reload-inline-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("orender-reload-inline");
         let path = dir.join("config.yaml");
         let mut config = config_with_layout("7.1.4");
         let layout = config
@@ -542,7 +594,6 @@ mod tests {
             Some(&FilterSource::File("/saved/FL.wav".into()))
         );
         drop(live);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Codex's standby sequence: this instance loaded the file and went to
@@ -553,10 +604,7 @@ mod tests {
     /// Adopting a state that is not a fallback lifts an old parse_error.
     #[test]
     fn a_standby_resume_adopts_the_parse_error_status_of_the_handed_over_state() {
-        let dir =
-            std::env::temp_dir().join(format!("orender-standby-resume-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("orender-standby-resume");
         let path = dir.join("config.yaml");
         config_with_layout("9.1.6").save(&path).unwrap();
         let fixed = std::fs::read(&path).unwrap();
@@ -585,17 +633,18 @@ mod tests {
         assert_eq!(control.config_status().as_deref(), Some("loaded"));
 
         renderer::config::discard_live_sidecar(&path);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A config holding two profiles, "a" (active) and "b", both 7.1.4 with
     /// every option at its default, and a control running "a" with one
     /// unsaved edit: surround placement set to `back`.
-    fn two_profiles_with_an_unsaved_edit(tag: &str) -> (std::path::PathBuf, Arc<RendererControl>) {
-        let dir =
-            std::env::temp_dir().join(format!("orender-profile-ops-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    ///
+    /// The config sits in a scratch directory of its own, removed when the
+    /// returned guard is dropped.
+    fn two_profiles_with_an_unsaved_edit(
+        tag: &str,
+    ) -> (TempDir, std::path::PathBuf, Arc<RendererControl>) {
+        let dir = TempDir::new(&format!("orender-profile-ops-{tag}"));
         let path = dir.join("config.yaml");
         let mut config = config_with_layout("7.1.4");
         config.active_profile = Some("a".into());
@@ -607,7 +656,7 @@ mod tests {
         control.live.write().options.surround_placement =
             renderer::live_params::SurroundPlacement::Back;
         control.mark_dirty();
-        (path, control)
+        (dir, path, control)
     }
 
     /// Handle one profile message and return the `save_error` strings a
@@ -673,7 +722,7 @@ mod tests {
     /// parse each one is refused and the file left byte-identical.
     #[test]
     fn profile_operations_leave_a_file_that_fails_to_parse_untouched() {
-        let (path, control) = two_profiles_with_an_unsaved_edit("parse-error");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("parse-error");
         let corrupt = "profiles: [ unterminated\n";
         std::fs::write(&path, corrupt).unwrap();
         for (addr, args) in [
@@ -698,7 +747,7 @@ mod tests {
     /// the live state, after which saving is allowed again.
     #[test]
     fn a_switch_lifts_the_parse_error_refusal_a_save_and_switch_hits() {
-        let (path, control) = two_profiles_with_an_unsaved_edit("parse-error-fixed");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("parse-error-fixed");
         control.set_config_status(Some("parse_error".into()));
         let before = std::fs::read_to_string(&path).unwrap();
 
@@ -738,18 +787,17 @@ mod tests {
     /// profile's.
     #[test]
     fn a_plain_switch_never_saves_the_unsaved_edits() {
-        let (path, control) = two_profiles_with_an_unsaved_edit("switch");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("switch");
         run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
         assert!(!saved_back(&path, "a"));
         assert_eq!(Config::load_or_default(&path).active_profile_name(), "b");
         assert!(!control.config_dirty.load(Ordering::Relaxed));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// `[name, "save"]` is the Save button, then the switch.
     #[test]
     fn save_and_switch_keeps_the_edits_in_the_outgoing_profile() {
-        let (path, control) = two_profiles_with_an_unsaved_edit("save-switch");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("save-switch");
         run(
             &control,
             osc_contract::CONTROL_PROFILE_SWITCH,
@@ -758,19 +806,17 @@ mod tests {
         assert!(saved_back(&path, "a"));
         assert!(!saved_back(&path, "b"));
         assert_eq!(Config::load_or_default(&path).active_profile_name(), "b");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// Create copies what the user hears into the new profile; the active one
     /// keeps its file, and its edit stays unsaved.
     #[test]
     fn create_copies_the_live_state_and_leaves_the_active_profile_alone() {
-        let (path, control) = two_profiles_with_an_unsaved_edit("create");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("create");
         run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["c"]);
         assert!(saved_back(&path, "c"));
         assert!(!saved_back(&path, "a"));
         assert!(control.config_dirty.load(Ordering::Relaxed));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// A measured filter no Save has written is part of what the user hears:
@@ -779,7 +825,7 @@ mod tests {
     #[test]
     fn create_copies_unsaved_inline_filters_into_the_new_profile() {
         use renderer::output_correction::{FilterSamples, FilterSource, load_filter};
-        let (path, control) = two_profiles_with_an_unsaved_edit("create-inline");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("create-inline");
         let name = control.editable_layout().speakers[2].name.clone();
         {
             let mut live = control.live.write();
@@ -815,13 +861,392 @@ mod tests {
             Some(FilterSource::Samples(_))
         ));
         assert!(control.config_dirty.load(Ordering::Relaxed));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// [`two_profiles_with_an_unsaved_edit`] in a directory that removes
+    /// itself, with a measured filter no Save has written: a create writes
+    /// it as a file under the new profile's name.
+    fn two_profiles_in_a_temp_dir() -> (tempfile::TempDir, std::path::PathBuf, Arc<RendererControl>)
+    {
+        use renderer::output_correction::FilterSamples;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let mut config = config_with_layout("7.1.4");
+        config.active_profile = Some("a".into());
+        config.create_profile("b").unwrap();
+        config.save(&path).unwrap();
+
+        let control = fixture_control();
+        control.set_config_path(path.clone());
+        control.set_profiles_info(config.profiles_info());
+        let speaker = control.editable_layout().speakers[2].name.clone();
+        {
+            let mut live = control.live.write();
+            let mut inline = std::collections::BTreeMap::new();
+            inline.insert(
+                speaker,
+                Arc::new(FilterSamples::new(48_000, vec![0.5, 0.25], 48_000).unwrap()),
+            );
+            live.inline_filters = Arc::new(inline);
+        }
+        control.mark_dirty();
+        (dir, path, control)
+    }
+
+    /// Every file under `dir` with its bytes: what a refused operation must
+    /// leave as it was.
+    fn tree(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    out.insert(path.clone(), Vec::new());
+                    pending.push(path);
+                } else {
+                    out.insert(path.clone(), std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    /// Two bytes a character: the limit exactly, and one byte over it with
+    /// the same number of characters plus one.
+    fn names_around_the_limit() -> (String, String) {
+        let max = renderer::config::PROFILE_NAME_MAX_BYTES;
+        let at_limit = "é".repeat(max / 2);
+        assert_eq!(at_limit.len(), max);
+        let over = format!("{at_limit}x");
+        (at_limit, over)
+    }
+
+    /// The invariant: no name longer than the limit enters through a control
+    /// command. Create and rename are the two that bring a name in; each
+    /// refuses on `save_error`, without quoting the name, and leaves the
+    /// config, the directory beside it and the published list as they were.
+    #[test]
+    fn create_and_rename_refuse_an_over_long_name_and_change_nothing() {
+        let (dir, path, control) = two_profiles_in_a_temp_dir();
+        let before = tree(dir.path());
+        let info = control.profiles_info();
+        let (_, over) = names_around_the_limit();
+        // What the defect was reported with: a name no datagram carries.
+        let huge = "n".repeat(70_000);
+        // Padding does not count, but does not hide a long name either.
+        let padded = format!("  {over}  ");
+
+        for name in [over.as_str(), huge.as_str(), padded.as_str()] {
+            for (addr, args) in [
+                (osc_contract::CONTROL_PROFILE_CREATE, vec![name]),
+                (osc_contract::CONTROL_PROFILE_RENAME, vec!["b", name]),
+                // The active profile's name is no more open than another's.
+                (osc_contract::CONTROL_PROFILE_RENAME, vec!["a", name]),
+                // Nor is a profile that does not exist a way in.
+                (osc_contract::CONTROL_PROFILE_RENAME, vec!["nope", name]),
+            ] {
+                let errors = run(&control, addr, &args);
+                assert!(
+                    errors
+                        .iter()
+                        .any(|e| e.contains("too long") && e.len() < 200),
+                    "{addr} ({} bytes): {errors:?}",
+                    name.len()
+                );
+                assert_eq!(tree(dir.path()), before, "{addr}");
+                let after = control.profiles_info();
+                assert_eq!(
+                    (after.active, after.names),
+                    (info.active.clone(), info.names.clone())
+                );
+                assert!(control.config_dirty.load(Ordering::Relaxed));
+            }
+        }
+        // A switch brings no name in: an unknown one, however long, is not
+        // created.
+        run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &[&over]);
+        run(
+            &control,
+            osc_contract::CONTROL_PROFILE_SWITCH,
+            &[&over, "save"],
+        );
+        let config = Config::load_or_default(&path);
+        assert_eq!(config.profile_names(), ["a", "b"]);
+        assert_eq!(config.active_profile_name(), "a");
+    }
+
+    /// The limit counts bytes of UTF-8, after trimming: a multi-byte name of
+    /// exactly that many is accepted by create and by rename.
+    #[test]
+    fn a_multi_byte_name_at_the_limit_is_accepted() {
+        let (_dir, path, control) = two_profiles_in_a_temp_dir();
+        let (at_limit, _) = names_around_the_limit();
+        let padded = format!(" {at_limit} ");
+        let errors = run(&control, osc_contract::CONTROL_PROFILE_CREATE, &[&padded]);
+        assert!(errors.iter().all(String::is_empty), "{errors:?}");
+        assert!(
+            Config::load_or_default(&path)
+                .profiles
+                .contains_key(&at_limit)
+        );
+
+        let other = format!(
+            "{}x",
+            "音".repeat(renderer::config::PROFILE_NAME_MAX_BYTES / 3)
+        );
+        assert_eq!(other.len(), renderer::config::PROFILE_NAME_MAX_BYTES);
+        let errors = run(
+            &control,
+            osc_contract::CONTROL_PROFILE_RENAME,
+            &["b", &other],
+        );
+        assert!(errors.iter().all(String::is_empty), "{errors:?}");
+        assert_eq!(
+            Config::load_or_default(&path).profile_names(),
+            ["a".to_string(), at_limit, other]
+        );
+    }
+
+    /// A name that is empty once trimmed was already refused by the config;
+    /// it now is before create writes the filter files, and it says so.
+    #[test]
+    fn a_blank_name_is_refused_before_anything_is_written() {
+        let (dir, _path, control) = two_profiles_in_a_temp_dir();
+        let before = tree(dir.path());
+        for (addr, args) in [
+            (osc_contract::CONTROL_PROFILE_CREATE, &[" \t "][..]),
+            (osc_contract::CONTROL_PROFILE_CREATE, &[""][..]),
+            (osc_contract::CONTROL_PROFILE_RENAME, &["b", "  "][..]),
+        ] {
+            let errors = run(&control, addr, args);
+            assert!(
+                errors.iter().any(|e| e.contains("name is empty")),
+                "{addr}: {errors:?}"
+            );
+            assert_eq!(tree(dir.path()), before, "{addr}");
+        }
+    }
+
+    /// A rename of a profile to its own name is a no-op only for a profile
+    /// the file holds, and a no-op writes nothing: no save, so the backup
+    /// keeps the file as it was before the last real change. The same two
+    /// arguments naming no profile are a name coming in, and two blank ones
+    /// are a blank name.
+    #[test]
+    fn a_rename_to_the_same_name_is_a_no_op_only_for_a_profile_that_exists() {
+        let (dir, path, control) = two_profiles_in_a_temp_dir();
+        let (_, over) = names_around_the_limit();
+        let mut config = Config::load_or_default(&path);
+        let render = config.render.clone().unwrap();
+        config.profiles.insert(over.clone(), render);
+        // A second save, so there is a backup a further one would replace.
+        config.save(&path).unwrap();
+        control.set_profiles_info(config.profiles_info());
+        assert!(renderer::config::backup_path(&path).exists());
+        let before = tree(dir.path());
+        let absent = format!("{over}y");
+
+        // Profiles that exist: the active one, another, one named before
+        // the limit. Nothing is said, nothing is written.
+        for name in ["a", "b", over.as_str(), &format!(" {over} ")] {
+            let errors = run(
+                &control,
+                osc_contract::CONTROL_PROFILE_RENAME,
+                &[name, name],
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(tree(dir.path()), before, "{} bytes", name.len());
+        }
+        // No such profile, name over the limit: refused as too long.
+        let errors = run(
+            &control,
+            osc_contract::CONTROL_PROFILE_RENAME,
+            &[&absent, &absent],
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("too long") && e.len() < 200),
+            "{errors:?}"
+        );
+        assert_eq!(tree(dir.path()), before);
+        // No such profile, a name that could be one: nothing to rename.
+        let errors = run(
+            &control,
+            osc_contract::CONTROL_PROFILE_RENAME,
+            &["nope", "nope"],
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(tree(dir.path()), before);
+        // Two blank names are not a profile renamed to itself.
+        for blank in ["", " \t "] {
+            let errors = run(
+                &control,
+                osc_contract::CONTROL_PROFILE_RENAME,
+                &[blank, blank],
+            );
+            assert!(
+                errors.iter().any(|e| e.contains("name is empty")),
+                "{errors:?}"
+            );
+            assert_eq!(tree(dir.path()), before);
+        }
+        let after = control.profiles_info();
+        assert_eq!(after.names, config.profile_names());
+    }
+
+    /// The refusal needs the arguments only: an engine started without a
+    /// config file (an embedded host may be) still says why.
+    #[test]
+    fn an_over_long_name_is_refused_without_a_config_path() {
+        let control = fixture_control();
+        assert!(control.config_path().is_none());
+        let (_, over) = names_around_the_limit();
+        for (addr, args) in [
+            (osc_contract::CONTROL_PROFILE_CREATE, vec![over.as_str()]),
+            (osc_contract::CONTROL_PROFILE_RENAME, vec!["a", &over]),
+            (osc_contract::CONTROL_PROFILE_RENAME, vec!["", ""]),
+        ] {
+            let errors = run(&control, addr, &args);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("too long") || e.contains("name is empty")),
+                "{addr}: {errors:?}"
+            );
+        }
+    }
+
+    /// A `config.yaml` written before the limit may hold a longer name. It is
+    /// neither renamed nor dropped: the profile loads, is switched to and
+    /// away from, renamed to a valid name and deleted, and renaming it to its
+    /// own name stays a no-op. Another over-long name is still refused.
+    #[test]
+    fn an_over_long_name_already_in_the_file_is_switched_renamed_and_deleted() {
+        let (_dir, path, control) = two_profiles_in_a_temp_dir();
+        let old = "p".repeat(renderer::config::PROFILE_NAME_MAX_BYTES * 3);
+        let older = format!("{old}2");
+        let mut config = Config::load_or_default(&path);
+        for name in [&old, &older] {
+            let render = config.render.clone().unwrap();
+            config.profiles.insert(name.clone(), render);
+        }
+        config.save(&path).unwrap();
+        control.set_profiles_info(config.profiles_info());
+        let active = |path: &std::path::Path| {
+            Config::load_or_default(path)
+                .active_profile_name()
+                .to_string()
+        };
+
+        run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &[&old]);
+        assert_eq!(active(&path), old);
+        assert_eq!(control.profiles_info().active, old);
+        // A Save under that name writes a measured filter into a directory
+        // named after it (the switch dropped the unsaved one).
+        {
+            use renderer::output_correction::FilterSamples;
+            let speaker = control.editable_layout().speakers[2].name.clone();
+            let mut inline = std::collections::BTreeMap::new();
+            inline.insert(
+                speaker,
+                Arc::new(FilterSamples::new(48_000, vec![0.5, 0.25], 48_000).unwrap()),
+            );
+            control.live.write().inline_filters = Arc::new(inline);
+            control.mark_dirty();
+        }
+        runtime_control::persist::save_live_config(&control, None).expect("save under a long name");
+        let filters = path.parent().unwrap().join("room-correction").join(&old);
+        assert_eq!(std::fs::read_dir(&filters).unwrap().count(), 1);
+        run(
+            &control,
+            osc_contract::CONTROL_PROFILE_RENAME,
+            &[&old, &old],
+        );
+        assert_eq!(active(&path), old);
+        let errors = run(
+            &control,
+            osc_contract::CONTROL_PROFILE_RENAME,
+            &[&old, &format!("{old}3")],
+        );
+        assert!(errors.iter().any(|e| e.contains("too long")), "{errors:?}");
+        assert_eq!(active(&path), old);
+
+        run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["a"]);
+        run(&control, osc_contract::CONTROL_PROFILE_DELETE, &[&older]);
+        run(
+            &control,
+            osc_contract::CONTROL_PROFILE_RENAME,
+            &[&old, "main"],
+        );
+        assert_eq!(
+            Config::load_or_default(&path).profile_names(),
+            ["a", "b", "main"]
+        );
+        assert_eq!(control.profiles_info().names, ["a", "b", "main"]);
+    }
+
+    /// What the limit is for: no name can make the profile list too large
+    /// for a datagram client by itself. A control character costs six bytes in JSON,
+    /// the most a byte of a name can; 160 such names of the longest length
+    /// still make one datagram.
+    #[test]
+    fn the_profiles_state_fits_a_datagram_with_the_worst_names() {
+        let control = fixture_control();
+        // Distinct names of U+0001 and U+0002 only: every byte of every
+        // name costs six.
+        let names: Vec<String> = (0..160u32)
+            .map(|n| {
+                let name: String = (0..renderer::config::PROFILE_NAME_MAX_BYTES)
+                    .map(|bit| {
+                        if bit < 8 && (n >> bit) & 1 == 1 {
+                            '\u{2}'
+                        } else {
+                            '\u{1}'
+                        }
+                    })
+                    .collect();
+                renderer::config::check_new_profile_name(&name).expect("a name create accepts");
+                name
+            })
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|name| serde_json::to_string(name).unwrap().len() == 6 * name.len() + 2)
+        );
+        control.set_profiles_info(renderer::live_params::ProfilesInfo {
+            active: names[0].clone(),
+            names,
+        });
+        let bundle = rosc::OscPacket::Bundle(rosc::OscBundle {
+            timetag: rosc::OscTime {
+                seconds: 0,
+                fractional: 1,
+            },
+            content: vec![
+                rosc::OscPacket::Message(OscMessage {
+                    addr: osc_contract::STATE_PROFILES.to_string(),
+                    args: vec![OscType::String(
+                        runtime_control::snapshot::profiles_state_json(&control),
+                    )],
+                }),
+                // The generation message a state publication carries.
+                super::super::transport::state_generation_message(0, false, 0, 1),
+            ],
+        });
+        let size = rosc::encoder::encode(&bundle).unwrap().len();
+        assert!(
+            size <= crate::osc::export::MAX_STATE_DATAGRAM,
+            "{size} bytes"
+        );
     }
 
     /// Rename and delete are bookkeeping: the edit stays unsaved.
     #[test]
     fn rename_and_delete_leave_the_unsaved_edits_pending() {
-        let (path, control) = two_profiles_with_an_unsaved_edit("rename");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("rename");
         run(
             &control,
             osc_contract::CONTROL_PROFILE_RENAME,
@@ -833,6 +1258,5 @@ mod tests {
         assert_eq!(config.profile_names(), vec!["main".to_string()]);
         assert!(!saved_back(&path, "main"));
         assert!(control.config_dirty.load(Ordering::Relaxed));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
