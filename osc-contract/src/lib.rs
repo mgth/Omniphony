@@ -61,7 +61,7 @@ pub mod stream;
 /// a change to arguments only is for the author to remember.
 ///
 /// An engine that predates this advertises none, which a client reads as 0.
-pub const CONTRACT_REVISION: u32 = 11;
+pub const CONTRACT_REVISION: u32 = 12;
 
 /// Versioned local TCP measurement requests; one JSON string. See docs/measurement-protocol.md.
 pub const CONTROL_MEASUREMENT: &str = "/omniphony/control/measurement";
@@ -177,6 +177,13 @@ pub const CONTROL_HEAD_TRACKING_ADDRESS: &str = "/omniphony/control/head/trackin
 pub const CONTROL_HEAD_TRACKING_FORMAT: &str = "/omniphony/control/head/tracking/format";
 pub const CONTROL_HEAD_TRACKING_INVERT: &str = "/omniphony/control/head/tracking/invert";
 pub const CONTROL_HEAD_TRACKING_SMOOTHING: &str = "/omniphony/control/head/tracking/smoothing";
+/// `s`: `osc` | `nx` | `sony` — where poses come from. The two hardware
+/// sources are read by the `omniphony-tracker` helper, which this version
+/// does not start yet: the choice is stored and published, OSC poses are
+/// ignored under it, and the helper status stays `off`.
+pub const CONTROL_HEAD_TRACKING_SOURCE: &str = "/omniphony/control/head/tracking/source";
+/// `i`: UDP port of the Sony Head Tracker app (`sony` source).
+pub const CONTROL_HEAD_TRACKING_SONY_PORT: &str = "/omniphony/control/head/tracking/sony_port";
 pub const CONTROL_INPUT_APPLY: &str = "/omniphony/control/input/apply";
 pub const CONTROL_INPUT_DRC_MODE: &str = "/omniphony/control/input/drc_mode";
 pub const CONTROL_INPUT_DRC_WEIGHT: &str = "/omniphony/control/input/drc_weight";
@@ -482,8 +489,12 @@ pub const CONTROL_ERROR_UNKNOWN_ADDRESS: &str = "unknown_address";
 /// one, a value out of range or not one it accepts.
 pub const CONTROL_ERROR_INVALID_ARGUMENTS: &str = "invalid_arguments";
 /// The address is in the contract, but nothing on this engine applied it: its
-/// handler refused the arguments without saying which, or this host does not
-/// implement it (an audio-output control sent to an engine embedded in mpv).
+/// handler refused the arguments without saying which, this host does not
+/// implement it (an audio-output control sent to an engine embedded in mpv),
+/// or, from revision 12, a well-formed command the engine's current state
+/// does not support (a head recenter or calibration step the tracker's poses
+/// do not support: no pose yet, a step out of order, no turn or no nod; the
+/// reason in the message).
 pub const CONTROL_ERROR_NOT_APPLIED: &str = "not_applied";
 /// The datagram is not OSC the engine can decode, or nests deeper than
 /// [`nesting::MAX_NESTING`]. Its address is unknown, so the reply's is empty.
@@ -848,6 +859,8 @@ pub const ALL_CONTROL: &[&str] = &[
     CONTROL_HEAD_TRACKING_FORMAT,
     CONTROL_HEAD_TRACKING_INVERT,
     CONTROL_HEAD_TRACKING_SMOOTHING,
+    CONTROL_HEAD_TRACKING_SOURCE,
+    CONTROL_HEAD_TRACKING_SONY_PORT,
     CONTROL_LATENCY_TARGET,
     CONTROL_OUTPUT_MODE,
     CONTROL_RENDER_EVALUATION_OBJECT_SIZE_INTERVALS,
@@ -1110,35 +1123,113 @@ mod tests {
         );
     }
 
-    /// `docs/osc-control-contract.md` indexes every catalogued address, so an
-    /// address added here without documentation fails instead of drifting.
+    /// The index sections of `docs/osc-control-contract.md`: title, catalogue.
+    const INDEX: [(&str, &[&str]); 3] = [
+        ("Control", ALL_CONTROL),
+        ("State", ALL_STATE),
+        ("Session and streams", ALL_SESSION),
+    ];
+
+    /// One section of the index as the document holds it: the catalogue
+    /// sorted, under a heading that counts it.
+    fn index_section(title: &str, catalogue: &[&str]) -> String {
+        let mut addresses = catalogue.to_vec();
+        addresses.sort_unstable();
+        let mut section = format!(
+            "<details><summary>{title} ({})</summary>\n\n",
+            addresses.len()
+        );
+        for address in addresses {
+            section.push_str(&format!("- `{address}`\n"));
+        }
+        section.push_str("\n</details>\n");
+        section
+    }
+
+    /// Where the section titled `title` lies in `doc`.
+    fn index_span(doc: &str, title: &str) -> std::ops::Range<usize> {
+        let open = format!("<details><summary>{title} (");
+        let start = doc
+            .find(&open)
+            .unwrap_or_else(|| panic!("no index section {title:?} in the contract doc"));
+        assert_eq!(doc.matches(&open).count(), 1, "two sections {title:?}");
+        let close = "</details>\n";
+        let end = doc[start..]
+            .find(close)
+            .unwrap_or_else(|| panic!("section {title:?} is not closed"));
+        start..start + end + close.len()
+    }
+
+    /// The address index of `docs/osc-control-contract.md` is the catalogue,
+    /// no more and no less: each section lists exactly its sorted catalogue
+    /// and its heading counts it, so the index can be read as exhaustive. It
+    /// is generated, never edited: `UPDATE_OSC_CONTRACT_INDEX=1 cargo test`
+    /// in this crate rewrites it after a catalogue change.
     #[test]
     fn every_catalogued_address_is_indexed_in_the_contract_doc() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../docs/osc-control-contract.md"
         );
-        let doc = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("guard is stale: cannot read {path}: {e}"));
-        let missing: Vec<&str> = ALL_CONTROL
-            .iter()
-            .chain(ALL_STATE)
-            .chain(ALL_SESSION)
-            .copied()
-            .filter(|a| !doc.contains(&format!("`{a}`")))
-            .collect();
+        // As the repository holds it: a Windows checkout may end lines CRLF.
+        let mut doc = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("guard is stale: cannot read {path}: {e}"))
+            .replace("\r\n", "\n");
+        // Never in CI, where a rewritten index would pass unseen.
+        let update = std::env::var_os("UPDATE_OSC_CONTRACT_INDEX").is_some_and(|v| v == "1")
+            && std::env::var_os("CI").is_none();
+        let mut stale = Vec::new();
+        for (title, catalogue) in INDEX {
+            let span = index_span(&doc, title);
+            let generated = index_section(title, catalogue);
+            if doc[span.clone()] != generated {
+                stale.push(title);
+                doc.replace_range(span, &generated);
+            }
+        }
+        if update && !stale.is_empty() {
+            std::fs::write(path, &doc).unwrap_or_else(|e| panic!("cannot write {path}: {e}"));
+            return;
+        }
         assert!(
-            missing.is_empty(),
-            "addresses missing from the docs/osc-control-contract.md index:\n  {}",
-            missing.join("\n  ")
+            stale.is_empty(),
+            "the address index of docs/osc-control-contract.md does not match the catalogue \
+             (sections: {stale:?}): an address or a count is missing, extra or out of order. \
+             Regenerate it with UPDATE_OSC_CONTRACT_INDEX=1 cargo test"
         );
+    }
+
+    /// The index check sees what a hand edit gets wrong: a count that is off,
+    /// an address missing though named elsewhere in the document, one that
+    /// is not catalogued, a wrong order.
+    #[test]
+    fn the_index_check_catches_every_way_a_section_drifts() {
+        let good = index_section("Control", &["/b", "/a"]);
+        assert_eq!(
+            good,
+            "<details><summary>Control (2)</summary>\n\n- `/a`\n- `/b`\n\n</details>\n"
+        );
+        let doc = format!("The address `/c` is described here.\n\n{good}\nAfter.\n");
+        let span = index_span(&doc, "Control");
+        assert_eq!(&doc[span], good);
+        for drifted in [
+            good.replace("(2)", "(3)"),
+            good.replace("- `/b`\n", ""),
+            good.replace("- `/b`\n", "- `/b`\n- `/c`\n"),
+            good.replace("- `/a`\n- `/b`\n", "- `/b`\n- `/a`\n"),
+        ] {
+            assert_ne!(drifted, good);
+            assert_ne!(drifted, index_section("Control", &["/a", "/b"]));
+        }
+        // A catalogue that grew: the section made from it differs.
+        assert_ne!(index_section("Control", &["/a", "/b", "/c"]), good);
     }
 
     /// The address set [`CONTRACT_REVISION`] was last bumped for, as
     /// `(revision, fingerprint)`. Change both together, and only together with
     /// a bump: a new fingerprint under the old revision tells clients nothing
     /// changed when it did.
-    const PINNED_ADDRESS_SET: (u32, u64) = (11, 0x2a4694371ab3752c);
+    const PINNED_ADDRESS_SET: (u32, u64) = (12, 0x74d8cb323f62e07c);
 
     /// FNV-1a over the sorted catalogue, so the fingerprint follows the set
     /// and not the order the lists happen to be written in.

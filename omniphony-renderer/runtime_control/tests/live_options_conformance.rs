@@ -559,6 +559,29 @@ mod registry {
         }
     }
 
+    /// The default source chosen while the config holds one this build does
+    /// not know reads the same live, yet a save now replaces the stored
+    /// value: it is a change to save, once.
+    #[test]
+    fn the_default_source_chosen_over_an_unknown_stored_one_is_a_change() {
+        let dirty = |control: &RendererControl| {
+            control
+                .config_dirty
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let control = fixture_control();
+        let source = options::find("head_tracking_source").expect("registered");
+        control.live.write().binaural.tracking.unknown_source_kept = true;
+        control.mark_clean();
+        let applied = options::apply_to_control(&control, source, &RawOptionValue::Str("osc"))
+            .expect("accepted");
+        assert!(applied.changed && dirty(&control));
+        control.mark_clean();
+        let again = options::apply_to_control(&control, source, &RawOptionValue::Str("osc"))
+            .expect("accepted");
+        assert!(!again.changed && !dirty(&control));
+    }
+
     /// `apply_to_control` bumps the replan epoch exactly when a REPLAN-flagged
     /// option **changes value**: a redundant re-send (a client echoing state
     /// back) must not force a re-plan, and non-REPLAN options never bump.
