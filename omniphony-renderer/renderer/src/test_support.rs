@@ -221,30 +221,31 @@ mod tests {
     fn a_temp_dir_never_takes_over_a_directory_that_is_already_there() {
         use std::os::unix::fs::PermissionsExt;
 
-        /// The planted leftover, made writable again and removed on drop.
-        struct Leftover(std::path::PathBuf);
-        impl Drop for Leftover {
+        /// Makes the planted directory writable again on drop, pass or panic,
+        /// so that its own guard, dropped after this one, can remove it.
+        struct Writable<'a>(&'a std::path::Path);
+        impl Drop for Writable<'_> {
             fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-                let _ = std::fs::remove_dir_all(&self.0);
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
             }
         }
 
         let name = "orender-test-support-leftover";
-        let planted = TempDir::candidate(name, std::process::id(), 0);
-        std::fs::create_dir(&planted).unwrap();
-        let leftover = Leftover(planted);
-        std::fs::write(leftover.0.join("config.yaml"), b"previous run").unwrap();
-        std::fs::set_permissions(&leftover.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Planted through the guard, so at the first free name: a directory
+        // an interrupted run left there does not get in the way.
+        let leftover = TempDir::new(name);
+        std::fs::write(leftover.join("config.yaml"), b"previous run").unwrap();
+        let _writable = Writable(leftover.path());
+        std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o555)).unwrap();
 
         let dir = TempDir::new(name);
-        assert_ne!(dir.path(), leftover.0);
+        assert_ne!(dir.path(), leftover.path());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let path = dir.to_path_buf();
         drop(dir);
         assert!(!path.exists());
         assert_eq!(
-            std::fs::read(leftover.0.join("config.yaml")).unwrap(),
+            std::fs::read(leftover.join("config.yaml")).unwrap(),
             b"previous run"
         );
     }
