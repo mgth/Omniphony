@@ -910,6 +910,20 @@ unknown calibration step `invalid_arguments`. An older engine answered none of
 these: it applied a recenter even before any pose had arrived, and only logged
 a refused or malformed calibration step.
 
+There is no address or `config.yaml` key for the helper's path: the helper is
+an executable the engine starts, the control port is open to every local
+account, and the configuration file may be shared too (machine-wide by
+default on Windows; a per-user file by default on Unix), so neither may choose
+what another account's engine runs. The engine finds `omniphony-tracker` where it is
+installed: next to the executable, next to the engine library (the loaded
+module's folder, the folder of `$ORENDER_LIBRARY`, then the per-user engine
+directory), then `PATH`, only in absolute folders and, on Unix, skipping a
+file it cannot execute. A developer points it at another build with the environment
+variable `ORENDER_TRACKER_HELPER` (the helper's full path), which only the
+user who launches the engine controls and which is then the only place
+looked at. This revision has that lookup but starts no helper with what it
+finds yet, so `binaural.tracking.helper.state` stays `off`.
+
 ## Address index
 
 Every address the contract catalogues, generated from `ALL_CONTROL`,

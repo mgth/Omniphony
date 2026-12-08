@@ -828,7 +828,7 @@ fn discovery_dirs(
 /// - Windows: `%LOCALAPPDATA%\omniphony\lib`
 ///
 /// `None` when the variable it rests on is unset.
-fn user_engine_dir(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+pub(crate) fn user_engine_dir(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let set = |key: &str| {
         env(key)
             .filter(|value| !value.is_empty())
