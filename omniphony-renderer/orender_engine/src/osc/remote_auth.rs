@@ -4,15 +4,20 @@
 //! - **Identity.** A key pair and a self-signed certificate, made the first
 //!   time the authenticated listener is enabled and kept in the config
 //!   directory (`remote-identity.pem`). There is no authority: a client pins
-//!   the certificate's SHA-256 fingerprint when it is paired.
+//!   the certificate's fingerprint when it is paired.
 //! - **Pairing.** A client on the engine's machine asks for a one-time code
 //!   ([`RemoteAuth::begin_pairing`]), carried to the new client out of band
 //!   with the fingerprint. The new client presents it over TLS and receives
 //!   a long-term token ([`RemoteAuth::pair`]).
 //! - **Clients.** `remote-clients.json` holds each client's name, role and
-//!   the SHA-256 of its token, never the token. It is written by pairing and
+//!   the hash of its token, never the token. It is written by pairing and
 //!   revocation only: credentials, not render state, so no Save is involved
 //!   (`docs/persistence-policy.md`).
+//!
+//! A fingerprint and a token hash are written with the name of their
+//! algorithm (`sha384:<hex>`), and checked with the algorithm they name, so
+//! the algorithm can change without the files or the pairing link changing
+//! shape (`docs/crypto-inventory.md`).
 //!
 //! Wrong codes and tokens are counted per source address; an address that
 //! keeps failing is refused unheard for a while.
@@ -23,12 +28,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use runtime_control::remote_policy::Role;
 use serde_json::json;
 
 const IDENTITY_FILE: &str = "remote-identity.pem";
 const CLIENTS_FILE: &str = "remote-clients.json";
+/// Where a client file this engine cannot read is moved, out of the way.
+const CLIENTS_UNREAD_FILE: &str = "remote-clients.unread.json";
 
 /// How long a pairing code is good for.
 pub(crate) const CODE_LIFETIME: Duration = Duration::from_secs(600);
@@ -51,7 +58,7 @@ pub(crate) struct Identity {
     pub(crate) cert_der: Vec<u8>,
     /// PKCS#8.
     pub(crate) key_der: Vec<u8>,
-    /// SHA-256 of the certificate, lowercase hex: what a client pins.
+    /// The certificate's digest, `sha384:<lowercase hex>`: what a client pins.
     pub(crate) fingerprint: String,
 }
 
@@ -59,8 +66,55 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+/// The curve new identities are made on, as it is written in a key:
+/// secp384r1 (1.3.132.0.34), DER-encoded.
+const IDENTITY_CURVE_OID: [u8; 7] = [0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
+
+/// The format of `remote-clients.json`.
+const CLIENTS_VERSION: u64 = 1;
+
+/// The digest new fingerprints and token hashes are made with.
+const DIGEST: &str = "sha384";
+
+/// The digests a fingerprint or a token hash may name. One written by an
+/// engine that preferred another of them still checks.
+fn digest_algorithm(name: &str) -> Option<&'static aws_lc_rs::digest::Algorithm> {
+    match name {
+        "sha384" => Some(&aws_lc_rs::digest::SHA384),
+        "sha512" => Some(&aws_lc_rs::digest::SHA512),
+        _ => None,
+    }
+}
+
+/// `bytes` hashed with the algorithm `name`, as `<name>:<lowercase hex>`.
+fn labelled_digest(name: &str, bytes: &[u8]) -> Option<String> {
+    let algorithm = digest_algorithm(name)?;
+    Some(format!(
+        "{name}:{}",
+        hex(aws_lc_rs::digest::digest(algorithm, bytes).as_ref())
+    ))
+}
+
+fn digest(bytes: &[u8]) -> String {
+    labelled_digest(DIGEST, bytes).expect("DIGEST is one of the known digests")
+}
+
+/// `labelled` as it is kept, when it is a digest this engine can check: a
+/// known algorithm and that algorithm's length in hex.
+fn well_formed_digest(labelled: &str) -> Option<String> {
+    let labelled = labelled.trim().to_ascii_lowercase();
+    let (name, value) = labelled.split_once(':')?;
+    let algorithm = digest_algorithm(name)?;
+    (value.len() == algorithm.output_len() * 2 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(labelled)
+}
+
+/// Whether `bytes` hash to `labelled`, with the algorithm it names.
+pub(crate) fn digest_matches(labelled: &str, bytes: &[u8]) -> bool {
+    labelled
+        .split_once(':')
+        .and_then(|(name, _)| labelled_digest(name, bytes))
+        .is_some_and(|computed| same(&computed, labelled))
 }
 
 /// Write a file only its owner reads.
@@ -139,8 +193,20 @@ pub(crate) fn load_or_create_identity(dir: &Path) -> Result<Identity, String> {
         let cert = blocks.iter().find(|(label, _)| label == "CERTIFICATE");
         let key = blocks.iter().find(|(label, _)| label == "PRIVATE KEY");
         if let (Some((_, cert)), Some((_, key))) = (cert, key) {
+            // Kept as it is: replacing it unpairs every client, which is the
+            // owner's call. But it is said, so that it is a choice.
+            if !key
+                .windows(IDENTITY_CURVE_OID.len())
+                .any(|window| window == IDENTITY_CURVE_OID)
+            {
+                log::warn!(
+                    "{}: this identity was not made with the current algorithm (ECDSA P-384). \
+                     It still works; to replace it, delete the file and pair the clients again",
+                    path.display()
+                );
+            }
             return Ok(Identity {
-                fingerprint: sha256_hex(cert),
+                fingerprint: digest(cert),
                 cert_der: cert.clone(),
                 key_der: key.clone(),
             });
@@ -151,7 +217,12 @@ pub(crate) fn load_or_create_identity(dir: &Path) -> Result<Identity, String> {
             path.display()
         );
     }
-    let key = rcgen::KeyPair::generate().map_err(|e| format!("identity key: {e}"))?;
+    // ECDSA P-384: no post-quantum signature is usable in a TLS certificate
+    // yet, and a 256-bit curve is not what a key kept for years starts on.
+    // The file holds whatever key it was made with, so a later algorithm
+    // replaces this one without a format change (docs/crypto-inventory.md).
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
+        .map_err(|e| format!("identity key: {e}"))?;
     let mut params = rcgen::CertificateParams::new(vec!["omniphony-engine".to_string()])
         .map_err(|e| format!("identity certificate: {e}"))?;
     params
@@ -168,7 +239,7 @@ pub(crate) fn load_or_create_identity(dir: &Path) -> Result<Identity, String> {
     .map_err(|e| format!("{}: {e}", path.display()))?;
     let cert_der = cert.der().to_vec();
     Ok(Identity {
-        fingerprint: sha256_hex(&cert_der),
+        fingerprint: digest(&cert_der),
         cert_der,
         key_der: key.serialize_der(),
     })
@@ -178,7 +249,8 @@ pub(crate) fn load_or_create_identity(dir: &Path) -> Result<Identity, String> {
 pub(crate) struct Client {
     pub(crate) name: String,
     pub(crate) role: Role,
-    token_sha256: String,
+    /// The token's digest, `sha384:<hex>`.
+    token_hash: String,
 }
 
 struct PendingCode {
@@ -245,13 +317,19 @@ fn normalise_code(code: &str) -> String {
 }
 
 impl RemoteAuth {
-    /// The clients kept in `dir`. A file that cannot be read as one is left
-    /// alone and counts as empty: nobody is let in on a guess.
+    /// The clients kept in `dir`. A file that cannot be read as one (another
+    /// format version, a hash of a kind this engine cannot check) counts as
+    /// empty: nobody is let in on a guess. It is moved aside, so that the
+    /// next pairing does not write over it.
     pub(crate) fn open(dir: &Path) -> Self {
-        let clients = renderer::bounded_read::read_to_string(&dir.join(CLIENTS_FILE), 1 << 20)
+        let path = dir.join(CLIENTS_FILE);
+        let clients = renderer::bounded_read::read_to_string(&path, 1 << 20)
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .and_then(|doc| {
+                if doc.get("version")?.as_u64()? != CLIENTS_VERSION {
+                    return None;
+                }
                 doc.get("clients")?
                     .as_array()?
                     .iter()
@@ -259,16 +337,28 @@ impl RemoteAuth {
                         Some(Client {
                             name: valid_name(entry.get("name")?.as_str()?)?,
                             role: Role::parse_remote(entry.get("role")?.as_str()?)?,
-                            token_sha256: entry
-                                .get("token_sha256")?
-                                .as_str()
-                                .filter(|hash| hash.len() == 64)?
-                                .to_ascii_lowercase(),
+                            token_hash: well_formed_digest(entry.get("token_hash")?.as_str()?)?,
                         })
                     })
                     .collect::<Option<Vec<_>>>()
-            })
-            .unwrap_or_default();
+            });
+        if clients.is_none() && path.exists() {
+            let aside = dir.join(CLIENTS_UNREAD_FILE);
+            match std::fs::rename(&path, &aside) {
+                Ok(()) => log::warn!(
+                    "{}: not a client list this engine reads (another version?); nobody is \
+                     paired until clients are paired again. It was kept as {}",
+                    path.display(),
+                    aside.display()
+                ),
+                Err(error) => log::warn!(
+                    "{}: not a client list this engine reads, and it could not be moved \
+                     aside ({error}); the next pairing writes over it",
+                    path.display()
+                ),
+            }
+        }
+        let clients = clients.unwrap_or_default();
         Self {
             dir: dir.to_path_buf(),
             state: Mutex::new(State {
@@ -281,12 +371,13 @@ impl RemoteAuth {
 
     fn save(&self, clients: &[Client]) -> Result<(), String> {
         let doc = json!({
+            "version": CLIENTS_VERSION,
             "clients": clients
                 .iter()
                 .map(|client| json!({
                     "name": client.name,
                     "role": client.role.as_str(),
-                    "token_sha256": client.token_sha256,
+                    "token_hash": client.token_hash,
                 }))
                 .collect::<Vec<_>>(),
         });
@@ -396,7 +487,7 @@ impl RemoteAuth {
         state.clients.push(Client {
             name: pending.name.clone(),
             role: pending.role,
-            token_sha256: sha256_hex(token.as_bytes()),
+            token_hash: digest(token.as_bytes()),
         });
         if let Err(error) = self.save(&state.clients) {
             log::error!("remote control: the paired clients could not be saved: {error}");
@@ -415,11 +506,11 @@ impl RemoteAuth {
         if Self::locked(&mut state, from, now) {
             return Err(Refusal::Locked);
         }
-        let hash = sha256_hex(token.trim().as_bytes());
+        let token = token.trim().as_bytes();
         let found = state
             .clients
             .iter()
-            .find(|client| same(&client.token_sha256, &hash))
+            .find(|client| digest_matches(&client.token_hash, token))
             .map(|client| (client.role, client.name.clone()));
         if found.is_none() {
             Self::failed(&mut state, from, now);
@@ -470,7 +561,8 @@ mod tests {
     fn the_identity_is_made_once_and_read_back() {
         let dir = dir("identity");
         let made = load_or_create_identity(&dir).unwrap();
-        assert_eq!(made.fingerprint.len(), 64);
+        assert_eq!(made.fingerprint.len(), "sha384:".len() + 96);
+        assert!(digest_matches(&made.fingerprint, &made.cert_der));
         let read = load_or_create_identity(&dir).unwrap();
         assert_eq!(read.fingerprint, made.fingerprint);
         assert_eq!(read.cert_der, made.cert_der);
@@ -562,11 +654,121 @@ mod tests {
         let dir = dir("garbage");
         std::fs::write(
             dir.join(CLIENTS_FILE),
-            r#"{"clients":[{"name":"x","role":"local","token_sha256":"00"}]}"#,
+            r#"{"version":1,"clients":[{"name":"x","role":"local","token_hash":"sha384:00"}]}"#,
         )
         .unwrap();
         let auth = RemoteAuth::open(&dir);
         assert!(auth.clients().is_empty());
+        // It is out of the way of the next pairing, not written over.
+        assert!(!dir.join(CLIENTS_FILE).exists());
+        assert!(dir.join(CLIENTS_UNREAD_FILE).exists());
+        let code = auth.begin_pairing("y", Role::Viewer).unwrap();
+        auth.pair(&code, ip(1)).unwrap();
+        assert!(
+            std::fs::read_to_string(dir.join(CLIENTS_UNREAD_FILE))
+                .unwrap()
+                .contains(r#""name":"x""#)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file an engine wrote before hashes named their algorithm: no
+    /// version, a bare SHA-256. Nobody is let in, and it is kept aside.
+    #[test]
+    fn a_client_file_of_the_earlier_format_lets_nobody_in() {
+        let dir = dir("earlier");
+        let earlier = json!({
+            "clients": [{"name": "x", "role": "admin", "token_sha256": "0".repeat(64)}],
+        });
+        std::fs::write(dir.join(CLIENTS_FILE), earlier.to_string()).unwrap();
+        let auth = RemoteAuth::open(&dir);
+        assert!(auth.clients().is_empty());
+        assert!(dir.join(CLIENTS_UNREAD_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A hash says which algorithm made it, and is checked with that one:
+    /// a file written when another digest was preferred still lets its
+    /// clients in. One of an unknown kind, or of another format version,
+    /// lets nobody in.
+    #[test]
+    fn a_token_hash_is_checked_with_the_algorithm_it_names() {
+        let token = "a-token";
+        let sha512 = labelled_digest("sha512", token.as_bytes()).unwrap();
+        assert_eq!(sha512.len(), "sha512:".len() + 128);
+        let file = |version: u64, hash: &str| {
+            json!({
+                "version": version,
+                "clients": [{"name": "x", "role": "admin", "token_hash": hash}],
+            })
+            .to_string()
+        };
+
+        let dir = dir("labelled");
+        std::fs::write(dir.join(CLIENTS_FILE), file(1, &sha512)).unwrap();
+        let auth = RemoteAuth::open(&dir);
+        assert_eq!(
+            auth.authenticate(token, ip(1)),
+            Ok((Role::Admin, "x".to_string()))
+        );
+        assert_eq!(auth.authenticate("another", ip(1)), Err(Refusal::Unknown));
+
+        // Written by hand in capitals, with a space: the same hash.
+        let shouted = format!(" {} ", sha512.to_ascii_uppercase());
+        std::fs::write(dir.join(CLIENTS_FILE), file(1, &shouted)).unwrap();
+        let auth = RemoteAuth::open(&dir);
+        assert_eq!(
+            auth.authenticate(token, ip(1)),
+            Ok((Role::Admin, "x".to_string()))
+        );
+
+        let md5 = format!("md5:{}", "0".repeat(32));
+        let short = "sha384:00".to_string();
+        let bare = "0".repeat(96);
+        let empty = "sha384:".to_string();
+        let unlabelled = ":".to_string();
+        for (version, hash) in [
+            (1, &md5),
+            (1, &short),
+            (1, &bare),
+            (1, &empty),
+            (1, &unlabelled),
+            (2, &sha512),
+        ] {
+            std::fs::write(dir.join(CLIENTS_FILE), file(version, hash)).unwrap();
+            let auth = RemoteAuth::open(&dir);
+            assert!(auth.clients().is_empty(), "version {version}, {hash}");
+            for guess in [token, "", hash.as_str()] {
+                assert_eq!(auth.authenticate(guess, ip(2)), Err(Refusal::Unknown));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What is written carries the format version and SHA-384 hashes, and
+    /// a new identity is a P-384 key.
+    #[test]
+    fn what_is_stored_names_its_algorithms() {
+        let dir = dir("stored");
+        let auth = RemoteAuth::open(&dir);
+        let code = auth.begin_pairing("x", Role::Viewer).unwrap();
+        auth.pair(&code, ip(1)).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(CLIENTS_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(doc["version"], 1);
+        let hash = doc["clients"][0]["token_hash"].as_str().unwrap();
+        assert!(
+            hash.starts_with("sha384:") && hash.len() == 7 + 96,
+            "{hash}"
+        );
+
+        let identity = load_or_create_identity(&dir).unwrap();
+        let holds = |der: &[u8], oid: &[u8]| der.windows(oid.len()).any(|w| w == oid);
+        assert!(holds(&identity.key_der, &IDENTITY_CURVE_OID));
+        // The certificate is signed ecdsa-with-SHA384 (1.2.840.10045.4.3.3).
+        let ecdsa_sha384 = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+        assert!(holds(&identity.cert_der, &ecdsa_sha384));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

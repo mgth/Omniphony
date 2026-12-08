@@ -23,31 +23,70 @@ struct Stored {
     pairing: Pairing,
 }
 
+/// The format of `remote-engines.json`.
+const VERSION: u32 = 1;
+
+/// The file: the pairings, under the version of their format. What a
+/// pairing's fingerprint was made with is said in the fingerprint itself.
+#[derive(Serialize, Deserialize, Default)]
+struct File {
+    version: u32,
+    engines: Vec<Stored>,
+}
+
 fn path(config_dir: &Path) -> PathBuf {
     config_dir.join("remote-engines.json")
 }
 
+/// Move a file this Studio cannot read out of the way of the next pairing,
+/// which would write over it. A rename keeps it owner-only.
+fn set_aside(config_dir: &Path) {
+    let aside = config_dir.join("remote-engines.unread.json");
+    match std::fs::rename(path(config_dir), &aside) {
+        Ok(()) => log::warn!("[remote] it was kept as {}", aside.display()),
+        Err(error) => log::warn!(
+            "[remote] it could not be moved aside ({error}); the next pairing writes over it"
+        ),
+    }
+}
+
 /// Read the pairings kept in `config_dir` into `remote`.
 pub(crate) fn restore(config_dir: &Path, remote: &Remote) {
-    let (stored, error): (Vec<Stored>, _) = crate::host::json_store::load(&path(config_dir));
+    let (file, error): (File, _) = crate::host::json_store::load(&path(config_dir));
     if let Some(error) = error {
-        log::warn!("[remote] the paired engines could not be read: {error}");
+        log::warn!("[remote] the paired engines could not be read; pair with them again: {error}");
+        if path(config_dir).exists() {
+            set_aside(config_dir);
+        }
+        return;
     }
-    for entry in stored {
+    if !file.engines.is_empty() && file.version != VERSION {
+        log::warn!(
+            "[remote] the paired engines are kept in a format this Studio does not read \
+             (version {}); pair with them again",
+            file.version
+        );
+        set_aside(config_dir);
+        return;
+    }
+    for entry in file.engines {
         remote.insert(entry.addr, entry.pairing);
     }
 }
 
 fn save(state: &SharedState) -> Result<(), String> {
-    let stored: Vec<Stored> = state
-        .stats
-        .remote
-        .entries()
-        .into_iter()
-        .map(|(addr, pairing)| Stored { addr, pairing })
-        .collect();
+    let file = File {
+        version: VERSION,
+        engines: state
+            .stats
+            .remote
+            .entries()
+            .into_iter()
+            .map(|(addr, pairing)| Stored { addr, pairing })
+            .collect(),
+    };
     // The store writes a file only its owner reads, then renames it.
-    crate::host::json_store::save(&path(&state.config_dir), &stored)
+    crate::host::json_store::save(&path(&state.config_dir), &file)
 }
 
 /// Pair with the engine a link names (as `orender pair` prints it), keep the
@@ -131,18 +170,22 @@ mod tests {
     fn pairings_survive_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let addr: SocketAddr = "192.168.1.20:9443".parse().unwrap();
-        let stored = vec![Stored {
+        let engines = vec![Stored {
             addr,
             pairing: Pairing {
                 host: "htpc.local".into(),
                 port: 9443,
-                fingerprint: "ab".repeat(32),
+                fingerprint: format!("sha384:{}", "ab".repeat(48)),
                 token: "secret".into(),
                 name: "studio".into(),
                 role: "admin".into(),
             },
         }];
-        crate::host::json_store::save(&path(dir.path()), &stored).unwrap();
+        let mut file = File {
+            version: VERSION,
+            engines,
+        };
+        crate::host::json_store::save(&path(dir.path()), &file).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -161,5 +204,26 @@ mod tests {
         assert!(remote.pairing_for(addr).is_none());
         assert!(remote.pairing_for(moved).is_some());
         assert!(!remote.rekey("htpc.local", 9443, moved), "already there");
+
+        // Another format version is not guessed at.
+        file.version = VERSION + 1;
+        crate::host::json_store::save(&path(dir.path()), &file).unwrap();
+        let remote = Remote::default();
+        restore(dir.path(), &remote);
+        assert!(remote.entries().is_empty());
+        let aside = dir.path().join("remote-engines.unread.json");
+        assert!(aside.exists() && !path(dir.path()).exists());
+
+        // Nor is the earlier shape, a bare list: kept aside, not written over.
+        std::fs::remove_file(&aside).unwrap();
+        std::fs::write(
+            path(dir.path()),
+            serde_json::to_string(&file.engines).unwrap(),
+        )
+        .unwrap();
+        let remote = Remote::default();
+        restore(dir.path(), &remote);
+        assert!(remote.entries().is_empty());
+        assert!(aside.exists() && !path(dir.path()).exists());
     }
 }

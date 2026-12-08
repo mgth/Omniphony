@@ -3,7 +3,7 @@
 //! packets inside TLS 1.3, to an engine on another machine.
 //!
 //! There is no certificate authority. The engine makes its own certificate;
-//! this client learns its SHA-256 fingerprint when it is paired (from the
+//! this client learns its fingerprint (`sha384:<hex>`) when it is paired (from the
 //! pairing link, typed or scanned on the engine's machine) and accepts no
 //! other afterwards. A pairing exchanges a one-time code for a token of this
 //! client's own, which opens every later connection.
@@ -34,7 +34,8 @@ pub struct Pairing {
     pub host: String,
     /// The authenticated listener's port.
     pub port: u16,
-    /// SHA-256 of the engine's certificate, lowercase hex.
+    /// The digest of the engine's certificate, with its algorithm:
+    /// `<digest>:<lowercase hex>` (`sha384` today).
     pub fingerprint: String,
     /// This client's token. A credential: the file that holds it is
     /// owner-only, and it is never logged.
@@ -47,7 +48,8 @@ pub struct Pairing {
     pub role: String,
 }
 
-/// What a pairing link carries: `omniphony://host:port/?fp=<hex>&code=<code>`.
+/// What a pairing link carries:
+/// `omniphony://host:port/?fp=<algorithm>:<hex>&code=<code>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairingLink {
     pub host: String,
@@ -81,9 +83,14 @@ impl PairingLink {
                 _ => {}
             }
         }
-        let fingerprint = fingerprint
-            .filter(|fp| fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or("the link has no certificate fingerprint")?;
+        let fingerprint = fingerprint.ok_or("the link has no certificate fingerprint")?;
+        if !well_formed_digest(&fingerprint) {
+            return Err(
+                "the link's certificate fingerprint is not one this Studio can check \
+                 (a link from an engine of another version?)"
+                    .into(),
+            );
+        }
         let code = code
             .filter(|code| !code.is_empty())
             .ok_or("the link has no code")?;
@@ -183,16 +190,74 @@ impl Remote {
     }
 }
 
-/// Trusts the one certificate whose SHA-256 is the pinned fingerprint.
+/// What a connection to an engine negotiates (`docs/crypto-inventory.md`
+/// in the repository): the hybrid post-quantum key exchange first, so that
+/// traffic recorded today is not readable by whoever later breaks either
+/// half; then the classical groups for an engine that has not got it, the
+/// 384-bit curve before the 256-bit ones. A TLS server takes the first group
+/// of its client's list that it has, so this order is the one that counts.
+/// The one suite is AES-256-GCM with SHA-384: TLS 1.3 ties ChaCha20-Poly1305
+/// to SHA-256, and its 128-bit suite is out.
+///
+/// The engine's `osc::tls::provider` is the same list: change them together.
+fn provider() -> Arc<CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::{self as backend, cipher_suite, kx_group};
+    Arc::new(CryptoProvider {
+        cipher_suites: vec![cipher_suite::TLS13_AES_256_GCM_SHA384],
+        kx_groups: vec![
+            kx_group::X25519MLKEM768,
+            kx_group::SECP384R1,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+        ],
+        ..backend::default_provider()
+    })
+}
+
+/// The digests a fingerprint may name. The engine writes the algorithm in
+/// front of the value, so it can move to another of them without the link
+/// or the kept pairings changing shape.
+fn digest_algorithm(name: &str) -> Option<&'static aws_lc_rs::digest::Algorithm> {
+    match name {
+        "sha384" => Some(&aws_lc_rs::digest::SHA384),
+        "sha512" => Some(&aws_lc_rs::digest::SHA512),
+        _ => None,
+    }
+}
+
+/// `bytes` hashed with the algorithm `name`, as `<name>:<lowercase hex>`.
+fn labelled_digest(name: &str, bytes: &[u8]) -> Option<String> {
+    let digest = aws_lc_rs::digest::digest(digest_algorithm(name)?, bytes);
+    let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!("{name}:{hex}"))
+}
+
+/// Whether `labelled` is a digest this Studio can check: a known algorithm
+/// and that algorithm's length in lowercase hex.
+fn well_formed_digest(labelled: &str) -> bool {
+    labelled.split_once(':').is_some_and(|(name, value)| {
+        digest_algorithm(name).is_some_and(|algorithm| {
+            value.len() == algorithm.output_len() * 2
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    })
+}
+
+/// Whether `bytes` hash to `labelled`, with the algorithm it names.
+fn digest_matches(labelled: &str, bytes: &[u8]) -> bool {
+    labelled
+        .split_once(':')
+        .and_then(|(name, _)| labelled_digest(name, bytes))
+        .is_some_and(|computed| computed == labelled)
+}
+
+/// Trusts the one certificate whose digest is the pinned fingerprint.
 #[derive(Debug)]
 struct Pinned {
     fingerprint: String,
     provider: Arc<CryptoProvider>,
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
-    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl ServerCertVerifier for Pinned {
@@ -204,7 +269,7 @@ impl ServerCertVerifier for Pinned {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if sha256_hex(end_entity.as_ref()) == self.fingerprint {
+        if digest_matches(&self.fingerprint, end_entity.as_ref()) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General(
@@ -311,7 +376,13 @@ impl Write for TlsWriter {
 /// Open the encrypted connection to the engine at `target`, which must
 /// present the certificate `fingerprint` names.
 fn open(target: SocketAddr, fingerprint: &str) -> io::Result<(TcpStream, TlsReader, TlsWriter)> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    if !well_formed_digest(&fingerprint.to_ascii_lowercase()) {
+        return Err(io::Error::other(
+            "this pairing's certificate fingerprint is not one this Studio can check; \
+             pair with the engine again",
+        ));
+    }
+    let provider = provider();
     let config = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
@@ -457,7 +528,15 @@ mod tests {
 
     #[test]
     fn a_link_is_read_as_orender_prints_it() {
-        let fp = "ab".repeat(32);
+        // Whatever digest the engine names, among those this Studio has.
+        let sha512 = format!("sha512:{}", "cd".repeat(64));
+        assert_eq!(
+            PairingLink::parse(&format!("omniphony://h:1/?fp={sha512}&code=x"))
+                .unwrap()
+                .fingerprint,
+            sha512
+        );
+        let fp = format!("sha384:{}", "ab".repeat(48));
         let link = PairingLink::parse(&format!(
             " omniphony://htpc.local:9443/?fp={}&code=abcd-efgh-jklm ",
             fp.to_uppercase()
@@ -476,6 +555,16 @@ mod tests {
             "http://htpc.local:9443/?fp=ab&code=x",
             "omniphony://htpc.local/?fp=ab&code=x",
             "omniphony://htpc.local:9443/?fp=short&code=x",
+            // A bare digest, one of the wrong length, an unknown algorithm.
+            &format!("omniphony://htpc.local:9443/?fp={}&code=x", "ab".repeat(48)),
+            &format!(
+                "omniphony://htpc.local:9443/?fp=sha384:{}&code=x",
+                "ab".repeat(32)
+            ),
+            &format!(
+                "omniphony://htpc.local:9443/?fp=md5:{}&code=x",
+                "ab".repeat(16)
+            ),
             &format!("omniphony://htpc.local:9443/?fp={fp}"),
             &format!("omniphony://:9443/?fp={fp}&code=x"),
         ] {
@@ -490,7 +579,7 @@ mod tests {
         let pairing = |token: &str| Pairing {
             host: "htpc".into(),
             port: 9443,
-            fingerprint: "ab".repeat(32),
+            fingerprint: format!("sha384:{}", "ab".repeat(48)),
             token: token.into(),
             name: "studio".into(),
             role: "admin".into(),
@@ -517,23 +606,21 @@ mod tests {
 
     fn engine(connections: usize) -> Engine {
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
         let cert = rcgen::CertificateParams::new(vec!["omniphony-engine".to_string()])
             .unwrap()
             .self_signed(&key)
             .unwrap();
-        let fingerprint = sha256_hex(cert.der());
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-        )
-        .unwrap();
+        let fingerprint = labelled_digest("sha384", cert.der()).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap();
         let config = Arc::new(config);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -589,6 +676,39 @@ mod tests {
         }
     }
 
+    /// The connection is made with the hybrid post-quantum key exchange
+    /// and a 256-bit suite, and a fingerprint is checked with the digest it
+    /// names.
+    #[test]
+    fn the_connection_is_hybrid_and_the_fingerprint_names_its_digest() {
+        let engine = engine(3);
+        let (socket, reader, writer) = open(engine.addr, &engine.fingerprint).unwrap();
+        let certificate = {
+            let conn = reader.conn.lock().unwrap();
+            assert_eq!(
+                conn.negotiated_key_exchange_group().map(|g| g.name()),
+                Some(rustls::NamedGroup::X25519MLKEM768)
+            );
+            assert_eq!(
+                conn.negotiated_cipher_suite().map(|s| s.suite()),
+                Some(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384)
+            );
+            conn.peer_certificates().unwrap()[0].as_ref().to_vec()
+        };
+        // The stand-in engine takes one connection at a time.
+        let _ = socket.shutdown(std::net::Shutdown::Both);
+        drop((socket, reader, writer));
+        // The same certificate under another known digest is the same
+        // engine; a bare digest is not checked at all.
+        let sha512 = labelled_digest("sha512", &certificate).unwrap();
+        assert!(open(engine.addr, &sha512).is_ok());
+        let bare = engine.fingerprint.trim_start_matches("sha384:");
+        assert!(open(engine.addr, bare).is_err());
+        assert!(well_formed_digest(&engine.fingerprint));
+        assert!(!well_formed_digest("sha256:00"));
+        assert!(!well_formed_digest(&format!("md5:{}", "0".repeat(32))));
+    }
+
     #[test]
     fn a_code_becomes_a_token_that_opens_the_session() {
         let engine = engine(4);
@@ -623,7 +743,7 @@ mod tests {
     fn another_certificate_is_not_the_paired_engine() {
         let engine = engine(1);
         let mut link = link_to(&engine, "GOOD-CODE");
-        link.fingerprint = "0".repeat(64);
+        link.fingerprint = format!("sha384:{}", "0".repeat(96));
         let error = pair(engine.addr, &link).unwrap_err();
         assert!(error.contains("not the engine that was paired"), "{error}");
     }

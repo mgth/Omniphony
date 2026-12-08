@@ -76,7 +76,7 @@ a file, restart) connects to the authenticated listener instead
 opens it at the next start. It carries the stream transport's framed OSC
 packets inside TLS 1.3, with a certificate the engine makes for itself
 (`remote-identity.pem` in the config directory) and that a client pins by
-its SHA-256 fingerprint.
+its fingerprint, written with the name of its digest (`sha384:<hex>` today).
 
 `orender pair --name <client> --role viewer|operator|admin`, run on the
 engine's machine, prints a one-time code (ten minutes) and the fingerprint.

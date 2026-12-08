@@ -82,7 +82,7 @@ fn s(text: &str) -> OscType {
     OscType::String(text.to_string())
 }
 
-/// Trusts the one certificate whose SHA-256 is `fingerprint`, as a paired
+/// Trusts the one certificate whose digest is `fingerprint`, as a paired
 /// client does.
 #[derive(Debug)]
 struct Pinned {
@@ -99,9 +99,7 @@ impl ServerCertVerifier for Pinned {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let digest = ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref());
-        let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-        if hex == self.fingerprint {
+        if super::remote_auth::digest_matches(&self.fingerprint, end_entity.as_ref()) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General("not the pinned certificate".into()))
@@ -141,7 +139,10 @@ impl ServerCertVerifier for Pinned {
 type Tls = Wire<StreamOwned<ClientConnection, TcpStream>>;
 
 fn tls_connect(port: u16, fingerprint: &str) -> Tls {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    tls_connect_with(port, fingerprint, super::tls::provider())
+}
+
+fn tls_connect_with(port: u16, fingerprint: &str, provider: Arc<CryptoProvider>) -> Tls {
     let config = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -389,4 +390,67 @@ fn a_client_pinning_another_certificate_refuses_the_engine() {
         "the handshake fails before anything is sent"
     );
     drop(bench);
+}
+
+/// What a connection ends up with: the hybrid post-quantum key exchange and
+/// AES-256-GCM with SHA-384 for a client that lists them first, as Studio
+/// does; the first classical group of a client that has no hybrid one; and
+/// nothing for a client that offers only a suite on SHA-256.
+#[test]
+fn the_key_exchange_is_hybrid_with_a_classical_fallback() {
+    use rustls::crypto::aws_lc_rs::{cipher_suite, kx_group};
+    use rustls::{CipherSuite, NamedGroup};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("kx");
+    let (client, token, port, fingerprint) = bench.pair("tablet", "viewer");
+    assert_eq!(
+        client
+            .stream
+            .conn
+            .negotiated_key_exchange_group()
+            .map(|group| group.name()),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+    assert_eq!(
+        client
+            .stream
+            .conn
+            .negotiated_cipher_suite()
+            .map(|suite| suite.suite()),
+        Some(CipherSuite::TLS13_AES_256_GCM_SHA384)
+    );
+    drop(client);
+
+    let classical = Arc::new(CryptoProvider {
+        kx_groups: vec![kx_group::SECP384R1, kx_group::X25519, kx_group::SECP256R1],
+        ..(*super::tls::provider()).clone()
+    });
+    let mut old = tls_connect_with(port, &fingerprint, classical);
+    old.send(osc_contract::AUTH, vec![s(&token)]);
+    assert_eq!(old.next().expect("admitted").addr, osc_contract::AUTH_OK);
+    assert_eq!(
+        old.stream
+            .conn
+            .negotiated_key_exchange_group()
+            .map(|group| group.name()),
+        Some(NamedGroup::secp384r1)
+    );
+
+    for suite in [
+        cipher_suite::TLS13_AES_128_GCM_SHA256,
+        cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    ] {
+        let weak = Arc::new(CryptoProvider {
+            cipher_suites: vec![suite],
+            ..(*super::tls::provider()).clone()
+        });
+        let mut refused = tls_connect_with(port, &fingerprint, weak);
+        let StreamOwned { conn, sock } = &mut refused.stream;
+        let mut handshake = Ok(());
+        while conn.is_handshaking() && handshake.is_ok() {
+            handshake = conn.complete_io(sock).map(|_| ());
+        }
+        assert!(handshake.is_err(), "{suite:?} is not accepted");
+    }
 }

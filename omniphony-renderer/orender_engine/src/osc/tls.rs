@@ -14,16 +14,44 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection};
 
 use super::remote_auth::Identity;
 
+/// What the listener negotiates (`docs/crypto-inventory.md`). The key
+/// exchange is the hybrid post-quantum group first, so that traffic recorded
+/// today is not readable by whoever later breaks either half; the classical
+/// groups follow for a client that has not got it. The one suite is
+/// AES-256-GCM with SHA-384: TLS 1.3 ties ChaCha20-Poly1305 to SHA-256, and
+/// its 128-bit suite is out.
+///
+/// The list bounds what the engine accepts; it does not order it. A TLS
+/// server takes the first group of the *client's* list that it has, so
+/// "hybrid first, then the 384-bit curve" is what Studio offers
+/// (`osc::secure::provider`), and a third-party client that lists a
+/// classical group first gets that group.
+///
+/// Studio's `osc::secure::provider` is the same list: change them together.
+pub(crate) fn provider() -> Arc<CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::{self as backend, cipher_suite, kx_group};
+    Arc::new(CryptoProvider {
+        cipher_suites: vec![cipher_suite::TLS13_AES_256_GCM_SHA384],
+        kx_groups: vec![
+            kx_group::X25519MLKEM768,
+            kx_group::SECP384R1,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+        ],
+        ..backend::default_provider()
+    })
+}
+
 /// The engine's TLS configuration: TLS 1.3 only, its one certificate, no
 /// client certificate (a client proves itself with its token, inside).
 pub(crate) fn server_config(identity: &Identity) -> Result<Arc<ServerConfig>, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ServerConfig::builder_with_provider(provider)
+    let config = ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("TLS: {e}"))?
         .with_no_client_auth()

@@ -49,7 +49,7 @@ pub fn cmd_pair(args: &PairArgs, cli: &Cli) -> Result<()> {
                 println!("port: {port}");
             }
             if let Some(fingerprint) = &answer.fingerprint {
-                println!("certificate SHA-256: {fingerprint}");
+                println!("certificate: {fingerprint}");
             }
             if let Some(link) = args
                 .host

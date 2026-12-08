@@ -269,7 +269,8 @@ const MAX_UNAUTHENTICATED: usize = 16;
 #[derive(Clone)]
 pub(crate) struct PairingDesk {
     pub(crate) auth: Arc<RemoteAuth>,
-    /// SHA-256 of the engine's certificate, which the new client pins.
+    /// The engine's certificate fingerprint, `<digest>:<hex>` (`sha384`
+    /// today), which the new client pins.
     pub(crate) fingerprint: String,
     pub(crate) port: u16,
     /// The connections admitted so far, by client name: revoking a client
@@ -329,7 +330,7 @@ impl RemoteListener {
         match opened {
             Ok(remote) => {
                 log::info!(
-                    "remote control: authenticated listener on {}:{} (TLS, paired clients only; certificate SHA-256 {})",
+                    "remote control: authenticated listener on {}:{} (TLS, paired clients only; certificate {})",
                     addr.ip(),
                     remote.desk.port,
                     remote.desk.fingerprint

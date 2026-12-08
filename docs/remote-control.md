@@ -147,8 +147,9 @@ no OSC control and no Studio widget writes them
 **Engine identity.** On first enable the engine generates a key pair and a
 self-signed certificate, kept in the config directory
 (`remote-identity.pem`, owner-only). There is
-no certificate authority: clients pin the certificate's SHA-256 fingerprint
-at pairing and refuse any other afterwards.
+no certificate authority: clients pin the certificate's fingerprint
+(`sha384:<hex>`) at pairing and refuse any other afterwards. The algorithms,
+and how one is replaced, are in [crypto-inventory.md](crypto-inventory.md).
 
 **Pairing.** A new client is introduced from the engine's machine, where
 trust already exists:
@@ -159,8 +160,8 @@ pairing 'living-room laptop' as admin
 code: 7Q4K-M2PX-9TRD
 valid for: 10 min, once
 port: 9001
-certificate SHA-256: 3f9a…c2
-link: omniphony://192.168.1.20:9001/?fp=3f9a…c2&code=7Q4K-M2PX-9TRD
+certificate: sha384:3f9a…c2
+link: omniphony://192.168.1.20:9001/?fp=sha384:3f9a…c2&code=7Q4K-M2PX-9TRD
 ```
 
 `orender pair` talks to the running engine over loopback. On a headless
@@ -242,8 +243,10 @@ reason.
 
 - **TLS 1.3 over the existing framing** keeps one vocabulary and one
   dispatcher, and every language a third-party client is written in has a
-  TLS client. `rustls` is the only new dependency, on the control thread
-  only.
+  TLS client. `rustls` with `aws-lc-rs` is the new dependency, on the
+  control thread only. The key exchange is the hybrid post-quantum
+  `X25519MLKEM768` when the client has it, so that a session recorded today
+  stays private ([crypto-inventory.md](crypto-inventory.md)).
 - **Pinning instead of a CA** suits a machine with no public name, and
   makes pairing the single moment where trust is established.
 - **A bearer token instead of client certificates** keeps clients simple

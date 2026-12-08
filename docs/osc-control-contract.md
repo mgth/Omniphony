@@ -945,7 +945,10 @@ engine's own machine manages the pairings on the loopback transports:
 `/omniphony/pair/revoke [name s]`, each answered to its sender alone on
 `/omniphony/pair/reply [json s]` (`{ok, error?, code?, expiresSeconds?,
 fingerprint?, port?, clients?: [{name, role}]}`). From any other client they
-are answered `{ok: false}`.
+are answered `{ok: false}`. `fingerprint` is the digest of the engine's
+certificate with the name of its algorithm, `sha384:<hex>`; a client checks it
+with the digest it names (`sha384` or `sha512`) and refuses one it does not
+know.
 
 ## Address index
 

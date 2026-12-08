@@ -32,7 +32,8 @@ pub struct PairingAnswer {
     pub code: Option<String>,
     /// How long the code lasts.
     pub expires_seconds: Option<u64>,
-    /// SHA-256 of the engine's certificate, which a client pins.
+    /// The engine's certificate fingerprint, `<digest>:<hex>` (`sha384`
+    /// today), which a client pins.
     pub fingerprint: Option<String>,
     /// The authenticated listener's port.
     pub port: Option<u16>,
