@@ -498,7 +498,7 @@ mod tests {
     use super::*;
     use renderer::config::{Config, RenderConfig};
     use renderer::speaker_layout::SpeakerLayout;
-    use renderer::test_support::fixture_control;
+    use renderer::test_support::{TempDir, fixture_control};
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
@@ -518,9 +518,7 @@ mod tests {
     /// layout is staged, and the state is clean.
     #[test]
     fn reload_in_place_restores_saved_layout_and_drops_sidecar() {
-        let dir =
-            std::env::temp_dir().join(format!("orender-reload-in-place-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("orender-reload-in-place");
         let path = dir.join("config.yaml");
         config_with_layout("9.1.6").save(&path).unwrap();
         let sidecar = renderer::config::live_sidecar_path(&path);
@@ -545,8 +543,6 @@ mod tests {
         assert!(!sidecar.exists(), "stale sidecar not discarded");
         assert!(!control.config_dirty.load(Ordering::Relaxed));
         assert_eq!(control.config_status().as_deref(), Some("loaded"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Reload discards unsaved edits, the inline correction filters a
@@ -555,9 +551,7 @@ mod tests {
     #[test]
     fn reload_drops_unsaved_inline_filters_for_the_saved_files() {
         use renderer::output_correction::{FilterSamples, FilterSource};
-        let dir =
-            std::env::temp_dir().join(format!("orender-reload-inline-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("orender-reload-inline");
         let path = dir.join("config.yaml");
         let mut config = config_with_layout("7.1.4");
         let layout = config
@@ -600,7 +594,6 @@ mod tests {
             Some(&FilterSource::File("/saved/FL.wav".into()))
         );
         drop(live);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Codex's standby sequence: this instance loaded the file and went to
@@ -611,10 +604,7 @@ mod tests {
     /// Adopting a state that is not a fallback lifts an old parse_error.
     #[test]
     fn a_standby_resume_adopts_the_parse_error_status_of_the_handed_over_state() {
-        let dir =
-            std::env::temp_dir().join(format!("orender-standby-resume-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("orender-standby-resume");
         let path = dir.join("config.yaml");
         config_with_layout("9.1.6").save(&path).unwrap();
         let fixed = std::fs::read(&path).unwrap();
@@ -643,17 +633,18 @@ mod tests {
         assert_eq!(control.config_status().as_deref(), Some("loaded"));
 
         renderer::config::discard_live_sidecar(&path);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A config holding two profiles, "a" (active) and "b", both 7.1.4 with
     /// every option at its default, and a control running "a" with one
     /// unsaved edit: surround placement set to `back`.
-    fn two_profiles_with_an_unsaved_edit(tag: &str) -> (std::path::PathBuf, Arc<RendererControl>) {
-        let dir =
-            std::env::temp_dir().join(format!("orender-profile-ops-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    ///
+    /// The config sits in a scratch directory of its own, removed when the
+    /// returned guard is dropped.
+    fn two_profiles_with_an_unsaved_edit(
+        tag: &str,
+    ) -> (TempDir, std::path::PathBuf, Arc<RendererControl>) {
+        let dir = TempDir::new(&format!("orender-profile-ops-{tag}"));
         let path = dir.join("config.yaml");
         let mut config = config_with_layout("7.1.4");
         config.active_profile = Some("a".into());
@@ -665,7 +656,7 @@ mod tests {
         control.live.write().options.surround_placement =
             renderer::live_params::SurroundPlacement::Back;
         control.mark_dirty();
-        (path, control)
+        (dir, path, control)
     }
 
     /// Handle one profile message and return the `save_error` strings a
@@ -731,7 +722,7 @@ mod tests {
     /// parse each one is refused and the file left byte-identical.
     #[test]
     fn profile_operations_leave_a_file_that_fails_to_parse_untouched() {
-        let (path, control) = two_profiles_with_an_unsaved_edit("parse-error");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("parse-error");
         let corrupt = "profiles: [ unterminated\n";
         std::fs::write(&path, corrupt).unwrap();
         for (addr, args) in [
@@ -756,7 +747,7 @@ mod tests {
     /// the live state, after which saving is allowed again.
     #[test]
     fn a_switch_lifts_the_parse_error_refusal_a_save_and_switch_hits() {
-        let (path, control) = two_profiles_with_an_unsaved_edit("parse-error-fixed");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("parse-error-fixed");
         control.set_config_status(Some("parse_error".into()));
         let before = std::fs::read_to_string(&path).unwrap();
 
@@ -796,18 +787,17 @@ mod tests {
     /// profile's.
     #[test]
     fn a_plain_switch_never_saves_the_unsaved_edits() {
-        let (path, control) = two_profiles_with_an_unsaved_edit("switch");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("switch");
         run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
         assert!(!saved_back(&path, "a"));
         assert_eq!(Config::load_or_default(&path).active_profile_name(), "b");
         assert!(!control.config_dirty.load(Ordering::Relaxed));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// `[name, "save"]` is the Save button, then the switch.
     #[test]
     fn save_and_switch_keeps_the_edits_in_the_outgoing_profile() {
-        let (path, control) = two_profiles_with_an_unsaved_edit("save-switch");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("save-switch");
         run(
             &control,
             osc_contract::CONTROL_PROFILE_SWITCH,
@@ -816,19 +806,17 @@ mod tests {
         assert!(saved_back(&path, "a"));
         assert!(!saved_back(&path, "b"));
         assert_eq!(Config::load_or_default(&path).active_profile_name(), "b");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// Create copies what the user hears into the new profile; the active one
     /// keeps its file, and its edit stays unsaved.
     #[test]
     fn create_copies_the_live_state_and_leaves_the_active_profile_alone() {
-        let (path, control) = two_profiles_with_an_unsaved_edit("create");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("create");
         run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["c"]);
         assert!(saved_back(&path, "c"));
         assert!(!saved_back(&path, "a"));
         assert!(control.config_dirty.load(Ordering::Relaxed));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// A measured filter no Save has written is part of what the user hears:
@@ -837,7 +825,7 @@ mod tests {
     #[test]
     fn create_copies_unsaved_inline_filters_into_the_new_profile() {
         use renderer::output_correction::{FilterSamples, FilterSource, load_filter};
-        let (path, control) = two_profiles_with_an_unsaved_edit("create-inline");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("create-inline");
         let name = control.editable_layout().speakers[2].name.clone();
         {
             let mut live = control.live.write();
@@ -873,7 +861,6 @@ mod tests {
             Some(FilterSource::Samples(_))
         ));
         assert!(control.config_dirty.load(Ordering::Relaxed));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// [`two_profiles_with_an_unsaved_edit`] in a directory that removes
@@ -1259,7 +1246,7 @@ mod tests {
     /// Rename and delete are bookkeeping: the edit stays unsaved.
     #[test]
     fn rename_and_delete_leave_the_unsaved_edits_pending() {
-        let (path, control) = two_profiles_with_an_unsaved_edit("rename");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("rename");
         run(
             &control,
             osc_contract::CONTROL_PROFILE_RENAME,
@@ -1271,6 +1258,5 @@ mod tests {
         assert_eq!(config.profile_names(), vec!["main".to_string()]);
         assert!(!saved_back(&path, "main"));
         assert!(control.config_dirty.load(Ordering::Relaxed));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

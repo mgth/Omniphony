@@ -2359,14 +2359,8 @@ render:
     // Each test uses its own config path; the overlay cache is per-path so
     // parallel tests don't interact.
 
-    fn sidecar_test_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "omniphony-sidecar-test-{}-{tag}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn sidecar_test_dir(tag: &str) -> crate::test_support::TempDir {
+        crate::test_support::TempDir::new(&format!("omniphony-sidecar-test-{tag}"))
     }
 
     fn write_config_with_bridge(path: &Path, bridge: &str) {
@@ -2497,15 +2491,8 @@ mod profile_tests {
         }
     }
 
-    fn profile_test_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "omniphony-profile-test-{}-{}",
-            tag,
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn profile_test_dir(tag: &str) -> crate::test_support::TempDir {
+        crate::test_support::TempDir::new(&format!("omniphony-profile-test-{tag}"))
     }
 
     #[test]
@@ -2762,12 +2749,8 @@ mod save_tests {
 
     use super::*;
 
-    fn dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("orender-config-save-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn dir(tag: &str) -> crate::test_support::TempDir {
+        crate::test_support::TempDir::new(&format!("orender-config-save-{tag}"))
     }
 
     fn with_layout(name: &str) -> Config {
