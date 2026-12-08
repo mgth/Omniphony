@@ -1579,6 +1579,7 @@ dependencies = [
  "anyhow",
  "bridge_api",
  "example_backend",
+ "libc",
  "live_log",
  "log",
  "omniphony-osc-contract",
@@ -1590,10 +1591,12 @@ dependencies = [
  "rtrb",
  "runtime_control",
  "script_backend",
+ "serde",
  "serde_json",
  "serde_yaml_ng",
  "socket2",
  "sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
