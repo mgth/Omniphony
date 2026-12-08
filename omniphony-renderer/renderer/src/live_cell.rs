@@ -35,6 +35,11 @@ pub struct LiveCell<T> {
     current: ArcSwap<T>,
     /// Serializes writers. Holds the replaced values a reader may still hold.
     writer: Mutex<Vec<Arc<T>>>,
+    /// Run on the writer's thread before a write is published, with the
+    /// value the write started from and the one about to be published: how
+    /// a value derives some of its fields from a change no writer has to
+    /// remember to report ([`with_publish_hook`](Self::with_publish_hook)).
+    on_publish: Option<fn(&T, &mut T)>,
 }
 
 /// A published value, held for as long as the guard lives. Later writes do
@@ -71,6 +76,20 @@ impl<T> LiveCell<T> {
         Self {
             current: ArcSwap::from_pointee(value),
             writer: Mutex::new(Vec::new()),
+            on_publish: None,
+        }
+    }
+
+    /// A cell whose every published write first goes through `hook(base,
+    /// draft)`: `base` the value the write started from, `draft` the value
+    /// about to be published, which the hook may amend. Runs on the
+    /// writer's thread, under the writer mutex, so writes see each other's
+    /// amendments in order. A write guard only read through publishes
+    /// nothing and runs no hook.
+    pub fn with_publish_hook(value: T, hook: fn(&T, &mut T)) -> Self {
+        Self {
+            on_publish: Some(hook),
+            ..Self::new(value)
         }
     }
 
@@ -147,7 +166,10 @@ impl<T: Clone> DerefMut for LiveWrite<'_, T> {
 
 impl<T: Clone> Drop for LiveWrite<'_, T> {
     fn drop(&mut self) {
-        if let Some(draft) = self.draft.take() {
+        if let Some(mut draft) = self.draft.take() {
+            if let (Some(hook), Some(base)) = (self.cell.on_publish, self.base.as_deref()) {
+                hook(base, &mut draft);
+            }
             // `swap` returns once every reader of the replaced value holds
             // a counted reference to it (arc-swap settles its borrowed
             // loads), so the counts below see all of them; and a replaced
@@ -190,6 +212,29 @@ mod tests {
         *cell.write() = 2;
         assert_eq!(*before, 1);
         assert_eq!(*cell.read(), 2);
+    }
+
+    #[test]
+    fn the_publish_hook_sees_the_base_and_amends_the_draft() {
+        // (value, revision): the hook bumps the revision whenever the value
+        // changes, whatever the writer put there.
+        fn bump(base: &(u32, u64), draft: &mut (u32, u64)) {
+            draft.1 = base.1 + u64::from(draft.0 != base.0);
+        }
+        let cell = LiveCell::with_publish_hook((1, 0), bump);
+        cell.write().0 = 2;
+        assert_eq!(*cell.read(), (2, 1));
+        // A write that leaves the value alone keeps the revision, even one
+        // that tried to set it.
+        cell.write().1 = 99;
+        assert_eq!(*cell.read(), (2, 1));
+        // Back to an earlier value is still a change.
+        cell.write().0 = 1;
+        assert_eq!(*cell.read(), (1, 2));
+        // Read-only guards run no hook.
+        let published = cell.load_full();
+        drop(cell.write());
+        assert!(Arc::ptr_eq(&published, &cell.load_full()));
     }
 
     #[test]
