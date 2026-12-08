@@ -528,7 +528,7 @@ mod tests {
     #[test]
     fn a_save_writes_inline_filters_as_files_the_config_reads_back() {
         use renderer::output_correction::{FilterSamples, FilterSource, load_filter};
-        let path = temp_config_path("inline-filters");
+        let (_dir, path) = temp_config_path("inline-filters");
         let dir = path.parent().unwrap().join(INLINE_FILTER_DIR);
         let _ = std::fs::remove_dir_all(&dir);
         let control = crate::test_support::fixture_control();
@@ -603,7 +603,7 @@ mod tests {
     #[test]
     fn a_save_never_rewrites_a_filter_file_a_configuration_may_name() {
         use renderer::output_correction::FilterSamples;
-        let path = temp_config_path("inline-immutable");
+        let (_dir, path) = temp_config_path("inline-immutable");
         let _ = std::fs::remove_dir_all(path.parent().unwrap().join(INLINE_FILTER_DIR));
         let control = crate::test_support::fixture_control();
         *control.config_path.lock() = Some(path.clone());
@@ -649,7 +649,7 @@ mod tests {
     /// the Save nor a targeted write may then replace it with them.
     #[test]
     fn a_file_that_fails_to_parse_survives_save_and_targeted_writes() {
-        let path = temp_config_path("parse-error");
+        let (_dir, path) = temp_config_path("parse-error");
         let corrupt = "render:\n  current_layout: [ unterminated\n";
         std::fs::write(&path, corrupt).unwrap();
         let control = crate::test_support::fixture_control();
@@ -673,7 +673,7 @@ mod tests {
     /// through.
     #[test]
     fn save_is_refused_while_the_live_state_is_the_parse_error_fallback() {
-        let path = temp_config_path("parse-error-fixed");
+        let (_dir, path) = temp_config_path("parse-error-fixed");
         let fixed = "render:\n  output_file: kept\n";
         std::fs::write(&path, fixed).unwrap();
         let control = crate::test_support::fixture_control();
@@ -696,7 +696,7 @@ mod tests {
     /// writes the newer build's values back, not those defaults.
     #[test]
     fn a_save_keeps_the_enum_values_a_newer_build_wrote() {
-        let path = temp_config_path("unknown-enum");
+        let (_dir, path) = temp_config_path("unknown-enum");
         std::fs::write(
             &path,
             "render:\n  crossover_type: brickwall\n  surround_placement: ceiling\n  \
@@ -743,7 +743,7 @@ mod tests {
     #[test]
     fn a_chosen_placement_mode_drops_the_kept_one_for_good() {
         use renderer::placement::{PlacementMode, SourceFamily};
-        let path = temp_config_path("placement-kept-mode");
+        let (_dir, path) = temp_config_path("placement-kept-mode");
         std::fs::write(
             &path,
             "render:\n  placement:\n    generic:\n      mode: hemisphere\n",
@@ -793,7 +793,7 @@ mod tests {
     /// handoff base write touches it.
     #[test]
     fn a_file_from_a_newer_build_is_never_written() {
-        let path = temp_config_path("newer-schema");
+        let (_dir, path) = temp_config_path("newer-schema");
         let newer = format!(
             "schema_version: {}\nrender:\n  output_file: kept\n",
             renderer::config::CONFIG_SCHEMA_VERSION + 1
@@ -815,7 +815,7 @@ mod tests {
     /// file as it was before that Save, the one worth going back to.
     #[test]
     fn a_targeted_write_leaves_the_backup_alone() {
-        let path = temp_config_path("bak-kept");
+        let (_dir, path) = temp_config_path("bak-kept");
         let _ = std::fs::remove_file(renderer::config::backup_path(&path));
         let control = crate::test_support::fixture_control();
         *control.config_path.lock() = Some(path.clone());
@@ -846,7 +846,7 @@ mod tests {
     #[test]
     fn a_handoff_keeps_the_parse_error_refusal_across_instances() {
         use renderer::config::{Config, boot_load_status, live_sidecar_path};
-        let path = temp_config_path("handoff-parse-error");
+        let (_dir, path) = temp_config_path("handoff-parse-error");
         let fixed = "render:\n  output_file: fixed\n";
         let sidecar = live_sidecar_path(&path);
 
@@ -874,14 +874,12 @@ mod tests {
         renderer::config::discard_live_sidecar(&path);
     }
 
-    fn temp_config_path(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "orender-crm-persist-{}-{}",
-            std::process::id(),
-            tag
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("config.yaml")
+    /// A config path in a scratch directory of its own, removed when the
+    /// returned guard is dropped.
+    fn temp_config_path(tag: &str) -> (renderer::test_support::TempDir, PathBuf) {
+        let dir = renderer::test_support::TempDir::new(&format!("orender-crm-persist-{tag}"));
+        let path = dir.join("config.yaml");
+        (dir, path)
     }
 
     /// The global `channel_render_mode` key is legacy (issue #858): a file
@@ -890,7 +888,7 @@ mod tests {
     /// the next Save drops the key, from the file and from a pending handoff.
     #[test]
     fn a_save_drops_the_legacy_channel_render_mode() {
-        let path = temp_config_path("legacy-crm");
+        let (_dir, path) = temp_config_path("legacy-crm");
         std::fs::write(&path, "render:\n  channel_render_mode: host\n").unwrap();
         let control = crate::test_support::fixture_control();
         *control.config_path.lock() = Some(path.clone());
@@ -913,14 +911,12 @@ mod tests {
             !written.contains("channel_render_mode"),
             "legacy key written back: {written}"
         );
-
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn persist_surround_placement_writes_back_and_amends_sidecar() {
         use renderer::live_params::SurroundPlacement;
-        let path = temp_config_path("surround-back");
+        let (_dir, path) = temp_config_path("surround-back");
         std::fs::write(
             &path,
             "render:\n  bridge_path: /tmp/libbridge.so\n  some_future_key: 42\n",
@@ -951,13 +947,11 @@ mod tests {
             &["surround_placement: back", "crossover_type: fir"],
             &[],
         );
-
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn persist_head_center_writes_reference_and_amends_sidecar() {
-        let path = temp_config_path("head-center");
+        let (_dir, path) = temp_config_path("head-center");
         std::fs::write(
             &path,
             "render:\n  bridge_path: /tmp/libbridge.so\n  binaural:\n    head_tracking:\n      osc_address: /android/rotationvector\n",
@@ -1007,14 +1001,12 @@ mod tests {
             .and_then(|b| b.head_tracking.as_ref())
             .expect("head_tracking present");
         assert_eq!(ht.reference_quat, None, "identity should omit the key");
-
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn persist_surround_placement_side_omits_key_and_amends_sidecar() {
         use renderer::live_params::SurroundPlacement;
-        let path = temp_config_path("surround-side");
+        let (_dir, path) = temp_config_path("surround-side");
         std::fs::write(
             &path,
             "render:\n  bridge_path: /tmp/libbridge.so\n  surround_placement: back\n",
@@ -1050,7 +1042,5 @@ mod tests {
             .and_then(|render| render.options.surround_placement)
             .unwrap_or(SurroundPlacement::Side);
         assert_eq!(placement, SurroundPlacement::Side);
-
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

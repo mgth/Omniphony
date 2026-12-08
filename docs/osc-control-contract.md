@@ -610,6 +610,21 @@ snapshot, but none commits the user's unsaved edits
 | `/control/profile/delete` | name s | Delete a profile. Unsaved edits stay pending. |
 | `/control/profile/rename` | old s, new s | Rename a profile. Unsaved edits stay pending. |
 
+A name that comes in — `create`'s, `rename`'s `new` — is trimmed, and refused
+when it is then empty or longer than **64 bytes** of UTF-8
+(`PROFILE_NAME_MAX_BYTES`): the refusal goes out on
+`/state/config/save_error`, without the name, and nothing changes. The limit
+bounds what one name adds to `/state/profiles` (387 bytes at most, once JSON
+has escaped it) and keeps the name usable as a directory. It is a limit per
+name, not on the list: the number of profiles is not capped, so a large enough
+list still outgrows a datagram: 160 names of the longest, most escaped kind
+fit, as do about 900 names of 64 bytes that need no escaping, and not many
+more of either.
+Names a `config.yaml` already holds are not checked: a longer one written by
+an earlier build still loads and can be switched to, renamed and deleted, but
+`/state/profiles` may then be too large for a datagram client until it is
+renamed.
+
 ### Layout
 
 | Address | Args | Meaning |
@@ -909,6 +924,20 @@ of order, no turn or no nod) is answered `not_applied`, and a missing or
 unknown calibration step `invalid_arguments`. An older engine answered none of
 these: it applied a recenter even before any pose had arrived, and only logged
 a refused or malformed calibration step.
+
+There is no address or `config.yaml` key for the helper's path: the helper is
+an executable the engine starts, the control port is open to every local
+account, and the configuration file may be shared too (machine-wide by
+default on Windows; a per-user file by default on Unix), so neither may choose
+what another account's engine runs. The engine finds `omniphony-tracker` where it is
+installed: next to the executable, next to the engine library (the loaded
+module's folder, the folder of `$ORENDER_LIBRARY`, then the per-user engine
+directory), then `PATH`, only in absolute folders and, on Unix, skipping a
+file it cannot execute. A developer points it at another build with the environment
+variable `ORENDER_TRACKER_HELPER` (the helper's full path), which only the
+user who launches the engine controls and which is then the only place
+looked at. This revision has that lookup but starts no helper with what it
+finds yet, so `binaural.tracking.helper.state` stays `off`.
 
 ## Address index
 
