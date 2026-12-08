@@ -259,7 +259,7 @@ impl StudioSpike {
                         .truncate()
                         .show_ui(ui, |ui| {
                             for (id, label) in &options {
-                                ui.selectable_value(&mut chosen, id.clone(), label);
+                                widgets::option_value(ui, &mut chosen, id, label);
                             }
                         })
                 });
@@ -277,7 +277,9 @@ impl StudioSpike {
             });
         if chosen != current {
             let id = if chosen == "none" { "" } else { &chosen };
-            crate::host::commands::engine::set_object_generator(&self.host, id);
+            // The choice of the renderer and profile shown, not of one a
+            // reconnection is replacing.
+            self.commit_draft(|host| crate::host::commands::engine::set_object_generator(host, id));
         }
     }
 
@@ -414,7 +416,9 @@ impl StudioSpike {
                 });
             });
         if run {
-            engine::clear_placement_layout(&self.host, family);
+            // For the profile the question was asked about, and not behind
+            // a reconnection.
+            self.commit_draft(|host| engine::clear_placement_layout(host, family));
         }
         if run || cancel || modal.should_close() {
             self.placement_reset_confirm = None;

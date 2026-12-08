@@ -190,6 +190,60 @@ pub fn control_speaker_delay(state: &SharedState, id: i32, delay_ms: f32) {
     );
 }
 
+/// Whether the speaker at `index` of the speakers shown
+/// (`Live::selected_speakers`, the list an edit was made from) is still the
+/// one named `name`, and still one that can be edited. An edit addressed by
+/// a place is for the speaker that was shown there: a layout replaced
+/// meanwhile puts another at the same place, or makes the list read-only.
+fn shown_speaker_is(state: &SharedState, index: usize, name: &str) -> bool {
+    let live = state.inner.lock().unwrap();
+    // Nor one the renderer since said it does not have (the layout shown
+    // is the one of before it said it had no speaker).
+    !live.app.speakers_read_only()
+        && !live.shown_layout_gone()
+        && live
+            .selected_speakers()
+            .get(index)
+            .is_some_and(|speaker| speaker.id == name)
+}
+
+/// Set the correction filter file of the speaker at `index` of the speakers
+/// shown, or remove it with `None`, if that speaker is still the one named
+/// `name` (see `shown_speaker_is`). Returns whether it was.
+pub fn speaker_correction_filter_for(
+    state: &SharedState,
+    index: usize,
+    name: &str,
+    path: Option<String>,
+) -> bool {
+    let same = shown_speaker_is(state, index, name);
+    if same {
+        control_speaker_correction_filter(state, index as i32, path);
+    }
+    same
+}
+
+/// The same for a file chosen in a dialog opened while `row` was the
+/// state of the speaker's place ([`speaker_row`]): a speaker that left
+/// the place meanwhile is not given the file, even if another of the same
+/// name took it.
+pub fn speaker_correction_filter_chosen(
+    state: &SharedState,
+    index: usize,
+    name: &str,
+    row: u64,
+    path: String,
+) -> bool {
+    speaker_row(state) == row && speaker_correction_filter_for(state, index, name, Some(path))
+}
+
+/// What a choice made for the speaker shown in the editor is bound to: it
+/// changes each time the renderer's messages put another speaker at the
+/// place the editor follows (see [`name_field`]).
+pub fn speaker_row(state: &SharedState) -> u64 {
+    state.inner.lock().unwrap().speaker_row_epoch
+}
+
 /// Name speaker `id`'s room correction filter file, or remove it with
 /// `None`. The renderer loads it and reports how on `/state/speakers`; until
 /// then the speaker reads as pending.
@@ -232,6 +286,143 @@ pub fn control_speaker_spatialize(state: &SharedState, id: i32, spatialize: i32)
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "spatialize": spatialize != 0 }] }),
     );
+}
+
+/// Rename the speaker at `index` of the speakers shown, if it is still the
+/// one named `was`, over which the name was typed (see `shown_speaker_is`).
+/// Returns whether it was. The rename is followed from here (see
+/// [`name_field`]).
+pub fn rename_speaker_shown(state: &SharedState, index: usize, was: &str, name: String) -> bool {
+    let same = shown_speaker_is(state, index, was);
+    if same {
+        {
+            let mut live = state.inner.lock().unwrap();
+            let (opened_on, mut names) = match live.speaker_rename.take() {
+                Some((at, opened_on, names)) if at == index => (opened_on, names),
+                _ => (was.to_owned(), vec![was.to_owned()]),
+            };
+            // Bounded: with more names asked than answered, the oldest is
+            // given up; a speaker still showing it is then another one to
+            // the field, which starts anew.
+            if names.len() >= RENAMES_FOLLOWED {
+                names.remove(0);
+            }
+            names.push(name.clone());
+            live.speaker_rename = Some((index, opened_on, names));
+        }
+        apply_layout_document(
+            state,
+            serde_json::json!({ "speakerEdits": [{ "id": index, "name": name }] }),
+        );
+    }
+    same
+}
+
+/// The identity of the name field for the speaker shown at `index` under
+/// the name `shown`, and whether it is another speaker than the one a
+/// rename was following: what was being typed is then not its. The rename
+/// is followed as each message of the renderer is applied, not as frames
+/// are drawn, so a speaker that took the place between two frames is
+/// another one even when it shows a name of the sequence.
+pub fn name_field(state: &SharedState, index: usize, shown: &str) -> (String, bool) {
+    let mut live = state.inner.lock().unwrap();
+    if live.shown_layout_gone() {
+        // What is shown is the layout of before the renderer said it had
+        // no speaker: nothing is followed, typed or chosen for a speaker
+        // that is not there, and the one that comes is another one.
+        live.speaker_rename = None;
+        live.speaker_rename_ended = false;
+        live.speaker_row_epoch += 1;
+        return (shown.to_owned(), true);
+    }
+    let ended = std::mem::take(&mut live.speaker_rename_ended);
+    let (identity, another) = name_field_identity(&mut live.speaker_rename, index, shown);
+    if another {
+        // The place followed is another one, or another speaker's: a
+        // choice in progress for the one of before is not for this one.
+        live.speaker_row_epoch += 1;
+    }
+    // The speaker shown is followed from the moment its field is drawn,
+    // not from its first rename: one that leaves the place before anything
+    // was submitted takes what was being typed with it.
+    if live.speaker_rename.is_none() {
+        live.speaker_rename = Some((index, shown.to_owned(), vec![shown.to_owned()]));
+    }
+    (identity, another || ended)
+}
+
+/// How many names of a speaker are followed at once.
+const RENAMES_FOLLOWED: usize = 8;
+
+/// No rename is followed any more (the session or the profile changed).
+pub fn forget_rename(state: &SharedState) {
+    let mut live = state.inner.lock().unwrap();
+    live.speaker_rename = None;
+    live.speaker_rename_ended = false;
+}
+
+impl crate::osc::dispatch::Live {
+    /// The layout shown is the renderer's, which it since said has no
+    /// speaker (it is still shown: an empty one has nothing to draw). Not
+    /// a layout of this machine selected instead.
+    pub(crate) fn shown_layout_gone(&self) -> bool {
+        self.app.live_layout_empty
+            && self.app.selected_layout_key.as_deref() == Some("omniphony-live")
+    }
+
+    /// After a message of the renderer was applied: the speaker a rename
+    /// follows still shows a name of its sequence, or the rename ended
+    /// there, whatever a later message puts at its place.
+    pub(crate) fn follow_speaker_rename(&mut self) {
+        // On every message while a rename is followed: no allocation.
+        let Some((index, opened_on, mut names)) = self.speaker_rename.take() else {
+            return;
+        };
+        // A layout said empty has no speaker at any place, whatever is
+        // still shown of the one before it.
+        let shown = if self.shown_layout_gone() {
+            None
+        } else {
+            self.selected_speakers().get(index).map(|s| s.id.as_str())
+        };
+        match shown.and_then(|shown| names.iter().position(|name| name == shown)) {
+            Some(at) => {
+                names.drain(..at);
+                self.speaker_rename = Some((index, opened_on, names));
+            }
+            None => {
+                self.speaker_rename_ended = true;
+                self.speaker_row_epoch += 1;
+            }
+        }
+    }
+}
+
+/// The identity of the name field for the speaker shown at `index` under
+/// the name `shown`, and whether it is another speaker than the one a
+/// rename was following. `renamed` is the rename in progress: the place,
+/// the name the field was opened on, and the names the speaker may show
+/// while the renderer answers. The field keeps the identity it was opened
+/// under along that sequence only; a name outside it at this place is
+/// another speaker's, even the very name the field was opened on (a layout
+/// replaced meanwhile may hold one).
+pub(crate) fn name_field_identity(
+    renamed: &mut Option<crate::osc::dispatch::SpeakerRename>,
+    index: usize,
+    shown: &str,
+) -> (String, bool) {
+    match renamed {
+        Some((at, opened_on, names)) if *at == index && names.iter().any(|n| n == shown) => {
+            // Answered up to this name: the names of before it are no
+            // longer this speaker's, and another one showing them is
+            // another. The ones asked for after it are still to come.
+            if let Some(at) = names.iter().position(|name| name == shown) {
+                names.drain(..at);
+            }
+            (opened_on.clone(), false)
+        }
+        _ => (shown.to_owned(), renamed.take().is_some()),
+    }
 }
 
 pub fn control_speaker_name(state: &SharedState, id: i32, name: String) {
@@ -331,4 +522,83 @@ pub fn control_speakers_move(state: &SharedState, from: i32, to: i32) {
         serde_json::json!({ "moveSpeaker": { "from": from.max(0), "to": to.max(0) } }),
     );
     control_speakers_apply(state);
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::name_field_identity;
+
+    /// The name field stays the same one along a rename (the name it was
+    /// opened on, the one asked, the answer) and nowhere else: a speaker
+    /// showing the name the field was opened on, once the rename was
+    /// answered, is another speaker, and what was being typed is not its.
+    #[test]
+    fn the_name_field_follows_its_rename_and_no_other_speaker() {
+        let mut renamed = Some((
+            0,
+            "Left".to_owned(),
+            vec!["Left".to_owned(), "Leftx".into()],
+        ));
+        // Not answered yet, then answered: the same field.
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Left"),
+            ("Left".into(), false)
+        );
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Leftx"),
+            ("Left".into(), false)
+        );
+        // A layout replaced meanwhile holds its own Left at this place.
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Left"),
+            ("Left".into(), true)
+        );
+        assert_eq!(renamed, None);
+        // No rename in progress: nothing to end.
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Left"),
+            ("Left".into(), false)
+        );
+
+        // Two renames asked before either answer: the first answer retires
+        // the name of before it, the second the first.
+        let mut renamed = Some((
+            0,
+            "Left".to_owned(),
+            vec!["Left".to_owned(), "Leftx".into(), "Leftz".into()],
+        ));
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Leftx"),
+            ("Left".into(), false)
+        );
+        assert_eq!(
+            name_field_identity(&mut renamed.clone(), 0, "Left"),
+            ("Left".into(), true)
+        );
+        assert_eq!(
+            name_field_identity(&mut renamed, 0, "Leftz"),
+            ("Left".into(), false)
+        );
+        assert_eq!(
+            name_field_identity(&mut renamed.clone(), 0, "Leftx"),
+            ("Leftx".into(), true)
+        );
+
+        // Any other name at the place, and the same name at another place.
+        let chain = || {
+            Some((
+                0,
+                "Left".to_owned(),
+                vec!["Left".to_owned(), "Leftx".into()],
+            ))
+        };
+        assert_eq!(
+            name_field_identity(&mut chain(), 0, "Sub"),
+            ("Sub".into(), true)
+        );
+        assert_eq!(
+            name_field_identity(&mut chain(), 1, "Leftx"),
+            ("Leftx".into(), true)
+        );
+    }
 }

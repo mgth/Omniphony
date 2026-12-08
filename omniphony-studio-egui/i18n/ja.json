@@ -262,6 +262,8 @@
   "input.bridges.add": "追加…",
   "input.bridges.addTitle": "デコーダーブリッジのライブラリを選んでリストに追加します",
   "input.bridges.addRemote": "レンダラーは別のマシンで動作しています。そのマシン上のブリッジのパスを下に入力してください",
+  "input.bridges.addConnecting": "接続中です。接続が確立すると一覧を編集できます",
+  "files.pickRemote": "レンダラーは別のマシンで動作しています。このマシンのファイルは選択できません",
   "input.bridges.auto": "未設定：レンダラーは見つけたすべてのブリッジを読み込みます。追加すると自動検出は使われなくなります。",
   "input.bridges.autoNone": "未設定で、自動検出でも見つかりません：レンダラーはデコーダーなしで動作します。",
   "input.bridges.remove": "リストから削除",

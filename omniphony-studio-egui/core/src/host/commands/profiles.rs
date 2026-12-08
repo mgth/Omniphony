@@ -12,11 +12,16 @@ use crate::osc_contract;
 /// edits, unless `save_first`: then it saves them — the Save button — and
 /// switches only when the save succeeded (docs/persistence-policy.md).
 pub fn control_profile_switch(state: &SharedState, value: String, save_first: bool) {
+    let _session = state.connection_request.lock().unwrap();
+    profile_switch_in_session(state, value, save_first);
+}
+
+/// The same, for a caller that holds the connection lock.
+fn profile_switch_in_session(state: &SharedState, value: String, save_first: bool) {
     let name = value.trim().to_string();
     if name.is_empty() {
         return;
     }
-    let _session = state.connection_request.lock().unwrap();
     {
         let mut live = state.inner.lock().unwrap();
         live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
@@ -38,11 +43,16 @@ pub fn control_profile_switch(state: &SharedState, value: String, save_first: bo
 }
 
 pub fn control_profile_create(state: &SharedState, value: String) {
+    let _session = state.connection_request.lock().unwrap();
+    profile_create_in_session(state, value);
+}
+
+/// The same, for a caller that holds the connection lock.
+fn profile_create_in_session(state: &SharedState, value: String) {
     let name = value.trim().to_string();
     if name.is_empty() {
         return;
     }
-    let _session = state.connection_request.lock().unwrap();
     {
         let mut live = state.inner.lock().unwrap();
         live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
@@ -57,11 +67,16 @@ pub fn control_profile_create(state: &SharedState, value: String) {
 }
 
 pub fn control_profile_delete(state: &SharedState, value: String) {
+    let _session = state.connection_request.lock().unwrap();
+    profile_delete_in_session(state, value);
+}
+
+/// The same, for a caller that holds the connection lock.
+fn profile_delete_in_session(state: &SharedState, value: String) {
     let name = value.trim().to_string();
     if name.is_empty() {
         return;
     }
-    let _session = state.connection_request.lock().unwrap();
     {
         let mut live = state.inner.lock().unwrap();
         live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
@@ -76,12 +91,17 @@ pub fn control_profile_delete(state: &SharedState, value: String) {
 }
 
 pub fn control_profile_rename(state: &SharedState, old: String, new: String) {
+    let _session = state.connection_request.lock().unwrap();
+    profile_rename_in_session(state, old, new);
+}
+
+/// The same, for a caller that holds the connection lock.
+fn profile_rename_in_session(state: &SharedState, old: String, new: String) {
     let old = old.trim().to_string();
     let new = new.trim().to_string();
     if old.is_empty() || new.is_empty() {
         return;
     }
-    let _session = state.connection_request.lock().unwrap();
     {
         let mut live = state.inner.lock().unwrap();
         live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
@@ -102,6 +122,14 @@ pub struct Snapshot {
     pub names: Vec<String>,
     /// The renderer holds unsaved edits, which a switch would discard.
     pub unsaved: bool,
+    /// An action would not be sent now (a connection being made): what is
+    /// being chosen or typed is kept, and confirmed once this is over.
+    pub busy: bool,
+    /// The session and profile this was read under, in the same look at
+    /// the model as the names: what the user opens from this picture (a
+    /// name editor, a confirmation) is theirs, whatever is announced
+    /// before it is confirmed.
+    pub owner: Option<super::layout_io::DraftContext>,
 }
 
 impl Snapshot {
@@ -110,16 +138,22 @@ impl Snapshot {
             active: app.active_profile.clone(),
             names: app.profile_names.clone(),
             unsaved: false,
+            busy: false,
+            owner: None,
         }
     }
 
     /// The read model with the renderer's unsaved state, which needs the
     /// connection as well as the model.
     pub fn read(state: &SharedState) -> Self {
-        Self {
-            unsaved: super::engine::has_unsaved_edits(state),
-            ..Self::of(&state.read().app)
-        }
+        let unsaved = super::engine::has_unsaved_edits(state);
+        super::layout_io::DraftContext::read(state, |owner, live| Self {
+            unsaved,
+            busy: live.pending_connection_request.is_some()
+                || live.queued_connection_request.is_some(),
+            owner: Some(owner),
+            ..Self::of(&live.app)
+        })
     }
 }
 
@@ -139,7 +173,13 @@ pub enum Action {
         editor: NameEditor,
         name: String,
     },
-    Delete(String),
+    /// Delete `delete` after switching to `keep`: the two names the
+    /// confirmation showed. The fallback is the one that was confirmed, not
+    /// one chosen again from a list that changed since.
+    Delete {
+        delete: String,
+        keep: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -170,35 +210,51 @@ fn resolve(action: Action, snapshot: &Snapshot) -> Option<Resolved> {
                 .then_some(Resolved::Rename(old, name)),
             }
         }
-        Action::Delete(delete) => {
-            if !exists(&delete) {
-                return None;
-            }
-            let keep = snapshot.names.iter().find(|n| *n != &delete)?.clone();
-            Some(Resolved::SwitchAndDelete { keep, delete })
-        }
+        Action::Delete { delete, keep } => (delete != keep && exists(&delete) && exists(&keep))
+            .then_some(Resolved::SwitchAndDelete { keep, delete }),
     }
 }
 
 /// Revalidate against the latest renderer echo, then send in the required
 /// order. Do not hold the model lock while sending, or optimistically mutate it.
 pub fn apply(state: &SharedState, action: Action) {
+    let _session = state.connection_request.lock().unwrap();
+    apply_in_session(state, action);
+}
+
+/// [`apply`] for an action chosen or typed under `owner` (a name being
+/// edited, a confirmation that was open): refused, and nothing sent, when
+/// the session or the profile is no longer the one it was made for. The
+/// same name can exist on another renderer, so the names alone do not tell.
+/// Returns whether it was taken as `owner`'s (the names shown may still make
+/// it a no-op, as in [`apply`]).
+pub fn apply_for(
+    state: &SharedState,
+    owner: &super::layout_io::DraftContext,
+    action: Action,
+) -> bool {
+    owner
+        .commit(state, || apply_in_session(state, action))
+        .is_some()
+}
+
+fn apply_in_session(state: &SharedState, action: Action) {
     let resolved = resolve(action, &Snapshot::of(&state.read().app));
     match resolved {
-        Some(Resolved::Switch(name)) => control_profile_switch(state, name, false),
-        Some(Resolved::SaveAndSwitch(name)) => control_profile_switch(state, name, true),
+        Some(Resolved::Switch(name)) => profile_switch_in_session(state, name, false),
+        Some(Resolved::SaveAndSwitch(name)) => profile_switch_in_session(state, name, true),
         // The new profile is made from what the user hears, unsaved edits
         // included, so switching to it discards nothing.
         Some(Resolved::CreateAndSwitch(name)) => {
-            control_profile_create(state, name.clone());
-            control_profile_switch(state, name, false);
+            profile_create_in_session(state, name.clone());
+            profile_switch_in_session(state, name, false);
         }
-        Some(Resolved::Rename(old, name)) => control_profile_rename(state, old, name),
+        Some(Resolved::Rename(old, name)) => profile_rename_in_session(state, old, name),
         // The profile being deleted takes its unsaved edits with it; the
         // delete confirmation already asked.
         Some(Resolved::SwitchAndDelete { keep, delete }) => {
-            control_profile_switch(state, keep, false);
-            control_profile_delete(state, delete);
+            profile_switch_in_session(state, keep, false);
+            profile_delete_in_session(state, delete);
         }
         None => {}
     }
@@ -212,6 +268,12 @@ mod tests {
             active: Some("A".into()),
             names: vec!["A".into(), "B".into()],
             ..Default::default()
+        }
+    }
+    fn delete(delete: &str, keep: &str) -> Action {
+        Action::Delete {
+            delete: delete.into(),
+            keep: keep.into(),
         }
     }
     fn submit(editor: NameEditor, name: &str) -> Action {
@@ -255,16 +317,73 @@ mod tests {
     fn deletion_revalidates_the_remaining_profiles() {
         let mut current = snapshot();
         assert_eq!(
-            resolve(Action::Delete("A".into()), &current),
+            resolve(delete("A", "B"), &current),
             Some(Resolved::SwitchAndDelete {
                 keep: "B".into(),
                 delete: "A".into()
             })
         );
+        assert_eq!(resolve(delete("A", "A"), &current), None);
         current.names = vec!["A".into()];
-        assert_eq!(resolve(Action::Delete("A".into()), &current), None);
-        assert_eq!(resolve(Action::Delete("B".into()), &current), None);
+        assert_eq!(resolve(delete("A", "B"), &current), None);
+        assert_eq!(resolve(delete("B", "A"), &current), None);
         assert_eq!(resolve(Action::Switch("B".into()), &current), None);
+    }
+
+    /// The fallback is the profile the confirmation named: one announced
+    /// ahead of it since is not switched to, and the deletion is not made
+    /// with another when the one confirmed is gone.
+    #[test]
+    fn deletion_switches_to_the_confirmed_profile_or_not_at_all() {
+        let mut current = snapshot();
+        current.names = vec!["A".into(), "AA".into(), "B".into()];
+        assert_eq!(
+            resolve(delete("A", "B"), &current),
+            Some(Resolved::SwitchAndDelete {
+                keep: "B".into(),
+                delete: "A".into()
+            })
+        );
+        current.names = vec!["A".into(), "AA".into()];
+        assert_eq!(resolve(delete("A", "B"), &current), None);
+    }
+
+    /// A name typed, or a confirmation given, under one session is not
+    /// applied to another, also when the names there make it look valid
+    /// (the same active profile name on another renderer).
+    #[test]
+    fn an_action_made_under_another_session_or_profile_sends_nothing() {
+        use crate::host::commands::layout_io::DraftContext;
+        let rename = || submit(NameEditor::Rename("A".into()), "C");
+        let actions: [fn() -> Action; 4] = [
+            || submit(NameEditor::Rename("A".into()), "C"),
+            || submit(NameEditor::Create, "C"),
+            || delete("A", "B"),
+            || Action::Switch("B".into()),
+        ];
+        for action in actions {
+            let (state, rx) =
+                crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+            {
+                let mut live = state.inner.lock().unwrap();
+                live.app.active_profile = Some("A".into());
+                live.app.profile_names = vec!["A".into(), "B".into()];
+            }
+            let owner = DraftContext::of(&state);
+            // Another renderer session, whose active profile is also "A".
+            state
+                .stats
+                .connection_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert!(!apply_for(&state, &owner, action()));
+            assert_eq!(rx.try_iter().count(), 0);
+            // Made under the session shown, it goes out.
+            let owner = DraftContext::of(&state);
+            assert!(apply_for(&state, &owner, action()));
+            assert!(rx.try_iter().count() > 0);
+            // And it ended that context: a second one typed before is stale.
+            assert!(!apply_for(&state, &owner, rename()));
+        }
     }
 
     /// "Save and switch" asks the renderer to save before it switches, in one

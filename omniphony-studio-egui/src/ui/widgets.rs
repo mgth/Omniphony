@@ -310,6 +310,27 @@ const MARK_OUTSET_Y: f32 = 1.0;
 /// than 60 % of the row, so its label keeps room to be read when the panel is
 /// narrow. Called inside the row's controls closure, where the row is still
 /// wholly available.
+/// One option of a list the renderer publishes, selected into `chosen`
+/// by a click. The option's value is part of its widget's identity: a
+/// press on one, released after the list changed and another option took
+/// the place, is no click on that one.
+pub fn option_value(
+    ui: &mut Ui,
+    chosen: &mut String,
+    value: &str,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    ui.push_id(value, |ui| {
+        let mut response = ui.selectable_label(chosen == value, label);
+        if response.clicked() && chosen != value {
+            value.clone_into(chosen);
+            response.mark_changed();
+        }
+        response
+    })
+    .inner
+}
+
 pub fn combo_width(ui: &Ui, preferred: f32) -> f32 {
     (ui.available_width() * 0.6).min(preferred).max(40.0)
 }

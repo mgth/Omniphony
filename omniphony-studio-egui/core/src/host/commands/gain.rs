@@ -164,9 +164,19 @@ pub fn control_speaker_test_idle_feed(state: &SharedState, enable: bool) {
 /// it stays a plain fire-and-forget message: the renderer ramps to the new
 /// position without restarting the noise, which is what makes dragging audible
 /// as movement rather than as a series of clicks.
+///
+/// `ended_seen` is the count of [`object_test_ended`] the view's transport
+/// was last brought to. Turning the test on is not sent, and `false` is
+/// returned, when no test would be left to stop: under an older count (the
+/// view still showed as playing a test ended for it), and for a test not
+/// already playing while a connection is being made (it would start on a
+/// renderer about to be left). A test already playing is moved while a
+/// connection is being made: it is on the renderer connected to, which
+/// leaving ends with what it was last told. Turning it off is always sent.
 #[allow(clippy::too_many_arguments)]
 pub fn control_object_test(
     state: &SharedState,
+    ended_seen: u64,
     on: bool,
     x: f32,
     y: f32,
@@ -175,25 +185,71 @@ pub fn control_object_test(
     size: f32,
     isolation: String,
     signal: String,
-) {
+) -> bool {
+    let args = vec![
+        rosc::OscType::Int(i32::from(on)),
+        // Clamped here as well as renderer-side, same reasoning as the
+        // speaker test: a stray UI value must not reach the audio path.
+        rosc::OscType::Float(x.clamp(-1.0, 1.0)),
+        rosc::OscType::Float(y.clamp(-1.0, 1.0)),
+        rosc::OscType::Float(z.clamp(-1.0, 1.0)),
+        rosc::OscType::Float(level.clamp(0.0, 1.0)),
+        rosc::OscType::Float(size.clamp(0.0, 1.0)),
+        rosc::OscType::String(isolation),
+        rosc::OscType::String(signal),
+    ];
+    // Remembered while on, and queued under the same lock, so that
+    // `end_object_test` ends exactly what the renderer was last told.
+    let mut live = state.inner.lock().unwrap();
+    if on
+        && (live.object_test_ended != ended_seen
+            || (live.object_test_on.is_none()
+                && (live.pending_connection_request.is_some()
+                    || live.queued_connection_request.is_some())))
+    {
+        return false;
+    }
+    live.object_test_on = on.then(|| args.clone());
     send_control(
         &state.osc_tx,
         OscControlMsg::SendArgs {
             address: osc_contract::CONTROL_OBJECT_TEST.to_string(),
-            args: vec![
-                rosc::OscType::Int(i32::from(on)),
-                // Clamped here as well as renderer-side, same reasoning as the
-                // speaker test: a stray UI value must not reach the audio path.
-                rosc::OscType::Float(x.clamp(-1.0, 1.0)),
-                rosc::OscType::Float(y.clamp(-1.0, 1.0)),
-                rosc::OscType::Float(z.clamp(-1.0, 1.0)),
-                rosc::OscType::Float(level.clamp(0.0, 1.0)),
-                rosc::OscType::Float(size.clamp(0.0, 1.0)),
-                rosc::OscType::String(isolation),
-                rosc::OscType::String(signal),
-            ],
+            args,
         },
     );
+    true
+}
+
+/// End the object test on the renderer it plays on: before another one is
+/// connected to, which would otherwise leave it generating the signal (and
+/// isolating it from the programme) with nothing left to stop it. The view's
+/// transport follows [`object_test_ended`]. Also when the view goes away,
+/// whatever its transport shows.
+pub fn end_object_test(state: &SharedState) {
+    let mut live = state.inner.lock().unwrap();
+    let sent = live.object_test_on.take();
+    if sent.is_none() && !live.object_test_marker.playing {
+        return;
+    }
+    live.object_test_ended = live.object_test_ended.wrapping_add(1);
+    live.object_test_marker.playing = false;
+    if let Some(mut args) = sent {
+        args[0] = rosc::OscType::Int(0);
+        send_control(
+            &state.osc_tx,
+            OscControlMsg::SendArgs {
+                address: osc_contract::CONTROL_OBJECT_TEST.to_string(),
+                args,
+            },
+        );
+    }
+}
+
+/// How many times the object test was ended for the view
+/// ([`end_object_test`]): a transport shown as playing under an earlier
+/// count is no longer.
+pub fn object_test_ended(state: &SharedState) -> u64 {
+    state.inner.lock().unwrap().object_test_ended
 }
 
 /// Set the object test's orbit.

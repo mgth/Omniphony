@@ -213,18 +213,45 @@ impl StudioSpike {
         let held = self.speaker_at_edit_pin(index, speaker);
         let speaker = held.as_ref().unwrap_or(speaker);
         ui.add_enabled_ui(!frozen, |ui| {
+            // Typed where it can be committed: not while a connection is
+            // being made.
+            let settled =
+                crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+            // The field of a speaker renamed from here stays the same field
+            // when the renderer answers with the name asked for: what is
+            // typed next, and Undo, are not lost to that answer. Any other
+            // name at this place is another speaker.
+            // The core follows the rename, message by message: a layout
+            // replaced between two frames is seen here all the same.
+            let (identity, another) = speakers::name_field(&self.host, index, &speaker.id);
+            if another {
+                // Whatever was being typed was for the speaker of before,
+                // even when this one shows the name the field was opened
+                // on.
+                self.speaker_name_edit.discard();
+            }
             let name = widgets::label_row_help(ui, t("common.name"), "help.speaker.name", |ui| {
-                self.speaker_name_edit.show(
-                    ui,
-                    ("speaker-name", &layout_key, index),
-                    &speaker.id,
-                    "",
-                    150.0,
-                    false,
-                )
+                ui.add_enabled_ui(settled, |ui| {
+                    self.speaker_name_edit.show(
+                        ui,
+                        // Of the speaker, not of its place: a layout replaced
+                        // puts another one there, which has no draft.
+                        ("speaker-name", &layout_key, index, &identity),
+                        &speaker.id,
+                        "",
+                        150.0,
+                        false,
+                    )
+                })
+                .inner
             });
             if let Some(name) = name {
-                self.edit_speaker(id, "name", serde_json::json!(name));
+                // Typed text: committed only to the session and profile it
+                // was typed for (the other speaker edits are immediate),
+                // and to the speaker it was typed over.
+                self.commit_draft(|host| {
+                    speakers::rename_speaker_shown(host, index, &speaker.id, name);
+                });
             }
             let mut spatialize = speaker.spatialize != 0;
             if widgets::switch_row_help(
@@ -414,6 +441,13 @@ impl StudioSpike {
         let shown_enabled = enabled;
         let mut toggled = false;
         let mut action = None;
+        // A filter is chosen or removed for the speaker shown: not while a
+        // connection is being made, when it would be refused.
+        let settled = crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+        // The file chosen is a path of this machine.
+        let local = crate::host::commands::app::renderer_is_local(&self.host);
+        let can_pick = self.frame_picker_opens(true);
+        let row = speakers::speaker_row(&self.host);
         Group::new(t("outputCorrection.enabled"))
             .help("help.outputCorrection.enabled")
             .actions(|ui| {
@@ -421,15 +455,26 @@ impl StudioSpike {
                     widgets::switch(ui, &mut enabled, t("outputCorrection.enabled")).changed();
             })
             .show(ui, |ui| {
-                action = widgets::label_buttons_help(
-                    ui,
-                    name.as_deref().unwrap_or(t("speaker.correction.none")),
-                    "help.outputCorrection.enabled",
-                    &[
-                        (t("speaker.correction.choose"), true),
-                        (t("speaker.correction.remove"), has_filter),
-                    ],
-                );
+                // Of the speaker shown: a press released after another
+                // speaker took this place is no click on that one's filter,
+                // also when that one bears the same name (the row followed
+                // changed meanwhile).
+                action = ui
+                    .push_id((&speaker.id, index, row), |ui| {
+                        widgets::label_buttons_help(
+                            ui,
+                            name.as_deref().unwrap_or(t("speaker.correction.none")),
+                            "help.outputCorrection.enabled",
+                            &[
+                                (t("speaker.correction.choose"), can_pick),
+                                (t("speaker.correction.remove"), has_filter && settled),
+                            ],
+                        )
+                    })
+                    .inner;
+                if !local {
+                    widgets::note(ui, t("files.pickRemote"));
+                }
                 if !has_filter {
                     return;
                 }
@@ -467,14 +512,24 @@ impl StudioSpike {
         match action {
             Some(0) => self.pick_files(
                 ui.ctx(),
-                crate::ui::file_dialogs::Purpose::CorrectionFilter { speaker: index },
+                crate::ui::file_dialogs::Purpose::CorrectionFilter {
+                    speaker: index,
+                    name: speaker.id.clone(),
+                    row,
+                },
                 &["wav".to_owned()],
             ),
-            Some(1) => crate::host::commands::speakers::control_speaker_correction_filter(
-                &self.host,
-                index as i32,
-                None,
-            ),
+            // Through the drafts' guard, and for the speaker shown here.
+            Some(1) => {
+                self.commit_draft(|host| {
+                    crate::host::commands::speakers::speaker_correction_filter_for(
+                        host,
+                        index,
+                        &speaker.id,
+                        None,
+                    );
+                });
+            }
             _ => {}
         }
     }
@@ -849,71 +904,12 @@ impl StudioSpike {
                 });
             });
         if run {
-            self.run_delay_tool(tool);
+            // For the layout the question was asked about, and not behind
+            // a reconnection.
+            self.commit_draft(|host| run_delay_tool(host, tool));
         }
         if run || cancel || modal.should_close() {
             self.delay_tool_confirm = None;
-        }
-    }
-
-    fn run_delay_tool(&mut self, tool: DelayTool) {
-        let (speakers, frozen, scale_m) = {
-            let live = self.host.read();
-            (
-                live.selected_speakers().to_vec(),
-                live.app.speakers_read_only(),
-                live.app.room_ratio.scale_m.max(0.01),
-            )
-        };
-        if frozen || speakers.is_empty() {
-            return;
-        }
-        let distances_m: Vec<f64> = speakers
-            .iter()
-            .map(|s| s.distance_m.max(0.0) * scale_m)
-            .collect();
-        match tool {
-            DelayTool::CalcDelays => {
-                let edits: Vec<serde_json::Value> = aligned_delays_ms(&distances_m)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(id, delay_ms)| serde_json::json!({ "id": id, "delayMs": delay_ms }))
-                    .collect();
-                speakers::control_speakers_config(
-                    &self.host,
-                    serde_json::json!({ "speakerEdits": edits }),
-                );
-            }
-            DelayTool::DelayToDistance => {
-                let delays: Vec<f64> = speakers.iter().map(|s| s.delay_ms).collect();
-                let targets = distances_from_delays(&distances_m, &delays, scale_m);
-                // Along each speaker's own direction: its position scaled to
-                // the new distance, one layout edit for the lot.
-                let edits: Vec<serde_json::Value> = speakers
-                    .iter()
-                    .zip(targets)
-                    .enumerate()
-                    .map(|(id, (s, target))| {
-                        let norm = (s.x * s.x + s.y * s.y + s.z * s.z).sqrt();
-                        let dir = if norm > 1e-6 {
-                            [s.x / norm, s.y / norm, s.z / norm]
-                        } else {
-                            [1.0, 0.0, 0.0]
-                        };
-                        serde_json::json!({
-                            "id": id,
-                            "coordMode": "cartesian",
-                            "x": dir[0] * target,
-                            "y": dir[1] * target,
-                            "z": dir[2] * target,
-                        })
-                    })
-                    .collect();
-                speakers::apply_layout_document(
-                    &self.host,
-                    serde_json::json!({ "speakerEdits": edits }),
-                );
-            }
         }
     }
 
@@ -982,6 +978,62 @@ fn select_row(
         });
     });
     (chosen != current).then_some(chosen)
+}
+
+/// Run a bulk delay tool on the speakers selected.
+fn run_delay_tool(host: &crate::host::commands::SharedState, tool: DelayTool) {
+    let (speakers, frozen, scale_m) = {
+        let live = host.read();
+        (
+            live.selected_speakers().to_vec(),
+            live.app.speakers_read_only(),
+            live.app.room_ratio.scale_m.max(0.01),
+        )
+    };
+    if frozen || speakers.is_empty() {
+        return;
+    }
+    let distances_m: Vec<f64> = speakers
+        .iter()
+        .map(|s| s.distance_m.max(0.0) * scale_m)
+        .collect();
+    match tool {
+        DelayTool::CalcDelays => {
+            let edits: Vec<serde_json::Value> = aligned_delays_ms(&distances_m)
+                .into_iter()
+                .enumerate()
+                .map(|(id, delay_ms)| serde_json::json!({ "id": id, "delayMs": delay_ms }))
+                .collect();
+            speakers::control_speakers_config(host, serde_json::json!({ "speakerEdits": edits }));
+        }
+        DelayTool::DelayToDistance => {
+            let delays: Vec<f64> = speakers.iter().map(|s| s.delay_ms).collect();
+            let targets = distances_from_delays(&distances_m, &delays, scale_m);
+            // Along each speaker's own direction: its position scaled to
+            // the new distance, one layout edit for the lot.
+            let edits: Vec<serde_json::Value> = speakers
+                .iter()
+                .zip(targets)
+                .enumerate()
+                .map(|(id, (s, target))| {
+                    let norm = (s.x * s.x + s.y * s.y + s.z * s.z).sqrt();
+                    let dir = if norm > 1e-6 {
+                        [s.x / norm, s.y / norm, s.z / norm]
+                    } else {
+                        [1.0, 0.0, 0.0]
+                    };
+                    serde_json::json!({
+                        "id": id,
+                        "coordMode": "cartesian",
+                        "x": dir[0] * target,
+                        "y": dir[1] * target,
+                        "z": dir[2] * target,
+                    })
+                })
+                .collect();
+            speakers::apply_layout_document(host, serde_json::json!({ "speakerEdits": edits }));
+        }
+    }
 }
 
 #[cfg(test)]

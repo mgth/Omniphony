@@ -75,13 +75,19 @@ impl StudioSpike {
                 // the file rows while a file is what is being written, with
                 // the backend select that leads back to a device.
                 let advanced = self.advanced;
-                ui.add_enabled_ui(ready, |ui| {
+                // Not while a connection is being made: the settings go out
+                // as one document, which would be refused then.
+                let settled =
+                    crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+                ui.add_enabled_ui(ready && settled, |ui| {
                     if advanced || file_backend {
                         self.output_backend_row(ui, file_backend);
                     }
                     if file_backend {
                         self.file_rows(ui, &audio);
                     } else {
+                        // The choice of a named pipe is of the file rows.
+                        self.audio_pipe_wanted = false;
                         self.device_row(ui, &audio, &devices, ready);
                     }
                     if advanced {
@@ -126,7 +132,7 @@ impl StudioSpike {
         );
         if chosen != current {
             // Deliberately outside the batched config, like the web panel.
-            audio::control_audio_output_backend(&self.host, chosen);
+            self.commit_draft(|host| audio::control_audio_output_backend(host, chosen));
         }
     }
 
@@ -176,11 +182,16 @@ impl StudioSpike {
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut chosen, String::new(), default_label);
                             for device in devices {
-                                ui.selectable_value(
-                                    &mut chosen,
-                                    device.value.clone(),
-                                    &device.label,
-                                );
+                                // By its value: a press on one released on
+                                // the device that took its place is no
+                                // click.
+                                ui.push_id(&device.value, |ui| {
+                                    ui.selectable_value(
+                                        &mut chosen,
+                                        device.value.clone(),
+                                        &device.label,
+                                    );
+                                });
                             }
                         })
                 })
@@ -188,8 +199,10 @@ impl StudioSpike {
                 .on_hover_text(label_of(&current));
             },
         );
+        // The audio settings go out as one document, made of the values
+        // held: through the drafts' guard, like the fields.
         if chosen != current {
-            audio::set_output_device(&self.host, chosen);
+            self.commit_draft(|host| audio::set_output_device(host, chosen));
         }
     }
 
@@ -198,19 +211,38 @@ impl StudioSpike {
             .audio_output_file
             .clone()
             .unwrap_or_else(|| "-".into());
-        let mut named_pipe = file != "-";
+        // A renderer that has no file says so again at any moment (an echo
+        // of another setting): the choice made here is not closed by it
+        // while its path is being typed.
+        let reported = file != "-" && !file.is_empty();
+        if reported {
+            // The renderer has a file: its report is what the switch shows
+            // from here, also when the file goes away later.
+            self.audio_pipe_wanted = false;
+        }
+        let mut named_pipe = file != "-" || self.audio_pipe_wanted;
         if widgets::switch_row_help(
             ui,
             t("audio.namedPipe"),
             "help.audio.namedPipe",
             &mut named_pipe,
         ) {
+            // Through the drafts' guard: the path remembered was typed for
+            // the profile shown when the frame began, and the switch is
+            // about the file shown then.
             if named_pipe {
                 // Restore the path the switch remembered, if there is one.
-                audio::set_output_file(&self.host, self.audio_pipe_path.clone());
-            } else {
-                self.audio_pipe_path = file.clone();
-                audio::set_output_file(&self.host, "-".to_owned());
+                let path = self.audio_pipe_path.clone();
+                // With no path to restore, nothing is sent: the field is
+                // what was asked for, kept until a path is typed.
+                let typed_next = path.is_empty();
+                self.audio_pipe_wanted =
+                    self.commit_draft(|host| audio::set_output_file(host, path)) && typed_next;
+            } else if self.commit_draft(|host| audio::set_output_file(host, "-".to_owned())) {
+                self.audio_pipe_wanted = false;
+                if reported {
+                    self.audio_pipe_path = file.clone();
+                }
             }
         }
         if named_pipe {
@@ -226,10 +258,22 @@ impl StudioSpike {
                     )
                 });
             if let Some(path) = path {
-                if !path.is_empty() {
-                    self.audio_pipe_path = path.clone();
+                let (remembered, wanted) = pipe_after_commit(&path);
+                // A cleared field is no file: said to the renderer as the
+                // standard output, or its next report would bring the path
+                // back.
+                let sent = if remembered.is_empty() {
+                    "-".to_owned()
+                } else {
+                    path
+                };
+                if self.commit_draft(|host| audio::set_output_file(host, sent)) {
+                    // A path committed: from here the renderer's own
+                    // report says whether there is a file. An empty one
+                    // is sent nowhere, and the field stays.
+                    self.audio_pipe_wanted = wanted;
+                    self.audio_pipe_path = remembered;
                 }
-                audio::set_output_file(&self.host, path);
             }
         }
         let current = audio
@@ -261,7 +305,7 @@ impl StudioSpike {
             },
         );
         if chosen != current {
-            audio::control_audio_output_file_format(&self.host, chosen);
+            self.commit_draft(|host| audio::control_audio_output_file_format(host, chosen));
         }
     }
 
@@ -304,6 +348,7 @@ impl StudioSpike {
     /// The rate the output is opened at; unset follows each stream.
     fn sample_rate_row(&mut self, ui: &mut Ui, current: u32) {
         let mut apply: Option<u32> = None;
+        let mut typed: Option<String> = None;
         widgets::label_row_help(ui, t("audio.sampleRate"), "help.audio.sampleRate", |ui| {
             // A preset picks a value *and* applies it, as the web's menu
             // does.
@@ -320,29 +365,24 @@ impl StudioSpike {
                         }
                     }
                 });
-            // Not overwritten while it is being typed in: the field holds
-            // what the user is writing, not what the renderer last said.
-            if self.sample_rate_edit.is_none() {
-                self.sample_rate_edit = Some(current.to_string());
-            }
-            let text = self.sample_rate_edit.get_or_insert_with(String::new);
-            let response = ui.add(
-                egui::TextEdit::singleline(text)
-                    .desired_width(90.0)
-                    .font(egui::FontId::proportional(theme::FONT_SIZE)),
+            // A draft like the other text fields (its text is of the
+            // session and profile it was typed under), that only Enter
+            // applies: left, it shows the renderer's answer again, so an
+            // abandoned edit does not linger as a claim. Enter on a rate
+            // nobody changed applies nothing.
+            typed = self.sample_rate_edit.show_enter_only(
+                ui,
+                "sample-rate-edit",
+                &current.to_string(),
+                90.0,
+                egui::FontId::proportional(theme::FONT_SIZE),
             );
-            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                apply = Some(text.trim().parse::<u32>().unwrap_or(0));
-            }
-            if !response.has_focus() && apply.is_none() {
-                // Back to the renderer's answer as soon as the field is
-                // left, so an abandoned edit does not linger as a claim.
-                *text = current.to_string();
-            }
         });
         if let Some(rate) = apply {
-            self.sample_rate_edit = Some(rate.to_string());
-            audio::set_sample_rate(&self.host, rate);
+            self.commit_draft(|host| audio::set_sample_rate(host, rate));
+        } else if let Some(typed) = typed {
+            let rate = typed.trim().parse::<u32>().unwrap_or(0);
+            self.commit_draft(|host| audio::set_sample_rate(host, rate));
         }
     }
 }
@@ -402,4 +442,33 @@ fn summary(
         summary.push_str(&format!(" • Error: {error}"));
     }
     summary
+}
+
+/// What a path committed in the named pipe's field leaves for the switch:
+/// the path it restores when turned on again, and whether the field stays
+/// asked for with no file reported. Only a pipe's path is remembered: an
+/// empty field forgets the one before it, and `-` is the standard output,
+/// which the switch must not send again as a pipe.
+fn pipe_after_commit(path: &str) -> (String, bool) {
+    match path.trim() {
+        "" => (String::new(), true),
+        "-" => (String::new(), false),
+        _ => (path.to_owned(), false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pipe_after_commit;
+
+    /// The switch restores a pipe's path only: clearing the field forgets
+    /// the path committed before, and the standard output is not one.
+    #[test]
+    fn only_a_pipe_path_is_remembered_for_the_switch() {
+        assert_eq!(pipe_after_commit("/new-fifo"), ("/new-fifo".into(), false));
+        assert_eq!(pipe_after_commit(""), (String::new(), true));
+        assert_eq!(pipe_after_commit("  "), (String::new(), true));
+        assert_eq!(pipe_after_commit("-"), (String::new(), false));
+        assert_eq!(pipe_after_commit(" - "), (String::new(), false));
+    }
 }

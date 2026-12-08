@@ -64,6 +64,8 @@ pub fn resume_watchdog(state: &SharedState) {
 /// are sent to the old renderer even when the next action reconnects elsewhere.
 fn finish_session_operations(state: &SharedState) {
     crate::host::services::speaker_test::stop(state);
+    super::gain::end_object_test(state);
+    super::sofa::abandon_upload(state);
 }
 
 /// Reserve an intent before scheduling DNS, so a delayed startup request
@@ -379,5 +381,180 @@ mod reconnect_tests {
             ));
             assert!(state.read().speaker_test.running.is_none());
         }
+    }
+    /// An object test playing is ended on the renderer it plays on before
+    /// another one is connected to (also the same address again), with
+    /// what it was last told and `off`; the view is told, and nothing is
+    /// sent for a test that is not playing.
+    #[test]
+    fn reconnect_ends_the_object_test_on_the_renderer_it_plays_on() {
+        use crate::host::commands::gain::{control_object_test, object_test_ended};
+        for destination in ["127.0.0.1", "127.0.0.2"] {
+            let mut state = crate::host::commands::tests::state();
+            let (tx, rx) = std::sync::mpsc::channel();
+            state.osc_tx = tx;
+            *state.stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
+            control_object_test(
+                &state,
+                0,
+                true,
+                0.5,
+                0.25,
+                -0.5,
+                0.1,
+                0.0,
+                "solo".into(),
+                "pink".into(),
+            );
+            state.inner.lock().unwrap().object_test_marker.playing = true;
+            let on: Vec<_> = rx.try_iter().collect();
+            let crate::osc::Control::Send { args: told, .. } = &on[0] else {
+                panic!("the test is started");
+            };
+            connect_to(&state, destination, 9000).unwrap();
+            let commands: Vec<_> = rx.try_iter().collect();
+            let crate::osc::Control::Send { address, args } = &commands[0] else {
+                panic!("the test is ended first");
+            };
+            assert_eq!(address, crate::osc_contract::CONTROL_OBJECT_TEST);
+            assert_eq!(args[0], rosc::OscType::Int(0));
+            assert_eq!(args[1..], told[1..]);
+            assert!(matches!(
+                &commands[1],
+                crate::osc::Control::Reconnect { .. }
+            ));
+            assert_eq!(commands.len(), 2);
+            assert_eq!(object_test_ended(&state), 1);
+            assert!(!state.read().object_test_marker.playing);
+            // The reconnection not applied yet, then applied: a view that
+            // still showed it playing (a frame drawn before it saw the end)
+            // does not start it again, on either renderer.
+            let again = |seen| {
+                control_object_test(
+                    &state,
+                    seen,
+                    true,
+                    0.5,
+                    0.25,
+                    -0.5,
+                    0.1,
+                    0.0,
+                    "solo".into(),
+                    "pink".into(),
+                )
+            };
+            assert!(!again(0));
+            assert!(!again(1), "a connection is being made");
+            state.inner.lock().unwrap().queued_connection_request = None;
+            assert!(!again(0));
+            assert_eq!(rx.try_iter().count(), 0);
+            assert!(again(1));
+            assert_eq!(rx.try_iter().count(), 1);
+            // A connection only attempted (a name being resolved, which
+            // then fails): the test playing is still moved, on the
+            // renderer connected to, and is still there to stop.
+            let request = begin_connection(&state);
+            assert!(again(1));
+            assert_eq!(rx.try_iter().count(), 1);
+            assert!(connect_resolved(&state, "nowhere.example", 9000, request, |_| None).is_err());
+            assert_eq!(rx.try_iter().count(), 0);
+            assert_eq!(object_test_ended(&state), 1);
+            assert!(state.read().object_test_on.is_some());
+            // One attempted and then made ends it with what it was last
+            // told, moved meanwhile or not.
+            let request = begin_connection(&state);
+            assert!(again(1));
+            rx.try_iter().for_each(drop);
+            connect_requested(&state, destination, 9000, request).unwrap();
+            let commands: Vec<_> = rx.try_iter().collect();
+            assert!(matches!(
+                &commands[..],
+                [
+                    crate::osc::Control::Send { args, .. },
+                    crate::osc::Control::Reconnect { .. }
+                ] if args[0] == rosc::OscType::Int(0)
+            ));
+            assert_eq!(object_test_ended(&state), 2);
+            state.inner.lock().unwrap().queued_connection_request = None;
+            assert!(again(2));
+            rx.try_iter().for_each(drop);
+            // Ended whatever the view shows (it is going away).
+            crate::host::commands::gain::end_object_test(&state);
+            assert_eq!(rx.try_iter().count(), 1);
+            assert_eq!(object_test_ended(&state), 3);
+            // Not playing any more: the next connection ends nothing.
+            connect_to(&state, destination, 9000).unwrap();
+            let commands: Vec<_> = rx.try_iter().collect();
+            assert_eq!(commands.len(), 1);
+            assert_eq!(object_test_ended(&state), 3);
+        }
+    }
+
+    /// A muted object test plays nothing, so nothing is sent for it, but
+    /// its transport is told it ended all the same.
+    #[test]
+    fn reconnect_ends_a_muted_object_test_for_the_view_only() {
+        use crate::host::commands::gain::{control_object_test, object_test_ended};
+        let mut state = crate::host::commands::tests::state();
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.osc_tx = tx;
+        control_object_test(
+            &state,
+            0,
+            true,
+            0.0,
+            0.0,
+            0.0,
+            0.1,
+            0.0,
+            "solo".into(),
+            "pink".into(),
+        );
+        control_object_test(
+            &state,
+            0,
+            false,
+            0.0,
+            0.0,
+            0.0,
+            0.1,
+            0.0,
+            "solo".into(),
+            "pink".into(),
+        );
+        state.inner.lock().unwrap().object_test_marker.playing = true;
+        rx.try_iter().for_each(drop);
+        connect_to(&state, "127.0.0.2", 9000).unwrap();
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert_eq!(commands.len(), 1);
+        assert!(matches!(
+            &commands[0],
+            crate::osc::Control::Reconnect { .. }
+        ));
+        assert_eq!(object_test_ended(&state), 1);
+    }
+
+    /// An HRTF upload begun is given up on the renderer it was begun on
+    /// before another one is connected to.
+    #[test]
+    fn reconnect_gives_up_an_upload_begun_on_the_renderer_left() {
+        let mut state = crate::host::commands::tests::state();
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.osc_tx = tx;
+        state.inner.lock().unwrap().hrtf_upload = Some(3);
+        connect_to(&state, "127.0.0.1", 9000).unwrap();
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(matches!(
+            &commands[0],
+            crate::osc::Control::Send { address, args }
+                if address == crate::osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END
+                    && args == &[rosc::OscType::Int(-1)]
+        ));
+        assert!(matches!(
+            &commands[1],
+            crate::osc::Control::Reconnect { .. }
+        ));
+        assert_eq!(commands.len(), 2);
+        assert!(state.read().hrtf_upload.is_none());
     }
 }

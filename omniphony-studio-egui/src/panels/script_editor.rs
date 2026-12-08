@@ -39,6 +39,57 @@ pub struct ScriptEditor {
     saved_text: String,
     saved_name: String,
     confirm: Option<Action>,
+    /// The renderer session and profile the document was opened from: the
+    /// only ones it is read from again or saved to. The same backend, key
+    /// and file name can exist on another renderer, or mean another file
+    /// under another profile.
+    owner: Option<crate::host::commands::layout_io::DraftContext>,
+}
+
+/// The file-name field of the editor as egui knows it. Its identity is the
+/// document's: the selection, and above all the undo history, of the name
+/// of one document never reach the field of the next (an Undo there
+/// brought back the other document's name, and Save wrote under it). Kept
+/// by the application, since the editor goes when it is closed and the
+/// state of its last field is still to be removed then.
+#[derive(Default)]
+pub struct ScriptNameField {
+    generation: u64,
+    shown: Option<egui::Id>,
+    /// The buffer's own field, which is the document's as much as its
+    /// name's: an Undo there brought the other document's text back.
+    body: Option<egui::Id>,
+    retired: Vec<egui::Id>,
+}
+
+impl ScriptNameField {
+    /// Another document is in the editor, or none.
+    pub(crate) fn replace(&mut self) {
+        self.retired.extend(self.shown.take());
+        self.retired.extend(self.body.take());
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// The identity of the buffer's field for the document shown.
+    fn show_body(&mut self, ui: &egui::Ui) -> egui::Id {
+        let id = ui.make_persistent_id(("script-file-body", self.generation));
+        self.body = Some(id);
+        id
+    }
+
+    /// The identity of the field for the document shown, recorded as shown.
+    fn show(&mut self, ui: &egui::Ui) -> egui::Id {
+        let id = ui.make_persistent_id(("script-file-name", self.generation));
+        self.shown = Some(id);
+        id
+    }
+
+    /// Remove from egui the state of the fields no longer shown.
+    pub(crate) fn forget_retired(&mut self, ctx: &egui::Context) {
+        for id in self.retired.drain(..) {
+            ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -74,7 +125,8 @@ impl ScriptEditor {
         self.status = Some((t("backend.file.editor.waitCancelled").to_owned(), false));
     }
 
-    fn accept_content(&mut self, file: crate::osc::dispatch::BackendFile) {
+    /// Returns whether another document replaced the one in the editor.
+    fn accept_content(&mut self, file: crate::osc::dispatch::BackendFile) -> bool {
         match self.pending.take() {
             Some(Pending::Load { text }) if text == self.text => {
                 self.text = file.content;
@@ -82,6 +134,7 @@ impl ScriptEditor {
                 self.saved_text.clone_from(&self.text);
                 self.saved_name.clone_from(&self.name);
                 self.status = Some((t("backend.file.editor.loaded").to_owned(), false));
+                return true;
             }
             Some(Pending::Load { .. }) => {
                 self.status = Some((t("backend.file.editor.editedDuringLoad").to_owned(), true));
@@ -95,6 +148,7 @@ impl ScriptEditor {
             }
             None => {}
         }
+        false
     }
 }
 
@@ -325,9 +379,19 @@ impl StudioSpike {
             key: key.to_owned(),
             language,
             extensions,
+            // The row the editor was opened from was drawn under the
+            // frame's session and profile: the document is theirs, not
+            // those of a profile announced since the frame began.
+            owner: self.draft_scope.context().cloned(),
             ..Default::default()
         });
-        crate::host::commands::render::backend_file_list(&self.host, backend.to_owned());
+        self.script_name_field.replace();
+        // The list and the document are asked of the row's owner together,
+        // or neither: an editor opened while the connection changes says
+        // so and shows nothing.
+        self.commit_draft(|host| {
+            crate::host::commands::render::backend_file_list(host, backend.to_owned())
+        });
         self.request_backend_file(None);
     }
 
@@ -337,16 +401,31 @@ impl StudioSpike {
         let Some(editor) = &mut self.script_editor else {
             return;
         };
-        editor.status = Some((t("backend.file.editor.loading").to_owned(), false));
-        editor.pending = Some(Pending::Load {
-            text: editor.text.clone(),
-        });
+        let Some(owner) = editor.owner.clone() else {
+            return;
+        };
         let (backend, key) = (editor.backend.clone(), editor.key.clone());
-        crate::host::commands::render::backend_file_get(&self.host, backend, key, name);
+        // Read from the renderer and profile the document is of, or not at
+        // all: the buffer and its name stay as they are.
+        let asked = self.commit_for_profile(&owner, |host| {
+            crate::host::commands::render::backend_file_get(host, backend, key, name)
+        });
+        let Some(editor) = &mut self.script_editor else {
+            return;
+        };
+        if asked {
+            editor.status = Some((t("backend.file.editor.loading").to_owned(), false));
+            editor.pending = Some(Pending::Load {
+                text: editor.text.clone(),
+            });
+        } else {
+            editor.status = Some((t("backend.file.editor.connectionChanged").to_owned(), true));
+        }
     }
 
     pub(crate) fn script_editor_modal(&mut self, ctx: &egui::Context) {
         self.poll_backend_file();
+        self.script_name_field.forget_retired(ctx);
         if self.script_editor.is_none() {
             return;
         }
@@ -379,6 +458,7 @@ impl StudioSpike {
         };
         let (backend, key) = (editor.backend.clone(), editor.key.clone());
         let renderer_is_local = crate::host::commands::app::renderer_is_local(&self.host);
+        let can_browse = self.picker_opens(editor.owner.as_ref(), false);
         let files: Vec<String> = {
             let live = self.host.read();
             live.backend_files
@@ -442,7 +522,12 @@ impl StudioSpike {
                     .width(140.0)
                     .show_ui(ui, |ui| {
                         for name in &files {
-                            if ui.selectable_label(false, name).clicked() {
+                            // By its name: a press on one released on the
+                            // file that took its place is no click.
+                            let clicked = ui
+                                .push_id(name, |ui| ui.selectable_label(false, name).clicked())
+                                .inner;
+                            if clicked {
                                 open = Some(name.clone());
                             }
                         }
@@ -450,12 +535,18 @@ impl StudioSpike {
                 let Some(editor) = &mut self.script_editor else {
                     return;
                 };
+                let name_field = self.script_name_field.show(ui);
                 ui.add(
                     egui::TextEdit::singleline(&mut editor.name)
+                        .id(name_field)
                         .desired_width(160.0)
                         .hint_text(t("backend.file.editor.filenamePlaceholder")),
                 );
-                if renderer_is_local && ui.button(t("backend.file.browse")).clicked() {
+                if renderer_is_local
+                    && ui
+                        .add_enabled(can_browse, egui::Button::new(t("backend.file.browse")))
+                        .clicked()
+                {
                     action = Some(Action::Browse);
                 }
                 if ui.button(t("backend.file.editor.new")).clicked() {
@@ -490,9 +581,11 @@ impl StudioSpike {
                 .max_height(body_height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    let body = self.script_name_field.show_body(ui);
                     ui.add_sized(
                         [ui.available_width(), body_height],
                         egui::TextEdit::multiline(&mut editor.text)
+                            .id(body)
                             .code_editor()
                             .desired_width(f32::INFINITY)
                             .layouter(&mut layouter),
@@ -550,6 +643,9 @@ impl StudioSpike {
         {
             editor.navigation = std::sync::Arc::new(());
         }
+        // The field and the buffer are replaced where the document is: an
+        // action refused, or a reload that brings nothing, leaves the user
+        // their cursor and their undo history.
         match action {
             Action::Picked {
                 path,
@@ -564,16 +660,20 @@ impl StudioSpike {
                     return;
                 }
                 let host = self.host.clone();
-                if session
-                    .with_local_target(&host, || {
-                        if let Some(editor) = &mut self.script_editor {
-                            editor.navigation = std::sync::Arc::new(());
-                            editor.name = path.clone();
-                        }
-                        self.request_backend_file(Some(path));
-                    })
-                    .is_none()
-                {
+                // The token only says the choice is still for this local
+                // renderer. The read is asked once it is released: the
+                // document's owner takes the same locks to check itself.
+                let chosen = session.with_local_target(&host, || ()).is_some();
+                if chosen {
+                    // The name, the buffer and their widgets change
+                    // together, when the file's content is accepted: a
+                    // read that fails leaves the document that was there,
+                    // under its own name.
+                    if let Some(editor) = &mut self.script_editor {
+                        editor.navigation = std::sync::Arc::new(());
+                    }
+                    self.request_backend_file(Some(path));
+                } else {
                     if let Some(editor) = &mut self.script_editor {
                         editor.status = Some((
                             "File choice discarded: renderer session or profile changed".into(),
@@ -585,29 +685,32 @@ impl StudioSpike {
             Action::Close | Action::Quit => {
                 crate::host::services::backend_files::cancel(&self.host);
                 self.script_editor = None;
+                self.script_name_field.replace();
                 if matches!(action, Action::Quit) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
+            // As for a picked file: nothing of the document changes until
+            // the content asked for is accepted.
             Action::Open(name) => {
-                if let Some(editor) = &mut self.script_editor {
-                    editor.name = name.clone();
-                }
                 self.request_backend_file(Some(name));
             }
             Action::Browse => {
-                if let Some(editor) = &self.script_editor {
+                if let Some(editor) = &self.script_editor
+                    && let Some(owner) = editor.owner.clone()
+                {
                     let purpose = crate::ui::file_dialogs::Purpose::Script {
                         navigation: editor.navigation.clone(),
                         backend: editor.backend.clone(),
                         key: editor.key.clone(),
                     };
                     let extensions = editor.extensions.clone();
-                    self.pick_files(ctx, purpose, &extensions);
+                    self.pick_files_for(ctx, purpose, &extensions, &owner);
                 }
             }
             Action::New => {
                 crate::host::services::backend_files::cancel(&self.host);
+                self.script_name_field.replace();
                 if let Some(editor) = &mut self.script_editor {
                     let ext = editor
                         .extensions
@@ -641,17 +744,34 @@ impl StudioSpike {
             editor.status = Some((t("backend.file.editor.nameRequired").to_owned(), true));
             return;
         }
-        editor.status = Some((t("backend.file.editor.saving").to_owned(), false));
-        editor.pending = Some(Pending::Save {
-            text: editor.text.clone(),
-            name: name.clone(),
-        });
+        let Some(owner) = editor.owner.clone() else {
+            return;
+        };
         let (backend, key, content) = (
             editor.backend.clone(),
             editor.key.clone(),
             editor.text.clone(),
         );
-        crate::host::commands::render::backend_file_put(&self.host, backend, key, name, content);
+        // Saved to the renderer and profile the document was opened from,
+        // or not at all: another one would have its own file of that name
+        // overwritten and selected. The text stays in the editor, for the
+        // user to take elsewhere.
+        let put_name = name.clone();
+        let sent = self.commit_for_profile(&owner, |host| {
+            crate::host::commands::render::backend_file_put(host, backend, key, put_name, content)
+        });
+        let Some(editor) = &mut self.script_editor else {
+            return;
+        };
+        if sent {
+            editor.status = Some((t("backend.file.editor.saving").to_owned(), false));
+            editor.pending = Some(Pending::Save {
+                text: editor.text.clone(),
+                name,
+            });
+        } else {
+            editor.status = Some((t("backend.file.editor.connectionChanged").to_owned(), true));
+        }
     }
 
     /// Adopt a content message addressed to the open editor. Taking it rather
@@ -686,8 +806,9 @@ impl StudioSpike {
         if let Some(file) =
             crate::host::commands::app::take_backend_file(&self.host, &backend, &key)
             && let Some(editor) = &mut self.script_editor
+            && editor.accept_content(file)
         {
-            editor.accept_content(file);
+            self.script_name_field.replace();
         }
     }
 }
@@ -711,6 +832,58 @@ enum Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The name field of each document is a widget of its own: what egui
+    /// keeps for one (its undo history above all) is not there for the
+    /// next, and is removed once the field is no longer shown.
+    #[test]
+    fn the_name_field_of_another_document_starts_without_the_history_of_the_last() {
+        let ctx = egui::Context::default();
+        let mut field = ScriptNameField::default();
+        let mut name = String::from("A.lua");
+        let draw = |field: &mut ScriptNameField, name: &mut String, events| {
+            let mut shown = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    field.forget_retired(ui.ctx());
+                    let id = field.show(ui);
+                    let edit = ui.add(egui::TextEdit::singleline(name).id(id));
+                    edit.request_focus();
+                    let body = field.show_body(ui);
+                    assert_ne!(body, id);
+                    shown = Some(id);
+                },
+            );
+            output.textures_delta.clear();
+            shown.unwrap()
+        };
+        let of_a = draw(&mut field, &mut name, vec![]);
+        draw(&mut field, &mut name, vec![egui::Event::Text("x".into())]);
+        assert_eq!(name, "A.luax");
+        assert!(egui::TextEdit::load_state(&ctx, of_a).is_some());
+        // Another document, twenty times over.
+        let mut seen = vec![of_a];
+        for _ in 0..20 {
+            field.replace();
+            name = "B.lua".into();
+            let id = draw(&mut field, &mut name, vec![]);
+            assert!(!seen.contains(&id));
+            assert!(egui::TextEdit::load_state(&ctx, *seen.last().unwrap()).is_none());
+            seen.push(id);
+        }
+        // Closed: the last one goes too.
+        field.replace();
+        let mut output = ctx.run_ui(Default::default(), |ui| field.forget_retired(ui.ctx()));
+        output.textures_delta.clear();
+        for id in seen {
+            assert!(egui::TextEdit::load_state(&ctx, id).is_none(), "{id:?}");
+        }
+        assert!(field.retired.is_empty() && field.shown.is_none() && field.body.is_none());
+    }
 
     #[test]
     fn file_choice_identity_survives_typing_but_not_navigation_or_reopening() {

@@ -123,33 +123,36 @@ impl StudioSpike {
     /// one sent the defaults of the others. During a drag the echo is what
     /// was just sent, so nothing fights the slider.
     fn adopt_hrir_params(&mut self, doc: Option<&serde_json::Value>) {
-        let Some(params) = doc
+        // What is shown is what the renderer last reported for the session
+        // and profile shown, taken whole each time the report changes (to
+        // other values, to the other algorithm, to nothing) or its owner
+        // does: nothing chosen under another profile, sent or not, stays
+        // to be sent under this one.
+        let reported = doc
             .and_then(|d| d.get("hrirParams"))
-            .filter(|p| p.is_object())
-        else {
-            return;
-        };
-        if self.hrir_params_seen.as_ref() == Some(params) {
+            .filter(|p| p.is_object());
+        let same_owner = self
+            .hrir_params_owner
+            .as_ref()
+            .is_some_and(|owner| owner.is_current(&self.host));
+        if same_owner
+            && self
+                .hrir_params_seen
+                .as_ref()
+                .is_some_and(|seen| seen.as_ref() == reported)
+        {
             return;
         }
-        self.hrir_params_seen = Some(params.clone());
-        let pct = |key: &str| params.get(key).and_then(serde_json::Value::as_f64);
-        if let Some(preset) = params.get("preset").and_then(serde_json::Value::as_str) {
-            self.pinna_preset = preset.to_owned();
-            if let Some(v) = pct("dScalePct") {
-                self.pinna_d_scale = v as f32;
-            }
-            if let Some(v) = pct("depthPct") {
-                self.pinna_depth = v as f32;
-            }
-        } else {
-            if let Some(v) = pct("freqScalePct") {
-                self.prtf_freq_scale = v as f32;
-            }
-            if let Some(v) = pct("depthPct") {
-                self.prtf_depth = v as f32;
-            }
-        }
+        self.hrir_params_seen = Some(reported.cloned());
+        self.hrir_params_owner = Some(crate::host::commands::layout_io::DraftContext::of(
+            &self.host,
+        ));
+        let settings = crate::model::binaural::parametric_hrir(reported);
+        self.pinna_preset = settings.pinna_preset;
+        self.pinna_d_scale = settings.pinna_d_scale;
+        self.pinna_depth = settings.pinna_depth;
+        self.prtf_freq_scale = settings.prtf_freq_scale;
+        self.prtf_depth = settings.prtf_depth;
     }
 
     /// The Essentials view's HRTF group: the source, its file and what was
@@ -180,6 +183,9 @@ impl StudioSpike {
         let mut chosen = source.clone();
         let mut browse = false;
         let mut browse_brir = false;
+        // A room response is chosen as a path of this machine.
+        let local = crate::host::commands::app::renderer_is_local(&self.host);
+        let can_pick = self.frame_picker_opens(true);
         Group::new("HRTF")
             .help("help.binaural.hrtf")
             .actions(|ui| {
@@ -192,10 +198,15 @@ impl StudioSpike {
                 if source == "brir" {
                     // A room response is a local file of the renderer's:
                     // the native picker, not the HRTF database browser.
-                    browse_brir = ui
-                        .button(t("backend.file.browse"))
-                        .on_hover_text(t("binaural.brirBrowseTitle"))
-                        .clicked();
+                    let button = ui
+                        .add_enabled(can_pick, egui::Button::new(t("backend.file.browse")))
+                        .on_hover_text(t("binaural.brirBrowseTitle"));
+                    browse_brir = if local {
+                        button
+                    } else {
+                        button.on_disabled_hover_text(t("files.pickRemote"))
+                    }
+                    .clicked();
                 }
                 widgets::bounded_combo(ui, 160.0, |ui, w| {
                     egui::ComboBox::from_id_salt("hrir-source")
@@ -562,14 +573,16 @@ impl StudioSpike {
             },
         );
         if chosen != tracking {
-            cmd::control_brir_head_tracking(
-                &self.host,
-                match chosen {
-                    "on" => Some(true),
-                    "off" => Some(false),
-                    _ => None,
-                },
-            );
+            self.commit_draft(|host| {
+                cmd::control_brir_head_tracking(
+                    host,
+                    match chosen {
+                        "on" => Some(true),
+                        "off" => Some(false),
+                        _ => None,
+                    },
+                )
+            });
         }
         let mut max_length = number(doc, &["brir", "maxLengthS"], 2.0) as f32;
         if widgets::value_slider_help(
@@ -619,7 +632,12 @@ impl StudioSpike {
             ),
             other => other.to_owned(),
         };
-        cmd::control_hrir_source(&self.host, value);
+        if !self.commit_draft(|host| cmd::control_hrir_source(host, value)) {
+            // Refused: the parameters shown go back to the renderer's, also
+            // when it reports the very ones it reported before, so the
+            // choice that was not sent is not sent with the next edit.
+            self.hrir_params_seen = None;
+        }
     }
 
     fn distance_block(&mut self, ui: &mut Ui, doc: Option<&serde_json::Value>, path: BinauralPath) {
@@ -903,18 +921,25 @@ impl StudioSpike {
             t("binaural.oscAddressLabel"),
             "help.binaural.oscAddress",
             |ui| {
-                self.head_address_edit.show(
-                    ui,
-                    "tracking-address",
-                    &address,
-                    "/android/rotationvector",
-                    170.0,
-                    true,
-                )
+                // Typed where it can be committed: not while a connection
+                // is being made.
+                let settled =
+                    crate::host::commands::layout_io::DraftContext::fields_settled(&self.host);
+                ui.add_enabled_ui(settled, |ui| {
+                    self.head_address_edit.show(
+                        ui,
+                        "tracking-address",
+                        &address,
+                        "/android/rotationvector",
+                        170.0,
+                        true,
+                    )
+                })
+                .inner
             },
         );
         if let Some(address) = edited {
-            cmd::control_head_tracking_address(&self.host, address);
+            self.commit_draft(|host| cmd::control_head_tracking_address(host, address));
         }
 
         let format = text(doc, &["tracking", "format"]).unwrap_or_else(|| "auto".to_owned());
@@ -942,7 +967,7 @@ impl StudioSpike {
             },
         );
         if chosen != format {
-            cmd::control_head_tracking_format(&self.host, chosen.clone());
+            self.commit_draft(|host| cmd::control_head_tracking_format(host, chosen.clone()));
         }
 
         let mut smoothing = number(doc, &["tracking", "smoothing"], 0.2) as f32;
