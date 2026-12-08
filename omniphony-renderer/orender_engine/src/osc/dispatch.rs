@@ -193,9 +193,12 @@ fn hrtf_upload_begin(d: &mut Dispatch) -> ControlOutcome {
             log::info!("hrtf upload started: {name} ({total} bytes) from {}", d.src);
             ControlOutcome::Handled
         }
-        Begin::BadName { .. } => {
-            ControlOutcome::invalid(format!("not a .sofa file name: {name:?}"))
-        }
+        // A fixed reason: the name is the sender's, of any length, and a
+        // reply that carried it could outgrow what the transport takes.
+        Begin::BadName { .. } => ControlOutcome::invalid(format!(
+            "not a .sofa file name of at most {} bytes",
+            hrtf_upload::MAX_NAME_BYTES
+        )),
         Begin::BadSize { .. } => ControlOutcome::invalid(format!(
             "not a file size from 1 to {} bytes: {total}",
             hrtf_upload::MAX_BYTES
@@ -232,6 +235,9 @@ fn hrtf_upload_chunk(d: &mut Dispatch) -> ControlOutcome {
 
 fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
     // A negative count gives the transfer up: nothing received matches it.
+    // Three outcomes: the owner's upload is dropped (handled); nothing is in
+    // progress, so nothing is done (handled); another sender's upload is in
+    // progress, and it is not this one's to give up (not allowed).
     let chunks = match d.msg.args.first() {
         Some(OscType::Int(chunks)) => u32::try_from(*chunks).ok(),
         _ => return ControlOutcome::invalid("expected a chunk count"),
@@ -308,33 +314,21 @@ fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
 /// (a second engine on this machine) never mix their bytes: the file is one
 /// upload's, whole. The name is taken by a rename, so what was there is
 /// replaced, not rewritten (a link is not written through).
+///
+/// A rename asks nothing of the file it replaces, only of the directory, so
+/// what rewriting a file in place would have respected is asked here: a file
+/// already there that the engine may not write is not replaced, and the one
+/// that takes its place has its access permissions, from before the first
+/// byte is written to it — less those of its owner or its group when the new
+/// file's is not the same (a file made by another user, or for another
+/// group: the same bits would then open it to other people).
 fn write_hrtf_file(dir: &Path, name: &str, segments: &[Vec<u8>]) -> std::io::Result<PathBuf> {
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
 
     std::fs::create_dir_all(dir)?;
     let path = dir.join(name);
-    // A file of this call's own: never one that is already there (what a
-    // killed engine of the same process id left, another engine's in
-    // progress), so the next free name is taken instead. Short, whatever the
-    // upload's name, and not a `.sofa`: never listed, never loaded.
-    let (partial, mut file) = loop {
-        let partial = dir.join(format!(
-            ".upload-{}-{}.part",
-            std::process::id(),
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&partial)
-        {
-            Ok(file) => break (partial, file),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    };
+    let replaced = replaceable(&path)?;
+    let (partial, mut file) = create_partial(dir, replaced.as_ref())?;
     let written = (|| {
         for segment in segments {
             file.write_all(segment)?;
@@ -347,6 +341,96 @@ fn write_hrtf_file(dir: &Path, name: &str, segments: &[Vec<u8>]) -> std::io::Res
         return Err(e);
     }
     Ok(path)
+}
+
+/// The regular file at `path`, which an upload is about to replace; `None`
+/// when nothing is there, or something that is not a regular file (a link, a
+/// directory: the rename then decides). An error when the file is there and
+/// the engine may not write it — asked by opening it for writing, which
+/// changes nothing of it.
+fn replaceable(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    let existing = match std::fs::symlink_metadata(path) {
+        Ok(existing) if existing.is_file() => existing,
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    std::fs::OpenOptions::new().write(true).open(path)?;
+    Ok(Some(existing))
+}
+
+/// The access bits of the file that replaces one of mode `replaced`: the
+/// same, except that bits granted to an owner or a group that are not the
+/// new file's are not handed to the new file's. Its owner can always read
+/// and write it.
+#[cfg(unix)]
+fn access_kept(replaced: u32, same_owner: bool, same_group: bool) -> u32 {
+    // The access bits only: not what makes a file run as its owner.
+    let mut access = replaced & 0o777;
+    if !same_owner {
+        access = (access & 0o077) | 0o600;
+    }
+    if !same_group {
+        access &= !0o070;
+    }
+    access
+}
+
+/// A file of this call's own in `dir`, for an upload to be written to before
+/// it takes its name: never one that is already there (what a killed engine
+/// of the same process id left, another engine's in progress), so the next
+/// free name is taken instead. Short, whatever the upload's name, and not a
+/// `.sofa`: never listed, never loaded.
+///
+/// With `replaced`, the file it will replace, it is created readable by its
+/// owner alone and given that file's access permissions ([`access_kept`])
+/// before anything is written to it: at no time is it open to anyone the
+/// replaced file is closed to.
+fn create_partial(
+    dir: &Path,
+    replaced: Option<&std::fs::Metadata>,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+    let (partial, file) = loop {
+        let partial = dir.join(format!(
+            ".upload-{}-{}.part",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if replaced.is_some() {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
+        match options.open(&partial) {
+            Ok(file) => break (partial, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
+    #[cfg(unix)]
+    if let Some(replaced) = replaced {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let given = file.metadata().and_then(|mine| {
+            let access = access_kept(
+                replaced.mode(),
+                mine.uid() == replaced.uid(),
+                mine.gid() == replaced.gid(),
+            );
+            file.set_permissions(std::fs::Permissions::from_mode(access))
+        });
+        if let Err(e) = given {
+            drop(file);
+            let _ = std::fs::remove_file(&partial);
+            return Err(e);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = replaced;
+    Ok((partial, file))
 }
 
 /// The listener waited `wait` for a packet, which it has not dispatched yet:
@@ -1408,6 +1492,82 @@ mod hrtf_upload_tests {
             std::fs::read(hrtf.join("set.sofa").join("kept")).unwrap(),
             b"kept"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Replacing a file keeps its access permissions — the rename would
+    /// otherwise install whatever a new file gets — and the file written
+    /// meanwhile has them before it holds a byte.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_access_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let dir = scratch_dir("permissions");
+        let hrtf = dir.join("hrtf");
+        std::fs::create_dir_all(&hrtf).unwrap();
+        let path = hrtf.join("set.sofa");
+        for private in [0o600, 0o640, 0o666, 0o200] {
+            std::fs::write(&path, b"before").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(private)).unwrap();
+
+            let replaced = replaceable(&path).unwrap();
+            assert_eq!(
+                replaced.as_ref().map(|file| file.permissions().mode()),
+                Some(0o100000 | private)
+            );
+            let (partial, file) = create_partial(&hrtf, replaced.as_ref()).unwrap();
+            assert_eq!(mode(&partial), private, "before anything is written");
+            assert_eq!(file.metadata().unwrap().len(), 0);
+            drop(file);
+            std::fs::remove_file(partial).unwrap();
+
+            write_hrtf_file(&hrtf, "set.sofa", &[b"after".to_vec()]).unwrap();
+            assert_eq!(mode(&path), private, "{private:o}");
+            // Not readable at 0o200: restore before reading it back.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"after");
+            assert_eq!(names_in(&hrtf), ["set.sofa"]);
+        }
+        // A file of another owner or group does not pass that one's rights
+        // on to the new file's owner or group; nor any special bit.
+        assert_eq!(access_kept(0o4640, true, true), 0o640);
+        assert_eq!(access_kept(0o660, true, false), 0o600);
+        assert_eq!(access_kept(0o464, false, true), 0o664);
+        assert_eq!(access_kept(0o777, false, false), 0o607);
+        // Nothing to replace: a new file is created as any file is.
+        std::fs::remove_file(&path).unwrap();
+        assert!(replaceable(&path).unwrap().is_none());
+        write_hrtf_file(&hrtf, "set.sofa", &[b"new".to_vec()]).unwrap();
+        let (probe, _) = create_partial(&hrtf, None).unwrap();
+        assert_eq!(mode(&path), mode(&probe));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file the engine may not write is not replaced through the rename,
+    /// which would only ask for the directory: it is refused, and stays as
+    /// it was, bytes and permissions.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_the_engine_may_not_write_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("read-only");
+        let hrtf = dir.join("hrtf");
+        std::fs::create_dir_all(&hrtf).unwrap();
+        let path = hrtf.join("set.sofa");
+        std::fs::write(&path, b"before").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Whoever may write anything (root) is not refused: nothing to test.
+        if std::fs::OpenOptions::new().write(true).open(&path).is_err() {
+            let refused = write_hrtf_file(&hrtf, "set.sofa", &[b"after".to_vec()]).unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(std::fs::read(&path).unwrap(), b"before");
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+                0o444
+            );
+            assert_eq!(names_in(&hrtf), ["set.sofa"], "no partial file");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

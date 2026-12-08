@@ -96,6 +96,9 @@ pub struct OscStats {
     /// not yet sent: the sender waits on it, so a file never sits whole in
     /// the control queue (see [`SendWindow`]).
     pub send_window: SendWindow,
+    /// What became of the messages of the upload in progress: whether they
+    /// all left on the link its `begin` left on (see [`UploadLink`]).
+    pub upload_link: UploadLink,
     /// The renderer's last goodbye, for the auto-start watchdog.
     pub goodbye: Goodbye,
 }
@@ -144,7 +147,7 @@ impl Goodbye {
 }
 
 /// Flow control between a large transfer and the listener: the sender
-/// reserves each chunk before queueing it ([`Control::SendCounted`]), and
+/// reserves each chunk before queueing it ([`Control::SendUpload`]), and
 /// the listener releases it once the chunk has left (or was dropped for want
 /// of a target). At most [`SEND_WINDOW_BYTES`] (or one chunk) are queued at a
 /// time, so a slow or stalled link slows the transfer instead of letting it
@@ -207,6 +210,139 @@ impl SendWindow {
     }
 }
 
+/// Whether an upload's messages all left on one link.
+///
+/// The renderer binds a chunked transfer to the sender of its `begin`: the
+/// source of its datagrams, or its stream connection. The listener changes
+/// link on its own (it moves to the stream when the renderer on this machine
+/// serves one, back to datagrams when the stream ends, to another renderer
+/// on a reconnect), and only the listener knows which link a message leaves
+/// on: the uploader queues its messages before they are sent. So the
+/// listener holds each transfer to the link its `begin` left on, drops what
+/// would leave on another instead of sending it (the renderer would refuse
+/// it), and says so here; the uploader then begins again, on the link there
+/// is now.
+#[derive(Default)]
+pub struct UploadLink {
+    state: Mutex<UploadLinkState>,
+    moved: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct UploadLinkState {
+    /// The transfer in progress: the last one begun.
+    transfer: u64,
+    /// Its messages the listener has dealt with, sent or not.
+    handled: u32,
+    /// One of them was not sent on the link of its `begin`.
+    lost: bool,
+    /// The link its `begin` left on is a stream (as of its first message).
+    stream: bool,
+    closed: bool,
+}
+
+/// What became of a transfer's messages ([`UploadLink::settled`]).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum UploadFate {
+    /// All of them left on one link.
+    Delivered,
+    /// The link changed, a message could not be sent, or there is no
+    /// renderer to send to: what the renderer holds of it, if anything, is
+    /// not the whole of it. Begin again.
+    LinkLost,
+    /// Another transfer was begun since: this one is over.
+    Superseded,
+    /// The listener did not get to all of them in the time given, or it is
+    /// gone.
+    Stalled,
+}
+
+impl UploadLink {
+    /// Begin a transfer: the number its messages carry.
+    pub fn begin(&self) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        state.transfer += 1;
+        state.handled = 0;
+        state.lost = false;
+        state.stream = false;
+        self.moved.notify_all();
+        state.transfer
+    }
+
+    /// Wait for the listener to have sent the `begin` of `transfer`, and say
+    /// whether it left on a stream: what sizes its chunks. Only the listener
+    /// knows, and only then. An `Err` is what became of the transfer
+    /// instead (never [`UploadFate::Delivered`]).
+    pub fn begun(&self, transfer: u64, patience: Duration) -> Result<bool, UploadFate> {
+        match self.settled(transfer, 1, patience) {
+            UploadFate::Delivered => Ok(self.state.lock().unwrap().stream),
+            fate => Err(fate),
+        }
+    }
+
+    /// Whether `transfer` is the one in progress: the listener sends
+    /// nothing of one that another has replaced.
+    fn is_current(&self, transfer: u64) -> bool {
+        self.state.lock().unwrap().transfer == transfer
+    }
+
+    /// Whether `transfer` may go on: false once one of its messages was
+    /// lost to a change of link, another transfer was begun, or the
+    /// listener is gone. Sending more of it would be for nothing.
+    pub fn steady(&self, transfer: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        state.transfer == transfer && !state.lost && !state.closed
+    }
+
+    /// Wait for the listener to have dealt with the `queued` messages of
+    /// `transfer`, and say what became of them. `patience` is how long it
+    /// may go without dealing with one more.
+    pub fn settled(&self, transfer: u64, queued: u32, patience: Duration) -> UploadFate {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.transfer != transfer {
+                return UploadFate::Superseded;
+            }
+            if state.lost {
+                return UploadFate::LinkLost;
+            }
+            if state.closed {
+                return UploadFate::Stalled;
+            }
+            if state.handled >= queued {
+                return UploadFate::Delivered;
+            }
+            let before = state.handled;
+            let (next, timeout) = self.moved.wait_timeout(state, patience).unwrap();
+            state = next;
+            if timeout.timed_out() && state.transfer == transfer && state.handled == before {
+                return UploadFate::Stalled;
+            }
+        }
+    }
+
+    /// The listener dealt with one message of `transfer`: `sent` on the
+    /// link of its `begin`, or not. `stream` is what the link was then.
+    pub(crate) fn handled(&self, transfer: u64, sent: bool, stream: bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.transfer != transfer {
+            return;
+        }
+        if state.handled == 0 {
+            state.stream = stream;
+        }
+        state.handled = state.handled.saturating_add(1);
+        state.lost |= !sent;
+        self.moved.notify_all();
+    }
+
+    /// The listener stops: nothing queued will be sent.
+    fn close(&self) {
+        self.state.lock().unwrap().closed = true;
+        self.moved.notify_all();
+    }
+}
+
 impl OscStats {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -223,6 +359,7 @@ impl OscStats {
             target: Mutex::new(None),
             stream_link: AtomicBool::new(false),
             send_window: SendWindow::default(),
+            upload_link: UploadLink::default(),
             goodbye: Goodbye::default(),
         })
     }
@@ -268,9 +405,16 @@ pub enum Control {
         address: String,
         args: Vec<OscType>,
     },
-    /// [`Control::Send`] for a chunk of a large transfer whose `bytes` were
-    /// reserved in [`OscStats::send_window`]: released once handled.
-    SendCounted {
+    /// [`Control::Send`] for one message of the chunked upload `transfer`
+    /// (numbered by [`UploadLink::begin`]). Its `begin` is its `first`
+    /// message and fixes the link of the transfer: a later one is sent only
+    /// if the link is still that one, and reported to
+    /// [`OscStats::upload_link`] either way. `bytes` were reserved in
+    /// [`OscStats::send_window`] (0 for a message that reserved none):
+    /// released once handled.
+    SendUpload {
+        transfer: u64,
+        first: bool,
         address: String,
         args: Vec<OscType>,
         bytes: usize,
@@ -402,6 +546,9 @@ fn listener_loop(
     let mut link = Link::Datagram;
     let mut backoff = Backoff::default();
     let mut next_tcp_probe = Instant::now() + TCP_PROBE_INTERVAL;
+    // The upload in progress and where its `begin` went: the transfer, the
+    // link (`Link::id`) and the renderer. See `UploadLink`.
+    let mut upload_on: Option<(u64, u64, SocketAddr)> = None;
 
     if let Some(addr) = register {
         register_with(&mut link, &backoff, &socket, addr, port, metering);
@@ -553,6 +700,8 @@ fn listener_loop(
         while let Ok(msg) = control.try_recv() {
             match msg {
                 Control::Reconnect { target, request } => {
+                    // An upload does not go on across a registration.
+                    upload_on = None;
                     register = Some(target);
                     *stats.target.lock().unwrap() = register;
                     stats.registered.store(false, Ordering::Relaxed);
@@ -589,15 +738,46 @@ fn listener_loop(
                         send_args(&mut link, &socket, addr, &address, args);
                     }
                 }
-                Control::SendCounted {
+                Control::SendUpload {
+                    transfer,
+                    first,
                     address,
                     args,
                     bytes,
                 } => {
-                    if let Some(addr) = register {
-                        send_args(&mut link, &socket, addr, &address, args);
-                    }
+                    let on_stream = link.is_stream();
+                    let mut refused_by_stream = false;
+                    let sent = match register {
+                        // Nothing of a transfer another one has replaced.
+                        Some(addr) if stats.upload_link.is_current(transfer) => {
+                            let here = (transfer, link.id(), addr);
+                            if first {
+                                upload_on = Some(here);
+                            }
+                            // Not on another link than its `begin`: the
+                            // renderer would take it for another sender's.
+                            let sent = upload_on == Some(here) && {
+                                let taken = send_args(&mut link, &socket, addr, &address, args);
+                                refused_by_stream = on_stream && !taken;
+                                taken
+                            };
+                            // A transfer with a message missing is over:
+                            // the rest of it is not sent either.
+                            if !sent {
+                                upload_on = None;
+                            }
+                            sent
+                        }
+                        _ => false,
+                    };
                     stats.send_window.release(bytes);
+                    stats.upload_link.handled(transfer, sent, on_stream);
+                    // A stream that refused a message is closed, and stays
+                    // the link until the next wait on it says so: go and
+                    // wait, so the transfer begun again does not go to it.
+                    if refused_by_stream {
+                        break;
+                    }
                 }
                 Control::SubscribeGainTable {
                     have_version,
@@ -632,6 +812,7 @@ fn listener_loop(
             stats.registered.store(false, Ordering::Relaxed);
             stats.stream_link.store(false, Ordering::Relaxed);
             stats.send_window.close();
+            stats.upload_link.close();
             link.close();
             return;
         }
@@ -952,18 +1133,31 @@ fn send_ints(link: &mut Link, socket: &UdpSocket, to: SocketAddr, addr: &str, va
     );
 }
 
-fn send_args(link: &mut Link, socket: &UdpSocket, to: SocketAddr, addr: &str, args: Vec<OscType>) {
+/// Send one message, and say whether the link took it (which, for a
+/// datagram, is not whether it arrived).
+fn send_args(
+    link: &mut Link,
+    socket: &UdpSocket,
+    to: SocketAddr,
+    addr: &str,
+    args: Vec<OscType>,
+) -> bool {
     let msg = OscPacket::Message(OscMessage {
         addr: addr.to_owned(),
         args,
     });
     match encoder::encode(&msg) {
-        Ok(bytes) => {
-            if let Err(e) = link.send(socket, to, &bytes) {
+        Ok(bytes) => match link.send(socket, to, &bytes) {
+            Ok(()) => true,
+            Err(e) => {
                 log::warn!("[osc] send {addr} to {to} failed: {e}");
+                false
             }
+        },
+        Err(e) => {
+            log::warn!("[osc] encode {addr} failed: {e:?}");
+            false
         }
-        Err(e) => log::warn!("[osc] encode {addr} failed: {e:?}"),
     }
 }
 

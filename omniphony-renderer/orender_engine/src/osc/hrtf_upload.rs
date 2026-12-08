@@ -232,13 +232,17 @@ pub(crate) struct Expired {
     pub(crate) why: Expiry,
 }
 
-/// The file name of an upload: the last path component, a `.sofa`.
+/// The longest file name an upload may have: what a file system takes.
+pub(crate) const MAX_NAME_BYTES: usize = 255;
+
+/// The file name of an upload: the last path component, a `.sofa` of at
+/// most [`MAX_NAME_BYTES`].
 fn file_name(name: &str) -> Option<String> {
     let base = std::path::Path::new(name)
         .file_name()?
         .to_string_lossy()
         .into_owned();
-    base.to_ascii_lowercase().ends_with(".sofa").then_some(base)
+    (base.len() <= MAX_NAME_BYTES && base.to_ascii_lowercase().ends_with(".sofa")).then_some(base)
 }
 
 impl<O: PartialEq> HrtfUpload<O> {
@@ -508,7 +512,14 @@ mod tests {
     #[test]
     fn a_begin_with_a_bad_name_or_size_opens_nothing() {
         let mut slot = HrtfUpload::default();
-        for name in ["", "a.txt", "..", "dir/"] {
+        let too_long = format!("{}.sofa", "n".repeat(MAX_NAME_BYTES - 4));
+        assert_eq!(
+            slot.begin(A, &too_long[1..], 8),
+            started(&too_long[1..], 8, None),
+            "the longest name"
+        );
+        slot = HrtfUpload::default();
+        for name in ["", "a.txt", "..", "dir/", too_long.as_str()] {
             assert_eq!(
                 slot.begin(A, name, 8),
                 Begin::BadName { dropped_own: false },
