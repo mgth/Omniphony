@@ -14,8 +14,9 @@ name: Retry unassigned macOS job
 #   superseded the run has no such annotation);
 # - nothing has superseded the run in CI's own concurrency group
 #   (`ci-CI-<github.ref>`): for a pull request, the run tested the pull
-#   request's current head (a pull request from a fork, which the run does
-#   not link, is left alone); for a push or a manual dispatch, no newer push
+#   request's current head and is its newest CI run (closing and reopening
+#   starts a newer run on the same head; a pull request from a fork, which
+#   the run does not link, is left alone); for a push or a manual dispatch, no newer push
 #   or dispatch run exists for the branch;
 # - the run has had fewer than MAX_ATTEMPTS attempts.
 # It never re-runs a job that ran and failed.
@@ -90,6 +91,14 @@ jobs:
               pr_head=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.head.sha')
               if [ "$pr_head" != "$HEAD_SHA" ]; then
                 echo "Pull request #$PR_NUMBER moved on to $pr_head: nothing to do."
+                exit 0
+              fi
+              # Closing and reopening starts a newer run on the same head.
+              newest=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
+                -f branch="$HEAD_BRANCH" -f event=pull_request -F per_page=50 \
+                --jq "[.workflow_runs[] | select(any(.pull_requests[]; .number == $PR_NUMBER))][0].id // empty")
+              if [ "$newest" != "$RUN_ID" ]; then
+                echo "Run $RUN_ID was superseded by run $newest for pull request #$PR_NUMBER: nothing to do."
                 exit 0
               fi
               ;;
