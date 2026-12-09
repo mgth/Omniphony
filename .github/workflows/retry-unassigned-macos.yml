@@ -88,7 +88,12 @@ jobs:
                 echo "Run $RUN_ID links no pull request (fork or closed): nothing to do."
                 exit 0
               fi
-              pr_head=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.head.sha')
+              pr=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '"\(.state) \(.head.sha)"')
+              read -r pr_state pr_head <<<"$pr"
+              if [ "$pr_state" != "open" ]; then
+                echo "Pull request #$PR_NUMBER is $pr_state: nothing to do."
+                exit 0
+              fi
               if [ "$pr_head" != "$HEAD_SHA" ]; then
                 echo "Pull request #$PR_NUMBER moved on to $pr_head: nothing to do."
                 exit 0
