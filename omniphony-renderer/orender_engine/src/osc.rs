@@ -1576,10 +1576,62 @@ mod test_support {
     /// registry and [`RESUME_TARGET`] slot.
     pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 
-    /// Grab a free UDP port by binding port 0, then release it.
+    /// The ports [`free_port`] and [`free_port_on_both`] have handed out in
+    /// this process. A port is released before its test binds it again, and
+    /// the system may give the same number to the next caller: two tests
+    /// running in parallel would then start on one port.
+    static HANDED_OUT: Mutex<std::collections::BTreeSet<u16>> =
+        Mutex::new(std::collections::BTreeSet::new());
+
+    /// `true` the first time `port` is asked for in this process.
+    fn first_handed_out(port: u16) -> bool {
+        HANDED_OUT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(port)
+    }
+
+    /// Grab a free UDP port by binding port 0, then release it. Never the
+    /// same port twice in one process.
     pub(super) fn free_port() -> u16 {
-        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
-        s.local_addr().unwrap().port()
+        // Kept bound until a new port comes, so the system gives another.
+        let mut already_handed_out = Vec::new();
+        loop {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = s.local_addr().unwrap().port();
+            if first_handed_out(port) {
+                return port;
+            }
+            already_handed_out.push(s);
+        }
+    }
+
+    /// A port that was free on both transports a moment ago, bound the way
+    /// the listener binds them, then released. Never the same port twice in
+    /// one process.
+    ///
+    /// The number comes from the stream side. Asked for a free datagram port,
+    /// the system can hand out, time after time, numbers that cannot be bound
+    /// for a stream: in use as a loopback connection's ephemeral end, or
+    /// inside a range Windows excludes for TCP alone. Where ephemeral ports
+    /// come in sequence, a run of candidates taken from the datagram side
+    /// can fall in such a stretch whole: on Windows CI eight in a row had no
+    /// stream side, in several tests of one run.
+    pub(super) fn free_port_on_both() -> u16 {
+        // Kept bound until a port passes, so the system gives another.
+        let mut refused = Vec::new();
+        loop {
+            let stream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = stream.local_addr().unwrap().port();
+            if UdpSocket::bind(("0.0.0.0", port)).is_ok() && first_handed_out(port) {
+                return port;
+            }
+            refused.push(stream);
+            assert!(
+                refused.len() < 256,
+                "no stream port whose datagram side is free"
+            );
+        }
     }
 
     pub(super) fn test_sender() -> OscSender {
@@ -1589,13 +1641,12 @@ mod test_support {
     /// A sender driving `control` whose listener is bound on both transports
     /// (datagram and stream), and its port.
     ///
-    /// [`free_port`] leaves the port unclaimed until the listener binds it,
-    /// and a test that does not hold [`SERIAL`] may be handed it meanwhile.
-    /// It is also only known free for UDP: the same number may be in use on
-    /// TCP (a loopback connection's ephemeral end, from any test), and then
-    /// `start_listener` runs on datagrams alone. Either way, take another port.
+    /// [`free_port_on_both`] leaves the port unclaimed until the listener
+    /// binds it, and a socket bound to port 0 elsewhere (any test's client)
+    /// may be given it meanwhile: the listener then misses a transport, and
+    /// the next candidate is tried.
     pub(super) fn listening_sender(control: &Arc<RendererControl>) -> (OscSender, u16) {
-        listening_sender_on(control, std::iter::repeat_with(free_port).take(8))
+        listening_sender_on(control, std::iter::repeat_with(free_port_on_both).take(32))
     }
 
     /// [`listening_sender`] over the given candidate ports, in order.

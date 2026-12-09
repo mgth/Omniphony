@@ -1787,6 +1787,15 @@ mod notify_tests {
 
     /// Every message the bystander receives until the socket goes quiet.
     fn received(socket: &UdpSocket) -> Vec<OscMessage> {
+        received_with(socket, None)
+    }
+
+    /// As [`received`], for an answer the listener thread produces when it
+    /// gets to it: with `awaited`, a quiet socket ends the wait only once a
+    /// message on that address has come (or after ten seconds, with what
+    /// came). A loaded machine can leave the socket quiet for longer than
+    /// the pause that ends [`received`] before the answer starts.
+    fn received_with(socket: &UdpSocket, awaited: Option<&str>) -> Vec<OscMessage> {
         fn flatten(packet: rosc::OscPacket, out: &mut Vec<OscMessage>) {
             match packet {
                 rosc::OscPacket::Message(msg) => out.push(msg),
@@ -1802,9 +1811,28 @@ mod notify_tests {
         socket
             .set_read_timeout(Some(Duration::from_millis(300)))
             .unwrap();
-        while let Ok(len) = socket.recv(&mut buf) {
-            let (_, packet) = rosc::decoder::decode_udp(&buf[..len]).expect("valid OSC");
-            flatten(packet, &mut out);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut pending = awaited;
+        loop {
+            match socket.recv(&mut buf) {
+                Ok(len) => {
+                    let (_, packet) = rosc::decoder::decode_udp(&buf[..len]).expect("valid OSC");
+                    flatten(packet, &mut out);
+                    // An awaited answer that never comes ends the wait even
+                    // on a socket that never goes quiet.
+                    if pending.is_some() && std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    if pending.is_some_and(|addr| out.iter().any(|m| m.addr == addr)) {
+                        pending = None;
+                    }
+                    if pending.is_none() || std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                }
+            }
         }
         out
     }
@@ -2423,7 +2451,9 @@ mod notify_tests {
             osc_contract::CONTROL_STATE_REFRESH,
             vec![OscType::Int(local_port)],
         );
-        let messages = received(&client);
+        // The listener answers when it gets to the request: wait for the
+        // snapshot's end, then for the socket to go quiet.
+        let messages = received_with(&client, Some(osc_contract::STATE_SNAPSHOT_COMPLETE));
         assert!(
             messages
                 .iter()

@@ -749,19 +749,32 @@ mod tests {
         assert!(!h.due(1), "0 ms was a real send");
     }
 
-    /// The OSC messages that reach `socket` within `wait`, bundles flattened,
-    /// in arrival order.
-    fn received(socket: &UdpSocket, wait: Duration) -> Vec<OscMessage> {
-        fn flatten(packet: OscPacket, out: &mut Vec<OscMessage>) {
-            match packet {
-                OscPacket::Message(m) => out.push(m),
-                OscPacket::Bundle(b) => b.content.into_iter().for_each(|p| flatten(p, out)),
-            }
+    /// How long a test waits for the telemetry thread before it gives up. The
+    /// thread ticks every [`TICK`], but on a loaded machine it can go without
+    /// running for far longer: a wait sized on the tick fails there with
+    /// nothing wrong (a 100 ms one did, on macOS CI).
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    /// The messages of one datagram, bundles flattened, added to `out`.
+    fn flatten(packet: OscPacket, out: &mut Vec<OscMessage>) {
+        match packet {
+            OscPacket::Message(m) => out.push(m),
+            OscPacket::Bundle(b) => b.content.into_iter().for_each(|p| flatten(p, out)),
         }
-        let deadline = Instant::now() + wait;
+    }
+
+    /// The OSC messages that reach `socket`, bundles flattened, in arrival
+    /// order, up to the datagram after which `done` holds for them all. They
+    /// are returned as they are after [`PATIENCE`], for the caller's
+    /// assertions to say what is missing.
+    fn received_until(socket: &UdpSocket, done: impl Fn(&[OscMessage]) -> bool) -> Vec<OscMessage> {
+        let deadline = Instant::now() + PATIENCE;
         let mut out = Vec::new();
         let mut buf = vec![0u8; 65_536];
-        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        while !done(&out) {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
             socket
                 .set_read_timeout(Some(left.max(Duration::from_millis(1))))
                 .unwrap();
@@ -770,6 +783,49 @@ mod tests {
                 flatten(packet, &mut out);
             }
         }
+        out
+    }
+
+    /// Everything the telemetry thread sends for what `sender` queued up to
+    /// this call, bundles flattened, in arrival order: all of it, and nothing
+    /// queued later.
+    ///
+    /// A timestamp no test sends is queued behind it as a marker, and the
+    /// socket is read up to that marker, which is left out. The thread sends
+    /// in arrival order, so no fixed wait has to be long enough for it. The
+    /// marker replaces a timestamp the test queued for the same window and
+    /// not yet sent: not for a test that looks for its own timestamps. And
+    /// queueing it queues again what a full ring held back, like any push:
+    /// not for a test of what goes out with no further push either.
+    fn flushed(sender: &mut super::super::OscSender, socket: &UdpSocket) -> Vec<OscMessage> {
+        static NEXT_MARKER: AtomicU64 = AtomicU64::new(1 << 62);
+        let marker = NEXT_MARKER.fetch_add(1, Ordering::Relaxed);
+        let deadline = Instant::now() + PATIENCE;
+        // A full ring refuses the marker, and counts it as dropped: wait
+        // for room for it behind what the ring held back.
+        loop {
+            let block = sender.telemetry.block;
+            if sender.telemetry.events.slots() > HELD
+                && sender.telemetry.push(Event::Timestamp {
+                    block,
+                    sample_pos: marker,
+                    seconds: 0.0,
+                })
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the telemetry queue stayed full");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let is_marker = |m: &OscMessage| {
+            m.addr == osc_contract::TIMESTAMP
+                && m.args.first() == Some(&OscType::Long(marker as i64))
+        };
+        let mut out = received_until(socket, |messages| messages.last().is_some_and(is_marker));
+        assert!(
+            out.pop().is_some_and(|m| is_marker(&m)),
+            "the telemetry thread did not get through its queue: {out:?}"
+        );
         out
     }
 
@@ -891,11 +947,7 @@ mod tests {
         let timed_out = holder.join().unwrap();
         assert!(!timed_out, "the render path waited for the client registry");
 
-        let addrs: Vec<String> = received(&socket, Duration::from_millis(500))
-            .into_iter()
-            .map(|m| m.addr)
-            .collect();
-        for addr in [
+        let expected = [
             osc_contract::PLAYOUT_HEARD,
             osc_contract::PLAYOUT_BLOCK,
             osc_contract::SPATIAL_FRAME,
@@ -904,7 +956,16 @@ mod tests {
             osc_contract::METER_MASTER,
             osc_contract::STATE_WRITE_TIME_MS,
             osc_contract::STATE_LOUDNESS,
-        ] {
+        ];
+        let addrs: Vec<String> = received_until(&socket, |messages| {
+            expected
+                .iter()
+                .all(|addr| messages.iter().any(|m| m.addr == *addr))
+        })
+        .into_iter()
+        .map(|m| m.addr)
+        .collect();
+        for addr in expected {
             assert!(addrs.iter().any(|a| a == addr), "{addr} not in {addrs:?}");
         }
     }
@@ -920,7 +981,7 @@ mod tests {
             let x = (i + 1) as f32 / BURST as f32;
             sender.send_object_frame(u64::from(i) * 40, 0, 0, &[object_at(x)]);
         }
-        let messages = received(&socket, Duration::from_millis(300));
+        let messages = flushed(&mut sender, &socket);
         let frames = messages
             .iter()
             .filter(|m| m.addr == osc_contract::SPATIAL_FRAME)
@@ -941,13 +1002,13 @@ mod tests {
     fn a_forced_resend_survives_coalescing() {
         let (mut sender, socket) = sender_to_test_socket();
         sender.send_object_frame(0, 0, 0, &[object_at(0.5)]);
-        let first = received(&socket, Duration::from_millis(100));
+        let first = flushed(&mut sender, &socket);
         assert!(first.iter().any(|m| m.addr == "/omniphony/object/0/xyz"));
 
         sender.request_full_object_resend();
         sender.send_object_frame(40, 0, 0, &[object_at(0.5)]);
         sender.send_object_frame(80, 0, 0, &[object_at(0.5)]);
-        let again = received(&socket, Duration::from_millis(100));
+        let again = flushed(&mut sender, &socket);
         assert!(
             again.iter().any(|m| m.addr == "/omniphony/object/0/xyz"),
             "{again:?}"
@@ -959,9 +1020,9 @@ mod tests {
     fn an_unchanged_object_is_not_resent() {
         let (mut sender, socket) = sender_to_test_socket();
         sender.send_object_frame(0, 0, 0, &[object_at(0.5)]);
-        let _ = received(&socket, Duration::from_millis(100));
+        let _ = flushed(&mut sender, &socket);
         sender.send_object_frame(40, 0, 0, &[object_at(0.5)]);
-        let again = received(&socket, Duration::from_millis(100));
+        let again = flushed(&mut sender, &socket);
         assert!(again.iter().any(|m| m.addr == osc_contract::SPATIAL_FRAME));
         assert!(!again.iter().any(|m| m.addr == "/omniphony/object/0/xyz"));
     }
@@ -1018,7 +1079,7 @@ mod tests {
             sender.render_at(pos);
             sender.send_object_frame(pos, 0, 0, &[object_at(i as f32 / FRAMES as f32)]);
         }
-        let messages = received(&socket, Duration::from_millis(300));
+        let messages = flushed(&mut sender, &socket);
         let frames = messages
             .iter()
             .filter(|m| m.addr == osc_contract::SPATIAL_FRAME)
@@ -1044,14 +1105,32 @@ mod tests {
         let all_held = sender.telemetry.held.iter().all(Option::is_some);
         drop(held);
         assert!(all_held, "the queue was full");
-        // The thread catches up on the stalled queue.
-        let _ = received(&socket, Duration::from_millis(200));
+        // The thread catches up on the stalled queue: it has taken the whole
+        // ring, so what was held back fits again.
+        let caught_up = Instant::now() + PATIENCE;
+        while sender.telemetry.events.slots() < EVENT_CAPACITY {
+            assert!(Instant::now() < caught_up, "the queue was never drained");
+            std::thread::sleep(Duration::from_millis(1));
+        }
 
         sender.render_at(40);
-        let addrs: Vec<(String, Option<f32>)> = received(&socket, Duration::from_millis(500))
+        // Read and nothing more: a marker queued behind them would be the
+        // later message that carries what was held back.
+        let object = ("/omniphony/object/0/xyz", Some(0.75));
+        let addrs: Vec<(String, Option<f32>)> = received_until(&socket, |messages| {
+            [
+                osc_contract::STATE_LOUDNESS,
+                osc_contract::STATE_SNAPSHOT_COMPLETE,
+            ]
             .iter()
-            .map(|m| (m.addr.clone(), first_float(m)))
-            .collect();
+            .all(|addr| messages.iter().any(|m| m.addr == *addr))
+                && messages
+                    .iter()
+                    .any(|m| (m.addr.as_str(), first_float(m)) == object)
+        })
+        .iter()
+        .map(|m| (m.addr.clone(), first_float(m)))
+        .collect();
         for addr in [
             osc_contract::STATE_LOUDNESS,
             osc_contract::STATE_SNAPSHOT_COMPLETE,
