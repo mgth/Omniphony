@@ -2192,7 +2192,8 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
         i18n_key: "binaural.brirHeadTracking",
         help_i18n_key: Some("help.binaural.brirHeadTracking"),
         legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_BRIR_HEAD_TRACKING),
-        // `auto` follows the head-tracking address; a bool (or on / off)
+        // `auto` follows whether head tracking is in use (an OSC address
+        // with the `osc` source, or a helper source); a bool (or on / off)
         // forces every orientation resident, or only the front one.
         set: |live, raw, _env| {
             let value = match raw {

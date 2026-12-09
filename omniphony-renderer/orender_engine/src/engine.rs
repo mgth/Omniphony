@@ -558,7 +558,10 @@ impl Engine {
     /// by again rather than run without a listener (the head tracker then
     /// stays yielded). `true` without an OSC server, which has nothing to
     /// take back. On `true` the head-tracker helper the options call for is
-    /// requested again.
+    /// requested again, from the settings the player handed back: the OSC
+    /// server's resume returns once its listener has applied them, so a
+    /// player that switched to another source (or to `osc`) never sees the
+    /// pre-yield helper relaunched.
     pub fn osc_resume(&mut self) -> bool {
         let listening = match self.osc.as_mut() {
             Some(osc) => {

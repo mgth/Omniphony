@@ -481,8 +481,10 @@ pub struct BinauralConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brir_sofa_path: Option<PathBuf>,
     /// Keep every measured head orientation of the BRIR resident (head
-    /// tracking). Default: only when `head_tracking.osc_address` is set;
-    /// otherwise the single orientation nearest straight ahead is loaded.
+    /// tracking). Default: while head tracking is in use
+    /// (`head_tracking.osc_address` set with the `osc` source, or the `nx`
+    /// or `sony` source); otherwise the single orientation nearest straight
+    /// ahead is loaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brir_head_tracking: Option<bool>,
     /// Longest BRIR kept, in seconds (default 2.0; 0 = whole responses).

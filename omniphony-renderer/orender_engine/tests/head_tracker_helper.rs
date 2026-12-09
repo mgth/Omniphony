@@ -237,6 +237,10 @@ fn run_tests(args: &[String]) {
             "a_hand_back_to_an_external_standby_reaps_the_helper_first",
             a_hand_back_to_an_external_standby_reaps_the_helper_first,
         ),
+        (
+            "a_resume_takes_the_tracker_back_from_the_handed_back_settings",
+            a_resume_takes_the_tracker_back_from_the_handed_back_settings,
+        ),
     ];
     if args.iter().any(|a| a == "--list") {
         for (name, _) in tests {
@@ -1148,4 +1152,56 @@ fn a_hand_back_to_an_external_standby_reaps_the_helper_first() {
         "the drop waited out the linger: {:?}",
         started.elapsed()
     );
+}
+
+/// The CLI renderer stood by with Sony selected; the player hands back its
+/// own settings (the live sidecar) when it gives the port back. The resume
+/// takes the tracker back from those: `osc` relaunches nothing, Sony is
+/// started again.
+fn a_resume_takes_the_tracker_back_from_the_handed_back_settings() {
+    let osc_port = free_udp_port();
+    let (mut engine, control, pid) = tracking_engine(4250, osc_port);
+    let supervisor = orender_engine::head_tracker::global();
+    let config = control
+        .config_path
+        .lock()
+        .clone()
+        .expect("the engine has a config path");
+    let hand_back = |source: &str| {
+        let yaml = format!(
+            "render:\n  binaural:\n    output_mode: binaural\n    head_tracking:\n      source: {source}\n      sony_port: 4250\n"
+        );
+        std::fs::write(renderer::config::live_sidecar_path(&config), yaml)
+            .expect("write the handed-back settings");
+    };
+
+    engine.osc_enter_standby();
+    assert!(wait_until(WAIT, || reaped(pid)), "{pid} not reaped");
+    let (spawned, _) = supervisor.helper_counts();
+
+    hand_back("osc");
+    assert!(engine.osc_resume(), "the port is free");
+    assert_eq!(
+        control.live.read().binaural.tracking.source,
+        HeadTrackingSource::Osc,
+        "the handed-back settings are applied before the resume returns"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        supervisor.helper_counts().0,
+        spawned,
+        "the pre-yield helper was relaunched"
+    );
+    assert_eq!(supervisor.helper_pid(), None);
+    assert_eq!(state_of(&control), HelperState::Off);
+
+    engine.osc_enter_standby();
+    hand_back("sony");
+    assert!(engine.osc_resume(), "the port is free");
+    assert!(
+        wait_until(WAIT, || running_port(supervisor) == Some(4250)
+            && state_of(&control) == HelperState::Receiving),
+        "the handed-back helper source is taken back"
+    );
+    drop(engine);
 }

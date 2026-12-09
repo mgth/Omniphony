@@ -591,9 +591,11 @@ impl Default for BinauralReverb {
 pub struct BrirLiveParams {
     /// Keep every measured head orientation resident (head tracking) rather
     /// than only the one nearest straight ahead. `None` follows the
-    /// head-tracking input: orientations are loaded when an OSC address is
-    /// configured, otherwise a single one — the memory difference is the
-    /// whole set versus one orientation of it.
+    /// head-tracking input: orientations are loaded while head tracking is
+    /// in use (an OSC address with the `osc` source, or a helper source,
+    /// [`HeadTracking::in_use`](crate::binaural::HeadTracking::in_use)),
+    /// otherwise a single one — the memory difference is the whole set
+    /// versus one orientation of it.
     pub head_tracking: Option<bool>,
     /// Longest response kept, seconds (`0` = whole responses).
     pub max_length_s: f32,
