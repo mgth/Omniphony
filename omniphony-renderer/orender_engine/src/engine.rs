@@ -192,6 +192,12 @@ pub struct Engine {
     /// Opt-in per-frame perf accumulator (env `ORENDER_PERF_LOG`). `None` = off
     /// (zero overhead). Diagnostic only; safe to remove once perf work lands.
     perf: Option<PerfLog>,
+    /// The tie to the process-wide head-tracker helper supervisor
+    /// ([`crate::head_tracker`]), which runs the `omniphony-tracker` helper
+    /// while a hardware source is selected and the output is binaural. Here,
+    /// in the engine both hosts run, so a player tracks the head without
+    /// Studio and without the OSC server. The render thread never uses it.
+    head_tracker: crate::head_tracker::EngineLink,
 }
 
 /// Throttled (~1 Hz) aggregate of per-frame render/decode cost, correlated with
@@ -293,6 +299,20 @@ impl Drop for Engine {
         // so plain field-order drop would stop the threads last, leaving a
         // teardown window where a worker could read state mid-free. Explicit so
         // it can't regress if the field order changes.
+        //
+        // An OSC server that hands the port back to a standby renderer of
+        // another process (this was a player's last engine) wakes it as it
+        // goes: the head tracker is yielded first, the helper stopped and
+        // reaped now rather than after the linger meant for a same-process
+        // track change, so the resumed renderer's own helper finds the
+        // device or port free.
+        if self
+            .osc
+            .as_ref()
+            .is_some_and(OscSender::resumes_external_standby_on_drop)
+        {
+            self.head_tracker.standby();
+        }
         drop(self.osc.take());
         // Join the decode thread the same way, so the bridge it shares is
         // released here, by the engine's own thread, and not by that one.
@@ -330,6 +350,10 @@ impl Engine {
         let log_level = std::mem::take(&mut bridge.log_level);
         let coordinate_format = bridge.bridge.coordinate_format();
         let bridge_has_objects = Arc::new(AtomicBool::new(bridge.bridge.has_objects()));
+        let head_tracker = crate::head_tracker::EngineLink::new(
+            crate::head_tracker::global(),
+            renderer.renderer_control(),
+        );
         let engine = Self {
             bridge: Arc::new(Mutex::new(bridge)),
             decode_worker: None,
@@ -358,6 +382,7 @@ impl Engine {
             perf: std::env::var_os("ORENDER_PERF_LOG")
                 .is_some()
                 .then(PerfLog::new),
+            head_tracker,
         };
         engine
             .pipeline
@@ -436,6 +461,10 @@ impl Engine {
             sender.attach_host_handler(host);
         }
         sender.start_listener(opts.port_in, true)?;
+        // Helper poses never cross the OSC listener: they reach the clients'
+        // `/state/head_pose` channel through this.
+        self.head_tracker
+            .set_pose_publisher(Some(sender.head_pose_publisher()));
         // Meter cadence reads the RendererControl atomic each poll (source of
         // truth, OSC-adjustable, persisted).
         self.audio_meter = Some(AudioMeter::new_with_rate_atomic(
@@ -511,9 +540,14 @@ impl Engine {
     }
 
     /// Release the OSC port and stop listening: the standby of a host that
-    /// yields the port to a player's embedded engine (`--osc-yield`). A no-op
-    /// without an OSC server.
+    /// yields the port to a player's embedded engine (`--osc-yield`). The
+    /// head tracker is yielded too, and first: this engine withdraws its
+    /// helper request and the helper is stopped and reaped (no handoff
+    /// linger) before the OSC port is released, so the player — which waits
+    /// for that port — finds the tracker's device or port free as well once
+    /// it has it. The OSC part is a no-op without an OSC server.
     pub fn osc_enter_standby(&mut self) {
+        self.head_tracker.standby();
         if let Some(osc) = self.osc.as_mut() {
             osc.enter_standby();
         }
@@ -521,10 +555,15 @@ impl Engine {
 
     /// Take the OSC port back after a standby. Whether the server listens
     /// again: `false` when the port is still held, and the host should stand
-    /// by again rather than run without a listener. `true` without an OSC
-    /// server, which has nothing to take back.
+    /// by again rather than run without a listener (the head tracker then
+    /// stays yielded). `true` without an OSC server, which has nothing to
+    /// take back. On `true` the head-tracker helper the options call for is
+    /// requested again, from the settings the player handed back: the OSC
+    /// server's resume returns once its listener has applied them, so a
+    /// player that switched to another source (or to `osc`) never sees the
+    /// pre-yield helper relaunched.
     pub fn osc_resume(&mut self) -> bool {
-        match self.osc.as_mut() {
+        let listening = match self.osc.as_mut() {
             Some(osc) => {
                 if let Err(e) = osc.resume() {
                     log::error!("standby resume: failed to re-bind the OSC port: {e}");
@@ -532,7 +571,11 @@ impl Engine {
                 osc.is_listening()
             }
             None => true,
+        };
+        if listening {
+            self.head_tracker.resume();
         }
+        listening
     }
 
     /// The output stage's latency and resampling figures, carried by every

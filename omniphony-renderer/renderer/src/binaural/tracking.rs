@@ -123,12 +123,11 @@ fn rotvec_to_pose(x: f32, y: f32, z: f32) -> HeadPose {
 ///
 /// `Osc` is the original input: any program sending OSC to the configured
 /// address. The other sources are tracker hardware read by the separate
-/// `omniphony-tracker` helper executable, kept out of the engine's address
-/// space. This version stores and publishes the choice but does not start
-/// the helper yet: a helper source feeds no pose. While one is selected, OSC
-/// poses on the configured address are ignored, so two sources never fight;
-/// the address and format stay as the user set them for when `Osc` comes
-/// back.
+/// `omniphony-tracker` helper executable, which the engine launches and
+/// supervises itself (the Bluetooth / vendor plumbing stays out of the
+/// engine's address space). While a helper source is selected, OSC poses on
+/// the configured address are ignored, so two sources never fight; the
+/// address and format stay as the user set them for when `Osc` comes back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HeadTrackingSource {
     /// OSC on `address`, decoded per `format`.
@@ -167,6 +166,161 @@ impl HeadTrackingSource {
     /// Whether this source is read by the helper executable.
     pub fn uses_helper(self) -> bool {
         self != Self::Osc
+    }
+}
+
+/// What the tracker helper is doing, as published to clients
+/// (`binaural.tracking.helper.state`). The helper reports the states from
+/// `Starting` to `Error` itself; `Off` and `Missing` are the engine's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HelperState {
+    /// No helper runs (the OSC source, or the speaker output).
+    #[default]
+    Off,
+    /// The helper executable was not found.
+    Missing,
+    Starting,
+    Scanning,
+    Connecting,
+    Waiting,
+    Receiving,
+    Stale,
+    Error,
+}
+
+impl HelperState {
+    /// A state the helper reports. `off` and `missing` are the engine's own
+    /// words and never the helper's, so they read as nothing.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "starting" => Self::Starting,
+            "scanning" => Self::Scanning,
+            "connecting" => Self::Connecting,
+            "waiting" => Self::Waiting,
+            "receiving" => Self::Receiving,
+            "stale" => Self::Stale,
+            "error" => Self::Error,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Missing => "missing",
+            Self::Starting => "starting",
+            Self::Scanning => "scanning",
+            Self::Connecting => "connecting",
+            Self::Waiting => "waiting",
+            Self::Receiving => "receiving",
+            Self::Stale => "stale",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// The tracker helper's status: what one of its `S` lines says, or what the
+/// engine says of it (`off`, `missing`, a failed start). Kept on
+/// `RendererControl` ([`HeadTrackerReport`]) and published in the state
+/// snapshot.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HeadTrackerStatus {
+    pub state: HelperState,
+    /// Device name, when the helper knows it.
+    pub device: Option<String>,
+    /// Battery level in percent, when known.
+    pub battery: Option<f32>,
+    /// Human-readable detail: what failed, what is awaited.
+    pub message: Option<String>,
+}
+
+impl HeadTrackerStatus {
+    /// A status the engine sets itself, with an optional message.
+    pub fn engine(state: HelperState, message: Option<String>) -> Self {
+        Self {
+            state,
+            device: None,
+            battery: None,
+            message,
+        }
+    }
+}
+
+/// Which tracker helper to run: the head-tracking options it depends on.
+/// What the engine's supervisor starts, and what a published status is
+/// about ([`HeadTrackerReport`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelperSpec {
+    /// A helper source (never [`HeadTrackingSource::Osc`]).
+    pub source: HeadTrackingSource,
+    /// The Sony app's port; 0 for the other sources, so changing it does
+    /// not restart a helper that does not use it.
+    pub sony_port: u16,
+}
+
+impl HelperSpec {
+    /// The spec the options call for, `None` for the OSC source.
+    pub fn from_tracking(tracking: &HeadTracking) -> Option<Self> {
+        tracking.source.uses_helper().then(|| Self {
+            source: tracking.source,
+            sony_port: Self::port_for(tracking),
+        })
+    }
+
+    /// Whether `tracking` calls for this very spec.
+    pub fn matches(&self, tracking: &HeadTracking) -> bool {
+        Some(*self) == Self::from_tracking(tracking)
+    }
+
+    /// The port a helper for `tracking` is given: the Sony port for the
+    /// Sony source, 0 otherwise.
+    pub fn port_for(tracking: &HeadTracking) -> u16 {
+        if tracking.source == HeadTrackingSource::Sony {
+            tracking.sony_port
+        } else {
+            0
+        }
+    }
+}
+
+/// The helper's status as kept on `RendererControl`, with the helper it is
+/// about. A status outlives the options it was reported for (the supervisor
+/// thread stops a helper some time after the options left it), and a client
+/// must not be shown one helper's status under another's options
+/// ([`shown_for`](Self::shown_for)).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HeadTrackerReport {
+    pub status: HeadTrackerStatus,
+    /// The helper `status` is about; `None` for one about no helper in
+    /// particular (`off`, the engine failing to start its thread).
+    pub about: Option<HelperSpec>,
+    /// Which selection of a helper the options called for when the status
+    /// was recorded ([`HeadTracking::helper_selection`]). The same source
+    /// and port chosen again after another choice is another selection: what
+    /// was recorded under the first one is not shown for it until a status
+    /// is recorded again.
+    pub selection: u64,
+}
+
+impl HeadTrackerReport {
+    /// The status to show while the options are `tracking` with the binaural
+    /// output on (`binaural`): `None` (shown as `off`) unless they call for a
+    /// helper and the status is about that very helper, recorded under the
+    /// selection in force, or about no helper in particular.
+    pub fn shown_for(&self, tracking: &HeadTracking, binaural: bool) -> Option<&HeadTrackerStatus> {
+        let wanted = binaural
+            && tracking.source.uses_helper()
+            && self.about.as_ref().is_none_or(|spec| {
+                spec.matches(tracking) && self.selection == tracking.helper_selection
+            });
+        wanted.then_some(&self.status)
+    }
+}
+
+impl std::ops::Deref for HeadTrackerReport {
+    type Target = HeadTrackerStatus;
+    fn deref(&self) -> &HeadTrackerStatus {
+        &self.status
     }
 }
 
@@ -215,6 +369,20 @@ pub struct HeadTracking {
     /// does a change of stream, which retires the pose
     /// (`live_params::note_tracking_writes`).
     pub pose_from_stream: bool,
+    /// Counts the changes of the helper the options call for: its source,
+    /// the port it reads, and whether one is wanted at all (a helper source
+    /// with the binaural output). Writers never set it: the live cell does,
+    /// from the value the write started from, so it only ever grows
+    /// (`live_params::note_tracking_writes`). The engine's supervisor
+    /// follows the options when it moves, and a status is recorded under one
+    /// selection ([`HeadTrackerReport::selection`]), so what a helper
+    /// reported is not shown again when the same choice comes back after
+    /// another.
+    pub helper_selection: u64,
+    /// The oldest tracker-helper session whose poses are still taken
+    /// ([`end_helper_sessions`](Self::end_helper_sessions)). Never lowered:
+    /// the live cell keeps the highest across a replacement of the params.
+    pub helper_session: u64,
 }
 
 /// The three poses of an axis calibration, captured in order: looking
@@ -281,6 +449,8 @@ impl Default for HeadTracking {
             axes: HeadPose::identity(),
             calibration: Calibration::default(),
             pose_from_stream: false,
+            helper_selection: 0,
+            helper_session: 0,
         }
     }
 }
@@ -361,6 +531,20 @@ impl HeadTracking {
         self.last_raw = None;
         self.last_packet = None;
         self.calibration = Calibration::default();
+    }
+
+    /// The helper sessions before `session` are over: their poses are refused
+    /// from now on, and what a helper source left here is forgotten. Sessions
+    /// are numbered in the order they start (one helper process following
+    /// one device), so a late call for an older one does nothing.
+    pub fn end_helper_sessions(&mut self, session: u64) {
+        if session <= self.helper_session {
+            return;
+        }
+        self.helper_session = session;
+        if self.source.uses_helper() {
+            self.forget_samples();
+        }
     }
 
     /// Convert a raw device orientation, relative to the recenter reference, into
@@ -789,5 +973,48 @@ mod tests {
             da > 1e-3 && db > 1e-3,
             "expected strictly between endpoints"
         );
+    }
+
+    /// A status is about one selection of a helper: the same source and
+    /// port chosen again is another one, which the old status is not shown
+    /// for.
+    #[test]
+    fn a_status_is_shown_for_the_selection_it_is_about_only() {
+        let mut tracking = HeadTracking {
+            source: HeadTrackingSource::Sony,
+            sony_port: 4251,
+            helper_selection: 7,
+            ..Default::default()
+        };
+        let report = HeadTrackerReport {
+            status: HeadTrackerStatus::engine(HelperState::Receiving, None),
+            about: HelperSpec::from_tracking(&tracking),
+            selection: tracking.helper_selection,
+        };
+        assert!(report.shown_for(&tracking, true).is_some());
+        assert!(report.shown_for(&tracking, false).is_none());
+        // Every way for the options to call for another helper.
+        let others: [&dyn Fn(&mut HeadTracking); 4] = [
+            &|t| t.helper_selection += 1,
+            &|t| t.sony_port = 4243,
+            &|t| t.source = HeadTrackingSource::Nx,
+            &|t| t.source = HeadTrackingSource::Osc,
+        ];
+        for (i, change) in others.iter().enumerate() {
+            let mut other = tracking.clone();
+            change(&mut other);
+            assert!(report.shown_for(&other, true).is_none(), "change {i}");
+        }
+        // What the helper does not read leaves it the same one.
+        tracking.smoothing = 0.5;
+        tracking.address = Some("/rot".into());
+        assert!(report.shown_for(&tracking, true).is_some());
+        // A status about no helper in particular is shown for any.
+        let general = HeadTrackerReport {
+            status: HeadTrackerStatus::engine(HelperState::Error, None),
+            about: None,
+            selection: 0,
+        };
+        assert!(general.shown_for(&tracking, true).is_some());
     }
 }

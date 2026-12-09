@@ -340,12 +340,13 @@ Live head-pose control for the binaural (headphone) path. With
 arrives on a **user-configured** address (`head_tracking.osc_address`, e.g.
 `/gamerotationvector` for Sensors2OSC / `nxosc`) parsed per
 `head_tracking.format` — that is config, not a fixed contract address. `nx`
-and `sony` are tracker hardware read by the `omniphony-tracker` helper. This
-revision does not start the helper yet: the choice is taken, published and
-saved, OSC poses on the configured address are ignored under it (the address
-and format are left as they are, for when `osc` comes back), a recenter or
-calibration step is refused for want of a pose, and `helper.state` stays
-`off`. See `omniphony-renderer/BINAURAL.md`.
+and `sony` are tracker hardware read by the `omniphony-tracker` helper, which
+the engine starts and supervises while one of them is selected with the
+binaural output ([Tracker helper](#tracker-helper)). OSC poses on the
+configured address are ignored under them (the address and format are left
+as they are, for when `osc` comes back), and a recenter or calibration step
+is refused until the helper has sent a pose. See
+`omniphony-renderer/BINAURAL.md`.
 
 A change of sensor (the source; with the `osc` source, the OSC address; with
 the `sony` source, the Sony port) returns the head to the front, unless the pose in use was set by hand, and drops what was
@@ -369,14 +370,15 @@ nothing and arms no capture.
 | `/control/head/tracking/format` | s | `auto` \| `quat` \| `rotvec` \| `euler`. Registry option `head_tracking_format` (group `head_tracking`). |
 | `/control/head/tracking/smoothing` | f `[0,0.999]` | Pose smoothing (higher = smoother/laggier). Registry option `head_tracking_smoothing` (group `head_tracking`). |
 | `/control/head/tracking/invert` | int bool | Mirror the applied rotation. Registry option `head_tracking_invert` (group `head_tracking`). |
-| `/control/head/tracking/source` | s | `osc` \| `nx` \| `sony`: where poses come from (see above: the helper of `nx` and `sony` is not started on this revision). Registry option `head_tracking_source` (group `head_tracking`). |
+| `/control/head/tracking/source` | s | `osc` \| `nx` \| `sony`: where poses come from (`nx` and `sony` run the `omniphony-tracker` helper, see [Tracker helper](#tracker-helper)). Registry option `head_tracking_source` (group `head_tracking`). |
 | `/control/head/tracking/sony_port` | i `[1,65535]` | UDP port of the Sony Head Tracker app (`sony` source; default 4243). A stored value out of range is brought into it. Registry option `head_tracking_sony_port` (group `head_tracking`). |
 
 `/state/renderer` carries the input under `binaural.tracking`: `source`,
 `sonyPort`, `address`, `format`, `smoothing`, `invert`, `calibrationStep`,
 `axesCalibrated`, and `helper`, the helper's status:
-`{"state", "device", "battery", "message"}`. On this revision `state` is
-always `off` and the other three `null`. Every live-state snapshot also
+`{"state", "device", "battery", "message"}` (see
+[Tracker helper](#tracker-helper)); `device`, `battery` (a percentage) and
+`message` are `null` when unknown. Every live-state snapshot also
 carries `/state/head_pose` with the pose in use, so a client sees a pose no
 feed reports (one a change of sensor put back to the front, or one set by
 hand).
@@ -412,7 +414,7 @@ values are dropped.
 | `/control/binaural/diffuse_field_eq` | int bool | Diffuse-field equalisation of the HRIR set. Registry option `binaural_diffuse_field_eq`. |
 | `/control/binaural/air_absorption` | int bool | Distance-dependent air absorption. Registry option `binaural_air_absorption`. |
 | `/control/binaural/sphere_coordinates` | int bool | Read room coordinates on the listener's sphere rather than in the room cube (direct path only). Registry option `binaural_sphere_coordinates`. |
-| `/control/binaural/brir/head_tracking` | int bool, or `auto` | Which measured head orientations of a room response stay resident: all (`1`), front only (`0`), or `auto` (all when a head-tracking address is set). Registry option `brir_head_tracking` (`auto` \| `on` \| `off`; group `brir`). |
+| `/control/binaural/brir/head_tracking` | int bool, or `auto` | Which measured head orientations of a room response stay resident: all (`1`), front only (`0`), or `auto` (all while head tracking is in use: an OSC address with the `osc` source, or the `nx` or `sony` source). Registry option `brir_head_tracking` (`auto` \| `on` \| `off`; group `brir`). |
 | `/control/binaural/brir/max_length` | f `[0,10]` s | Truncate the room response (`0` = whole). Registry option `brir_max_length_s` (group `brir`). |
 | `/control/binaural/brir/tail_floor` | f `[20,120]` dB | Cut the tail this far below the response's energy. Registry option `brir_tail_floor_db` (group `brir`). |
 | `/control/binaural/hrir_update_lattice` | s | `exact` \| `fine` \| `balanced` \| `coarse` — how far an object must turn before its HRIR is rebuilt. Registry option alias (see [Live options](#live-options)). |
@@ -936,8 +938,45 @@ directory), then `PATH`, only in absolute folders and, on Unix, skipping a
 file it cannot execute. A developer points it at another build with the environment
 variable `ORENDER_TRACKER_HELPER` (the helper's full path), which only the
 user who launches the engine controls and which is then the only place
-looked at. This revision has that lookup but starts no helper with what it
-finds yet, so `binaural.tracking.helper.state` stays `off`.
+looked at. Standalone `orender` running as a Windows service (LocalSystem)
+starts no helper at all: those folders may be writable by the accounts that
+reach its control port, so a helper source is reported as `error` there.
+
+The engine starts the helper while the options select `nx` or `sony` with the
+binaural output, as
+
+```text
+omniphony-tracker run --source nx --output stdio
+omniphony-tracker run --source sony --output stdio --sony-port <port>
+```
+
+reads its poses (`P x y z w`, a quaternion in the order of the OSC `quat`
+format) and status lines (`S {json}`) on its stdout, and keeps its stdin
+open without writing to it: the helper exits when that pipe closes, so it
+ends with the engine's process. A change of source, of Sony port or to the
+speakers stops it (stdin closed, killed after half a second, always
+reaped) and starts the one the options call for, if any. A helper that
+exits or cannot be started is retried, after 2 s doubling up to 15 s. With
+the `osc` source the engine starts no thread and no process for it.
+
+`binaural.tracking.helper.state` is:
+
+| State | Meaning |
+|---|---|
+| `off` | No helper runs: the `osc` source, or the speaker output. |
+| `missing` | The helper was not found; `message` says where it was looked for. Retried. |
+| `starting` | The helper was started and has not reported yet. |
+| `scanning`, `connecting`, `waiting` | As the helper reports: looking for the device, connecting to it, waiting for its first packet. |
+| `receiving` | Poses arrive; `device` and `battery` when the helper knows them. |
+| `stale` | The device stopped sending for 2 s. |
+| `error` | What the helper reported, or why it exited and when it is retried; under the Windows service, that no helper is started. |
+
+A status is shown only under the options of the helper it is about: from
+the write that changes the source, the Sony port or the output on, the
+state is `off` (or the new helper's) even while the old helper is being
+stopped. A helper's poses after a silence of 2.25 s, or from another device
+it names, are another session: a recenter or calibration step never
+combines them with what came before.
 
 ## Address index
 
