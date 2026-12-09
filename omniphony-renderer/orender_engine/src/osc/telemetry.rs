@@ -214,6 +214,9 @@ struct Shared {
     stop: AtomicBool,
     /// Events the full ring refused since the thread last reported them.
     dropped: AtomicU64,
+    /// Where a test holds the thread before it takes anything from the ring.
+    #[cfg(test)]
+    gate: tests::Gate,
 }
 
 /// The render path's end: pushes events, keeps the stream state they are
@@ -250,6 +253,8 @@ impl Telemetry {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
+            #[cfg(test)]
+            gate: tests::Gate::default(),
         });
         let worker = Worker {
             events: events_rx,
@@ -536,6 +541,8 @@ impl Worker {
     fn run(mut self) {
         let mut idle_ticks = 0u32;
         loop {
+            #[cfg(test)]
+            self.shared.gate.pass();
             // Read before draining: whatever was queued before the stop is
             // sent.
             let stopping = self.shared.stop.load(Ordering::Acquire);
@@ -749,6 +756,77 @@ mod tests {
         assert!(!h.due(1), "0 ms was a real send");
     }
 
+    /// Holds the telemetry thread at the top of its loop, where it has taken
+    /// nothing from the ring: what a test queues meanwhile stays queued, and
+    /// a full ring stays full, whenever the thread would have run.
+    #[derive(Default)]
+    pub(super) struct Gate {
+        state: std::sync::Mutex<GateState>,
+        changed: std::sync::Condvar,
+    }
+
+    #[derive(Default)]
+    struct GateState {
+        closed: bool,
+        /// The thread waits at the closed gate.
+        waiting: bool,
+    }
+
+    impl Gate {
+        /// On the telemetry thread: wait here while the gate is closed.
+        pub(super) fn pass(&self) {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while state.closed {
+                state.waiting = true;
+                self.changed.notify_all();
+                state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.waiting = false;
+        }
+
+        /// Close the gate and return once the thread waits at it. It opens
+        /// again when the guard goes, a panic included, so the thread can
+        /// still be stopped.
+        fn close(&self) -> GateClosed<'_> {
+            let closed = GateClosed(self);
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            let (state, timeout) = self
+                .changed
+                .wait_timeout_while(state, PATIENCE, |state| !state.waiting)
+                .unwrap_or_else(|e| e.into_inner());
+            drop(state);
+            assert!(!timeout.timed_out(), "the telemetry thread never stopped");
+            closed
+        }
+    }
+
+    /// The closed [`Gate`]; dropped, it lets the thread run again.
+    struct GateClosed<'a>(&'a Gate);
+
+    impl Drop for GateClosed<'_> {
+        fn drop(&mut self) {
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = false;
+            self.0.changed.notify_all();
+        }
+    }
+
+    /// A loudness update published on its own, as the telemetry thread
+    /// publishes what `send_loudness_state` queues: the value, then a
+    /// generation that is not a snapshot's
+    /// (`full = 0`), in one bundle. The live-state snapshot carries the
+    /// loudness too, but its bundles open on a `full = 1` generation, so
+    /// its copy is never followed by a `full = 0` one, and a standalone
+    /// update of another value starts with that value, not a generation.
+    fn has_loudness_update(messages: &[OscMessage]) -> bool {
+        messages.windows(2).any(|pair| {
+            pair[0].addr == osc_contract::STATE_LOUDNESS
+                && pair[1].addr == osc_contract::STATE_GENERATION
+                && pair[1].args.get(1) == Some(&OscType::Int(0))
+        })
+    }
+
     /// How long a test waits for the telemetry thread before it gives up. The
     /// thread ticks every [`TICK`], but on a loaded machine it can go without
     /// running for far longer: a wait sized on the tick fails there with
@@ -955,19 +1033,22 @@ mod tests {
             osc_contract::TIMESTAMP,
             osc_contract::METER_MASTER,
             osc_contract::STATE_WRITE_TIME_MS,
-            osc_contract::STATE_LOUDNESS,
         ];
-        let addrs: Vec<String> = received_until(&socket, |messages| {
+        let messages = received_until(&socket, |messages| {
             expected
                 .iter()
                 .all(|addr| messages.iter().any(|m| m.addr == *addr))
-        })
-        .into_iter()
-        .map(|m| m.addr)
-        .collect();
+                && has_loudness_update(messages)
+        });
+        let addrs: Vec<&str> = messages.iter().map(|m| m.addr.as_str()).collect();
         for addr in expected {
-            assert!(addrs.iter().any(|a| a == addr), "{addr} not in {addrs:?}");
+            assert!(addrs.contains(&addr), "{addr} not in {addrs:?}");
         }
+        // Not the copy in the live-state snapshot: the update of its own.
+        assert!(
+            has_loudness_update(&messages),
+            "no standalone loudness update in {addrs:?}"
+        );
     }
 
     /// A burst of object frames goes out as fewer frames, ending on the
@@ -1031,16 +1112,14 @@ mod tests {
     #[test]
     fn a_full_queue_drops_instead_of_blocking() {
         let (mut sender, _socket) = sender_to_test_socket();
-        let clients = Arc::clone(&sender.clients);
-        // The thread stalls on the registry, so the queue fills.
-        let held = clients.lock_for_test();
+        let shared = Arc::clone(&sender.telemetry.shared);
+        // The pushes are timed, not how soon the thread reaches the gate.
+        let stalled = shared.gate.close();
         let started = Instant::now();
-        overfill(&mut sender);
+        fill(&mut sender);
         let elapsed = started.elapsed();
-        let dropped = sender.telemetry.shared.dropped.load(Ordering::Relaxed);
-        // Asserted with the registry released: a panic holding it would
-        // poison it for the telemetry thread.
-        drop(held);
+        let dropped = shared.dropped.load(Ordering::Relaxed);
+        drop(stalled);
         assert!(elapsed < Duration::from_secs(1));
         assert!(dropped > 0);
     }
@@ -1096,14 +1175,13 @@ mod tests {
     fn a_full_queue_holds_back_what_no_later_message_replaces() {
         let (mut sender, socket) = sender_to_test_socket();
         sender.attach_renderer_control(fixture_control());
-        let clients = Arc::clone(&sender.clients);
-        let held = clients.lock_for_test();
-        overfill(&mut sender);
+        let shared = Arc::clone(&sender.telemetry.shared);
+        let stalled = overfill(&mut sender, &shared);
         sender.send_object_frame(0, 0, 0, &[object_at(0.75)]);
         sender.send_loudness_state();
         sender.send_live_state_bundle();
         let all_held = sender.telemetry.held.iter().all(Option::is_some);
-        drop(held);
+        drop(stalled);
         assert!(all_held, "the queue was full");
         // The thread catches up on the stalled queue: it has taken the whole
         // ring, so what was held back fits again.
@@ -1117,47 +1195,50 @@ mod tests {
         // Read and nothing more: a marker queued behind them would be the
         // later message that carries what was held back.
         let object = ("/omniphony/object/0/xyz", Some(0.75));
-        let addrs: Vec<(String, Option<f32>)> = received_until(&socket, |messages| {
-            [
-                osc_contract::STATE_LOUDNESS,
-                osc_contract::STATE_SNAPSHOT_COMPLETE,
-            ]
-            .iter()
-            .all(|addr| messages.iter().any(|m| m.addr == *addr))
+        let messages = received_until(&socket, |messages| {
+            has_loudness_update(messages)
+                && messages
+                    .iter()
+                    .any(|m| m.addr == osc_contract::STATE_SNAPSHOT_COMPLETE)
                 && messages
                     .iter()
                     .any(|m| (m.addr.as_str(), first_float(m)) == object)
-        })
-        .iter()
-        .map(|m| (m.addr.clone(), first_float(m)))
-        .collect();
-        for addr in [
-            osc_contract::STATE_LOUDNESS,
-            osc_contract::STATE_SNAPSHOT_COMPLETE,
-        ] {
-            assert!(
-                addrs.iter().any(|(a, _)| a == addr),
-                "{addr} not in {addrs:?}"
-            );
-        }
+        });
+        let addrs: Vec<(String, Option<f32>)> = messages
+            .iter()
+            .map(|m| (m.addr.clone(), first_float(m)))
+            .collect();
+        // The loudness held back, not its copy in the live-state snapshot.
+        assert!(
+            has_loudness_update(&messages),
+            "no standalone loudness update in {addrs:?}"
+        );
+        assert!(
+            addrs
+                .iter()
+                .any(|(a, _)| a == osc_contract::STATE_SNAPSHOT_COMPLETE),
+            "no live-state snapshot in {addrs:?}"
+        );
         assert!(
             addrs.contains(&("/omniphony/object/0/xyz".to_string(), Some(0.75))),
             "{addrs:?}"
         );
     }
 
-    /// Fill the ring while the telemetry thread is stalled on the registry.
-    /// The thread drains it once before it blocks, whenever its tick comes:
-    /// wait for that, then fill it again, which then holds.
-    fn overfill(sender: &mut super::super::OscSender) {
-        let fill = |sender: &mut super::super::OscSender| {
-            for i in 0..(EVENT_CAPACITY as u64 * 2) {
-                sender.send_timestamp(i, 0.0);
-            }
-        };
+    /// Stop the telemetry thread before it takes anything from the ring,
+    /// then push twice what the ring holds: it is full, and stays full
+    /// until the returned guard goes, whenever the thread would have run.
+    fn overfill<'a>(sender: &mut super::super::OscSender, shared: &'a Shared) -> GateClosed<'a> {
+        let stalled = shared.gate.close();
         fill(sender);
-        std::thread::sleep(IDLE_TICK * 2);
-        fill(sender);
+        stalled
+    }
+
+    /// Push twice what the ring holds.
+    fn fill(sender: &mut super::super::OscSender) {
+        for i in 0..(EVENT_CAPACITY as u64 * 2) {
+            sender.send_timestamp(i, 0.0);
+        }
     }
 
     #[global_allocator]
@@ -1170,9 +1251,8 @@ mod tests {
     #[test]
     fn a_full_queue_refuses_object_frames_without_allocating() {
         let (mut sender, _socket) = sender_to_test_socket();
-        let clients = Arc::clone(&sender.clients);
-        let held = clients.lock_for_test();
-        overfill(&mut sender);
+        let shared = Arc::clone(&sender.telemetry.shared);
+        let stalled = overfill(&mut sender, &shared);
         let objects: Vec<ObjectMeta> = (0..8).map(|i| object_at(i as f32 / 8.0)).collect();
         // The first refused frame is held, in a list of its own.
         sender.send_object_frame(0, 0, 0, &objects);
@@ -1184,7 +1264,7 @@ mod tests {
             }
         });
         let still_held = sender.telemetry.held[0].is_some();
-        drop(held);
+        drop(stalled);
         assert!(first_held && still_held, "the queue was full");
         assert_eq!(allocations, 0);
     }
