@@ -400,8 +400,8 @@ comparisons:
 | Table | Layer | What it holds |
 |---|---|---|
 | `LIVE_CONTROL_COMMANDS` | `runtime_control::live_control` | the generic setters and the group apply; the metering and diag cadences; the generator and phantom parameters; the placement |
-| `SIMPLE_CONTROL_COMMANDS` | `runtime_control::osc` | layout and speaker patches; the test signals; ear gain and mute; the manual head pose, recenter and calibration; the SOFA upload; backend parameters and the spread aliases; the layout radius; the hybrid curve; object mutes; the source bounds |
-| `ENGINE_COMMANDS` | `orender_engine::osc::dispatch` | the mpv overlay; metering, diag and gain-table subscriptions; the realtime gains; the bridge and input paths; the profiles; the backend files; the layout export |
+| `SIMPLE_CONTROL_COMMANDS` | `runtime_control::osc` | layout and speaker patches; the test signals; ear gain and mute; the manual head pose, recenter and calibration; backend parameters and the spread aliases; the layout radius; the hybrid curve; object mutes; the source bounds |
+| `ENGINE_COMMANDS` | `orender_engine::osc::dispatch` | the mpv overlay; metering, diag and gain-table subscriptions; the realtime gains; the bridge and input paths; the profiles; the backend files; the layout export; the SOFA upload |
 | `HOST_COMMANDS` | `host_audio` | the audio and input JSON patches and group applies; the device refresh; the input layout import; the resampling hold and reset |
 
 The process commands (save, reload, restart, quit, yield, resume, log

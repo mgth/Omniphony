@@ -3531,6 +3531,33 @@ fn brir_source_forces_the_cascade_and_convolves_the_set() {
     );
 }
 
+/// BRIR `auto` loads every measured orientation whenever head tracking is
+/// in use, a helper source with no OSC address included; `on` and `off`
+/// (front only) are kept whatever the tracking.
+#[test]
+fn brir_auto_follows_head_tracking_in_use_helper_sources_included() {
+    use crate::binaural::HeadTrackingSource;
+    use crate::binaural::brir::OrientationSelection::{All, FrontOnly};
+
+    let control = test_support::fixture_control();
+    let orientations = |choice: Option<bool>, source, address: Option<&str>| {
+        let mut live = control.live.write();
+        live.binaural.brir.head_tracking = choice;
+        live.binaural.tracking.source = source;
+        live.binaural.tracking.address = address.map(Into::into);
+        cascade::brir_load_options(&live.binaural).orientations
+    };
+    use HeadTrackingSource::{Nx, Osc, Sony};
+    assert_eq!(orientations(None, Osc, None), FrontOnly);
+    assert_eq!(orientations(None, Osc, Some("  ")), FrontOnly);
+    assert_eq!(orientations(None, Osc, Some("/rotation")), All);
+    assert_eq!(orientations(None, Sony, None), All);
+    assert_eq!(orientations(None, Nx, Some("")), All);
+    assert_eq!(orientations(Some(true), Osc, None), All);
+    assert_eq!(orientations(Some(false), Sony, None), FrontOnly);
+    assert_eq!(orientations(Some(false), Osc, Some("/rotation")), FrontOnly);
+}
+
 /// A renderer on the 7.1.4 layout with a resident BRIR set of the 7.1
 /// horizontal loudspeakers (SOFA azimuths, left positive), selected as the
 /// headphone source and reported loaded the way a real load reports it.

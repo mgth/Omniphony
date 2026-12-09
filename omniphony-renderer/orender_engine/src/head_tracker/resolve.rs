@@ -1,9 +1,10 @@
 //! Where the `omniphony-tracker` helper executable is looked for.
 //!
 //! There is no setting for it: the helper is an executable the engine
-//! starts, and the configuration file is shared by every user of the
-//! machine while the control port is open to every local account, so
-//! neither may choose it. The helper is found where it is installed:
+//! starts, the control port is open to every local account, and the
+//! configuration file may be shared too (machine-wide by default on
+//! Windows; a per-user file by default on Unix), so neither may choose it.
+//! The helper is found where it is installed:
 //!
 //! 1. `$ORENDER_TRACKER_HELPER`, when set and not empty: a developer
 //!    override, the full path of the helper to run. Only the user who
@@ -32,8 +33,15 @@
 //! `$ORENDER_TRACKER_HELPER` file is taken as it is, and a file there that
 //! cannot run is reported when it fails to start.
 //!
-//! The search is the same for every host: this revision ships none that
-//! runs with more privileges than the users who can reach it.
+//! This search is for a host that runs as the user who started it (a
+//! player, Studio, `orender` from a shell), whose environment already
+//! decides what that user runs. Standalone `orender` can also run as a
+//! Windows service (`run_as_service`, registered as LocalSystem by Studio's
+//! Install service action or the installer's `/ALLUSERS /SERVICE`), with
+//! more privileges than the accounts that reach its control port: there,
+//! `run_as_service` calls [`super::refuse_helper_launches`] and the
+//! supervisor starts no helper at all, so this search never runs as
+//! LocalSystem.
 //!
 //! The search only looks in absolute directories: a bare library name in
 //! `$ORENDER_LIBRARY`, one the loader searches for, or a relative `PATH`
@@ -235,8 +243,9 @@ fn module_path() -> Option<PathBuf> {
 /// Keep the module (shared library) this code is in loaded until the process
 /// exits, whatever its host unloads: threads outlive the last engine (the
 /// supervisor, kept for the next track's engine), and unloading the library
-/// would unmap the code they resume in. A no-op for a host that links the
-/// engine into its executable. Returns whether the module is pinned.
+/// would unmap the code they resume in. Returns whether the module stays
+/// loaded: always for a host that links the engine into its executable,
+/// whose main program is never unloaded.
 ///
 /// The helper supervisor calls it when it starts such a thread, so an
 /// engine that never runs a helper pins nothing. It sits here with the
@@ -247,10 +256,22 @@ pub fn pin_module() -> bool {
     // SAFETY: as in `module_path`; `dli_fname` is the loader's own name for
     // the module, so `RTLD_NOLOAD` finds the loaded one by it, even a
     // relative one after a change of directory. The handle is kept for good.
+    // The engine linked into the executable (standalone `orender`): the main
+    // program stays mapped for the life of the process, and the loader does
+    // not open it again by the name it reports for it. Asked before `dladdr`,
+    // which knows nothing of a static executable.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if main_program_contains(addr) {
+        return true;
+    }
     unsafe {
         let mut info: libc::Dl_info = std::mem::zeroed();
         if libc::dladdr(addr, &mut info) == 0 || info.dli_fname.is_null() {
             return false;
+        }
+        #[cfg(target_os = "macos")]
+        if is_main_image(&info) {
+            return true;
         }
         !libc::dlopen(
             info.dli_fname,
@@ -258,6 +279,54 @@ pub fn pin_module() -> bool {
         )
         .is_null()
     }
+}
+
+/// Whether `addr` lies in the main program rather than in a shared library:
+/// checked against the loadable segments of the first object
+/// `dl_iterate_phdr` reports, which glibc and musl make the main program.
+/// Where another object comes first, the answer is `false` and the loader
+/// decides as for a shared library.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn main_program_contains(addr: *const libc::c_void) -> bool {
+    unsafe extern "C" fn first(
+        info: *mut libc::dl_phdr_info,
+        _size: libc::size_t,
+        data: *mut libc::c_void,
+    ) -> libc::c_int {
+        // SAFETY: the loader passes a valid `dl_phdr_info` for the call, and
+        // `data` is the `(usize, bool)` handed to `dl_iterate_phdr` below.
+        let (info, found) = unsafe { (&*info, &mut *data.cast::<(usize, bool)>()) };
+        let bias = info.dlpi_addr as usize;
+        for i in 0..usize::from(info.dlpi_phnum) {
+            // SAFETY: `dlpi_phdr` points to `dlpi_phnum` program headers.
+            let header = unsafe { &*info.dlpi_phdr.add(i) };
+            if header.p_type == libc::PT_LOAD {
+                let start = bias.wrapping_add(header.p_vaddr as usize);
+                let end = start.wrapping_add(header.p_memsz as usize);
+                found.1 |= (start..end).contains(&found.0);
+            }
+        }
+        // Only the first object is looked at (see above).
+        1
+    }
+    let mut found = (addr as usize, false);
+    // SAFETY: `first` matches the callback type and only reads what the
+    // loader passes; `found` outlives the call.
+    unsafe {
+        libc::dl_iterate_phdr(Some(first), (&raw mut found).cast());
+    }
+    found.1
+}
+
+/// Whether the module `info` describes is the main program: the image dyld
+/// lists first.
+#[cfg(target_os = "macos")]
+fn is_main_image(info: &libc::Dl_info) -> bool {
+    // SAFETY: image 0 is the main executable, loaded for the whole process.
+    // (libc points to the `mach2` crate for this; one call does not need it.)
+    #[allow(deprecated)]
+    let main = unsafe { libc::_dyld_get_image_header(0) };
+    !main.is_null() && std::ptr::eq(main.cast::<libc::c_void>(), info.dli_fbase.cast_const())
 }
 
 /// Keep the module this code is in loaded (see the Unix version).
@@ -290,23 +359,32 @@ pub fn resolve_in(
     module_dir: Option<PathBuf>,
     env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<PathBuf, String> {
-    let candidates = candidates(exe_dir, module_dir, env);
-    let overridden = override_path(env);
-    // Only a search with somewhere else to look skips what cannot run: the
-    // override is the helper, and its failure to start says why.
-    match first_file(&candidates, overridden.is_none()) {
-        // The exact file checked: `Command` would search `PATH` for a bare
-        // relative name instead of taking the one found here.
-        Some(path) => Ok(std::path::absolute(&path).unwrap_or(path)),
-        None => Err(not_found_message(overridden.as_deref(), &candidates)),
+    if let Some(path) = override_path(env) {
+        // Made absolute once, and that very path is checked and returned:
+        // `Command` would search `PATH` for a bare relative name, and a
+        // working directory changed after the check would name another
+        // file. The override is the helper: one that cannot run is reported
+        // when it fails to start.
+        let absolute = std::path::absolute(&path).map_err(|err| {
+            format!(
+                "the tracker helper '{}' ({HELPER_ENV}) has no absolute path: {err}",
+                path.display()
+            )
+        })?;
+        return if absolute.is_file() {
+            Ok(absolute)
+        } else {
+            Err(not_found_message(Some(&path), &[]))
+        };
     }
-}
-
-fn first_file(candidates: &[PathBuf], executable_only: bool) -> Option<PathBuf> {
+    // Every searched candidate is absolute (see `candidates`); one that
+    // cannot run is skipped, since there is somewhere else to look.
+    let candidates = candidates(exe_dir, module_dir, env);
     candidates
         .iter()
-        .find(|path| path.is_file() && (!executable_only || may_execute(path)))
+        .find(|path| path.is_file() && may_execute(path))
         .cloned()
+        .ok_or_else(|| not_found_message(None, &candidates))
 }
 
 /// Whether this process may execute the file at `path`: on Unix, the
@@ -626,6 +704,14 @@ mod tests {
         // from, whatever `argv[0]` says.
         #[cfg(target_os = "linux")]
         assert_eq!(engine_module_dir().as_deref(), running_exe().parent());
+    }
+
+    /// The engine linked into this test executable, as into standalone
+    /// `orender`: the main program counts as pinned.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn the_module_is_pinned_when_linked_into_the_executable() {
+        assert!(pin_module());
     }
 
     #[test]

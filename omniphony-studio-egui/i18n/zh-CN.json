@@ -121,7 +121,7 @@
   "help.heatmap.gammaAccumulate": "应用于累积能量分量的伽马；越高越压缩低值。",
   "help.heatmap.gammaMip": "应用于峰值分量的伽马；越高越压缩低值。",
   "help.binaural.hrtf": "用于在耳机上空间化的头相关传输函数（HRTF）。KEMAR（实测）是在仿真头上实测的数据集；Synthetic 是轻量的解析模型；SOFA 文件加载你自己的 .sofa（个性化 HRTF 的头外定位远胜通用的 — 参见 sofacoustics.org）。",
-  "help.binaural.brirHeadTracking": "选择将房间中测得的哪些头部朝向保留在内存中。“跟随头部跟踪”会在设置了头部跟踪地址时保留全部朝向，否则只保留面向扬声器的朝向。“全部”和“仅正面”则强制使用对应选项。完整数据集可能占用数百 MB，单个朝向只需几 MB。",
+  "help.binaural.brirHeadTracking": "选择将房间中测得的哪些头部朝向保留在内存中。“跟随头部跟踪”会在使用头部跟踪时（OSC 下设置了头部跟踪地址，或选择了跟踪器来源）保留全部朝向，否则只保留面向扬声器的朝向。“全部”和“仅正面”则强制使用对应选项。完整数据集可能占用数百 MB，单个朝向只需几 MB。",
   "help.binaural.brirMaxLength": "保留的房间响应的最大时长，单位为秒；“完整”保留按尾部阈值截断后剩余的全部内容。响应越短，每个采样所需的计算量越少。",
   "help.binaural.brirTailFloor": "尾部截断阈值相对于响应总能量低多少分贝。60 dB 会保留可听见的衰减部分；值越小，保留的尾部越少。",
   "help.binaural.headRadius": "听者头部半径（厘米）。设定双耳间的时间／电平差；与你自己的头部匹配可获得更清晰的定位（平均 ≈ 8.75 cm）。",

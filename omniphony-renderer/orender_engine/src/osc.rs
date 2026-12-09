@@ -14,6 +14,7 @@ mod decode;
 mod dispatch;
 mod export;
 mod gaintable;
+mod hrtf_upload;
 mod inbound;
 mod measurement;
 mod metadata_emit;
@@ -30,7 +31,10 @@ mod transport;
 pub use self::telemetry::MeterTimings;
 
 use self::client_registry::OscClientRegistry;
-use self::dispatch::{ControlOutcome, RealtimeSeqState, handle_control_message};
+use self::dispatch::{
+    ControlOutcome, RealtimeSeqState, handle_control_message, hrtf_upload_peer_closed,
+    hrtf_upload_waited,
+};
 use self::export::{broadcast_live_state, send_live_state_to};
 use self::gaintable::GaintableCache;
 use self::peer::Peer;
@@ -420,6 +424,9 @@ pub struct OscSender {
     /// another instance; the first `start_listener` of a process follows the
     /// engine's own startup load, which already consumed any sidecar.
     adopt_live_on_listen: bool,
+    /// Signalled by the listener `resume` started once it has applied the
+    /// handed-off live state; `resume` waits on it.
+    adopted: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 /// Receive buffer of the control listener: larger than any UDP payload, so no
@@ -568,6 +575,7 @@ impl OscSender {
             listener_bound: false,
             stream_bound: false,
             adopt_live_on_listen: false,
+            adopted: None,
         })
     }
 
@@ -681,11 +689,23 @@ impl OscSender {
         // re-acquire the port re-arms standby, and the next attempt must still
         // adopt the handoff.
         let adopt_live = std::mem::take(&mut self.adopt_live_on_listen);
+        // Dropped by the listener once the adoption is done (or if the
+        // thread never runs it), which is what `resume` waits for.
+        let adoption_done = adopt_live.then(|| {
+            let (done, adopted) = std::sync::mpsc::sync_channel::<()>(0);
+            self.adopted = Some(adopted);
+            done
+        });
 
         let handle = std::thread::Builder::new()
             .name("osc-listener".into())
             .spawn(move || {
                 let mut realtime_seq = RealtimeSeqState::default();
+                // The SOFA upload in progress, if any: this thread's, so it
+                // goes when the listener does (standby, shutdown).
+                let mut hrtf_upload = hrtf_upload::HrtfUpload::with_idle_timeout(
+                    hrtf_upload::listener_idle_timeout(),
+                );
                 let mut measurement = control.as_ref().map(|ctrl|
                     measurement::Service::new(Arc::clone(ctrl), instance_epoch, host_handler.clone()));
                 // Serialized gain table is cached here and shared with the
@@ -724,6 +744,7 @@ impl OscSender {
                         );
                     }
                 }
+                drop(adoption_done);
 
                 // This loop follows `render_layout_outdated` (below) and tells
                 // the clients; the renderer's own follower stands down while
@@ -851,8 +872,16 @@ impl OscSender {
                             );
                         }
                     }
-                    match inbound.recv_timeout(Duration::from_millis(200)) {
-                        Ok(inbound::Inbound { bytes, from }) => {
+                    let wait_started = std::time::Instant::now();
+                    let received = inbound.recv_timeout(Duration::from_millis(200));
+                    // Before the packet is dispatched: one that comes after
+                    // an upload's idle time does not revive it.
+                    hrtf_upload_waited(&mut hrtf_upload, wait_started.elapsed());
+                    match received {
+                        Ok(inbound::Inbound::Closed(peer)) => {
+                            hrtf_upload_peer_closed(&mut hrtf_upload, &peer);
+                        }
+                        Ok(inbound::Inbound::Packet { bytes, from }) => {
                             let src = &from;
                             let len = bytes.len();
                             match decode::decode_datagram(&bytes) {
@@ -982,6 +1011,7 @@ impl OscSender {
                                             ctrl,
                                             host_handler.as_ref(),
                                             &mut realtime_seq,
+                                            &mut hrtf_upload,
                                             &socket,
                                             &clients,
                                             &gaintable_cache,
@@ -1149,6 +1179,8 @@ impl OscSender {
 
     /// Resume from standby: stop the resume-watch thread and re-acquire the RX
     /// port (re-binding `rx_port`, asking any lingering holder to yield).
+    /// With the port taken, returns once the listener has adopted the live
+    /// state the departing host handed off (at most 10 s).
     pub fn resume(&mut self) -> Result<()> {
         self.standby_stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.standby_thread.lock().unwrap().take() {
@@ -1162,7 +1194,17 @@ impl OscSender {
         // silently discard everything done while the other host held the port.
         self.adopt_live_on_listen = true;
         let rx_port = self.rx_port;
-        self.start_listener(rx_port, true)
+        let started = self.start_listener(rx_port, true);
+        // Return once the listener has applied the handed-off state: what
+        // the caller does next (the engine takes its head tracker back)
+        // must follow the returned settings, not the pre-yield ones.
+        if let Some(adopted) = self.adopted.take()
+            && adopted.recv_timeout(Duration::from_secs(10))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            log::warn!("standby resume: the handed-off state took over 10 s to apply");
+        }
+        started
     }
 
     /// Whether the OSC RX listener is currently bound and running. After

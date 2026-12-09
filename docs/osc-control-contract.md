@@ -394,9 +394,9 @@ values are dropped.
 | `/control/output_mode` | s | `speaker` (render to the layout) \| `binaural` (stereo for headphones). Registry option `output_mode`. |
 | `/control/binaural_mode` | s | `direct` (one HRIR pair per object) \| `cascaded` (pan onto a virtual layout, binauralise its speakers). Registry option `binaural_mode`. |
 | `/control/binaural/hrir_source` | s | `synthetic` \| `saf_kemar` \| `sofa[:<path>]` \| `brir[:<path>]` \| `pinna[:<preset>:<d_scale %>:<depth %>]` \| `prtf[:<freq_scale %>:<depth %>]`. Registry option `hrir_source` (group `hrir_source`). With `brir` on the headphones, once the set is loaded the render pans onto the set's own loudspeakers (one per emitter, plus a direct `LFE`; no per-speaker gain, mute, delay or band) instead of the editable layout, which is kept as is: `/state/renderer` carries them as `binaural.brir.layout` (layout-state shape, `null` otherwise) and `binaural.brir.layoutError` says why a set's loudspeakers cannot be used. The render then pans in the set's measured room rather than the user's room ratio (#803): the loudspeakers are placed as fractions of the box the file states (`RoomCornerA`/`RoomCornerB`, grown to hold them) or, without one, of a box estimated around them, and `binaural.brir.room` publishes that room (`boxM`, `estimated`, and `ratio` in the `roomRatio` shape with `scaleM` the metres to one unit; `null` with `layout`). A `room_ratio` write changes nothing of that render. |
-| `/control/binaural/hrtf_upload/begin` | name s, total_bytes int | Start uploading a SOFA file (≤ 1 GiB; one upload at a time). |
-| `/control/binaural/hrtf_upload/chunk` | index int, blob | One chunk, in order. |
-| `/control/binaural/hrtf_upload/end` | chunk_count int | Finish: the file is written to `hrtf/` next to the default config file and selected as the `sofa` source. |
+| `/control/binaural/hrtf_upload/begin` | name s, total_bytes int | Start uploading a SOFA file (≤ 1 GiB; one upload at a time). The upload belongs to the sender that began it: the source address and port of its datagrams, or its stream connection. A new `begin`, from it or from another client, replaces the one in progress (the newer upload wins, so a client that died mid-upload never keeps the others waiting). A client that moves to another link or port mid-upload is another sender: it begins again. An upload the engine waited 30 s for a chunk of (the time it spends waiting for packets, so an engine too busy to wait expires nothing), or whose stream connection closed, is dropped and its memory released. A name that is not a `.sofa` file name of at most 255 bytes, or a size out of range, is refused (`invalid_arguments`) and drops the sender's own upload in progress, if any. The three upload controls are dispatched as plain messages only, never from inside a bundle, and are refused like every control (`not_allowed`) while a measurement session owns the renderer. |
+| `/control/binaural/hrtf_upload/chunk` | index int, blob | One chunk, in order, from the sender that began the upload. From any other sender it is refused (`not_allowed`, or `invalid_arguments` when its arguments are malformed) and the upload is untouched. The owner's chunk out of order or past `total_bytes` drops the upload and is refused (`invalid_arguments`), as is a chunk when no upload is in progress. |
+| `/control/binaural/hrtf_upload/end` | chunk_count int | Finish: the file is written to `hrtf/` next to the default config file (whole, under another name, before it takes its own; a regular file of that name already there keeps its access permissions, and is not replaced when the engine may not write it) and selected as the `sofa` source. Only the upload's own sender ends it: from any other sender an `end`, matching or not, is refused (`not_allowed`) and the upload is untouched. The owner's `end` whose count or received size does not match drops the upload, selects nothing and is refused (`invalid_arguments`), as is a complete upload the engine could not write. A non-negative count with no upload in progress is refused (`invalid_arguments`). A negative count (`-1`) gives an upload up, with three outcomes: from the upload's own sender, the upload is dropped and nothing is selected (not a refusal); with no upload in progress, nothing happens (not a refusal); with another sender's upload in progress, it is refused (`not_allowed`) and that upload is untouched. |
 | `/control/binaural/unit_scale` | f `[0.01,100]` m | Metres per ADM unit. Registry option `binaural_unit_scale_m`. |
 | `/control/binaural/head_radius` | f `[0.05,0.15]` m | Head radius for the ITD model. Registry option `binaural_head_radius_m`. |
 | `/control/binaural/ear_gain` | ear int (`0` L, `1` R), f `[0,4]` | Headphone output gain per ear. Hand-wired (one ear by index); both ears at once is the registry option `binaural_ear_gains`. |
@@ -414,7 +414,7 @@ values are dropped.
 | `/control/binaural/diffuse_field_eq` | int bool | Diffuse-field equalisation of the HRIR set. Registry option `binaural_diffuse_field_eq`. |
 | `/control/binaural/air_absorption` | int bool | Distance-dependent air absorption. Registry option `binaural_air_absorption`. |
 | `/control/binaural/sphere_coordinates` | int bool | Read room coordinates on the listener's sphere rather than in the room cube (direct path only). Registry option `binaural_sphere_coordinates`. |
-| `/control/binaural/brir/head_tracking` | int bool, or `auto` | Which measured head orientations of a room response stay resident: all (`1`), front only (`0`), or `auto` (all when a head-tracking address is set). Registry option `brir_head_tracking` (`auto` \| `on` \| `off`; group `brir`). |
+| `/control/binaural/brir/head_tracking` | int bool, or `auto` | Which measured head orientations of a room response stay resident: all (`1`), front only (`0`), or `auto` (all while head tracking is in use: an OSC address with the `osc` source, or the `nx` or `sony` source). Registry option `brir_head_tracking` (`auto` \| `on` \| `off`; group `brir`). |
 | `/control/binaural/brir/max_length` | f `[0,10]` s | Truncate the room response (`0` = whole). Registry option `brir_max_length_s` (group `brir`). |
 | `/control/binaural/brir/tail_floor` | f `[20,120]` dB | Cut the tail this far below the response's energy. Registry option `brir_tail_floor_db` (group `brir`). |
 | `/control/binaural/hrir_update_lattice` | s | `exact` \| `fine` \| `balanced` \| `coarse` — how far an object must turn before its HRIR is rebuilt. Registry option alias (see [Live options](#live-options)). |
@@ -611,6 +611,21 @@ snapshot, but none commits the user's unsaved edits
 | `/control/profile/create` | name s | Create a profile from the current state, unsaved edits included; the active profile's file and unsaved state are untouched. |
 | `/control/profile/delete` | name s | Delete a profile. Unsaved edits stay pending. |
 | `/control/profile/rename` | old s, new s | Rename a profile. Unsaved edits stay pending. |
+
+A name that comes in — `create`'s, `rename`'s `new` — is trimmed, and refused
+when it is then empty or longer than **64 bytes** of UTF-8
+(`PROFILE_NAME_MAX_BYTES`): the refusal goes out on
+`/state/config/save_error`, without the name, and nothing changes. The limit
+bounds what one name adds to `/state/profiles` (387 bytes at most, once JSON
+has escaped it) and keeps the name usable as a directory. It is a limit per
+name, not on the list: the number of profiles is not capped, so a large enough
+list still outgrows a datagram: 160 names of the longest, most escaped kind
+fit, as do about 900 names of 64 bytes that need no escaping, and not many
+more of either.
+Names a `config.yaml` already holds are not checked: a longer one written by
+an earlier build still loads and can be switched to, renamed and deleted, but
+`/state/profiles` may then be too large for a datagram client until it is
+renamed.
 
 ### Layout
 
@@ -913,16 +928,19 @@ these: it applied a recenter even before any pose had arrived, and only logged
 a refused or malformed calibration step.
 
 There is no address or `config.yaml` key for the helper's path: the helper is
-an executable the engine starts, and the configuration file and the control
-port are shared by every local account, so neither may choose what another
-account's player runs. The engine finds `omniphony-tracker` where it is
+an executable the engine starts, the control port is open to every local
+account, and the configuration file may be shared too (machine-wide by
+default on Windows; a per-user file by default on Unix), so neither may choose
+what another account's engine runs. The engine finds `omniphony-tracker` where it is
 installed: next to the executable, next to the engine library (the loaded
 module's folder, the folder of `$ORENDER_LIBRARY`, then the per-user engine
 directory), then `PATH`, only in absolute folders and, on Unix, skipping a
 file it cannot execute. A developer points it at another build with the environment
 variable `ORENDER_TRACKER_HELPER` (the helper's full path), which only the
 user who launches the engine controls and which is then the only place
-looked at.
+looked at. Standalone `orender` running as a Windows service (LocalSystem)
+starts no helper at all: those folders may be writable by the accounts that
+reach its control port, so a helper source is reported as `error` there.
 
 The engine starts the helper while the options select `nx` or `sony` with the
 binaural output, as
@@ -951,7 +969,7 @@ the `osc` source the engine starts no thread and no process for it.
 | `scanning`, `connecting`, `waiting` | As the helper reports: looking for the device, connecting to it, waiting for its first packet. |
 | `receiving` | Poses arrive; `device` and `battery` when the helper knows them. |
 | `stale` | The device stopped sending for 2 s. |
-| `error` | What the helper reported, or why it exited and when it is retried. |
+| `error` | What the helper reported, or why it exited and when it is retried; under the Windows service, that no helper is started. |
 
 A status is shown only under the options of the helper it is about: from
 the write that changes the source, the Sony port or the output on, the
