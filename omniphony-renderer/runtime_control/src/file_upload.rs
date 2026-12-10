@@ -63,6 +63,9 @@ struct Upload<O> {
     owner: O,
     store: Store,
     name: String,
+    /// The id its client gave it at `begin` (empty if none), echoed in its
+    /// outcome so that the client knows the outcome is its own.
+    id: String,
     total: u64,
     written: u64,
     chunks: u32,
@@ -115,12 +118,44 @@ impl<O> Default for FileUpload<O> {
     }
 }
 
-fn outcome(effects: &mut ControlEffects, store: &str, name: &str, status: &str, message: &str) {
+/// The longest upload id a client may give: what it carries back.
+pub const MAX_UPLOAD_ID: usize = 64;
+
+/// The upload id in `arg`, if it is one: up to [`MAX_UPLOAD_ID`] visible
+/// ASCII characters. Anything else is no id.
+fn upload_id(arg: Option<&OscType>) -> String {
+    match arg {
+        Some(OscType::String(id))
+            if !id.is_empty()
+                && id.len() <= MAX_UPLOAD_ID
+                && id.bytes().all(|b| b.is_ascii_graphic()) =>
+        {
+            id.clone()
+        }
+        _ => String::new(),
+    }
+}
+
+/// `/state/file/upload [store, name, status, message, id?]`: `id` only when
+/// the upload's client gave one.
+fn outcome(
+    effects: &mut ControlEffects,
+    store: &str,
+    name: &str,
+    status: &str,
+    message: &str,
+    id: &str,
+) {
+    let fields: &[&str] = if id.is_empty() {
+        &[store, name, status, message]
+    } else {
+        &[store, name, status, message, id]
+    };
     effects.broadcasts.push(BroadcastUpdate {
         addr: c::STATE_FILE_UPLOAD.to_string(),
         value: BroadcastValue::Args(
-            [store, name, status, message]
-                .into_iter()
+            fields
+                .iter()
                 .map(|text| OscType::String(text.to_string()))
                 .collect(),
         ),
@@ -260,6 +295,7 @@ impl<O: PartialEq> FileUpload<O> {
         let name = parse_string_arg(msg.args.get(1)).unwrap_or_default();
         let name = name.as_str();
         let total = total_bytes(msg.args.get(2));
+        let id = upload_id(msg.args.get(3));
         let opened = (|| {
             let store = Store::from_name(&store_name)
                 .ok_or_else(|| format!("unknown store {store_name:?}"))?;
@@ -296,6 +332,7 @@ impl<O: PartialEq> FileUpload<O> {
                         &replaced.name,
                         "error",
                         &format!("dropped: a new upload was begun by {by}"),
+                        &replaced.id,
                     );
                 }
                 let started = format!(
@@ -310,6 +347,7 @@ impl<O: PartialEq> FileUpload<O> {
                     owner: sender,
                     store,
                     name: name.to_string(),
+                    id: id.clone(),
                     total,
                     written: 0,
                     chunks: 0,
@@ -329,10 +367,11 @@ impl<O: PartialEq> FileUpload<O> {
                         &dropped.name,
                         "error",
                         "dropped: its client began another upload, which was refused",
+                        &dropped.id,
                     );
                 }
                 let dropped_log = effects.log_message.take();
-                outcome(&mut effects, &store_name, name, "error", &message);
+                outcome(&mut effects, &store_name, name, "error", &message, &id);
                 if let Some(dropped_log) = dropped_log {
                     effects.log_message = effects
                         .log_message
@@ -379,6 +418,7 @@ impl<O: PartialEq> FileUpload<O> {
                         &upload.name,
                         "error",
                         &format!("dropped: {message}"),
+                        &upload.id,
                     );
                 }
             }
@@ -399,7 +439,7 @@ impl<O: PartialEq> FileUpload<O> {
         }
         let mut upload = self.open.take().ok_or(Refusal::NoTransfer)?;
         let mut effects = ControlEffects::default();
-        let (store, name) = (upload.store, upload.name.clone());
+        let (store, name, id) = (upload.store, upload.name.clone(), upload.id.clone());
         let finished = (|| {
             if u32::try_from(*chunks) != Ok(upload.chunks) || upload.written != upload.total {
                 return Err(format!(
@@ -424,12 +464,12 @@ impl<O: PartialEq> FileUpload<O> {
         })();
         let stored = match finished {
             Ok(target) => {
-                outcome(&mut effects, store.name(), &name, "stored", "");
+                outcome(&mut effects, store.name(), &name, "stored", "", &id);
                 listing(&mut effects, &upload.dir, store);
                 Some((store, target))
             }
             Err(message) => {
-                outcome(&mut effects, store.name(), &name, "error", &message);
+                outcome(&mut effects, store.name(), &name, "error", &message, &id);
                 None
             }
         };
@@ -466,6 +506,7 @@ impl<O: PartialEq> FileUpload<O> {
             &up.name,
             "error",
             &format!("dropped at {}/{} bytes: {why}", up.written, up.total),
+            &up.id,
         );
         Some(effects)
     }
@@ -616,6 +657,59 @@ mod tests {
                 )
                 .map(|ended| ended.effects)
         }
+    }
+
+    /// The id a client gives its upload comes back in every outcome of it,
+    /// so that among the outcomes every client receives it knows its own;
+    /// an upload begun without one is answered as before.
+    #[test]
+    fn an_upload_id_comes_back_in_its_outcome() {
+        let stores = Stores::new("id");
+        let mut up = Slot::new(&stores);
+        let ids = |effects: &ControlEffects| -> Vec<Option<String>> {
+            effects
+                .broadcasts
+                .iter()
+                .filter(|u| u.addr == c::STATE_FILE_UPLOAD)
+                .map(|u| match &u.value {
+                    BroadcastValue::Args(args) => match args.get(4) {
+                        Some(OscType::String(id)) => Some(id.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+        let begin = |up: &mut Slot, who, id: &str| {
+            up.slot.begin(
+                who,
+                &msg(
+                    c::CONTROL_FILE_UPLOAD_BEGIN,
+                    vec![
+                        s("filters"),
+                        s("left.wav"),
+                        OscType::Int(WAV.len() as i32),
+                        s(id),
+                    ],
+                ),
+                Some(&stores.0),
+            )
+        };
+        assert!(ids(&begin(&mut up, A, "studio-1")).is_empty());
+        // Displaced by another client: its outcome carries its own id.
+        assert_eq!(
+            ids(&begin(&mut up, B, "studio-2")),
+            [Some("studio-1".into())]
+        );
+        up.chunk(B, 0, WAV).unwrap();
+        assert_eq!(ids(&up.end(B, 1).unwrap()), [Some("studio-2".into())]);
+        // A refused begin carries the id it was sent with.
+        assert_eq!(ids(&up.begin_in(A, "filters", "x.txt", 4)), [None]);
+        // An id that is not one is no id.
+        let long = "x".repeat(MAX_UPLOAD_ID + 1);
+        assert!(ids(&begin(&mut up, A, &long)).is_empty());
+        up.chunk(A, 0, WAV).unwrap();
+        assert_eq!(ids(&up.end(A, 1).unwrap()), [None]);
     }
 
     #[test]
