@@ -18,7 +18,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
 
 use super::OscSender;
-use super::test_support::{SERIAL, free_port, test_sender};
+use super::test_support::{SERIAL, free_port_on_both, listen_on_both, test_sender};
 
 /// One OSC stream connection, plain or inside TLS.
 struct Wire<S> {
@@ -181,15 +181,12 @@ impl Bench {
         sender.attach_renderer_control(Arc::clone(&control));
         sender.set_remote_control(Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
         sender.set_remote_control_dir(dir.clone());
-        let mut port = 0;
-        for _ in 0..8 {
-            port = free_port();
-            sender.start_listener(port, false).unwrap();
-            if sender.is_listening() {
-                break;
-            }
-        }
-        assert!(sender.is_listening(), "no free port for the test listener");
+        // Both transports: the local client connects over the stream one.
+        let port = listen_on_both(
+            &mut sender,
+            std::iter::repeat_with(free_port_on_both).take(8),
+        )
+        .expect("no port free on both transports for the test listener");
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))

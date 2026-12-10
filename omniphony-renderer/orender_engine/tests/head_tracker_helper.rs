@@ -1023,7 +1023,9 @@ fn tracking_engine(
             port_out: free_udp_port(),
             port_in: osc_port,
             metering: false,
-            bind: std::net::Ipv4Addr::LOCALHOST,
+            // Every interface, as the player's probe binds: on Windows a
+            // loopback bind would share the port with it.
+            bind: std::net::Ipv4Addr::UNSPECIFIED,
             remote_control: None,
         })
         .expect("OSC server");
