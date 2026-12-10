@@ -415,7 +415,9 @@ impl Service {
             };
             if indices.contains(&output.index)
                 || !setting.gain_db.is_finite()
-                || !(-60.0..=24.0).contains(&setting.gain_db)
+                // The ceiling every gain path shares (+12.04 dB): above it
+                // the whole batch is refused, never applied in part.
+                || !(-60.0..=renderer::live_params::MAX_GAIN_DB).contains(&setting.gain_db)
                 || !setting.delay_ms.is_finite()
                 || !(0.0..=MAX_DELAY_MS).contains(&setting.delay_ms)
             {
