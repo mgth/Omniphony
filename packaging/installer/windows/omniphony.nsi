@@ -101,7 +101,7 @@ Var HeldStart      ; the start type of a service held to demand for the upgrade
 !macro Fail MESSAGE
   StrCpy $R9 "${MESSAGE}"
   ${If} $HeldStart != ""
-    StrCpy $R9 "$R9 The renderer service (${SERVICE_NAME}) was set to start by hand for the upgrade and stays so: once an upgrade has moved it to its own account, give it back its start type with `sc config ${SERVICE_NAME} start= $HeldStart`."
+    StrCpy $R9 "$R9 The renderer service (${SERVICE_NAME}) was set to start by hand for the upgrade and stays so until an upgrade completes: running this installer again restores its start type ($HeldStart)."
   ${EndIf}
   DetailPrint "$R9"
   IfSilent +2
@@ -317,12 +317,18 @@ Section "Player, Studio and engine" SecCore
   ; one) is held to start by hand while its files are replaced: an upgrade
   ; interrupted before the account is moved (below, "-Renderer service")
   ; must not boot the new binary as LocalSystem. Its start type comes back
-  ; once the account is checked.
+  ; once the account is checked. It is recorded (HeldServiceStart) before
+  ; the service is changed, so that a run interrupted after the hold leaves
+  ; it for the next run to restore.
   StrCpy $HeldStart ""
   ${If} $0 != ""
   ${AndIf} $Machine == "1"
+    ReadRegStr $6 HKLM "${UNINST_KEY}" "HeldServiceStart"
     ReadRegStr $4 HKLM "SYSTEM\CurrentControlSet\Services\${SERVICE_NAME}" "ObjectName"
-    ${If} $4 != "${SERVICE_ACCOUNT}"
+    ${If} $4 == "${SERVICE_ACCOUNT}"
+      ; Moved by an earlier run that stopped before restoring it.
+      StrCpy $HeldStart $6
+    ${Else}
       ReadRegDWORD $4 HKLM "SYSTEM\CurrentControlSet\Services\${SERVICE_NAME}" "Start"
       ReadRegDWORD $5 HKLM "SYSTEM\CurrentControlSet\Services\${SERVICE_NAME}" "DelayedAutostart"
       ${If} $4 == 2
@@ -330,9 +336,17 @@ Section "Player, Studio and engine" SecCore
         ${If} $5 == 1
           StrCpy $HeldStart "delayed-auto"
         ${EndIf}
+      ${ElseIf} $4 == 3
+        ; Held by an earlier run that stopped: what it recorded, if any.
+        StrCpy $HeldStart $6
       ${EndIf}
       ; A disabled service is left so: holding it to demand would loosen it.
       ${If} $HeldStart != ""
+        ClearErrors
+        WriteRegStr HKLM "${UNINST_KEY}" "HeldServiceStart" "$HeldStart"
+        ${If} ${Errors}
+          !insertmacro Fail "The renderer service's start type could not be recorded before it is held for the upgrade. ${SERVICE_HINT}"
+        ${EndIf}
         nsExec::ExecToLog 'sc.exe config ${SERVICE_NAME} start= demand'
         Pop $5
         ${If} $5 != 0
@@ -565,6 +579,7 @@ Section "-Renderer service"
           !insertmacro Fail "The renderer service is installed on its own account, but its start type could not be set (sc.exe returned $0)."
         ${EndIf}
         WriteRegStr HKLM "${UNINST_KEY}" "Service" "1"
+        DeleteRegValue HKLM "${UNINST_KEY}" "HeldServiceStart"
       ${ElseIf} $HeldStart != ""
         ; Held to demand for the upgrade: on its own account now, it gets
         ; its start type back.
@@ -573,6 +588,7 @@ Section "-Renderer service"
         ${If} $0 != 0
           !insertmacro Fail "The renderer service is on its own account, but its start type ($HeldStart) could not be restored (sc.exe returned $0)."
         ${EndIf}
+        DeleteRegValue HKLM "${UNINST_KEY}" "HeldServiceStart"
       ${EndIf}
     ${EndIf}
   ${EndIf}
