@@ -402,32 +402,29 @@ fn a_successor_that_gets_the_datagram_port_gets_the_stream_port_too() {
             .unwrap()
             .send_to(b"", ("127.0.0.1", port))
             .unwrap();
+        // Probed where the listener binds it (127.0.0.1): a wildcard bind is
+        // allowed beside it on Windows, and would see the port free while
+        // the listener still holds it. The stream port is probed only once
+        // the datagram port is ours: from then on it must already be free,
+        // which is the order `Feeds::join` keeps.
         let deadline = Instant::now() + Duration::from_secs(5);
         let udp = loop {
-            match std::net::UdpSocket::bind(("0.0.0.0", port)) {
+            match std::net::UdpSocket::bind(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
                 Err(e) if Instant::now() > deadline => panic!("never released: {e}"),
                 Err(_) => std::thread::sleep(Duration::from_millis(1)),
             }
         };
         let tcp = std::net::TcpListener::bind(("127.0.0.1", port));
-        let held_then = tcp.is_err();
-        drop(tcp);
+        assert!(
+            tcp.is_ok(),
+            "attempt {attempt}: the datagram port was free while the stream port was not"
+        );
+        drop((udp, tcp));
         if let Some(handle) = sender.listener_thread.lock().unwrap().take() {
             handle.join().unwrap();
         }
         drop(sender);
-        if held_then {
-            // Still taken with the listener gone: another socket of this
-            // test binary holds that number (an ephemeral port of a parallel
-            // test, as seen on Windows), not the listener. Not this race.
-            let foreign = std::net::TcpListener::bind(("127.0.0.1", port)).is_err();
-            assert!(
-                foreign,
-                "attempt {attempt}: the datagram port was free while the stream port was not"
-            );
-        }
-        drop(udp);
     }
 }
 
