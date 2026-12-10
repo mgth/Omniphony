@@ -141,12 +141,11 @@ async fn sessions(
         });
         let found = tokio::select! {
             r = ble::scan_for_match(adapters.current(), opts, &tried) => r,
-            _ = wait_shutdown(shutdown) => {
-                // The dropped scan never reached its own stop: release the
-                // discovery session so BlueZ does not keep it for this client.
-                ble::stop_scan(adapters.current()).await;
-                return Ok(());
-            }
+            // The dropped scan never reached its own stop: BlueZ ends the
+            // discovery with this client's bus connection, on exit. Not
+            // stopped here, where BlueZ may take long enough to answer that
+            // the exit's release of the links made here would never come.
+            _ = wait_shutdown(shutdown) => return Ok(()),
         };
         let target = match found {
             Ok(t) => t,
@@ -205,7 +204,10 @@ async fn sessions(
         // moment, is no longer the one found or made here.
         let watched = match opened.iter().find(|o| o.peripheral.id() == id) {
             Some(o) => Ok(o.link.clone()),
-            None => ble::DeviceLink::open(&target).await,
+            None => match until_shutdown(shutdown, ble::DeviceLink::open(&target)).await {
+                Some(opened) => opened,
+                None => break,
+            },
         };
         let link = match watched {
             Ok(link) => link,
@@ -219,7 +221,10 @@ async fn sessions(
                 continue;
             }
         };
-        let up = link.sync().await.ok().filter(|state| state.connected);
+        let Some(read) = until_shutdown(shutdown, link.sync()).await else {
+            break;
+        };
+        let up = read.ok().filter(|state| state.connected);
         let held = if let Some(state) = up {
             info!(?name, %address, "tracker already connected — reusing link");
             // Up for a connection asked for here and given up on: made here.

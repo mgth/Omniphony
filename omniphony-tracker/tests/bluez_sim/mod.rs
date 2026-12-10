@@ -5,7 +5,9 @@
 //! What it models on purpose, because the helper depends on it:
 //! - a device is listed from a cache whether or not it is awake; only one heard
 //!   by a running discovery has an RSSI (unless it keeps an earlier one,
-//!   `rssi_retained`), and each advertisement heard is signalled;
+//!   `rssi_retained`); its RSSI is signalled when it is first heard since
+//!   every discovery stopped, not at each advertisement (BlueZ only signals
+//!   a change of several dB, and none for an RSSI kept from before);
 //! - `Connect` stays pending until the device wakes; another request meanwhile
 //!   gets `InProgress`; a pending one outlives its client's reply timeout;
 //! - `Disconnect` is device-wide: it drops every client's link, and cancels a
@@ -46,8 +48,6 @@ const CHARS: [(&str, &str, &str, &str, &[&str]); 3] = [
 const CONNECT_TIME: Duration = Duration::from_millis(100);
 /// Pose period of a streaming device (50 Hz).
 const FRAME: Duration = Duration::from_millis(20);
-/// How often an awake device's advertisement is heard by a discovery.
-const ADVERTISING: Duration = Duration::from_millis(100);
 /// The client name another discovering client is known by.
 pub const OTHER_CLIENT: &str = ":other";
 
@@ -100,6 +100,8 @@ pub struct Device {
     pub retain_notify: bool,
     /// Refuse this many start / stop commands.
     pub refuse_write: u32,
+    /// Its RSSI was signalled since the last discovery stopped.
+    rssi_signalled: bool,
     /// Refuse this many `StartNotify` calls (`u32::MAX`: all).
     pub refuse_notify: u32,
     /// Refuse this many `Disconnect` calls, the link staying up.
@@ -193,8 +195,6 @@ struct Adapter {
     /// Answer this many `StartDiscovery` calls with a timeout, the discovery
     /// started all the same.
     ambiguous_start: u32,
-    /// When advertisements were last signalled.
-    advertised: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -203,6 +203,8 @@ struct State {
     log: Vec<String>,
     /// Replies not sent yet.
     delayed: Vec<(Instant, Message)>,
+    /// Objects removed, whose removal is not signalled yet.
+    removed: Vec<String>,
     stop: bool,
 }
 
@@ -296,6 +298,20 @@ impl Sim {
 
     pub fn remove_adapter(&self, adapter: &str) {
         self.lock().adapters.remove(adapter);
+    }
+
+    /// Device `n` is removed (`bluetoothctl remove`): its object goes, with
+    /// its link, and its removal is signalled.
+    pub fn remove_device(&self, adapter: &str, n: u8) {
+        let node = format!("dev_AA_BB_CC_DD_EE_{n:02X}");
+        let mut state = self.lock();
+        state
+            .adapters
+            .get_mut(adapter)
+            .unwrap()
+            .devices
+            .remove(&node);
+        state.removed.push(format!("/org/bluez/{adapter}/{node}"));
     }
 
     /// An awake Nx tracker on `adapter`, as `edit` changes it. Returns its
@@ -464,18 +480,47 @@ fn tick(conn: &Connection, state: &mut State) {
     for (_, reply) in state.delayed.extract_if(.., |(due, _)| now >= *due) {
         let _ = conn.send(reply);
     }
+    for path in state.removed.drain(..) {
+        let signal = Message::new_signal(
+            "/",
+            "org.freedesktop.DBus.ObjectManager",
+            "InterfacesRemoved",
+        )
+        .unwrap()
+        .append2(
+            dbus::Path::from(path),
+            vec!["org.bluez.Device1".to_string()],
+        );
+        let _ = conn.send(signal);
+    }
     for (a, adapter) in &mut state.adapters {
-        // Every awake device a discovery hears advertises its RSSI.
-        let due = adapter.advertised.is_none_or(|t| now >= t + ADVERTISING);
-        if due && !adapter.discovering.is_empty() {
-            adapter.advertised = Some(now);
-            for (node, device) in &adapter.devices {
-                if device.awake && !device.connected && !device.ghost && listed(adapter, device) {
-                    let mut changed = PropMap::new();
-                    put(&mut changed, "RSSI", -50_i16);
-                    let path = format!("/org/bluez/{a}/{node}");
-                    emit(conn, &path, "org.bluez.Device1", changed);
-                }
+        // An awake device is signalled when a discovery first hears it,
+        // since every discovery stopped (its RSSI then went from none to
+        // some); a steady one is not signalled again.
+        if adapter.discovering.is_empty() {
+            for device in adapter.devices.values_mut() {
+                device.rssi_signalled = false;
+            }
+        } else {
+            let heard: Vec<String> = adapter
+                .devices
+                .iter()
+                .filter(|(_, d)| {
+                    d.awake
+                        && !d.connected
+                        && !d.ghost
+                        && !d.rssi_signalled
+                        && !d.rssi_retained
+                        && listed(adapter, d)
+                })
+                .map(|(node, _)| node.clone())
+                .collect();
+            for node in heard {
+                adapter.devices.get_mut(&node).unwrap().rssi_signalled = true;
+                let mut changed = PropMap::new();
+                put(&mut changed, "RSSI", -50_i16);
+                let path = format!("/org/bluez/{a}/{node}");
+                emit(conn, &path, "org.bluez.Device1", changed);
             }
         }
         for (node, device) in &mut adapter.devices {

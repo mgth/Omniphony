@@ -136,7 +136,10 @@ BlueZ's `Disconnect` drops the link for every application, so the helper only
 releases a link its own request brought up, as BlueZ's answers and signals
 show it; a link found up, or brought up by another application (another
 helper streaming from the same tracker), is left up. Its notification
-subscription is released whenever it leaves a tracker.
+subscription is released whenever it leaves a tracker. One limit: a link its
+request brought up is released when it leaves, even if another application
+that asked for the same link meanwhile (BlueZ answered it "in progress")
+streams over it; that application has to connect again.
 
 The `a015` notification carries a unit quaternion as four little-endian
 `int16` in Q1.14 (`x, y, z, w`) followed by a constant `00 03`. The start

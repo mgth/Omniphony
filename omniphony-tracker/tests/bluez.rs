@@ -716,6 +716,25 @@ fn the_subscription_is_released_when_the_helper_leaves_a_tracker() {
     helper.first_pose(&sim, 10 * SECOND);
 }
 
+/// A tracker removed from BlueZ while it streams ends the session at once,
+/// without waiting for a silent link to be checked.
+#[test]
+fn a_removed_tracker_ends_the_session_at_once() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    let removed = Instant::now();
+    sim.remove_device("hci0", 1);
+    wait(2 * SECOND, || {
+        helper
+            .lines_since(removed)
+            .iter()
+            .any(|l| l.contains("connection to the tracker lost"))
+    })
+    .unwrap_or_else(|| panic!("{}\n{}", sim.log(), helper.statuses()));
+}
+
 #[test]
 fn a_lost_link_comes_back() {
     let sim = Sim::new(&["hci0"]);

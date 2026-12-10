@@ -27,9 +27,12 @@
 //! known of whose link comes up, and an unknown link is not this process's.
 
 use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use btleplug::api::Peripheral as _;
 use btleplug::platform::Peripheral;
@@ -44,11 +47,9 @@ const BLUEZ: &str = "org.bluez";
 const DEVICE: &str = "org.bluez.Device1";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 /// How long BlueZ has to answer a request's read, a [`DeviceLink::sync`] or
-/// a `Disconnect`; also how long opening the watch may take.
+/// a `Disconnect` (then they fail); also how long opening the watch may take.
+/// `Connect` itself has no limit: BlueZ answers it once the link is made.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long the watch's thread waits for the bus before it looks for new
-/// commands.
-const POLL: Duration = Duration::from_millis(5);
 
 /// What is known of the device's link.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,6 +104,8 @@ pub struct DeviceLink {
 
 struct Inner {
     commands: Sender<Command>,
+    /// Wakes the thread for a command: it sleeps on the bus otherwise.
+    wake: UnixStream,
     state: watch::Receiver<LinkState>,
     /// Why the last request BlueZ took failed, until it is read.
     failure: Arc<Mutex<Option<btleplug::Error>>>,
@@ -122,12 +125,16 @@ impl DeviceLink {
         let (opened, opening) = oneshot::channel();
         let failure = Arc::new(Mutex::new(None));
         let failed = Arc::clone(&failure);
+        let (wake, woken) = UnixStream::pair().map_err(NxError::Output)?;
+        for end in [&wake, &woken] {
+            end.set_nonblocking(true).map_err(NxError::Output)?;
+        }
         std::thread::Builder::new()
             .name("bluez-device".into())
             .spawn(move || match Watcher::open(path, failed) {
                 Ok((watcher, state)) => {
                     let _ = opened.send(Ok(state));
-                    watcher.run(inbox);
+                    watcher.run(inbox, woken);
                 }
                 Err(e) => {
                     let _ = opened.send(Err(e));
@@ -142,6 +149,7 @@ impl DeviceLink {
         Ok(Self {
             inner: Arc::new(Inner {
                 commands,
+                wake,
                 state,
                 failure,
             }),
@@ -170,6 +178,8 @@ impl DeviceLink {
     async fn ask<T>(&self, command: impl FnOnce(oneshot::Sender<T>) -> Command) -> Option<T> {
         let (tx, rx) = oneshot::channel();
         self.inner.commands.send(command(tx)).ok()?;
+        // A full pipe already wakes it.
+        let _ = (&self.inner.wake).write(&[1]);
         rx.await.ok()
     }
 
@@ -204,8 +214,8 @@ struct Watcher {
     publish: watch::Sender<LinkState>,
     failure: Arc<Mutex<Option<btleplug::Error>>>,
     request: Request,
-    /// Calls sent and not answered yet, by serial.
-    waiting: HashMap<u32, Waiter>,
+    /// Calls sent and not answered yet, by serial, with when they were sent.
+    waiting: HashMap<u32, (Instant, Waiter)>,
 }
 
 enum Request {
@@ -245,7 +255,7 @@ impl Watcher {
                 "type='signal',sender='{BLUEZ}',path='{path}',interface='{PROPERTIES}',member='PropertiesChanged'"
             ),
             format!(
-                "type='signal',sender='{BLUEZ}',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved',arg0='{path}'"
+                "type='signal',sender='{BLUEZ}',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved',arg0path='{path}'"
             ),
             format!(
                 "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{BLUEZ}'"
@@ -288,7 +298,10 @@ impl Watcher {
         Ok((watcher, receiver))
     }
 
-    fn run(mut self, inbox: Receiver<Command>) {
+    /// Until the last handle goes: sleeps on the bus and the wake-up pipe,
+    /// or until the next answer is overdue.
+    fn run(mut self, inbox: Receiver<Command>, mut woken: UnixStream) {
+        let bus = self.channel.watch().fd;
         loop {
             loop {
                 match inbox.try_recv() {
@@ -298,7 +311,8 @@ impl Watcher {
                     Err(TryRecvError::Disconnected) => return,
                 }
             }
-            if self.channel.read_write(Some(POLL)).is_err() {
+            self.channel.flush();
+            if self.channel.read_write(Some(Duration::ZERO)).is_err() {
                 self.gone();
                 self.publish();
                 self.fail_all();
@@ -312,7 +326,69 @@ impl Watcher {
             while let Some(message) = self.channel.pop_message() {
                 self.message(message);
             }
+            self.expire();
             self.publish();
+            let timeout = self.next_deadline().map_or(-1, |due| {
+                let left = due.saturating_duration_since(Instant::now());
+                // Rounded up: woken before it, the wait would only spin.
+                left.as_millis().min(i32::MAX as u128) as i32 + 1
+            });
+            let mut fds = [
+                libc::pollfd {
+                    fd: bus,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: woken.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: two valid descriptors, kept open for the call.
+            unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+            let mut drained = [0_u8; 64];
+            while matches!(woken.read(&mut drained), Ok(n) if n > 0) {}
+        }
+    }
+
+    /// When the oldest answer still awaited (but `Connect`'s) is overdue.
+    fn next_deadline(&self) -> Option<Instant> {
+        self.waiting
+            .values()
+            .filter(|(_, waiter)| !matches!(waiter, Waiter::Connect))
+            .map(|(sent, _)| *sent + REPLY_TIMEOUT)
+            .min()
+    }
+
+    /// Fail the calls BlueZ did not answer in time. Their answers, if they
+    /// come, are ignored.
+    fn expire(&mut self) {
+        let now = Instant::now();
+        let overdue: Vec<u32> = self
+            .waiting
+            .iter()
+            .filter(|(_, (sent, waiter))| {
+                !matches!(waiter, Waiter::Connect) && now >= *sent + REPLY_TIMEOUT
+            })
+            .map(|(serial, _)| *serial)
+            .collect();
+        for serial in overdue {
+            let Some((_, waiter)) = self.waiting.remove(&serial) else {
+                continue;
+            };
+            match waiter {
+                Waiter::Connect => {}
+                Waiter::RequestRead => self.request_read(None),
+                Waiter::Disconnect(reply) => {
+                    self.publish();
+                    let _ = reply.send(Err(btleplug::Error::TimedOut(REPLY_TIMEOUT)));
+                }
+                Waiter::Sync(reply) => {
+                    self.publish();
+                    let _ = reply.send(Err(NxError::Bus("BlueZ did not answer in time".into())));
+                }
+            }
         }
     }
 
@@ -329,7 +405,7 @@ impl Watcher {
     fn send(&mut self, message: Message, waiter: Waiter) -> bool {
         match self.channel.send(message) {
             Ok(serial) => {
-                self.waiting.insert(serial, waiter);
+                self.waiting.insert(serial, (Instant::now(), waiter));
                 true
             }
             Err(()) => false,
@@ -353,6 +429,8 @@ impl Watcher {
                     }
                     Request::Idle => {}
                 }
+                // What an earlier request ended with is not this one's.
+                *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let Ok(connect) = Message::new_method_call(BLUEZ, &*self.path, DEVICE, "Connect")
                 else {
                     let _ = reply.send(Started::Unknown);
@@ -366,7 +444,8 @@ impl Watcher {
                     let _ = reply.send(Started::Unknown);
                     return;
                 };
-                self.waiting.insert(serial, Waiter::Connect);
+                self.waiting
+                    .insert(serial, (Instant::now(), Waiter::Connect));
                 if !self.send(read, Waiter::RequestRead) {
                     let _ = reply.send(Started::Unknown);
                     return;
@@ -407,7 +486,7 @@ impl Watcher {
                 let Some(serial) = message.get_reply_serial() else {
                     return;
                 };
-                if let Some(waiter) = self.waiting.remove(&serial) {
+                if let Some((_, waiter)) = self.waiting.remove(&serial) {
                     self.answer(waiter, serial, &mut message);
                 }
             }
@@ -467,7 +546,7 @@ impl Watcher {
 
     /// Every caller is told the watch is over.
     fn fail_all(&mut self) {
-        for (_, waiter) in self.waiting.drain() {
+        for (_, (_, waiter)) in self.waiting.drain() {
             match waiter {
                 Waiter::Disconnect(reply) => {
                     let _ = reply.send(Err(btleplug::Error::NotConnected));
@@ -504,36 +583,7 @@ impl Watcher {
             Waiter::Connect => self.connect_answered(serial, message),
             Waiter::RequestRead => {
                 let connected = self.read(message);
-                let Request::Asked {
-                    connect,
-                    answer,
-                    reply,
-                } = std::mem::replace(&mut self.request, Request::Idle)
-                else {
-                    return;
-                };
-                let started = match (answer, connected) {
-                    (Some(Ok(())), _) => Started::Up,
-                    (Some(Err(e)), _) if is_named(&e, "org.bluez.Error.AlreadyConnected") => {
-                        Started::Up
-                    }
-                    (Some(Err(e)), _) if is_named(&e, "org.bluez.Error.InProgress") => {
-                        Started::Elsewhere
-                    }
-                    (Some(Err(e)), _) => Started::Refused(e),
-                    // Unanswered, and the link still down: BlueZ is making
-                    // it for this request.
-                    (None, Some(false)) if !self.state.gone => {
-                        self.request = Request::Pending { connect };
-                        self.state.pending = true;
-                        Started::Pending
-                    }
-                    // Up without an answer, or the read failed: unknown. Its
-                    // answer, when it comes, is ignored.
-                    (None, _) => Started::Unknown,
-                };
-                self.publish();
-                let _ = reply.send(started);
+                self.request_read(connected);
             }
             Waiter::Disconnect(reply) => {
                 self.publish();
@@ -551,6 +601,37 @@ impl Watcher {
                 let _ = reply.send(answer);
             }
         }
+    }
+
+    /// The read after a request answered (`None`: failed or overdue): whose
+    /// the link will be.
+    fn request_read(&mut self, connected: Option<bool>) {
+        let Request::Asked {
+            connect,
+            answer,
+            reply,
+        } = std::mem::replace(&mut self.request, Request::Idle)
+        else {
+            return;
+        };
+        let started = match (answer, connected) {
+            (Some(Ok(())), _) => Started::Up,
+            (Some(Err(e)), _) if is_named(&e, "org.bluez.Error.AlreadyConnected") => Started::Up,
+            (Some(Err(e)), _) if is_named(&e, "org.bluez.Error.InProgress") => Started::Elsewhere,
+            (Some(Err(e)), _) => Started::Refused(e),
+            // Unanswered, and the link still down: BlueZ is making
+            // it for this request.
+            (None, Some(false)) if !self.state.gone => {
+                self.request = Request::Pending { connect };
+                self.state.pending = true;
+                Started::Pending
+            }
+            // Up without an answer, or the read failed: unknown. Its
+            // answer, when it comes, is ignored.
+            (None, _) => Started::Unknown,
+        };
+        self.publish();
+        let _ = reply.send(started);
     }
 
     fn connect_answered(&mut self, serial: u32, message: &mut Message) {

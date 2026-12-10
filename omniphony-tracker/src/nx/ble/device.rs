@@ -425,7 +425,10 @@ mod resolved {
 /// Heard means an advertisement came in this window ([`Heard`]), not that
 /// BlueZ lists a signal strength: it keeps the one of an earlier
 /// advertisement for as long as any client's discovery runs, a sleeping
-/// tracker's included.
+/// tracker's included. The price: while another client's discovery runs,
+/// BlueZ signals an awake tracker it already knows only when its strength
+/// changes by several dB, so a steady one may count as cached, and be taken
+/// [`LIVE_FIRST`] later (or, tried before, at the window's end).
 pub async fn scan_for_match(
     adapter: &Adapter,
     opts: &ConnectOptions,
@@ -571,7 +574,7 @@ fn choose<Id: PartialEq>(
 
 /// Stop discovery, logging (not propagating) a failure: callers stop on every
 /// path, including error paths whose own error is the one worth reporting.
-pub async fn stop_scan(adapter: &Adapter) {
+async fn stop_scan(adapter: &Adapter) {
     if let Err(e) = adapter.stop_scan().await {
         debug!(%e, "stop_scan failed");
     }
