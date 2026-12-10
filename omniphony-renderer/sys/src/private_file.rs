@@ -73,6 +73,12 @@ pub fn open_private(path: &Path) -> io::Result<File> {
             if !meta.is_file() {
                 return Err(untrusted(path, "not a regular file"));
             }
+            // A second name for it is someone else's file under ours: a
+            // hard link to a file of root's would pass the owner check and
+            // have its mode changed below.
+            if meta.nlink() != 1 {
+                return Err(untrusted(path, "a file with another name (a hard link)"));
+            }
             if meta.uid() != 0 && meta.uid() != unsafe { libc::geteuid() } {
                 return Err(untrusted(path, "owned by another account"));
             }
@@ -292,6 +298,20 @@ mod windows_impl {
             return Err(super::untrusted(path, "not a regular file"));
         }
         let handle = HANDLE(file.as_raw_handle() as _);
+        // A second name for it is someone else's file under ours: a hard
+        // link to a file of SYSTEM's would pass the owner check and have
+        // its DACL replaced below.
+        let mut info = windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION::default();
+        unsafe {
+            windows::Win32::Storage::FileSystem::GetFileInformationByHandle(handle, &mut info)
+        }
+        .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xffff))?;
+        if info.nNumberOfLinks != 1 {
+            return Err(super::untrusted(
+                path,
+                "a file with another name (a hard link)",
+            ));
+        }
 
         let mut owner = PSID::default();
         let mut psd = PSECURITY_DESCRIPTOR::default();
@@ -395,6 +415,17 @@ mod tests {
             open_private(&dir.join("absent")).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+        // A second name for a file is refused under either name.
+        let other = dir.join("other");
+        std::fs::write(&other, b"x").unwrap();
+        std::fs::hard_link(&other, dir.join("hard")).unwrap();
+        for name in ["other", "hard"] {
+            assert_eq!(
+                open_private(&dir.join(name)).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{name}"
+            );
+        }
         let mut text = Vec::new();
         open_private(&path).unwrap().read_to_end(&mut text).unwrap();
         assert_eq!(text, b"key", "its creator owns it, and reads it");

@@ -559,8 +559,11 @@ fn windows_command_line_arg(arg: &str) -> String {
 /// (SYSTEM, administrators, owner), which a recursive grant would open to
 /// every user. Nothing is granted through a link: the directory (which any
 /// user may have created under `%ProgramData%`) and `config.yaml` are
-/// refused when they are a junction or a symbolic link, checked right
-/// before each grant, and `icacls /L` acts on a link itself, not its target.
+/// refused when they are a junction, a symbolic link or (a file) a hard
+/// link, checked right before each grant, and `icacls /L` acts on a link
+/// itself, not its target. Every grant is made once the service exists, in
+/// one `icacls` per object: before, the users' grant on the directory let
+/// any of them replace it before the service's grant.
 #[cfg(any(target_os = "windows", test))]
 fn windows_service_install_script(bin_path: &str) -> String {
     let account = windows_service_account();
@@ -576,16 +579,13 @@ fn windows_service_install_script(bin_path: &str) -> String {
          function Assert-NotLink($path) {{\r\n\
          $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue\r\n\
          if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{ throw \"$path is a link: nothing is granted through it\" }}\r\n\
+         if ($item -and $item.LinkType -eq 'HardLink') {{ throw \"$path has another name: nothing is granted through it\" }}\r\n\
          }}\r\n\
          try {{\r\n\
          $cfgDir = Join-Path $env:ProgramData 'omniphony'\r\n\
          $cfgFile = Join-Path $cfgDir 'config.yaml'\r\n\
          Assert-NotLink $cfgDir\r\n\
          New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null\r\n\
-         Assert-NotLink $cfgDir\r\n\
-         icacls $cfgDir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null\r\n\
-         Assert-NotLink $cfgFile\r\n\
-         if (Test-Path -LiteralPath $cfgFile -PathType Leaf) {{ icacls $cfgFile /grant '*S-1-5-32-545:M' /L | Out-Null }}\r\n\
          $sc = Start-Process -FilePath 'sc.exe' -ArgumentList {create} -NoNewWindow -Wait -PassThru\r\n\
          if ($sc.ExitCode -ne 0) {{ throw \"sc.exe create returned $($sc.ExitCode)\" }}\r\n\
          $created = $true\r\n\
@@ -593,9 +593,10 @@ fn windows_service_install_script(bin_path: &str) -> String {
          & sc.exe privs {name} {privs} | Out-Null\r\n\
          if ($LASTEXITCODE -ne 0) {{ throw \"sc.exe privs returned $LASTEXITCODE\" }}\r\n\
          Assert-NotLink $cfgDir\r\n\
-         icacls $cfgDir /grant {grant} | Out-Null\r\n\
+         icacls $cfgDir /grant '*S-1-5-32-545:(OI)(CI)M' {grant} /L | Out-Null\r\n\
+         if ($LASTEXITCODE -ne 0) {{ throw \"icacls returned $LASTEXITCODE\" }}\r\n\
          Assert-NotLink $cfgFile\r\n\
-         if (Test-Path -LiteralPath $cfgFile -PathType Leaf) {{ icacls $cfgFile /grant {file_grant} /L | Out-Null }}\r\n\
+         if (Test-Path -LiteralPath $cfgFile -PathType Leaf) {{ icacls $cfgFile /grant '*S-1-5-32-545:M' {file_grant} /L | Out-Null }}\r\n\
          exit 0\r\n\
          }} catch {{\r\n\
          Write-Error $_\r\n\
@@ -1380,8 +1381,14 @@ mod tests {
         assert!(script.contains("'NT SERVICE\\omniphony-renderer:(OI)(CI)M'"));
         // Never recursive, never through a link.
         assert!(!script.contains(" /T"), "{script}");
-        assert_eq!(script.matches("Assert-NotLink $cfg").count(), 5, "{script}");
+        assert_eq!(script.matches("Assert-NotLink $cfg").count(), 3, "{script}");
         assert_eq!(script.matches("/L | Out-Null").count(), 2, "{script}");
+        assert_eq!(
+            script.matches("icacls $cfg").count(),
+            2,
+            "one grant each: {script}"
+        );
+        assert!(script.contains("LinkType -eq 'HardLink'"), "{script}");
     }
 
     /// A Windows argument quoted for the C runtime splits back to itself.

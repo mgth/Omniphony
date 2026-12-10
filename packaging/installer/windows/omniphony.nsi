@@ -95,12 +95,19 @@ Var HeldStart      ; the start type of a service held to demand for the upgrade
 
 ; Ends a silent run with a message on the log and a non-zero exit code; a
 ; wizard shows the message.
+; A service held to start by hand for the upgrade (HeldStart) stays so
+; after a failure, never back on LocalSystem over half-replaced files: the
+; message says so, and how to get its start type back.
 !macro Fail MESSAGE
-  DetailPrint "${MESSAGE}"
+  StrCpy $R9 "${MESSAGE}"
+  ${If} $HeldStart != ""
+    StrCpy $R9 "$R9 The renderer service (${SERVICE_NAME}) was set to start by hand for the upgrade and stays so: once an upgrade has moved it to its own account, give it back its start type with `sc config ${SERVICE_NAME} start= $HeldStart`."
+  ${EndIf}
+  DetailPrint "$R9"
   IfSilent +2
-    MessageBox MB_OK|MB_ICONSTOP "${MESSAGE}"
+    MessageBox MB_OK|MB_ICONSTOP "$R9"
   SetErrorLevel 2
-  Abort "${MESSAGE}"
+  Abort "$R9"
 !macroend
 
 ; The config directory is granted to every user (and to the service): never
@@ -323,9 +330,8 @@ Section "Player, Studio and engine" SecCore
         ${If} $5 == 1
           StrCpy $HeldStart "delayed-auto"
         ${EndIf}
-      ${ElseIf} $4 == 4
-        StrCpy $HeldStart "disabled"
       ${EndIf}
+      ; A disabled service is left so: holding it to demand would loosen it.
       ${If} $HeldStart != ""
         nsExec::ExecToLog 'sc.exe config ${SERVICE_NAME} start= demand'
         Pop $5
