@@ -330,6 +330,26 @@ mod reconnect_tests {
         ));
     }
 
+    /// A path goes only where the engine gives the local role: not to its
+    /// LAN address, even with its proof read back here (raw datagrams from
+    /// there are an operator's), nor over an authenticated stream still
+    /// open after its pairing was forgotten.
+    #[test]
+    fn a_path_needs_the_engines_local_role() {
+        use crate::host::commands::engine_files::engine_shares_files;
+        let state = crate::host::commands::tests::state();
+        state.inner.lock().unwrap().engine_shares_files = Some(true);
+        *state.stats.target.lock().unwrap() = Some("192.168.1.20:9000".parse().unwrap());
+        assert!(!engine_shares_files(&state), "LAN address");
+        *state.stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
+        assert!(engine_shares_files(&state));
+        state.stats.remote.set_session(crate::osc::secure::Session {
+            role: Some("admin".into()),
+            error: None,
+        });
+        assert!(!engine_shares_files(&state), "an authenticated stream");
+    }
+
     #[test]
     fn dns_failure_does_not_revalidate_choices_started_during_resolution() {
         let state = crate::host::commands::tests::state();

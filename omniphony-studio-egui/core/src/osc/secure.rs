@@ -110,6 +110,25 @@ impl PairingLink {
 pub struct Remote {
     pairings: Mutex<Vec<(SocketAddr, Pairing)>>,
     session: Mutex<Session>,
+    /// Advances each time a pairing is forgotten: an authenticated stream
+    /// opened before carries none of its authority any more (see
+    /// [`Authority`]).
+    forgotten: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// What an authenticated stream holds its authority from: the pairings as
+/// they were when it was opened. Once one is forgotten it is revoked, and
+/// the stream sends nothing more.
+#[derive(Clone)]
+pub(super) struct Authority {
+    forgotten: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    at: u64,
+}
+
+impl Authority {
+    pub(super) fn revoked(&self) -> bool {
+        self.forgotten.load(std::sync::atomic::Ordering::Acquire) != self.at
+    }
 }
 
 /// The authenticated session's state, for the UI.
@@ -144,7 +163,23 @@ impl Remote {
         let mut pairings = self.pairings.lock().unwrap();
         let before = pairings.len();
         pairings.retain(|(known, _)| *known != addr);
-        pairings.len() != before
+        let removed = pairings.len() != before;
+        if removed {
+            // Under the lock: no stream is opened from the pairing after it
+            // is gone and still counted before.
+            self.forgotten
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        removed
+    }
+
+    /// The authority a stream opened now holds, to be taken before its
+    /// pairing is read: a pairing forgotten meanwhile revokes it at once.
+    pub(super) fn authority(&self) -> Authority {
+        Authority {
+            forgotten: std::sync::Arc::clone(&self.forgotten),
+            at: self.forgotten.load(std::sync::atomic::Ordering::Acquire),
+        }
     }
 
     pub fn all(&self) -> Vec<Pairing> {
@@ -185,7 +220,7 @@ impl Remote {
         }
     }
 
-    pub(super) fn set_session(&self, session: Session) {
+    pub(crate) fn set_session(&self, session: Session) {
         *self.session.lock().unwrap() = session;
     }
 }
@@ -537,6 +572,32 @@ pub fn pair(target: SocketAddr, link: &PairingLink) -> Result<Pairing, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stream's authority goes with its pairing: forgetting it (and only
+    /// a removal that happened) revokes what was taken before.
+    #[test]
+    fn forgetting_a_pairing_revokes_its_streams() {
+        let remote = Remote::default();
+        let addr: SocketAddr = "127.0.0.1:9443".parse().unwrap();
+        let authority = remote.authority();
+        assert!(!remote.remove(addr));
+        assert!(!authority.revoked(), "nothing was forgotten");
+        remote.insert(
+            addr,
+            Pairing {
+                host: "127.0.0.1".into(),
+                port: 9443,
+                fingerprint: format!("sha384:{}", "0".repeat(96)),
+                token: "t".into(),
+                name: "studio".into(),
+                role: "admin".into(),
+            },
+        );
+        let authority = remote.authority();
+        assert!(remote.remove(addr));
+        assert!(authority.revoked());
+        assert!(!remote.authority().revoked(), "a stream opened after");
+    }
 
     #[test]
     fn a_link_is_read_as_orender_prints_it() {

@@ -135,8 +135,16 @@ pub fn probe_reads_back(path: &str, token: &str) -> bool {
 /// capabilities, never under the model's lock; failing that its address,
 /// as before.
 pub fn engine_shares_files(state: &SharedState) -> bool {
+    // The engine takes a path only from its local role: an unauthenticated
+    // connection from its own machine. Never over an authenticated link
+    // (paired, or still open after Forget), nor to an address that is not
+    // loopback, whose raw datagrams the engine gives the operator role
+    // even when it is this machine.
     let target = *state.stats.target.lock().unwrap();
-    if target.is_some_and(|target| state.stats.remote.pairing_for(target).is_some()) {
+    let local_role = target.is_some_and(|target| {
+        target.ip().is_loopback() && state.stats.remote.pairing_for(target).is_none()
+    }) && state.stats.remote.session().role.is_none();
+    if !local_role {
         return false;
     }
     let (known, probe) = {
@@ -155,7 +163,7 @@ pub fn engine_shares_files(state: &SharedState) -> bool {
         }
         return shares;
     }
-    target.is_some_and(|target| target.ip().is_loopback())
+    true
 }
 
 /// Whether a file picked here can reach the engine at all: by its path, or

@@ -80,6 +80,17 @@ pub(super) struct StreamLink {
     opened: Instant,
     /// A decodable OSC packet has arrived: this is an engine.
     confirmed: bool,
+    /// An authenticated stream: the pairing it holds its authority from.
+    /// Revoked (the pairing forgotten), it sends nothing more and closes.
+    authority: Option<secure::Authority>,
+}
+
+impl StreamLink {
+    fn revoked(&self) -> bool {
+        self.authority
+            .as_ref()
+            .is_some_and(secure::Authority::revoked)
+    }
 }
 
 /// The listener's way to its renderer.
@@ -132,6 +143,12 @@ impl Link {
         match self {
             Self::Datagram => socket.send_to(packet, to).map(|_| ()),
             Self::Offline => Err(std::io::ErrorKind::NotConnected.into()),
+            // Its pairing forgotten: what is still queued for it is dropped,
+            // and the next `receive` closes it.
+            Self::Stream(link) if link.revoked() => {
+                let _ = link.stream.shutdown(Shutdown::Both);
+                Err(std::io::ErrorKind::NotConnected.into())
+            }
             Self::Stream(link) => {
                 let framed = stream::frame(packet)?;
                 let written = link
@@ -158,6 +175,14 @@ impl Link {
         if matches!(self, Self::Offline) {
             std::thread::sleep(timeout);
             return Ok(Received::Timeout);
+        }
+        if let Self::Stream(link) = self
+            && link.revoked()
+        {
+            log::info!("[osc] pairing with {} forgotten: stream closed", link.peer);
+            let _ = link.stream.shutdown(Shutdown::Both);
+            self.close();
+            return Ok(Received::StreamClosed);
         }
         let Self::Stream(link) = self else {
             return match socket.recv_from(buf) {
@@ -229,8 +254,11 @@ impl Link {
         if self.is_stream() {
             return false;
         }
+        // Taken before the pairing is read: forgotten from then on, the
+        // stream opened from it is revoked.
+        let authority = remote.authority();
         if let Some(pairing) = remote.pairing_for(target) {
-            return self.prepare_secure(target, &pairing, backoff, remote);
+            return self.prepare_secure(target, &pairing, authority, backoff, remote);
         }
         if matches!(self, Self::Offline) {
             // The pairing was forgotten: an ordinary remote renderer again.
@@ -261,6 +289,7 @@ impl Link {
         &mut self,
         target: SocketAddr,
         pairing: &Pairing,
+        authority: secure::Authority,
         backoff: &mut Backoff,
         remote: &Remote,
     ) -> bool {
@@ -270,7 +299,7 @@ impl Link {
         }
         let opened = secure::connect(target, pairing).and_then(|admitted| {
             let role = admitted.role.clone();
-            let link = start(
+            let mut link = start(
                 admitted.socket,
                 admitted.reader,
                 Box::new(admitted.writer),
@@ -278,6 +307,7 @@ impl Link {
                 true,
             )
             .map_err(|e| e.to_string())?;
+            link.authority = Some(authority);
             Ok((link, role))
         });
         match opened {
@@ -428,6 +458,7 @@ fn start(
         peer: target,
         opened: Instant::now(),
         confirmed,
+        authority: None,
     })
 }
 
