@@ -10,7 +10,7 @@ use rosc::{OscMessage, OscPacket, OscType};
 use runtime_control::osc_contract;
 
 use super::test_support::{
-    SERIAL, free_port, listen_on_both, listening_sender, listening_sender_on,
+    SERIAL, free_port_on_both, listen_on_both, listening_sender, listening_sender_on,
 };
 use runtime_control::osc_contract::stream::{MAX_PACKET, read_frame};
 
@@ -119,12 +119,12 @@ fn a_listener_whose_stream_port_is_taken_reports_datagrams_only() {
         );
         drop(holder);
         // A restart brings the stream transport back, on the same port once
-        // its holder is gone. That port, like the fallbacks from `free_port`
-        // (free on UDP only), can be taken by another test meanwhile: retry
-        // until one is free on both, and fail if none is.
+        // its holder is gone. That port, like the fallbacks, can be taken by
+        // another test meanwhile: retry until one is free on both, and fail
+        // if none is.
         let restarted = listen_on_both(
             &mut sender,
-            std::iter::once(port).chain(std::iter::repeat_with(free_port).take(8)),
+            std::iter::once(port).chain(std::iter::repeat_with(free_port_on_both).take(32)),
         );
         assert!(
             restarted.is_some(),
@@ -145,7 +145,7 @@ fn the_test_helper_skips_a_port_whose_stream_side_is_taken() {
     let (_holder, taken) = port_taken_on_tcp_only();
     let (sender, port) = listening_sender_on(
         &control,
-        std::iter::once(taken).chain(std::iter::repeat_with(free_port).take(8)),
+        std::iter::once(taken).chain(std::iter::repeat_with(free_port_on_both).take(32)),
     );
     assert_ne!(port, taken, "the datagram-only port is skipped");
     assert!(sender.stream_bound_at_start());
