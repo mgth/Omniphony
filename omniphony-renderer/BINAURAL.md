@@ -109,11 +109,13 @@ smaller.
 | `hrir_source` | `saf` | `saf`/`kemar` (embedded measured KEMAR), `synthetic` (analytic head shadow), `sofa` (personalised set, needs the `sofa` build feature), `brir` (a measured room, see *Room responses* below; same build feature) |
 | `hrtf_sofa_path` | — | SOFA file used when `hrir_source: sofa`; kept while another source is selected, and reopened by a bare `sofa` |
 | `brir_sofa_path` | — | SOFA room-response file used when `hrir_source: brir`; kept while another source is selected, and reopened by a bare `brir` |
-| `brir_head_tracking` | — | keep every measured head orientation of the BRIR resident. Unset: follows `head_tracking.osc_address` (orientations are loaded when it is set, a single one otherwise) |
+| `brir_head_tracking` | — | keep every measured head orientation of the BRIR resident. Unset: follows head tracking (orientations are loaded while it is in use: `head_tracking.osc_address` set with the `osc` source, or the `nx` or `sony` source; a single one otherwise) |
 | `brir_max_length_s` | `2.0` | longest response kept, seconds (`0` = whole responses) |
 | `brir_tail_floor_db` | `60` | decibels below a response's total energy at which its tail is cut |
 | `head_tracking.osc_address` | — | OSC address carrying the orientation (empty disables tracking) |
 | `head_tracking.format` | `auto` | `auto` / `quat` / `rotvec` / `euler` |
+| `head_tracking.source` | `osc` | `osc` (the address above), `nx` or `sony` (tracker hardware through the `omniphony-tracker` helper, which the engine starts while one of them is selected with the binaural output; OSC poses are then ignored). A value this build does not know is kept in the file until a source is chosen. Saved with the Save button, like every render setting |
+| `head_tracking.sony_port` | `4243` | UDP port of the Sony Head Tracker app (`sony` source); a stored value out of [1, 65535] is brought into it |
 | `reflections.enabled` | `false` | shoebox early reflections (externalization) |
 | `reflections.room_width_m` | `4.0` | room extent, x (clamped 1–20 m). The three extents are minimums: the room grows to contain the scene (see *Scale* below) |
 | `reflections.room_depth_m` | `5.0` | room extent, y |
@@ -200,6 +202,22 @@ and the object list's polar readout, the channel editor's and its gizmo
 follow the same reading (the cartesian columns stay the room position).
 
 ## Head tracking
+
+`head_tracking.source` says where poses come from. `osc` (the default) is
+described below. `nx` (Waves Nx Head Tracker) and `sony` (Sony's Head Tracker
+app) are read by the `omniphony-tracker` helper, which the engine starts,
+restarts and stops itself while one of them is selected with the binaural
+output, and whose state it publishes as `binaural.tracking.helper`. Under
+them OSC poses are ignored, and a recenter or calibration step is refused
+(answered `not_applied`) until the helper has sent a pose. The helper is found where it is
+installed (next to the executable, next to the engine library, the
+folder of `$ORENDER_LIBRARY`, the per-user engine directory, then
+`PATH`) or at the full path in the environment variable
+`ORENDER_TRACKER_HELPER`; there is no setting for it (see the
+[control contract](../docs/osc-control-contract.md#tracker-helper)).
+Changing the source, the OSC
+address under `osc` or the Sony port under `sony` returns the head to the
+front unless the pose was set by hand.
 
 Any app or device that sends an orientation over OSC works; the address and
 format are free. The reference setup is the Android app **Sensors2OSC** with
@@ -484,6 +502,8 @@ carry no license at all). Accordingly:
 | `/omniphony/control/head/tracking/format` | `s` | `auto\|quat\|rotvec\|euler` |
 | `/omniphony/control/head/tracking/smoothing` | `f` (0–0.99) | pose smoothing |
 | `/omniphony/control/head/tracking/invert` | `i` (bool) | mirror the rotation |
+| `/omniphony/control/head/tracking/source` | `s` | `osc\|nx\|sony` |
+| `/omniphony/control/head/tracking/sony_port` | `i` (1–65535) | Sony Head Tracker app port |
 
 State broadcast: the `binaural` object inside `/omniphony/state/renderer`
 (10 Hz when the pose moves) — including `reflections.roomEffectiveM`, the

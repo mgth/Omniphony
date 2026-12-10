@@ -14,6 +14,7 @@ mod decode;
 mod dispatch;
 mod export;
 mod gaintable;
+mod hrtf_upload;
 mod inbound;
 mod measurement;
 mod metadata_emit;
@@ -30,7 +31,10 @@ mod transport;
 pub use self::telemetry::MeterTimings;
 
 use self::client_registry::OscClientRegistry;
-use self::dispatch::{ControlOutcome, RealtimeSeqState, handle_control_message};
+use self::dispatch::{
+    ControlOutcome, RealtimeSeqState, handle_control_message, hrtf_upload_peer_closed,
+    hrtf_upload_waited,
+};
 use self::export::{broadcast_live_state, send_live_state_to};
 use self::gaintable::GaintableCache;
 use self::peer::Peer;
@@ -420,6 +424,9 @@ pub struct OscSender {
     /// another instance; the first `start_listener` of a process follows the
     /// engine's own startup load, which already consumed any sidecar.
     adopt_live_on_listen: bool,
+    /// Signalled by the listener `resume` started once it has applied the
+    /// handed-off live state; `resume` waits on it.
+    adopted: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 /// Receive buffer of the control listener: larger than any UDP payload, so no
@@ -510,6 +517,7 @@ fn report_control_outcome(
     let (code, message) = match outcome {
         ControlOutcome::Handled => return,
         ControlOutcome::Invalid(reason) => (osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS, reason),
+        ControlOutcome::NotApplied(reason) => (osc_contract::CONTROL_ERROR_NOT_APPLIED, reason),
         ControlOutcome::NotAllowed(reason) => (osc_contract::CONTROL_ERROR_NOT_ALLOWED, reason),
         ControlOutcome::Unhandled if osc_contract::is_known_control(addr) => (
             osc_contract::CONTROL_ERROR_NOT_APPLIED,
@@ -567,7 +575,18 @@ impl OscSender {
             listener_bound: false,
             stream_bound: false,
             adopt_live_on_listen: false,
+            adopted: None,
         })
+    }
+
+    /// Publishes the live head pose on `/state/head_pose` to this server's
+    /// clients, throttled to ~30 Hz like the OSC-fed pose: what the
+    /// head-tracker helper's poses go out through, since they never cross
+    /// the listener.
+    pub fn head_pose_publisher(&self) -> crate::head_tracker::PosePublisher {
+        let socket = Arc::clone(&self.socket);
+        let clients = Arc::clone(&self.clients);
+        Arc::new(move |ctrl: &RendererControl| maybe_broadcast_head_pose(ctrl, &socket, &clients))
     }
 
     /// Attach the renderer control object so the OSC listener can read/write live params
@@ -670,11 +689,23 @@ impl OscSender {
         // re-acquire the port re-arms standby, and the next attempt must still
         // adopt the handoff.
         let adopt_live = std::mem::take(&mut self.adopt_live_on_listen);
+        // Dropped by the listener once the adoption is done (or if the
+        // thread never runs it), which is what `resume` waits for.
+        let adoption_done = adopt_live.then(|| {
+            let (done, adopted) = std::sync::mpsc::sync_channel::<()>(0);
+            self.adopted = Some(adopted);
+            done
+        });
 
         let handle = std::thread::Builder::new()
             .name("osc-listener".into())
             .spawn(move || {
                 let mut realtime_seq = RealtimeSeqState::default();
+                // The SOFA upload in progress, if any: this thread's, so it
+                // goes when the listener does (standby, shutdown).
+                let mut hrtf_upload = hrtf_upload::HrtfUpload::with_idle_timeout(
+                    hrtf_upload::listener_idle_timeout(),
+                );
                 let mut measurement = control.as_ref().map(|ctrl|
                     measurement::Service::new(Arc::clone(ctrl), instance_epoch, host_handler.clone()));
                 // Serialized gain table is cached here and shared with the
@@ -713,6 +744,7 @@ impl OscSender {
                         );
                     }
                 }
+                drop(adoption_done);
 
                 // This loop follows `render_layout_outdated` (below) and tells
                 // the clients; the renderer's own follower stands down while
@@ -840,8 +872,16 @@ impl OscSender {
                             );
                         }
                     }
-                    match inbound.recv_timeout(Duration::from_millis(200)) {
-                        Ok(inbound::Inbound { bytes, from }) => {
+                    let wait_started = std::time::Instant::now();
+                    let received = inbound.recv_timeout(Duration::from_millis(200));
+                    // Before the packet is dispatched: one that comes after
+                    // an upload's idle time does not revive it.
+                    hrtf_upload_waited(&mut hrtf_upload, wait_started.elapsed());
+                    match received {
+                        Ok(inbound::Inbound::Closed(peer)) => {
+                            hrtf_upload_peer_closed(&mut hrtf_upload, &peer);
+                        }
+                        Ok(inbound::Inbound::Packet { bytes, from }) => {
                             let src = &from;
                             let len = bytes.len();
                             match decode::decode_datagram(&bytes) {
@@ -971,6 +1011,7 @@ impl OscSender {
                                             ctrl,
                                             host_handler.as_ref(),
                                             &mut realtime_seq,
+                                            &mut hrtf_upload,
                                             &socket,
                                             &clients,
                                             &gaintable_cache,
@@ -1138,6 +1179,8 @@ impl OscSender {
 
     /// Resume from standby: stop the resume-watch thread and re-acquire the RX
     /// port (re-binding `rx_port`, asking any lingering holder to yield).
+    /// With the port taken, returns once the listener has adopted the live
+    /// state the departing host handed off (at most 10 s).
     pub fn resume(&mut self) -> Result<()> {
         self.standby_stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.standby_thread.lock().unwrap().take() {
@@ -1151,7 +1194,17 @@ impl OscSender {
         // silently discard everything done while the other host held the port.
         self.adopt_live_on_listen = true;
         let rx_port = self.rx_port;
-        self.start_listener(rx_port, true)
+        let started = self.start_listener(rx_port, true);
+        // Return once the listener has applied the handed-off state: what
+        // the caller does next (the engine takes its head tracker back)
+        // must follow the returned settings, not the pre-yield ones.
+        if let Some(adopted) = self.adopted.take()
+            && adopted.recv_timeout(Duration::from_secs(10))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            log::warn!("standby resume: the handed-off state took over 10 s to apply");
+        }
+        started
     }
 
     /// Whether the OSC RX listener is currently bound and running. After
@@ -1191,6 +1244,22 @@ impl OscSender {
 
     pub fn has_diag_clients(&self) -> bool {
         self.clients.is_any_diag_live()
+    }
+}
+
+impl OscSender {
+    /// Whether dropping this server now would send a resume to a standby
+    /// renderer of another process: it holds the RX port as this process's
+    /// current listener (not superseded by a same-process successor, a
+    /// track change) and a displaced standby left its resume port. What the
+    /// engine checks to yield its head tracker before the drop.
+    pub(crate) fn resumes_external_standby_on_drop(&self) -> bool {
+        let still_port_owner = LOCAL_RX_RELEASE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &self.listener_stop));
+        still_port_owner && RESUME_TARGET.lock().unwrap().is_some()
     }
 }
 
@@ -1442,44 +1511,18 @@ mod pose_packet_tests {
 fn apply_head_tracking_packet(packet: &OscPacket, ctrl: &RendererControl) -> bool {
     match packet {
         OscPacket::Message(msg) => {
-            let format = {
-                let live = ctrl.live.read();
-                if !live.binaural.tracking.matches(&msg.addr) {
-                    return false;
-                }
-                live.binaural.tracking.format
-            };
-            let args = collect_f32(&msg.args);
-            if let Some(raw) = parse_pose(format, &args) {
-                {
-                    let mut live = ctrl.live.write();
-                    let current = live.binaural.head_pose;
-                    live.binaural.head_pose =
-                        live.binaural
-                            .tracking
-                            .ingest(raw, current, std::time::Instant::now());
-                }
-                // The moving pose rides the dedicated ~30 Hz `/state/head_pose`
-                // channel (see `maybe_broadcast_head_pose`); the full live-state
-                // bundle only needs to go out when the *stream* (re)starts, so
-                // Studio's tracking gate arms from a snapshot that carries a
-                // valid pose. Bumping it per packet — even throttled — kept the
-                // entire state bundle rebroadcasting for as long as the tracker
-                // ran, and every idle client re-applied an unchanged snapshot.
-                static LAST_PACKET_MS: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                const STREAM_RESUME_GAP_MS: u64 = 2_000;
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                let last = LAST_PACKET_MS.swap(now_ms, std::sync::atomic::Ordering::Relaxed);
-                if last == 0 || now_ms.saturating_sub(last) >= STREAM_RESUME_GAP_MS {
-                    ctrl.bump_live_state();
-                }
-                return true;
+            // Most messages are not poses: leave the write lock to those
+            // that are, which are checked again under it.
+            if !ctrl.live.read().binaural.tracking.accepts_osc(&msg.addr) {
+                return false;
             }
-            false
+            let args = collect_f32(&msg.args);
+            // Checked again, decoded with the format in force and committed
+            // in one write section, which a change of source or format waits
+            // for: no pose read the old way lands after it.
+            crate::head_tracker::ingest_osc_pose(ctrl, &msg.addr, |format| {
+                parse_pose(format, &args)
+            })
         }
         OscPacket::Bundle(bundle) => {
             let mut updated = false;
@@ -1533,10 +1576,62 @@ mod test_support {
     /// registry and [`RESUME_TARGET`] slot.
     pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 
-    /// Grab a free UDP port by binding port 0, then release it.
+    /// The ports [`free_port`] and [`free_port_on_both`] have handed out in
+    /// this process. A port is released before its test binds it again, and
+    /// the system may give the same number to the next caller: two tests
+    /// running in parallel would then start on one port.
+    static HANDED_OUT: Mutex<std::collections::BTreeSet<u16>> =
+        Mutex::new(std::collections::BTreeSet::new());
+
+    /// `true` the first time `port` is asked for in this process.
+    fn first_handed_out(port: u16) -> bool {
+        HANDED_OUT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(port)
+    }
+
+    /// Grab a free UDP port by binding port 0, then release it. Never the
+    /// same port twice in one process.
     pub(super) fn free_port() -> u16 {
-        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
-        s.local_addr().unwrap().port()
+        // Kept bound until a new port comes, so the system gives another.
+        let mut already_handed_out = Vec::new();
+        loop {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = s.local_addr().unwrap().port();
+            if first_handed_out(port) {
+                return port;
+            }
+            already_handed_out.push(s);
+        }
+    }
+
+    /// A port that was free on both transports a moment ago, bound the way
+    /// the listener binds them, then released. Never the same port twice in
+    /// one process.
+    ///
+    /// The number comes from the stream side. Asked for a free datagram port,
+    /// the system can hand out, time after time, numbers that cannot be bound
+    /// for a stream: in use as a loopback connection's ephemeral end, or
+    /// inside a range Windows excludes for TCP alone. Where ephemeral ports
+    /// come in sequence, a run of candidates taken from the datagram side
+    /// can fall in such a stretch whole: on Windows CI eight in a row had no
+    /// stream side, in several tests of one run.
+    pub(super) fn free_port_on_both() -> u16 {
+        // Kept bound until a port passes, so the system gives another.
+        let mut refused = Vec::new();
+        loop {
+            let stream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = stream.local_addr().unwrap().port();
+            if UdpSocket::bind(("0.0.0.0", port)).is_ok() && first_handed_out(port) {
+                return port;
+            }
+            refused.push(stream);
+            assert!(
+                refused.len() < 256,
+                "no stream port whose datagram side is free"
+            );
+        }
     }
 
     pub(super) fn test_sender() -> OscSender {
@@ -1546,13 +1641,12 @@ mod test_support {
     /// A sender driving `control` whose listener is bound on both transports
     /// (datagram and stream), and its port.
     ///
-    /// [`free_port`] leaves the port unclaimed until the listener binds it,
-    /// and a test that does not hold [`SERIAL`] may be handed it meanwhile.
-    /// It is also only known free for UDP: the same number may be in use on
-    /// TCP (a loopback connection's ephemeral end, from any test), and then
-    /// `start_listener` runs on datagrams alone. Either way, take another port.
+    /// [`free_port_on_both`] leaves the port unclaimed until the listener
+    /// binds it, and a socket bound to port 0 elsewhere (any test's client)
+    /// may be given it meanwhile: the listener then misses a transport, and
+    /// the next candidate is tried.
     pub(super) fn listening_sender(control: &Arc<RendererControl>) -> (OscSender, u16) {
-        listening_sender_on(control, std::iter::repeat_with(free_port).take(8))
+        listening_sender_on(control, std::iter::repeat_with(free_port_on_both).take(32))
     }
 
     /// [`listening_sender`] over the given candidate ports, in order.
@@ -1581,6 +1675,161 @@ mod test_support {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod head_tracking_packet_tests {
+    use super::*;
+    use renderer::binaural::{HeadPose, HeadTrackingFormat, HeadTrackingSource};
+    use rosc::{OscBundle, OscTime, OscType};
+
+    fn message(addr: &str, args: &[f32]) -> OscPacket {
+        OscPacket::Message(OscMessage {
+            addr: addr.to_string(),
+            args: args.iter().map(|v| OscType::Float(*v)).collect(),
+        })
+    }
+
+    fn bundle(content: Vec<OscPacket>) -> OscPacket {
+        OscPacket::Bundle(OscBundle {
+            timetag: OscTime {
+                seconds: 0,
+                fractional: 1,
+            },
+            content,
+        })
+    }
+
+    fn control(source: HeadTrackingSource) -> Arc<RendererControl> {
+        let control = renderer::test_support::fixture_control();
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.address = Some("/rot".into());
+            live.binaural.tracking.format = HeadTrackingFormat::Quat;
+            live.binaural.tracking.smoothing = 0.0;
+            live.binaural.tracking.source = source;
+        }
+        control
+    }
+
+    /// What the packet left: the sample a capture would use, and the pose.
+    fn left(control: &RendererControl) -> (bool, HeadPose) {
+        let live = control.live.read();
+        (
+            live.binaural.tracking.last_raw.is_some(),
+            live.binaural.head_pose,
+        )
+    }
+
+    /// A quarter turn about the vertical, as `[x, y, z, w]`.
+    const TURN: [f32; 4] = [
+        0.0,
+        0.0,
+        std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+    ];
+
+    /// While a helper source is selected, an OSC feed left running on the
+    /// configured address neither turns the head nor gives a recenter or a
+    /// calibration step a sample: alone, in a bundle, or in a nested one.
+    #[test]
+    fn a_helper_source_refuses_osc_poses_alone_and_in_bundles() {
+        let packets = || {
+            [
+                message("/rot", &TURN),
+                bundle(vec![message("/rot", &TURN)]),
+                bundle(vec![
+                    message("/other", &TURN),
+                    bundle(vec![message("/rot", &TURN), message("/rot", &TURN)]),
+                ]),
+            ]
+        };
+        for source in [HeadTrackingSource::Nx, HeadTrackingSource::Sony] {
+            let control = control(source);
+            for (i, packet) in packets().iter().enumerate() {
+                assert!(
+                    !apply_head_tracking_packet(packet, &control),
+                    "{source:?} packet {i}"
+                );
+                assert_eq!(left(&control), (false, HeadPose::identity()));
+                let mut live = control.live.write();
+                assert!(live.binaural.tracking.recenter().is_err());
+            }
+        }
+        // The OSC source takes each of them.
+        for (i, packet) in packets().iter().enumerate() {
+            let control = control(HeadTrackingSource::Osc);
+            assert!(apply_head_tracking_packet(packet, &control), "packet {i}");
+            let (sampled, pose) = left(&control);
+            assert!(sampled && pose != HeadPose::identity(), "packet {i}");
+        }
+        // And only on its address.
+        let control = control(HeadTrackingSource::Osc);
+        assert!(!apply_head_tracking_packet(
+            &message("/other", &TURN),
+            &control
+        ));
+        assert_eq!(left(&control), (false, HeadPose::identity()));
+    }
+
+    /// A message that carries no orientation (an empty quaternion, a value
+    /// that is no number, too few values) is not a sample: it arms no
+    /// capture and leaves the pose alone, where the genuine identity does
+    /// count as one.
+    #[test]
+    fn a_message_without_an_orientation_is_no_sample() {
+        let nan = f32::NAN;
+        let invalid: [&[f32]; 5] = [
+            &[0.0, 0.0, 0.0, 0.0],
+            &[0.0, nan, 0.0, 1.0],
+            &[0.0, 0.0, f32::INFINITY, 1.0],
+            &[0.0, 0.0, 1.0],
+            &[],
+        ];
+        for args in invalid {
+            let control = control(HeadTrackingSource::Osc);
+            for packet in [message("/rot", args), bundle(vec![message("/rot", args)])] {
+                assert!(!apply_head_tracking_packet(&packet, &control), "{args:?}");
+                assert_eq!(left(&control), (false, HeadPose::identity()), "{args:?}");
+                let mut live = control.live.write();
+                assert!(live.binaural.tracking.recenter().is_err(), "{args:?}");
+            }
+            // After a real sample, it neither moves the pose nor replaces it.
+            assert!(apply_head_tracking_packet(
+                &message("/rot", &TURN),
+                &control
+            ));
+            let before = left(&control);
+            let raw = control.live.read().binaural.tracking.last_raw;
+            assert!(!apply_head_tracking_packet(
+                &message("/rot", args),
+                &control
+            ));
+            assert_eq!(left(&control), before, "{args:?}");
+            assert_eq!(control.live.read().binaural.tracking.last_raw, raw);
+        }
+        // A non-float argument among the four leaves too few values.
+        let control = control(HeadTrackingSource::Osc);
+        let mixed = OscPacket::Message(OscMessage {
+            addr: "/rot".to_string(),
+            args: vec![
+                OscType::Float(0.0),
+                OscType::String("x".into()),
+                OscType::Float(0.0),
+                OscType::Float(1.0),
+            ],
+        });
+        assert!(!apply_head_tracking_packet(&mixed, &control));
+        assert_eq!(left(&control), (false, HeadPose::identity()));
+
+        // The identity is an orientation: a sample, and a recenter on it.
+        assert!(apply_head_tracking_packet(
+            &message("/rot", &[0.0, 0.0, 0.0, 1.0]),
+            &control
+        ));
+        assert_eq!(left(&control), (true, HeadPose::identity()));
+        assert!(control.live.write().binaural.tracking.recenter().is_ok());
     }
 }
 

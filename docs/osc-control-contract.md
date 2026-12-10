@@ -141,7 +141,11 @@ carries what a client needs to notice either. The contract crate's
   `/control/options` write reports the pairs it dropped and applies the
   rest), `not_applied` (a catalogued address nothing on this engine took: its
   arguments were refused without a reason, or the host does not implement it,
-  such as an audio-output control sent to an engine embedded in mpv) and
+  such as an audio-output control sent to an engine embedded in mpv; from
+  revision 12, also a well-formed command the engine's current state does
+  not support, such as a head recenter or calibration step the tracker's poses
+  do not support: no pose yet, a step out of order, no turn or no nod; the
+  reason is in `message`) and
   `undecodable` (not OSC the engine can read; `address` is empty, and these
   are answered at most once per 5 s) and, from revision 3, `not_allowed` (a
   process-lifecycle control, `quit`, `yield_port` or `resume`, from another
@@ -331,22 +335,53 @@ same wire format; `null` unsets a nullable field.
 
 ### Head tracking (binaural)
 
-Live head-pose control for the binaural (headphone) path. The orientation
-*feed* itself arrives on a **user-configured** address
-(`head_tracking.osc_address`, e.g. `/gamerotationvector` for Sensors2OSC /
-`nxosc`) parsed per `head_tracking.format` — that is config, not a fixed
-contract address. See `omniphony-renderer/BINAURAL.md`.
+Live head-pose control for the binaural (headphone) path. With
+`head_tracking.source: osc` (the default) the orientation *feed* itself
+arrives on a **user-configured** address (`head_tracking.osc_address`, e.g.
+`/gamerotationvector` for Sensors2OSC / `nxosc`) parsed per
+`head_tracking.format` — that is config, not a fixed contract address. `nx`
+and `sony` are tracker hardware read by the `omniphony-tracker` helper, which
+the engine starts and supervises while one of them is selected with the
+binaural output ([Tracker helper](#tracker-helper)). OSC poses on the
+configured address are ignored under them (the address and format are left
+as they are, for when `osc` comes back), and a recenter or calibration step
+is refused until the helper has sent a pose. See
+`omniphony-renderer/BINAURAL.md`.
+
+A change of sensor (the source; with the `osc` source, the OSC address; with
+the `sony` source, the Sony port) returns the head to the front, unless the pose in use was set by hand, and drops what was
+captured from the sensor before. A change of the OSC format alone keeps the
+rendered orientation and drops only what was captured from packets read the
+old way: recenter and calibration steps are refused, and a calibration in
+progress starts over, until a packet valid in the new format arrives. The
+stored reference and calibration stay as they are, captured in the old
+reading, so recenter after changing the format. A packet that carries no
+orientation (a quaternion of zero length, a value that is not finite, a
+rotation vector longer than one, too few values) is not a sample: it moves
+nothing and arms no capture.
 
 | Address | Args | Meaning |
 |---|---|---|
 | `/control/head/orientation` | f×3 (euler °) | Set head pose directly (yaw, pitch, roll). Transient, like the tracker feed. |
 | `/control/head/quat` | f×4 | Set head pose directly (quaternion). Transient. |
-| `/control/head/recenter` | — | Capture the current orientation as "front" (persisted to `config.yaml` right away). |
-| `/control/head/calibrate` | s | Three-pose sensor-axis calibration, one step per message: `front` (also recenters), `left`, `up`, or `reset`. The result is persisted right away. |
-| `/control/head/tracking/address` | s | Feed address the engine listens on (`""` disables tracking). Registry option `head_tracking_osc_address` (group `head_tracking`). |
+| `/control/head/recenter` | — | Capture the current orientation as "front" (persisted to `config.yaml` right away). Refused with `not_applied` until the tracking source in use has sent a pose; with no tracking in use, only the manual pose goes back to front. |
+| `/control/head/calibrate` | s | Three-pose sensor-axis calibration, one step per message: `front` (also recenters), `left`, `up`, or `reset`. The result is persisted right away. A step other than `reset` is refused with `not_applied` (the reason in the message) until the tracking source in use has sent a pose, when a step comes out of order, or when the measured poses show no turn or no nod; a missing or unknown step is `invalid_arguments`. |
+| `/control/head/tracking/address` | s | Feed address the engine listens on with the `osc` source (`""` disables tracking there; the `nx` and `sony` sources ignore it). Registry option `head_tracking_osc_address` (group `head_tracking`). |
 | `/control/head/tracking/format` | s | `auto` \| `quat` \| `rotvec` \| `euler`. Registry option `head_tracking_format` (group `head_tracking`). |
 | `/control/head/tracking/smoothing` | f `[0,0.999]` | Pose smoothing (higher = smoother/laggier). Registry option `head_tracking_smoothing` (group `head_tracking`). |
 | `/control/head/tracking/invert` | int bool | Mirror the applied rotation. Registry option `head_tracking_invert` (group `head_tracking`). |
+| `/control/head/tracking/source` | s | `osc` \| `nx` \| `sony`: where poses come from (`nx` and `sony` run the `omniphony-tracker` helper, see [Tracker helper](#tracker-helper)). Registry option `head_tracking_source` (group `head_tracking`). |
+| `/control/head/tracking/sony_port` | i `[1,65535]` | UDP port of the Sony Head Tracker app (`sony` source; default 4243). A stored value out of range is brought into it. Registry option `head_tracking_sony_port` (group `head_tracking`). |
+
+`/state/renderer` carries the input under `binaural.tracking`: `source`,
+`sonyPort`, `address`, `format`, `smoothing`, `invert`, `calibrationStep`,
+`axesCalibrated`, and `helper`, the helper's status:
+`{"state", "device", "battery", "message"}` (see
+[Tracker helper](#tracker-helper)); `device`, `battery` (a percentage) and
+`message` are `null` when unknown. Every live-state snapshot also
+carries `/state/head_pose` with the pose in use, so a client sees a pose no
+feed reports (one a change of sensor put back to the front, or one set by
+hand).
 
 ### Binaural (headphone) stage
 
@@ -359,9 +394,9 @@ values are dropped.
 | `/control/output_mode` | s | `speaker` (render to the layout) \| `binaural` (stereo for headphones). Registry option `output_mode`. |
 | `/control/binaural_mode` | s | `direct` (one HRIR pair per object) \| `cascaded` (pan onto a virtual layout, binauralise its speakers). Registry option `binaural_mode`. |
 | `/control/binaural/hrir_source` | s | `synthetic` \| `saf_kemar` \| `sofa[:<path>]` \| `brir[:<path>]` \| `pinna[:<preset>:<d_scale %>:<depth %>]` \| `prtf[:<freq_scale %>:<depth %>]`. Registry option `hrir_source` (group `hrir_source`). With `brir` on the headphones, once the set is loaded the render pans onto the set's own loudspeakers (one per emitter, plus a direct `LFE`; no per-speaker gain, mute, delay or band) instead of the editable layout, which is kept as is: `/state/renderer` carries them as `binaural.brir.layout` (layout-state shape, `null` otherwise) and `binaural.brir.layoutError` says why a set's loudspeakers cannot be used. The render then pans in the set's measured room rather than the user's room ratio (#803): the loudspeakers are placed as fractions of the box the file states (`RoomCornerA`/`RoomCornerB`, grown to hold them) or, without one, of a box estimated around them, and `binaural.brir.room` publishes that room (`boxM`, `estimated`, and `ratio` in the `roomRatio` shape with `scaleM` the metres to one unit; `null` with `layout`). A `room_ratio` write changes nothing of that render. |
-| `/control/binaural/hrtf_upload/begin` | name s, total_bytes int | Start uploading a SOFA file (≤ 1 GiB; one upload at a time). |
-| `/control/binaural/hrtf_upload/chunk` | index int, blob | One chunk, in order. |
-| `/control/binaural/hrtf_upload/end` | chunk_count int | Finish: the file is written to `hrtf/` next to the default config file and selected as the `sofa` source. |
+| `/control/binaural/hrtf_upload/begin` | name s, total_bytes int | Start uploading a SOFA file (≤ 1 GiB; one upload at a time). The upload belongs to the sender that began it: the source address and port of its datagrams, or its stream connection. A new `begin`, from it or from another client, replaces the one in progress (the newer upload wins, so a client that died mid-upload never keeps the others waiting). A client that moves to another link or port mid-upload is another sender: it begins again. An upload the engine waited 30 s for a chunk of (the time it spends waiting for packets, so an engine too busy to wait expires nothing), or whose stream connection closed, is dropped and its memory released. A name that is not a `.sofa` file name of at most 255 bytes, or a size out of range, is refused (`invalid_arguments`) and drops the sender's own upload in progress, if any. The three upload controls are dispatched as plain messages only, never from inside a bundle, and are refused like every control (`not_allowed`) while a measurement session owns the renderer. |
+| `/control/binaural/hrtf_upload/chunk` | index int, blob | One chunk, in order, from the sender that began the upload. From any other sender it is refused (`not_allowed`, or `invalid_arguments` when its arguments are malformed) and the upload is untouched. The owner's chunk out of order or past `total_bytes` drops the upload and is refused (`invalid_arguments`), as is a chunk when no upload is in progress. |
+| `/control/binaural/hrtf_upload/end` | chunk_count int | Finish: the file is written to `hrtf/` next to the default config file (whole, under another name, before it takes its own; a regular file of that name already there keeps its access permissions, and is not replaced when the engine may not write it) and selected as the `sofa` source. Only the upload's own sender ends it: from any other sender an `end`, matching or not, is refused (`not_allowed`) and the upload is untouched. The owner's `end` whose count or received size does not match drops the upload, selects nothing and is refused (`invalid_arguments`), as is a complete upload the engine could not write. A non-negative count with no upload in progress is refused (`invalid_arguments`). A negative count (`-1`) gives an upload up, with three outcomes: from the upload's own sender, the upload is dropped and nothing is selected (not a refusal); with no upload in progress, nothing happens (not a refusal); with another sender's upload in progress, it is refused (`not_allowed`) and that upload is untouched. |
 | `/control/binaural/unit_scale` | f `[0.01,100]` m | Metres per ADM unit. Registry option `binaural_unit_scale_m`. |
 | `/control/binaural/head_radius` | f `[0.05,0.15]` m | Head radius for the ITD model. Registry option `binaural_head_radius_m`. |
 | `/control/binaural/ear_gain` | ear int (`0` L, `1` R), f `[0,4]` | Headphone output gain per ear. Hand-wired (one ear by index); both ears at once is the registry option `binaural_ear_gains`. |
@@ -379,7 +414,7 @@ values are dropped.
 | `/control/binaural/diffuse_field_eq` | int bool | Diffuse-field equalisation of the HRIR set. Registry option `binaural_diffuse_field_eq`. |
 | `/control/binaural/air_absorption` | int bool | Distance-dependent air absorption. Registry option `binaural_air_absorption`. |
 | `/control/binaural/sphere_coordinates` | int bool | Read room coordinates on the listener's sphere rather than in the room cube (direct path only). Registry option `binaural_sphere_coordinates`. |
-| `/control/binaural/brir/head_tracking` | int bool, or `auto` | Which measured head orientations of a room response stay resident: all (`1`), front only (`0`), or `auto` (all when a head-tracking address is set). Registry option `brir_head_tracking` (`auto` \| `on` \| `off`; group `brir`). |
+| `/control/binaural/brir/head_tracking` | int bool, or `auto` | Which measured head orientations of a room response stay resident: all (`1`), front only (`0`), or `auto` (all while head tracking is in use: an OSC address with the `osc` source, or the `nx` or `sony` source). Registry option `brir_head_tracking` (`auto` \| `on` \| `off`; group `brir`). |
 | `/control/binaural/brir/max_length` | f `[0,10]` s | Truncate the room response (`0` = whole). Registry option `brir_max_length_s` (group `brir`). |
 | `/control/binaural/brir/tail_floor` | f `[20,120]` dB | Cut the tail this far below the response's energy. Registry option `brir_tail_floor_db` (group `brir`). |
 | `/control/binaural/hrir_update_lattice` | s | `exact` \| `fine` \| `balanced` \| `coarse` — how far an object must turn before its HRIR is rebuilt. Registry option alias (see [Live options](#live-options)). |
@@ -508,6 +543,8 @@ dedicated address, under `/omniphony`):
 | `head_tracking_invert` | bool | `false` | `head_tracking` (live, none) | — | `/control/head/tracking/invert` |
 | `head_tracking_osc_address` | string | `""` | `head_tracking` (live, none) | — | `/control/head/tracking/address` |
 | `head_tracking_format` | `auto` \| `quat` \| `rotvec` \| `euler` | `"auto"` | `head_tracking` (live, none) | — | `/control/head/tracking/format` |
+| `head_tracking_source` | `osc` \| `nx` \| `sony` | `"osc"` | `head_tracking` (live, none) | — | `/control/head/tracking/source` |
+| `head_tracking_sony_port` | int [1, 65535] | `4243` | `head_tracking` (live, none) | — | `/control/head/tracking/sony_port` |
 | `binaural_ear_gains` | 2 floats [0, 4], step 0.01 | `[1, 1]` | — | — | — |
 | `master_gain` | float [0, 1000], step 0.01 | `1` | — | — | `/control/gain` |
 <!-- END GENERATED live-options -->
@@ -574,6 +611,21 @@ snapshot, but none commits the user's unsaved edits
 | `/control/profile/create` | name s | Create a profile from the current state, unsaved edits included; the active profile's file and unsaved state are untouched. |
 | `/control/profile/delete` | name s | Delete a profile. Unsaved edits stay pending. |
 | `/control/profile/rename` | old s, new s | Rename a profile. Unsaved edits stay pending. |
+
+A name that comes in — `create`'s, `rename`'s `new` — is trimmed, and refused
+when it is then empty or longer than **64 bytes** of UTF-8
+(`PROFILE_NAME_MAX_BYTES`): the refusal goes out on
+`/state/config/save_error`, without the name, and nothing changes. The limit
+bounds what one name adds to `/state/profiles` (387 bytes at most, once JSON
+has escaped it) and keeps the name usable as a directory. It is a limit per
+name, not on the list: the number of profiles is not capped, so a large enough
+list still outgrows a datagram: 160 names of the longest, most escaped kind
+fit, as do about 900 names of 64 bytes that need no escaping, and not many
+more of either.
+Names a `config.yaml` already holds are not checked: a longer one written by
+an earlier build still loads and can be switched to, renamed and deleted, but
+`/state/profiles` may then be too large for a datagram client until it is
+renamed.
 
 ### Layout
 
@@ -786,7 +838,8 @@ exhaustive machine-readable list.
 - **Backend files** — `backend/file/content`, `backend/file/list`,
   `backend/file/error`: point-to-point replies to `/control/backend/file/*`.
 - **Head tracking** — `head_pose` (4-float quaternion `w,x,y,z`, broadcast at
-  ~30 Hz while a tracking feed is active, for low-latency client display).
+  ~30 Hz while a tracking feed is active, for low-latency client display;
+  also in every live-state snapshot).
 - **Metering / timing** — `clip`, `decode_time_ms`, `render_time_ms`,
   `write_time_ms`, `crossover_time_ms`, `frame_duration_ms`, `monitoring`,
   `loudness`, `realtime/{master_gain,speaker_gain}`.
@@ -858,19 +911,88 @@ removed. An engine now answers it like any address it does not know
 state still carries `restore_backend_available`, always `false`, because
 Studios before this revision require the field.
 
+## Tracker helper
+
+Contract revision 12 adds `/omniphony/control/head/tracking/source` and
+`/omniphony/control/head/tracking/sony_port` (registry options
+`head_tracking_source`, `head_tracking_sony_port`), and the `/state/renderer`
+keys `binaural.tracking.source`, `sonyPort` and `helper`
+([Head tracking](#head-tracking-binaural)). An older engine answers each of
+the two addresses with `/omniphony/state/control_error … unknown_address` and
+applies nothing, and publishes none of the keys, which a client reads as the
+`osc` source with no helper. From this revision, a head recenter or
+calibration step the tracker's poses do not support (no pose yet, a step out
+of order, no turn or no nod) is answered `not_applied`, and a missing or
+unknown calibration step `invalid_arguments`. An older engine answered none of
+these: it applied a recenter even before any pose had arrived, and only logged
+a refused or malformed calibration step.
+
+There is no address or `config.yaml` key for the helper's path: the helper is
+an executable the engine starts, the control port is open to every local
+account, and the configuration file may be shared too (machine-wide by
+default on Windows; a per-user file by default on Unix), so neither may choose
+what another account's engine runs. The engine finds `omniphony-tracker` where it is
+installed: next to the executable, next to the engine library (the loaded
+module's folder, the folder of `$ORENDER_LIBRARY`, then the per-user engine
+directory), then `PATH`, only in absolute folders and, on Unix, skipping a
+file it cannot execute. A developer points it at another build with the environment
+variable `ORENDER_TRACKER_HELPER` (the helper's full path), which only the
+user who launches the engine controls and which is then the only place
+looked at. Standalone `orender` running as a Windows service (LocalSystem)
+starts no helper at all: those folders may be writable by the accounts that
+reach its control port, so a helper source is reported as `error` there.
+
+The engine starts the helper while the options select `nx` or `sony` with the
+binaural output, as
+
+```text
+omniphony-tracker run --source nx --output stdio
+omniphony-tracker run --source sony --output stdio --sony-port <port>
+```
+
+reads its poses (`P x y z w`, a quaternion in the order of the OSC `quat`
+format) and status lines (`S {json}`) on its stdout, and keeps its stdin
+open without writing to it: the helper exits when that pipe closes, so it
+ends with the engine's process. A change of source, of Sony port or to the
+speakers stops it (stdin closed, killed after half a second, always
+reaped) and starts the one the options call for, if any. A helper that
+exits or cannot be started is retried, after 2 s doubling up to 15 s. With
+the `osc` source the engine starts no thread and no process for it.
+
+`binaural.tracking.helper.state` is:
+
+| State | Meaning |
+|---|---|
+| `off` | No helper runs: the `osc` source, or the speaker output. |
+| `missing` | The helper was not found; `message` says where it was looked for. Retried. |
+| `starting` | The helper was started and has not reported yet. |
+| `scanning`, `connecting`, `waiting` | As the helper reports: looking for the device, connecting to it, waiting for its first packet. |
+| `receiving` | Poses arrive; `device` and `battery` when the helper knows them. |
+| `stale` | The device stopped sending for 2 s. |
+| `error` | What the helper reported, or why it exited and when it is retried; under the Windows service, that no helper is started. |
+
+A status is shown only under the options of the helper it is about: from
+the write that changes the source, the Sony port or the output on, the
+state is `off` (or the new helper's) even while the old helper is being
+stopped. A helper's poses after a silence of 2.25 s, or from another device
+it names, are another session: a recenter or calibration step never
+combines them with what came before.
+
 ## Address index
 
 Every address the contract catalogues, generated from `ALL_CONTROL`,
-`ALL_STATE` and `ALL_SESSION` (sorted). The contract crate's
-`every_catalogued_address_is_indexed_in_the_contract_doc` test fails when one
-is missing here. Families with a dynamic tail are matched by prefix and are
+`ALL_STATE` and `ALL_SESSION` (sorted), each heading counting its list. The
+contract crate's `every_catalogued_address_is_indexed_in_the_contract_doc`
+test fails unless each list is exactly its catalogue; after a catalogue
+change, `UPDATE_OSC_CONTRACT_INDEX=1 cargo test` in `osc-contract/` rewrites
+the three lists. Families with a dynamic tail are matched by prefix and are
 not catalogued: `/omniphony/control/object/{id}/mute`,
 `/omniphony/control/distance_diffuse/…`, `/omniphony/control/hybrid/…`,
 `/omniphony/control/render_evaluation/cartesian/…` and
 `/omniphony/control/render_evaluation/polar/…` (see above), plus the
 per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id}`.
 
-<details><summary>Control (162)</summary>
+<details><summary>Control (146)</summary>
 
 - `/omniphony/control/audio/output_backend`
 - `/omniphony/control/audio/output_device`
@@ -939,6 +1061,8 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/control/head/tracking/format`
 - `/omniphony/control/head/tracking/invert`
 - `/omniphony/control/head/tracking/smoothing`
+- `/omniphony/control/head/tracking/sony_port`
+- `/omniphony/control/head/tracking/source`
 - `/omniphony/control/input/apply`
 - `/omniphony/control/input/drc_mode`
 - `/omniphony/control/input/drc_weight`
@@ -951,6 +1075,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/control/layout/radius_m`
 - `/omniphony/control/log_level`
 - `/omniphony/control/loudness`
+- `/omniphony/control/measurement`
 - `/omniphony/control/metering`
 - `/omniphony/control/metering/rate_hz`
 - `/omniphony/control/object_generator`
@@ -958,7 +1083,6 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/control/object_test`
 - `/omniphony/control/object_test/clip`
 - `/omniphony/control/object_test/rotation`
-- `/omniphony/control/source_bounds`
 - `/omniphony/control/option`
 - `/omniphony/control/options`
 - `/omniphony/control/options/apply`
@@ -986,7 +1110,6 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/control/realtime/master_gain`
 - `/omniphony/control/realtime/speaker_gain`
 - `/omniphony/control/reload_config`
-- `/omniphony/control/restart`
 - `/omniphony/control/render/bridge_path`
 - `/omniphony/control/render/bridge_paths`
 - `/omniphony/control/render/input_pipe`
@@ -995,12 +1118,14 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/control/render_evaluation/position_interpolation`
 - `/omniphony/control/render_evaluation_mode`
 - `/omniphony/control/render_evaluation_mode/from_file`
+- `/omniphony/control/restart`
 - `/omniphony/control/resume`
 - `/omniphony/control/room_ratio`
 - `/omniphony/control/room_ratio_center_blend`
 - `/omniphony/control/room_ratio_lower`
 - `/omniphony/control/room_ratio_rear`
 - `/omniphony/control/save_config`
+- `/omniphony/control/source_bounds`
 - `/omniphony/control/speaker_test`
 - `/omniphony/control/speaker_test/idle_feed`
 - `/omniphony/control/spread/distance_curve`
@@ -1018,7 +1143,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 
 </details>
 
-<details><summary>State (77)</summary>
+<details><summary>State (73)</summary>
 
 - `/omniphony/state/audio`
 - `/omniphony/state/backend/file/content`
@@ -1040,6 +1165,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/state/frame_duration_ms`
 - `/omniphony/state/generation`
 - `/omniphony/state/head_pose`
+- `/omniphony/state/host_options`
 - `/omniphony/state/input`
 - `/omniphony/state/input_pipe`
 - `/omniphony/state/latency`
@@ -1048,18 +1174,17 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/state/layout`
 - `/omniphony/state/log_level`
 - `/omniphony/state/loudness`
+- `/omniphony/state/measurement`
 - `/omniphony/state/measurement/noise`
 - `/omniphony/state/monitoring`
 - `/omniphony/state/object_generators`
 - `/omniphony/state/object_test/clip`
 - `/omniphony/state/object_test/position`
 - `/omniphony/state/options_schema`
-- `/omniphony/state/host_options`
 - `/omniphony/state/osc/diag`
 - `/omniphony/state/osc/metering`
 - `/omniphony/state/overlay`
 - `/omniphony/state/phantom`
-- `/omniphony/state/source_bounds`
 - `/omniphony/state/profiles`
 - `/omniphony/state/realtime/master_gain`
 - `/omniphony/state/realtime/speaker_gain`
@@ -1087,6 +1212,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/state/resample_ratio`
 - `/omniphony/state/shutdown`
 - `/omniphony/state/snapshot_complete`
+- `/omniphony/state/source_bounds`
 - `/omniphony/state/speakers`
 - `/omniphony/state/speakers/recompute_error`
 - `/omniphony/state/speakers/recomputing`

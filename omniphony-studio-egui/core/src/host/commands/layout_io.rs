@@ -52,8 +52,10 @@ pub fn import_layout_from_path(
 }
 
 /// Identity captured when the user starts choosing a layout. A late file read
-/// must not replace a different renderer session or profile.
-#[derive(Debug)]
+/// must not replace a different renderer session or profile. Equal tokens
+/// mean the same editing context, so a view can key a field's identity (and
+/// its undo history) on one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionToken {
     eligible: bool,
     request: u64,

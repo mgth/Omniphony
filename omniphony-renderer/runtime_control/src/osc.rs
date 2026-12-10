@@ -6,23 +6,6 @@ use rosc::{OscMessage, OscType};
 use serde::Deserialize;
 use std::hash::{Hash, Hasher};
 
-/// In-flight SOFA upload (single slot — Studio serialises uploads).
-struct HrtfUpload {
-    name: String,
-    total: usize,
-    data: Vec<u8>,
-    chunks: u32,
-}
-
-/// 1 GiB cap on an uploaded HRTF file.
-const HRTF_UPLOAD_MAX_BYTES: usize = 1 << 30;
-
-fn hrtf_upload_state() -> &'static std::sync::Mutex<Option<HrtfUpload>> {
-    static STATE: std::sync::OnceLock<std::sync::Mutex<Option<HrtfUpload>>> =
-        std::sync::OnceLock::new();
-    STATE.get_or_init(|| std::sync::Mutex::new(None))
-}
-
 #[derive(Debug, Clone)]
 pub enum BroadcastValue {
     Int(i32),
@@ -109,6 +92,13 @@ pub struct ControlEffects {
     /// still apply, so a grouped write reports the pairs it dropped and keeps
     /// the ones it took.
     pub rejected: Option<String>,
+    /// Why a well-formed message could not be applied in the engine's
+    /// current state (a head-tracker capture the tracker's poses do not
+    /// support: no pose yet, a step out of order, no turn or no nod):
+    /// returned to its sender (`/state/control_error`, `not_applied`), so a
+    /// client can tell it from a malformed command. `rejected` wins when both
+    /// are set. The rest of the effects still apply.
+    pub not_applied: Option<String>,
 }
 
 impl ControlEffects {
@@ -146,6 +136,15 @@ impl ControlEffects {
     pub fn rejected(reason: impl Into<String>) -> Self {
         Self {
             rejected: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    /// A well-formed message that could not be applied now, for `reason`:
+    /// nothing changes.
+    pub fn not_applied(reason: impl Into<String>) -> Self {
+        Self {
+            not_applied: Some(reason.into()),
             ..Self::default()
         }
     }
@@ -715,18 +714,6 @@ pub static SIMPLE_CONTROL_COMMANDS: &[Command<SimpleHandler>] = &[
     Command::exact(osc_contract::CONTROL_BINAURAL_EAR_MUTE, binaural_ear_mute),
     Command::exact(osc_contract::CONTROL_HEAD_ORIENTATION, head_orientation),
     Command::exact(osc_contract::CONTROL_HEAD_QUAT, head_quat),
-    Command::exact(
-        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
-        binaural_hrtf_upload_begin,
-    ),
-    Command::exact(
-        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK,
-        binaural_hrtf_upload_chunk,
-    ),
-    Command::exact(
-        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
-        binaural_hrtf_upload_end,
-    ),
     Command::exact(osc_contract::CONTROL_HEAD_CALIBRATE, head_calibrate),
     Command::exact(osc_contract::CONTROL_HEAD_RECENTER, head_recenter),
     Command::exact(osc_contract::CONTROL_BACKEND_PARAM, backend_param),
@@ -1935,7 +1922,10 @@ fn head_orientation(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Con
     let pitch = parse_f32_arg(msg.args.get(1)).unwrap_or(0.0);
     let roll = parse_f32_arg(msg.args.get(2)).unwrap_or(0.0);
     let mut live = ctx.renderer.live.write();
-    live.binaural.head_pose = renderer::binaural::HeadPose::from_euler_deg(yaw, pitch, roll);
+    live.binaural
+        .set_manual_pose(renderer::binaural::HeadPose::from_euler_deg(
+            yaw, pitch, roll,
+        ));
     // A manual pose, like the tracker's, is transient: never saved.
     effects.publish_only = true;
     effects.log_message = Some(format!("OSC: head/orientation -> {yaw},{pitch},{roll}"));
@@ -1950,126 +1940,11 @@ fn head_quat(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEff
     let y = parse_f32_arg(msg.args.get(2)).unwrap_or(0.0);
     let z = parse_f32_arg(msg.args.get(3)).unwrap_or(0.0);
     let mut live = ctx.renderer.live.write();
-    live.binaural.head_pose = renderer::binaural::HeadPose::from_quat(w, x, y, z);
+    live.binaural
+        .set_manual_pose(renderer::binaural::HeadPose::from_quat(w, x, y, z));
     // A manual pose, like the tracker's, is transient: never saved.
     effects.publish_only = true;
     effects.log_message = Some("OSC: head/quat".to_string());
-    Some(effects)
-}
-
-/// ── SOFA upload (Studio → renderer, chunked OSC blobs) ──────────────────
-/// For setups where Studio does not share a filesystem with the renderer:
-/// begin [s name, i total_bytes] → chunk [i seq, b data]* → end [i chunks].
-/// The file lands in <config dir>/hrtf/ and is activated on completion.
-fn binaural_hrtf_upload_begin(
-    msg: &OscMessage,
-    _ctx: &RuntimeControlContext,
-) -> Option<ControlEffects> {
-    let mut effects = ControlEffects::default();
-    let name = parse_string_arg(msg.args.first()).unwrap_or_default();
-    let total = match msg.args.get(1) {
-        Some(rosc::OscType::Int(i)) if *i > 0 => *i as usize,
-        _ => 0,
-    };
-    let base = std::path::Path::new(&name)
-        .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut upload = hrtf_upload_state().lock().unwrap();
-    if base.is_empty() || !base.to_ascii_lowercase().ends_with(".sofa") {
-        *upload = None;
-        effects.log_message = Some(format!("hrtf upload rejected: bad name {name:?}"));
-    } else if total == 0 || total > HRTF_UPLOAD_MAX_BYTES {
-        *upload = None;
-        effects.log_message = Some(format!("hrtf upload rejected: bad size {total}"));
-    } else {
-        *upload = Some(HrtfUpload {
-            name: base.clone(),
-            total,
-            data: Vec::with_capacity(total),
-            chunks: 0,
-        });
-        effects.log_message = Some(format!("hrtf upload started: {base} ({total} bytes)"));
-    }
-    Some(effects)
-}
-
-fn binaural_hrtf_upload_chunk(
-    msg: &OscMessage,
-    _ctx: &RuntimeControlContext,
-) -> Option<ControlEffects> {
-    let mut effects = ControlEffects::default();
-    let seq = match msg.args.first() {
-        Some(rosc::OscType::Int(i)) if *i >= 0 => *i as u32,
-        _ => return Some(effects),
-    };
-    let mut upload = hrtf_upload_state().lock().unwrap();
-    let abort = match (upload.as_mut(), msg.args.get(1)) {
-        (Some(up), Some(rosc::OscType::Blob(data))) => {
-            if seq != up.chunks || up.data.len() + data.len() > up.total {
-                true
-            } else {
-                up.data.extend_from_slice(data);
-                up.chunks += 1;
-                false
-            }
-        }
-        _ => return Some(effects),
-    };
-    if abort {
-        *upload = None;
-        effects.log_message =
-            Some("hrtf upload aborted: chunk out of sequence or oversize".to_string());
-    }
-    Some(effects)
-}
-
-fn binaural_hrtf_upload_end(
-    msg: &OscMessage,
-    ctx: &RuntimeControlContext,
-) -> Option<ControlEffects> {
-    let mut effects = ControlEffects::default();
-    let chunks = match msg.args.first() {
-        Some(rosc::OscType::Int(i)) if *i >= 0 => *i as u32,
-        _ => 0,
-    };
-    let done = hrtf_upload_state().lock().unwrap().take();
-    match done {
-        Some(up) if up.chunks == chunks && up.data.len() == up.total => {
-            let dir = renderer::config::default_config_path()
-                .and_then(|p| p.parent().map(|d| d.join("hrtf")))
-                .unwrap_or_else(|| std::path::PathBuf::from("hrtf"));
-            let write = std::fs::create_dir_all(&dir)
-                .and_then(|_| std::fs::write(dir.join(&up.name), &up.data));
-            match write {
-                Ok(()) => {
-                    let path = dir.join(&up.name).to_string_lossy().into_owned();
-                    let source = renderer::binaural::HrirSource::Sofa(path.clone());
-                    let mut live = ctx.renderer.live.write();
-                    renderer::options::remember_hrir_file(&mut live.binaural, &source);
-                    live.binaural.hrir_source = source;
-                    drop(live);
-                    effects.mark_dirty = true;
-                    effects.log_message = Some(format!("hrtf upload complete, activated: {path}"));
-                }
-                Err(e) => {
-                    effects.log_message = Some(format!("hrtf upload write failed: {e}"));
-                }
-            }
-        }
-        Some(up) => {
-            effects.log_message = Some(format!(
-                "hrtf upload incomplete: {}/{} bytes, {}/{} chunks",
-                up.data.len(),
-                up.total,
-                up.chunks,
-                chunks
-            ));
-        }
-        None => {
-            effects.log_message = Some("hrtf upload end without begin".to_string());
-        }
-    }
     Some(effects)
 }
 
@@ -2080,9 +1955,9 @@ fn head_calibrate(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
         _ => None,
     });
     let Some(step) = step else {
-        effects.log_message =
-            Some("OSC: head/calibrate expects front | left | up | reset".to_string());
-        return Some(effects);
+        return Some(ControlEffects::rejected(
+            "head/calibrate expects front | left | up | reset",
+        ));
     };
     let mut live = ctx.renderer.live.write();
     match live.binaural.tracking.calibrate(step) {
@@ -2107,7 +1982,9 @@ fn head_calibrate(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
         Err(reason) => {
             // Nothing changed, but the step's state is published.
             effects.publish_only = true;
-            effects.log_message = Some(format!("OSC: head/calibrate {step:?} refused: {reason}"));
+            // A well-formed step the tracker's poses do not support yet:
+            // not applied, never invalid arguments.
+            effects.not_applied = Some(format!("head/calibrate {step:?} refused: {reason}"));
         }
     }
     Some(effects)
@@ -2118,7 +1995,24 @@ fn head_recenter(_msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
     // Capture the current raw tracker orientation as "forward" and snap the
     // rendered pose to identity so the scene faces straight ahead.
     let mut live = ctx.renderer.live.write();
-    live.binaural.tracking.recenter();
+    let captured = live.binaural.tracking.recenter();
+    if let Err(reason) = captured
+        && live.binaural.tracking.in_use()
+    {
+        // Nothing of the tracker's to take as forward yet: not applied,
+        // the command itself is well formed.
+        return Some(ControlEffects::not_applied(format!(
+            "head/recenter refused: {reason}"
+        )));
+    }
+    if captured.is_err() {
+        // No tracker: only the manual pose goes back to forward.
+        live.binaural
+            .set_manual_pose(renderer::binaural::HeadPose::identity());
+        effects.publish_only = true;
+        effects.log_message = Some("OSC: head/recenter".to_string());
+        return Some(effects);
+    }
     live.binaural.head_pose = renderer::binaural::HeadPose::identity();
     // Persist the new reference to config right away so the centering survives
     // an engine rebuild (mpv track change) and a restart.
@@ -2243,4 +2137,220 @@ fn spread_size_to_spread_mode(
         }
     }
     Some(effects)
+}
+
+#[cfg(test)]
+mod head_capture_tests {
+    use super::*;
+    use renderer::binaural::{HeadPose, HeadTrackingSource};
+
+    fn message(addr: &str, args: Vec<OscType>) -> OscMessage {
+        OscMessage {
+            addr: addr.to_string(),
+            args,
+        }
+    }
+
+    /// After a switch to another source, neither a recenter nor a calibration
+    /// step takes (or writes to the file) a pose of the source before.
+    #[test]
+    fn a_capture_waits_for_a_sample_of_the_source_in_use() {
+        let ctx = RuntimeControlContext::new(crate::test_support::fixture_control());
+        let select = |source| ctx.renderer.live.write().binaural.tracking.source = source;
+        let feed = || {
+            ctx.renderer.live.write().binaural.tracking.ingest(
+                HeadPose::from_euler_deg(90.0, 0.0, 0.0),
+                HeadPose::identity(),
+                std::time::Instant::now(),
+            );
+        };
+        let reference = || ctx.renderer.live.read().binaural.tracking.reference;
+        let recenter = || {
+            let msg = message(osc_contract::CONTROL_HEAD_RECENTER, vec![]);
+            head_recenter(&msg, &ctx).unwrap()
+        };
+        let front = || {
+            let front = vec![OscType::String("front".into())];
+            let msg = message(osc_contract::CONTROL_HEAD_CALIBRATE, front);
+            head_calibrate(&msg, &ctx).unwrap()
+        };
+        select(HeadTrackingSource::Sony);
+        feed();
+        select(HeadTrackingSource::Nx);
+        let before = reference();
+        for effects in [recenter(), front()] {
+            assert!(effects.persist.is_empty());
+            assert_eq!(effects.rejected, None);
+            assert!(effects.not_applied.unwrap().contains("refused"));
+            assert_eq!(reference(), before);
+        }
+        feed();
+        let captured = recenter();
+        assert_eq!(
+            (
+                captured.persist.len(),
+                captured.rejected,
+                captured.not_applied
+            ),
+            (1, None, None)
+        );
+        assert_ne!(reference(), before);
+        assert_eq!(front().persist.len(), 1);
+
+        // No tracking in use: the manual pose goes back to forward, and the
+        // reference is left alone.
+        {
+            let mut live = ctx.renderer.live.write();
+            live.binaural.tracking.source = HeadTrackingSource::Osc;
+            live.binaural.tracking.address = None;
+            live.binaural.head_pose = HeadPose::from_euler_deg(30.0, 0.0, 0.0);
+        }
+        let before = reference();
+        assert!(recenter().persist.is_empty());
+        assert_eq!(reference(), before);
+        let live = ctx.renderer.live.read();
+        assert_eq!(live.binaural.head_pose, HeadPose::identity());
+    }
+
+    // ── Every capture refusal is `not_applied`, never `invalid_arguments` ──
+    //
+    // A well-formed recenter or calibration step that the tracker's poses do
+    // not support is not applied; only a malformed command is invalid.
+
+    fn tracked(source: HeadTrackingSource) -> RuntimeControlContext {
+        let ctx = RuntimeControlContext::new(crate::test_support::fixture_control());
+        {
+            let mut live = ctx.renderer.live.write();
+            live.binaural.tracking.source = source;
+            if source == HeadTrackingSource::Osc {
+                live.binaural.tracking.address = Some("/head".into());
+            }
+        }
+        ctx
+    }
+
+    fn feed(ctx: &RuntimeControlContext, yaw: f32, pitch: f32) {
+        ctx.renderer.live.write().binaural.tracking.ingest(
+            HeadPose::from_euler_deg(yaw, pitch, 0.0),
+            HeadPose::identity(),
+            std::time::Instant::now(),
+        );
+    }
+
+    fn calibrate(ctx: &RuntimeControlContext, args: Vec<OscType>) -> ControlEffects {
+        let msg = message(osc_contract::CONTROL_HEAD_CALIBRATE, args);
+        head_calibrate(&msg, ctx).unwrap()
+    }
+
+    fn step(ctx: &RuntimeControlContext, step: &str) -> ControlEffects {
+        calibrate(ctx, vec![OscType::String(step.into())])
+    }
+
+    fn recenter(ctx: &RuntimeControlContext) -> ControlEffects {
+        let msg = message(osc_contract::CONTROL_HEAD_RECENTER, vec![]);
+        head_recenter(&msg, ctx).unwrap()
+    }
+
+    #[track_caller]
+    fn assert_not_applied(effects: ControlEffects, reason: &str) {
+        assert_eq!(effects.rejected, None, "not invalid arguments");
+        let got = effects.not_applied.expect("not applied");
+        assert!(got.contains(reason), "{got:?} lacks {reason:?}");
+        assert!(effects.persist.is_empty(), "nothing written");
+    }
+
+    #[test]
+    fn a_recenter_with_no_sample_is_not_applied_for_every_tracked_source() {
+        for source in [
+            HeadTrackingSource::Osc,
+            HeadTrackingSource::Nx,
+            HeadTrackingSource::Sony,
+        ] {
+            assert_not_applied(recenter(&tracked(source)), "not sent a pose yet");
+        }
+    }
+
+    #[test]
+    fn a_calibration_step_with_no_sample_is_not_applied() {
+        for name in ["front", "left", "up"] {
+            let ctx = tracked(HeadTrackingSource::Nx);
+            assert_not_applied(step(&ctx, name), "not sent a pose yet");
+        }
+    }
+
+    #[test]
+    fn a_left_turn_before_looking_ahead_is_not_applied() {
+        let ctx = tracked(HeadTrackingSource::Nx);
+        feed(&ctx, 90.0, 0.0);
+        assert_not_applied(step(&ctx, "left"), "look ahead first");
+    }
+
+    #[test]
+    fn a_left_step_without_a_turn_is_not_applied() {
+        let ctx = tracked(HeadTrackingSource::Sony);
+        feed(&ctx, 0.0, 0.0);
+        assert!(step(&ctx, "front").not_applied.is_none());
+        assert_not_applied(step(&ctx, "left"), "did not turn");
+    }
+
+    #[test]
+    fn an_up_step_before_the_turn_is_not_applied() {
+        let ctx = tracked(HeadTrackingSource::Nx);
+        feed(&ctx, 0.0, 0.0);
+        assert!(step(&ctx, "front").not_applied.is_none());
+        feed(&ctx, 0.0, 30.0);
+        assert_not_applied(step(&ctx, "up"), "then turn left");
+    }
+
+    #[test]
+    fn an_up_step_without_a_nod_is_not_applied() {
+        let ctx = tracked(HeadTrackingSource::Nx);
+        feed(&ctx, 0.0, 0.0);
+        assert!(step(&ctx, "front").not_applied.is_none());
+        feed(&ctx, 90.0, 0.0);
+        assert!(step(&ctx, "left").not_applied.is_none());
+        feed(&ctx, 0.0, 0.0);
+        assert_not_applied(step(&ctx, "up"), "did not nod");
+    }
+
+    #[test]
+    fn a_nod_along_the_turn_axis_is_not_applied() {
+        let ctx = tracked(HeadTrackingSource::Osc);
+        feed(&ctx, 0.0, 0.0);
+        assert!(step(&ctx, "front").not_applied.is_none());
+        feed(&ctx, 90.0, 0.0);
+        assert!(step(&ctx, "left").not_applied.is_none());
+        feed(&ctx, 45.0, 0.0);
+        assert_not_applied(step(&ctx, "up"), "along the turn's axis");
+    }
+
+    /// The control case: the same steps, well taken, complete the
+    /// calibration, so the refusals above are the poses' and not the setup's.
+    #[test]
+    fn a_full_calibration_is_applied() {
+        let ctx = tracked(HeadTrackingSource::Nx);
+        feed(&ctx, 0.0, 0.0);
+        assert!(step(&ctx, "front").not_applied.is_none());
+        feed(&ctx, 90.0, 0.0);
+        assert!(step(&ctx, "left").not_applied.is_none());
+        feed(&ctx, 0.0, 30.0);
+        let done = step(&ctx, "up");
+        assert_eq!((done.rejected, done.not_applied), (None, None));
+        assert!(!done.persist.is_empty());
+    }
+
+    #[test]
+    fn a_malformed_calibration_is_invalid_arguments() {
+        let ctx = tracked(HeadTrackingSource::Nx);
+        feed(&ctx, 0.0, 0.0);
+        for args in [
+            vec![],
+            vec![OscType::String("junk".into())],
+            vec![OscType::Int(1)],
+        ] {
+            let effects = calibrate(&ctx, args);
+            assert_eq!(effects.not_applied, None);
+            assert!(effects.rejected.unwrap().contains("expects"));
+        }
+    }
 }

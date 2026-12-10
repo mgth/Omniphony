@@ -73,6 +73,9 @@ fn run_as_service() -> anyhow::Result<()> {
     use cli::command::Commands;
     use cli::decode::cmd_render;
 
+    // LocalSystem must never run a tracker helper found where the accounts
+    // reaching the control port can write (see `refuse_helper_launches`).
+    orender_engine::head_tracker::refuse_helper_launches();
     let parsed = ParsedCli::parse_from(normalize_cli_args(std::env::args_os()))?;
     let render_sources = parsed.render_sources();
     match parsed.cli.command {

@@ -134,7 +134,22 @@ pub fn build_renderer_state_json(
     // headphone render pans onto (`RendererControl::brir_layout`). Read
     // by the caller before it takes the live params' lock.
     brir_layout_error: Option<String>,
+    // The head-tracker helper's last status and the helper it is about
+    // (`RendererControl::head_tracker_status`).
+    head_tracker: &renderer::binaural::HeadTrackerReport,
 ) -> String {
+    // The helper's status only while the live params call for that very
+    // helper (its source and port, the binaural output): switched to the
+    // OSC source, to another helper or to the speakers, the old helper is
+    // `off` from the option change on, though the supervisor thread stops
+    // it a moment later, and the new one has said nothing yet.
+    let helper_off = renderer::binaural::HeadTrackerStatus::default();
+    let head_tracker = head_tracker
+        .shown_for(
+            &live.binaural.tracking,
+            live.binaural.output_mode == renderer::live_params::OutputMode::Binaural,
+        )
+        .unwrap_or(&helper_off);
     let effective_backend = active_topology.backend.backend_id();
     let effective_evaluation_mode = active_topology.backend.evaluation_mode().as_str();
     // The spread addresses write the "vbap" param bag, not the live fields, so
@@ -386,7 +401,19 @@ pub fn build_renderer_state_json(
                 "z": live.binaural.head_pose.z
             },
             "tracking": {
-                "address": live.binaural.tracking.address,
+                // Where poses come from (`osc`, `nx`, `sony`); the OSC
+                // address and format below are kept whatever it is.
+                "source": live.binaural.tracking.source.as_str(),
+                "sonyPort": live.binaural.tracking.sony_port,
+                // The tracker helper the engine runs for a hardware source:
+                // `off` when none runs, `missing` when it was not found.
+                "helper": {
+                    "state": head_tracker.state.as_str(),
+                    "device": head_tracker.device,
+                    "battery": head_tracker.battery,
+                    "message": head_tracker.message,
+                },
+                "address": live.binaural.tracking.address.as_deref(),
                 "format": live.binaural.tracking.format.as_str(),
                 "smoothing": live.binaural.tracking.smoothing,
                 "invert": live.binaural.tracking.invert,
@@ -806,6 +833,7 @@ pub fn build_live_state_bundle_with_host(
         &control.binaural_hrir_status(),
         &control.binaural_brir_status(),
         brir_layout_error,
+        &control.head_tracker_status(),
     );
 
     let mut messages = vec![
@@ -831,6 +859,22 @@ pub fn build_live_state_bundle_with_host(
         OscPacket::Message(OscMessage {
             addr: crate::osc_contract::STATE_RENDERER.to_string(),
             args: vec![OscType::String(renderer_state_json)],
+        }),
+        OscPacket::Message(OscMessage {
+            // The pose in use, with the state it belongs to. The dedicated
+            // channel only speaks while a feed sends poses: a pose a change
+            // of sensor put back to the front, or one set by hand or by a
+            // recenter, has no later packet to tell it.
+            addr: crate::osc_contract::STATE_HEAD_POSE.to_string(),
+            args: [
+                live.binaural.head_pose.w,
+                live.binaural.head_pose.x,
+                live.binaural.head_pose.y,
+                live.binaural.head_pose.z,
+            ]
+            .into_iter()
+            .map(OscType::Float)
+            .collect(),
         }),
         OscPacket::Message(OscMessage {
             addr: crate::osc_contract::STATE_LAYOUT.to_string(),
@@ -1261,5 +1305,173 @@ mod hrir_params_tests {
         assert_eq!(prtf["freqScalePct"], 95);
         assert_eq!(prtf["depthPct"], 40);
         assert!(hrir_params_json(&HrirSource::SafKemar).is_null());
+    }
+}
+
+#[cfg(test)]
+mod head_pose_tests {
+    use super::*;
+    use renderer::binaural::{HeadPose, HeadTrackingSource};
+
+    /// The pose in the live-state bundle's `/state/head_pose`.
+    fn published(control: &Arc<RendererControl>) -> Vec<f32> {
+        build_live_state_bundle(control, false, false)
+            .into_iter()
+            .find_map(|packet| match packet {
+                OscPacket::Message(m) if m.addr == crate::osc_contract::STATE_HEAD_POSE => Some(
+                    m.args
+                        .into_iter()
+                        .filter_map(|a| a.float())
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .expect("the bundle carries the pose")
+    }
+
+    /// A pose no feed reports reaches the clients with the state: one a
+    /// change of sensor put back to the front, and one set by hand.
+    #[test]
+    fn a_pose_no_feed_reports_reaches_the_clients_with_the_state() {
+        let control = renderer::test_support::fixture_control();
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.address = Some("/rot".into());
+            live.binaural.tracking.smoothing = 0.0;
+        }
+        {
+            let mut live = control.live.write();
+            let current = live.binaural.head_pose;
+            live.binaural.head_pose = live.binaural.tracking.ingest(
+                HeadPose::from_euler_deg(180.0, 0.0, 0.0),
+                current,
+                std::time::Instant::now(),
+            );
+        }
+        assert_ne!(published(&control), vec![1.0, 0.0, 0.0, 0.0]);
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
+        assert_eq!(published(&control), vec![1.0, 0.0, 0.0, 0.0]);
+        let by_hand = HeadPose::from_euler_deg(45.0, 0.0, 0.0);
+        control.live.write().binaural.set_manual_pose(by_hand);
+        assert_eq!(
+            published(&control),
+            vec![by_hand.w, by_hand.x, by_hand.y, by_hand.z]
+        );
+    }
+
+    /// The `binaural.tracking` object of `/state/renderer`, as the bundle
+    /// carries it.
+    fn published_tracking(control: &Arc<RendererControl>) -> serde_json::Value {
+        let json = build_live_state_bundle(control, false, false)
+            .into_iter()
+            .find_map(|packet| match packet {
+                OscPacket::Message(m) if m.addr == crate::osc_contract::STATE_RENDERER => {
+                    m.args.into_iter().find_map(|a| a.string())
+                }
+                _ => None,
+            })
+            .expect("the bundle carries the renderer state");
+        let state: serde_json::Value = serde_json::from_str(&json).unwrap();
+        state["binaural"]["tracking"].clone()
+    }
+
+    /// Revision 12's tracking status reaches the clients: the source in use,
+    /// the Sony port, and the helper object, whole, with its null fields
+    /// present rather than left out, shown only for the helper it is about.
+    #[test]
+    fn the_renderer_state_carries_the_tracking_source_port_and_helper() {
+        let control = renderer::test_support::fixture_control();
+        let helper_off = serde_json::json!({
+            "state": "off",
+            "device": null,
+            "battery": null,
+            "message": null,
+        });
+        let tracking = published_tracking(&control);
+        assert_eq!(tracking["source"], "osc");
+        assert_eq!(tracking["sonyPort"], renderer::binaural::DEFAULT_SONY_PORT);
+        assert_eq!(tracking["helper"], helper_off);
+
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.source = HeadTrackingSource::Sony;
+            live.binaural.tracking.sony_port = 5000;
+        }
+        let tracking = published_tracking(&control);
+        assert_eq!(tracking["source"], "sony");
+        assert_eq!(tracking["sonyPort"], 5000);
+        let helper = tracking["helper"].as_object().expect("an object");
+        for key in ["device", "battery", "message"] {
+            assert_eq!(helper.get(key), Some(&serde_json::Value::Null), "{key}");
+        }
+        assert_eq!(tracking["helper"], helper_off);
+
+        // A helper's report reaches the clients, whole, while the options
+        // call for that very helper: a helper source with the binaural
+        // output, at the selection the report is about.
+        control.live.write().binaural.output_mode = renderer::live_params::OutputMode::Binaural;
+        let (spec, selection) = {
+            let live = control.live.read();
+            (
+                live.binaural
+                    .wanted_helper()
+                    .expect("sony with the binaural output"),
+                live.binaural.tracking.helper_selection,
+            )
+        };
+        let receiving = renderer::binaural::HeadTrackerStatus {
+            state: renderer::binaural::HelperState::Receiving,
+            device: Some("tracker".into()),
+            battery: Some(80.0),
+            message: None,
+        };
+        assert!(control.set_head_tracker_status_about(receiving, spec, selection));
+        assert_eq!(
+            published_tracking(&control)["helper"],
+            serde_json::json!({
+                "state": "receiving",
+                "device": "tracker",
+                "battery": 80.0,
+                "message": null,
+            })
+        );
+
+        // An engine status about no helper ("missing" when the lookup
+        // fails) shows under any helper source, its unknown fields null.
+        control.set_head_tracker_status(renderer::binaural::HeadTrackerStatus::engine(
+            renderer::binaural::HelperState::Missing,
+            Some("not found".into()),
+        ));
+        assert_eq!(
+            published_tracking(&control)["helper"],
+            serde_json::json!({
+                "state": "missing",
+                "device": null,
+                "battery": null,
+                "message": "not found",
+            })
+        );
+
+        // From the write that leaves the helper on, its report is `off`, and
+        // a late report about it is refused.
+        let late = renderer::binaural::HeadTrackerStatus::engine(
+            renderer::binaural::HelperState::Starting,
+            None,
+        );
+        assert!(control.set_head_tracker_status_about(late.clone(), spec, selection));
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
+        let tracking = published_tracking(&control);
+        assert_eq!(tracking["source"], "nx");
+        assert_eq!(tracking["helper"], helper_off);
+        assert!(!control.set_head_tracker_status_about(late, spec, selection));
+        assert_eq!(published_tracking(&control)["helper"], helper_off);
+
+        // The speakers want no helper: `off` whatever was reported.
+        control.set_head_tracker_status(renderer::binaural::HeadTrackerStatus::engine(
+            renderer::binaural::HelperState::Missing,
+            None,
+        ));
+        control.live.write().binaural.output_mode = renderer::live_params::OutputMode::SpeakerArray;
+        assert_eq!(published_tracking(&control)["helper"], helper_off);
     }
 }

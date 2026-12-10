@@ -53,6 +53,45 @@ pub struct Config {
 /// Name of the implicit profile a flat legacy config migrates into.
 pub const DEFAULT_PROFILE: &str = "default";
 
+/// Longest profile name a create or a rename accepts, in bytes of UTF-8
+/// (after trimming).
+///
+/// Every profile name is saved in `config.yaml`, sent whole in
+/// `/omniphony/state/profiles` (one JSON string, one datagram) and names a
+/// directory (`room-correction/<name>/`), so its length is bounded where it
+/// enters:
+/// - the directory is one path component, at most 255 bytes on the common
+///   filesystems, and nothing is appended to it; the file-name form of a
+///   name has at most one byte per character (or is a short fixed word);
+/// - the state message has to fit a datagram (65 000 bytes here). JSON
+///   escapes a control character as six bytes, so a name costs at most
+///   `6 * 64 + 3` = 387 bytes there: 160 profiles named as badly as
+///   possible still fit, and about 900 with ordinary names;
+/// - 64 bytes still hold a descriptive name in any script (16 code points of
+///   four bytes at worst).
+///
+/// A name already in a file written before the limit is not touched: it
+/// loads, and can be switched to, deleted and renamed. Only a name coming in
+/// is checked ([`check_new_profile_name`]).
+pub const PROFILE_NAME_MAX_BYTES: usize = 64;
+
+/// Whether `name` may become a profile's name: not empty once trimmed, and at
+/// most [`PROFILE_NAME_MAX_BYTES`] bytes. The error never quotes the name, so
+/// it stays short whatever was sent.
+pub fn check_new_profile_name(name: &str) -> anyhow::Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        anyhow::bail!("profile name is empty");
+    }
+    if name.len() > PROFILE_NAME_MAX_BYTES {
+        anyhow::bail!(
+            "profile name too long: {} bytes, the limit is {PROFILE_NAME_MAX_BYTES}",
+            name.len()
+        );
+    }
+    Ok(())
+}
+
 /// The `schema_version` this build writes. Bump it when a build changes what
 /// an existing key means, or moves or retires one, so that an older build,
 /// which would read and save such a file on its own terms, refuses to write it
@@ -442,8 +481,10 @@ pub struct BinauralConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brir_sofa_path: Option<PathBuf>,
     /// Keep every measured head orientation of the BRIR resident (head
-    /// tracking). Default: only when `head_tracking.osc_address` is set;
-    /// otherwise the single orientation nearest straight ahead is loaded.
+    /// tracking). Default: while head tracking is in use
+    /// (`head_tracking.osc_address` set with the `osc` source, or the `nx`
+    /// or `sony` source); otherwise the single orientation nearest straight
+    /// ahead is loaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brir_head_tracking: Option<bool>,
     /// Longest BRIR kept, in seconds (default 2.0; 0 = whole responses).
@@ -546,6 +587,17 @@ pub struct ReflectionsConfig {
 /// the address and the value format are configurable.
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct HeadTrackingConfig {
+    /// Where poses come from: `"osc"` (default: the OSC address below),
+    /// `"nx"` or `"sony"` (tracker hardware, read by the `omniphony-tracker`
+    /// helper, which the engine starts with the binaural output). A value
+    /// this build does not know is kept as written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// UDP port of the Sony Head Tracker app (`sony` source). Absent → 4243.
+    /// Read wider than a port, so a value out of range does not fail the
+    /// file: the option brings it into [1, 65535].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sony_port: Option<i64>,
     /// OSC address carrying the head orientation. Empty/None → tracking disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_address: Option<String>,
@@ -1174,6 +1226,12 @@ impl Config {
         names
     }
 
+    /// Whether `name` is a profile of this config: the active one (present
+    /// even before its mirror entry exists) or a listed one.
+    pub fn has_profile(&self, name: &str) -> bool {
+        name == self.active_profile_name() || self.profiles.contains_key(name)
+    }
+
     /// The client-visible profiles view (active name + name list), built here
     /// so the embedded engine, the CLI bootstrap and the OSC profile ops all
     /// derive it from the same accessors.
@@ -1244,12 +1302,10 @@ impl Config {
     }
 
     /// Create profile `name` as a copy of the current `render:` (no switch).
-    /// Fails if the name is empty or already taken.
+    /// Fails if the name is empty, too long or already taken.
     pub fn create_profile(&mut self, name: &str) -> anyhow::Result<()> {
         let name = name.trim();
-        if name.is_empty() {
-            anyhow::bail!("profile name is empty");
-        }
+        check_new_profile_name(name)?;
         if name == self.active_profile_name() || self.profiles.contains_key(name) {
             anyhow::bail!("profile '{name}' already exists");
         }
@@ -1274,15 +1330,21 @@ impl Config {
     }
 
     /// Rename profile `old` to `new`; follows `active_profile` when renaming
-    /// the active one. Fails on an unknown source or a colliding target.
+    /// the active one. Fails on an unknown source, a colliding target or a
+    /// target that is empty or too long; `old` is whatever the file holds.
     pub fn rename_profile(&mut self, old: &str, new: &str) -> anyhow::Result<()> {
         let (old, new) = (old.trim(), new.trim());
         if new.is_empty() {
             anyhow::bail!("profile name is empty");
         }
         if old == new {
+            // A no-op for a profile that exists; no other name is "kept".
+            if !self.has_profile(old) {
+                anyhow::bail!("unknown profile '{old}'");
+            }
             return Ok(());
         }
+        check_new_profile_name(new)?;
         if new == self.active_profile_name() || self.profiles.contains_key(new) {
             anyhow::bail!("profile '{new}' already exists");
         }
@@ -1810,6 +1872,35 @@ mod tests {
     }
 
     #[test]
+    fn head_tracking_helper_keys_round_trip_and_omit_when_absent() {
+        let yaml = "source: nx\nsony_port: 5000\nosc_address: /rot\nfuture_key: 1\n";
+        let ht: HeadTrackingConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(ht.source.as_deref(), Some("nx"));
+        assert_eq!(ht.sony_port, Some(5000));
+        assert_eq!(ht.osc_address.as_deref(), Some("/rot"));
+        assert_eq!(ht.extra.len(), 1, "only the unknown key lands in extra");
+        let back = serde_yaml_ng::to_string(&ht).unwrap();
+        assert!(back.contains("future_key"), "unknown key dropped: {back}");
+
+        let bare = serde_yaml_ng::to_string(&HeadTrackingConfig::default()).unwrap();
+        assert!(
+            !bare.contains("source") && !bare.contains("sony"),
+            "None should omit the keys: {bare}"
+        );
+    }
+
+    /// A port out of a port's range still loads the file (the option brings
+    /// it into range).
+    #[test]
+    fn head_tracking_port_out_of_range_still_loads_the_file() {
+        for port in ["0", "65536", "-5", "9999999999"] {
+            let yaml = format!("source: sony\nsony_port: {port}\n");
+            let ht: HeadTrackingConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+            assert_eq!(ht.sony_port, Some(port.parse().unwrap()));
+        }
+    }
+
+    #[test]
     fn room_legacy_without_metres_is_noop() {
         let mut rc = RenderConfig {
             room_ratio: Some("1.0,2.0,1.0".to_string()),
@@ -2269,14 +2360,8 @@ render:
     // Each test uses its own config path; the overlay cache is per-path so
     // parallel tests don't interact.
 
-    fn sidecar_test_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "omniphony-sidecar-test-{}-{tag}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn sidecar_test_dir(tag: &str) -> crate::test_support::TempDir {
+        crate::test_support::TempDir::new(&format!("omniphony-sidecar-test-{tag}"))
     }
 
     fn write_config_with_bridge(path: &Path, bridge: &str) {
@@ -2407,15 +2492,8 @@ mod profile_tests {
         }
     }
 
-    fn profile_test_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "omniphony-profile-test-{}-{}",
-            tag,
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn profile_test_dir(tag: &str) -> crate::test_support::TempDir {
+        crate::test_support::TempDir::new(&format!("omniphony-profile-test-{tag}"))
     }
 
     #[test]
@@ -2520,6 +2598,90 @@ mod profile_tests {
         assert_eq!(cfg.profile_names(), vec!["speakers".to_string()]);
     }
 
+    /// No name longer than the limit comes in through create or rename, the
+    /// limit counts bytes of UTF-8 after trimming, and a refusal changes
+    /// nothing.
+    #[test]
+    fn create_and_rename_refuse_a_name_longer_than_the_limit() {
+        let mut cfg = Config {
+            render: Some(render_with_backend("vbap")),
+            ..Default::default()
+        };
+        cfg.create_profile("desk").unwrap();
+        let before = cfg.to_yaml().unwrap();
+
+        // 'é' is two bytes: 32 of them are the limit exactly, and the same
+        // number of characters plus one ASCII byte is over it.
+        let at_limit = "é".repeat(PROFILE_NAME_MAX_BYTES / 2);
+        assert_eq!(at_limit.len(), PROFILE_NAME_MAX_BYTES);
+        let over = format!("{at_limit}x");
+        // Fewer characters than the limit, more bytes.
+        let wide = "音".repeat(PROFILE_NAME_MAX_BYTES / 3 + 1);
+        assert!(wide.chars().count() < PROFILE_NAME_MAX_BYTES);
+
+        for name in [over.as_str(), wide.as_str()] {
+            let e = cfg.create_profile(name).unwrap_err().to_string();
+            assert!(e.contains("too long"), "{e}");
+            assert!(e.len() < 100, "the refusal quotes the name: {e}");
+            let e = cfg.rename_profile("desk", name).unwrap_err().to_string();
+            assert!(e.contains("too long"), "{e}");
+            let e = cfg
+                .rename_profile(DEFAULT_PROFILE, name)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("too long"), "{e}");
+            assert_eq!(cfg.to_yaml().unwrap(), before);
+        }
+
+        // The limit is on the trimmed name.
+        cfg.create_profile(&format!("  {at_limit}\t")).unwrap();
+        assert!(cfg.profiles.contains_key(&at_limit));
+        let ascii = "n".repeat(PROFILE_NAME_MAX_BYTES);
+        cfg.rename_profile("desk", &ascii).unwrap();
+        assert!(cfg.profiles.contains_key(&ascii));
+    }
+
+    /// A file written before the limit may hold a longer name. It loads and
+    /// saves as it is, and the profile can be switched to, renamed to a valid
+    /// name and deleted; only a new over-long name is refused.
+    #[test]
+    fn an_over_long_name_already_in_the_file_still_works() {
+        let long = "p".repeat(PROFILE_NAME_MAX_BYTES * 4);
+        let yaml = format!(
+            "render:\n  render_backend: vbap\nactive_profile: {long}\nprofiles:\n  {long}:\n    render_backend: vbap\n  {long}2:\n    render_backend: vbap\n  desk:\n    render_backend: vbap\n"
+        );
+        let mut cfg: Config = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert_eq!(cfg.active_profile_name(), long);
+        let reloaded: Config = serde_yaml_ng::from_str(&cfg.to_yaml().unwrap()).unwrap();
+        assert_eq!(reloaded.profile_names(), cfg.profile_names());
+
+        let other = format!("{long}2");
+        cfg.switch_profile("desk").unwrap();
+        cfg.switch_profile(&other).unwrap();
+        assert_eq!(cfg.active_profile_name(), other);
+        cfg.switch_profile(&long).unwrap();
+        // Renaming it to itself is the no-op it always was.
+        cfg.rename_profile(&long, &long).unwrap();
+        // Which a name the file does not hold never was.
+        assert!(cfg.rename_profile("nope", "nope").is_err());
+        assert!(
+            cfg.rename_profile(&format!("{long}x"), &format!("{long}x"))
+                .is_err()
+        );
+        // One over-long name does not license another.
+        assert!(
+            cfg.rename_profile("desk", &other[..other.len() - 2])
+                .is_err()
+        );
+        cfg.delete_profile(&other).unwrap();
+        cfg.rename_profile(&long, "main").unwrap();
+        assert_eq!(cfg.active_profile_name(), "main");
+        assert_eq!(
+            cfg.profile_names(),
+            vec!["desk".to_string(), "main".to_string()]
+        );
+    }
+
     #[test]
     fn unknown_keys_inside_a_profile_survive_the_round_trip() {
         let yaml = "render:\n  render_backend: vbap\nactive_profile: speakers\nprofiles:\n  speakers:\n    render_backend: vbap\n  headphones:\n    some_future_key: keep-me\n";
@@ -2588,12 +2750,8 @@ mod save_tests {
 
     use super::*;
 
-    fn dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("orender-config-save-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn dir(tag: &str) -> crate::test_support::TempDir {
+        crate::test_support::TempDir::new(&format!("orender-config-save-{tag}"))
     }
 
     fn with_layout(name: &str) -> Config {

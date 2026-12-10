@@ -32,6 +32,8 @@ rosc.workspace = true
 # The wait-free queue the render path hands its OSC telemetry over (#670).
 # Pure Rust, no system library: safe for the liborender cdylib.
 rtrb = "0.4"
+# The helper's status lines read one field at a time (head_tracker::protocol).
+serde.workspace = true
 serde_json.workspace = true
 # The OSC sockets' send buffer, which std cannot set (see osc::transport).
 # Pure Rust over libc / windows-sys, no system library: safe for the
@@ -40,6 +42,18 @@ socket2.workspace = true
 # Real-input FFT for the DirAC diffuse→height object generator (pure Rust, no
 # system deps — safe for the liborender cdylib). Already in the workspace lock.
 realfft.workspace = true
+
+# The helper lookup: its execute-access check (faccessat with AT_EACCESS)
+# and the loaded engine module's path (dladdr).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+# The helper lookup asks the loader which module holds the engine.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }
 
 [features]
 # Personalised HRTF loading (SOFA files) in the binaural stage.
@@ -53,6 +67,15 @@ example-backend = ["dep:example_backend"]
 renderer = { workspace = true, features = ["test-support"] }
 # Parses the hostile config.yaml texts of the boot-path test.
 serde_yaml_ng.workspace = true
+# Test directories that remove themselves.
+tempfile = "3"
 # Not linked by the tests: depending on it makes `cargo test` build its cdylib,
 # the bridge the tests under tests/ load when no other one is given.
 reference_bridge.workspace = true
+
+# The head-tracker supervisor's tests: the test binary is also the fake
+# `omniphony-tracker` helper they spawn (run with `run …`), so it needs its
+# own `main`: no script, no extra binary, the same on every platform.
+[[test]]
+name = "head_tracker_helper"
+harness = false
