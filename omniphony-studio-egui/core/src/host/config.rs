@@ -20,6 +20,13 @@ pub struct OscConfig {
     /// first import so users can find the presets, then tracks their last pick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_layout_import_dir: Option<String>,
+    /// The saved target (`host`, `osc_rx_port`) was paired: it is reached
+    /// over its authenticated connection only. Kept apart from the pairing
+    /// registry, so that a registry Studio cannot read leaves the engine
+    /// offline rather than reached in the clear. Cleared by Forget, or by
+    /// connecting to an engine that is not paired.
+    #[serde(default)]
+    pub paired_target: bool,
 }
 
 fn default_true() -> bool {
@@ -38,6 +45,7 @@ impl Default for OscConfig {
             auto_start_renderer: true,
             keep_renderer_alive_on_quit: false,
             last_layout_import_dir: None,
+            paired_target: false,
         }
     }
 }

@@ -93,6 +93,10 @@ impl StreamLink {
     }
 }
 
+/// Why a target that was paired is held offline.
+pub(crate) const LOST_PAIRING: &str = "this engine was paired, but its pairing could not be read: \
+     pair with it again, or forget the pairing to reach it without authentication";
+
 /// The listener's way to its renderer.
 pub(super) enum Link {
     Datagram,
@@ -262,6 +266,15 @@ impl Link {
         let authority = remote.authority();
         if let Some(pairing) = remote.pairing_for(target) {
             return self.prepare_secure(target, &pairing, authority, backoff, remote);
+        }
+        if remote.secure_only(target) {
+            // Paired, its pairing lost: offline, never in the clear.
+            *self = Self::Offline;
+            remote.set_session(Session {
+                role: None,
+                error: Some(LOST_PAIRING.to_string()),
+            });
+            return false;
         }
         if matches!(self, Self::Offline) {
             // The pairing was forgotten: an ordinary remote renderer again.
@@ -469,6 +482,28 @@ fn start(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// An engine that was paired, its pairing not restored, is held
+    /// offline: nothing is sent to it in the clear, and the session says why.
+    #[test]
+    fn a_paired_engine_whose_pairing_was_lost_stays_offline() {
+        let target: SocketAddr = "192.168.1.20:9000".parse().unwrap();
+        let remote = Remote::default();
+        remote.set_secure_only(Some(target));
+        let mut link = Link::Datagram;
+        assert!(!link.prepare(target, &mut Backoff::default(), &remote));
+        assert!(matches!(link, Link::Offline));
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(
+            link.send(&socket, target, b"x").is_err(),
+            "nothing in the clear"
+        );
+        assert_eq!(remote.session().error.as_deref(), Some(LOST_PAIRING));
+        // Forgotten: an ordinary engine again.
+        remote.set_secure_only(None);
+        link.prepare(target, &mut Backoff::default(), &remote);
+        assert!(matches!(link, Link::Datagram));
+    }
 
     /// A stream opened under a pairing goes with it: once the pairing is
     /// forgotten it sends nothing more, and the next wait closes it as

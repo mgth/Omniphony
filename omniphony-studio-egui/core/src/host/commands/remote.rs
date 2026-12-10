@@ -112,6 +112,7 @@ pub fn pair(state: &SharedState, link: &str) -> Result<(), String> {
     state.config.update(|config| {
         config.host = link.host.clone();
         config.osc_rx_port = link.port;
+        config.paired_target = true;
     })
 }
 
@@ -124,7 +125,10 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
     if state.stats.remote.remove(target) {
         save(state)?;
     }
-    Ok(())
+    // Reached without authentication from now on, as the user chose: a
+    // pairing that could not be read no longer holds it offline.
+    state.stats.remote.set_secure_only(None);
+    state.config.update(|config| config.paired_target = false)
 }
 
 /// A host that was paired under `host:port` now resolves to `addr`: the
@@ -155,11 +159,21 @@ pub struct RemoteStatus {
     pub role: Option<String>,
     /// Why the authenticated connection is not open.
     pub error: Option<String>,
+    /// Paired once, its pairing lost: held offline until it is paired
+    /// again or forgotten (`error` says so).
+    pub held_offline: bool,
 }
 
 pub fn status(state: &SharedState) -> RemoteStatus {
     let target = *state.stats.target.lock().unwrap();
     let Some(pairing) = target.and_then(|target| state.stats.remote.pairing_for(target)) else {
+        if target.is_some_and(|target| state.stats.remote.secure_only(target)) {
+            return RemoteStatus {
+                error: Some(crate::osc::LOST_PAIRING.to_string()),
+                held_offline: true,
+                ..Default::default()
+            };
+        }
         return RemoteStatus::default();
     };
     let session = state.stats.remote.session();
@@ -167,6 +181,7 @@ pub fn status(state: &SharedState) -> RemoteStatus {
         paired: Some((pairing.name, pairing.role)),
         role: session.role,
         error: session.error,
+        held_offline: false,
     }
 }
 

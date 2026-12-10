@@ -14,6 +14,7 @@
 pub mod apply;
 pub mod dispatch;
 mod link;
+pub(crate) use link::LOST_PAIRING;
 #[allow(dead_code)]
 pub mod parser;
 mod playout;

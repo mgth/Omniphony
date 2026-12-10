@@ -600,6 +600,22 @@ impl StudioSpike {
             }
             return;
         }
+        if status.held_offline {
+            if let Some(error) = &status.error {
+                ui.label(
+                    egui::RichText::new(tf("osc.pairingError", &[("error", error)]))
+                        .size(theme::FONT_SIZE_SMALL)
+                        .color(theme::WARN),
+                );
+            }
+            if ui
+                .add_enabled(idle, egui::Button::new(t("osc.forgetPairing")))
+                .clicked()
+            {
+                self.host_operations
+                    .request(&self.host, Action::ForgetPairing);
+            }
+        }
         widgets::label_row_help(ui, t("osc.pairingLink"), "help.osc.pairingLink", |ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.pairing_link)

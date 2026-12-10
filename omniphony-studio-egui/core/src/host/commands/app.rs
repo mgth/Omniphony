@@ -127,6 +127,19 @@ fn connect_resolved(
     if *current != request {
         return Err("connection request superseded".into());
     }
+    // The saved target, paired: held to its authenticated connection even
+    // when its pairing could not be restored.
+    let config = state.config.snapshot();
+    let saved = config
+        .host
+        .trim()
+        .trim_matches(['[', ']'])
+        .eq_ignore_ascii_case(host)
+        && config.osc_rx_port == port;
+    state
+        .stats
+        .remote
+        .set_secure_only((saved && config.paired_target).then_some(addr));
     if let Err(message) = super::remote::follow(state, host, port, addr) {
         state.inner.lock().unwrap().pending_connection_request = None;
         state
@@ -336,6 +349,34 @@ mod reconnect_tests {
         assert!(!crate::host::commands::engine_files::engine_shares_files(
             &state
         ));
+    }
+
+    /// The saved target, paired, stays held to authentication when its
+    /// pairing is not in the registry (one Studio could not read); another
+    /// engine is not, and Forget lifts it.
+    #[test]
+    fn a_paired_target_whose_pairing_is_lost_is_held_offline() {
+        let state = crate::host::commands::tests::state();
+        state
+            .config
+            .update(|config| {
+                config.host = "127.0.0.1".into();
+                config.osc_rx_port = 9000;
+                config.paired_target = true;
+            })
+            .unwrap();
+        let addr = connect_to(&state, "127.0.0.1", 9000).unwrap();
+        assert!(state.stats.remote.secure_only(addr));
+        // Set by the listener on its Reconnect; there is none here.
+        *state.stats.target.lock().unwrap() = Some(addr);
+        let status = super::super::remote::status(&state);
+        assert!(status.held_offline, "{status:?}");
+        let other = connect_to(&state, "127.0.0.1", 9001).unwrap();
+        assert!(!state.stats.remote.secure_only(other), "another engine");
+        connect_to(&state, "127.0.0.1", 9000).unwrap();
+        super::super::remote::forget(&state).unwrap();
+        assert!(!state.stats.remote.secure_only(addr));
+        assert!(!state.config.snapshot().paired_target);
     }
 
     /// A path goes only where the engine gives the local role: not to its

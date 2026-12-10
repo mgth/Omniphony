@@ -137,12 +137,17 @@ fn execute(state: &SharedState, action: Action) -> Result<(), String> {
     match action {
         Action::Refresh => Ok(()),
         Action::Connect { host, port } => {
-            app::connect_to(state, &host, port)?;
+            let addr = app::connect_to(state, &host, port)?;
             let metering = state.read().app.osc_metering_enabled.unwrap_or(0) != 0;
+            // Still held to authentication when it is the same engine, or
+            // one that is paired.
+            let paired = state.stats.remote.pairing_for(addr).is_some()
+                || state.stats.remote.secure_only(addr);
             state.config.update(|config| {
                 config.host = host.trim().to_owned();
                 config.osc_rx_port = port;
                 config.osc_metering_enabled = metering;
+                config.paired_target = paired;
             })
         }
         Action::Pair { link } => crate::host::commands::remote::pair(state, &link),

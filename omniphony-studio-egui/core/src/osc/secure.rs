@@ -114,6 +114,9 @@ pub struct Remote {
     /// opened before carries none of its authority any more (see
     /// [`Authority`]).
     forgotten: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// An engine that was paired, whose pairing Studio could not restore:
+    /// held offline, never reached in the clear (see `OscConfig::paired_target`).
+    secure_only: Mutex<Option<SocketAddr>>,
 }
 
 /// What an authenticated stream holds its authority from: the pairings as
@@ -221,6 +224,17 @@ impl Remote {
         }
         pairings[at].0 = addr;
         Ok(true)
+    }
+
+    /// Hold `target` to its authenticated connection even without a
+    /// pairing for it (`None`: no such engine).
+    pub fn set_secure_only(&self, target: Option<SocketAddr>) {
+        *self.secure_only.lock().unwrap() = target;
+    }
+
+    /// Whether `target` was paired, its pairing lost: nothing in the clear.
+    pub fn secure_only(&self, target: SocketAddr) -> bool {
+        *self.secure_only.lock().unwrap() == Some(target)
     }
 
     pub fn session(&self) -> Session {
