@@ -22,7 +22,9 @@ pub fn cmd_pair(args: &PairArgs, cli: &Cli) -> Result<()> {
             .map(renderer::config::Config::load_or_default)
             .and_then(|config| config.render)
             .and_then(|render| config_fields::osc_rx_port::get(&render))
-            .unwrap_or(config_fields::osc_rx_port::DEFAULT)
+            // As the renderer resolves it (`OscSettings::resolve`): the
+            // environment's port before the built-in one.
+            .unwrap_or_else(renderer::runtime_env::default_osc_rx_port)
     });
     let request = if args.list {
         PairingRequest::List

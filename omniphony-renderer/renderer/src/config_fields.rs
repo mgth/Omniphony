@@ -241,7 +241,9 @@ render_field! {
 /// documented one-key setup): there an off is written out, explicit.
 pub fn store_osc_enabled(cfg: &mut RenderConfig, enabled: bool) {
     osc::store(cfg, enabled);
-    if !enabled && cfg.remote_control_port.is_some() {
+    // So does `OMNIPHONY_OSC_PORT` in the environment the config is read
+    // in: an off saved without the key would come back on.
+    if !enabled && (cfg.remote_control_port.is_some() || crate::runtime_env::osc_port().is_some()) {
         cfg.osc = Some(false);
     }
 }
@@ -528,6 +530,26 @@ pub mod room {
 #[cfg(test)]
 mod tests {
     use crate::config::RenderConfig;
+
+    /// An off is written out whenever the config would otherwise be read
+    /// as on: beside a remote port, or under `OMNIPHONY_OSC_PORT`.
+    #[test]
+    fn an_osc_off_is_explicit_where_it_would_come_back_on() {
+        use super::store_osc_enabled;
+        crate::runtime_env::with_var("OMNIPHONY_OSC_PORT", None, || {
+            let mut cfg = RenderConfig::default();
+            store_osc_enabled(&mut cfg, false);
+            assert_eq!(cfg.osc, None, "off is the default there");
+            cfg.remote_control_port = Some(9443);
+            store_osc_enabled(&mut cfg, false);
+            assert_eq!(cfg.osc, Some(false));
+        });
+        crate::runtime_env::with_var("OMNIPHONY_OSC_PORT", Some("9100"), || {
+            let mut cfg = RenderConfig::default();
+            store_osc_enabled(&mut cfg, false);
+            assert_eq!(cfg.osc, Some(false), "the environment's port");
+        });
+    }
     use crate::live_params::HrirUpdateLattice;
 
     #[test]

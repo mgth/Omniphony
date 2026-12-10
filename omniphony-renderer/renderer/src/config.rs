@@ -1311,7 +1311,10 @@ impl Config {
             // Whether the control server runs at all is part of it: a
             // profile saved with `osc: false` must not turn this machine's
             // listeners off, nor one saved with it on turn them on.
+            // So is the port the control server listens on: local
+            // controllers and pairing reach the machine there.
             incoming.osc = outgoing.osc;
+            incoming.osc_rx_port = outgoing.osc_rx_port;
             incoming.osc_bind = outgoing.osc_bind.clone();
             incoming.remote_control_port = outgoing.remote_control_port;
             incoming.remote_control_bind = outgoing.remote_control_bind.clone();
@@ -2591,13 +2594,16 @@ mod profile_tests {
         cfg.create_profile("old").unwrap();
         cfg.profiles.get_mut("old").unwrap().osc_bind = Some("0.0.0.0".into());
         cfg.profiles.get_mut("old").unwrap().osc = Some(false);
+        cfg.profiles.get_mut("old").unwrap().osc_rx_port = Some(9100);
         let render = cfg.render.as_mut().unwrap();
+        render.osc_rx_port = Some(9900);
         render.osc_bind = Some("127.0.0.1".into());
         render.remote_control_port = Some(9443);
         render.remote_control_bind = Some("192.168.1.5".into());
 
         cfg.switch_profile("old").unwrap();
         let render = cfg.render.as_ref().unwrap();
+        assert_eq!(render.osc_rx_port, Some(9900), "the machine's port");
         assert_eq!(render.osc_bind.as_deref(), Some("127.0.0.1"));
         assert_eq!(render.remote_control_port, Some(9443));
         assert_eq!(render.remote_control_bind.as_deref(), Some("192.168.1.5"));
