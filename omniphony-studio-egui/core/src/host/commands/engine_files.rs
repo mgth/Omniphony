@@ -280,6 +280,10 @@ pub fn upload(state: &SharedState, store: &str, path: &Path) -> Result<(String, 
             );
             queued.set(queued.get() + 1);
         };
+        // The engine's outcomes so far: its answer to this attempt comes
+        // after, a refused `begin` included (it is answered before the
+        // chunks are, and the `end` then gets no outcome of its own).
+        let outcomes_before = state.inner.lock().unwrap().file_upload_seq;
         queue(
             true,
             osc_contract::CONTROL_FILE_UPLOAD_BEGIN,
@@ -325,8 +329,6 @@ pub fn upload(state: &SharedState, store: &str, path: &Path) -> Result<(String, 
         if stalled {
             return Err(STALLED.to_string());
         }
-        // The engine's outcomes so far: its answer to this `end` comes after.
-        let outcomes_before = state.inner.lock().unwrap().file_upload_seq;
         if let Some(chunks) = chunks {
             queue(
                 false,
