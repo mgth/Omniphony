@@ -584,6 +584,11 @@ fn listener_loop(
     // The upload in progress and where its `begin` went: the transfer, the
     // link (`Link::id`) and the renderer. See `UploadLink`.
     let mut upload_on: Option<(u64, u64, SocketAddr)> = None;
+    // An authenticated stream was closed for its forgotten pairing: the
+    // controls queued until the next drain were queued under it (or right
+    // after Forget, before the listener saw it), and none of them is sent,
+    // in the clear or otherwise.
+    let mut drop_queued_sends = false;
 
     if let Some(addr) = register {
         register_with(
@@ -606,7 +611,8 @@ fn listener_loop(
                 Some((&stream_packet[..], from))
             }
             Ok(Received::Timeout) => None,
-            Ok(Received::StreamClosed) => {
+            Ok(closed @ (Received::StreamClosed | Received::Revoked)) => {
+                drop_queued_sends |= matches!(closed, Received::Revoked);
                 // The renderer went away, or the port was not an engine's:
                 // register again, which tries the stream again when allowed.
                 stats.registered.store(false, Ordering::Relaxed);
@@ -805,7 +811,7 @@ fn listener_loop(
                 }
                 Control::SetPlayoutSync { enabled } => playout.set_enabled(enabled),
                 Control::Send { address, args } => {
-                    if let Some(addr) = register {
+                    if let Some(addr) = register.filter(|_| !drop_queued_sends) {
                         send_args(&mut link, &socket, addr, &address, args);
                     }
                 }
@@ -818,7 +824,7 @@ fn listener_loop(
                 } => {
                     let on_stream = link.is_stream();
                     let mut refused_by_stream = false;
-                    let sent = match register {
+                    let sent = match register.filter(|_| !drop_queued_sends) {
                         // Nothing of a transfer another one has replaced.
                         Some(addr) if stats.upload_link.is_current(transfer) => {
                             let here = (transfer, link.id(), addr);
@@ -877,6 +883,8 @@ fn listener_loop(
                 }
             }
         }
+        // The queue as it was when the revoked stream closed is gone.
+        drop_queued_sends = false;
 
         stats.stream_link.store(link.is_stream(), Ordering::Relaxed);
         if stop.cancelled() {

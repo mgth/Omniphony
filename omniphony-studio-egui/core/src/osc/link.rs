@@ -112,6 +112,9 @@ pub(super) enum Received {
     /// The stream ended (or was dropped as not an engine): the listener is
     /// back on datagrams and must register again.
     StreamClosed,
+    /// [`Self::StreamClosed`] for an authenticated stream whose pairing was
+    /// forgotten: what is still queued was queued under it, and is dropped.
+    Revoked,
 }
 
 impl Link {
@@ -182,7 +185,7 @@ impl Link {
             log::info!("[osc] pairing with {} forgotten: stream closed", link.peer);
             let _ = link.stream.shutdown(Shutdown::Both);
             self.close();
-            return Ok(Received::StreamClosed);
+            return Ok(Received::Revoked);
         }
         let Self::Stream(link) = self else {
             return match socket.recv_from(buf) {
@@ -466,6 +469,46 @@ fn start(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// A stream opened under a pairing goes with it: once the pairing is
+    /// forgotten it sends nothing more, and the next wait closes it as
+    /// revoked (the listener then drops what is queued), back on datagrams.
+    #[test]
+    fn a_forgotten_pairing_revokes_its_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let remote = Remote::default();
+        remote.insert(
+            addr,
+            Pairing {
+                host: "127.0.0.1".into(),
+                port: addr.port(),
+                fingerprint: format!("sha384:{}", "0".repeat(96)),
+                token: "t".into(),
+                name: "studio".into(),
+                role: "admin".into(),
+            },
+        );
+        let mut stream = connect(addr).unwrap();
+        stream.authority = Some(remote.authority());
+        let mut link = Link::Stream(stream);
+        let (_engine, _) = listener.accept().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(link.send(&socket, addr, b"before").is_ok());
+
+        assert!(remote.remove(addr));
+        assert_eq!(
+            link.send(&socket, addr, b"after").unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+        let mut buf = [0u8; 64];
+        let mut backoff = Backoff::default();
+        let received = link
+            .receive(&socket, &mut buf, Duration::from_millis(10), &mut backoff)
+            .unwrap();
+        assert!(matches!(received, Received::Revoked));
+        assert!(matches!(link, Link::Datagram));
+    }
 
     /// A renderer sending faster than the listener handles: the reader stops
     /// at the budget instead of holding everything, and goes on once the
