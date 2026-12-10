@@ -69,9 +69,7 @@ mod windows_impl {
     use windows::Win32::Foundation::{
         BOOL, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
     };
-    use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_FILE_OBJECT,
-    };
+    use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows::Win32::Security::{
         DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
         SECURITY_ATTRIBUTES,
@@ -144,6 +142,7 @@ mod windows_impl {
     pub(super) fn dacl_sddl(path: &Path) -> io::Result<String> {
         use windows::Win32::Security::Authorization::{
             ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+            SE_FILE_OBJECT,
         };
         let name = wide(path.as_os_str());
         let mut psd = PSECURITY_DESCRIPTOR::default();
