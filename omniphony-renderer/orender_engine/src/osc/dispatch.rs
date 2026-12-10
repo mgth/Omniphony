@@ -253,7 +253,7 @@ fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
     match d.hrtf_upload.end(d.src, chunks) {
         End::Complete { name, segments } => {
             // The active config's directory, as for the stores.
-            let dir = stores_config_dir(&d.control)
+            let dir = stores_config_dir(d.control)
                 .map(|dir| {
                     renderer::managed_files::store_dir(&dir, renderer::managed_files::Store::Hrtf)
                 })
@@ -481,7 +481,7 @@ fn file_upload_begin(d: &mut Dispatch) -> ControlOutcome {
     let effects = d.store_upload.begin(
         d.src.clone(),
         d.msg,
-        stores_config_dir(&d.control).as_deref(),
+        stores_config_dir(d.control).as_deref(),
     );
     d.apply(effects)
 }
@@ -555,7 +555,7 @@ fn file_upload_refused(refusal: file_upload::Refusal) -> ControlOutcome {
 }
 
 fn file_list(d: &mut Dispatch) -> ControlOutcome {
-    let effects = file_upload::list(d.msg, stores_config_dir(&d.control).as_deref());
+    let effects = file_upload::list(d.msg, stores_config_dir(d.control).as_deref());
     d.apply(effects)
 }
 
