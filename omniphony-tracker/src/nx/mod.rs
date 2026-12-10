@@ -25,6 +25,9 @@ use error::NxError;
 /// or — the common case — flat batteries), so silence here says nothing about
 /// *why*: see [`never_started_hint`].
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the start command waits for the stream to take notifications
+/// (BlueZ to list the characteristic): sent after it all the same.
+const TAKEN_WAIT: Duration = Duration::from_secs(5);
 /// Mid-stream silence after which the link is checked and the doze hint
 /// logged. A stream that ran and stopped means the device was alive a moment
 /// ago, so this really is a doze and moving it wakes it.
@@ -369,25 +372,37 @@ async fn sessions(
         });
 
         // Asked for before the start command, which is what makes the
-        // tracker stream.
-        let stream = ble::frames(&tracker, &link);
+        // tracker stream, and taken before it is sent: no pose is lost.
+        let (stream, taken) = ble::frames(&tracker, &link);
         pin_mut!(stream);
-        // The start command and the battery read both run beside the open
-        // stream: the tracker may stream before acknowledging the start, and
-        // a slow gauge must not hold back the poses.
-        let mut start = Some(tokio::spawn(ble::send_start(&tracker, opts.rate_hz)));
-        let mut battery = Battery::start(tracker.peripheral.clone());
+        // The start command runs beside the open stream (the tracker may
+        // stream before acknowledging it); the battery is read once it is
+        // out, so that a slow gauge does not hold it back on the link.
+        let mut start = None;
+        let mut battery = Battery::new(tracker.peripheral.clone());
         // Interruptible as a whole: BlueZ can keep it waiting.
         let streamed = tokio::select! {
-            streamed = follow_stream(
-                &mut stream,
-                (&link, held.generation),
-                &mut start,
-                &mut battery,
-                releases,
-                out,
-                shutdown,
-            ) => streamed,
+            streamed = async {
+                match tokio::time::timeout(TAKEN_WAIT, taken).await {
+                    Ok(Ok(())) => start = Some(tokio::spawn(ble::send_start(&tracker, opts.rate_hz))),
+                    // The stream ended (the watch with it): said at once below.
+                    Ok(Err(_)) => {}
+                    Err(_) => {
+                        warn!("BlueZ does not list the orientation characteristic yet — starting the tracker all the same");
+                        start = Some(tokio::spawn(ble::send_start(&tracker, opts.rate_hz)));
+                    }
+                }
+                follow_stream(
+                    &mut stream,
+                    (&link, held.generation),
+                    &mut start,
+                    &mut battery,
+                    releases,
+                    out,
+                    shutdown,
+                )
+                .await
+            } => streamed,
             _ = wait_shutdown(shutdown) => false,
         };
         if let Some(task) = start {
@@ -622,6 +637,7 @@ where
                         out.set_state(State::Stale, Some(DOZE_HINT.into()));
                     }
                     last_frame = Some(now);
+                    battery.begin();
                     receiving(out, battery.warning());
                     out.pose_at(o.xyzw(), now);
                 }
@@ -653,6 +669,7 @@ where
                 );
                 return last_frame.is_some();
             }
+            battery.begin();
         }
         battery.collect(out).await;
         // What an earlier session left registered, asked again beside the
@@ -700,6 +717,8 @@ where
                 task: tokio::spawn(async move { link.sync().await }),
             });
         }
+        // Not streaming: the gauge may say why, start command answered or not.
+        battery.begin();
         if idle_logged.is_none_or(|t| now.duration_since(t) >= IDLE_REMINDER) {
             // Two very different states with opposite remedies: a stream that
             // ran and stopped is a doze (move it), while one that never started
@@ -730,21 +749,32 @@ where
 /// the connection ends.
 struct Battery {
     peripheral: btleplug::platform::Peripheral,
+    /// Read since the start command went out (or poses came).
+    begun: bool,
     task: Option<tokio::task::JoinHandle<BatteryStatus>>,
     known: Option<BatteryStatus>,
     last_read: Instant,
 }
 
 impl Battery {
-    fn start(peripheral: btleplug::platform::Peripheral) -> Self {
-        let mut battery = Self {
+    /// Not read before [`Battery::begin`].
+    fn new(peripheral: btleplug::platform::Peripheral) -> Self {
+        Self {
             peripheral,
+            begun: false,
             task: None,
             known: None,
             last_read: Instant::now(),
-        };
-        battery.spawn_read();
-        battery
+        }
+    }
+
+    /// The first read, once the start command is out: queued after it on
+    /// the link, it cannot hold it back. Costs a flag check after.
+    fn begin(&mut self) {
+        if !self.begun {
+            self.begun = true;
+            self.spawn_read();
+        }
     }
 
     fn spawn_read(&mut self) {
@@ -765,7 +795,7 @@ impl Battery {
                 publish_battery(&mut self.known, status, out);
             }
             Some(_) => {}
-            None if self.last_read.elapsed() >= BATTERY_REFRESH => self.spawn_read(),
+            None if self.begun && self.last_read.elapsed() >= BATTERY_REFRESH => self.spawn_read(),
             None => {}
         }
     }

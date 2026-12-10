@@ -134,6 +134,7 @@ enum Command {
         service: String,
         uuid: String,
         frames: mpsc::Sender<Frame>,
+        ready: oneshot::Sender<()>,
     },
     Disconnect(oneshot::Sender<Result<(), btleplug::Error>>),
     Sync(oneshot::Sender<Result<LinkState, NxError>>),
@@ -233,22 +234,32 @@ impl DeviceLink {
     /// the stream asked for before. Ends with the watch; looked up again
     /// while BlueZ does not list it. A notification that finds the stream
     /// full is dropped.
+    ///
+    /// Notifications are only taken once the characteristic is found: the
+    /// second half answers then, so that what makes the device notify (a
+    /// start command) is sent after, and none is lost. It fails if the
+    /// stream ends first.
     pub fn frames(
         &self,
         service: uuid::Uuid,
         uuid: uuid::Uuid,
-    ) -> impl futures::Stream<Item = Frame> + use<> {
+    ) -> (
+        impl futures::Stream<Item = Frame> + use<>,
+        oneshot::Receiver<()>,
+    ) {
         const QUEUE: usize = 64;
         let (frames, mut rx) = mpsc::channel(QUEUE);
+        let (ready, found) = oneshot::channel();
         let asked = Command::Frames {
             service: service.to_string(),
             uuid: uuid.to_string(),
             frames,
+            ready,
         };
         if self.inner.commands.send(asked).is_ok() {
             let _ = (&self.inner.wake).write(&[1]);
         }
-        futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
+        (futures::stream::poll_fn(move |cx| rx.poll_recv(cx)), found)
     }
 }
 
@@ -333,6 +344,8 @@ struct Notify {
     /// Its object, once found.
     path: Option<String>,
     frames: mpsc::Sender<Frame>,
+    /// Answered once its object is found.
+    ready: Option<oneshot::Sender<()>>,
     /// Which lookup of BlueZ's objects is this stream's: an answer to an
     /// earlier stream's is not.
     lookup: u64,
@@ -660,12 +673,14 @@ impl Watcher {
                 service,
                 uuid,
                 frames,
+                ready,
             } => {
                 self.notify = Some(Notify {
                     service,
                     uuid,
                     path: None,
                     frames,
+                    ready: Some(ready),
                     lookup: 0,
                     retry_at: None,
                 });
@@ -981,7 +996,12 @@ impl Watcher {
             })
         });
         match found {
-            Some(path) => notify.path = Some(path),
+            Some(path) => {
+                notify.path = Some(path);
+                if let Some(ready) = notify.ready.take() {
+                    let _ = ready.send(());
+                }
+            }
             None => self.lookup_failed(lookup),
         }
     }

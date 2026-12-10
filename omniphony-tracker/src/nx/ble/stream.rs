@@ -12,7 +12,14 @@ pub struct Frame {
 }
 
 /// The `a015` notifications of a subscribed [`Tracker`], received by the
-/// watch of its device, from BlueZ alone ([`DeviceLink::frames`]).
-pub fn frames(tracker: &Tracker, link: &DeviceLink) -> impl Stream<Item = Frame> + use<> {
+/// watch of its device, from BlueZ alone ([`DeviceLink::frames`]), and the
+/// answer that they are taken: the start command goes after it.
+pub fn frames(
+    tracker: &Tracker,
+    link: &DeviceLink,
+) -> (
+    impl Stream<Item = Frame> + use<>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
     link.frames(tracker.notify_char.service_uuid, tracker.notify_char.uuid)
 }

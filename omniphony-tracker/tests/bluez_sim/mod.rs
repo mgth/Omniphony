@@ -150,6 +150,12 @@ pub struct Device {
     /// From this many frames sent on, the pose period is this one.
     pub slow_after: Option<(u64, Duration)>,
     pub frames_sent: u64,
+    /// Sends this many frames, then falls silent.
+    pub frames_limit: Option<u64>,
+    /// Its characteristic objects are listed (`GetManagedObjects`) only
+    /// this long after its first registration: BlueZ still exporting them.
+    pub chars_listed_late: Duration,
+    first_notify: Option<Instant>,
     pub streaming: bool,
     notifying: HashSet<String>,
     /// The end of the resolution was signalled on this link.
@@ -772,7 +778,10 @@ fn tick(conn: &Connection, state: &mut State) {
                 Some((n, slow)) if device.frames_sent >= n => slow,
                 _ => FRAME,
             };
-            let streams = device.connected && device.streaming && !device.notifying.is_empty();
+            let streams = device.connected
+                && device.streaming
+                && !device.notifying.is_empty()
+                && device.frames_limit.is_none_or(|n| device.frames_sent < n);
             if streams && device.last_frame.is_none_or(|t| now >= t + period) {
                 device.last_frame = Some(now);
                 device.frames_sent += 1;
@@ -923,6 +932,10 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
                 if !device.connected || device.ghost {
                     continue;
                 }
+                let chars_listed = device.chars_listed_late.is_zero()
+                    || device
+                        .first_notify
+                        .is_some_and(|t| t.elapsed() >= device.chars_listed_late);
                 for (service, service_uuid, characteristic, uuid, flags) in CHARS {
                     if !device.shows(service) {
                         continue;
@@ -933,6 +946,9 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
                     put(&mut props, "Primary", true);
                     let one = HashMap::from([("org.bluez.GattService1".into(), props)]);
                     objects.insert(at.clone().into(), one);
+                    if !chars_listed {
+                        continue;
+                    }
                     let props = char_props(uuid, flags, &at);
                     let one = HashMap::from([("org.bluez.GattCharacteristic1".into(), props)]);
                     objects.insert(format!("{at}/{characteristic}").into(), one);
@@ -1147,6 +1163,7 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
             if !device.notifying.insert(client) {
                 return error(msg, IN_PROGRESS);
             }
+            device.first_notify.get_or_insert_with(Instant::now);
             let due = Instant::now() + device.notify_delay;
             state.delayed.push((due, msg.method_return()));
             return None;
@@ -1158,6 +1175,7 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
             }
             let value: Vec<u8> = msg.get1().unwrap_or_default();
             let start = value.get(4) == Some(&1);
+            state.log.push(format!("WriteValue {id}"));
             if start || !device.ignore_stop {
                 device.command = Some((Instant::now() + device.apply_delay, start));
             }

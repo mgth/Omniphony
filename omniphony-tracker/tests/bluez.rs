@@ -1352,3 +1352,36 @@ fn an_exit_during_a_slow_stop_retry_releases_the_link() {
     helper.stop();
     assert!(!sim.connected("hci0", 1), "{}", sim.log());
 }
+
+/// A tracker that sends a few frames at once and then dozes: every one is
+/// output. Its first poses must not be lost to a stream not yet taking
+/// notifications when the start command goes. The battery is read once the
+/// start command is out, not before it on the same link.
+#[test]
+fn the_first_frames_after_the_start_command_are_all_output() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| d.frames_limit = Some(8));
+    let helper = Helper::start(&sim, &[]);
+    wait(10 * SECOND, || sim.edit("hci0", 1, |d| d.frames_sent) == 8).expect("eight frames");
+    std::thread::sleep(SECOND / 2);
+    assert_eq!(helper.poses_since(helper.started), 8, "{}", sim.log());
+    let log = sim.log();
+    let write = log.find("WriteValue hci0/01").expect("start command");
+    let read = log.find("ReadValue hci0/01").expect("battery read");
+    assert!(write < read, "battery read before the start command\n{log}");
+}
+
+/// The same, when BlueZ lists the characteristic only after a while (its
+/// first lookup finds none): the start command waits for it.
+#[test]
+fn the_first_frames_are_output_when_the_characteristic_is_listed_late() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.frames_limit = Some(8);
+        d.chars_listed_late = SECOND / 3;
+    });
+    let helper = Helper::start(&sim, &[]);
+    wait(10 * SECOND, || sim.edit("hci0", 1, |d| d.frames_sent) == 8).expect("eight frames");
+    std::thread::sleep(SECOND / 2);
+    assert_eq!(helper.poses_since(helper.started), 8, "{}", sim.log());
+}
