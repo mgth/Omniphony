@@ -686,10 +686,11 @@ where
             }
             battery.begin();
         }
-        // The first reading may say why a tracker never streamed: the hint
-        // given at the first silence did not know it yet.
+        // A reading may say why a tracker never streamed: the hint given at
+        // the first silence did not know it (or knew an older one).
         if battery.collect(out).await && last_frame.is_none() && idle_logged.is_some() {
             let hint = never_started_hint(battery.known());
+            warn!(battery = ?battery.known(), "still no orientation frame since connect. {hint}");
             out.update(|s| s.message = Some(format!("connected but not streaming. {hint}")));
         }
         // What an earlier session left registered, asked again beside the
@@ -805,17 +806,17 @@ impl Battery {
     }
 
     /// Publish a finished read, or start the next one when it is due. Costs
-    /// a flag check (or a clock read) otherwise.
-    /// Whether the first reading came now.
+    /// a flag check (or a clock read) otherwise. Says whether the reading
+    /// known changed (the first one included).
     async fn collect(&mut self, out: &mut Output) -> bool {
         match &self.task {
             Some(task) if task.is_finished() => {
                 let task = self.task.take().expect("matched Some");
                 let status = task.await.unwrap_or(BatteryStatus::Unreadable);
                 self.last_read = Instant::now();
-                let first = self.known.is_none();
+                let before = self.known;
                 publish_battery(&mut self.known, status, out);
-                return first;
+                return self.known != before;
             }
             Some(_) => {}
             None if self.begun && self.last_read.elapsed() >= BATTERY_REFRESH => self.spawn_read(),

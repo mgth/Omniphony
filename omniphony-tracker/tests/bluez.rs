@@ -1427,7 +1427,9 @@ fn a_stalled_object_listing_sets_up_again_rather_than_start_blind() {
     let sim = Sim::new(&["hci0"]);
     sim.device("hci0", 1, |d| {
         d.frames_limit = Some(8);
-        d.objects_stall = 5200 * SECOND / 1000;
+        // Past the start command's wait (5 s after the stream is asked for),
+        // well before the second setup's first lookup gives up.
+        d.objects_stall = 6500 * SECOND / 1000;
     });
     let helper = Helper::start(&sim, &[]);
     wait(20 * SECOND, || sim.edit("hci0", 1, |d| d.frames_sent) == 8).expect("eight frames");
