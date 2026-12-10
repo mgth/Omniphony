@@ -254,9 +254,14 @@ pub fn upload(state: &SharedState, store: &str, path: &Path) -> Result<(String, 
     // sends nothing of a transfer on another link than its `begin`, and
     // says so; the transfer is then begun again from the start of the file,
     // on the link there is now. The engine drops the one it had for it.
+    // The engine this upload is for: if Studio is pointed elsewhere before it
+    // ends, it is given up rather than sent on to another engine.
+    let engine = *state.stats.target.lock().unwrap();
     for attempt in 0..ATTEMPTS {
         if attempt > 0 {
-            std::thread::sleep(RETRY_PAUSE);
+            // Begun again only once the same engine is back: an attempt
+            // spent while the link reconnects would be spent for nothing.
+            wait_for_engine(state, engine, RECONNECT_PATIENCE)?;
             file.seek(SeekFrom::Start(0))
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
@@ -297,8 +302,9 @@ pub fn upload(state: &SharedState, store: &str, path: &Path) -> Result<(String, 
             &mut file,
             || on_stream,
             |index, chunk| {
-                // The rest of a transfer the link was lost for is not sent.
-                if !link.steady(transfer) {
+                // The rest of a transfer the link was lost for is not sent,
+                // nor any of it once Studio is pointed at another engine.
+                if !link.steady(transfer) || *state.stats.target.lock().unwrap() != engine {
                     return false;
                 }
                 // Wait for the listener to have sent enough of what is queued.
@@ -319,6 +325,8 @@ pub fn upload(state: &SharedState, store: &str, path: &Path) -> Result<(String, 
         if stalled {
             return Err(STALLED.to_string());
         }
+        // The engine's outcomes so far: its answer to this `end` comes after.
+        let outcomes_before = state.inner.lock().unwrap().file_upload_seq;
         if let Some(chunks) = chunks {
             queue(
                 false,
@@ -329,7 +337,11 @@ pub fn upload(state: &SharedState, store: &str, path: &Path) -> Result<(String, 
         }
         // Not done until the listener has sent the `end` too, on that link.
         match (link.settled(transfer, queued.get(), PATIENCE), chunks) {
-            (UploadFate::Delivered, Some(chunks)) => return Ok((name, chunks as u32)),
+            (UploadFate::Delivered, Some(chunks)) => {
+                // Sent is not stored: the engine says which.
+                wait_for_stored(state, store, &name, outcomes_before, PATIENCE)?;
+                return Ok((name, chunks as u32));
+            }
             (UploadFate::Delivered | UploadFate::LinkLost, _) => {}
             (UploadFate::Superseded, _) => return Err(SUPERSEDED.to_string()),
             (UploadFate::Stalled, _) => return Err(STALLED.to_string()),
@@ -341,8 +353,74 @@ pub fn upload(state: &SharedState, store: &str, path: &Path) -> Result<(String, 
 /// How many times an upload is begun before it is given up: once, and again
 /// for each change of link under it.
 const ATTEMPTS: u32 = 3;
-/// How long an upload waits before it begins again.
-const RETRY_PAUSE: Duration = Duration::from_millis(250);
+/// How long an upload waits for the engine to be back before it begins
+/// again: well past the link's reconnect backoffs (1 s, 3 s when paired).
+const RECONNECT_PATIENCE: Duration = Duration::from_secs(15);
+/// How often a wait looks again.
+const POLL: Duration = Duration::from_millis(50);
+
+/// Wait until Studio is registered again with `engine`, the one the upload
+/// is for. `Err` when it is pointed at another, or not back in `patience`.
+fn wait_for_engine(
+    state: &SharedState,
+    engine: Option<std::net::SocketAddr>,
+    patience: Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + patience;
+    loop {
+        if *state.stats.target.lock().unwrap() != engine {
+            return Err("Studio was pointed at another engine during the upload".to_string());
+        }
+        // A pause first: the registration flag of the link that was just
+        // lost can still read true.
+        std::thread::sleep(POLL);
+        if state
+            .stats
+            .registered
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("the engine did not come back in time".to_string());
+        }
+    }
+}
+
+/// Wait for the engine's outcome of the upload of `name` into `store`, the
+/// first received after `after` that is not a dropped transfer's (an
+/// earlier attempt's, reported late): `Ok` once stored, its reason if not.
+fn wait_for_stored(
+    state: &SharedState,
+    store: &str,
+    name: &str,
+    after: u64,
+    patience: Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + patience;
+    let mut seen = after;
+    loop {
+        {
+            let inner = state.inner.lock().unwrap();
+            if inner.file_upload_seq != seen {
+                seen = inner.file_upload_seq;
+                if let Some(outcome) = inner.file_upload.as_ref().filter(|o| {
+                    o.store == store && o.name == name && !o.message.starts_with("dropped")
+                }) {
+                    return if outcome.stored {
+                        Ok(())
+                    } else {
+                        Err(format!("the engine did not store it: {}", outcome.message))
+                    };
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("the engine did not confirm the upload".to_string());
+        }
+        std::thread::sleep(POLL);
+    }
+}
 
 /// Read `source` to its end and hand it to `send` as numbered chunks, sized
 /// for the link at the moment each one goes (`stream()`). Over datagrams a
@@ -441,6 +519,67 @@ mod tests {
         let data = vec![0u8; DATAGRAM_CHUNK * 3];
         let result = send_chunks(&mut data.as_slice(), || false, |index, _| index < 1, |_| {});
         assert_eq!(result, Ok(None));
+    }
+
+    fn outcome(state: &SharedState, name: &str, stored: bool, message: &str) {
+        let mut inner = state.inner.lock().unwrap();
+        inner.file_upload = Some(crate::osc::dispatch::FileUploadOutcome {
+            store: STORE_FILTERS.into(),
+            name: name.into(),
+            stored,
+            message: message.into(),
+        });
+        inner.file_upload_seq += 1;
+    }
+
+    /// An upload succeeds only on the engine's `stored` for it, received
+    /// after its `end`: an earlier outcome, another file's, or a dropped
+    /// transfer's reported late are not its answer; a refusal is its error.
+    #[test]
+    fn an_upload_is_done_when_the_engine_stored_it() {
+        let state = crate::host::commands::tests::state();
+        let wait = Duration::from_millis(300);
+        outcome(&state, "a.wav", true, "");
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        assert!(wait_for_stored(&state, STORE_FILTERS, "a.wav", before, wait).is_err());
+
+        outcome(&state, "b.wav", true, "");
+        outcome(
+            &state,
+            "a.wav",
+            false,
+            "dropped at 5/9 bytes: its client disconnected",
+        );
+        assert!(wait_for_stored(&state, STORE_FILTERS, "a.wav", before, wait).is_err());
+
+        outcome(&state, "a.wav", false, "a.wav: not a .wav file");
+        let refused = wait_for_stored(&state, STORE_FILTERS, "a.wav", before, wait).unwrap_err();
+        assert!(refused.contains("not a .wav file"), "{refused}");
+
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        outcome(&state, "a.wav", true, "");
+        assert_eq!(
+            wait_for_stored(&state, STORE_FILTERS, "a.wav", before, wait),
+            Ok(())
+        );
+    }
+
+    /// A retry waits for the same engine to be registered again, and gives
+    /// up when Studio is pointed at another.
+    #[test]
+    fn a_retry_waits_for_the_same_engine() {
+        use std::sync::atomic::Ordering;
+        let state = crate::host::commands::tests::state();
+        let engine: std::net::SocketAddr = "192.0.2.1:9000".parse().unwrap();
+        *state.stats.target.lock().unwrap() = Some(engine);
+        state.stats.registered.store(false, Ordering::Relaxed);
+        let short = Duration::from_millis(200);
+        assert!(wait_for_engine(&state, Some(engine), short).is_err());
+        state.stats.registered.store(true, Ordering::Relaxed);
+        assert_eq!(wait_for_engine(&state, Some(engine), short), Ok(()));
+        *state.stats.target.lock().unwrap() = Some("192.0.2.2:9000".parse().unwrap());
+        let moved = wait_for_engine(&state, Some(engine), short).unwrap_err();
+        assert!(moved.contains("another engine"), "{moved}");
     }
 
     #[test]

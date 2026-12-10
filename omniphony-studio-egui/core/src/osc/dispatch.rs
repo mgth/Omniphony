@@ -202,6 +202,9 @@ pub struct Live {
     pub engine_files: HashMap<String, Vec<EngineFile>>,
     /// How the last upload into a store ended.
     pub file_upload: Option<FileUploadOutcome>,
+    /// Counts the outcomes received, so an uploader tells the one after its
+    /// `end` from an earlier one.
+    pub file_upload_seq: u64,
     /// Whether the engine proved it is on this file system (its `locality`
     /// capability): a path chosen here then means the same file to it. `None`
     /// until its capabilities arrive, or when it gives no proof.
@@ -618,6 +621,7 @@ impl Live {
             backend_files: HashMap::new(),
             engine_files: HashMap::new(),
             file_upload: None,
+            file_upload_seq: 0,
             engine_shares_files: None,
             locality_probe: None,
             backend_file_content: None,
@@ -1411,6 +1415,7 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
                 stored: status == "stored",
                 message,
             });
+            live.file_upload_seq += 1;
             Change::Snapshot
         }
         OscEvent::StateBackendFileList { backend, json } => {
