@@ -221,8 +221,6 @@ struct State {
     removed: Vec<String>,
     /// BlueZ is to leave the bus for this long ([`Sim::restart_bluez`]).
     restart: Option<Duration>,
-    /// BlueZ is off the bus until then.
-    down_until: Option<Instant>,
     stop: bool,
 }
 
@@ -285,14 +283,27 @@ impl Sim {
         let thread = {
             let (state, bus) = (Arc::clone(&state), bus.clone());
             std::thread::spawn(move || {
-                let mut channel = Channel::open_private(&bus).unwrap();
-                channel.register().unwrap();
-                let conn = Connection::from(channel);
-                conn.request_name("org.bluez", false, true, true).unwrap();
-                conn.add_match_no_cb("type='signal',member='NameOwnerChanged'")
-                    .unwrap();
-                tx.send(()).unwrap();
-                serve(&conn, &state);
+                let mut ready = Some(tx);
+                // A restart leaves the bus and comes back as another client,
+                // under a new unique name, as a restarted daemon does.
+                loop {
+                    let mut channel = Channel::open_private(&bus).unwrap();
+                    channel.register().unwrap();
+                    let conn = Connection::from(channel);
+                    conn.request_name("org.bluez", false, true, true).unwrap();
+                    conn.add_match_no_cb("type='signal',member='NameOwnerChanged'")
+                        .unwrap();
+                    if let Some(tx) = ready.take() {
+                        tx.send(()).unwrap();
+                    }
+                    match serve(&conn, &state) {
+                        Some(down) => {
+                            drop(conn);
+                            std::thread::sleep(down);
+                        }
+                        None => return,
+                    }
+                }
             })
         };
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -513,22 +524,23 @@ impl Drop for Sim {
     }
 }
 
-fn serve(conn: &Connection, state: &Mutex<State>) {
+/// Until the simulation ends (`None`) or BlueZ is to leave the bus for a
+/// while (`Some`).
+fn serve(conn: &Connection, state: &Mutex<State>) -> Option<Duration> {
     loop {
         if conn
             .channel()
             .read_write(Some(Duration::from_millis(5)))
             .is_err()
         {
-            return;
+            return None;
         }
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         if state.stop {
-            return;
+            return None;
         }
         if let Some(down) = state.restart.take() {
-            let _ = conn.release_name("org.bluez");
-            state.down_until = Some(Instant::now() + down);
+            state.delayed.clear();
             for adapter in state.adapters.values_mut() {
                 adapter.discovering.clear();
                 for device in adapter.devices.values_mut() {
@@ -537,10 +549,7 @@ fn serve(conn: &Connection, state: &Mutex<State>) {
                     device.notifying.clear();
                 }
             }
-        }
-        if state.down_until.is_some_and(|t| Instant::now() >= t) {
-            state.down_until = None;
-            let _ = conn.request_name("org.bluez", false, true, true);
+            return Some(down);
         }
         while let Some(msg) = conn.channel().pop_message() {
             match msg.msg_type() {

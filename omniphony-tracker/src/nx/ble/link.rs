@@ -73,6 +73,9 @@ pub struct LinkState {
     pub pending: bool,
     /// The device's object, or BlueZ, is gone: its link with it.
     pub gone: bool,
+    /// The watch's own bus connection broke: nothing more is known of the
+    /// link, which may still be up.
+    pub closed: bool,
     /// How many requests of this process BlueZ took and then failed.
     pub failures: u64,
 }
@@ -80,7 +83,7 @@ pub struct LinkState {
 impl LinkState {
     /// Whether the link is up, in generation `generation`.
     pub fn holds(&self, generation: u64) -> bool {
-        self.connected && !self.gone && self.generation == generation
+        self.connected && !self.gone && !self.closed && self.generation == generation
     }
 
     /// Whether the link up now is one a request of this process brought up.
@@ -343,7 +346,9 @@ impl Watcher {
             }
             self.channel.flush();
             if self.channel.read_write(Some(Duration::ZERO)).is_err() {
-                self.gone();
+                self.state.closed = true;
+                self.state.pending = false;
+                self.request = Request::Idle;
                 self.publish();
                 self.fail_all();
                 // Answer what comes, until the last handle goes.
@@ -444,6 +449,22 @@ impl Watcher {
     }
 
     fn command(&mut self, command: Command) {
+        // Over: whatever answers now is another BlueZ's, or another device's.
+        // Nothing is sent.
+        if self.state.gone {
+            match command {
+                Command::Request(reply) => {
+                    let _ = reply.send(Started::Unknown);
+                }
+                Command::Disconnect(reply) => {
+                    let _ = reply.send(Err(btleplug::Error::DeviceNotFound));
+                }
+                Command::Sync(reply) => {
+                    let _ = reply.send(Ok(self.state));
+                }
+            }
+            return;
+        }
         match command {
             Command::Request(reply) => {
                 match self.request {
@@ -513,9 +534,11 @@ impl Watcher {
     fn message(&mut self, mut message: Message) {
         match message.msg_type() {
             dbus::MessageType::Signal => self.signal(&message),
-            // Every call here is BlueZ's to answer.
+            // Every call here is BlueZ's to answer, or the bus's to refuse.
             dbus::MessageType::MethodReturn | dbus::MessageType::Error
-                if message.sender().as_deref() == Some(&*self.owner) =>
+                if message
+                    .sender()
+                    .is_some_and(|s| *s == *self.owner || &*s == BUS) =>
             {
                 let Some(serial) = message.get_reply_serial() else {
                     return;
@@ -582,8 +605,16 @@ impl Watcher {
     fn connected(&mut self, connected: bool) {
         if connected && !self.state.connected {
             self.state.generation += 1;
-            if matches!(self.request, Request::Pending { .. } | Request::Confirming) {
-                self.state.ours = Some(self.state.generation);
+            match self.request {
+                Request::Pending { .. } => self.state.ours = Some(self.state.generation),
+                // The first link up since the success is the request's; the
+                // read confirming it is no longer needed.
+                Request::Confirming => {
+                    self.state.ours = Some(self.state.generation);
+                    self.request = Request::Idle;
+                    self.state.pending = false;
+                }
+                _ => {}
             }
         }
         self.state.connected = connected;

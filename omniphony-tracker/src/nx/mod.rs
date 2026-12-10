@@ -252,22 +252,36 @@ async fn sessions(
             }
         } else {
             info!(?name, %address, "connecting to tracker (will wait if it is asleep)");
-            let connected = tokio::select! {
-                r = ble::wait_for_connection(&target, &link) => r,
-                due = adapters.handoff_due(PENDING_CONNECT_LIMIT, opts.address.is_none()) => {
-                    // Drop the pending connect: completed here later, it
-                    // would hide the tracker from the next scan. Not another
-                    // client's. One whose cancel fails is kept, to be
-                    // released with the links made here.
-                    keep_opened(opened, &target, &link);
-                    release_now(opened, &id, shutdown).await;
-                    Err(due)
-                }
-                _ = wait_shutdown(shutdown) => {
-                    // A connection asked for here and still pending is
-                    // cancelled with the other links made here, on exit.
-                    keep_opened(opened, &target, &link);
-                    return Ok(());
+            let connected = {
+                let waiting = ble::wait_for_connection(&target, &link);
+                let handoff = adapters.handoff_due(PENDING_CONNECT_LIMIT, opts.address.is_none());
+                tokio::pin!(waiting, handoff);
+                let mut retries = tokio::time::interval(TICK);
+                loop {
+                    break tokio::select! {
+                        r = &mut waiting => r,
+                        // What an earlier session left registered, asked again while
+                        // the tracker is waited for.
+                        _ = retries.tick() => {
+                            releases.poll();
+                            continue;
+                        }
+                        due = &mut handoff => {
+                            // Drop the pending connect: completed here later, it
+                            // would hide the tracker from the next scan. Not another
+                            // client's. One whose cancel fails is kept, to be
+                            // released with the links made here.
+                            keep_opened(opened, &target, &link);
+                            release_now(opened, &id, shutdown).await;
+                            Err(due)
+                        }
+                        _ = wait_shutdown(shutdown) => {
+                            // A connection asked for here and still pending is
+                            // cancelled with the other links made here, on exit.
+                            keep_opened(opened, &target, &link);
+                            return Ok(());
+                        }
+                    };
                 }
             };
             match connected {
@@ -298,25 +312,25 @@ async fn sessions(
             keep_opened(opened, &target, &link);
         }
 
-        let subscribed = match ble::interruptible(shutdown, ble::prepare(target.clone(), name))
-            .await
-        {
-            Ok(tracker) => {
-                // Its subscription left by an earlier session is this one's:
-                // BlueZ answers it is in progress.
-                releases
-                    .adopt(|r| matches!(r, Release::Subscription(t) if t.peripheral.id() == id));
-                match ble::interruptible(shutdown, ble::subscribe(&tracker)).await {
-                    Ok(()) => Ok(tracker),
-                    Err(e) => {
-                        // BlueZ may have taken it all the same: released.
-                        releases.push(Release::Subscription(tracker));
-                        Err(e)
+        let subscribed =
+            match ble::interruptible(shutdown, ble::prepare(target.clone(), name)).await {
+                Ok(tracker) => {
+                    // Its subscription left by an earlier session is this one's:
+                    // BlueZ answers it is in progress.
+                    releases
+                        .adopt(|r| matches!(r, Release::Subscription(t) if t.peripheral.id() == id))
+                        .await;
+                    match ble::interruptible(shutdown, ble::subscribe(&tracker)).await {
+                        Ok(()) => Ok(tracker),
+                        Err(e) => {
+                            // BlueZ may have taken it all the same: released.
+                            releases.push(Release::Subscription(tracker));
+                            Err(e)
+                        }
                     }
                 }
-            }
-            Err(e) => Err(e),
-        };
+                Err(e) => Err(e),
+            };
         let tracker = match subscribed {
             Ok(t) => t,
             // On exit, released with the other links made here.

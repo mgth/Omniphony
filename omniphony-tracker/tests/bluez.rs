@@ -1187,24 +1187,25 @@ fn a_powered_off_adapter_is_never_powered_on() {
     assert!(!sim.connected("hci0", 1), "{}", sim.log());
 }
 
-/// A stop BlueZ refused once, after the scan that found the tracker, is
-/// asked again while the tracker streams: no discovery of the helper's is
-/// left running.
+/// A stop BlueZ refused after the scan that found the tracker, and again
+/// before the stream started, is asked again while the tracker streams: no
+/// discovery of the helper's is left running, and the poses keep coming.
 #[test]
 fn a_refused_discovery_stop_is_asked_again_while_streaming() {
     let sim = Sim::new(&["hci0"]);
-    sim.trouble_discovery("hci0", 1, 0);
+    sim.trouble_discovery("hci0", 2, 0);
     sim.device("hci0", 1, |_| {});
     let helper = Helper::start(&sim, &[]);
     helper.first_pose(&sim, 5 * SECOND);
-    assert_eq!(sim.calls("StopDiscovery hci0 refused"), 1, "{}", sim.log());
+    assert_eq!(sim.calls("StopDiscovery hci0 refused"), 2, "{}", sim.log());
     wait(5 * SECOND, || sim.discovering("hci0") == 0)
         .unwrap_or_else(|| panic!("discovery left running\n{}", sim.log()));
     helper.assert_streams_for(SECOND);
 }
 
-/// BlueZ registered the subscription but its answer was lost: it is released,
-/// though the helper streams from another tracker meanwhile.
+/// BlueZ registered the subscription but its answer was lost: it is released
+/// (the helper then streams from another tracker), not left registered for
+/// BlueZ to enable again with another client's link.
 #[test]
 fn a_subscription_whose_answer_was_lost_is_released() {
     let sim = Sim::new(&["hci0", "hci1"]);

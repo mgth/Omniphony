@@ -39,8 +39,13 @@ impl Discovery {
         + 'static,
     ) -> Result<T, dbus::Error> {
         let (bus, path) = (Arc::clone(&self.bus), adapter_path(adapter));
-        match tokio::task::spawn_blocking(move || work(bus.with_proxy(BLUEZ, path, REPLY_TIMEOUT)))
-            .await
+        match tokio::task::spawn_blocking(move || {
+            let result = work(bus.with_proxy(BLUEZ, path, REPLY_TIMEOUT));
+            // Nothing else is expected here: what came meanwhile is dropped.
+            while bus.channel().pop_message().is_some() {}
+            result
+        })
+        .await
         {
             Ok(result) => result,
             Err(e) => Err(dbus::Error::new_failed(&e.to_string())),

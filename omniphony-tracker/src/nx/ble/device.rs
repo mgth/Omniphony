@@ -461,7 +461,9 @@ pub async fn scan_for_match(
         .map(|p| p.id())
         .collect();
     // This window's discovery is the one a failed stop left, if any.
-    releases.adopt(|r| matches!(r, Release::Discovery { adapter, .. } if adapter == name));
+    releases
+        .adopt(|r| matches!(r, Release::Discovery { adapter, .. } if adapter == name))
+        .await;
     if let Err(e) = discovery.start(name).await {
         // Its answer may have been lost with the discovery started all the
         // same: stopped, so the next window starts clean.
@@ -487,6 +489,7 @@ pub async fn scan_for_match(
                     None => NxError::NotFound(opts.name_contains.clone()),
                 });
             }
+            releases.poll();
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
@@ -734,6 +737,9 @@ pub async fn wait_for_connection(target: &Peripheral, link: &DeviceLink) -> Resu
     let mut ask_at = Some(Instant::now());
     let mut next_hint = Instant::now() + HINT_EVERY;
     loop {
+        if link.state().gone {
+            return Err(NxError::Bt(btleplug::Error::DeviceNotFound));
+        }
         if ask_at.is_some_and(|at| Instant::now() >= at) {
             match link.request().await {
                 Started::Pending => debug!("connect pending — waiting for the tracker to wake"),

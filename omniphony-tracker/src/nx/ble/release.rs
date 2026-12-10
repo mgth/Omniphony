@@ -84,11 +84,21 @@ impl Releases {
         });
     }
 
-    /// Forget the queued releases `adopted` matches: what is about to be used
-    /// again (a discovery started afresh, a subscription taken anew) is not
-    /// released behind its new user. Only what is not being attempted.
-    pub fn adopt(&mut self, adopted: impl Fn(&Release) -> bool) {
+    /// Forget the releases `adopted` matches: what is about to be used again
+    /// (a discovery started afresh, a subscription taken anew) is not
+    /// released behind its new user. The attempts running are waited for
+    /// first, so none of them lands after.
+    pub async fn adopt(&mut self, adopted: impl Fn(&Release) -> bool) {
+        self.wait_running().await;
         self.queued.retain(|q| !adopted(&q.release));
+    }
+
+    async fn wait_running(&mut self) {
+        if let Some(running) = self.running.take()
+            && let Ok(done) = running.await
+        {
+            self.settle(done);
+        }
     }
 
     /// Without waiting: take in what the attempts running have done, and
@@ -100,10 +110,10 @@ impl Releases {
                 self.settle(done);
             }
         }
-        if self.running.is_some() {
+        let now = Instant::now();
+        if self.running.is_some() || !self.queued.iter().any(|q| q.due <= now) {
             return;
         }
-        let now = Instant::now();
         let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queued)
             .into_iter()
             .partition(|q| q.due <= now);
@@ -113,20 +123,20 @@ impl Releases {
         }
     }
 
-    /// Wait for the attempts running, then ask every one left at once,
-    /// whatever its pause.
+    /// Wait for the attempts running, then ask the ones due, all at once: a
+    /// release that keeps failing holds back a session boundary at most once
+    /// per pause.
     pub async fn flush(&mut self) {
-        if let Some(running) = self.running.take()
-            && let Ok(done) = running.await
-        {
+        self.wait_running().await;
+        let now = Instant::now();
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queued)
+            .into_iter()
+            .partition(|q| q.due <= now);
+        self.queued = later;
+        if !due.is_empty() {
+            let done = attempt_all(due).await;
             self.settle(done);
         }
-        if self.queued.is_empty() {
-            return;
-        }
-        let all = std::mem::take(&mut self.queued);
-        let done = attempt_all(all).await;
-        self.settle(done);
     }
 
     fn settle(&mut self, done: Vec<(Queued, bool)>) {
