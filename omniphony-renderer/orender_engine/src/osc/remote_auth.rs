@@ -150,17 +150,32 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
-/// Give a credential file read here its private access again: a recursive
-/// grant on the config directory (the installer's, Studio's) may have
-/// opened it since it was written.
-fn reprotect(path: &Path) {
-    if path.exists()
-        && let Err(e) = sys::private_file::protect(path)
-    {
-        log::warn!(
-            "{}: its access could not be restricted: {e}",
+/// Check a credential file before it is read: one another account owns
+/// (left at that name in a directory every user may write, on Windows) is
+/// refused, never trusted; one of the engine's own gets its private access
+/// again, which a grant on the config directory may have opened since it
+/// was written. `Ok` when there is no file.
+fn check_credential_file(path: &Path) -> Result<(), String> {
+    match sys::private_file::owner_is_trusted(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "{}: its owner could not be read: {e}",
             path.display()
-        );
+        )),
+        Ok(false) => Err(format!(
+            "{}: owned by another account, so not this engine's own. It is left as it \
+             is; delete it (as an administrator) to start over",
+            path.display()
+        )),
+        Ok(true) => {
+            if let Err(e) = sys::private_file::protect(path) {
+                log::warn!(
+                    "{}: its access could not be restricted: {e}",
+                    path.display()
+                );
+            }
+            Ok(())
+        }
     }
 }
 
@@ -222,7 +237,7 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 /// call (deleting the file), never a read error's.
 pub(crate) fn load_or_create_identity(dir: &Path) -> Result<Identity, String> {
     let path = dir.join(IDENTITY_FILE);
-    reprotect(&path);
+    check_credential_file(&path)?;
     match renderer::bounded_read::read_to_string(&path, 64 << 10) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
@@ -349,6 +364,10 @@ pub(crate) struct RemoteAuth {
     dir: PathBuf,
     state: Mutex<State>,
     random: SystemRandom,
+    /// Why the client registry on disk could not be used (another account's
+    /// file, a read error): nobody is let in, and nothing is paired, so
+    /// that the file is never written over unread.
+    unusable: Option<String>,
 }
 
 fn valid_name(name: &str) -> Option<String> {
@@ -381,9 +400,30 @@ impl RemoteAuth {
     /// next pairing does not write over it.
     pub(crate) fn open(dir: &Path) -> Self {
         let path = dir.join(CLIENTS_FILE);
-        reprotect(&path);
-        let clients = renderer::bounded_read::read_to_string(&path, 1 << 20)
-            .ok()
+        // A file that is there but is not the engine's own, or cannot be
+        // read, lets nobody in and is left where it is (not moved aside as
+        // a list of another format is): what it holds is not known.
+        let read =
+            check_credential_file(&path).and_then(
+                |()| match renderer::bounded_read::read_to_string(&path, 1 << 20) {
+                    Ok(text) => Ok(Some(text)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(format!("{}: {e}", path.display())),
+                },
+            );
+        let text = match read {
+            Ok(text) => text,
+            Err(error) => {
+                log::error!("remote control: nobody is let in: {error}");
+                return Self {
+                    dir: dir.to_path_buf(),
+                    state: Mutex::new(State::default()),
+                    random: SystemRandom::new(),
+                    unusable: Some(error),
+                };
+            }
+        };
+        let clients = text
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .and_then(|doc| {
                 if doc.get("version")?.as_u64()? != CLIENTS_VERSION {
@@ -425,6 +465,7 @@ impl RemoteAuth {
                 ..State::default()
             }),
             random: SystemRandom::new(),
+            unusable: None,
         }
     }
 
@@ -464,6 +505,9 @@ impl RemoteAuth {
     /// A one-time code for a client to be paired as `name` with `role`,
     /// written `XXXX-XXXX-XXXX`. Asked by a client on the engine's machine.
     pub(crate) fn begin_pairing(&self, name: &str, role: Role) -> Result<String, String> {
+        if let Some(why) = &self.unusable {
+            return Err(format!("the paired clients' file cannot be used: {why}"));
+        }
         let name = valid_name(name).ok_or("a client needs a name (1 to 64 characters)")?;
         if role == Role::Local {
             return Err("a client on another machine is a viewer, an operator or an admin".into());
@@ -794,6 +838,20 @@ mod tests {
         std::fs::remove_dir(dir.join(CLIENTS_FILE)).unwrap();
         assert_eq!(auth.revoke("tablet"), Ok(true), "tried again");
         assert_eq!(auth.authenticate(&token, ip(1)), Err(Refusal::Unknown));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A client file that is there but cannot be read lets nobody in, and
+    /// is neither moved aside nor written over by a pairing.
+    #[test]
+    fn an_unreadable_client_file_is_kept_and_blocks_pairing() {
+        let dir = dir("unreadable");
+        std::fs::create_dir(dir.join(CLIENTS_FILE)).unwrap();
+        let auth = RemoteAuth::open(&dir);
+        assert!(auth.clients().is_empty());
+        assert!(auth.begin_pairing("tablet", Role::Admin).is_err());
+        assert!(dir.join(CLIENTS_FILE).is_dir(), "left where it is");
+        assert!(!dir.join(CLIENTS_UNREAD_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

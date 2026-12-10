@@ -58,6 +58,30 @@ pub fn protect(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether the existing file at `path` belongs to an account the engine
+/// can trust with it: its own, SYSTEM or the administrators (on Unix, its
+/// own user or root). A file another account left at that name — the
+/// Windows config directory lets every user create files — is not to be
+/// read as the engine's own credential: its owner could read and rewrite it
+/// whatever DACL [`protect`] sets.
+pub fn owner_is_trusted(path: &Path) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        windows_impl::owner_is_trusted(path)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner = std::fs::symlink_metadata(path)?.uid();
+        Ok(owner == 0 || owner == unsafe { libc::geteuid() })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        Ok(true)
+    }
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use std::fs::File;
@@ -180,6 +204,74 @@ mod windows_impl {
         sddl
     }
 
+    /// A SID as its string form (`S-1-5-18`), the system's buffer freed.
+    fn sid_string(sid: windows::Win32::Foundation::PSID) -> io::Result<String> {
+        use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+        let mut text = windows::core::PWSTR::null();
+        unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(io::Error::other)?;
+        let string = unsafe { text.to_string() }.map_err(io::Error::other);
+        unsafe {
+            let _ = LocalFree(HLOCAL(text.0 as _));
+        }
+        string
+    }
+
+    /// This process's account, as a SID string.
+    fn own_sid() -> io::Result<String> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut token = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+            .map_err(io::Error::other)?;
+        let mut buffer = vec![0u64; 64];
+        let mut length = 0u32;
+        let read = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buffer.as_mut_ptr().cast()),
+                (buffer.len() * 8) as u32,
+                &mut length,
+            )
+        };
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        read.map_err(io::Error::other)?;
+        let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
+        sid_string(user.User.Sid)
+    }
+
+    pub(super) fn owner_is_trusted(path: &Path) -> io::Result<bool> {
+        use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows::Win32::Security::OWNER_SECURITY_INFORMATION;
+        let name = wide(path.as_os_str());
+        let mut owner = windows::Win32::Foundation::PSID::default();
+        let mut psd = PSECURITY_DESCRIPTOR::default();
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                PCWSTR(name.as_ptr()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                None,
+                None,
+                &mut psd,
+            )
+        };
+        if status.0 != 0 {
+            return Err(io::Error::from_raw_os_error(status.0 as i32));
+        }
+        // `owner` points into the descriptor: read before it is freed.
+        let descriptor = Descriptor(psd);
+        let owner = sid_string(owner)?;
+        drop(descriptor);
+        // SYSTEM, the administrators, or this process's own account.
+        Ok(owner == "S-1-5-18" || owner == "S-1-5-32-544" || owner == own_sid()?)
+    }
+
     pub(super) fn protect(path: &Path) -> io::Result<()> {
         use windows::Win32::Security::SetFileSecurityW;
         // The whole descriptor, its "protected" control bit included: the
@@ -249,6 +341,7 @@ mod tests {
             assert!(again.starts_with("D:P"), "after protect: {again}");
         }
         assert_eq!(std::fs::read(&path).unwrap(), b"key");
+        assert!(owner_is_trusted(&path).unwrap(), "its creator owns it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
