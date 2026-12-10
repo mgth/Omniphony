@@ -455,6 +455,9 @@ pub struct OscSender {
     /// another instance; the first `start_listener` of a process follows the
     /// engine's own startup load, which already consumed any sidecar.
     adopt_live_on_listen: bool,
+    /// Signalled by the listener `resume` started once it has applied the
+    /// handed-off live state; `resume` waits on it.
+    adopted: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 /// Receive buffer of the control listener: larger than any UDP payload, so no
@@ -606,7 +609,18 @@ impl OscSender {
             listener_bound: false,
             stream_bound: false,
             adopt_live_on_listen: false,
+            adopted: None,
         })
+    }
+
+    /// Publishes the live head pose on `/state/head_pose` to this server's
+    /// clients, throttled to ~30 Hz like the OSC-fed pose: what the
+    /// head-tracker helper's poses go out through, since they never cross
+    /// the listener.
+    pub fn head_pose_publisher(&self) -> crate::head_tracker::PosePublisher {
+        let socket = Arc::clone(&self.socket);
+        let clients = Arc::clone(&self.clients);
+        Arc::new(move |ctrl: &RendererControl| maybe_broadcast_head_pose(ctrl, &socket, &clients))
     }
 
     /// Attach the renderer control object so the OSC listener can read/write live params
@@ -750,6 +764,13 @@ impl OscSender {
         // re-acquire the port re-arms standby, and the next attempt must still
         // adopt the handoff.
         let adopt_live = std::mem::take(&mut self.adopt_live_on_listen);
+        // Dropped by the listener once the adoption is done (or if the
+        // thread never runs it), which is what `resume` waits for.
+        let adoption_done = adopt_live.then(|| {
+            let (done, adopted) = std::sync::mpsc::sync_channel::<()>(0);
+            self.adopted = Some(adopted);
+            done
+        });
 
         let handle = std::thread::Builder::new()
             .name("osc-listener".into())
@@ -802,6 +823,7 @@ impl OscSender {
                         );
                     }
                 }
+                drop(adoption_done);
 
                 // This loop follows `render_layout_outdated` (below) and tells
                 // the clients; the renderer's own follower stands down while
@@ -1272,6 +1294,8 @@ impl OscSender {
 
     /// Resume from standby: stop the resume-watch thread and re-acquire the RX
     /// port (re-binding `rx_port`, asking any lingering holder to yield).
+    /// With the port taken, returns once the listener has adopted the live
+    /// state the departing host handed off (at most 10 s).
     pub fn resume(&mut self) -> Result<()> {
         self.standby_stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.standby_thread.lock().unwrap().take() {
@@ -1285,7 +1309,17 @@ impl OscSender {
         // silently discard everything done while the other host held the port.
         self.adopt_live_on_listen = true;
         let rx_port = self.rx_port;
-        self.start_listener(rx_port, true)
+        let started = self.start_listener(rx_port, true);
+        // Return once the listener has applied the handed-off state: what
+        // the caller does next (the engine takes its head tracker back)
+        // must follow the returned settings, not the pre-yield ones.
+        if let Some(adopted) = self.adopted.take()
+            && adopted.recv_timeout(Duration::from_secs(10))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            log::warn!("standby resume: the handed-off state took over 10 s to apply");
+        }
+        started
     }
 
     /// Whether the OSC RX listener is currently bound and running. After
@@ -1325,6 +1359,22 @@ impl OscSender {
 
     pub fn has_diag_clients(&self) -> bool {
         self.clients.is_any_diag_live()
+    }
+}
+
+impl OscSender {
+    /// Whether dropping this server now would send a resume to a standby
+    /// renderer of another process: it holds the RX port as this process's
+    /// current listener (not superseded by a same-process successor, a
+    /// track change) and a displaced standby left its resume port. What the
+    /// engine checks to yield its head tracker before the drop.
+    pub(crate) fn resumes_external_standby_on_drop(&self) -> bool {
+        let still_port_owner = LOCAL_RX_RELEASE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &self.listener_stop));
+        still_port_owner && RESUME_TARGET.lock().unwrap().is_some()
     }
 }
 
@@ -1582,47 +1632,12 @@ fn apply_head_tracking_packet(packet: &OscPacket, ctrl: &RendererControl) -> boo
                 return false;
             }
             let args = collect_f32(&msg.args);
-            // The check, the decoding and the commit are one write section,
-            // which a change of source or format waits for: no pose read
-            // the old way lands after it.
-            let ingested = {
-                let mut live = ctrl.live.write();
-                let tracking = &live.binaural.tracking;
-                let raw = tracking
-                    .accepts_osc(&msg.addr)
-                    .then(|| parse_pose(tracking.format, &args))
-                    .flatten();
-                if let Some(raw) = raw {
-                    let current = live.binaural.head_pose;
-                    live.binaural.head_pose =
-                        live.binaural
-                            .tracking
-                            .ingest(raw, current, std::time::Instant::now());
-                }
-                raw.is_some()
-            };
-            if ingested {
-                // The moving pose rides the dedicated ~30 Hz `/state/head_pose`
-                // channel (see `maybe_broadcast_head_pose`); the full live-state
-                // bundle only needs to go out when the *stream* (re)starts, so
-                // Studio's tracking gate arms from a snapshot that carries a
-                // valid pose. Bumping it per packet — even throttled — kept the
-                // entire state bundle rebroadcasting for as long as the tracker
-                // ran, and every idle client re-applied an unchanged snapshot.
-                static LAST_PACKET_MS: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                const STREAM_RESUME_GAP_MS: u64 = 2_000;
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                let last = LAST_PACKET_MS.swap(now_ms, std::sync::atomic::Ordering::Relaxed);
-                if last == 0 || now_ms.saturating_sub(last) >= STREAM_RESUME_GAP_MS {
-                    ctrl.bump_live_state();
-                }
-                return true;
-            }
-            false
+            // Checked again, decoded with the format in force and committed
+            // in one write section, which a change of source or format waits
+            // for: no pose read the old way lands after it.
+            crate::head_tracker::ingest_osc_pose(ctrl, &msg.addr, |format| {
+                parse_pose(format, &args)
+            })
         }
         OscPacket::Bundle(bundle) => {
             let mut updated = false;
@@ -1736,10 +1751,62 @@ mod test_support {
     /// registry and [`RESUME_TARGET`] slot.
     pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 
-    /// Grab a free UDP port by binding port 0, then release it.
+    /// The ports [`free_port`] and [`free_port_on_both`] have handed out in
+    /// this process. A port is released before its test binds it again, and
+    /// the system may give the same number to the next caller: two tests
+    /// running in parallel would then start on one port.
+    static HANDED_OUT: Mutex<std::collections::BTreeSet<u16>> =
+        Mutex::new(std::collections::BTreeSet::new());
+
+    /// `true` the first time `port` is asked for in this process.
+    fn first_handed_out(port: u16) -> bool {
+        HANDED_OUT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(port)
+    }
+
+    /// Grab a free UDP port by binding port 0, then release it. Never the
+    /// same port twice in one process.
     pub(super) fn free_port() -> u16 {
-        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
-        s.local_addr().unwrap().port()
+        // Kept bound until a new port comes, so the system gives another.
+        let mut already_handed_out = Vec::new();
+        loop {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = s.local_addr().unwrap().port();
+            if first_handed_out(port) {
+                return port;
+            }
+            already_handed_out.push(s);
+        }
+    }
+
+    /// A port that was free on both transports a moment ago, bound the way
+    /// the listener binds them, then released. Never the same port twice in
+    /// one process.
+    ///
+    /// The number comes from the stream side. Asked for a free datagram port,
+    /// the system can hand out, time after time, numbers that cannot be bound
+    /// for a stream: in use as a loopback connection's ephemeral end, or
+    /// inside a range Windows excludes for TCP alone. Where ephemeral ports
+    /// come in sequence, a run of candidates taken from the datagram side
+    /// can fall in such a stretch whole: on Windows CI eight in a row had no
+    /// stream side, in several tests of one run.
+    pub(super) fn free_port_on_both() -> u16 {
+        // Kept bound until a port passes, so the system gives another.
+        let mut refused = Vec::new();
+        loop {
+            let stream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = stream.local_addr().unwrap().port();
+            if UdpSocket::bind(("0.0.0.0", port)).is_ok() && first_handed_out(port) {
+                return port;
+            }
+            refused.push(stream);
+            assert!(
+                refused.len() < 256,
+                "no stream port whose datagram side is free"
+            );
+        }
     }
 
     pub(super) fn test_sender() -> OscSender {
@@ -1749,13 +1816,12 @@ mod test_support {
     /// A sender driving `control` whose listener is bound on both transports
     /// (datagram and stream), and its port.
     ///
-    /// [`free_port`] leaves the port unclaimed until the listener binds it,
-    /// and a test that does not hold [`SERIAL`] may be handed it meanwhile.
-    /// It is also only known free for UDP: the same number may be in use on
-    /// TCP (a loopback connection's ephemeral end, from any test), and then
-    /// `start_listener` runs on datagrams alone. Either way, take another port.
+    /// [`free_port_on_both`] leaves the port unclaimed until the listener
+    /// binds it, and a socket bound to port 0 elsewhere (any test's client)
+    /// may be given it meanwhile: the listener then misses a transport, and
+    /// the next candidate is tried.
     pub(super) fn listening_sender(control: &Arc<RendererControl>) -> (OscSender, u16) {
-        listening_sender_on(control, std::iter::repeat_with(free_port).take(8))
+        listening_sender_on(control, std::iter::repeat_with(free_port_on_both).take(32))
     }
 
     /// [`listening_sender`] over the given candidate ports, in order.

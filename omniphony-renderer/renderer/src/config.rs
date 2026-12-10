@@ -490,8 +490,10 @@ pub struct BinauralConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brir_sofa_path: Option<PathBuf>,
     /// Keep every measured head orientation of the BRIR resident (head
-    /// tracking). Default: only when `head_tracking.osc_address` is set;
-    /// otherwise the single orientation nearest straight ahead is loaded.
+    /// tracking). Default: while head tracking is in use
+    /// (`head_tracking.osc_address` set with the `osc` source, or the `nx`
+    /// or `sony` source); otherwise the single orientation nearest straight
+    /// ahead is loaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brir_head_tracking: Option<bool>,
     /// Longest BRIR kept, in seconds (default 2.0; 0 = whole responses).
@@ -596,9 +598,8 @@ pub struct ReflectionsConfig {
 pub struct HeadTrackingConfig {
     /// Where poses come from: `"osc"` (default: the OSC address below),
     /// `"nx"` or `"sony"` (tracker hardware, read by the `omniphony-tracker`
-    /// helper; this version stores the choice but starts no helper, so those
-    /// two feed no pose yet). A value this build does not know is kept as
-    /// written.
+    /// helper, which the engine starts with the binaural output). A value
+    /// this build does not know is kept as written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// UDP port of the Sony Head Tracker app (`sony` source). Absent → 4243.

@@ -13,60 +13,11 @@
 
 use renderer::binaural::{HeadPose, HeadTrackingFormat};
 
-/// What the helper says it is doing (the `state` of an `S` line). The engine
-/// publishes no helper status in this revision (`binaural.tracking.helper`
-/// stays `off`); the supervisor that starts the helper maps these onto it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HelperState {
-    Starting,
-    Scanning,
-    Connecting,
-    Waiting,
-    Receiving,
-    Stale,
-    Error,
-}
-
-impl HelperState {
-    /// The helper's word for the state; `off` and `missing` are the
-    /// engine's own and never the helper's, so they read as nothing.
-    pub fn parse(s: &str) -> Option<Self> {
-        Some(match s {
-            "starting" => Self::Starting,
-            "scanning" => Self::Scanning,
-            "connecting" => Self::Connecting,
-            "waiting" => Self::Waiting,
-            "receiving" => Self::Receiving,
-            "stale" => Self::Stale,
-            "error" => Self::Error,
-            _ => return None,
-        })
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Starting => "starting",
-            Self::Scanning => "scanning",
-            Self::Connecting => "connecting",
-            Self::Waiting => "waiting",
-            Self::Receiving => "receiving",
-            Self::Stale => "stale",
-            Self::Error => "error",
-        }
-    }
-}
-
-/// One status line of the helper.
-#[derive(Debug, Clone, PartialEq)]
-pub struct HelperStatus {
-    pub state: HelperState,
-    /// Device name, when the helper knows it.
-    pub device: Option<String>,
-    /// Battery level in percent, when known.
-    pub battery: Option<f32>,
-    /// Human-readable detail: what failed, what is awaited.
-    pub message: Option<String>,
-}
+/// What the helper says it is doing (the `state` of an `S` line), and one
+/// status line: the types the engine publishes
+/// (`binaural.tracking.helper`), whose `off` and `missing` are the engine's
+/// own and never read from the helper.
+pub use renderer::binaural::{HeadTrackerStatus as HelperStatus, HelperState};
 
 /// One parsed stdout line.
 #[derive(Debug, Clone, PartialEq)]

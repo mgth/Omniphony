@@ -134,7 +134,22 @@ pub fn build_renderer_state_json(
     // headphone render pans onto (`RendererControl::brir_layout`). Read
     // by the caller before it takes the live params' lock.
     brir_layout_error: Option<String>,
+    // The head-tracker helper's last status and the helper it is about
+    // (`RendererControl::head_tracker_status`).
+    head_tracker: &renderer::binaural::HeadTrackerReport,
 ) -> String {
+    // The helper's status only while the live params call for that very
+    // helper (its source and port, the binaural output): switched to the
+    // OSC source, to another helper or to the speakers, the old helper is
+    // `off` from the option change on, though the supervisor thread stops
+    // it a moment later, and the new one has said nothing yet.
+    let helper_off = renderer::binaural::HeadTrackerStatus::default();
+    let head_tracker = head_tracker
+        .shown_for(
+            &live.binaural.tracking,
+            live.binaural.output_mode == renderer::live_params::OutputMode::Binaural,
+        )
+        .unwrap_or(&helper_off);
     let effective_backend = active_topology.backend.backend_id();
     let effective_evaluation_mode = active_topology.backend.evaluation_mode().as_str();
     // The spread addresses write the "vbap" param bag, not the live fields, so
@@ -390,14 +405,13 @@ pub fn build_renderer_state_json(
                 // address and format below are kept whatever it is.
                 "source": live.binaural.tracking.source.as_str(),
                 "sonyPort": live.binaural.tracking.sony_port,
-                // The tracker helper's status. This version starts no
-                // helper, so it is always `off`; the field is the contract
-                // clients read from the version that runs it.
+                // The tracker helper the engine runs for a hardware source:
+                // `off` when none runs, `missing` when it was not found.
                 "helper": {
-                    "state": "off",
-                    "device": null,
-                    "battery": null,
-                    "message": null,
+                    "state": head_tracker.state.as_str(),
+                    "device": head_tracker.device,
+                    "battery": head_tracker.battery,
+                    "message": head_tracker.message,
                 },
                 "address": live.binaural.tracking.address.as_deref(),
                 "format": live.binaural.tracking.format.as_str(),
@@ -824,6 +838,7 @@ pub fn build_live_state_bundle_with_host(
         &control.binaural_hrir_status(),
         &control.binaural_brir_status(),
         brir_layout_error,
+        &control.head_tracker_status(),
     );
 
     let mut messages = vec![
@@ -1366,8 +1381,8 @@ mod head_pose_tests {
     }
 
     /// Revision 12's tracking status reaches the clients: the source in use,
-    /// the Sony port, and the helper object, whole, with its three null
-    /// fields present rather than left out.
+    /// the Sony port, and the helper object, whole, with its null fields
+    /// present rather than left out, shown only for the helper it is about.
     #[test]
     fn the_renderer_state_carries_the_tracking_source_port_and_helper() {
         let control = renderer::test_support::fixture_control();
@@ -1396,7 +1411,72 @@ mod head_pose_tests {
         }
         assert_eq!(tracking["helper"], helper_off);
 
+        // A helper's report reaches the clients, whole, while the options
+        // call for that very helper: a helper source with the binaural
+        // output, at the selection the report is about.
+        control.live.write().binaural.output_mode = renderer::live_params::OutputMode::Binaural;
+        let (spec, selection) = {
+            let live = control.live.read();
+            (
+                live.binaural
+                    .wanted_helper()
+                    .expect("sony with the binaural output"),
+                live.binaural.tracking.helper_selection,
+            )
+        };
+        let receiving = renderer::binaural::HeadTrackerStatus {
+            state: renderer::binaural::HelperState::Receiving,
+            device: Some("tracker".into()),
+            battery: Some(80.0),
+            message: None,
+        };
+        assert!(control.set_head_tracker_status_about(receiving, spec, selection));
+        assert_eq!(
+            published_tracking(&control)["helper"],
+            serde_json::json!({
+                "state": "receiving",
+                "device": "tracker",
+                "battery": 80.0,
+                "message": null,
+            })
+        );
+
+        // An engine status about no helper ("missing" when the lookup
+        // fails) shows under any helper source, its unknown fields null.
+        control.set_head_tracker_status(renderer::binaural::HeadTrackerStatus::engine(
+            renderer::binaural::HelperState::Missing,
+            Some("not found".into()),
+        ));
+        assert_eq!(
+            published_tracking(&control)["helper"],
+            serde_json::json!({
+                "state": "missing",
+                "device": null,
+                "battery": null,
+                "message": "not found",
+            })
+        );
+
+        // From the write that leaves the helper on, its report is `off`, and
+        // a late report about it is refused.
+        let late = renderer::binaural::HeadTrackerStatus::engine(
+            renderer::binaural::HelperState::Starting,
+            None,
+        );
+        assert!(control.set_head_tracker_status_about(late.clone(), spec, selection));
         control.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
-        assert_eq!(published_tracking(&control)["source"], "nx");
+        let tracking = published_tracking(&control);
+        assert_eq!(tracking["source"], "nx");
+        assert_eq!(tracking["helper"], helper_off);
+        assert!(!control.set_head_tracker_status_about(late, spec, selection));
+        assert_eq!(published_tracking(&control)["helper"], helper_off);
+
+        // The speakers want no helper: `off` whatever was reported.
+        control.set_head_tracker_status(renderer::binaural::HeadTrackerStatus::engine(
+            renderer::binaural::HelperState::Missing,
+            None,
+        ));
+        control.live.write().binaural.output_mode = renderer::live_params::OutputMode::SpeakerArray;
+        assert_eq!(published_tracking(&control)["helper"], helper_off);
     }
 }

@@ -38,10 +38,10 @@
 //! decides what that user runs. Standalone `orender` can also run as a
 //! Windows service (`run_as_service`, registered as LocalSystem by Studio's
 //! Install service action or the installer's `/ALLUSERS /SERVICE`), with
-//! more privileges than the accounts that reach its control port: before
-//! the first helper launch, the supervisor must handle that case (run only
-//! a helper installed where those accounts cannot write), not use this
-//! search as it is.
+//! more privileges than the accounts that reach its control port: there,
+//! `run_as_service` calls [`super::refuse_helper_launches`] and the
+//! supervisor starts no helper at all, so this search never runs as
+//! LocalSystem.
 //!
 //! The search only looks in absolute directories: a bare library name in
 //! `$ORENDER_LIBRARY`, one the loader searches for, or a relative `PATH`
@@ -49,10 +49,9 @@
 //! launched by its absolute path: a relative `$ORENDER_TRACKER_HELPER` names
 //! the file checked, not whatever `PATH` would find under that name.
 //!
-//! Nothing calls [`resolve`] in this revision. The supervisor that starts
-//! the helper (next part of the series) is to call it on its own thread at
-//! each start, never on the audio path, so a helper installed while the
-//! engine runs is found at the next retry.
+//! The supervisor calls [`resolve`] on its own thread at each start, never on
+//! the audio path, so a helper installed while the engine runs is found at
+//! the next retry.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -248,9 +247,9 @@ fn module_path() -> Option<PathBuf> {
 /// loaded: always for a host that links the engine into its executable,
 /// whose main program is never unloaded.
 ///
-/// Nothing calls it in this revision: the helper supervisor, which keeps
-/// such a thread, calls it once before starting it (next part of the
-/// series). It sits here with the other questions to the dynamic loader.
+/// The helper supervisor calls it when it starts such a thread, so an
+/// engine that never runs a helper pins nothing. It sits here with the
+/// other questions to the dynamic loader.
 #[cfg(unix)]
 pub fn pin_module() -> bool {
     let addr = pin_module as fn() -> bool as *const libc::c_void;

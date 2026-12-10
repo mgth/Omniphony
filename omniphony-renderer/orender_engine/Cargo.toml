@@ -81,3 +81,10 @@ tempfile = "3"
 # Not linked by the tests: depending on it makes `cargo test` build its cdylib,
 # the bridge the tests under tests/ load when no other one is given.
 reference_bridge.workspace = true
+
+# The head-tracker supervisor's tests: the test binary is also the fake
+# `omniphony-tracker` helper they spawn (run with `run …`), so it needs its
+# own `main`: no script, no extra binary, the same on every platform.
+[[test]]
+name = "head_tracker_helper"
+harness = false

@@ -12,8 +12,12 @@ use egui::{RichText, Ui};
 use crate::app::StudioSpike;
 use crate::host::commands::SharedState;
 use crate::host::commands::binaural as cmd;
+use crate::host::commands::layout_io::SessionToken;
 use crate::i18n::{t, tf};
-use crate::model::binaural::{HRIR_SOURCES, OutputMode, hrir_source_offered, last_hrir_file};
+use crate::model::binaural::{
+    DEFAULT_SONY_PORT, HRIR_SOURCES, HelperState, HelperStatus, OutputMode, TrackingSource,
+    hrir_source_offered, last_hrir_file, sony_port,
+};
 use crate::ui::group::Group;
 use crate::ui::{theme, widgets};
 
@@ -897,52 +901,86 @@ impl StudioSpike {
             );
         }
 
-        let address = text(doc, &["tracking", "address"]).unwrap_or_default();
-        let edited = widgets::label_row_help(
-            ui,
-            t("binaural.oscAddressLabel"),
-            "help.binaural.oscAddress",
-            |ui| {
-                self.head_address_edit.show(
-                    ui,
-                    "tracking-address",
-                    &address,
-                    "/android/rotationvector",
-                    170.0,
-                    true,
-                )
-            },
-        );
-        if let Some(address) = edited {
-            cmd::control_head_tracking_address(&self.host, address);
-        }
-
-        let format = text(doc, &["tracking", "format"]).unwrap_or_else(|| "auto".to_owned());
-        let mut chosen = format.clone();
+        let source = TrackingSource::from_state(doc);
+        let shown = match source {
+            Ok(source) => t(source.i18n_key()).to_owned(),
+            // A newer engine's source: its code, until one is chosen here.
+            Err(code) => code.to_owned(),
+        };
+        let mut chosen_source = None;
         widgets::label_row_help(
             ui,
-            t("binaural.trackFormatLabel"),
-            "help.binaural.trackFormat",
+            t("binaural.trackSourceLabel"),
+            "help.binaural.trackSource",
             |ui| {
-                widgets::bounded_combo(ui, 140.0, |ui, w| {
-                    egui::ComboBox::from_id_salt("track-format")
-                        .selected_text(t(TRACK_FORMATS
-                            .iter()
-                            .find(|(id, _)| *id == format)
-                            .map(|(_, key)| *key)
-                            .unwrap_or("common.auto")))
+                widgets::bounded_combo(ui, 170.0, |ui, w| {
+                    egui::ComboBox::from_id_salt("track-source")
+                        .selected_text(shown)
                         .width(w)
                         .truncate()
                         .show_ui(ui, |ui| {
-                            for (id, key) in TRACK_FORMATS {
-                                ui.selectable_value(&mut chosen, (*id).to_owned(), t(key));
+                            for option in TrackingSource::ALL {
+                                ui.add_enabled_ui(option.offered_by(doc), |ui| {
+                                    let replaces = option.replaces(source);
+                                    if ui
+                                        .selectable_label(!replaces, t(option.i18n_key()))
+                                        .clicked()
+                                        && replaces
+                                    {
+                                        chosen_source = Some(option);
+                                    }
+                                });
                             }
                         })
                 });
             },
         );
-        if chosen != format {
-            cmd::control_head_tracking_format(&self.host, chosen.clone());
+        if let Some(chosen) = chosen_source {
+            cmd::control_head_tracking_source(&self.host, chosen);
+        }
+
+        // The rows the source reads, in the place of one another so the rows
+        // below move as little as possible: the OSC address and format (two
+        // rows), or the helper's status (two lines) and the Sony app's port.
+        // The engine keeps the OSC settings while a helper source is chosen.
+        // A source this build does not know shows the helper's status alone.
+        let helper_help = match source {
+            Ok(source) => source.helper_help_key(),
+            Err(_) => Some("help.binaural.trackSource"),
+        };
+        // The renderer session and profile these fields edit. It is part of
+        // each field's identity, so a profile switch or a new session starts
+        // a fresh draft and undo history, and the core refuses a commit whose
+        // context is no longer current.
+        let context = SessionToken::new(&self.host);
+        match helper_help {
+            None => self.tracking_osc_rows(ui, doc, &context),
+            Some(help) => {
+                tracker_status(ui, &HelperStatus::from_state(doc), help);
+                if source == Ok(TrackingSource::Sony) {
+                    let port = sony_port(doc).to_string();
+                    let typed = widgets::label_row_help(
+                        ui,
+                        t("binaural.trackSonyPortLabel"),
+                        "help.binaural.trackSonyPort",
+                        |ui| {
+                            self.tracker_port_edit.show(
+                                ui,
+                                ("tracker-sony-port", &context),
+                                &port,
+                                &DEFAULT_SONY_PORT.to_string(),
+                                64.0,
+                                false,
+                            )
+                        },
+                    );
+                    if let Some(typed) = typed {
+                        // A value that is not a port is not sent; the field
+                        // then shows the engine's port again.
+                        cmd::control_head_tracking_sony_port(&self.host, &context, &typed);
+                    }
+                }
+            }
         }
 
         let mut smoothing = number(doc, &["tracking", "smoothing"], 0.2) as f32;
@@ -983,6 +1021,125 @@ impl StudioSpike {
             crate::ui::help::card(ui, "help.binaural.pose");
         }
     }
+
+    /// The OSC source's rows: the address the orientation arrives on and how
+    /// it is encoded.
+    fn tracking_osc_rows(
+        &mut self,
+        ui: &mut Ui,
+        doc: Option<&serde_json::Value>,
+        context: &SessionToken,
+    ) {
+        let address = text(doc, &["tracking", "address"]).unwrap_or_default();
+        let edited = widgets::label_row_help(
+            ui,
+            t("binaural.oscAddressLabel"),
+            "help.binaural.oscAddress",
+            |ui| {
+                self.head_address_edit.show(
+                    ui,
+                    ("tracking-address", context),
+                    &address,
+                    "/android/rotationvector",
+                    170.0,
+                    true,
+                )
+            },
+        );
+        if let Some(address) = edited {
+            cmd::control_head_tracking_address(&self.host, context, address);
+        }
+
+        let format = text(doc, &["tracking", "format"]).unwrap_or_else(|| "auto".to_owned());
+        let mut chosen = format.clone();
+        widgets::label_row_help(
+            ui,
+            t("binaural.trackFormatLabel"),
+            "help.binaural.trackFormat",
+            |ui| {
+                widgets::bounded_combo(ui, 140.0, |ui, w| {
+                    egui::ComboBox::from_id_salt("track-format")
+                        .selected_text(t(TRACK_FORMATS
+                            .iter()
+                            .find(|(id, _)| *id == format)
+                            .map(|(_, key)| *key)
+                            .unwrap_or("common.auto")))
+                        .width(w)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for (id, key) in TRACK_FORMATS {
+                                ui.selectable_value(&mut chosen, (*id).to_owned(), t(key));
+                            }
+                        })
+                });
+            },
+        );
+        if chosen != format {
+            cmd::control_head_tracking_format(&self.host, chosen.clone());
+        }
+    }
+}
+
+/// The tracker helper's status, in two lines that keep their height
+/// whatever they hold: the state with its dot, opening `help`, and under it
+/// the device, its battery and the engine's message, cut to one line (the
+/// whole on hover) and kept blank when there is nothing to say.
+fn tracker_status(ui: &mut Ui, status: &HelperStatus, help: &str) {
+    let state = match status.state.i18n_key() {
+        Some(key) => t(key).to_owned(),
+        None => status.code.clone(),
+    };
+    let colour = match status.state {
+        HelperState::Receiving => theme::OK,
+        HelperState::Starting
+        | HelperState::Scanning
+        | HelperState::Connecting
+        | HelperState::Waiting => theme::ACCENT,
+        HelperState::Stale => theme::WARN,
+        HelperState::Missing | HelperState::Error => theme::ERROR,
+        HelperState::Off | HelperState::Unknown => theme::TEXT_DIM,
+    };
+    widgets::label_row_help(ui, t("binaural.trackerStatusLabel"), help, |ui| {
+        // Right to left: the text at the edge, its dot before it.
+        ui.add(egui::Label::new(state).truncate());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 4.0, colour);
+    });
+
+    let battery = status.battery.map(|percent| {
+        tf(
+            "binaural.trackerBattery",
+            &[("percent", &percent.to_string())],
+        )
+    });
+    let detail = [
+        status.device.as_deref(),
+        battery.as_deref(),
+        status.message.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let detail_colour = if status.state.is_problem() && status.message.is_some() {
+        theme::WARN
+    } else {
+        theme::TEXT_MUTED
+    };
+    // A space holds the line's height while it is empty.
+    let line = if detail.is_empty() {
+        " ".to_owned()
+    } else {
+        detail
+    };
+    ui.add(
+        egui::Label::new(
+            RichText::new(line)
+                .size(theme::FONT_SIZE_SMALL)
+                .color(detail_colour),
+        )
+        .truncate(),
+    );
 }
 
 /// The readout's angles, from the tracker's quaternion.
