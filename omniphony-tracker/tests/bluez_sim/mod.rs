@@ -45,8 +45,6 @@ const CONNECT_TIME: Duration = Duration::from_millis(100);
 const FRAME: Duration = Duration::from_millis(20);
 
 pub type Refusal = (&'static str, &'static str);
-// For the diagnostics' scenarios.
-#[allow(dead_code)]
 pub const AUTH_REJECTED: Refusal = (
     "org.bluez.Error.AuthenticationRejected",
     "Authentication Rejected",
@@ -94,6 +92,9 @@ pub struct Device {
     pub apply_delay: Duration,
     /// Acknowledge a stop command without obeying it.
     pub ignore_stop: bool,
+    /// The link falls as the next command is written, and the write fails
+    /// with it.
+    pub drop_on_write: bool,
     /// How long reading the battery takes, and what it says.
     pub battery_delay: Duration,
     pub battery: u8,
@@ -112,6 +113,9 @@ pub struct Device {
     pub lose_link_after: Option<u64>,
     /// From this many frames sent on, the pose period is this one.
     pub slow_after: Option<(u64, Duration)>,
+    /// From this many frames sent on, reading the device's properties (as
+    /// asking whether it is connected does) takes this long.
+    pub slow_reads_after: Option<(u64, Duration)>,
     pub frames_sent: u64,
     pub streaming: bool,
     notifying: HashSet<String>,
@@ -640,7 +644,14 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
     }
     if rest.len() == 1 {
         if is_get {
-            return get(device_props(&a, device, discovering));
+            let reply = get(device_props(&a, device, discovering));
+            return match device.slow_reads_after {
+                Some((n, slow)) if device.frames_sent >= n => {
+                    state.delayed.push((Instant::now() + slow, reply?));
+                    None
+                }
+                _ => reply,
+            };
         }
         match member.as_str() {
             "Connect" => {
@@ -722,6 +733,12 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
         "StopNotify" => {
             state.log.push(format!("StopNotify {id}"));
             device.notifying.remove(&client);
+        }
+        "WriteValue" if std::mem::take(&mut device.drop_on_write) => {
+            device.drop_link();
+            let reply = error(msg, NOT_CONNECTED);
+            emit_dropped(conn, &format!("/org/bluez/{a}/{}", rest[0]));
+            return reply;
         }
         "WriteValue" => {
             let value: Vec<u8> = msg.get1().unwrap_or_default();
