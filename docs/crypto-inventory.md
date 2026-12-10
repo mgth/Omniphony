@@ -69,7 +69,11 @@ Nothing stored or exchanged fixes an algorithm or a size:
   Windows a protected DACL (SYSTEM, administrators, owner; nothing
   inherited from the shared config directory), set when the file is created
   and set again each time the engine reads it. The installer and Studio
-  grant the config directory inheritably, never recursively.
+  grant the config directory inheritably, never recursively. A credential
+  file owned by another account (one a user left at that name before the
+  engine wrote it) is never read: the listener stays off, or nobody is let
+  in and nothing can be paired, until an administrator deletes it. A client
+  list that cannot be read is kept as it is, and blocks pairing too.
 - `remote-clients.json` (engine) and `remote-engines.json` (Studio) carry a
   `version`. A file of another version, or one that does not read at all,
   is not guessed at: the engine lets nobody in, Studio asks to pair again,
