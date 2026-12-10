@@ -489,7 +489,7 @@ mod tests {
     fn a_paired_engine_whose_pairing_was_lost_stays_offline() {
         let target: SocketAddr = "192.168.1.20:9000".parse().unwrap();
         let remote = Remote::default();
-        remote.set_secure_only(Some(target));
+        remote.hold(target);
         let mut link = Link::Datagram;
         assert!(!link.prepare(target, &mut Backoff::default(), &remote));
         assert!(matches!(link, Link::Offline));
@@ -500,7 +500,7 @@ mod tests {
         );
         assert_eq!(remote.session().error.as_deref(), Some(LOST_PAIRING));
         // Forgotten: an ordinary engine again.
-        remote.set_secure_only(None);
+        remote.release(target);
         link.prepare(target, &mut Backoff::default(), &remote);
         assert!(matches!(link, Link::Datagram));
     }

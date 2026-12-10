@@ -142,7 +142,9 @@ pub fn engine_shares_files(state: &SharedState) -> bool {
     // even when it is this machine.
     let target = *state.stats.target.lock().unwrap();
     let local_role = target.is_some_and(|target| {
-        target.ip().is_loopback() && state.stats.remote.pairing_for(target).is_none()
+        target.ip().is_loopback()
+            && state.stats.remote.pairing_for(target).is_none()
+            && !state.stats.remote.secure_only(target)
     }) && state.stats.remote.session().role.is_none();
     if !local_role {
         return false;

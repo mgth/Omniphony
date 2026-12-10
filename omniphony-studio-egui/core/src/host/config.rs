@@ -20,13 +20,35 @@ pub struct OscConfig {
     /// first import so users can find the presets, then tracks their last pick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_layout_import_dir: Option<String>,
-    /// The saved target (`host`, `osc_rx_port`) was paired: it is reached
-    /// over its authenticated connection only. Kept apart from the pairing
-    /// registry, so that a registry Studio cannot read leaves the engine
-    /// offline rather than reached in the clear. Cleared by Forget, or by
-    /// connecting to an engine that is not paired.
-    #[serde(default)]
-    pub paired_target: bool,
+    /// Every engine this Studio paired with, kept apart from the pairing
+    /// registry: one whose pairing cannot be read (a damaged registry,
+    /// another format) is held offline rather than reached in the clear.
+    /// Only Forget removes an entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paired_targets: Vec<PairedTarget>,
+}
+
+/// An engine that was paired, as the user named it and as it last resolved.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PairedTarget {
+    pub host: String,
+    pub port: u16,
+    /// The address it last resolved to: reached under another name, or
+    /// before it is named again, it is still held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<std::net::SocketAddr>,
+}
+
+impl PairedTarget {
+    /// `host:port` as asked for names this engine.
+    pub fn named(&self, host: &str, port: u16) -> bool {
+        self.port == port
+            && self
+                .host
+                .trim()
+                .trim_matches(['[', ']'])
+                .eq_ignore_ascii_case(host.trim().trim_matches(['[', ']']))
+    }
 }
 
 fn default_true() -> bool {
@@ -45,7 +67,7 @@ impl Default for OscConfig {
             auto_start_renderer: true,
             keep_renderer_alive_on_quit: false,
             last_layout_import_dir: None,
-            paired_target: false,
+            paired_targets: Vec::new(),
         }
     }
 }

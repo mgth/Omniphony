@@ -182,7 +182,7 @@ impl SharedState {
         waker: crate::osc::Waker,
     ) -> Self {
         remote::restore(&config_dir, &stats.remote);
-        Self {
+        let state = Self {
             jobs: Default::default(),
             config: crate::host::config::RuntimeConfig::new(&config_dir, waker.clone()),
             inner,
@@ -196,7 +196,11 @@ impl SharedState {
             paths,
             stats,
             waker,
-        }
+        };
+        // Before the listener sends anything: an engine that was paired is
+        // never reached in the clear, whatever the registry held.
+        remote::hold_paired(&state);
+        state
     }
 
     /// Refuse new jobs and finish every accepted operation before tearing down the host.

@@ -309,7 +309,10 @@ impl Watchdog {
             down_for: now.saturating_duration_since(since),
             goodbye_for,
             auto_start: cfg.auto_start_renderer,
-            target_is_loopback: target.map(|t| t.ip().is_loopback()),
+            // An engine that was paired, its pairing lost, is held offline,
+            // not down: no local renderer stands in for it.
+            target_is_loopback: target
+                .map(|t| t.ip().is_loopback() && !state.stats.remote.secure_only(t)),
             suppressed,
             attempts,
             cooldown_left,

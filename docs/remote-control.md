@@ -237,10 +237,12 @@ reason.
 - The target becomes `host:port` plus, for another machine, a stored
   pairing (fingerprint and token in Studio's prefs, owner-only file).
   A "Pair with an engine" dialog takes the pairing string.
-- That the saved target was paired is kept in Studio's connection settings
-  too, apart from the pairings: when the pairings cannot be read (a damaged
-  file, another format), that engine is held offline, never reached in the
-  clear, until it is paired again or its pairing is forgotten.
+- Which engines were paired (the name and port asked for, and the address
+  each last resolved to) is kept in Studio's connection settings too, apart
+  from the pairings: when the pairings cannot be read (a damaged file,
+  another format), such an engine is held offline, never reached in the
+  clear, under its name or its address, until it is paired again or its
+  pairing is forgotten. Connecting to another engine lifts nothing.
 - File pickers stay local to Studio. For an engine that does not share its
   file system the chosen file is uploaded to the matching store and
   referenced by name (`core/src/host/commands/engine_files.rs`: HRTF and

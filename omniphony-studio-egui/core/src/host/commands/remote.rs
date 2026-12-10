@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{SharedState, app};
+use crate::host::config::PairedTarget;
 use crate::osc::secure::{self, Pairing, PairingLink, Remote};
 
 /// A pairing as kept on disk: with the address the host last resolved to,
@@ -109,11 +110,50 @@ pub fn pair(state: &SharedState, link: &str) -> Result<(), String> {
     state.stats.remote.insert(target, pairing);
     save(state)?;
     app::connect_to(state, &link.host, link.port)?;
+    state.stats.remote.hold(target);
     state.config.update(|config| {
         config.host = link.host.clone();
         config.osc_rx_port = link.port;
-        config.paired_target = true;
+        config
+            .paired_targets
+            .retain(|paired| !paired.named(&link.host, link.port) && paired.addr != Some(target));
+        config.paired_targets.push(PairedTarget {
+            host: link.host.clone(),
+            port: link.port,
+            addr: Some(target),
+        });
     })
+}
+
+/// Hold every address an engine that was paired last resolved to (at
+/// startup, before anything is sent).
+pub(crate) fn hold_paired(state: &SharedState) {
+    for paired in state.config.snapshot().paired_targets {
+        if let Some(addr) = paired.addr {
+            state.stats.remote.hold(addr);
+        }
+    }
+}
+
+/// `host:port`, now at `addr`, was paired: hold `addr`, and remember it as
+/// where that engine is.
+pub(crate) fn hold_if_paired(state: &SharedState, host: &str, port: u16, addr: SocketAddr) {
+    let config = state.config.snapshot();
+    let Some(paired) = config.paired_targets.iter().find(|p| p.named(host, port)) else {
+        return;
+    };
+    state.stats.remote.hold(addr);
+    if paired.addr != Some(addr) {
+        let _ = state.config.update(|config| {
+            if let Some(paired) = config
+                .paired_targets
+                .iter_mut()
+                .find(|p| p.named(host, port))
+            {
+                paired.addr = Some(addr);
+            }
+        });
+    }
 }
 
 /// Forget the pairing with the engine Studio is pointed at. The engine
@@ -127,8 +167,13 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
     }
     // Reached without authentication from now on, as the user chose: a
     // pairing that could not be read no longer holds it offline.
-    state.stats.remote.set_secure_only(None);
-    state.config.update(|config| config.paired_target = false)
+    state.stats.remote.release(target);
+    state.config.update(|config| {
+        let (host, port) = (config.host.clone(), config.osc_rx_port);
+        config
+            .paired_targets
+            .retain(|paired| paired.addr != Some(target) && !paired.named(&host, port));
+    })
 }
 
 /// A host that was paired under `host:port` now resolves to `addr`: the

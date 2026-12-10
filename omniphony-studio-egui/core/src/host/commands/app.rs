@@ -127,19 +127,10 @@ fn connect_resolved(
     if *current != request {
         return Err("connection request superseded".into());
     }
-    // The saved target, paired: held to its authenticated connection even
-    // when its pairing could not be restored.
-    let config = state.config.snapshot();
-    let saved = config
-        .host
-        .trim()
-        .trim_matches(['[', ']'])
-        .eq_ignore_ascii_case(host)
-        && config.osc_rx_port == port;
-    state
-        .stats
-        .remote
-        .set_secure_only((saved && config.paired_target).then_some(addr));
+    // An engine that was paired stays held to its authenticated connection,
+    // even when its pairing could not be restored; holding only ever
+    // tightens, so it goes before anything can fail.
+    super::remote::hold_if_paired(state, host, port, addr);
     if let Err(message) = super::remote::follow(state, host, port, addr) {
         state.inner.lock().unwrap().pending_connection_request = None;
         state
@@ -243,7 +234,9 @@ pub fn host_is_local(host: &str) -> bool {
 pub fn renderer_is_local(state: &SharedState) -> bool {
     let target = *state.stats.target.lock().unwrap();
     target.is_some_and(|target| {
-        target.ip().is_loopback() && state.stats.remote.pairing_for(target).is_none()
+        target.ip().is_loopback()
+            && state.stats.remote.pairing_for(target).is_none()
+            && !state.stats.remote.secure_only(target)
     })
 }
 
@@ -271,6 +264,8 @@ pub fn get_about_info() -> AboutInfo {
 pub fn save_osc_config(state: &SharedState, mut config: OscConfig) -> Result<(), String> {
     state.config.update(|persisted| {
         config.last_layout_import_dir = persisted.last_layout_import_dir.clone();
+        // Only pairing and Forget change which engines were paired.
+        config.paired_targets = persisted.paired_targets.clone();
         *persisted = config.clone();
     })?;
     // A config change re-arms the auto-start watchdog after a failure streak.
@@ -351,32 +346,56 @@ mod reconnect_tests {
         ));
     }
 
-    /// The saved target, paired, stays held to authentication when its
-    /// pairing is not in the registry (one Studio could not read); another
-    /// engine is not, and Forget lifts it.
+    /// An engine that was paired stays held to authentication when its
+    /// pairing is not in the registry (one Studio could not read): under
+    /// its name, under the address it resolved to, after a visit to another
+    /// engine and at the next start. Only Forget lifts it.
     #[test]
-    fn a_paired_target_whose_pairing_is_lost_is_held_offline() {
+    fn a_paired_engine_whose_pairing_is_lost_is_held_offline() {
+        use crate::host::config::PairedTarget;
+        let remote = super::super::remote::hold_paired;
         let state = crate::host::commands::tests::state();
         state
             .config
             .update(|config| {
-                config.host = "127.0.0.1".into();
+                config.host = "localhost".into();
                 config.osc_rx_port = 9000;
-                config.paired_target = true;
+                config.paired_targets = vec![PairedTarget {
+                    host: "LOCALHOST".into(),
+                    port: 9000,
+                    addr: None,
+                }];
             })
             .unwrap();
-        let addr = connect_to(&state, "127.0.0.1", 9000).unwrap();
+        let addr = connect_to(&state, "localhost", 9000).unwrap();
         assert!(state.stats.remote.secure_only(addr));
+        assert_eq!(state.config.snapshot().paired_targets[0].addr, Some(addr));
         // Set by the listener on its Reconnect; there is none here.
         *state.stats.target.lock().unwrap() = Some(addr);
         let status = super::super::remote::status(&state);
         assert!(status.held_offline, "{status:?}");
+        assert!(!renderer_is_local(&state), "no path, no local file dialog");
+        // Another engine is not held, and visiting it lifts nothing.
         let other = connect_to(&state, "127.0.0.1", 9001).unwrap();
         assert!(!state.stats.remote.secure_only(other), "another engine");
-        connect_to(&state, "127.0.0.1", 9000).unwrap();
+        assert!(state.stats.remote.secure_only(addr));
+        // Under its address rather than its name: the same engine.
+        assert_eq!(connect_to(&state, "127.0.0.1", 9000).unwrap(), addr);
+        assert!(state.stats.remote.secure_only(addr));
+        // The next start holds it before anything is sent.
+        let restarted = crate::host::commands::tests::state();
+        let saved = state.config.snapshot().paired_targets;
+        restarted
+            .config
+            .update(|config| config.paired_targets = saved)
+            .unwrap();
+        remote(&restarted);
+        assert!(restarted.stats.remote.secure_only(addr));
+        // Forget: an ordinary engine again.
+        *state.stats.target.lock().unwrap() = Some(addr);
         super::super::remote::forget(&state).unwrap();
         assert!(!state.stats.remote.secure_only(addr));
-        assert!(!state.config.snapshot().paired_target);
+        assert!(state.config.snapshot().paired_targets.is_empty());
     }
 
     /// A path goes only where the engine gives the local role: not to its
