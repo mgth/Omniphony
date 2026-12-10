@@ -73,7 +73,7 @@ pub fn ask(control_port: u16, request: &PairingRequest) -> Result<PairingAnswer,
         let packet = read_frame(&mut stream, REPLY_MAX)
             .map_err(io)?
             .ok_or("the engine closed the connection without answering")?;
-        if let Ok((_, OscPacket::Message(message))) = rosc::decoder::decode_udp(&packet)
+        if let Ok((_, OscPacket::Message(message))) = crate::osc::decode::decode_datagram(&packet)
             && message.addr == osc_contract::PAIR_REPLY
         {
             let Some(OscType::String(json)) = message.args.first() else {
@@ -132,6 +132,26 @@ pub fn pairing_link(host: &str, answer: &PairingAnswer) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever holds the local port answers through the nesting guard: a
+    /// reply nested deep enough to overflow the decoder's stack (12,000
+    /// bundles, under the reply bound) is refused, not decoded.
+    #[test]
+    fn a_deeply_nested_reply_is_refused_before_it_is_decoded() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fake = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_frame(&mut stream, REPLY_MAX).unwrap();
+            let deep = runtime_control::osc_contract::nesting::nested_bundles(12_000);
+            assert!(deep.len() < REPLY_MAX);
+            stream.write_all(&frame(&deep).unwrap()).unwrap();
+        });
+        let refused = ask(port, &PairingRequest::List).unwrap_err();
+        assert!(refused.contains("without answering"), "{refused}");
+        fake.join().unwrap();
+    }
 
     #[test]
     fn a_refusal_is_the_engines_own_words() {

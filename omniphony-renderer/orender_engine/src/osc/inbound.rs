@@ -458,7 +458,7 @@ fn admit(
     let first = read_frame(&mut reader, AUTH_PACKET_MAX)
         .map_err(|e| format!("first packet: {e}"))?
         .ok_or("closed before saying who it is")?;
-    let message = match rosc::decoder::decode_udp(&first) {
+    let message = match super::decode::decode_datagram(&first) {
         Ok((_, OscPacket::Message(message))) => message,
         _ => return Err("first packet is not an OSC message".into()),
     };

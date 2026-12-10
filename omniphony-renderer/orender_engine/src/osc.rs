@@ -10,7 +10,7 @@ use renderer::live_params::RendererControl;
 use runtime_control::HostControlHandler;
 
 mod client_registry;
-mod decode;
+pub(crate) mod decode;
 mod dispatch;
 mod export;
 mod gaintable;
@@ -92,7 +92,7 @@ fn send_yield_request(bind: Ipv4Addr, rx_port: u16) {
     let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
     let mut buf = [0u8; 256];
     if let Ok((len, _)) = socket.recv_from(&mut buf) {
-        if let Ok((_, OscPacket::Message(reply))) = rosc::decoder::decode_udp(&buf[..len]) {
+        if let Ok((_, OscPacket::Message(reply))) = decode::decode_datagram(&buf[..len]) {
             if reply.addr == STANDBY_RESUME_REPLY {
                 if let Some(rosc::OscType::Int(port)) = reply.args.first() {
                     if let Ok(port) = u16::try_from(*port) {
@@ -1269,7 +1269,7 @@ impl OscSender {
                     if let Some(ref sock) = resume_socket {
                         if let Ok((len, _)) = sock.recv_from(&mut buf) {
                             if let Ok((_, OscPacket::Message(msg))) =
-                                rosc::decoder::decode_udp(&buf[..len])
+                                decode::decode_datagram(&buf[..len])
                             {
                                 if msg.addr == runtime_control::osc_contract::CONTROL_RESUME {
                                     sys::shutdown::request_resume();

@@ -489,8 +489,10 @@ fn read_message(reader: &mut impl Read) -> Result<OscMessage, String> {
     let packet = stream::read_frame(reader, ANSWER_MAX)
         .map_err(|e| format!("the engine did not answer: {e}"))?
         .ok_or("the engine closed the connection")?;
-    match rosc::decoder::decode_udp(&packet) {
-        Ok((_, OscPacket::Message(message))) => Ok(message),
+    // Behind the listener's bound on nesting: a deep one would overflow
+    // the stack before anything is checked.
+    match super::decode_datagram(&packet) {
+        Ok(OscPacket::Message(message)) => Ok(message),
         _ => Err("the engine's answer is not an OSC message".into()),
     }
 }
