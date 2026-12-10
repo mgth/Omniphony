@@ -276,11 +276,16 @@ mod tests {
         let first = crate::test_support::fixture_control();
         let second = crate::test_support::fixture_control();
         let early = first.stores();
-        first.set_config_path(PathBuf::from("/srv/a/config.yaml"));
-        second.set_config_path(PathBuf::from("/srv/b/config.yaml"));
-        assert_eq!(early.dir().as_deref(), Some(Path::new("/srv/a")));
-        assert_eq!(first.stores().dir().as_deref(), Some(Path::new("/srv/a")));
-        assert_eq!(second.stores().dir().as_deref(), Some(Path::new("/srv/b")));
+        // Absolute on every platform (`/srv/a` is not on Windows).
+        let (a, b) = (
+            std::env::temp_dir().join("a"),
+            std::env::temp_dir().join("b"),
+        );
+        first.set_config_path(a.join("config.yaml"));
+        second.set_config_path(b.join("config.yaml"));
+        assert_eq!(early.dir().as_deref(), Some(a.as_path()));
+        assert_eq!(first.stores().dir().as_deref(), Some(a.as_path()));
+        assert_eq!(second.stores().dir().as_deref(), Some(b.as_path()));
     }
 
     /// An engine run from a config elsewhere keeps its stores there: a name
@@ -295,10 +300,10 @@ mod tests {
         let path = std::sync::Arc::new(parking_lot::Mutex::new(Some(dir.join("config.yaml"))));
         let mine = StoreRoot::following(std::sync::Arc::clone(&path));
         let other = StoreRoot::following(std::sync::Arc::new(parking_lot::Mutex::new(Some(
-            PathBuf::from("/elsewhere/config.yaml"),
+            std::env::temp_dir().join("elsewhere").join("config.yaml"),
         ))));
         assert_eq!(mine.dir().as_deref(), Some(dir.as_path()));
-        assert_eq!(other.dir().as_deref(), Some(Path::new("/elsewhere")));
+        assert_eq!(other.dir(), Some(std::env::temp_dir().join("elsewhere")));
         assert_eq!(
             mine.locate(Store::Filters, "room.wav"),
             filters.join("room.wav")
