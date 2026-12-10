@@ -62,6 +62,8 @@ pub enum Job {
     },
     Uploaded {
         name: String,
+        /// The upload's ticket: what its pending activation is kept under.
+        ticket: engine_files::UploadTicket,
         result: Result<u32, String>,
     },
     Imported(Result<usize, String>),
@@ -94,7 +96,9 @@ pub struct SofaBrowser {
     /// becomes [`Self::active_remote`] only once the engine has stored it.
     /// With its licence label and whether it is a warning, shown once it
     /// is active, as for a file the engine reads in place.
-    pub pending_remote: Option<(String, String, bool)>,
+    /// Kept under the ticket of its upload, so that another upload's
+    /// outcome never takes it.
+    pub pending_remote: Option<(engine_files::UploadTicket, String, String, bool)>,
 }
 
 impl SofaBrowser {
@@ -710,7 +714,7 @@ impl StudioSpike {
         self.upload_sofa_path(file.path.clone(), file.name.clone());
     }
 
-    fn upload_sofa_path(&mut self, path: PathBuf, name: String) {
+    fn upload_sofa_path(&mut self, path: PathBuf, name: String) -> engine_files::UploadTicket {
         let dir = self.sofa_dir();
         let host = self.host.clone();
         // At the choice: a later one wins over this one's upload.
@@ -720,8 +724,10 @@ impl StudioSpike {
         }
         self.start_sofa_job(move || Job::Uploaded {
             name,
+            ticket,
             result: sofa::upload_to_renderer(&host, &dir, &path, ticket),
         });
+        ticket
     }
 
     fn delete_sofa(&mut self, paths: &[PathBuf], note: &str) {
@@ -764,18 +770,19 @@ impl StudioSpike {
     }
 
     /// Tell the renderer to use this file: by its path when the renderer
-    /// shares this file system (`true`: it is in use now), else sent to it
-    /// first (`false`: in use only once the upload is stored).
-    fn activate_sofa(&mut self, path: &Path) -> bool {
+    /// shares this file system (`None`: it is in use now), else sent to it
+    /// first (the ticket of its upload: in use only once it is stored).
+    fn activate_sofa(&mut self, path: &Path) -> Option<engine_files::UploadTicket> {
         if sofa::activate_if_shared(&self.host, path) {
-            return true;
+            // A choice too: an upload still under way loses to it.
+            engine_files::upload_ticket(&self.host);
+            return None;
         }
         let name = path
             .file_name()
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.upload_sofa_path(path.to_path_buf(), name);
-        false
+        Some(self.upload_sofa_path(path.to_path_buf(), name))
     }
 
     pub(crate) fn poll_sofa_job(&mut self) {
@@ -837,17 +844,17 @@ impl StudioSpike {
                 }
                 match result {
                     Ok((path, meta)) => {
-                        let in_use = self.activate_sofa(&path);
+                        let upload = self.activate_sofa(&path);
                         let (label, warn) = license_label(&meta.license);
                         if let Some(browser) = &mut self.sofa_browser {
-                            if in_use {
+                            if let Some(ticket) = upload {
+                                // Marked active once the engine stored it,
+                                // its licence shown then.
+                                browser.pending_remote = Some((ticket, remote, label, warn));
+                            } else {
                                 browser.active_remote = remote;
                                 browser.pending_remote = None;
                                 browser.status(format!("✓ Active: {name} — ⚖ {label}"), warn);
-                            } else {
-                                // Marked active once the engine stored it,
-                                // its licence shown then.
-                                browser.pending_remote = Some((remote, label, warn));
                             }
                         }
                     }
@@ -863,9 +870,17 @@ impl StudioSpike {
                     }
                 }
             }
-            Job::Uploaded { name, result } => {
+            Job::Uploaded {
+                name,
+                ticket,
+                result,
+            } => {
                 if let Some(browser) = &mut self.sofa_browser {
-                    let pending = browser.pending_remote.take();
+                    // Only this upload's own pending activation.
+                    let pending = browser
+                        .pending_remote
+                        .take_if(|(waiting, ..)| *waiting == ticket)
+                        .map(|(_, remote, label, warn)| (remote, label, warn));
                     match (result, pending) {
                         (Ok(_), Some((remote, label, warn))) => {
                             browser.active_remote = remote;

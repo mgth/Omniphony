@@ -274,6 +274,18 @@ impl UploadLink {
         state.latest_ticket
     }
 
+    /// The pairing the transfer in progress was sent under is forgotten: it
+    /// is over, and no upload asked for before may begin again (over a link
+    /// in the clear, it would resend the whole file there).
+    pub(crate) fn revoke(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.latest_ticket += 1;
+        state.transfer += 1;
+        state.handled = 0;
+        state.lost = false;
+        self.moved.notify_all();
+    }
+
     /// Begin a transfer for upload `ticket`, if it is still the latest one
     /// asked for: the number its messages carry. `None` once a newer upload
     /// was asked for. Checked and begun under one lock.
@@ -612,7 +624,11 @@ fn listener_loop(
             }
             Ok(Received::Timeout) => None,
             Ok(closed @ (Received::StreamClosed | Received::Revoked)) => {
-                drop_queued_sends |= matches!(closed, Received::Revoked);
+                if matches!(closed, Received::Revoked) {
+                    drop_queued_sends = true;
+                    // Nor is an upload begun again after it.
+                    stats.upload_link.revoke();
+                }
                 // The renderer went away, or the port was not an engine's:
                 // register again, which tries the stream again when allowed.
                 stats.registered.store(false, Ordering::Relaxed);
@@ -765,6 +781,8 @@ fn listener_loop(
         while let Ok(msg) = control.try_recv() {
             match msg {
                 Control::Reconnect { target, request } => {
+                    // What follows is for the engine now chosen.
+                    drop_queued_sends = false;
                     // An upload does not go on across a registration.
                     upload_on = None;
                     register = Some(target);

@@ -220,6 +220,8 @@ impl FileUse {
 /// and the engine's own refusal arrives on `/state/file/upload`.
 pub fn use_file(state: &Arc<SharedState>, purpose: FileUse, path: String) {
     if engine_shares_files(state) {
+        // A choice too: an upload still under way loses to it.
+        upload_ticket(state);
         purpose.select(state, path);
         return;
     }
@@ -394,7 +396,15 @@ pub fn upload(
             (UploadFate::Delivered, Some(chunks)) => {
                 // Sent is not stored: the engine says which. A link lost
                 // before it does is a retry, as one lost while sending.
-                match wait_for_stored(state, store, &name, &id, outcomes_before, PATIENCE) {
+                match wait_for_stored(
+                    state,
+                    store,
+                    &name,
+                    &id,
+                    !on_stream,
+                    outcomes_before,
+                    PATIENCE,
+                ) {
                     Stored::Yes => return Ok((name, chunks as u32)),
                     Stored::LinkLost => continue,
                     Stored::No(reason) => return Err(reason),
@@ -454,18 +464,23 @@ fn upload_id(ticket: u64, attempt: u32) -> String {
     format!("{:x}-{nanos:x}-{ticket}-{attempt}", std::process::id())
 }
 
-/// Whether the engine dropped a transfer for its link (its client gone, or
-/// nothing received for too long), which a new attempt can mend. Any other
+/// Whether the engine dropped a transfer for its link (its client gone,
+/// nothing received for too long, or over `datagrams` a chunk missing or
+/// out of order), which a new attempt can mend. Any other
 /// drop (more bytes than announced, a write error) would come again: it is
 /// the upload's error, not a retry.
-fn is_lost_link_drop(message: &str) -> bool {
-    message.starts_with("dropped")
+fn is_lost_link_drop(message: &str, datagrams: bool) -> bool {
+    (message.starts_with("dropped")
         && (message.ends_with("its client disconnected")
-            || message.ends_with("nothing received for too long"))
+            || message.ends_with("nothing received for too long")))
+        // Over datagrams a chunk lost or out of order is the link's doing.
+        || (datagrams
+            && (message == "dropped: chunk out of sequence" || message.starts_with("incomplete:")))
 }
 
 /// An upload given up for a newer one.
-const SUPERSEDED: &str = "another upload was started meanwhile";
+const SUPERSEDED: &str =
+    "another upload was started meanwhile, or the pairing it was sent under was forgotten";
 
 /// What became of a transfer the engine was sent whole.
 #[derive(Debug, PartialEq, Eq)]
@@ -487,6 +502,7 @@ fn wait_for_stored(
     store: &str,
     name: &str,
     id: &str,
+    datagrams: bool,
     after: u64,
     patience: Duration,
 ) -> Stored {
@@ -522,7 +538,7 @@ fn wait_for_stored(
                     // Displaced by a newer upload, this client's or another's:
                     // over, and never begun again over it.
                     Stored::No(SUPERSEDED.to_string())
-                } else if is_lost_link_drop(&outcome.message) {
+                } else if is_lost_link_drop(&outcome.message, datagrams) {
                     // Its link went, or it went idle: begin again.
                     Stored::LinkLost
                 } else {
@@ -669,7 +685,8 @@ mod tests {
         let state = crate::host::commands::tests::state();
         state.stats.registered.store(true, Ordering::Relaxed);
         let wait = Duration::from_millis(300);
-        let stored = |before| wait_for_stored(&state, STORE_FILTERS, "a.wav", "mine", before, wait);
+        let stored =
+            |before| wait_for_stored(&state, STORE_FILTERS, "a.wav", "mine", false, before, wait);
         outcome(&state, "a.wav", true, "", "mine");
         let before = state.inner.lock().unwrap().file_upload_seq;
         assert!(matches!(stored(before), Stored::No(_)), "an earlier one");
@@ -707,6 +724,34 @@ mod tests {
             "mine",
         );
         assert_eq!(stored(before), Stored::No(SUPERSEDED.to_string()));
+
+        // Over datagrams a chunk lost or out of order is a retry; over a
+        // stream it is not the link's doing.
+        for (datagrams, expected) in [(true, Stored::LinkLost), (false, Stored::No(String::new()))]
+        {
+            let before = state.inner.lock().unwrap().file_upload_seq;
+            outcome(
+                &state,
+                "a.wav",
+                false,
+                "dropped: chunk out of sequence",
+                "mine",
+            );
+            let got = wait_for_stored(
+                &state,
+                STORE_FILTERS,
+                "a.wav",
+                "mine",
+                datagrams,
+                before,
+                wait,
+            );
+            assert_eq!(
+                std::mem::discriminant(&got),
+                std::mem::discriminant(&expected),
+                "datagrams {datagrams}: {got:?}"
+            );
+        }
 
         // A drop that would come again is the upload's error, not a retry.
         for permanent in ["dropped: more bytes than announced", "dropped: disk full"] {
@@ -764,6 +809,16 @@ mod tests {
         let second = upload_ticket(&state);
         assert!(link.begin_as(second.0).is_some());
         assert!(link.begin_as(first.0).is_none());
+        // Its pairing forgotten, the upload under way is over and never
+        // begun again (it would resend the whole file in the clear).
+        let third = upload_ticket(&state);
+        let transfer = link.begin_as(third.0).unwrap();
+        link.revoke();
+        assert_eq!(
+            link.settled(transfer, 1, Duration::from_millis(10)),
+            crate::osc::UploadFate::Superseded
+        );
+        assert!(link.begin_as(third.0).is_none());
         let older = link.ticket();
         assert!(link.begin_as(older).is_some());
         let newer = link.ticket();
