@@ -141,11 +141,9 @@ pub fn engine_shares_files(state: &SharedState) -> bool {
     // loopback, whose raw datagrams the engine gives the operator role
     // even when it is this machine.
     let target = *state.stats.target.lock().unwrap();
-    let local_role = target.is_some_and(|target| {
-        target.ip().is_loopback()
-            && state.stats.remote.pairing_for(target).is_none()
-            && !state.stats.remote.secure_only(target)
-    }) && state.stats.remote.session().role.is_none();
+    let local_role = target
+        .is_some_and(|target| super::remote::target_on_this_machine(state, target))
+        && state.stats.remote.session().role.is_none();
     if !local_role {
         return false;
     }

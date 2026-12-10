@@ -233,11 +233,7 @@ pub fn host_is_local(host: &str) -> bool {
 /// through a tunnel to loopback.
 pub fn renderer_is_local(state: &SharedState) -> bool {
     let target = *state.stats.target.lock().unwrap();
-    target.is_some_and(|target| {
-        target.ip().is_loopback()
-            && state.stats.remote.pairing_for(target).is_none()
-            && !state.stats.remote.secure_only(target)
-    })
+    target.is_some_and(|target| super::remote::target_on_this_machine(state, target))
 }
 
 pub fn set_host_switches(
@@ -517,6 +513,23 @@ mod reconnect_tests {
         assert!(state.stats.remote.secure_only(x));
         assert_eq!(records(&state).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An engine that was paired, reached on loopback (a tunnel to another
+    /// machine), is not this machine's: no start, stop or service action is
+    /// offered for it, as the watchdog starts nothing in its place.
+    #[test]
+    fn a_held_loopback_engine_gets_no_local_recovery_actions() {
+        use crate::host::capabilities::ActionPolicy;
+        let state = crate::host::commands::tests::state();
+        let target: std::net::SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        *state.stats.target.lock().unwrap() = Some(target);
+        assert!(ActionPolicy::of(&state).manage_process, "a local engine");
+        state.stats.remote.hold(target);
+        assert!(!ActionPolicy::of(&state).manage_process);
+        assert!(!super::super::remote::target_on_this_machine(
+            &state, target
+        ));
     }
 
     /// A path goes only where the engine gives the local role: not to its

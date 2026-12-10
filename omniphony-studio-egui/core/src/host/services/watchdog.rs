@@ -312,7 +312,7 @@ impl Watchdog {
             // An engine that was paired, its pairing lost, is held offline,
             // not down: no local renderer stands in for it.
             target_is_loopback: target
-                .map(|t| t.ip().is_loopback() && !state.stats.remote.secure_only(t)),
+                .map(|t| crate::host::commands::remote::target_on_this_machine(state, t)),
             suppressed,
             attempts,
             cooldown_left,

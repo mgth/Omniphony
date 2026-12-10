@@ -21,12 +21,9 @@ pub struct ActionPolicy {
 impl ActionPolicy {
     pub fn of(state: &SharedState) -> Self {
         let connection = state.stats.connection_state();
-        let local = state
-            .stats
-            .target
-            .lock()
-            .unwrap()
-            .is_none_or(|target| target.ip().is_loopback());
+        let local = state.stats.target.lock().unwrap().is_none_or(|target| {
+            crate::host::commands::remote::target_on_this_machine(state, target)
+        });
         let live = state.read();
         Self::from_producer(
             connection,

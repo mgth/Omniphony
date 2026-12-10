@@ -266,6 +266,17 @@ pub(crate) fn follow(
     Ok(())
 }
 
+/// Whether `target` is an engine on this machine, which Studio may start,
+/// stop and hand paths to: a loopback address, and not one an engine that
+/// was paired is held at (one reached through a tunnel is on another
+/// machine, its pairing readable or not). The one check for the watchdog,
+/// the recovery actions, the path flows and the file dialogs.
+pub fn target_on_this_machine(state: &SharedState, target: SocketAddr) -> bool {
+    target.ip().is_loopback()
+        && state.stats.remote.pairing_for(target).is_none()
+        && !state.stats.remote.secure_only(target)
+}
+
 /// What the connection panel shows about the engine Studio is pointed at.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteStatus {
