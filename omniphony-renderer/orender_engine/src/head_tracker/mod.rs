@@ -183,8 +183,8 @@ pub const SERVICE_REFUSAL: &str =
     "the tracker helper is not started when orender runs as a Windows service";
 
 /// Never start a helper in this process from now on: called by standalone
-/// `orender` when it runs as a Windows service. The service runs as
-/// LocalSystem, with more privileges than the accounts that reach its
+/// `orender` when it runs as a Windows service. The service runs on its own
+/// account (`NT SERVICE\omniphony-renderer`), not one of those that reach its
 /// control port, and the helper lookup ([`resolve`]) searches places those
 /// accounts may write (`PATH`, the per-user engine directory): a helper
 /// source selected there is reported as an error instead of run.
