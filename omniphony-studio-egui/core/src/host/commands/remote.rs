@@ -129,12 +129,20 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
 
 /// A host that was paired under `host:port` now resolves to `addr`: the
 /// pairing follows it (an engine whose address changed).
-pub(crate) fn follow(state: &SharedState, host: &str, port: u16, addr: SocketAddr) {
-    if state.stats.remote.rekey(host, port, addr) {
+/// `Err` when another engine's pairing is kept at `addr` (see
+/// `Remote::rekey`): the connection must not go ahead.
+pub(crate) fn follow(
+    state: &SharedState,
+    host: &str,
+    port: u16,
+    addr: SocketAddr,
+) -> Result<(), String> {
+    if state.stats.remote.rekey(host, port, addr)? {
         if let Err(error) = save(state) {
             log::warn!("[remote] the paired engines could not be saved: {error}");
         }
     }
+    Ok(())
 }
 
 /// What the connection panel shows about the engine Studio is pointed at.
@@ -200,10 +208,25 @@ mod tests {
         assert_eq!(remote.pairing_for(addr).unwrap().token, "secret");
         // The address changed: the pairing follows the name.
         let moved: SocketAddr = "192.168.1.31:9443".parse().unwrap();
-        assert!(remote.rekey("htpc.local", 9443, moved));
+        assert_eq!(remote.rekey("htpc.local", 9443, moved), Ok(true));
         assert!(remote.pairing_for(addr).is_none());
         assert!(remote.pairing_for(moved).is_some());
-        assert!(!remote.rekey("htpc.local", 9443, moved), "already there");
+        assert_eq!(
+            remote.rekey("htpc.local", 9443, moved),
+            Ok(false),
+            "already there"
+        );
+        // The name now leads where another engine's pairing is kept: never
+        // its pin and token for this name.
+        let other: SocketAddr = "192.168.1.40:9443".parse().unwrap();
+        let mut theirs = remote.pairing_for(moved).unwrap();
+        theirs.host = "den.local".into();
+        theirs.token = "theirs".into();
+        remote.insert(other, theirs);
+        let refused = remote.rekey("htpc.local", 9443, other).unwrap_err();
+        assert!(refused.contains("den.local"), "{refused}");
+        assert_eq!(remote.pairing_for(moved).unwrap().token, "secret");
+        assert_eq!(remote.pairing_for(other).unwrap().token, "theirs");
 
         // Another format version is not guessed at.
         file.version = VERSION + 1;

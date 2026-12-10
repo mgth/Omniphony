@@ -127,7 +127,15 @@ fn connect_resolved(
     if *current != request {
         return Err("connection request superseded".into());
     }
-    super::remote::follow(state, host, port, addr);
+    if let Err(message) = super::remote::follow(state, host, port, addr) {
+        state.inner.lock().unwrap().pending_connection_request = None;
+        state
+            .inner
+            .lock()
+            .unwrap()
+            .push_log("error", "osc", &message);
+        return Err(message);
+    }
     finish_session_operations(state);
     {
         let mut live = state.inner.lock().unwrap();

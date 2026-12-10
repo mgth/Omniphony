@@ -139,7 +139,7 @@ impl StudioSpike {
         // starting the engine on this machine.
         if bridge_problem.is_none() && self.osc_state() != OscState::Connected {
             let can_start = crate::host::capabilities::ActionPolicy::of(&self.host).manage_process;
-            self.host_operations.poll();
+            self.poll_host_operations();
             let pending = self.host_operations.pending();
             // What the watchdog is about to do, or has just done: a launch
             // under way here is a start as much as one it made.
@@ -307,7 +307,7 @@ impl StudioSpike {
     /// renderer: the one it launched, or the OS service.
     fn replaced_renderer_banner(&mut self, ui: &mut egui::Ui, path: &str) {
         let restart = self.host_operations.restart_action(&self.host);
-        self.host_operations.poll();
+        self.poll_host_operations();
         let pending = self.host_operations.pending();
         let mut clicked = false;
         widgets::banner_with(
@@ -358,7 +358,7 @@ impl StudioSpike {
     /// renderer's host and port, this client's listen port and the metering
     /// switch, with a Connect button that re-registers.
     pub(crate) fn osc_section(&mut self, ui: &mut egui::Ui) {
-        self.host_operations.poll();
+        self.poll_host_operations();
         let listen_port = self.osc_stats.listen_port.load(Ordering::Relaxed);
         let shown = Section::new("oscSection", "osc.configTitle")
             .icon(&crate::ui::icons::SECTION_CONNECTION)
@@ -619,6 +619,16 @@ impl StudioSpike {
             )
         {
             self.pairing_link.clear();
+        }
+    }
+
+    /// Take the host operation's result: after a pairing, the form shows
+    /// (and its Connect uses) the engine paired with, not the one before.
+    fn poll_host_operations(&mut self) {
+        self.host_operations.poll();
+        if let Some((host, port)) = self.host_operations.paired.take() {
+            self.osc_host = host;
+            self.osc_port = port;
         }
     }
 

@@ -194,18 +194,33 @@ impl Remote {
 
     /// The engine paired as `host:port` is now at `addr`. True when that
     /// moved a pairing.
-    pub fn rekey(&self, host: &str, port: u16, addr: SocketAddr) -> bool {
+    /// `Ok(true)` when the pairing moved, `Ok(false)` when there was none
+    /// to move. `Err` when another engine's pairing is kept at `addr`: the
+    /// name now leads to an engine this Studio holds another pin and token
+    /// for, and connecting would use them for the wrong engine.
+    pub fn rekey(&self, host: &str, port: u16, addr: SocketAddr) -> Result<bool, String> {
+        let same =
+            |pairing: &Pairing| pairing.port == port && pairing.host.eq_ignore_ascii_case(host);
         let mut pairings = self.pairings.lock().unwrap();
-        let Some(at) = pairings.iter().position(|(known, pairing)| {
-            *known != addr && pairing.port == port && pairing.host.eq_ignore_ascii_case(host)
-        }) else {
-            return false;
+        let Some(at) = pairings
+            .iter()
+            .position(|(known, pairing)| *known != addr && same(pairing))
+        else {
+            return Ok(false);
         };
-        if pairings.iter().any(|(known, _)| *known == addr) {
-            return false;
+        if let Some((_, there)) = pairings.iter().find(|(known, _)| *known == addr) {
+            return if same(there) {
+                Ok(false)
+            } else {
+                Err(format!(
+                    "{host} now resolves to {addr}, where the paired engine {}:{} is kept: \
+                     forget one of the two pairings first",
+                    there.host, there.port
+                ))
+            };
         }
         pairings[at].0 = addr;
-        true
+        Ok(true)
     }
 
     pub fn session(&self) -> Session {
