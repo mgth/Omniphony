@@ -20,6 +20,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use egui::{Color32, RichText, Sense, Ui};
 
 use crate::app::StudioSpike;
+use crate::host::commands::engine_files;
 use crate::host::commands::sofa::{self, LocalSofa, SofaEntry, SofaMeta};
 use crate::ui::{theme, widgets};
 
@@ -712,12 +713,14 @@ impl StudioSpike {
     fn upload_sofa_path(&mut self, path: PathBuf, name: String) {
         let dir = self.sofa_dir();
         let host = self.host.clone();
+        // At the choice: a later one wins over this one's upload.
+        let ticket = engine_files::upload_ticket(&self.host);
         if let Some(browser) = &mut self.sofa_browser {
             browser.status(format!("Uploading {name} to the renderer…"), false);
         }
         self.start_sofa_job(move || Job::Uploaded {
             name,
-            result: sofa::upload_to_renderer(&host, &dir, &path),
+            result: sofa::upload_to_renderer(&host, &dir, &path, ticket),
         });
     }
 

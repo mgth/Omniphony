@@ -284,7 +284,14 @@ pub fn activate_if_shared(state: &SharedState, path: &Path) -> bool {
 /// Takes the state rather than the channel: handing a `ControlTx` out to a
 /// caller is handing out the ability to send anything, which is the one thing
 /// the UI is not allowed to have.
-pub fn upload_to_renderer(state: &SharedState, dir: &Path, path: &Path) -> Result<u32, String> {
+/// `ticket` is taken when the user chooses the file
+/// ([`super::engine_files::upload_ticket`]): a later choice wins.
+pub fn upload_to_renderer(
+    state: &SharedState,
+    dir: &Path,
+    path: &Path,
+    ticket: super::engine_files::UploadTicket,
+) -> Result<u32, String> {
     if path.parent() != Some(dir) {
         return Err("upload source must be a cached file".into());
     }
@@ -302,7 +309,7 @@ pub fn upload_to_renderer(state: &SharedState, dir: &Path, path: &Path) -> Resul
         .unwrap_or(0);
     if engine_revision >= 13 {
         let (name, chunks) =
-            super::engine_files::upload(state, super::engine_files::STORE_HRTF, path)?;
+            super::engine_files::upload(state, super::engine_files::STORE_HRTF, path, ticket)?;
         super::binaural::control_hrir_source(state, format!("sofa:{name}"));
         return Ok(chunks);
     }
@@ -331,7 +338,9 @@ pub fn upload_to_renderer(state: &SharedState, dir: &Path, path: &Path) -> Resul
             // The listener settles on its new link first.
             std::thread::sleep(UPLOAD_RETRY_PAUSE);
         }
-        let transfer = link.begin();
+        let Some(transfer) = link.begin_as(ticket.raw()) else {
+            return Err(SUPERSEDED.to_string());
+        };
         let queued = std::cell::Cell::new(0u32);
         let queue = |first: bool, address: &str, args: Vec<OscType>, bytes: usize| {
             send_control(
@@ -583,7 +592,14 @@ mod tests {
         let uploader = {
             let state = state.clone();
             let dir = dir.path().to_path_buf();
-            std::thread::spawn(move || upload_to_renderer(&state, &dir, &file))
+            std::thread::spawn(move || {
+                upload_to_renderer(
+                    &state,
+                    &dir,
+                    &file,
+                    crate::host::commands::engine_files::upload_ticket(&state),
+                )
+            })
         };
 
         // The listener's part: every message of the upload counts as sent
@@ -832,7 +848,14 @@ mod tests {
             let state = self.state.clone();
             let dir = self.dir.path().to_path_buf();
             let file = self.file.clone();
-            std::thread::spawn(move || upload_to_renderer(&state, &dir, &file))
+            std::thread::spawn(move || {
+                upload_to_renderer(
+                    &state,
+                    &dir,
+                    &file,
+                    crate::host::commands::engine_files::upload_ticket(&state),
+                )
+            })
         }
 
         fn open_window(&self) {
@@ -1037,7 +1060,13 @@ mod tests {
             Arc::new(|| {}),
         );
         let started = std::time::Instant::now();
-        let refused = upload_to_renderer(&state, dir.path(), &file).unwrap_err();
+        let refused = upload_to_renderer(
+            &state,
+            dir.path(),
+            &file,
+            crate::host::commands::engine_files::upload_ticket(&state),
+        )
+        .unwrap_err();
         assert!(refused.contains("no renderer"), "{refused}");
         assert!(
             started.elapsed() < UPLOAD_PATIENCE / 2,

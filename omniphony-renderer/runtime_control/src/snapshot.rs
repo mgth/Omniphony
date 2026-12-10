@@ -584,6 +584,9 @@ fn build_renderer_capabilities_json(has_audio: bool, has_input: bool) -> String 
         "spatial": true,
         "metering": true,
         "fileRequestIds": true,
+        // Every /state/file/upload carries the upload_id its begin gave:
+        // a client that sent one never matches an outcome by name.
+        "uploadIds": true,
         "controlConfig": control_config,
         // What a client compares its own contract with (osc-contract).
         "contractRevision": crate::osc_contract::CONTRACT_REVISION
@@ -639,6 +642,7 @@ mod capability_tests {
                 v["contractRevision"],
                 crate::osc_contract::CONTRACT_REVISION
             );
+            assert_eq!(v["uploadIds"], true);
         }
     }
 

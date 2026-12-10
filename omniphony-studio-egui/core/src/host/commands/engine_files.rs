@@ -223,21 +223,40 @@ pub fn use_file(state: &Arc<SharedState>, purpose: FileUse, path: String) {
         purpose.select(state, path);
         return;
     }
+    // Taken now, at the user's choice: a later choice wins, however long
+    // this one's worker takes to open its file.
+    let ticket = upload_ticket(state);
     let worker = Arc::clone(state);
-    let started =
-        state.jobs_start(
-            move || match upload(&worker, purpose.store(), Path::new(&path)) {
-                Ok((name, _)) => purpose.select(&worker, name),
-                Err(error) => super::app::push_log(
-                    &worker,
-                    "error",
-                    "upload",
-                    format!("{path}: not sent to the engine: {error}"),
-                ),
-            },
-        );
+    let started = state.jobs_start(move || {
+        match upload(&worker, purpose.store(), Path::new(&path), ticket) {
+            Ok((name, _)) => purpose.select(&worker, name),
+            Err(error) => super::app::push_log(
+                &worker,
+                "error",
+                "upload",
+                format!("{path}: not sent to the engine: {error}"),
+            ),
+        }
+    });
     if let Err(error) = started {
         super::app::push_log(state, "error", "upload", error);
+    }
+}
+
+/// An upload's place among the ones the user asked for: only the latest may
+/// begin a transfer. Taken when the user makes the choice, before its worker
+/// opens anything, and handed to [`upload`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadTicket(u64);
+
+/// A ticket for an upload the user just asked for (see [`UploadTicket`]).
+pub fn upload_ticket(state: &SharedState) -> UploadTicket {
+    UploadTicket(state.stats.upload_link.ticket())
+}
+
+impl UploadTicket {
+    pub(crate) fn raw(self) -> u64 {
+        self.0
     }
 }
 
@@ -254,7 +273,12 @@ fn store_name(path: &Path) -> Result<String, String> {
 /// disk as they go: a file is never held whole, here or in the control
 /// queue. Blocks until the last chunk is queued; run it on a worker. Returns
 /// the name the file has in the store, and the number of chunks sent.
-pub fn upload(state: &SharedState, store: &str, path: &Path) -> Result<(String, u32), String> {
+pub fn upload(
+    state: &SharedState,
+    store: &str,
+    path: &Path,
+    ticket: UploadTicket,
+) -> Result<(String, u32), String> {
     let name = store_name(path)?;
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -278,9 +302,7 @@ pub fn upload(state: &SharedState, store: &str, path: &Path) -> Result<(String, 
     // The engine this upload is for: if Studio is pointed elsewhere before it
     // ends, it is given up rather than sent on to another engine.
     let engine = *state.stats.target.lock().unwrap();
-    // This upload, among the ones the user asks for: a newer one asked for
-    // meanwhile wins, whichever of them begins again last.
-    let ticket = link.ticket();
+    let UploadTicket(ticket) = ticket;
     for attempt in 0..ATTEMPTS {
         if attempt > 0 {
             // Begun again only once the same engine is back: an attempt
@@ -472,13 +494,22 @@ fn wait_for_stored(
     loop {
         {
             let inner = state.inner.lock().unwrap();
+            // An engine that echoes ids answers this upload with its id: an
+            // outcome without one is another client's, never ours by name.
+            let echoes_ids = inner
+                .app
+                .producer_capabilities
+                .as_ref()
+                .and_then(|caps| caps.get("uploadIds"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
             let mine = inner
                 .file_uploads
                 .iter()
                 .filter(|(seq, _)| *seq > after)
                 .map(|(_, outcome)| outcome)
                 .find(|o| {
-                    if o.id.is_empty() {
+                    if o.id.is_empty() && !echoes_ids {
                         o.store == store && o.name == name && !o.message.starts_with("dropped")
                     } else {
                         o.id == id
@@ -705,6 +736,16 @@ mod tests {
         outcome(&state, "a.wav", true, "", "");
         assert_eq!(stored(before), Stored::Yes);
 
+        // From an engine that echoes ids: an outcome without one is another
+        // client's (one that sent none), whatever its name.
+        state.inner.lock().unwrap().app.producer_capabilities =
+            Some(serde_json::json!({ "uploadIds": true }));
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        outcome(&state, "a.wav", true, "", "");
+        assert!(matches!(stored(before), Stored::No(_)), "another client's");
+        outcome(&state, "a.wav", false, "a.wav: not a .wav file", "mine");
+        assert!(matches!(stored(before), Stored::No(r) if r.contains("not a .wav")));
+
         // The link going before the answer: a retry.
         let before = state.inner.lock().unwrap().file_upload_seq;
         state.stats.registered.store(false, Ordering::Relaxed);
@@ -715,7 +756,14 @@ mod tests {
     /// the older can no longer begin a transfer.
     #[test]
     fn a_newer_upload_stays_ahead_of_an_older_retry() {
-        let link = &crate::host::commands::tests::state().stats.upload_link;
+        let state = crate::host::commands::tests::state();
+        let link = &state.stats.upload_link;
+        // Chosen first, its worker slow to open its file: the second choice,
+        // made meanwhile, wins even though the first begins after it.
+        let first = upload_ticket(&state);
+        let second = upload_ticket(&state);
+        assert!(link.begin_as(second.0).is_some());
+        assert!(link.begin_as(first.0).is_none());
         let older = link.ticket();
         assert!(link.begin_as(older).is_some());
         let newer = link.ticket();
