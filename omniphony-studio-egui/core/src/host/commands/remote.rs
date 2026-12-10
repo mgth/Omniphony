@@ -109,25 +109,45 @@ pub fn pair(state: &SharedState, link: &str) -> Result<(), String> {
     );
     state.stats.remote.insert(target, pairing);
     save(state)?;
+    // Recorded before anything else can fail: once the pairing exists, this
+    // engine is never reached in the clear, whatever becomes of the registry.
+    record(state, &link.host, link.port, target)?;
     app::connect_to(state, &link.host, link.port)?;
-    state.stats.remote.hold(target);
     state.config.update(|config| {
         config.host = link.host.clone();
         config.osc_rx_port = link.port;
-        config
-            .paired_targets
-            .retain(|paired| !paired.named(&link.host, link.port) && paired.addr != Some(target));
-        config.paired_targets.push(PairedTarget {
-            host: link.host.clone(),
-            port: link.port,
-            addr: Some(target),
-        });
     })
 }
 
-/// Hold every address an engine that was paired last resolved to (at
-/// startup, before anything is sent).
+/// `host:port` at `addr` is paired: hold `addr`, and keep it in
+/// `paired_targets` as that engine's one entry.
+fn record(state: &SharedState, host: &str, port: u16, addr: SocketAddr) -> Result<(), String> {
+    state.stats.remote.hold(addr);
+    let entry = PairedTarget {
+        host: host.to_string(),
+        port,
+        addr: Some(addr),
+    };
+    if state.config.snapshot().paired_targets.contains(&entry) {
+        return Ok(());
+    }
+    state.config.update(|config| {
+        config
+            .paired_targets
+            .retain(|paired| !paired.named(host, port) && paired.addr != Some(addr));
+        config.paired_targets.push(entry);
+    })
+}
+
+/// At startup, before anything is sent: every engine in the pairing
+/// registry is recorded (pairings made before the record existed), and
+/// every address an engine that was paired last resolved to is held.
 pub(crate) fn hold_paired(state: &SharedState) {
+    for (addr, pairing) in state.stats.remote.entries() {
+        if let Err(error) = record(state, &pairing.host, pairing.port, addr) {
+            log::warn!("[remote] the paired engines could not be recorded: {error}");
+        }
+    }
     for paired in state.config.snapshot().paired_targets {
         if let Some(addr) = paired.addr {
             state.stats.remote.hold(addr);
@@ -138,21 +158,11 @@ pub(crate) fn hold_paired(state: &SharedState) {
 /// `host:port`, now at `addr`, was paired: hold `addr`, and remember it as
 /// where that engine is.
 pub(crate) fn hold_if_paired(state: &SharedState, host: &str, port: u16, addr: SocketAddr) {
-    let config = state.config.snapshot();
-    let Some(paired) = config.paired_targets.iter().find(|p| p.named(host, port)) else {
-        return;
-    };
-    state.stats.remote.hold(addr);
-    if paired.addr != Some(addr) {
-        let _ = state.config.update(|config| {
-            if let Some(paired) = config
-                .paired_targets
-                .iter_mut()
-                .find(|p| p.named(host, port))
-            {
-                paired.addr = Some(addr);
-            }
-        });
+    let named = |p: &PairedTarget| p.named(host, port);
+    if state.config.snapshot().paired_targets.iter().any(named) {
+        if let Err(error) = record(state, host, port, addr) {
+            log::warn!("[remote] the paired engines could not be recorded: {error}");
+        }
     }
 }
 
@@ -162,6 +172,13 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
     let Some(target) = *state.stats.target.lock().unwrap() else {
         return Ok(());
     };
+    // This engine's entries only: at its address, or under the name its
+    // pairing was made with. Never another engine's.
+    let named = state
+        .stats
+        .remote
+        .pairing_for(target)
+        .map(|pairing| (pairing.host, pairing.port));
     if state.stats.remote.remove(target) {
         save(state)?;
     }
@@ -169,10 +186,12 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
     // pairing that could not be read no longer holds it offline.
     state.stats.remote.release(target);
     state.config.update(|config| {
-        let (host, port) = (config.host.clone(), config.osc_rx_port);
-        config
-            .paired_targets
-            .retain(|paired| paired.addr != Some(target) && !paired.named(&host, port));
+        config.paired_targets.retain(|paired| {
+            paired.addr != Some(target)
+                && !named
+                    .as_ref()
+                    .is_some_and(|(host, port)| paired.named(host, *port))
+        });
     })
 }
 
@@ -189,6 +208,9 @@ pub(crate) fn follow(
     if state.stats.remote.rekey(host, port, addr)? {
         if let Err(error) = save(state) {
             log::warn!("[remote] the paired engines could not be saved: {error}");
+        }
+        if let Err(error) = record(state, host, port, addr) {
+            log::warn!("[remote] the paired engines could not be recorded: {error}");
         }
     }
     Ok(())

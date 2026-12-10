@@ -398,6 +398,58 @@ mod reconnect_tests {
         assert!(state.config.snapshot().paired_targets.is_empty());
     }
 
+    /// A pairing made before the record existed is recorded at startup;
+    /// Forget on one engine leaves the other's record and hold alone.
+    #[test]
+    fn registry_pairings_are_recorded_and_forget_is_per_engine() {
+        use crate::host::config::PairedTarget;
+        let pairing = |host: &str| crate::osc::secure::Pairing {
+            host: host.into(),
+            port: 9443,
+            fingerprint: format!("sha384:{}", "0".repeat(96)),
+            token: "t".into(),
+            name: "studio".into(),
+            role: "admin".into(),
+        };
+        let mut state = crate::host::commands::tests::state();
+        // Forget rewrites the registry.
+        let dir = std::env::temp_dir().join(format!("forget-per-engine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        state.config_dir = dir.clone();
+        let nas: std::net::SocketAddr = "192.168.1.10:9443".parse().unwrap();
+        let htpc: std::net::SocketAddr = "192.168.1.11:9443".parse().unwrap();
+        state.stats.remote.insert(nas, pairing("nas"));
+        state.stats.remote.insert(htpc, pairing("htpc"));
+        // The saved host names neither: Forget must not go by it.
+        state
+            .config
+            .update(|config| {
+                config.host = "nas".into();
+                config.osc_rx_port = 9443;
+            })
+            .unwrap();
+        super::super::remote::hold_paired(&state);
+        let recorded = state.config.snapshot().paired_targets;
+        assert!(recorded.contains(&PairedTarget {
+            host: "nas".into(),
+            port: 9443,
+            addr: Some(nas),
+        }));
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        assert!(state.stats.remote.secure_only(nas) && state.stats.remote.secure_only(htpc));
+        *state.stats.target.lock().unwrap() = Some(htpc);
+        super::super::remote::forget(&state).unwrap();
+        assert!(!state.stats.remote.secure_only(htpc));
+        assert!(
+            state.stats.remote.secure_only(nas),
+            "the other engine stays held"
+        );
+        let left = state.config.snapshot().paired_targets;
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].named("nas", 9443));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A path goes only where the engine gives the local role: not to its
     /// LAN address, even with its proof read back here (raw datagrams from
     /// there are an operator's), nor over an authenticated stream still
