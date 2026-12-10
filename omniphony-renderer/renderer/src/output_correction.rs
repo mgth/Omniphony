@@ -164,6 +164,19 @@ pub struct OutputFilters {
     pub sources: Arc<[Option<FilterSource>]>,
 }
 
+/// Whether two names (or paths) of a filter name the same file: as the
+/// file system compares them, so case-insensitively on Windows, where
+/// `Room.wav` uploaded as `room.wav` is the file a layout names `Room.wav`,
+/// and with either separator there.
+fn same_file_name(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        let fold = |s: &str| s.replace('/', "\\").to_lowercase();
+        fold(a) == fold(b)
+    } else {
+        a == b
+    }
+}
+
 impl OutputFilters {
     /// The filters `sources` name, with a fresh generation; the empty set
     /// when none does.
@@ -225,9 +238,11 @@ impl OutputFilters {
     /// file is. `None` when no output uses it.
     pub fn reloaded(&self, file: &std::path::Path) -> Option<Self> {
         let name = file.file_name().and_then(|n| n.to_str());
+        let file = file.to_str();
         let uses = self.sources.iter().flatten().any(|source| match source {
             FilterSource::File(path) => {
-                std::path::Path::new(path.as_ref()) == file || Some(path.as_ref()) == name
+                file.is_some_and(|file| same_file_name(path, file))
+                    || name.is_some_and(|name| same_file_name(path, name))
             }
             FilterSource::Samples(_) => false,
         });
@@ -1331,6 +1346,18 @@ pub(crate) fn test_wav(rate: u32, samples: &[f32]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Names are compared as the file system does: case-insensitively, and
+    /// with either separator, on Windows.
+    #[test]
+    fn a_filter_name_is_compared_as_the_file_system_does() {
+        assert!(same_file_name("Room.wav", "Room.wav"));
+        assert_eq!(same_file_name("Room.wav", "room.wav"), cfg!(windows));
+        assert_eq!(
+            same_file_name(r"C:\store\filters\Room.wav", "c:/store/filters/room.wav"),
+            cfg!(windows)
+        );
+    }
 
     /// A filter file replaced under its name: the set that uses it, by path
     /// or by bare name, comes back under a new generation; one that does not
