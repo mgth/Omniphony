@@ -1023,6 +1023,8 @@ fn tracking_engine(
             port_out: free_udp_port(),
             port_in: osc_port,
             metering: false,
+            bind: std::net::Ipv4Addr::LOCALHOST,
+            remote_control: None,
         })
         .expect("OSC server");
     let control = engine.renderer_control();
