@@ -128,8 +128,13 @@ struct Inner {
 
 enum Command {
     Request(oneshot::Sender<Started>),
-    /// Send the notifications of the characteristic with this UUID.
-    Frames(String, mpsc::Sender<Frame>),
+    /// Send the notifications of the characteristic with this UUID, under
+    /// the service with that one.
+    Frames {
+        service: String,
+        uuid: String,
+        frames: mpsc::Sender<Frame>,
+    },
     Disconnect(oneshot::Sender<Result<(), btleplug::Error>>),
     Sync(oneshot::Sender<Result<LinkState, NxError>>),
 }
@@ -224,18 +229,23 @@ impl DeviceLink {
 
     /// The notifications of the device's characteristic `uuid`, as BlueZ
     /// sends them (to this watch's connection, checked like its other
-    /// signals). Replaces the stream asked for before. Ends with the watch,
-    /// or at once if the characteristic is not found. A notification that
-    /// finds the stream full is dropped.
-    pub fn frames(&self, uuid: uuid::Uuid) -> impl futures::Stream<Item = Frame> + use<> {
+    /// signals), the characteristic `uuid` of service `service`. Replaces
+    /// the stream asked for before. Ends with the watch; looked up again
+    /// while BlueZ does not list it. A notification that finds the stream
+    /// full is dropped.
+    pub fn frames(
+        &self,
+        service: uuid::Uuid,
+        uuid: uuid::Uuid,
+    ) -> impl futures::Stream<Item = Frame> + use<> {
         const QUEUE: usize = 64;
-        let (tx, mut rx) = mpsc::channel(QUEUE);
-        if self
-            .inner
-            .commands
-            .send(Command::Frames(uuid.to_string(), tx))
-            .is_ok()
-        {
+        let (frames, mut rx) = mpsc::channel(QUEUE);
+        let asked = Command::Frames {
+            service: service.to_string(),
+            uuid: uuid.to_string(),
+            frames,
+        };
+        if self.inner.commands.send(asked).is_ok() {
             let _ = (&self.inner.wake).write(&[1]);
         }
         futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
@@ -317,11 +327,22 @@ impl BluezBus {
 
 /// Where a characteristic's notifications go.
 struct Notify {
+    /// The UUIDs of its service and its own.
+    service: String,
     uuid: String,
     /// Its object, once found.
     path: Option<String>,
     frames: mpsc::Sender<Frame>,
+    /// Which lookup of BlueZ's objects is this stream's: an answer to an
+    /// earlier stream's is not.
+    lookup: u64,
+    /// When to look it up again, after a lookup that failed or found none.
+    retry_at: Option<Instant>,
 }
+
+/// How long after a failed lookup of the characteristic it is looked up
+/// again: until found, or the stream is dropped.
+const LOOKUP_RETRY: Duration = Duration::from_secs(1);
 
 /// The `Value` of a characteristic's `PropertiesChanged`, decoded alone: no
 /// map of the other properties is built for each notification.
@@ -349,6 +370,8 @@ struct Watcher {
     /// Where the poses go, once the characteristic is found
     /// ([`DeviceLink::frames`]).
     notify: Option<Notify>,
+    /// The number of the last lookup of the characteristic.
+    lookups: u64,
     state: LinkState,
     publish: watch::Sender<LinkState>,
     failure: Arc<Mutex<Option<btleplug::Error>>>,
@@ -384,8 +407,9 @@ enum Waiter {
     ConfirmRead,
     Disconnect(oneshot::Sender<Result<(), btleplug::Error>>),
     Sync(oneshot::Sender<Result<LinkState, NxError>>),
-    /// BlueZ's objects, to find the characteristic notified ([`Notify`]).
-    Objects,
+    /// BlueZ's objects, to find the characteristic notified ([`Notify`]),
+    /// for its lookup with this number.
+    Objects(u64),
 }
 
 impl Watcher {
@@ -417,6 +441,7 @@ impl Watcher {
             bus,
             path,
             notify: None,
+            lookups: 0,
             state,
             publish,
             failure,
@@ -486,10 +511,12 @@ impl Watcher {
 
     /// When the oldest answer still awaited (but `Connect`'s) is overdue.
     fn next_deadline(&self) -> Option<Instant> {
+        let retry = self.notify.as_ref().and_then(|n| n.retry_at);
         self.waiting
             .values()
             .filter(|(_, waiter)| !matches!(waiter, Waiter::Connect))
             .map(|(sent, _)| *sent + REPLY_TIMEOUT)
+            .chain(retry)
             .min()
     }
 
@@ -497,6 +524,14 @@ impl Watcher {
     /// come, are ignored.
     fn expire(&mut self) {
         let now = Instant::now();
+        if self
+            .notify
+            .as_ref()
+            .and_then(|n| n.retry_at)
+            .is_some_and(|at| now >= at)
+        {
+            self.look_up();
+        }
         let overdue: Vec<u32> = self
             .waiting
             .iter()
@@ -512,7 +547,7 @@ impl Watcher {
             match waiter {
                 Waiter::Connect => {}
                 // Not found in time: the stream ends.
-                Waiter::Objects => self.notify = None,
+                Waiter::Objects(lookup) => self.lookup_failed(lookup),
                 Waiter::RequestRead => self.request_read(None),
                 Waiter::ConfirmRead => self.confirmed(),
                 Waiter::Disconnect(reply) => {
@@ -562,7 +597,7 @@ impl Watcher {
                     let _ = reply.send(Ok(self.state));
                 }
                 // Dropped: the stream ends.
-                Command::Frames(..) => {}
+                Command::Frames { .. } => {}
             }
             return;
         }
@@ -621,18 +656,20 @@ impl Watcher {
                     }
                 }
             }
-            Command::Frames(uuid, frames) => {
+            Command::Frames {
+                service,
+                uuid,
+                frames,
+            } => {
                 self.notify = Some(Notify {
+                    service,
                     uuid,
                     path: None,
                     frames,
+                    lookup: 0,
+                    retry_at: None,
                 });
-                // A failed send drops it: the stream ends.
-                let objects =
-                    Message::new_method_call(BLUEZ, "/", OBJECT_MANAGER, "GetManagedObjects");
-                if !objects.is_ok_and(|m| self.send(m, Waiter::Objects)) {
-                    self.notify = None;
-                }
+                self.look_up();
             }
             Command::Sync(reply) => match read_connected(&self.path) {
                 Ok(read) => {
@@ -757,7 +794,10 @@ impl Watcher {
                 Waiter::Sync(reply) => {
                     let _ = reply.send(Err(NxError::Bus("the bus connection closed".into())));
                 }
-                Waiter::Connect | Waiter::RequestRead | Waiter::ConfirmRead | Waiter::Objects => {}
+                Waiter::Connect
+                | Waiter::RequestRead
+                | Waiter::ConfirmRead
+                | Waiter::Objects(_) => {}
             }
         }
         if let Request::Asked { reply, .. } = std::mem::replace(&mut self.request, Request::Idle) {
@@ -784,7 +824,7 @@ impl Watcher {
     fn answer(&mut self, waiter: Waiter, serial: u32, message: &mut Message) {
         match waiter {
             Waiter::Connect => self.connect_answered(serial, message),
-            Waiter::Objects => self.objects(message),
+            Waiter::Objects(lookup) => self.objects(lookup, message),
             Waiter::RequestRead => {
                 let connected = self.read(message);
                 self.request_read(connected);
@@ -880,26 +920,69 @@ impl Watcher {
 }
 
 impl Watcher {
+    /// Ask BlueZ for its objects, to find the stream's characteristic.
+    fn look_up(&mut self) {
+        self.lookups += 1;
+        let lookup = self.lookups;
+        let Some(notify) = &mut self.notify else {
+            return;
+        };
+        notify.lookup = lookup;
+        notify.retry_at = None;
+        let objects = Message::new_method_call(BLUEZ, "/", OBJECT_MANAGER, "GetManagedObjects");
+        if !objects.is_ok_and(|m| self.send(m, Waiter::Objects(lookup))) {
+            self.lookup_failed(lookup);
+        }
+    }
+
+    /// Lookup `lookup` failed or found nothing: looked up again in a while,
+    /// unless the stream was dropped or a newer lookup is this stream's.
+    fn lookup_failed(&mut self, lookup: u64) {
+        let Some(notify) = &mut self.notify else {
+            return;
+        };
+        if notify.lookup != lookup || notify.path.is_some() {
+            return;
+        }
+        if notify.frames.is_closed() {
+            self.notify = None;
+        } else {
+            notify.retry_at = Some(Instant::now() + LOOKUP_RETRY);
+        }
+    }
+
     /// BlueZ's objects: the characteristic notified is the device's one with
-    /// the UUID asked for. Not there, the stream ends.
-    fn objects(&mut self, message: &Message) {
+    /// the UUID asked for, under the service asked for.
+    fn objects(&mut self, lookup: u64, message: &Message) {
         type Objects = HashMap<dbus::Path<'static>, HashMap<String, PropMap>>;
         let Some(notify) = &mut self.notify else {
             return;
         };
+        if notify.lookup != lookup {
+            return;
+        }
         let under = format!("{}/", self.path);
         let found = message.read1::<Objects>().ok().and_then(|objects| {
-            objects.into_iter().find_map(|(path, interfaces)| {
-                let uuid = interfaces
-                    .get(CHARACTERISTIC)
-                    .and_then(|c| prop_cast::<String>(c, "UUID"))?;
-                (path.starts_with(&under) && uuid.eq_ignore_ascii_case(&notify.uuid))
-                    .then(|| path.to_string())
+            let uuid_of = |path: &str, interface: &str| {
+                objects
+                    .get(&dbus::Path::from(path))
+                    .and_then(|i| i.get(interface))
+                    .and_then(|p| prop_cast::<String>(p, "UUID"))
+                    .cloned()
+            };
+            objects.keys().find_map(|path| {
+                let uuid = uuid_of(path, CHARACTERISTIC)?;
+                let (service, _) = path.rsplit_once('/')?;
+                let service_uuid = uuid_of(service, "org.bluez.GattService1")?;
+                (path.starts_with(&under)
+                    && uuid.eq_ignore_ascii_case(&notify.uuid)
+                    && service_uuid.eq_ignore_ascii_case(&notify.service))
+                .then(|| path.to_string())
             })
         });
         match found {
             Some(path) => notify.path = Some(path),
-            None => self.notify = None,
+            None => self.lookup_failed(lookup),
         }
     }
 

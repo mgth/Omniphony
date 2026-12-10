@@ -1341,7 +1341,7 @@ fn an_exit_during_a_slow_stop_retry_releases_the_link() {
     // The scan's stop and the session's retry refused; the next, beside the
     // wait, answered late.
     sim.trouble_discovery("hci0", 2, 0);
-    sim.slow_stop("hci0", Duration::from_millis(1700));
+    sim.slow_stop("hci0", 3 * SECOND);
     sim.device("hci0", 1, |d| d.awake = false);
     let helper = Helper::start(&sim, &[]);
     wait(10 * SECOND, || sim.calls("StopDiscovery hci0 slow") > 0)

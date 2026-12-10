@@ -93,10 +93,14 @@ impl Releases {
         self.queued.retain(|q| !adopted(&q.release));
     }
 
+    /// Cancel-safe: dropped while waiting, the attempts stay this queue's.
     async fn wait_running(&mut self) {
-        if let Some(running) = self.running.take()
-            && let Ok(done) = running.await
-        {
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        let done = running.await;
+        self.running = None;
+        if let Ok(done) = done {
             self.settle(done);
         }
     }

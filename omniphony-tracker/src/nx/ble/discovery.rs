@@ -46,18 +46,23 @@ impl Discovery {
     ) -> Result<T, dbus::Error> {
         let (bus, path) = (Arc::clone(&self.bus), adapter_path(adapter));
         let lock = Arc::clone(&self.one_at_a_time);
-        match tokio::task::spawn_blocking(move || {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
             let _one = lock.lock().unwrap_or_else(|e| e.into_inner());
+            // Its caller gave up while it waited for its turn: not sent, so
+            // it cannot land after a later call (a stop after the next
+            // window's start).
+            if answer.is_closed() {
+                return;
+            }
             let result = work(bus.with_proxy(BLUEZ, path, REPLY_TIMEOUT));
             // Nothing else is expected here: what came meanwhile is dropped.
             while bus.channel().pop_message().is_some() {}
-            result
-        })
-        .await
-        {
-            Ok(result) => result,
-            Err(e) => Err(dbus::Error::new_failed(&e.to_string())),
-        }
+            let _ = answer.send(result);
+        });
+        answered
+            .await
+            .unwrap_or_else(|_| Err(dbus::Error::new_failed("the call was not made")))
     }
 
     /// Whether the controller `adapter` (`hci0`) is powered on.

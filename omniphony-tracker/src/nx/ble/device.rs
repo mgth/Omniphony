@@ -551,16 +551,15 @@ impl Heard {
                          interface='{OBJECT_MANAGER}',member='InterfacesAdded'"
                     ),
                 ]);
-                let bus = match bus {
-                    Ok(bus) => {
-                        let _ = opened.send(true);
-                        bus
-                    }
-                    Err(e) => {
-                        debug!(%e, "advertisements cannot be followed");
-                        let _ = opened.send(false);
-                        return;
-                    }
+                if let Err(e) = &bus {
+                    debug!(%e, "advertisements cannot be followed");
+                }
+                // Its starter gone (dropped), nobody would stop it.
+                if opened.send(bus.is_ok()).is_err() {
+                    return;
+                }
+                let Ok(bus) = bus else {
+                    return;
                 };
                 let mut believed = true;
                 while !stopped.load(Ordering::Relaxed) {
@@ -833,6 +832,17 @@ pub async fn wait_for_connection(target: &Peripheral, link: &DeviceLink) -> Resu
             return Err(NxError::Bt(btleplug::Error::DeviceNotFound));
         }
         if state.connected {
+            // Seen up, maybe only for a moment (a tracker reached and lost
+            // as it wakes): confirmed by a read on the same connection, once
+            // every change signalled before is seen.
+            let state = match link.sync().await {
+                Ok(read) if !read.connected => continue,
+                Ok(read) => read,
+                Err(e) => {
+                    debug!(%e, "the link's state is unreadable: taken as seen");
+                    state
+                }
+            };
             return Ok(Held {
                 generation: state.generation,
                 ours: state.ours == Some(state.generation),
