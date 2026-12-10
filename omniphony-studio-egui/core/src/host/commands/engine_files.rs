@@ -31,35 +31,133 @@ const STREAM_CHUNK: usize = 512 * 1024;
 /// How long an upload waits for the listener to make room before it gives up.
 const PATIENCE: Duration = Duration::from_secs(10);
 
-/// Whether the engine's capabilities prove it is on this file system: the
-/// probe file it advertises (`locality`) holds the token it advertises.
-/// `None` when the engine advertises no probe (before contract revision 13).
-pub fn capabilities_share_files(caps: &serde_json::Value) -> Option<bool> {
+/// The probe the engine advertises in its capabilities (`locality`): its
+/// path and token, when they have the engine's form. Parsed only: nothing is
+/// opened here.
+pub fn locality_probe(caps: &serde_json::Value) -> Option<(String, String)> {
     let locality = caps.get("locality")?;
     let path = locality.get("path")?.as_str()?;
     let token = locality.get("token")?.as_str()?;
-    if token.is_empty() {
-        return None;
-    }
-    // A short file of the engine's own: read at most what the token takes.
-    let mut found = Vec::new();
-    let read = std::fs::File::open(path)
-        .and_then(|file| file.take(token.len() as u64 + 1).read_to_end(&mut found));
-    Some(read.is_ok() && found == token.as_bytes())
+    Some((path.to_owned(), token.to_owned()))
 }
 
-/// Whether a path chosen here means the same file to the engine. The
-/// engine's own proof when it gives one; otherwise its address, as before.
+/// The length of the engine's token: 32 lowercase hex digits.
+const TOKEN_LEN: usize = 32;
+
+/// Whether `path` names a probe file the engine writes: an absolute path on
+/// a local disk, with nothing that leaves a folder, whose file name is the
+/// engine's (`omniphony-engine-<pid>.locality`). A path from the network is
+/// never opened otherwise: on Windows a `\\host\share` path would have
+/// this machine authenticate to that host.
+fn is_probe_path(path: &Path) -> bool {
+    use std::path::Component;
+    #[cfg(windows)]
+    use std::path::Prefix;
+    // A leading double separator names a network host on Windows, and is
+    // left to the system's reading elsewhere: never taken.
+    let text = path.to_string_lossy();
+    if text.starts_with("//") || text.starts_with(r"\\") {
+        return false;
+    }
+    let mut components = path.components();
+    let rooted = match components.next() {
+        #[cfg(windows)]
+        Some(Component::Prefix(prefix)) => {
+            matches!(prefix.kind(), Prefix::Disk(_))
+                && matches!(components.next(), Some(Component::RootDir))
+        }
+        #[cfg(not(windows))]
+        Some(Component::RootDir) => true,
+        _ => false,
+    };
+    rooted
+        && components.all(|c| matches!(c, Component::Normal(_)))
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("omniphony-engine-"))
+            .and_then(|rest| rest.strip_suffix(".locality"))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether the probe file at `path` holds `token`: a regular file (not a
+/// link, a pipe or a device) of exactly the token's length, opened without
+/// waiting on anything. `false` for anything that is not the engine's form.
+pub fn probe_reads_back(path: &str, token: &str) -> bool {
+    let path = Path::new(path);
+    if token.len() != TOKEN_LEN
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
+        || !is_probe_path(path)
+    {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() != TOKEN_LEN as u64 {
+        return false;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut found = Vec::new();
+    let read = options.open(path).and_then(|file| {
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        file.take(TOKEN_LEN as u64 + 1).read_to_end(&mut found)
+    });
+    read.is_ok() && found == token.as_bytes()
+}
+
+/// Whether a path chosen here can be handed to the engine as it is: never
+/// to a paired engine (its authenticated link takes no path from any
+/// role but the engine's own machine's local connection: Studio uploads);
+/// otherwise the engine's own proof when it gives one, read here once per
+/// capabilities, never under the model's lock; failing that its address,
+/// as before.
 pub fn engine_shares_files(state: &SharedState) -> bool {
-    if let Some(shares) = state.inner.lock().unwrap().engine_shares_files {
+    let target = *state.stats.target.lock().unwrap();
+    if target.is_some_and(|target| state.stats.remote.pairing_for(target).is_some()) {
+        return false;
+    }
+    let (known, probe) = {
+        let inner = state.inner.lock().unwrap();
+        (inner.engine_shares_files, inner.locality_probe.clone())
+    };
+    if let Some(shares) = known {
         return shares;
     }
-    state
-        .stats
-        .target
-        .lock()
-        .unwrap()
-        .is_some_and(|target| target.ip().is_loopback())
+    if let Some((path, token)) = probe {
+        let shares = probe_reads_back(&path, &token);
+        let mut inner = state.inner.lock().unwrap();
+        // Kept only if the capabilities did not change meanwhile.
+        if inner.locality_probe.as_ref() == Some(&(path, token)) {
+            inner.engine_shares_files = Some(shares);
+        }
+        return shares;
+    }
+    target.is_some_and(|target| target.ip().is_loopback())
+}
+
+/// Whether a file picked here can reach the engine at all: by its path, or
+/// uploaded into a store, which an engine from contract revision 13 has.
+pub fn can_use_picked_files(state: &SharedState) -> bool {
+    engine_shares_files(state)
+        || state
+            .inner
+            .lock()
+            .unwrap()
+            .app
+            .producer_capabilities
+            .as_ref()
+            .and_then(|caps| caps.get("contractRevision"))
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|revision| revision >= 13)
 }
 
 /// What a picked file is for.
@@ -347,27 +445,66 @@ mod tests {
 
     #[test]
     fn the_engine_shares_files_when_its_probe_reads_back() {
-        let path = std::env::temp_dir().join(format!("studio-locality-{}", std::process::id()));
-        std::fs::write(&path, "abc123").unwrap();
-        let caps = |path: &str, token: &str| serde_json::json!({ "locality": { "path": path, "token": token } });
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("omniphony-engine-{}9.locality", std::process::id()));
+        let token = "0123456789abcdef0123456789abcdef";
+        std::fs::write(&path, token).unwrap();
         let here = path.to_string_lossy();
-        assert_eq!(capabilities_share_files(&caps(&here, "abc123")), Some(true));
-        // Another token at that path, a longer file, no file: another machine.
+        assert!(probe_reads_back(&here, token));
+        // Another token, a short one, no file: no proof.
+        assert!(!probe_reads_back(&here, "ffffffffffffffffffffffffffffffff"));
+        assert!(!probe_reads_back(&here, &token[..31]));
+        let missing = dir.join("omniphony-engine-1.locality");
+        let _ = std::fs::remove_file(&missing);
+        assert!(!probe_reads_back(&missing.to_string_lossy(), token));
+        // Parsed from the capabilities, nothing opened.
+        let caps = serde_json::json!({ "locality": { "path": here, "token": token } });
         assert_eq!(
-            capabilities_share_files(&caps(&here, "zzz999")),
-            Some(false)
+            locality_probe(&caps),
+            Some((here.to_string(), token.to_string()))
         );
-        assert_eq!(capabilities_share_files(&caps(&here, "abc12")), Some(false));
+        assert_eq!(locality_probe(&serde_json::json!({})), None);
         assert_eq!(
-            capabilities_share_files(&caps("/nonexistent/omniphony.locality", "abc123")),
-            Some(false)
-        );
-        // No probe advertised: no proof either way.
-        assert_eq!(capabilities_share_files(&serde_json::json!({})), None);
-        assert_eq!(
-            capabilities_share_files(&serde_json::json!({ "locality": null })),
+            locality_probe(&serde_json::json!({ "locality": null })),
             None
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Only an engine's probe file on a local disk is ever opened: never a
+    /// network path, a path that climbs, a relative one, or another name.
+    #[test]
+    fn only_a_local_probe_file_is_opened() {
+        let ok = std::env::temp_dir().join("omniphony-engine-42.locality");
+        assert!(is_probe_path(&ok));
+        for refused in [
+            r"\\attacker\share\omniphony-engine-1.locality",
+            r"\\?\UNC\attacker\share\omniphony-engine-1.locality",
+            "//attacker/share/omniphony-engine-1.locality",
+            "omniphony-engine-1.locality",
+            "/tmp/../etc/omniphony-engine-1.locality",
+            "/tmp/omniphony-engine-.locality",
+            "/tmp/omniphony-engine-1.txt",
+            "/tmp/passwd",
+        ] {
+            assert!(!is_probe_path(Path::new(refused)), "{refused}");
+        }
+    }
+
+    /// A pipe at the probe's path is never waited on.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_at_the_probe_path_is_not_read() {
+        let path =
+            std::env::temp_dir().join(format!("omniphony-engine-{}7.locality", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        if made.is_ok_and(|s| s.success()) {
+            assert!(!probe_reads_back(
+                &path.to_string_lossy(),
+                "0123456789abcdef0123456789abcdef"
+            ));
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

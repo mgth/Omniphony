@@ -216,13 +216,14 @@ pub fn host_is_local(host: &str) -> bool {
 /// machine's filesystem. The native Browse dialog returns a path in this machine's
 /// namespace, so the UI only offers it for editable file params when this is true;
 /// editing a remote renderer's files still works through the OSC content channel.
+///
+/// Never for a paired renderer: its authenticated link takes no path, even
+/// through a tunnel to loopback.
 pub fn renderer_is_local(state: &SharedState) -> bool {
-    state
-        .stats
-        .target
-        .lock()
-        .unwrap()
-        .is_some_and(|target| target.ip().is_loopback())
+    let target = *state.stats.target.lock().unwrap();
+    target.is_some_and(|target| {
+        target.ip().is_loopback() && state.stats.remote.pairing_for(target).is_none()
+    })
 }
 
 pub fn set_host_switches(
@@ -297,6 +298,32 @@ mod reconnect_tests {
                 assert_eq!(renderer_is_local(&state), local);
             }
         }
+    }
+
+    /// A paired renderer never takes a path from here, even on loopback
+    /// (a tunnel), and even when its probe proves the files are shared: its
+    /// authenticated link refuses paths, so files are uploaded.
+    #[test]
+    fn a_paired_renderer_is_never_handed_a_path() {
+        let state = crate::host::commands::tests::state();
+        let target: std::net::SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        *state.stats.target.lock().unwrap() = Some(target);
+        state.inner.lock().unwrap().engine_shares_files = Some(true);
+        assert!(renderer_is_local(&state));
+        assert!(crate::host::commands::engine_files::engine_shares_files(&state));
+        state.stats.remote.insert(
+            target,
+            crate::osc::secure::Pairing {
+                host: "127.0.0.1".into(),
+                port: 9443,
+                fingerprint: format!("sha384:{}", "0".repeat(96)),
+                token: "t".into(),
+                name: "studio".into(),
+                role: "admin".into(),
+            },
+        );
+        assert!(!renderer_is_local(&state));
+        assert!(!crate::host::commands::engine_files::engine_shares_files(&state));
     }
 
     #[test]

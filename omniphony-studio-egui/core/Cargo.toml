@@ -64,6 +64,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
 ] }
 
+# The engine's locality probe is opened without following a link or waiting
+# on a pipe (`O_NOFOLLOW | O_NONBLOCK`), whose values differ by platform.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # The engine's side of `osc::secure`'s tests: a self-signed certificate.
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }

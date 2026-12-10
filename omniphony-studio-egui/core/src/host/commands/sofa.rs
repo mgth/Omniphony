@@ -260,6 +260,18 @@ pub fn import_local(dir: &Path, src: &Path) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
+/// Select the SOFA file at `path` by its path when the renderer shares this
+/// file system (`engine_files::engine_shares_files`). `false` when it does
+/// not: the file must be sent to it ([`upload_to_renderer`]), a path on this
+/// machine meaning nothing there, and refused over a paired link.
+pub fn activate_if_shared(state: &SharedState, path: &Path) -> bool {
+    if !super::engine_files::engine_shares_files(state) {
+        return false;
+    }
+    super::binaural::control_hrir_source(state, format!("sofa:{}", path.display()));
+    true
+}
+
 /// Push a cached .sofa to the renderer over OSC (chunked blobs) — for setups
 /// where Studio does not share a filesystem with the renderer. The renderer
 /// stores it under its own config dir and activates it on completion.

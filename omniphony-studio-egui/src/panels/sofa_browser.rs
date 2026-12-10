@@ -699,9 +699,11 @@ impl StudioSpike {
     }
 
     fn upload_sofa(&mut self, file: &LocalSofa) {
+        self.upload_sofa_path(file.path.clone(), file.name.clone());
+    }
+
+    fn upload_sofa_path(&mut self, path: PathBuf, name: String) {
         let dir = self.sofa_dir();
-        let path = file.path.clone();
-        let name = file.name.clone();
         let host = self.host.clone();
         if let Some(browser) = &mut self.sofa_browser {
             browser.status(format!("Uploading {name} to the renderer…"), false);
@@ -751,12 +753,16 @@ impl StudioSpike {
         });
     }
 
-    /// Tell the renderer to use this file, and mark it active.
+    /// Tell the renderer to use this file, and mark it active: by its path
+    /// when the renderer shares this file system, else sent to it first.
     fn activate_sofa(&mut self, path: &Path) {
-        crate::host::commands::binaural::control_hrir_source(
-            &self.host,
-            format!("sofa:{}", path.display()),
-        );
+        if !sofa::activate_if_shared(&self.host, path) {
+            let name = path
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.upload_sofa_path(path.to_path_buf(), name);
+        }
     }
 
     pub(crate) fn poll_sofa_job(&mut self) {

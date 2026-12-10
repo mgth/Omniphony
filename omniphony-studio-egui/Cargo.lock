@@ -2596,6 +2596,7 @@ version = "0.7.0"
 dependencies = [
  "aws-lc-rs",
  "flate2",
+ "libc",
  "log",
  "memory-stats",
  "omniphony-osc-contract",

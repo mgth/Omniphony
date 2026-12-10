@@ -206,6 +206,10 @@ pub struct Live {
     /// capability): a path chosen here then means the same file to it. `None`
     /// until its capabilities arrive, or when it gives no proof.
     pub engine_shares_files: Option<bool>,
+    /// The probe the engine advertises (`locality`: its path and token),
+    /// read off the event loop by `engine_files::engine_shares_files`,
+    /// which then fills `engine_shares_files`.
+    pub locality_probe: Option<(String, String)>,
     pub backend_file_content: Option<BackendFile>,
     pub backend_file_error: Option<BackendFileError>,
 }
@@ -615,6 +619,7 @@ impl Live {
             engine_files: HashMap::new(),
             file_upload: None,
             engine_shares_files: None,
+            locality_probe: None,
             backend_file_content: None,
             backend_file_pending: None,
             backend_file_error: None,
@@ -1002,8 +1007,10 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             };
             let changed = live.app.producer_capabilities.as_ref() != Some(&caps);
             if changed {
-                live.engine_shares_files =
-                    crate::host::commands::engine_files::capabilities_share_files(&caps);
+                // Only parsed here: the file is read when a choice needs it,
+                // never under this lock.
+                live.engine_shares_files = None;
+                live.locality_probe = crate::host::commands::engine_files::locality_probe(&caps);
             }
             live.app.producer_capabilities = Some(caps);
             snapshot_if(changed)
