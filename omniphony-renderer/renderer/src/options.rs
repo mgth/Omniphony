@@ -973,7 +973,7 @@ const EAR_GAINS_KIND: OptionKind = OptionKind::FloatArray {
     max: 4.0,
     step: 0.01,
 };
-/// Linear master gain: at most +60 dB.
+/// Linear master gain: at most `live_params::MAX_LINEAR_GAIN` (+12 dB).
 const MASTER_GAIN_KIND: OptionKind = OptionKind::Float {
     min: 0.0,
     max: crate::live_params::MAX_LINEAR_GAIN,

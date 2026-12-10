@@ -261,7 +261,7 @@ impl<O: PartialEq> FileUpload<O> {
         let opened = (|| {
             let store = Store::from_name(&store_name)
                 .ok_or_else(|| format!("unknown store {store_name:?}"))?;
-            if !managed_files::is_store_name(store, name) {
+            if !managed_files::is_creatable_store_name(store, name) {
                 return Err(format!(
                     "not a file name this store takes (a bare name ending in .{})",
                     store.extensions().join(" or .")

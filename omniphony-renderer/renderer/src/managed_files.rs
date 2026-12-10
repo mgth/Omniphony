@@ -95,26 +95,21 @@ fn extension_of(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// The longest store name: what a file system takes for one component.
+/// The longest name an upload may create: what a file system takes for one
+/// component.
 pub const MAX_NAME_BYTES: usize = 255;
 
 /// `handle` as a name in a store: itself when it is a bare file name, with
-/// nothing that could leave the folder, that every system the engine runs on
-/// can create. `None` for a path, `.`, `..`, an empty name, one longer than
-/// [`MAX_NAME_BYTES`], or one Windows refuses or reads otherwise: a drive or
-/// a stream (`c:x`), a character it does not allow in a name (`<>"|?*`, a
-/// control character), a trailing dot or space, a device name (`CON`,
-/// `NUL`, `COM1`… with any extension).
+/// nothing that could leave the folder. `None` for a path, `.`, `..`, an
+/// empty name, or a name Windows reads as a drive or a stream (`c:x`).
+/// Files already in a store are found and listed under this rule; what an
+/// upload may create is [`creatable_store_name`].
 pub fn store_name(handle: &str) -> Option<&str> {
     let name = handle.trim();
     if name.is_empty()
         || name == "."
         || name == ".."
-        || name.len() > MAX_NAME_BYTES
-        || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
-        || name.chars().any(char::is_control)
-        || name.ends_with(['.', ' '])
-        || is_windows_device_name(name)
+        || name.contains(['/', '\\', ':', '\0'])
         || Path::new(name).file_name().and_then(|f| f.to_str()) != Some(name)
     {
         return None;
@@ -122,22 +117,57 @@ pub fn store_name(handle: &str) -> Option<&str> {
     Some(name)
 }
 
-/// Whether Windows reads `name` as a device, whatever its extension.
+/// A [`store_name`] an upload may create on any system the engine runs on:
+/// at most [`MAX_NAME_BYTES`], none of what Windows refuses or reads
+/// otherwise (`<>"|?*`, a control character, a trailing dot or space, a
+/// device name such as `CON`, `NUL`, `COM1`, with any extension). Checked at
+/// an upload's `begin`, so a name the engine's system cannot create is
+/// refused before any byte rather than at the final rename. Not applied to
+/// files already in a store: one a Unix engine holds under such a name is
+/// still found and listed.
+pub fn creatable_store_name(handle: &str) -> Option<&str> {
+    let name = store_name(handle)?;
+    if name.len() > MAX_NAME_BYTES
+        || name.contains(['<', '>', '"', '|', '?', '*'])
+        || name.chars().any(char::is_control)
+        || name.ends_with(['.', ' '])
+        || is_windows_device_name(name)
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// Whether Windows reads `name` as a device, whatever its extension
+/// (`COM1`…`COM9`, `LPT1`…, and their superscript-digit spellings too).
 fn is_windows_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end();
     let upper = stem.to_ascii_uppercase();
-    matches!(
+    if matches!(
         upper.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ((upper.starts_with("COM") || upper.starts_with("LPT"))
-        && upper.len() == 4
-        && upper.as_bytes()[3].is_ascii_digit())
+    ) {
+        return true;
+    }
+    let mut chars = upper.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    let rest: Vec<char> = chars.collect();
+    (prefix == "COM" || prefix == "LPT")
+        && rest.len() == 1
+        && (rest[0].is_ascii_digit() || matches!(rest[0], '¹' | '²' | '³'))
 }
 
 /// Whether `handle` is a name `store` takes: a bare name with one of its
 /// extensions.
 pub fn is_store_name(store: Store, handle: &str) -> bool {
     store_name(handle).is_some_and(|name| store.extensions().contains(&extension_of(name).as_str()))
+}
+
+/// Whether an upload into `store` may create `handle`: a
+/// [`creatable_store_name`] with one of the store's extensions.
+pub fn is_creatable_store_name(store: Store, handle: &str) -> bool {
+    creatable_store_name(handle)
+        .is_some_and(|name| store.extensions().contains(&extension_of(name).as_str()))
 }
 
 /// The config directory the stores live in.
@@ -202,7 +232,7 @@ mod tests {
             "console.wav",
             "a.b.wav",
         ] {
-            assert_eq!(store_name(ok), Some(ok), "{ok}");
+            assert_eq!(creatable_store_name(ok), Some(ok), "{ok}");
         }
         let long = format!("{}.wav", "n".repeat(MAX_NAME_BYTES));
         for refused in [
@@ -217,10 +247,14 @@ mod tests {
             "nul.wav",
             "com1.wav",
             "LPT9.sofa",
+            "COM\u{b9}.wav",
             long.as_str(),
         ] {
-            assert_eq!(store_name(refused), None, "{refused:?}");
+            assert_eq!(creatable_store_name(refused), None, "{refused:?}");
         }
+        // Already in a store (a Unix engine's): still found and listed.
+        assert_eq!(store_name("nul.wav"), Some("nul.wav"));
+        assert_eq!(store_name(r#"Room "A".wav"#), Some(r#"Room "A".wav"#));
     }
 
     /// A folder of this test's own, removed when the guard drops.
