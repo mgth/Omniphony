@@ -44,10 +44,12 @@ use std::time::{Duration, Instant};
 use btleplug::api::Peripheral as _;
 use btleplug::platform::Peripheral;
 use dbus::Message;
+use dbus::arg::ArgType;
 use dbus::arg::{PropMap, Variant, prop_cast};
 use dbus::channel::{BusType, Channel};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
+use super::stream::Frame;
 use crate::nx::error::NxError;
 
 const BLUEZ: &str = "org.bluez";
@@ -55,6 +57,7 @@ const DEVICE: &str = "org.bluez.Device1";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const OBJECT_MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
 const BUS: &str = "org.freedesktop.DBus";
+const CHARACTERISTIC: &str = "org.bluez.GattCharacteristic1";
 /// How long BlueZ has to answer a request's read, a [`DeviceLink::sync`] or
 /// a `Disconnect` (then they fail); also how long opening the watch may take.
 /// `Connect` itself has no limit: BlueZ answers it once the link is made.
@@ -125,6 +128,8 @@ struct Inner {
 
 enum Command {
     Request(oneshot::Sender<Started>),
+    /// Send the notifications of the characteristic with this UUID.
+    Frames(String, mpsc::Sender<Frame>),
     Disconnect(oneshot::Sender<Result<(), btleplug::Error>>),
     Sync(oneshot::Sender<Result<LinkState, NxError>>),
 }
@@ -216,15 +221,134 @@ impl DeviceLink {
             .await
             .unwrap_or_else(|| Err(NxError::Bus("the device watch ended".into())))
     }
+
+    /// The notifications of the device's characteristic `uuid`, as BlueZ
+    /// sends them (to this watch's connection, checked like its other
+    /// signals). Replaces the stream asked for before. Ends with the watch,
+    /// or at once if the characteristic is not found. A notification that
+    /// finds the stream full is dropped.
+    pub fn frames(&self, uuid: uuid::Uuid) -> impl futures::Stream<Item = Frame> + use<> {
+        const QUEUE: usize = 64;
+        let (tx, mut rx) = mpsc::channel(QUEUE);
+        if self
+            .inner
+            .commands
+            .send(Command::Frames(uuid.to_string(), tx))
+            .is_ok()
+        {
+            let _ = (&self.inner.wake).write(&[1]);
+        }
+        futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
+    }
+}
+
+/// A private connection to the system bus that believes only BlueZ: the
+/// unique name that owned `org.bluez` when it opened. Another client can send
+/// it a signal directly, past every match rule, under any well-known name it
+/// claims; only the bus daemon tells who sent a message, and who owns a name.
+pub(super) struct BluezBus {
+    pub channel: Channel,
+    pub owner: String,
+}
+
+impl BluezBus {
+    /// Open, add `rules` and one for BlueZ's owner changes, then learn the
+    /// owner: a change from then on is seen.
+    pub fn open(rules: &[String]) -> Result<Self, NxError> {
+        let failed = |e: dbus::Error| NxError::Bus(e.to_string());
+        let mut channel = Channel::get_private(BusType::System).map_err(failed)?;
+        channel.set_watch_enabled(true);
+        let owners =
+            format!("type='signal',sender='{BUS}',member='NameOwnerChanged',arg0='{BLUEZ}'");
+        for rule in rules.iter().chain([&owners]) {
+            let add = Message::new_method_call(BUS, "/org/freedesktop/DBus", BUS, "AddMatch")
+                .map_err(NxError::Bus)?
+                .append1(rule);
+            channel
+                .send_with_reply_and_block(add, REPLY_TIMEOUT)
+                .map_err(failed)?;
+        }
+        let ask = Message::new_method_call(BUS, "/org/freedesktop/DBus", BUS, "GetNameOwner")
+            .map_err(NxError::Bus)?
+            .append1(BLUEZ);
+        let owner = channel
+            .send_with_reply_and_block(ask, REPLY_TIMEOUT)
+            .map_err(failed)?
+            .read1::<String>()
+            .map_err(|e| NxError::Bus(e.to_string()))?;
+        Ok(Self { channel, owner })
+    }
+
+    /// A call, answered within [`REPLY_TIMEOUT`].
+    pub fn call(&mut self, message: Message) -> Result<Message, NxError> {
+        self.channel
+            .send_with_reply_and_block(message, REPLY_TIMEOUT)
+            .map_err(|e| NxError::Bus(e.to_string()))
+    }
+
+    /// Whether `message` is BlueZ's signal `member` on `interface` at a path
+    /// `at` accepts.
+    pub fn bluez_signal(
+        &self,
+        message: &Message,
+        interface: &str,
+        member: &str,
+        at: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        message.msg_type() == dbus::MessageType::Signal
+            && message.sender().as_deref() == Some(&*self.owner)
+            && message.interface().as_deref() == Some(interface)
+            && message.member().as_deref() == Some(member)
+            && message.path().is_some_and(|p| at(&p))
+    }
+
+    /// Whether `message` is the bus saying BlueZ left or was replaced.
+    pub fn owner_left(&self, message: &Message) -> bool {
+        message.msg_type() == dbus::MessageType::Signal
+            && message.sender().as_deref() == Some(BUS)
+            && message.path().as_deref() == Some("/org/freedesktop/DBus")
+            && message.interface().as_deref() == Some(BUS)
+            && message.member().as_deref() == Some("NameOwnerChanged")
+            && message
+                .read3::<&str, &str, &str>()
+                .is_ok_and(|(name, _, new)| name == BLUEZ && new != self.owner)
+    }
+}
+
+/// Where a characteristic's notifications go.
+struct Notify {
+    uuid: String,
+    /// Its object, once found.
+    path: Option<String>,
+    frames: mpsc::Sender<Frame>,
+}
+
+/// The `Value` of a characteristic's `PropertiesChanged`, decoded alone: no
+/// map of the other properties is built for each notification.
+fn notified_value(message: &Message) -> Option<Vec<u8>> {
+    let mut args = message.iter_init();
+    if args.read::<&str>().ok()? != CHARACTERISTIC {
+        return None;
+    }
+    let mut changed = args.recurse(ArgType::Array)?;
+    loop {
+        let mut entry = changed.recurse(ArgType::DictEntry)?;
+        if entry.read::<&str>().ok()? == "Value" {
+            return entry.recurse(ArgType::Variant)?.get::<Vec<u8>>();
+        }
+        if !changed.next() {
+            return None;
+        }
+    }
 }
 
 /// The thread's side: the connection, and what is waited for on it.
 struct Watcher {
-    channel: Channel,
+    bus: BluezBus,
     path: String,
-    /// The unique name that owned `org.bluez` when the watch opened: what
-    /// comes from anyone else is not BlueZ's.
-    owner: String,
+    /// Where the poses go, once the characteristic is found
+    /// ([`DeviceLink::frames`]).
+    notify: Option<Notify>,
     state: LinkState,
     publish: watch::Sender<LinkState>,
     failure: Arc<Mutex<Option<btleplug::Error>>>,
@@ -260,6 +384,8 @@ enum Waiter {
     ConfirmRead,
     Disconnect(oneshot::Sender<Result<(), btleplug::Error>>),
     Sync(oneshot::Sender<Result<LinkState, NxError>>),
+    /// BlueZ's objects, to find the characteristic notified ([`Notify`]).
+    Objects,
 }
 
 impl Watcher {
@@ -267,47 +393,17 @@ impl Watcher {
         path: String,
         failure: Arc<Mutex<Option<btleplug::Error>>>,
     ) -> Result<(Self, watch::Receiver<LinkState>), NxError> {
-        let bus = |e: dbus::Error| NxError::Bus(e.to_string());
-        let mut channel = Channel::get_private(BusType::System).map_err(bus)?;
-        channel.set_watch_enabled(true);
         // Signals before the first read: a change between the two is seen.
-        for rule in [
+        // The device's own properties and its characteristics' (the poses).
+        let mut bus = BluezBus::open(&[
             format!(
-                "type='signal',sender='{BLUEZ}',path='{path}',interface='{PROPERTIES}',member='PropertiesChanged'"
+                "type='signal',sender='{BLUEZ}',path_namespace='{path}',interface='{PROPERTIES}',member='PropertiesChanged'"
             ),
             format!(
-                "type='signal',sender='{BLUEZ}',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved',arg0path='{path}'"
+                "type='signal',sender='{BLUEZ}',interface='{OBJECT_MANAGER}',member='InterfacesRemoved',arg0path='{path}'"
             ),
-            format!(
-                "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{BLUEZ}'"
-            ),
-        ] {
-            let add = Message::new_method_call(
-                "org.freedesktop.DBus",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus",
-                "AddMatch",
-            )
-            .map_err(NxError::Bus)?
-            .append1(rule);
-            channel
-                .send_with_reply_and_block(add, REPLY_TIMEOUT)
-                .map_err(bus)?;
-        }
-        // After the rules: a change of owner from now on is seen.
-        let owner = channel
-            .send_with_reply_and_block(
-                Message::new_method_call(BUS, "/org/freedesktop/DBus", BUS, "GetNameOwner")
-                    .map_err(NxError::Bus)?
-                    .append1(BLUEZ),
-                REPLY_TIMEOUT,
-            )
-            .map_err(bus)?
-            .read1::<String>()
-            .map_err(|e| NxError::Bus(e.to_string()))?;
-        let read = channel
-            .send_with_reply_and_block(read_connected(&path)?, REPLY_TIMEOUT)
-            .map_err(bus)?;
+        ])?;
+        let read = bus.call(read_connected(&path)?)?;
         let connected = read
             .read1::<Variant<bool>>()
             .map_err(|e| NxError::Bus(e.to_string()))?
@@ -318,9 +414,9 @@ impl Watcher {
         };
         let (publish, receiver) = watch::channel(state);
         let watcher = Self {
-            channel,
+            bus,
             path,
-            owner,
+            notify: None,
             state,
             publish,
             failure,
@@ -334,7 +430,7 @@ impl Watcher {
     /// Until the last handle goes: sleeps on the bus and the wake-up pipe,
     /// or until the next answer is overdue.
     fn run(mut self, inbox: Receiver<Command>, mut woken: UnixStream) {
-        let bus = self.channel.watch().fd;
+        let bus = self.bus.channel.watch().fd;
         loop {
             loop {
                 match inbox.try_recv() {
@@ -344,8 +440,9 @@ impl Watcher {
                     Err(TryRecvError::Disconnected) => return,
                 }
             }
-            self.channel.flush();
-            if self.channel.read_write(Some(Duration::ZERO)).is_err() {
+            self.bus.channel.flush();
+            if self.bus.channel.read_write(Some(Duration::ZERO)).is_err() {
+                self.notify = None;
                 self.state.closed = true;
                 self.state.pending = false;
                 self.request = Request::Idle;
@@ -358,7 +455,7 @@ impl Watcher {
                 }
                 return;
             }
-            while let Some(message) = self.channel.pop_message() {
+            while let Some(message) = self.bus.channel.pop_message() {
                 self.message(message);
             }
             self.expire();
@@ -414,6 +511,8 @@ impl Watcher {
             };
             match waiter {
                 Waiter::Connect => {}
+                // Not found in time: the stream ends.
+                Waiter::Objects => self.notify = None,
                 Waiter::RequestRead => self.request_read(None),
                 Waiter::ConfirmRead => self.confirmed(),
                 Waiter::Disconnect(reply) => {
@@ -439,7 +538,7 @@ impl Watcher {
     }
 
     fn send(&mut self, message: Message, waiter: Waiter) -> bool {
-        match self.channel.send(message) {
+        match self.bus.channel.send(message) {
             Ok(serial) => {
                 self.waiting.insert(serial, (Instant::now(), waiter));
                 true
@@ -462,6 +561,8 @@ impl Watcher {
                 Command::Sync(reply) => {
                     let _ = reply.send(Ok(self.state));
                 }
+                // Dropped: the stream ends.
+                Command::Frames(..) => {}
             }
             return;
         }
@@ -492,7 +593,7 @@ impl Watcher {
                     let _ = reply.send(Started::Unknown);
                     return;
                 };
-                let Ok(serial) = self.channel.send(connect) else {
+                let Ok(serial) = self.bus.channel.send(connect) else {
                     let _ = reply.send(Started::Unknown);
                     return;
                 };
@@ -520,6 +621,19 @@ impl Watcher {
                     }
                 }
             }
+            Command::Frames(uuid, frames) => {
+                self.notify = Some(Notify {
+                    uuid,
+                    path: None,
+                    frames,
+                });
+                // A failed send drops it: the stream ends.
+                let objects =
+                    Message::new_method_call(BLUEZ, "/", OBJECT_MANAGER, "GetManagedObjects");
+                if !objects.is_ok_and(|m| self.send(m, Waiter::Objects)) {
+                    self.notify = None;
+                }
+            }
             Command::Sync(reply) => match read_connected(&self.path) {
                 Ok(read) => {
                     self.send(read, Waiter::Sync(reply));
@@ -538,7 +652,7 @@ impl Watcher {
             dbus::MessageType::MethodReturn | dbus::MessageType::Error
                 if message
                     .sender()
-                    .is_some_and(|s| *s == *self.owner || &*s == BUS) =>
+                    .is_some_and(|s| *s == *self.bus.owner || &*s == BUS) =>
             {
                 let Some(serial) = message.get_reply_serial() else {
                     return;
@@ -553,8 +667,23 @@ impl Watcher {
 
     /// A signal, if it is BlueZ's on this device (or the bus's on BlueZ).
     fn signal(&mut self, message: &Message) {
+        // A pose: the most frequent, so looked for first, and decoded alone.
+        if let Some(notify) = &self.notify
+            && let Some(at) = &notify.path
+            && self
+                .bus
+                .bluez_signal(message, PROPERTIES, "PropertiesChanged", |p| p == at)
+        {
+            if let Some(bytes) = notified_value(message)
+                && let Err(mpsc::error::TrySendError::Closed(_)) =
+                    notify.frames.try_send(Frame { bytes })
+            {
+                self.notify = None;
+            }
+            return;
+        }
         let sender = message.sender();
-        let from_bluez = sender.as_deref() == Some(&*self.owner);
+        let from_bluez = sender.as_deref() == Some(&*self.bus.owner);
         let path = message.path();
         let path = path.as_deref();
         let interface = message.interface();
@@ -585,18 +714,7 @@ impl Watcher {
                 }
             }
             // BlueZ left or was replaced: only the bus says so.
-            Some("NameOwnerChanged")
-                if sender.as_deref() == Some(BUS)
-                    && path == Some("/org/freedesktop/DBus")
-                    && interface == Some(BUS) =>
-            {
-                if let Ok((name, _, new)) = message.read3::<&str, &str, &str>()
-                    && name == BLUEZ
-                    && new != self.owner
-                {
-                    self.gone();
-                }
-            }
+            Some("NameOwnerChanged") if self.bus.owner_left(message) => self.gone(),
             _ => {}
         }
     }
@@ -621,6 +739,8 @@ impl Watcher {
     }
 
     fn gone(&mut self) {
+        // The poses end with it.
+        self.notify = None;
         self.state.gone = true;
         self.state.connected = false;
         self.state.pending = false;
@@ -637,7 +757,7 @@ impl Watcher {
                 Waiter::Sync(reply) => {
                     let _ = reply.send(Err(NxError::Bus("the bus connection closed".into())));
                 }
-                Waiter::Connect | Waiter::RequestRead | Waiter::ConfirmRead => {}
+                Waiter::Connect | Waiter::RequestRead | Waiter::ConfirmRead | Waiter::Objects => {}
             }
         }
         if let Request::Asked { reply, .. } = std::mem::replace(&mut self.request, Request::Idle) {
@@ -664,6 +784,7 @@ impl Watcher {
     fn answer(&mut self, waiter: Waiter, serial: u32, message: &mut Message) {
         match waiter {
             Waiter::Connect => self.connect_answered(serial, message),
+            Waiter::Objects => self.objects(message),
             Waiter::RequestRead => {
                 let connected = self.read(message);
                 self.request_read(connected);
@@ -759,6 +880,29 @@ impl Watcher {
 }
 
 impl Watcher {
+    /// BlueZ's objects: the characteristic notified is the device's one with
+    /// the UUID asked for. Not there, the stream ends.
+    fn objects(&mut self, message: &Message) {
+        type Objects = HashMap<dbus::Path<'static>, HashMap<String, PropMap>>;
+        let Some(notify) = &mut self.notify else {
+            return;
+        };
+        let under = format!("{}/", self.path);
+        let found = message.read1::<Objects>().ok().and_then(|objects| {
+            objects.into_iter().find_map(|(path, interfaces)| {
+                let uuid = interfaces
+                    .get(CHARACTERISTIC)
+                    .and_then(|c| prop_cast::<String>(c, "UUID"))?;
+                (path.starts_with(&under) && uuid.eq_ignore_ascii_case(&notify.uuid))
+                    .then(|| path.to_string())
+            })
+        });
+        match found {
+            Some(path) => notify.path = Some(path),
+            None => self.notify = None,
+        }
+    }
+
     /// The read after a success with no link seen answered, failed or is
     /// overdue. Up, it is the link the request brought up; unknown, it is not
     /// shown to be.

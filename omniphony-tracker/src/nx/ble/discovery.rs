@@ -23,12 +23,18 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 pub struct Discovery {
     bus: Arc<SyncConnection>,
+    /// One call at a time, with the drain after it: two at once on the
+    /// connection could each take the other's reply.
+    one_at_a_time: Arc<std::sync::Mutex<()>>,
 }
 
 impl Discovery {
     pub async fn open() -> Result<Self, NxError> {
         let bus = blocking(SyncConnection::new_system).await?;
-        Ok(Self { bus: Arc::new(bus) })
+        Ok(Self {
+            bus: Arc::new(bus),
+            one_at_a_time: Arc::default(),
+        })
     }
 
     async fn call<T: Send + 'static>(
@@ -39,7 +45,9 @@ impl Discovery {
         + 'static,
     ) -> Result<T, dbus::Error> {
         let (bus, path) = (Arc::clone(&self.bus), adapter_path(adapter));
+        let lock = Arc::clone(&self.one_at_a_time);
         match tokio::task::spawn_blocking(move || {
+            let _one = lock.lock().unwrap_or_else(|e| e.into_inner());
             let result = work(bus.with_proxy(BLUEZ, path, REPLY_TIMEOUT));
             // Nothing else is expected here: what came meanwhile is dropped.
             while bus.channel().pop_message().is_some() {}

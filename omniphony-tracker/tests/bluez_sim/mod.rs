@@ -209,6 +209,8 @@ struct Adapter {
     ambiguous_start: u32,
     /// Powered off.
     off: bool,
+    /// `StopDiscovery` is answered this late.
+    slow_stop: Duration,
 }
 
 #[derive(Default)]
@@ -440,6 +442,59 @@ impl Sim {
     /// pending connection, discovery and registration is lost with it.
     pub fn restart_bluez(&self, down: Duration) {
         self.lock().restart = Some(down);
+    }
+
+    /// `StopDiscovery` on `adapter` is answered `delay` late.
+    pub fn slow_stop(&self, adapter: &str, delay: Duration) {
+        self.lock().adapters.get_mut(adapter).unwrap().slow_stop = delay;
+    }
+
+    /// From another client, sent straight to every other client: device
+    /// `n`'s properties `changed` on `interface`, at `node` under it (`""`
+    /// for the device itself). None of it is true.
+    pub fn forge_properties(
+        &self,
+        adapter: &str,
+        n: u8,
+        node: &str,
+        interface: &str,
+        changed: PropMap,
+    ) {
+        let mut channel = Channel::open_private(&self.bus).unwrap();
+        channel.register().unwrap();
+        let conn = Connection::from(channel);
+        let proxy = conn.with_proxy(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            Duration::from_secs(2),
+        );
+        let (names,): (Vec<String>,) = proxy
+            .method_call("org.freedesktop.DBus", "ListNames", ())
+            .unwrap();
+        let (owner,): (String,) = proxy
+            .method_call("org.freedesktop.DBus", "GetNameOwner", ("org.bluez",))
+            .unwrap();
+        let me = conn.unique_name().to_string();
+        let path = format!("/org/bluez/{adapter}/dev_AA_BB_CC_DD_EE_{n:02X}{node}");
+        for name in names
+            .iter()
+            .filter(|n| n.starts_with(':') && **n != owner && **n != me)
+        {
+            let mut changed_copy = PropMap::new();
+            for (k, v) in &changed {
+                changed_copy.insert(k.clone(), Variant(v.0.box_clone()));
+            }
+            let mut signal = Message::new_signal(
+                &*path,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+            )
+            .unwrap()
+            .append3(interface, changed_copy, Vec::<String>::new());
+            signal.set_destination(Some(name.clone().into()));
+            conn.send(signal).unwrap();
+        }
+        conn.channel().flush();
     }
 
     /// From another client: signals sent straight to every other client,
@@ -864,6 +919,24 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
                     let one = HashMap::from([("org.bluez.Device1".into(), props)]);
                     objects.insert(format!("/org/bluez/{a}/{node}").into(), one);
                 }
+                // Its GATT objects, as far as resolved, while it is up.
+                if !device.connected || device.ghost {
+                    continue;
+                }
+                for (service, service_uuid, characteristic, uuid, flags) in CHARS {
+                    if !device.shows(service) {
+                        continue;
+                    }
+                    let at = format!("/org/bluez/{a}/{node}/{service}");
+                    let mut props = PropMap::new();
+                    put(&mut props, "UUID", service_uuid.to_string());
+                    put(&mut props, "Primary", true);
+                    let one = HashMap::from([("org.bluez.GattService1".into(), props)]);
+                    objects.insert(at.clone().into(), one);
+                    let props = char_props(uuid, flags, &at);
+                    let one = HashMap::from([("org.bluez.GattCharacteristic1".into(), props)]);
+                    objects.insert(format!("{at}/{characteristic}").into(), one);
+                }
             }
         }
         return Some(msg.method_return().append1(objects));
@@ -925,6 +998,12 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
             }
             "StopDiscovery" if adapter.discovering.remove(&client).is_none() => {
                 error(msg, NO_DISCOVERY)
+            }
+            "StopDiscovery" if !adapter.slow_stop.is_zero() => {
+                state.log.push(format!("StopDiscovery {a} slow"));
+                let due = Instant::now() + adapter.slow_stop;
+                state.delayed.push((due, msg.method_return()));
+                None
             }
             _ => Some(msg.method_return()),
         };

@@ -312,25 +312,30 @@ async fn sessions(
             keep_opened(opened, &target, &link);
         }
 
-        let subscribed =
-            match ble::interruptible(shutdown, ble::prepare(target.clone(), name)).await {
-                Ok(tracker) => {
-                    // Its subscription left by an earlier session is this one's:
-                    // BlueZ answers it is in progress.
-                    releases
-                        .adopt(|r| matches!(r, Release::Subscription(t) if t.peripheral.id() == id))
-                        .await;
-                    match ble::interruptible(shutdown, ble::subscribe(&tracker)).await {
-                        Ok(()) => Ok(tracker),
-                        Err(e) => {
-                            // BlueZ may have taken it all the same: released.
-                            releases.push(Release::Subscription(tracker));
-                            Err(e)
-                        }
+        let subscribed = match ble::interruptible(shutdown, ble::prepare(target.clone(), name))
+            .await
+        {
+            Ok(tracker) => {
+                // Its subscription left by an earlier session is this one's:
+                // BlueZ answers it is in progress.
+                // Bounded by BlueZ's answers, but not by the exit's
+                // grace: a shutdown meanwhile goes to the exit's release.
+                let adopted = releases
+                    .adopt(|r| matches!(r, Release::Subscription(t) if t.peripheral.id() == id));
+                if until_shutdown(shutdown, adopted).await.is_none() {
+                    return Ok(());
+                }
+                match ble::interruptible(shutdown, ble::subscribe(&tracker)).await {
+                    Ok(()) => Ok(tracker),
+                    Err(e) => {
+                        // BlueZ may have taken it all the same: released.
+                        releases.push(Release::Subscription(tracker));
+                        Err(e)
                     }
                 }
-                Err(e) => Err(e),
-            };
+            }
+            Err(e) => Err(e),
+        };
         let tracker = match subscribed {
             Ok(t) => t,
             // On exit, released with the other links made here.
@@ -363,40 +368,30 @@ async fn sessions(
             s.message = None;
         });
 
-        let mut streamed = false;
-        match ble::interruptible(shutdown, ble::frames(&tracker)).await {
-            Ok(stream) => {
-                pin_mut!(stream);
-                // The start command and the battery read both run beside the
-                // open stream: the tracker may stream before acknowledging
-                // the start, and a slow gauge must not hold back the poses.
-                let mut start = Some(tokio::spawn(ble::send_start(&tracker, opts.rate_hz)));
-                let mut battery = Battery::start(tracker.peripheral.clone());
-                // Interruptible as a whole: BlueZ can keep it waiting.
-                streamed = tokio::select! {
-                    streamed = follow_stream(
-                        &mut stream,
-                        (&link, held.generation),
-                        &mut start,
-                        &mut battery,
-                        releases,
-                        out,
-                        shutdown,
-                    ) => streamed,
-                    _ = wait_shutdown(shutdown) => false,
-                };
-                if let Some(task) = start {
-                    task.abort();
-                }
-            }
-            Err(NxError::Interrupted) => {}
-            Err(e) => {
-                warn!("could not subscribe to notifications: {e} — reconnecting");
-                out.set_state(
-                    State::Connecting,
-                    Some(format!("could not subscribe to notifications: {e}")),
-                );
-            }
+        // Asked for before the start command, which is what makes the
+        // tracker stream.
+        let stream = ble::frames(&tracker, &link);
+        pin_mut!(stream);
+        // The start command and the battery read both run beside the open
+        // stream: the tracker may stream before acknowledging the start, and
+        // a slow gauge must not hold back the poses.
+        let mut start = Some(tokio::spawn(ble::send_start(&tracker, opts.rate_hz)));
+        let mut battery = Battery::start(tracker.peripheral.clone());
+        // Interruptible as a whole: BlueZ can keep it waiting.
+        let streamed = tokio::select! {
+            streamed = follow_stream(
+                &mut stream,
+                (&link, held.generation),
+                &mut start,
+                &mut battery,
+                releases,
+                out,
+                shutdown,
+            ) => streamed,
+            _ = wait_shutdown(shutdown) => false,
+        };
+        if let Some(task) = start {
+            task.abort();
         }
         // The session is over, whichever way it ended: say so now, not after
         // the release and the pause below (seconds), during which a reader

@@ -1242,3 +1242,113 @@ fn an_older_bluez_busy_answer_is_waited_on() {
     sim.edit("hci0", 1, |d| d.awake = true);
     helper.first_pose(&sim, 10 * SECOND);
 }
+
+// ── Round 2 of #1002's review ───────────────────────────────────────────────
+
+/// Poses another client sends the helper directly, as if from the tracker's
+/// characteristic, are not output; the tracker's own keep coming.
+#[test]
+fn poses_forged_by_another_client_are_not_output() {
+    use dbus::arg::{PropMap, Variant};
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    let real = helper
+        .lines_since(helper.started)
+        .into_iter()
+        .find(|l| l.starts_with("P "))
+        .unwrap();
+    let forged = Instant::now();
+    for _ in 0..20 {
+        let mut changed = PropMap::new();
+        // Q1.14 0.5 in every component: a unit quaternion, not the tracker's.
+        let value: Vec<u8> = vec![0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20];
+        changed.insert("Value".into(), Variant(Box::new(value)));
+        sim.forge_properties(
+            "hci0",
+            1,
+            "/service0010/char0015",
+            "org.bluez.GattCharacteristic1",
+            changed,
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let poses: Vec<String> = helper
+        .lines_since(forged)
+        .into_iter()
+        .filter(|l| l.starts_with("P "))
+        .collect();
+    assert!(poses.len() > 10, "{}", helper.statuses());
+    assert!(poses.iter().all(|p| *p == real), "a forged pose was output");
+}
+
+/// Advertisements another client sends the helper directly for a sleeping
+/// tracker do not make it heard: the tracker really advertising is taken.
+#[test]
+fn advertisements_forged_by_another_client_are_not_heard() {
+    use dbus::arg::{PropMap, Variant};
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| d.awake = false);
+    sim.device("hci0", 2, |d| {
+        d.found_after = Some(Duration::from_millis(1500))
+    });
+    let helper = Helper::start(&sim, &[]);
+    let started = Instant::now();
+    while started.elapsed() < 3 * SECOND && sim.calls("Connect hci0/02") == 0 {
+        let mut changed = PropMap::new();
+        changed.insert("RSSI".into(), Variant(Box::new(-40_i16)));
+        sim.forge_properties("hci0", 1, "", "org.bluez.Device1", changed);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    helper.first_pose(&sim, 10 * SECOND);
+    assert_eq!(sim.calls("Connect hci0/01"), 0, "{}", sim.log());
+}
+
+/// Another client's connection, answered busy the BlueZ 5.66 to 5.72 way,
+/// completes without `Connected` being signalled: the wake is noticed at
+/// once, without another `Connect` or scan.
+#[test]
+fn a_borrowed_connection_that_completes_unsignalled_is_noticed() {
+    let sim = Sim::new(&["hci0"]);
+    let address = sim.device("hci0", 1, |d| {
+        d.awake = false;
+        d.busy_as_failed = true;
+        d.quiet_connect = true;
+    });
+    sim.connect_for_another("hci0", 1);
+    let helper = Helper::start(&sim, &["--nx-address", &address]);
+    wait(5 * SECOND, || sim.calls("Connect hci0/01") > 0).expect("a connect");
+    std::thread::sleep(SECOND);
+    let woke = Instant::now();
+    sim.edit("hci0", 1, |d| d.awake = true);
+    wait(4 * SECOND, || helper.poses_since(woke) > 0).unwrap_or_else(|| {
+        panic!(
+            "no pose 4 s after the wake\n{}\n{}",
+            sim.log(),
+            helper.statuses()
+        )
+    });
+    assert_eq!(sim.calls("Connect hci0/01"), 1, "{}", sim.log());
+    assert_eq!(sim.calls("StartDiscovery hci0"), 1, "{}", sim.log());
+}
+
+/// An exit while a slow discovery-stop retry holds back the subscription
+/// still releases the link made here, within the exit's grace.
+#[test]
+fn an_exit_during_a_slow_stop_retry_releases_the_link() {
+    let sim = Sim::new(&["hci0"]);
+    // The scan's stop and the session's retry refused; the next, beside the
+    // wait, answered late.
+    sim.trouble_discovery("hci0", 2, 0);
+    sim.slow_stop("hci0", Duration::from_millis(1700));
+    sim.device("hci0", 1, |d| d.awake = false);
+    let helper = Helper::start(&sim, &[]);
+    wait(10 * SECOND, || sim.calls("StopDiscovery hci0 slow") > 0)
+        .unwrap_or_else(|| panic!("no slow retry\n{}", sim.log()));
+    sim.edit("hci0", 1, |d| d.awake = true);
+    wait(2 * SECOND, || sim.connected("hci0", 1)).expect("connected");
+    std::thread::sleep(Duration::from_millis(300));
+    helper.stop();
+    assert!(!sim.connected("hci0", 1), "{}", sim.log());
+}

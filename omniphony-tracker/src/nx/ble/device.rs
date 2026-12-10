@@ -3,21 +3,28 @@
 use std::time::{Duration, Instant};
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use dbus::arg::PropMap;
+
 use btleplug::api::{
-    Central, CentralEvent, CharPropFlags, Characteristic, Manager as _, Peripheral as _,
-    PeripheralProperties, WriteType,
+    Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, PeripheralProperties,
+    WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use tracing::{debug, info, warn};
 
 use super::discovery::Discovery;
-use super::link::{DeviceLink, Started};
+use super::link::{BluezBus, DeviceLink, Started};
 use super::release::{Release, Releases};
 use super::uuids;
 use crate::nx::error::NxError;
 use crate::shutdown::Shutdown;
+
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const OBJECT_MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
+const DEVICE: &str = "org.bluez.Device1";
 
 /// Default advertised-name substring used to recognise the tracker (the
 /// command line's default).
@@ -452,7 +459,7 @@ pub async fn scan_for_match(
     }
     let tried = if opts.address.is_some() { &[] } else { tried };
     // Followed from before discovery starts: no advertisement is missed.
-    let heard = Heard::start(adapter).await;
+    let heard = Heard::start(name).await;
     // A device BlueZ did not know before this window was heard in it.
     let known: HashSet<PeripheralId> = adapter
         .peripherals()
@@ -510,54 +517,117 @@ async fn stop_discovery(discovery: &Discovery, adapter: &str, releases: &mut Rel
     }
 }
 
-/// The devices heard advertising since the watch began, from the adapter's
-/// events. The events BlueZ sends for advertisements only: the ones btleplug
-/// makes up for every device it lists when the stream opens are not.
+/// The devices heard advertising on one adapter since the watch began: those
+/// whose signal strength, manufacturer or service data BlueZ signalled, or
+/// that BlueZ added with a signal strength. Followed on a bus connection of
+/// its own, believing only BlueZ ([`BluezBus`]): another client cannot make a
+/// device look heard.
 struct Heard {
-    ids: Arc<Mutex<HashSet<PeripheralId>>>,
-    task: tokio::task::JoinHandle<()>,
+    ids: Arc<Mutex<HashSet<String>>>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Heard {
-    /// `None` if the adapter's events cannot be followed: then a signal
+    /// `None` if the adapter's signals cannot be followed: then a signal
     /// strength listed is taken for an advertisement heard.
-    async fn start(adapter: &Adapter) -> Option<Self> {
-        use futures::StreamExt as _;
-        let mut events = match adapter.events().await {
-            Ok(events) => events,
-            Err(e) => {
-                debug!(%e, "advertisements cannot be followed");
-                return None;
-            }
-        };
+    async fn start(adapter: &str) -> Option<Self> {
+        /// How often the thread looks whether it is still wanted.
+        const POLL: Duration = Duration::from_millis(100);
+        let root = format!("/org/bluez/{adapter}");
         let ids = Arc::new(Mutex::new(HashSet::new()));
-        let heard = Arc::clone(&ids);
-        let task = tokio::spawn(async move {
-            while let Some(event) = events.next().await {
-                let id = match event {
-                    CentralEvent::RssiUpdate { id, .. }
-                    | CentralEvent::ManufacturerDataAdvertisement { id, .. }
-                    | CentralEvent::ServiceDataAdvertisement { id, .. } => id,
-                    _ => continue,
+        let stop = Arc::new(AtomicBool::new(false));
+        let (heard, stopped) = (Arc::clone(&ids), Arc::clone(&stop));
+        let (opened, opening) = tokio::sync::oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("bluez-heard".into())
+            .spawn(move || {
+                let bus = BluezBus::open(&[
+                    format!(
+                        "type='signal',sender='org.bluez',path_namespace='{root}',\
+                         interface='{PROPERTIES}',member='PropertiesChanged'"
+                    ),
+                    format!(
+                        "type='signal',sender='org.bluez',path='/',\
+                         interface='{OBJECT_MANAGER}',member='InterfacesAdded'"
+                    ),
+                ]);
+                let bus = match bus {
+                    Ok(bus) => {
+                        let _ = opened.send(true);
+                        bus
+                    }
+                    Err(e) => {
+                        debug!(%e, "advertisements cannot be followed");
+                        let _ = opened.send(false);
+                        return;
+                    }
                 };
-                heard.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+                let mut believed = true;
+                while !stopped.load(Ordering::Relaxed) {
+                    if bus.channel.read_write(Some(POLL)).is_err() {
+                        return;
+                    }
+                    while let Some(message) = bus.channel.pop_message() {
+                        if bus.owner_left(&message) {
+                            // Another BlueZ's signals are not this one's.
+                            believed = false;
+                        }
+                        if believed && let Some(id) = advertised(&bus, &message, &root) {
+                            heard.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+                        }
+                    }
+                }
+            });
+        if spawned.is_err() {
+            return None;
+        }
+        match tokio::time::timeout(Duration::from_secs(5), opening).await {
+            Ok(Ok(true)) => Some(Self { ids, stop }),
+            _ => {
+                stop.store(true, Ordering::Relaxed);
+                None
             }
-        });
-        Some(Self { ids, task })
+        }
     }
 
     fn contains(&self, id: &PeripheralId) -> bool {
         self.ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(id)
+            .contains(&id.to_string())
     }
 }
 
 impl Drop for Heard {
     fn drop(&mut self) {
-        self.task.abort();
+        self.stop.store(true, Ordering::Relaxed);
     }
+}
+
+/// The device (`hci0/dev_…`) a BlueZ signal says was heard advertising.
+fn advertised(bus: &BluezBus, message: &dbus::Message, root: &str) -> Option<String> {
+    /// A device right under the adapter: its id, as btleplug names it.
+    fn device(root: &str, path: &str) -> Option<String> {
+        let node = path.strip_prefix(root)?.strip_prefix('/')?;
+        (!node.is_empty() && !node.contains('/'))
+            .then(|| path.strip_prefix("/org/bluez/").unwrap_or(path).to_string())
+    }
+    let is_device = |p: &str| device(root, p).is_some();
+    if bus.bluez_signal(message, PROPERTIES, "PropertiesChanged", is_device) {
+        let (interface, changed, _) = message.read3::<&str, PropMap, Vec<String>>().ok()?;
+        let heard = ["RSSI", "ManufacturerData", "ServiceData"];
+        if interface == DEVICE && heard.iter().any(|k| changed.contains_key(*k)) {
+            return device(root, &message.path()?);
+        }
+    } else if bus.bluez_signal(message, OBJECT_MANAGER, "InterfacesAdded", |p| p == "/") {
+        let (path, interfaces) = message
+            .read2::<dbus::Path, std::collections::HashMap<String, PropMap>>()
+            .ok()?;
+        if interfaces.get(DEVICE)?.contains_key("RSSI") {
+            return device(root, &path);
+        }
+    }
+    None
 }
 
 /// How long a window leaves live trackers to show up before one that is only
@@ -732,10 +802,15 @@ pub async fn wait_for_connection(target: &Peripheral, link: &DeviceLink) -> Resu
     const REARM_EVERY: Duration = Duration::from_secs(60);
     const RETRY_AFTER: Duration = Duration::from_secs(2);
     const HINT_EVERY: Duration = Duration::from_secs(120);
+    // While no request of this process is pending (another client's is, or
+    // none): `Connected` read again this often, since BlueZ 5.66 to 5.72 may
+    // bring a link up without signalling it.
+    const RECONCILE_EVERY: Duration = Duration::from_secs(1);
 
     let mut changes = link.changes();
     let mut ask_at = Some(Instant::now());
     let mut next_hint = Instant::now() + HINT_EVERY;
+    let mut reconcile_at = Instant::now() + RECONCILE_EVERY;
     loop {
         if link.state().gone {
             return Err(NxError::Bt(btleplug::Error::DeviceNotFound));
@@ -775,7 +850,10 @@ pub async fn wait_for_connection(target: &Peripheral, link: &DeviceLink) -> Resu
         if ask_at.is_none() && !state.pending {
             ask_at = Some(Instant::now() + REARM_EVERY);
         }
-        let wake = ask_at.map_or(next_hint, |at| at.min(next_hint));
+        let mut wake = ask_at.map_or(next_hint, |at| at.min(next_hint));
+        if !state.pending {
+            wake = wake.min(reconcile_at);
+        }
         tokio::select! {
             changed = changes.changed() => {
                 if changed.is_err() {
@@ -785,6 +863,13 @@ pub async fn wait_for_connection(target: &Peripheral, link: &DeviceLink) -> Resu
             _ = tokio::time::sleep_until(wake.into()) => {}
         }
         let now = Instant::now();
+        if !link.state().pending && now >= reconcile_at {
+            // A link it finds up counts as seen: not this process's.
+            if let Err(e) = link.sync().await {
+                debug!(%e, "the link's state is unreadable for now");
+            }
+            reconcile_at = Instant::now() + RECONCILE_EVERY;
+        }
         if now >= next_hint {
             info!(address = %device_address(target), "waiting for the tracker — short-press its button to wake it");
             next_hint = now + HINT_EVERY;
