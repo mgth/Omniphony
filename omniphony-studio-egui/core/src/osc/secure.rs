@@ -325,6 +325,8 @@ pub(super) struct TlsReader {
     socket: TcpStream,
     out: TcpStream,
     raw: Vec<u8>,
+    /// The part of `raw` read from the socket and not yet taken by TLS.
+    held: std::ops::Range<usize>,
 }
 
 impl Read for TlsReader {
@@ -338,16 +340,22 @@ impl Read for TlsReader {
                     Err(e) => return Err(e),
                 }
             }
-            let read = self.socket.read(&mut self.raw)?;
-            if read == 0 {
-                return Ok(0);
+            // Ciphertext is given to TLS only once the plaintext it already
+            // holds has been read: a record at a time, what is left kept for
+            // the next turn. Feeding it all at once would overflow TLS's
+            // plaintext buffer with a large message.
+            if self.held.is_empty() {
+                let read = self.socket.read(&mut self.raw)?;
+                if read == 0 {
+                    return Ok(0);
+                }
+                self.held = 0..read;
             }
             let mut conn = self.conn.lock().unwrap();
-            let mut input = &self.raw[..read];
-            while !input.is_empty() {
-                conn.read_tls(&mut input)?;
-                conn.process_new_packets().map_err(io::Error::other)?;
-            }
+            let mut input = &self.raw[self.held.clone()];
+            let taken = conn.read_tls(&mut input)?;
+            self.held.start += taken;
+            conn.process_new_packets().map_err(io::Error::other)?;
             flush(&mut conn, &mut self.out)?;
         }
     }
@@ -411,6 +419,7 @@ fn open(target: SocketAddr, fingerprint: &str) -> io::Result<(TcpStream, TlsRead
             socket: stream.try_clone()?,
             out: stream.try_clone()?,
             raw: vec![0u8; 16 * 1024],
+            held: 0..0,
         },
         TlsWriter { conn, out: stream },
     ))
@@ -660,11 +669,49 @@ mod tests {
                             let _ = tls.flush();
                         }
                     }
+                    (osc_contract::AUTH, "big-token") => {
+                        say(osc_contract::AUTH_OK, &["admin", "studio"]);
+                        // A reply far larger than a TLS record.
+                        let packet = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+                            addr: "/big".to_string(),
+                            args: vec![OscType::Blob(big_reply())],
+                        }))
+                        .unwrap();
+                        let _ = tls.write_all(&stream::frame(&packet).unwrap());
+                        let _ = tls.flush();
+                    }
                     _ => say(osc_contract::AUTH_REFUSED, &["not_recognised"]),
                 }
             }
         });
         Engine { addr, fingerprint }
+    }
+
+    fn big_reply() -> Vec<u8> {
+        (0..600_000u32).map(|i| (i * 7 % 251) as u8).collect()
+    }
+
+    /// A message far larger than a TLS record arrives whole, and the
+    /// connection stays up for the next.
+    #[test]
+    fn a_large_reply_crosses_the_connection() {
+        let engine = engine(1);
+        let pairing = Pairing {
+            host: "127.0.0.1".into(),
+            port: engine.addr.port(),
+            token: "big-token".into(),
+            name: "studio".into(),
+            role: "admin".into(),
+            fingerprint: engine.fingerprint.clone(),
+        };
+        let mut admitted = connect(engine.addr, &pairing).unwrap();
+        let packet = stream::read_frame(&mut admitted.reader, 1 << 20)
+            .unwrap()
+            .expect("the reply");
+        let (_, OscPacket::Message(message)) = rosc::decoder::decode_udp(&packet).unwrap() else {
+            panic!("a message")
+        };
+        assert_eq!(message.args, [OscType::Blob(big_reply())]);
     }
 
     fn link_to(engine: &Engine, code: &str) -> PairingLink {

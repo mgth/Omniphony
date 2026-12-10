@@ -94,6 +94,7 @@ pub(crate) fn accept(
             socket: stream.try_clone()?,
             out: stream.try_clone()?,
             raw: vec![0u8; 16 * 1024],
+            held: 0..0,
         },
         TlsWriter {
             conn,
@@ -109,6 +110,8 @@ pub(crate) struct TlsReader {
     /// For what the connection answers on its own (key updates, alerts).
     out: TcpStream,
     raw: Vec<u8>,
+    /// The part of `raw` read from the socket and not yet taken by TLS.
+    held: std::ops::Range<usize>,
 }
 
 impl Read for TlsReader {
@@ -125,16 +128,22 @@ impl Read for TlsReader {
             }
             // Nothing decrypted yet: wait for ciphertext, unlocked, so the
             // writer is never held up by a quiet client.
-            let read = self.socket.read(&mut self.raw)?;
-            if read == 0 {
-                return Ok(0);
+            // Ciphertext is given to TLS only once the plaintext it already
+            // holds has been read: a record at a time, what is left kept for
+            // the next turn. Feeding it all at once would overflow TLS's
+            // plaintext buffer with a large message.
+            if self.held.is_empty() {
+                let read = self.socket.read(&mut self.raw)?;
+                if read == 0 {
+                    return Ok(0);
+                }
+                self.held = 0..read;
             }
             let mut conn = self.conn.lock().unwrap();
-            let mut input = &self.raw[..read];
-            while !input.is_empty() {
-                conn.read_tls(&mut input)?;
-                conn.process_new_packets().map_err(io::Error::other)?;
-            }
+            let mut input = &self.raw[self.held.clone()];
+            let taken = conn.read_tls(&mut input)?;
+            self.held.start += taken;
+            conn.process_new_packets().map_err(io::Error::other)?;
             flush(&mut conn, &mut self.out)?;
         }
     }

@@ -451,3 +451,43 @@ fn the_key_exchange_is_hybrid_with_a_classical_fallback() {
         assert!(handshake.is_err(), "{suite:?} is not accepted");
     }
 }
+
+/// A message far larger than a TLS record crosses the authenticated
+/// connection whole: a 600 KB upload in one chunk (a stream client's chunk
+/// is up to 512 KiB, the rest in a second) is stored byte for byte, and the
+/// connection stays up.
+#[test]
+fn a_large_upload_crosses_the_authenticated_connection() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("large");
+    let stores = bench.dir.join("stores");
+    std::fs::create_dir_all(&stores).unwrap();
+    *super::dispatch::TEST_STORES_DIR.lock().unwrap() = Some(stores.clone());
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            *super::dispatch::TEST_STORES_DIR.lock().unwrap() = None;
+        }
+    }
+    let _restore = Restore;
+    let (mut admin, ..) = bench.pair("big", "admin");
+
+    let mut wav = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+    wav.extend((0..600_000u32).map(|i| (i * 7 % 251) as u8));
+    let (first, second) = wav.split_at(512 * 1024);
+    admin.send(
+        osc_contract::CONTROL_FILE_UPLOAD_BEGIN,
+        vec![s("filters"), s("big.wav"), OscType::Int(wav.len() as i32)],
+    );
+    admin.send(
+        osc_contract::CONTROL_FILE_UPLOAD_CHUNK,
+        vec![OscType::Int(0), OscType::Blob(first.to_vec())],
+    );
+    admin.send(
+        osc_contract::CONTROL_FILE_UPLOAD_CHUNK,
+        vec![OscType::Int(1), OscType::Blob(second.to_vec())],
+    );
+    admin.send(osc_contract::CONTROL_FILE_UPLOAD_END, vec![OscType::Int(2)]);
+    assert_eq!(refusals(&mut admin), Vec::<(String, String)>::new());
+    assert_eq!(std::fs::read(stores.join("filters/big.wav")).unwrap(), wav);
+}
