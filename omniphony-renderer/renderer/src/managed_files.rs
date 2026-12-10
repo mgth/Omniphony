@@ -172,9 +172,39 @@ pub fn is_creatable_store_name(store: Store, handle: &str) -> bool {
         .is_some_and(|name| store.extensions().contains(&extension_of(name).as_str()))
 }
 
-/// The config directory the stores live in.
+/// The directory of the config the engine in this process runs from, once
+/// it says so ([`set_active_config`]).
+static ACTIVE_CONFIG_DIR: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// The engine in this process runs from the config at `path`: its stores,
+/// its remote-control identity and client registry are next to it, not in
+/// the default config directory. Two engines started under one account with
+/// `--config` files in different directories share none of them.
+pub fn set_active_config(path: &Path) {
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    *ACTIVE_CONFIG_DIR.write().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+}
+
+/// Back to the default directory (tests only: an engine keeps its config).
+#[cfg(test)]
+pub(crate) fn clear_active_config() {
+    *ACTIVE_CONFIG_DIR.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The config directory the stores live in: the active config's
+/// ([`set_active_config`]), else the default one.
 pub fn config_dir() -> Option<PathBuf> {
-    crate::config::default_config_path().and_then(|path| path.parent().map(Path::to_path_buf))
+    ACTIVE_CONFIG_DIR
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .or_else(|| {
+            crate::config::default_config_path()
+                .and_then(|path| path.parent().map(Path::to_path_buf))
+        })
 }
 
 /// The folder of `store`, under `config_dir`.
@@ -222,6 +252,22 @@ pub fn list(config_dir: &Path, store: Store) -> Vec<(String, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An engine run from a config elsewhere keeps its stores there: a name
+    /// selected is found next to that config, not in the default directory.
+    #[test]
+    fn the_stores_follow_the_active_config() {
+        let dir = std::env::temp_dir().join(format!("active-config-{}", std::process::id()));
+        let filters = store_dir(&dir, Store::Filters);
+        std::fs::create_dir_all(&filters).unwrap();
+        std::fs::write(filters.join("room.wav"), b"RIFF").unwrap();
+        set_active_config(&dir.join("config.yaml"));
+        assert_eq!(config_dir().as_deref(), Some(dir.as_path()));
+        assert_eq!(locate(Store::Filters, "room.wav"), filters.join("room.wav"));
+        clear_active_config();
+        assert_ne!(config_dir().as_deref(), Some(dir.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A name is taken only if every system the engine runs on can create
     /// it: what Windows refuses is refused everywhere, before any byte.

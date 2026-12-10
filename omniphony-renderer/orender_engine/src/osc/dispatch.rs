@@ -252,8 +252,11 @@ fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
     let mut effects = ControlEffects::default();
     match d.hrtf_upload.end(d.src, chunks) {
         End::Complete { name, segments } => {
-            let dir = renderer::config::default_config_path()
-                .and_then(|p| p.parent().map(|d| d.join("hrtf")))
+            // The active config's directory, as for the stores.
+            let dir = stores_config_dir()
+                .map(|dir| {
+                    renderer::managed_files::store_dir(&dir, renderer::managed_files::Store::Hrtf)
+                })
                 .unwrap_or_else(|| PathBuf::from("hrtf"));
             match write_hrtf_file(&dir, &name, &segments) {
                 Ok(file) => {
@@ -481,8 +484,9 @@ fn file_upload_begin(d: &mut Dispatch) -> ControlOutcome {
     d.apply(effects)
 }
 
-/// The directory the stores are under: the default config directory, which
-/// is also where a selected name is looked up (`managed_files::locate`).
+/// The directory the stores are under: the active config's directory
+/// (`managed_files::config_dir`), which is also where a selected name is
+/// looked up (`managed_files::locate`).
 fn stores_config_dir() -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(dir) = TEST_STORES_DIR

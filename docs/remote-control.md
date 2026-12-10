@@ -150,8 +150,10 @@ no OSC control and no Studio widget writes them
 (`docs/persistence-policy.md`).
 
 **Engine identity.** On first enable the engine generates a key pair and a
-self-signed certificate, kept in the config directory
-(`remote-identity.pem`, owner-only: mode 0600, or a protected DACL on
+self-signed certificate, kept in the directory of the config it runs
+from (its `--config`, else the default one; so are the client registry and
+the file stores: two engines with configs in different directories share
+none of them) (`remote-identity.pem`, owner-only: mode 0600, or a protected DACL on
 Windows). There is
 no certificate authority: clients pin the certificate's fingerprint
 (`sha384:<hex>`) at pairing and refuse any other afterwards. The algorithms,
