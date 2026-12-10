@@ -509,8 +509,34 @@ fn file_upload_chunk(d: &mut Dispatch) -> ControlOutcome {
 
 fn file_upload_end(d: &mut Dispatch) -> ControlOutcome {
     match d.store_upload.end(d.src, d.msg) {
-        Ok(effects) => d.apply(effects),
+        Ok(ended) => {
+            if let Some((store, file)) = &ended.stored {
+                reload_replaced_file(d.control, *store, file);
+            }
+            d.apply(ended.effects)
+        }
         Err(refusal) => file_upload_refused(refusal),
+    }
+}
+
+/// A file was stored under a name it may already have had: what uses that
+/// name reads it again. The correction filters are reloaded whole under a
+/// new generation (their stage keys on it, not on the unchanged names).
+fn reload_replaced_file(
+    control: &RendererControl,
+    store: renderer::managed_files::Store,
+    file: &Path,
+) {
+    if store != renderer::managed_files::Store::Filters {
+        return;
+    }
+    let mut live = control.live.write();
+    if let Some(reloaded) = live.output_filters.reloaded(file) {
+        live.output_filters = reloaded;
+        log::info!(
+            "correction filters reloaded: {} was replaced",
+            file.display()
+        );
     }
 }
 

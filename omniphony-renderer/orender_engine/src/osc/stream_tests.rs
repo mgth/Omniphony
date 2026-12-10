@@ -1284,3 +1284,47 @@ fn the_listener_drops_a_store_upload_it_waited_the_idle_time_for() {
     );
     drop(sender);
 }
+
+/// A correction filter in use, replaced in its store under the same name,
+/// is read again: the filters come back under a new generation.
+#[test]
+fn a_filter_replaced_in_its_store_is_reloaded() {
+    use renderer::output_correction::{FilterSource, OutputFilters};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let stores = TestStores::new("reload");
+    let control = fixture_control();
+    control.live.write().output_filters =
+        OutputFilters::new(vec![Some(FilterSource::File("left.wav".into()))]);
+    let before = control.live.read().output_filters.generation;
+    let (sender, port) = listening_sender(&control);
+    let mut owner = Client::connect(port);
+    assert_eq!(
+        stream_refusals(
+            &mut owner,
+            vec![
+                store_begin("left.wav", WAV.len()),
+                store_chunk(0, WAV),
+                store_end(1)
+            ]
+        ),
+        []
+    );
+    assert_eq!(stores.filters(), ["left.wav"]);
+    assert_ne!(control.live.read().output_filters.generation, before);
+
+    // Another file's upload leaves them alone.
+    let after = control.live.read().output_filters.generation;
+    assert_eq!(
+        stream_refusals(
+            &mut owner,
+            vec![
+                store_begin("other.wav", WAV.len()),
+                store_chunk(0, WAV),
+                store_end(1)
+            ]
+        ),
+        []
+    );
+    assert_eq!(control.live.read().output_filters.generation, after);
+    drop(sender);
+}

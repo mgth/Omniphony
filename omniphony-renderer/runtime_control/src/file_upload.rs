@@ -96,6 +96,13 @@ pub enum Refusal {
     Malformed(&'static str),
 }
 
+/// What an owner's `end` did: its outcome, and the file it stored, if it
+/// did (its store and its path), for the engine to reload what uses it.
+pub struct Ended {
+    pub effects: ControlEffects,
+    pub stored: Option<(Store, PathBuf)>,
+}
+
 /// The upload slot. `O` identifies a sender (the engine's `Peer`).
 pub struct FileUpload<O> {
     open: Option<Upload<O>>,
@@ -379,7 +386,7 @@ impl<O: PartialEq> FileUpload<O> {
 
     /// `end [chunk_count]` from `sender`: the transfer is stored if it is
     /// whole and its header is the store's, dropped otherwise.
-    pub fn end(&mut self, sender: &O, msg: &OscMessage) -> Result<ControlEffects, Refusal> {
+    pub fn end(&mut self, sender: &O, msg: &OscMessage) -> Result<Ended, Refusal> {
         let Some(OscType::Int(chunks)) = msg.args.first() else {
             return Err(Refusal::Malformed("expected a chunk count"));
         };
@@ -411,16 +418,20 @@ impl<O: PartialEq> FileUpload<O> {
             std::fs::rename(part, &target).map_err(|e| format!("{}: {e}", target.display()))?;
             // It took its name: nothing left to delete.
             upload.part = None;
-            Ok(())
+            Ok(target)
         })();
-        match finished {
-            Ok(()) => {
+        let stored = match finished {
+            Ok(target) => {
                 outcome(&mut effects, store.name(), &name, "stored", "");
                 listing(&mut effects, &upload.dir, store);
+                Some((store, target))
             }
-            Err(message) => outcome(&mut effects, store.name(), &name, "error", &message),
-        }
-        Ok(effects)
+            Err(message) => {
+                outcome(&mut effects, store.name(), &name, "error", &message);
+                None
+            }
+        };
+        Ok(Ended { effects, stored })
     }
 
     /// The listener waited `wait` for a packet, which it has not dispatched
@@ -596,10 +607,12 @@ mod tests {
         }
 
         fn end(&mut self, who: Who, chunks: i32) -> Result<ControlEffects, Refusal> {
-            self.slot.end(
-                &who,
-                &msg(c::CONTROL_FILE_UPLOAD_END, vec![OscType::Int(chunks)]),
-            )
+            self.slot
+                .end(
+                    &who,
+                    &msg(c::CONTROL_FILE_UPLOAD_END, vec![OscType::Int(chunks)]),
+                )
+                .map(|ended| ended.effects)
         }
     }
 

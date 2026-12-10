@@ -219,6 +219,21 @@ impl OutputFilters {
         Some(Self::new(sources))
     }
 
+    /// This set again, under a new generation so every filter is read
+    /// anew, when one of its files is `file` (its content was replaced under
+    /// the same name): named by that path, or by its bare name, as a store's
+    /// file is. `None` when no output uses it.
+    pub fn reloaded(&self, file: &std::path::Path) -> Option<Self> {
+        let name = file.file_name().and_then(|n| n.to_str());
+        let uses = self.sources.iter().flatten().any(|source| match source {
+            FilterSource::File(path) => {
+                std::path::Path::new(path.as_ref()) == file || Some(path.as_ref()) == name
+            }
+            FilterSource::Samples(_) => false,
+        });
+        uses.then(|| Self::new(self.sources.to_vec()))
+    }
+
     /// The filter of output `index`.
     pub fn source(&self, index: usize) -> Option<&FilterSource> {
         self.sources.get(index).and_then(Option::as_ref)
@@ -1316,6 +1331,34 @@ pub(crate) fn test_wav(rate: u32, samples: &[f32]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A filter file replaced under its name: the set that uses it, by path
+    /// or by bare name, comes back under a new generation; one that does not
+    /// is left alone.
+    #[test]
+    fn a_replaced_file_reloads_the_filters_that_use_it() {
+        let filters = OutputFilters::new(vec![
+            Some(FilterSource::File("left.wav".into())),
+            None,
+            Some(FilterSource::File("/store/filters/right.wav".into())),
+        ]);
+        let by_name = filters
+            .reloaded(std::path::Path::new("/store/filters/left.wav"))
+            .expect("left.wav is used");
+        assert_ne!(by_name.generation, filters.generation);
+        assert_eq!(*by_name.sources, *filters.sources);
+        assert!(
+            filters
+                .reloaded(std::path::Path::new("/store/filters/right.wav"))
+                .is_some()
+        );
+        assert!(
+            filters
+                .reloaded(std::path::Path::new("/store/filters/other.wav"))
+                .is_none()
+        );
+    }
+
     use super::*;
 
     const RATE: u32 = 48_000;
