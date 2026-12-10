@@ -140,6 +140,11 @@ render:
   remote_control_bind: 0.0.0.0  # default
 ```
 
+A non-zero `remote_control_port` turns the control server on too when
+nothing else decides it (`render.osc`, the host); an explicit `osc: false`
+leaves both off. Profile switches keep both settings and `osc_bind`: they
+belong to the machine (`docs/config-profiles.md`).
+
 Both are startup settings read from `config.yaml` only, like `osc_bind`:
 no OSC control and no Studio widget writes them
 (`docs/persistence-policy.md`).

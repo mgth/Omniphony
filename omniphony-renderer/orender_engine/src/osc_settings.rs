@@ -100,6 +100,10 @@ pub fn resolve_remote_control(render_cfg: Option<&RenderConfig>) -> Option<Socke
 impl OscSettings {
     /// Host override → config (`render.osc*`) → environment → built-in default.
     ///
+    /// A config that sets `remote_control_port` turns OSC on too when nothing
+    /// else decides: the authenticated listener runs beside the control
+    /// server, and the documented setup is that one key.
+    ///
     /// The environment is `OMNIPHONY_OSC_PORT`: a workflow launcher that sets
     /// it assigns this renderer a control port, so it supplies both port
     /// defaults AND turns OSC on when neither the host nor the config decides.
@@ -118,11 +122,15 @@ impl OscSettings {
         default_enabled: bool,
     ) -> Self {
         let env_port = renderer::runtime_env::osc_port();
+        let remote_control = resolve_remote_control(render_cfg);
         Self {
+            // A configured authenticated listener asks for the control
+            // server it runs beside, as the environment's port does; an
+            // explicit `osc: false` still wins.
             enabled: overrides
                 .enabled
                 .or_else(|| render_cfg.and_then(config_fields::osc::get))
-                .unwrap_or(default_enabled || env_port.is_some()),
+                .unwrap_or(default_enabled || env_port.is_some() || remote_control.is_some()),
             host: overrides
                 .host
                 .clone()
@@ -147,7 +155,7 @@ impl OscSettings {
                     .or_else(|| render_cfg.and_then(config_fields::osc_bind::get))
                     .unwrap_or_else(|| config_fields::osc_bind::DEFAULT.to_string()),
             ),
-            remote_control: resolve_remote_control(render_cfg),
+            remote_control,
         }
     }
 
@@ -263,6 +271,46 @@ mod tests {
                 ..RenderConfig::default()
             };
             assert!(!OscSettings::resolve(Some(&off), &OscOverrides::default(), false).enabled);
+        });
+    }
+
+    /// The documented setup, `remote_control_port` alone, starts the
+    /// authenticated listener and the control server it runs beside; an
+    /// explicit `osc: false` or a host's own "off" still wins.
+    #[test]
+    fn a_remote_port_alone_starts_the_listener_unless_osc_is_turned_off() {
+        with_env_port(None, || {
+            let remote = RenderConfig {
+                remote_control_port: Some(9443),
+                ..RenderConfig::default()
+            };
+            let s = OscSettings::resolve(Some(&remote), &OscOverrides::default(), false);
+            let options = s.options().expect("the control server is on");
+            assert_eq!(options.remote_control.map(|a| a.port()), Some(9443));
+
+            let off = RenderConfig {
+                osc: Some(false),
+                ..remote.clone()
+            };
+            assert!(
+                OscSettings::resolve(Some(&off), &OscOverrides::default(), false)
+                    .options()
+                    .is_none()
+            );
+            let host_off = OscOverrides {
+                enabled: Some(false),
+                ..OscOverrides::default()
+            };
+            assert!(
+                OscSettings::resolve(Some(&remote), &host_off, true)
+                    .options()
+                    .is_none()
+            );
+            let no_port = RenderConfig {
+                remote_control_port: Some(0),
+                ..RenderConfig::default()
+            };
+            assert!(!OscSettings::resolve(Some(&no_port), &OscOverrides::default(), false).enabled);
         });
     }
 

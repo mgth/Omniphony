@@ -1268,8 +1268,10 @@ impl Config {
     /// Switch the active profile to `name`: mirror the current `render:` into
     /// the outgoing profile, install the target profile's content as the new
     /// `render:` — carrying over the machine-level input plumbing
-    /// (`input_mode`, `input_pipe`, `live_input`, `bridge_path`), which
-    /// belongs to the machine, not to a listening setup — and point
+    /// (`input_mode`, `input_pipe`, `live_input`, `bridge_path`) and who may
+    /// reach the engine (`osc_bind`, `remote_control_port`,
+    /// `remote_control_bind`), which belong to the machine, not to a
+    /// listening setup — and point
     /// `active_profile` at it. Fails without touching anything if the target
     /// does not exist. The caller re-seeds the live state and rebuilds the
     /// topology from the new `render:` (see docs/config-profiles.md).
@@ -1303,6 +1305,12 @@ impl Config {
             incoming.live_input = outgoing.live_input.clone();
             incoming.bridge_path = outgoing.bridge_path.clone();
             incoming.bridge_paths = outgoing.bridge_paths.clone();
+            // Who may reach the engine is the machine's too: a profile
+            // saved before these were set must not close the authenticated
+            // listener, nor one saved with them reopen a port.
+            incoming.osc_bind = outgoing.osc_bind.clone();
+            incoming.remote_control_port = outgoing.remote_control_port;
+            incoming.remote_control_bind = outgoing.remote_control_bind.clone();
         }
         incoming.normalize_room_meters();
         self.render = Some(incoming);
@@ -2563,6 +2571,34 @@ mod profile_tests {
             cfg.profiles["headphones"].render_backend.as_deref(),
             Some("barycenter")
         );
+    }
+
+    /// A profile from before the listeners were configured, or saved with
+    /// other ones, takes nothing of them: the machine's stay.
+    #[test]
+    fn switching_profiles_keeps_the_machines_listeners() {
+        let mut cfg = Config {
+            render: Some(RenderConfig {
+                render_backend: Some("vbap".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cfg.create_profile("old").unwrap();
+        cfg.profiles.get_mut("old").unwrap().osc_bind = Some("0.0.0.0".into());
+        let render = cfg.render.as_mut().unwrap();
+        render.osc_bind = Some("127.0.0.1".into());
+        render.remote_control_port = Some(9443);
+        render.remote_control_bind = Some("192.168.1.5".into());
+
+        cfg.switch_profile("old").unwrap();
+        let render = cfg.render.as_ref().unwrap();
+        assert_eq!(render.osc_bind.as_deref(), Some("127.0.0.1"));
+        assert_eq!(render.remote_control_port, Some(9443));
+        assert_eq!(render.remote_control_bind.as_deref(), Some("192.168.1.5"));
+
+        cfg.switch_profile(DEFAULT_PROFILE).unwrap();
+        assert_eq!(cfg.render.as_ref().unwrap().remote_control_port, Some(9443));
     }
 
     #[test]
