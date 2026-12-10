@@ -286,12 +286,12 @@ impl UploadLink {
     }
 
     /// Begin a transfer for a new upload: the number its messages carry.
+    /// Ticket and transfer are taken under one lock: no newer upload asked
+    /// for meanwhile is superseded by it.
     pub fn begin(&self) -> u64 {
-        let ticket = self.ticket();
-        self.begin_as(ticket).unwrap_or_else(|| {
-            let mut state = self.state.lock().unwrap();
-            Self::begin_locked(&mut state, &self.moved)
-        })
+        let mut state = self.state.lock().unwrap();
+        state.latest_ticket += 1;
+        Self::begin_locked(&mut state, &self.moved)
     }
 
     fn begin_locked(state: &mut UploadLinkState, moved: &std::sync::Condvar) -> u64 {

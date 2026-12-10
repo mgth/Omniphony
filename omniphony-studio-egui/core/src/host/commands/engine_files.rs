@@ -269,7 +269,6 @@ pub fn upload(state: &SharedState, store: &str, path: &Path) -> Result<(String, 
     // A long past 2 GiB: an OSC int is 32 bits.
     let size = i32::try_from(total).map_or(OscType::Long(total as i64), OscType::Int);
     const STALLED: &str = "the engine link stopped taking data";
-    const SUPERSEDED: &str = "another upload was started meanwhile";
     let window = &state.stats.send_window;
     let link = &state.stats.upload_link;
     // As for the HRTF upload (`sofa::upload_to_renderer`): the listener
@@ -433,6 +432,9 @@ fn upload_id(ticket: u64, attempt: u32) -> String {
     format!("{:x}-{nanos:x}-{ticket}-{attempt}", std::process::id())
 }
 
+/// An upload given up for a newer one.
+const SUPERSEDED: &str = "another upload was started meanwhile";
+
 /// What became of a transfer the engine was sent whole.
 #[derive(Debug, PartialEq, Eq)]
 enum Stored {
@@ -475,7 +477,12 @@ fn wait_for_stored(
             if let Some(outcome) = mine {
                 return if outcome.stored {
                     Stored::Yes
+                } else if outcome.message.contains("a new upload was begun") {
+                    // Displaced by a newer upload, this client's or another's:
+                    // over, and never begun again over it.
+                    Stored::No(SUPERSEDED.to_string())
                 } else if outcome.message.starts_with("dropped") {
+                    // Its link went, or it went idle: begin again.
                     Stored::LinkLost
                 } else {
                     Stored::No(format!("the engine did not store it: {}", outcome.message))
@@ -647,6 +654,18 @@ mod tests {
             "mine",
         );
         assert_eq!(stored(before), Stored::LinkLost);
+
+        // Displaced by another Studio's upload of the same name: given up,
+        // not begun again over it (the two would displace each other).
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        outcome(
+            &state,
+            "a.wav",
+            false,
+            "dropped: a new upload was begun by another client",
+            "mine",
+        );
+        assert_eq!(stored(before), Stored::No(SUPERSEDED.to_string()));
 
         let before = state.inner.lock().unwrap().file_upload_seq;
         outcome(&state, "a.wav", true, "", "mine");
