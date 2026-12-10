@@ -587,7 +587,8 @@ mod tests {
             .expect("layout saved");
         let saved = layout.speakers[1].correction_filter.clone().expect("named");
         assert_eq!(saved, file);
-        let loaded = load_filter(&FilterSource::File(saved.into()), 44_100).unwrap();
+        let loaded =
+            load_filter(&FilterSource::File(saved.into()), &control.stores(), 44_100).unwrap();
         assert_eq!(loaded.taps, taps);
         assert_eq!(
             (loaded.hash, loaded.source_taps),
@@ -629,6 +630,7 @@ mod tests {
         let taps = |file: &str| {
             renderer::output_correction::load_filter(
                 &renderer::output_correction::FilterSource::File(file.into()),
+                &control.stores(),
                 48_000,
             )
             .unwrap()

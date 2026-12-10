@@ -172,42 +172,58 @@ pub fn is_creatable_store_name(store: Store, handle: &str) -> bool {
         .is_some_and(|name| store.extensions().contains(&extension_of(name).as_str()))
 }
 
-/// The directory of the config the engine in this process runs from, once
-/// it says so ([`set_active_config`]).
-static ACTIVE_CONFIG_DIR: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
-
-/// The engine in this process runs from the config at `path`: its stores,
-/// its remote-control identity and client registry are next to it, not in
-/// the default config directory. Two engines started under one account with
-/// `--config` files in different directories share none of them.
-pub fn set_active_config(path: &Path) {
-    // Where the file is, not where a relative name would later point if
-    // the working directory changed.
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let dir = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    *ACTIVE_CONFIG_DIR.write().unwrap_or_else(|e| e.into_inner()) = Some(dir);
-}
-
-/// Back to the default directory (tests only: an engine keeps its config).
-#[cfg(test)]
-pub(crate) fn clear_active_config() {
-    *ACTIVE_CONFIG_DIR.write().unwrap_or_else(|e| e.into_inner()) = None;
-}
-
-/// The config directory the stores live in: the active config's
-/// ([`set_active_config`]), else the default one.
+/// The default config directory: where the stores of an engine run without
+/// a config file of its own are.
 pub fn config_dir() -> Option<PathBuf> {
-    ACTIVE_CONFIG_DIR
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .or_else(|| {
-            crate::config::default_config_path()
-                .and_then(|path| path.parent().map(Path::to_path_buf))
-        })
+    crate::config::default_config_path().and_then(|path| path.parent().map(Path::to_path_buf))
+}
+
+/// Where one engine's stores are: next to the config it runs from (its
+/// `--config`, else the default one), and nowhere another engine of the
+/// same process can move them.
+///
+/// A handle on that engine's config path ([`RendererControl::stores`]), so a
+/// clone follows the path wherever it is set, and costs a reference count:
+/// loads on the audio thread's behalf carry one to their worker.
+///
+/// [`RendererControl::stores`]: crate::live_params::RendererControl::stores
+#[derive(Clone, Default)]
+pub struct StoreRoot(Option<std::sync::Arc<parking_lot::Mutex<Option<PathBuf>>>>);
+
+impl StoreRoot {
+    /// The root that follows `config_path`.
+    pub fn following(config_path: std::sync::Arc<parking_lot::Mutex<Option<PathBuf>>>) -> Self {
+        Self(Some(config_path))
+    }
+
+    /// The directory the stores are under: that of the config file, made
+    /// absolute (a relative `--config` names a file where it was given),
+    /// else the default config directory.
+    pub fn dir(&self) -> Option<PathBuf> {
+        let config = self.0.as_ref().and_then(|path| path.lock().clone());
+        match config {
+            Some(path) => {
+                let path = std::path::absolute(&path).unwrap_or(path);
+                Some(match path.parent() {
+                    Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+                    _ => PathBuf::from("."),
+                })
+            }
+            None => config_dir(),
+        }
+    }
+
+    /// The path to open for `handle` in this engine's `store`
+    /// ([`locate_in`]).
+    pub fn locate(&self, store: Store, handle: &str) -> PathBuf {
+        locate_in(self.dir().as_deref(), store, handle)
+    }
+}
+
+impl std::fmt::Debug for StoreRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("StoreRoot").field(&self.dir()).finish()
+    }
 }
 
 /// The folder of `store`, under `config_dir`.
@@ -215,15 +231,10 @@ pub fn store_dir(config_dir: &Path, store: Store) -> PathBuf {
     config_dir.join(store.name())
 }
 
-/// The path to open for `handle`: a bare name found in `store` is that file;
-/// anything else is the path it already was (a path given on the machine or
-/// in `config.yaml`, or a bare name relative to the working directory, as
-/// before the stores).
-pub fn locate(store: Store, handle: &str) -> PathBuf {
-    locate_in(config_dir().as_deref(), store, handle)
-}
-
-/// [`locate`] with the config directory given.
+/// The path to open for `handle` with the stores under `config_dir`: a bare
+/// name found in `store` is that file; anything else is the path it already
+/// was (a path given on the machine or in `config.yaml`, or a bare name
+/// relative to the working directory, as before the stores).
 pub fn locate_in(config_dir: Option<&Path>, store: Store, handle: &str) -> PathBuf {
     if let (Some(dir), Some(name)) = (config_dir, store_name(handle)) {
         let stored = store_dir(dir, store).join(name);
@@ -256,23 +267,47 @@ pub fn list(config_dir: &Path, store: Store) -> Vec<(String, u64)> {
 mod tests {
     use super::*;
 
-    /// An engine run from a config elsewhere keeps its stores there: a name
-    /// selected is found next to that config, not in the default directory.
+    /// Two engines of one process (a player with two sessions), each with
+    /// its own config: each finds names in its own stores, whichever was
+    /// made last, and a store root taken before the path is set follows it.
     #[test]
-    fn the_stores_follow_the_active_config() {
-        let dir = std::env::temp_dir().join(format!("active-config-{}", std::process::id()));
+    fn two_engines_of_one_process_keep_their_own_stores() {
+        let first = crate::test_support::fixture_control();
+        let second = crate::test_support::fixture_control();
+        let early = first.stores();
+        first.set_config_path(PathBuf::from("/srv/a/config.yaml"));
+        second.set_config_path(PathBuf::from("/srv/b/config.yaml"));
+        assert_eq!(early.dir().as_deref(), Some(Path::new("/srv/a")));
+        assert_eq!(first.stores().dir().as_deref(), Some(Path::new("/srv/a")));
+        assert_eq!(second.stores().dir().as_deref(), Some(Path::new("/srv/b")));
+    }
+
+    /// An engine run from a config elsewhere keeps its stores there: a name
+    /// selected is found next to that config, not in the default directory,
+    /// and another engine's root in the same process does not move it.
+    #[test]
+    fn each_engine_s_stores_follow_its_own_config() {
+        let dir = std::env::temp_dir().join(format!("store-root-{}", std::process::id()));
         let filters = store_dir(&dir, Store::Filters);
         std::fs::create_dir_all(&filters).unwrap();
         std::fs::write(filters.join("room.wav"), b"RIFF").unwrap();
-        set_active_config(&dir.join("config.yaml"));
-        assert_eq!(config_dir().as_deref(), Some(dir.as_path()));
-        assert_eq!(locate(Store::Filters, "room.wav"), filters.join("room.wav"));
+        let path = std::sync::Arc::new(parking_lot::Mutex::new(Some(dir.join("config.yaml"))));
+        let mine = StoreRoot::following(std::sync::Arc::clone(&path));
+        let other = StoreRoot::following(std::sync::Arc::new(parking_lot::Mutex::new(Some(
+            PathBuf::from("/elsewhere/config.yaml"),
+        ))));
+        assert_eq!(mine.dir().as_deref(), Some(dir.as_path()));
+        assert_eq!(other.dir().as_deref(), Some(Path::new("/elsewhere")));
+        assert_eq!(
+            mine.locate(Store::Filters, "room.wav"),
+            filters.join("room.wav")
+        );
         // A relative name is taken where it is now.
-        set_active_config(Path::new("config.yaml"));
+        *path.lock() = Some(PathBuf::from("config.yaml"));
         let here = std::env::current_dir().unwrap();
-        assert_eq!(config_dir().as_deref(), Some(here.as_path()));
-        clear_active_config();
-        assert_ne!(config_dir().as_deref(), Some(dir.as_path()));
+        assert_eq!(mine.dir().as_deref(), Some(here.as_path()));
+        // No config: the default directory.
+        assert_eq!(StoreRoot::default().dir(), config_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

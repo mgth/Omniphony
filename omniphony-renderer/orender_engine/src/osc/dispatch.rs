@@ -253,7 +253,7 @@ fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
     match d.hrtf_upload.end(d.src, chunks) {
         End::Complete { name, segments } => {
             // The active config's directory, as for the stores.
-            let dir = stores_config_dir()
+            let dir = stores_config_dir(&d.control)
                 .map(|dir| {
                     renderer::managed_files::store_dir(&dir, renderer::managed_files::Store::Hrtf)
                 })
@@ -478,16 +478,18 @@ fn log_expired_upload(expired: Option<hrtf_upload::Expired>) {
 /// or an `end` that is not for the sender's own transfer is refused to it,
 /// and changes nothing.
 fn file_upload_begin(d: &mut Dispatch) -> ControlOutcome {
-    let effects = d
-        .store_upload
-        .begin(d.src.clone(), d.msg, stores_config_dir().as_deref());
+    let effects = d.store_upload.begin(
+        d.src.clone(),
+        d.msg,
+        stores_config_dir(&d.control).as_deref(),
+    );
     d.apply(effects)
 }
 
-/// The directory the stores are under: the active config's directory
-/// (`managed_files::config_dir`), which is also where a selected name is
-/// looked up (`managed_files::locate`).
-fn stores_config_dir() -> Option<PathBuf> {
+/// The directory the stores are under: next to this engine's config
+/// (`RendererControl::stores`), which is also where its stages look a
+/// selected name up. Never another engine's of the same process.
+fn stores_config_dir(control: &RendererControl) -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(dir) = TEST_STORES_DIR
         .lock()
@@ -496,7 +498,7 @@ fn stores_config_dir() -> Option<PathBuf> {
     {
         return Some(dir);
     }
-    renderer::managed_files::config_dir()
+    control.stores().dir()
 }
 
 /// Where the listeners started by a test that holds the tests' serial lock
@@ -553,7 +555,7 @@ fn file_upload_refused(refusal: file_upload::Refusal) -> ControlOutcome {
 }
 
 fn file_list(d: &mut Dispatch) -> ControlOutcome {
-    let effects = file_upload::list(d.msg, stores_config_dir().as_deref());
+    let effects = file_upload::list(d.msg, stores_config_dir(&d.control).as_deref());
     d.apply(effects)
 }
 

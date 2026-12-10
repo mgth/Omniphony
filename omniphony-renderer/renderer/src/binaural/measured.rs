@@ -501,9 +501,12 @@ fn file_too_large(len: u64) -> String {
 /// The bytes of the SOFA file at `path` for the HRTF stage: refused unread
 /// when it is larger than [`HRTF_MAX_FILE_BYTES`], so that a room chosen as
 /// an HRTF set is never held in memory whole.
-pub fn read_hrtf_file(path: &str) -> Result<Vec<u8>, String> {
+pub fn read_hrtf_file(
+    path: &str,
+    stores: &crate::managed_files::StoreRoot,
+) -> Result<Vec<u8>, String> {
     // A bare name is a file of the engine's own HRTF store.
-    let file = crate::managed_files::locate(crate::managed_files::Store::Hrtf, path);
+    let file = stores.locate(crate::managed_files::Store::Hrtf, path);
     let len = std::fs::metadata(&file)
         .map_err(|e| format!("open SOFA '{path}': {e}"))?
         .len();
@@ -622,6 +625,7 @@ fn hrtf_shape_refusal(shape: &[usize], positions: &[f32], len: u64) -> Option<St
 #[cfg(feature = "sofa")]
 pub fn hrir_set_from_sofa(
     path: &str,
+    stores: &crate::managed_files::StoreRoot,
     sample_rate: u32,
     diffuse_field_eq: bool,
 ) -> anyhow::Result<super::hrir::HrirSet> {
@@ -629,7 +633,7 @@ pub fn hrir_set_from_sofa(
     // Its size asked before it is read: the reader below inflates the whole
     // of Data.IR at once, as doubles and again as floats, and a room's
     // responses chosen as an HRTF set do not fit in a small box's memory.
-    let bytes = read_hrtf_file(path).map_err(anyhow::Error::msg)?;
+    let bytes = read_hrtf_file(path, stores).map_err(anyhow::Error::msg)?;
     let len = bytes.len() as u64;
     let lazy = sofar::reader::LazySofa::open(&bytes)
         .map_err(|e| anyhow::anyhow!("open SOFA '{path}': {e}"))?;

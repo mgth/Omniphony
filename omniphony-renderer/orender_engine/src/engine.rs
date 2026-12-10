@@ -696,11 +696,6 @@ impl Engine {
             vbap_table,
             log_object_positions,
         } = setup;
-        // Its stores, remote-control identity and client registry go with
-        // the config it runs from, not the default directory.
-        if let Some(path) = config_yaml_path {
-            renderer::managed_files::set_active_config(path);
-        }
         let t_total = std::time::Instant::now();
         let loaded_cfg = config;
         // Client-visible profiles view (active name + list), applied to the

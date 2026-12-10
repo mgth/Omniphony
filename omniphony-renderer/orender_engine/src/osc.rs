@@ -743,7 +743,12 @@ impl OscSender {
             let dir = self
                 .remote_control_dir
                 .clone()
-                .or_else(renderer::managed_files::config_dir);
+                // Next to this engine's config (`RendererControl::stores`),
+                // never another engine's of the same process.
+                .or_else(|| match control.as_ref() {
+                    Some(control) => control.stores().dir(),
+                    None => renderer::managed_files::config_dir(),
+                });
             inbound::RemoteListener::open(addr, dir.as_deref())
         });
         let pairing = remote_listener.as_ref().map(inbound::RemoteListener::desk);

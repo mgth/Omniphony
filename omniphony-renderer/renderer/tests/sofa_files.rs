@@ -25,7 +25,12 @@ fn path_str(path: &Path) -> &str {
 }
 
 fn brir(path: &Path) -> anyhow::Result<BrirSet> {
-    BrirSet::from_sofa(path_str(path), RATE, &BrirLoadOptions::default())
+    BrirSet::from_sofa(
+        path_str(path),
+        &renderer::managed_files::StoreRoot::default(),
+        RATE,
+        &BrirLoadOptions::default(),
+    )
 }
 
 fn finite_brir(set: &BrirSet) -> bool {
@@ -69,8 +74,13 @@ fn free_field_hrir_files_load_as_a_direction_dependent_set() {
         "sofasonix_netcdf4.sofa",
     ] {
         let path = fixture(name);
-        let set = hrir_set_from_sofa(path_str(&path), RATE, true)
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let set = hrir_set_from_sofa(
+            path_str(&path),
+            &renderer::managed_files::StoreRoot::default(),
+            RATE,
+            true,
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(!set.is_empty(), "{name}");
         assert!(finite_hrir(&set), "{name}: non-finite HRIR");
         assert!(set.peak() > 0.0, "{name}: silent");
@@ -97,9 +107,14 @@ fn a_multispeaker_brir_file_loads_its_speakers() {
     };
     assert!((0..3).all(|e| energy(e) > 0.0), "every speaker sounds");
 
-    let err = hrir_set_from_sofa(path_str(&path), RATE, true)
-        .err()
-        .expect("not a free-field set");
+    let err = hrir_set_from_sofa(
+        path_str(&path),
+        &renderer::managed_files::StoreRoot::default(),
+        RATE,
+        true,
+    )
+    .err()
+    .expect("not a free-field set");
     assert!(
         err.to_string().contains("chunked_multispeaker_brir.sofa"),
         "{err}"
@@ -190,7 +205,12 @@ fn room_corners_with_unsupported_units_do_not_discard_the_brir() {
 fn load_or_refuse(path: &Path, what: &str) -> (bool, bool) {
     let p = path_str(path);
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
-    let hrir = match hrir_set_from_sofa(p, RATE, true) {
+    let hrir = match hrir_set_from_sofa(
+        p,
+        &renderer::managed_files::StoreRoot::default(),
+        RATE,
+        true,
+    ) {
         Ok(set) => {
             assert!(finite_hrir(&set), "{what}: non-finite HRIR set");
             true

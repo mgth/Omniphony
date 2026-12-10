@@ -1550,9 +1550,14 @@ pub const BRIR_MAX_FILE_BYTES: u64 = 4 << 30;
 impl BrirSet {
     /// Load a room-response SOFA file: its geometry, then the responses of
     /// the orientations `opts` keeps (see the module doc).
-    pub fn from_sofa(path: &str, engine_rate: u32, opts: &BrirLoadOptions) -> anyhow::Result<Self> {
+    pub fn from_sofa(
+        path: &str,
+        stores: &crate::managed_files::StoreRoot,
+        engine_rate: u32,
+        opts: &BrirLoadOptions,
+    ) -> anyhow::Result<Self> {
         // A bare name is a file of the engine's own HRTF store.
-        let file = crate::managed_files::locate(crate::managed_files::Store::Hrtf, path);
+        let file = stores.locate(crate::managed_files::Store::Hrtf, path);
         let bytes = crate::bounded_read::read(&file, BRIR_MAX_FILE_BYTES)
             .map_err(|e| anyhow::anyhow!("read '{path}': {e}"))?;
         Self::from_sofa_bytes(path, &bytes, engine_rate, opts)
@@ -2519,6 +2524,7 @@ mod tests {
         let load = |name: &str| {
             BrirSet::from_sofa(
                 dir.join(name).to_str().unwrap(),
+                &crate::managed_files::StoreRoot::default(),
                 48000,
                 &BrirLoadOptions::default(),
             )

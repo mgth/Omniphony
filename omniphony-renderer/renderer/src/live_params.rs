@@ -2072,7 +2072,8 @@ pub struct RendererControl {
 
     /// Path of the active config file, used by the save-config handler.
     /// Set after construction via `set_config_path()`.
-    pub config_path: Mutex<Option<PathBuf>>,
+    /// Shared with this engine's [`StoreRoot`](crate::managed_files::StoreRoot)s.
+    pub config_path: Arc<Mutex<Option<PathBuf>>>,
 
     /// Diagnostic: did the active config path actually load, or did the host
     /// silently fall back to defaults? One of "loaded"/"missing"/"parse_error",
@@ -2296,7 +2297,7 @@ impl RendererControl {
             geometry_generation: std::sync::atomic::AtomicU64::new(0),
             options_epoch: std::sync::atomic::AtomicU64::new(0),
             clip_pending: AtomicI32::new(-1),
-            config_path: Mutex::new(None),
+            config_path: Arc::new(Mutex::new(None)),
             config_status: Mutex::new(None),
             bridge_error: Mutex::new(None),
             host_abi: Mutex::new(None),
@@ -2693,6 +2694,12 @@ impl RendererControl {
     /// config mismatches.
     pub fn config_path(&self) -> Option<PathBuf> {
         self.config_path.lock().clone()
+    }
+
+    /// Where this engine's stores are: next to its config, whenever that is
+    /// set, and only this engine's.
+    pub fn stores(&self) -> crate::managed_files::StoreRoot {
+        crate::managed_files::StoreRoot::following(Arc::clone(&self.config_path))
     }
 
     /// Record whether the active config path actually loaded (see field docs).

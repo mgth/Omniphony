@@ -1846,7 +1846,7 @@ fn object_test_clip(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Con
             .sample_rate
             .load(std::sync::atomic::Ordering::Relaxed)
             .max(1);
-        match renderer::object_test::clip::load(&path, rate) {
+        match renderer::object_test::clip::load(&path, &ctx.renderer.stores(), rate) {
             Ok(clip) => {
                 let name = std::path::Path::new(&clip.path)
                     .file_name()
