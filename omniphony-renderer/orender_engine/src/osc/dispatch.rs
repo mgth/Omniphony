@@ -33,6 +33,7 @@ use super::transport::{
     broadcast_string, resolve_register_addr, send_diag_state, send_message_to_client,
     send_metering_state, send_update_to_client,
 };
+use runtime_control::file_upload::{self, FileUpload};
 
 /// What became of a control message, for its sender
 /// ([`osc_contract::STATE_CONTROL_ERROR`]).
@@ -74,6 +75,7 @@ pub(crate) struct Dispatch<'a> {
     host: Option<&'a Arc<dyn HostControlHandler>>,
     realtime_seq: &'a mut RealtimeSeqState,
     hrtf_upload: &'a mut HrtfUpload<Peer>,
+    store_upload: &'a mut FileUpload<Peer>,
     socket: &'a Arc<UdpSocket>,
     clients: &'a Arc<OscClientRegistry>,
     gaintable_cache: &'a Arc<GaintableCache>,
@@ -153,6 +155,10 @@ pub(crate) static ENGINE_COMMANDS: &[Command<EngineHandler>] = &[
         osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
         hrtf_upload_end,
     ),
+    Command::exact(osc_contract::CONTROL_FILE_UPLOAD_BEGIN, file_upload_begin),
+    Command::exact(osc_contract::CONTROL_FILE_UPLOAD_CHUNK, file_upload_chunk),
+    Command::exact(osc_contract::CONTROL_FILE_UPLOAD_END, file_upload_end),
+    Command::exact(osc_contract::CONTROL_FILE_LIST, file_list),
     Command::any(
         &[
             osc_contract::CONTROL_PROFILE_SWITCH,
@@ -463,6 +469,117 @@ fn log_expired_upload(expired: Option<hrtf_upload::Expired>) {
     }
 }
 
+/// Upload into one of the engine's stores (`runtime_control::file_upload`,
+/// which says whose a transfer is and how it ends). The outcome of a
+/// transfer is published to every client on `/state/file/upload`; a chunk
+/// or an `end` that is not for the sender's own transfer is refused to it,
+/// and changes nothing.
+fn file_upload_begin(d: &mut Dispatch) -> ControlOutcome {
+    let effects = d
+        .store_upload
+        .begin(d.src.clone(), d.msg, stores_config_dir().as_deref());
+    d.apply(effects)
+}
+
+/// The directory the stores are under: the default config directory, which
+/// is also where a selected name is looked up (`managed_files::locate`).
+fn stores_config_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_STORES_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Some(dir);
+    }
+    renderer::managed_files::config_dir()
+}
+
+/// Where the listeners started by a test that holds the tests' serial lock
+/// keep their stores, instead of the user's configuration.
+#[cfg(test)]
+pub(crate) static TEST_STORES_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+fn file_upload_chunk(d: &mut Dispatch) -> ControlOutcome {
+    match d.store_upload.chunk(d.src, d.msg) {
+        Ok(effects) => d.apply(effects),
+        Err(refusal) => file_upload_refused(refusal),
+    }
+}
+
+fn file_upload_end(d: &mut Dispatch) -> ControlOutcome {
+    match d.store_upload.end(d.src, d.msg) {
+        Ok(effects) => d.apply(effects),
+        Err(refusal) => file_upload_refused(refusal),
+    }
+}
+
+fn file_upload_refused(refusal: file_upload::Refusal) -> ControlOutcome {
+    match refusal {
+        file_upload::Refusal::NoTransfer => ControlOutcome::invalid(UPLOAD_NONE),
+        file_upload::Refusal::NotOwner => ControlOutcome::NotAllowed(UPLOAD_NOT_OWNER.into()),
+        file_upload::Refusal::Malformed(reason) => ControlOutcome::invalid(reason),
+    }
+}
+
+fn file_list(d: &mut Dispatch) -> ControlOutcome {
+    let effects = file_upload::list(d.msg, stores_config_dir().as_deref());
+    d.apply(effects)
+}
+
+impl Dispatch<'_> {
+    fn apply(&self, effects: ControlEffects) -> ControlOutcome {
+        apply_control_effects(
+            effects,
+            self.control,
+            self.host,
+            self.socket,
+            self.clients,
+            self.gaintable_cache,
+        )
+    }
+}
+
+/// The listener waited `wait` for a packet, which it has not dispatched yet:
+/// drop the store upload it waited the idle time for in all, and say so.
+pub(crate) fn store_upload_waited(
+    upload: &mut FileUpload<Peer>,
+    wait: std::time::Duration,
+    socket: &Arc<UdpSocket>,
+    clients: &Arc<OscClientRegistry>,
+) {
+    publish_expired_upload(upload.waited(wait), socket, clients);
+}
+
+/// A stream connection closed, and everything it sent has been dispatched:
+/// drop its store upload, and say so.
+pub(crate) fn store_upload_peer_closed(
+    upload: &mut FileUpload<Peer>,
+    peer: &Peer,
+    socket: &Arc<UdpSocket>,
+    clients: &Arc<OscClientRegistry>,
+) {
+    publish_expired_upload(upload.closed(peer), socket, clients);
+}
+
+/// An expired upload's effects are its outcome and a log line, nothing that
+/// needs the renderer.
+fn publish_expired_upload(
+    effects: Option<ControlEffects>,
+    socket: &Arc<UdpSocket>,
+    clients: &Arc<OscClientRegistry>,
+) {
+    let Some(effects) = effects else { return };
+    for update in effects.broadcasts {
+        if let BroadcastValue::Args(args) = update.value {
+            broadcast_args(socket, clients, &update.addr, args);
+        }
+    }
+    if let Some(message) = effects.log_message {
+        log::warn!("{message}");
+    }
+}
+
 /// Named config profiles: switch / create / delete / rename
 /// (docs/config-profiles.md). In the engine's table, so the profile
 /// addresses never fall through to the host.
@@ -485,6 +602,7 @@ pub(crate) fn handle_control_message(
     host: Option<&Arc<dyn HostControlHandler>>,
     realtime_seq: &mut RealtimeSeqState,
     hrtf_upload: &mut HrtfUpload<Peer>,
+    store_upload: &mut FileUpload<Peer>,
     socket: &Arc<UdpSocket>,
     clients: &Arc<OscClientRegistry>,
     gaintable_cache: &Arc<GaintableCache>,
@@ -524,6 +642,7 @@ pub(crate) fn handle_control_message(
             host,
             realtime_seq,
             hrtf_upload,
+            store_upload,
             socket,
             clients,
             gaintable_cache,
@@ -1142,6 +1261,7 @@ mod hrtf_upload_tests {
     struct Engine {
         control: Arc<RendererControl>,
         upload: HrtfUpload<Peer>,
+        store_upload: FileUpload<Peer>,
         socket: Arc<UdpSocket>,
         host: Option<Arc<dyn HostControlHandler>>,
     }
@@ -1151,6 +1271,7 @@ mod hrtf_upload_tests {
             Self {
                 control: fixture_control(),
                 upload: HrtfUpload::default(),
+                store_upload: FileUpload::default(),
                 socket: Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
                 host: None,
             }
@@ -1167,6 +1288,7 @@ mod hrtf_upload_tests {
                 self.host.as_ref(),
                 &mut RealtimeSeqState::default(),
                 &mut self.upload,
+                &mut self.store_upload,
                 &self.socket,
                 &Arc::new(OscClientRegistry::new(std::time::Duration::from_secs(60))),
                 &Arc::new(GaintableCache::new()),
@@ -1630,6 +1752,7 @@ mod lifecycle_tests {
             None,
             &mut RealtimeSeqState::default(),
             &mut HrtfUpload::default(),
+            &mut FileUpload::default(),
             &socket,
             &Arc::new(OscClientRegistry::new(std::time::Duration::from_secs(60))),
             &Arc::new(GaintableCache::new()),
@@ -1673,6 +1796,7 @@ mod lifecycle_tests {
             None,
             &mut RealtimeSeqState::default(),
             &mut HrtfUpload::default(),
+            &mut FileUpload::default(),
             &socket,
             &Arc::new(OscClientRegistry::new(std::time::Duration::from_secs(60))),
             &Arc::new(GaintableCache::new()),
@@ -1799,6 +1923,7 @@ mod notify_tests {
             None,
             &mut RealtimeSeqState::default(),
             &mut HrtfUpload::default(),
+            &mut FileUpload::default(),
             &wire.engine,
             &wire.clients,
             &wire.gaintable_cache,

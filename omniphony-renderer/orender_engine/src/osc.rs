@@ -37,7 +37,7 @@ pub use self::telemetry::MeterTimings;
 use self::client_registry::OscClientRegistry;
 use self::dispatch::{
     ControlOutcome, RealtimeSeqState, handle_control_message, hrtf_upload_peer_closed,
-    hrtf_upload_waited,
+    hrtf_upload_waited, store_upload_peer_closed, store_upload_waited,
 };
 use self::export::{broadcast_live_state, send_live_state_to};
 use self::gaintable::GaintableCache;
@@ -760,6 +760,10 @@ impl OscSender {
                 let mut hrtf_upload = hrtf_upload::HrtfUpload::with_idle_timeout(
                     hrtf_upload::listener_idle_timeout(),
                 );
+                // The upload into a store in progress, if any: the same.
+                let mut store_upload = runtime_control::file_upload::FileUpload::with_idle_timeout(
+                    hrtf_upload::listener_idle_timeout(),
+                );
                 let mut measurement = control.as_ref().map(|ctrl|
                     measurement::Service::new(Arc::clone(ctrl), instance_epoch, host_handler.clone()));
                 // Serialized gain table is cached here and shared with the
@@ -929,10 +933,13 @@ impl OscSender {
                     let received = inbound.recv_timeout(Duration::from_millis(200));
                     // Before the packet is dispatched: one that comes after
                     // an upload's idle time does not revive it.
-                    hrtf_upload_waited(&mut hrtf_upload, wait_started.elapsed());
+                    let waited = wait_started.elapsed();
+                    hrtf_upload_waited(&mut hrtf_upload, waited);
+                    store_upload_waited(&mut store_upload, waited, &socket, &clients);
                     match received {
                         Ok(inbound::Inbound::Closed(peer)) => {
                             hrtf_upload_peer_closed(&mut hrtf_upload, &peer);
+                            store_upload_peer_closed(&mut store_upload, &peer, &socket, &clients);
                         }
                         Ok(inbound::Inbound::Packet { bytes, from }) => {
                             let src = &from;
@@ -1093,6 +1100,7 @@ impl OscSender {
                                             host_handler.as_ref(),
                                             &mut realtime_seq,
                                             &mut hrtf_upload,
+                                            &mut store_upload,
                                             &socket,
                                             &clients,
                                             &gaintable_cache,
