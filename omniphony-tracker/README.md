@@ -9,7 +9,9 @@ use, as an OSC sender (`--output osc`), built from this directory.
 
 Sources:
 
-- `nx`: the **Waves Nx Head Tracker** over Bluetooth LE (BlueZ on Linux).
+- `nx`: the **Waves Nx Head Tracker** over Bluetooth LE, on Linux (BlueZ).
+  Not on Windows and macOS yet: there `--source nx` ends with an `error`
+  status.
 - `sony`: the JSON feed of the third-party **Sony Head Tracker** app, one
   UTF-8 JSON datagram per sample on UDP `127.0.0.1:4243`.
 
@@ -33,7 +35,7 @@ omniphony-tracker run --source nx|sony --output stdio|osc [options]
 |--------|---------|---------|
 | `--source nx\|sony` | (required) | which tracker to read |
 | `--output stdio\|osc` | `stdio` | line protocol on stdout, or OSC over UDP |
-| `--nx-address ADDR` | discover by name | nx: force the device by MAC address (on macOS: the peripheral UUID) |
+| `--nx-address ADDR` | discover by name | nx: force the device by MAC address |
 | `--nx-name TEXT` | `nx tracker` | nx: substring of the advertised name (case-insensitive) |
 | `--nx-scan-secs N` | `10` | nx: length of each scan before retrying |
 | `--nx-rate HZ` | `50` | nx: notification rate requested from the tracker (useful 20–100) |
@@ -129,6 +131,12 @@ other non-`receiving` status) that separates two streams of poses.
 Pair and trust the tracker once with `bluetoothctl` (`power on`, `scan on`,
 `pair <MAC>`, `trust <MAC>`); `trust` lets it reconnect after sleep. The
 helper talks to BlueZ over D-Bus and needs no extra privileges.
+
+BlueZ's `Disconnect` drops the link for every application, so the helper only
+releases a link its own request brought up, as BlueZ's answers and signals
+show it; a link found up, or brought up by another application (another
+helper streaming from the same tracker), is left up. Its notification
+subscription is released whenever it leaves a tracker.
 
 The `a015` notification carries a unit quaternion as four little-endian
 `int16` in Q1.14 (`x, y, z, w`) followed by a constant `00 03`. The start

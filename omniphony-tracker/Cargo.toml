@@ -18,8 +18,9 @@ path = "src/main.rs"
 
 [features]
 default = ["nx"]
-# Waves Nx Head Tracker over Bluetooth LE. Pulls btleplug (BlueZ/D-Bus on
-# Linux) and tokio; without it the helper only has the `sony` source.
+# Waves Nx Head Tracker over Bluetooth LE, on Linux (BlueZ over D-Bus).
+# Pulls btleplug and tokio there; elsewhere it adds nothing, and `--source
+# nx` ends with an error. Without it the helper only has the `sony` source.
 nx = [
     "dep:btleplug",
     "dep:tokio",
@@ -43,12 +44,6 @@ serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-btleplug = { version = "0.13.5", optional = true }
-futures = { version = "0.3", optional = true }
-thiserror = { version = "2", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"], optional = true }
-uuid = { version = "1", optional = true }
-
 # The shutdown deadline's immediate exit (no stdio flush).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -65,8 +60,16 @@ windows-sys = { version = "0.61", features = [
     "Wdk_Storage_FileSystem",
 ] }
 
-# Nx tests build BlueZ errors as btleplug's BlueZ backend reports them.
-# Optional so a Sony-only build (no `nx`) needs no D-Bus development files.
+# The Nx source's Bluetooth stack: Linux only for now (the Windows and macOS
+# backends come later). Optional so a Sony-only build (no `nx`) needs no
+# D-Bus development files.
 [target.'cfg(target_os = "linux")'.dependencies]
+btleplug = { version = "0.13.5", optional = true }
+futures = { version = "0.3", optional = true }
+thiserror = { version = "2", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"], optional = true }
+uuid = { version = "1", optional = true }
+# Errors built as btleplug's BlueZ backend reports them (tests), and the
+# device's own D-Bus object (ownership of its link, its services).
 bluez-async = { version = "0.9", optional = true }
 dbus = { version = "0.9", optional = true }

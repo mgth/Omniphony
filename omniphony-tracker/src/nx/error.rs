@@ -9,7 +9,7 @@ pub enum NxError {
     NoAdapter,
 
     #[error(
-        "no tracker found with a name containing {0:?} — try `omniphony-tracker scan` or pass --nx-address"
+        "no tracker found with a name containing {0:?} — pass --nx-address with the MAC address `bluetoothctl devices` shows"
     )]
     NotFound(String),
 
@@ -28,7 +28,6 @@ pub enum NxError {
     #[error("the tracker's services were not resolved within {0} s")]
     ServicesTimeout(u64),
 
-    #[cfg(target_os = "linux")]
     #[error("reading the device's state from BlueZ failed: {0}")]
     Bus(String),
 

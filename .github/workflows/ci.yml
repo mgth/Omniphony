@@ -300,8 +300,8 @@ jobs:
       # tests spawn the built binary on loopback and against a simulated BlueZ
       # (tests/bluez.rs, on a private dbus-daemon); no tracker is needed. Both
       # feature sets are tested: the default one (the `nx` Bluetooth source,
-      # btleplug and tokio, what the releases ship) and the `sony`-only one
-      # without them.
+      # btleplug and tokio, what the releases ship; Linux only so far) and
+      # the `sony`-only one without them.
       - name: Build the head-tracker helper
         working-directory: omniphony-tracker
         run: cargo build --locked
@@ -657,15 +657,12 @@ jobs:
         working-directory: omniphony-studio-egui
         run: cargo test --workspace --locked --no-fail-fast
 
-      # The head-tracker helper ships beside orender here too; its default
-      # build takes btleplug's CoreBluetooth backend, which only this job
-      # compiles. No tracker is needed by the tests.
+      # The head-tracker helper ships beside orender here too. No tracker is
+      # needed by the tests.
       - name: Test the head-tracker helper (macOS arm64)
         if: ${{ !cancelled() }}
         working-directory: omniphony-tracker
-        run: |
-          cargo test --locked --no-fail-fast --no-default-features
-          cargo test --locked --no-fail-fast
+        run: cargo test --locked --no-fail-fast
 
   build-windows:
     # Windows x64 build and test gate. On Windows cpal always pulls its ASIO backend
@@ -751,17 +748,8 @@ jobs:
         working-directory: omniphony-studio-egui
         run: cargo test --workspace --locked --no-fail-fast
 
-      # The head-tracker helper ships beside orender here too; its default
-      # build takes btleplug's WinRT backend, which only this job compiles.
-      # No tracker is needed by the tests. The default build runs last, so
-      # the executable the import check below reads is the shipped one.
-      # Two steps, not two lines of one: PowerShell takes the step's exit
-      # code from its last command, so a failed first run would pass.
-      - name: Test the head-tracker helper without the Bluetooth source (Windows x64)
-        if: ${{ !cancelled() }}
-        working-directory: omniphony-tracker
-        run: cargo test --locked --no-fail-fast --no-default-features
-
+      # The head-tracker helper ships beside orender here too. No tracker is
+      # needed by the tests.
       - name: Test the head-tracker helper (Windows x64)
         if: ${{ !cancelled() }}
         working-directory: omniphony-tracker

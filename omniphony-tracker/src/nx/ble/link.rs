@@ -1,0 +1,636 @@
+//! The tracker's BlueZ device object, followed on a D-Bus connection of its
+//! own: whether its link is up, how many times it came up, and which of those
+//! links a request of this process brought up.
+//!
+//! BlueZ's `Disconnect` is device-wide: it drops every client's link and
+//! cancels a connection whoever asked for it. So a link is only released here
+//! when it is shown to be this process's, and the proof has to come from
+//! BlueZ itself:
+//!
+//! - `Connect` is sent here, followed at once by a read of `Connected` on the
+//!   same connection. BlueZ handles the two in order, and answers a request
+//!   it does not carry out (the link is already up: success; another client's
+//!   is being made: `InProgress`) before it reads the property. A request
+//!   still unanswered when the read comes back is one BlueZ is carrying out:
+//!   the link it brings up is this process's. One answered at once is not,
+//!   whoever's the link is (another client may have connected the device
+//!   between a look at its state and the request).
+//! - Every change of `Connected` is followed from the device's own signals,
+//!   so a link lost and brought up again by another client, even between two
+//!   looks, is a new link ([`LinkState::generation`]), not this process's.
+//! - [`DeviceLink::sync`] reads `Connected` on the same connection as the
+//!   signals: once it answers, every change before it has been seen. Nothing
+//!   else is queued in front of it (the adapter-wide event stream can lag
+//!   behind its own property reads).
+//!
+//! The request is never abandoned half way: until its read answers, nothing is
+//! known of whose link comes up, and an unknown link is not this process's.
+
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use btleplug::api::Peripheral as _;
+use btleplug::platform::Peripheral;
+use dbus::Message;
+use dbus::arg::{PropMap, Variant, prop_cast};
+use dbus::channel::{BusType, Channel};
+use tokio::sync::{oneshot, watch};
+
+use crate::nx::error::NxError;
+
+const BLUEZ: &str = "org.bluez";
+const DEVICE: &str = "org.bluez.Device1";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+/// How long BlueZ has to answer a request's read, a [`DeviceLink::sync`] or
+/// a `Disconnect`; also how long opening the watch may take.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the watch's thread waits for the bus before it looks for new
+/// commands.
+const POLL: Duration = Duration::from_millis(5);
+
+/// What is known of the device's link.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkState {
+    pub connected: bool,
+    /// How many times the link came up since the watch began: a link is
+    /// known by the generation it came up in.
+    pub generation: u64,
+    /// The generation a request of this process brought up.
+    pub ours: Option<u64>,
+    /// BlueZ is making the link for a request of this process.
+    pub pending: bool,
+    /// The device's object, or BlueZ, is gone: its link with it.
+    pub gone: bool,
+    /// How many requests of this process BlueZ took and then failed.
+    pub failures: u64,
+}
+
+impl LinkState {
+    /// Whether the link is up, in generation `generation`.
+    pub fn holds(&self, generation: u64) -> bool {
+        self.connected && !self.gone && self.generation == generation
+    }
+
+    /// Whether the link up now is one a request of this process brought up.
+    pub fn ours_up(&self) -> bool {
+        self.ours.is_some_and(|g| self.holds(g))
+    }
+}
+
+/// How BlueZ took a request for the link ([`DeviceLink::request`]).
+#[derive(Debug)]
+pub enum Started {
+    /// BlueZ is making the link for this request: it is this process's.
+    Pending,
+    /// The link was up already, whoever's it is.
+    Up,
+    /// Another client's request is being carried out.
+    Elsewhere,
+    /// Refused.
+    Refused(btleplug::Error),
+    /// BlueZ did not answer in time: whose link comes up is unknown, and so
+    /// not this process's.
+    Unknown,
+}
+
+/// The watch of one device; clones share it. Its thread ends with the last.
+#[derive(Clone)]
+pub struct DeviceLink {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    commands: Sender<Command>,
+    state: watch::Receiver<LinkState>,
+    /// Why the last request BlueZ took failed, until it is read.
+    failure: Arc<Mutex<Option<btleplug::Error>>>,
+}
+
+enum Command {
+    Request(oneshot::Sender<Started>),
+    Disconnect(oneshot::Sender<Result<(), btleplug::Error>>),
+    Sync(oneshot::Sender<Result<LinkState, NxError>>),
+}
+
+impl DeviceLink {
+    /// Follow `target` from now on.
+    pub async fn open(target: &Peripheral) -> Result<Self, NxError> {
+        let path = format!("/org/bluez/{}", target.id());
+        let (commands, inbox) = std::sync::mpsc::channel();
+        let (opened, opening) = oneshot::channel();
+        let failure = Arc::new(Mutex::new(None));
+        let failed = Arc::clone(&failure);
+        std::thread::Builder::new()
+            .name("bluez-device".into())
+            .spawn(move || match Watcher::open(path, failed) {
+                Ok((watcher, state)) => {
+                    let _ = opened.send(Ok(state));
+                    watcher.run(inbox);
+                }
+                Err(e) => {
+                    let _ = opened.send(Err(e));
+                }
+            })
+            .map_err(NxError::Output)?;
+        let state = match tokio::time::timeout(REPLY_TIMEOUT * 2, opening).await {
+            Ok(Ok(opened)) => opened?,
+            Ok(Err(_)) => return Err(NxError::Bus("the device watch ended".into())),
+            Err(_) => return Err(NxError::Bus("BlueZ did not answer in time".into())),
+        };
+        Ok(Self {
+            inner: Arc::new(Inner {
+                commands,
+                state,
+                failure,
+            }),
+        })
+    }
+
+    /// What is known now, from the signals seen so far.
+    pub fn state(&self) -> LinkState {
+        *self.inner.state.borrow()
+    }
+
+    /// Resolves when the state changes.
+    pub fn changes(&self) -> watch::Receiver<LinkState> {
+        self.inner.state.clone()
+    }
+
+    /// Why the last request BlueZ took then failed, once.
+    pub fn take_failure(&self) -> Option<btleplug::Error> {
+        self.inner
+            .failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    async fn ask<T>(&self, command: impl FnOnce(oneshot::Sender<T>) -> Command) -> Option<T> {
+        let (tx, rx) = oneshot::channel();
+        self.inner.commands.send(command(tx)).ok()?;
+        rx.await.ok()
+    }
+
+    /// Ask BlueZ for the link, and learn whose it will be. Never abandoned
+    /// half way (see the module's notes); bounded by BlueZ's answer to a
+    /// read.
+    pub async fn request(&self) -> Started {
+        self.ask(Command::Request).await.unwrap_or(Started::Unknown)
+    }
+
+    /// BlueZ's device-wide `Disconnect`: also cancels a connection being made.
+    pub async fn disconnect(&self) -> Result<(), NxError> {
+        match self.ask(Command::Disconnect).await {
+            Some(result) => Ok(result?),
+            None => Err(NxError::Bus("the device watch ended".into())),
+        }
+    }
+
+    /// The state once every change BlueZ signalled before now is seen.
+    pub async fn sync(&self) -> Result<LinkState, NxError> {
+        self.ask(Command::Sync)
+            .await
+            .unwrap_or_else(|| Err(NxError::Bus("the device watch ended".into())))
+    }
+}
+
+/// The thread's side: the connection, and what is waited for on it.
+struct Watcher {
+    channel: Channel,
+    path: String,
+    state: LinkState,
+    publish: watch::Sender<LinkState>,
+    failure: Arc<Mutex<Option<btleplug::Error>>>,
+    request: Request,
+    /// Calls sent and not answered yet, by serial.
+    waiting: HashMap<u32, Waiter>,
+}
+
+enum Request {
+    Idle,
+    /// `Connect` and the read after it are sent.
+    Asked {
+        connect: u32,
+        answer: Option<Result<(), btleplug::Error>>,
+        reply: oneshot::Sender<Started>,
+    },
+    /// BlueZ is carrying the request out.
+    Pending {
+        connect: u32,
+    },
+}
+
+enum Waiter {
+    /// The answer to `Connect`: handled by [`Request`].
+    Connect,
+    /// The read that follows `Connect`.
+    RequestRead,
+    Disconnect(oneshot::Sender<Result<(), btleplug::Error>>),
+    Sync(oneshot::Sender<Result<LinkState, NxError>>),
+}
+
+impl Watcher {
+    fn open(
+        path: String,
+        failure: Arc<Mutex<Option<btleplug::Error>>>,
+    ) -> Result<(Self, watch::Receiver<LinkState>), NxError> {
+        let bus = |e: dbus::Error| NxError::Bus(e.to_string());
+        let mut channel = Channel::get_private(BusType::System).map_err(bus)?;
+        channel.set_watch_enabled(true);
+        // Signals before the first read: a change between the two is seen.
+        for rule in [
+            format!(
+                "type='signal',sender='{BLUEZ}',path='{path}',interface='{PROPERTIES}',member='PropertiesChanged'"
+            ),
+            format!(
+                "type='signal',sender='{BLUEZ}',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved',arg0='{path}'"
+            ),
+            format!(
+                "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{BLUEZ}'"
+            ),
+        ] {
+            let add = Message::new_method_call(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "AddMatch",
+            )
+            .map_err(NxError::Bus)?
+            .append1(rule);
+            channel
+                .send_with_reply_and_block(add, REPLY_TIMEOUT)
+                .map_err(bus)?;
+        }
+        let read = channel
+            .send_with_reply_and_block(read_connected(&path)?, REPLY_TIMEOUT)
+            .map_err(bus)?;
+        let connected = read
+            .read1::<Variant<bool>>()
+            .map_err(|e| NxError::Bus(e.to_string()))?
+            .0;
+        let state = LinkState {
+            connected,
+            ..LinkState::default()
+        };
+        let (publish, receiver) = watch::channel(state);
+        let watcher = Self {
+            channel,
+            path,
+            state,
+            publish,
+            failure,
+            request: Request::Idle,
+            waiting: HashMap::new(),
+        };
+        // Signals that came with the read are handled by the loop.
+        Ok((watcher, receiver))
+    }
+
+    fn run(mut self, inbox: Receiver<Command>) {
+        loop {
+            loop {
+                match inbox.try_recv() {
+                    Ok(command) => self.command(command),
+                    Err(TryRecvError::Empty) => break,
+                    // The last handle is gone.
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+            if self.channel.read_write(Some(POLL)).is_err() {
+                self.gone();
+                self.publish();
+                self.fail_all();
+                // Answer what comes, until the last handle goes.
+                while let Ok(command) = inbox.recv() {
+                    self.command(command);
+                    self.fail_all();
+                }
+                return;
+            }
+            while let Some(message) = self.channel.pop_message() {
+                self.message(message);
+            }
+            self.publish();
+        }
+    }
+
+    /// Make the state known. Also done before any answer goes out, so that a
+    /// caller that has its answer sees the state it was given in.
+    fn publish(&self) {
+        self.publish.send_if_modified(|published| {
+            let changed = *published != self.state;
+            *published = self.state;
+            changed
+        });
+    }
+
+    fn send(&mut self, message: Message, waiter: Waiter) -> bool {
+        match self.channel.send(message) {
+            Ok(serial) => {
+                self.waiting.insert(serial, waiter);
+                true
+            }
+            Err(()) => false,
+        }
+    }
+
+    fn command(&mut self, command: Command) {
+        match command {
+            Command::Request(reply) => {
+                match self.request {
+                    // BlueZ is still carrying out the one asked for before:
+                    // asking again would only lose track of it.
+                    Request::Pending { .. } => {
+                        let _ = reply.send(Started::Pending);
+                        return;
+                    }
+                    // One request at a time; its caller has the answer.
+                    Request::Asked { .. } => {
+                        let _ = reply.send(Started::Unknown);
+                        return;
+                    }
+                    Request::Idle => {}
+                }
+                let Ok(connect) = Message::new_method_call(BLUEZ, &*self.path, DEVICE, "Connect")
+                else {
+                    let _ = reply.send(Started::Unknown);
+                    return;
+                };
+                let Ok(read) = read_connected(&self.path) else {
+                    let _ = reply.send(Started::Unknown);
+                    return;
+                };
+                let Ok(serial) = self.channel.send(connect) else {
+                    let _ = reply.send(Started::Unknown);
+                    return;
+                };
+                self.waiting.insert(serial, Waiter::Connect);
+                if !self.send(read, Waiter::RequestRead) {
+                    let _ = reply.send(Started::Unknown);
+                    return;
+                }
+                self.request = Request::Asked {
+                    connect: serial,
+                    answer: None,
+                    reply,
+                };
+            }
+            // A send that fails drops the reply: its caller hears the watch
+            // is over.
+            Command::Disconnect(reply) => {
+                match Message::new_method_call(BLUEZ, &*self.path, DEVICE, "Disconnect") {
+                    Ok(message) => {
+                        self.send(message, Waiter::Disconnect(reply));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(btleplug::Error::Other(e.into())));
+                    }
+                }
+            }
+            Command::Sync(reply) => match read_connected(&self.path) {
+                Ok(read) => {
+                    self.send(read, Waiter::Sync(reply));
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            },
+        }
+    }
+
+    fn message(&mut self, mut message: Message) {
+        match message.msg_type() {
+            dbus::MessageType::Signal => self.signal(&message),
+            dbus::MessageType::MethodReturn | dbus::MessageType::Error => {
+                let Some(serial) = message.get_reply_serial() else {
+                    return;
+                };
+                if let Some(waiter) = self.waiting.remove(&serial) {
+                    self.answer(waiter, serial, &mut message);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn signal(&mut self, message: &Message) {
+        match message.member().as_deref() {
+            Some("PropertiesChanged") => {
+                let Ok((interface, changed, _)) = message.read3::<&str, PropMap, Vec<String>>()
+                else {
+                    return;
+                };
+                if interface == DEVICE
+                    && let Some(&connected) = prop_cast::<bool>(&changed, "Connected")
+                {
+                    self.connected(connected);
+                }
+            }
+            // The device's object (`arg0` matched) or BlueZ itself.
+            Some("InterfacesRemoved") => {
+                if let Ok((_, interfaces)) = message.read2::<dbus::Path, Vec<String>>()
+                    && interfaces.iter().any(|i| i == DEVICE)
+                {
+                    self.gone();
+                }
+            }
+            Some("NameOwnerChanged") => {
+                if let Ok((_, _, new)) = message.read3::<&str, &str, &str>()
+                    && new.is_empty()
+                {
+                    self.gone();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The link is (still) up or down, as BlueZ said.
+    fn connected(&mut self, connected: bool) {
+        if connected && !self.state.connected {
+            self.state.generation += 1;
+            if matches!(self.request, Request::Pending { .. }) {
+                self.state.ours = Some(self.state.generation);
+            }
+        }
+        self.state.connected = connected;
+    }
+
+    fn gone(&mut self) {
+        self.state.gone = true;
+        self.state.connected = false;
+        self.state.pending = false;
+        self.request = Request::Idle;
+    }
+
+    /// Every caller is told the watch is over.
+    fn fail_all(&mut self) {
+        for (_, waiter) in self.waiting.drain() {
+            match waiter {
+                Waiter::Disconnect(reply) => {
+                    let _ = reply.send(Err(btleplug::Error::NotConnected));
+                }
+                Waiter::Sync(reply) => {
+                    let _ = reply.send(Err(NxError::Bus("the bus connection closed".into())));
+                }
+                Waiter::Connect | Waiter::RequestRead => {}
+            }
+        }
+        if let Request::Asked { reply, .. } = std::mem::replace(&mut self.request, Request::Idle) {
+            let _ = reply.send(Started::Unknown);
+        }
+    }
+
+    /// What a read of `Connected` says, applied: `None` if it failed. An
+    /// object that does not exist is a device gone.
+    fn read(&mut self, message: &mut Message) -> Option<bool> {
+        if let Err(e) = message.as_result() {
+            if e.name() == Some("org.freedesktop.DBus.Error.UnknownObject") {
+                self.gone();
+                return Some(false);
+            }
+            return None;
+        }
+        let connected = message.read1::<Variant<bool>>().ok()?.0;
+        // A change missed between two signals (there should be none).
+        self.connected(connected);
+        Some(connected)
+    }
+
+    fn answer(&mut self, waiter: Waiter, serial: u32, message: &mut Message) {
+        match waiter {
+            Waiter::Connect => self.connect_answered(serial, message),
+            Waiter::RequestRead => {
+                let connected = self.read(message);
+                let Request::Asked {
+                    connect,
+                    answer,
+                    reply,
+                } = std::mem::replace(&mut self.request, Request::Idle)
+                else {
+                    return;
+                };
+                let started = match (answer, connected) {
+                    (Some(Ok(())), _) => Started::Up,
+                    (Some(Err(e)), _) if is_named(&e, "org.bluez.Error.AlreadyConnected") => {
+                        Started::Up
+                    }
+                    (Some(Err(e)), _) if is_named(&e, "org.bluez.Error.InProgress") => {
+                        Started::Elsewhere
+                    }
+                    (Some(Err(e)), _) => Started::Refused(e),
+                    // Unanswered, and the link still down: BlueZ is making
+                    // it for this request.
+                    (None, Some(false)) if !self.state.gone => {
+                        self.request = Request::Pending { connect };
+                        self.state.pending = true;
+                        Started::Pending
+                    }
+                    // Up without an answer, or the read failed: unknown. Its
+                    // answer, when it comes, is ignored.
+                    (None, _) => Started::Unknown,
+                };
+                self.publish();
+                let _ = reply.send(started);
+            }
+            Waiter::Disconnect(reply) => {
+                self.publish();
+                let _ = reply.send(result(message));
+            }
+            Waiter::Sync(reply) => {
+                let answer = match self.read(message) {
+                    Some(_) => Ok(self.state),
+                    None => Err(NxError::Bus(match message.as_result() {
+                        Err(e) => format!("reading the device's state failed: {e}"),
+                        Ok(_) => "the device's state is unreadable".into(),
+                    })),
+                };
+                self.publish();
+                let _ = reply.send(answer);
+            }
+        }
+    }
+
+    fn connect_answered(&mut self, serial: u32, message: &mut Message) {
+        match &mut self.request {
+            Request::Asked {
+                connect, answer, ..
+            } if *connect == serial => *answer = Some(result(message)),
+            Request::Pending { connect } if *connect == serial => {
+                let answered = result(message);
+                self.request = Request::Idle;
+                self.state.pending = false;
+                match answered {
+                    // Up for this request, even if its signal is missed.
+                    Ok(()) if self.state.connected && self.state.ours.is_none() => {
+                        self.state.ours = Some(self.state.generation);
+                    }
+                    Ok(()) => {}
+                    Err(e) => {
+                        self.state.failures += 1;
+                        *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                    }
+                }
+            }
+            // An answer nobody waits for any more.
+            _ => {}
+        }
+    }
+}
+
+fn read_connected(path: &str) -> Result<Message, NxError> {
+    Ok(Message::new_method_call(BLUEZ, path, PROPERTIES, "Get")
+        .map_err(NxError::Bus)?
+        .append2(DEVICE, "Connected"))
+}
+
+/// A reply as btleplug reports BlueZ's errors.
+fn result(message: &mut Message) -> Result<(), btleplug::Error> {
+    match message.as_result() {
+        Ok(_) => Ok(()),
+        Err(e) => Err(btleplug::Error::from(
+            bluez_async::BluetoothError::DbusError(e),
+        )),
+    }
+}
+
+/// Whether `error` is BlueZ's error `name`.
+fn is_named(error: &btleplug::Error, name: &str) -> bool {
+    format!("{error} {error:?}").contains(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LinkState;
+
+    #[test]
+    fn a_link_is_ours_only_in_the_generation_our_request_brought_up() {
+        let up = |generation, ours| LinkState {
+            connected: true,
+            generation,
+            ours,
+            ..LinkState::default()
+        };
+        assert!(up(1, Some(1)).ours_up());
+        // Lost, and up again for another client.
+        assert!(!up(2, Some(1)).ours_up());
+        assert!(!up(1, None).ours_up());
+        assert!(
+            !LinkState {
+                connected: false,
+                ..up(1, Some(1))
+            }
+            .ours_up()
+        );
+        assert!(
+            !LinkState {
+                gone: true,
+                ..up(1, Some(1))
+            }
+            .ours_up()
+        );
+        assert!(up(3, None).holds(3) && !up(3, None).holds(2));
+    }
+}

@@ -2,49 +2,38 @@
 
 use std::time::{Duration, Instant};
 
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
 use btleplug::api::{
     Central, CentralEvent, CharPropFlags, Characteristic, Manager as _, Peripheral as _,
-    PeripheralProperties, RetrievePeripheralsOptions, ScanFilter, WriteType,
+    PeripheralProperties, ScanFilter, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use tracing::{debug, info, warn};
 
+use super::link::{DeviceLink, Started};
 use super::uuids;
 use crate::nx::error::NxError;
 use crate::shutdown::Shutdown;
 
-/// Default advertised-name substring used to recognise the tracker.
-pub const DEFAULT_NAME: &str = "nx tracker";
+/// Default advertised-name substring used to recognise the tracker (the
+/// command line's default).
+#[cfg(test)]
+const DEFAULT_NAME: &str = "nx tracker";
 
-/// The identifier `scan` shows and `--nx-address` matches: the MAC address
-/// where the platform exposes it, CoreBluetooth's peripheral UUID on macOS
-/// (there `address()` is all zeros for every device, so it can neither tell
-/// two trackers apart nor match a real MAC).
+/// The device's MAC address, as `--nx-address` takes it.
 pub fn device_address(p: &Peripheral) -> String {
-    #[cfg(target_os = "macos")]
-    {
-        p.id().to_string()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        p.address().to_string()
-    }
+    p.address().to_string()
 }
 
 /// A device named by `--nx-address`, parsed once so that every way of writing
-/// it names the same tracker: the MAC address (`AA:BB:CC:DD:EE:FF`,
-/// `aabbccddeeff`), or on macOS the peripheral UUID (see [`device_address`]).
-/// Compared with the peripherals as an identifier, never as text.
+/// it names the same tracker (`AA:BB:CC:DD:EE:FF`, `aabbccddeeff`). Compared
+/// with the peripherals as an identifier, never as text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeviceAddress(
-    #[cfg(target_os = "macos")] uuid::Uuid,
-    #[cfg(not(target_os = "macos"))] btleplug::api::BDAddr,
-);
+pub struct DeviceAddress(btleplug::api::BDAddr);
 
-/// What `--nx-address` takes on this platform, for the error that refuses it.
-#[cfg(target_os = "macos")]
-const ADDRESS_FORM: &str = "the peripheral UUID that `scan` shows";
-#[cfg(not(target_os = "macos"))]
+/// What `--nx-address` takes, for the error that refuses it.
 const ADDRESS_FORM: &str = "a MAC address such as AA:BB:CC:DD:EE:FF";
 
 impl std::str::FromStr for DeviceAddress {
@@ -60,22 +49,19 @@ impl std::str::FromStr for DeviceAddress {
         if !s.chars().all(allowed) {
             return Err(invalid());
         }
-        // A MAC address: six bytes of two digits, with colons or without.
-        #[cfg(not(target_os = "macos"))]
-        {
-            let bytes: Vec<&str> = if s.contains(':') {
-                s.split(':').collect()
-            } else {
-                vec![s]
-            };
-            let two_digits = |b: &&str| b.len() == 2 && b.bytes().all(|c| c.is_ascii_hexdigit());
-            let well_formed = match bytes.as_slice() {
-                [compact] => compact.len() == 12 && compact.bytes().all(|c| c.is_ascii_hexdigit()),
-                bytes => bytes.len() == 6 && bytes.iter().all(two_digits),
-            };
-            if !well_formed {
-                return Err(invalid());
-            }
+        // Six bytes of two digits, with colons or without.
+        let bytes: Vec<&str> = if s.contains(':') {
+            s.split(':').collect()
+        } else {
+            vec![s]
+        };
+        let two_digits = |b: &&str| b.len() == 2 && b.bytes().all(|c| c.is_ascii_hexdigit());
+        let well_formed = match bytes.as_slice() {
+            [compact] => compact.len() == 12 && compact.bytes().all(|c| c.is_ascii_hexdigit()),
+            bytes => bytes.len() == 6 && bytes.iter().all(two_digits),
+        };
+        if !well_formed {
+            return Err(invalid());
         }
         s.parse().map(Self).map_err(|_| invalid())
     }
@@ -90,28 +76,7 @@ impl std::fmt::Display for DeviceAddress {
 impl DeviceAddress {
     /// Whether `p` is the device this names.
     pub fn names(&self, p: &Peripheral) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            p.id() == PeripheralId::from(self.0)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            p.address() == self.0
-        }
-    }
-
-    /// The identifier of the device this names, where one can be made
-    /// without having heard the device (not under BlueZ, whose identifier is
-    /// an object path of the adapter's).
-    fn peripheral_id(&self) -> Option<PeripheralId> {
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            Some(self.0.into())
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        {
-            None
-        }
+        p.address() == self.0
     }
 }
 
@@ -216,12 +181,6 @@ pub struct Adapters {
     count: usize,
 }
 
-/// Where the one adapter listed at start is kept, never listed again: every
-/// CoreBluetooth (macOS) `adapters()` call builds another adapter with its own
-/// thread, and WinRT (Windows) names every adapter "WinRT", so they cannot be
-/// told apart to rotate through them.
-const SINGLE_ADAPTER: bool = cfg!(any(target_os = "macos", windows));
-
 impl Adapters {
     /// Open the session and start on its first adapter.
     pub async fn open() -> Result<Self, NxError> {
@@ -270,24 +229,18 @@ impl Adapters {
             if by_name && expired {
                 return NxError::ConnectTimeout(limit.as_secs());
             }
-            if SINGLE_ADAPTER {
-                if !by_name {
-                    return std::future::pending().await;
-                }
-            } else {
-                match Self::listed(&self.manager).await {
-                    Ok(listed) => {
-                        self.count = listed.len();
-                        if !listed.iter().any(|(key, _)| *key == self.key) {
-                            debug!(key = %self.key, "the adapter is gone");
-                            return NxError::AdapterGone;
-                        }
+            match Self::listed(&self.manager).await {
+                Ok(listed) => {
+                    self.count = listed.len();
+                    if !listed.iter().any(|(key, _)| *key == self.key) {
+                        debug!(key = %self.key, "the adapter is gone");
+                        return NxError::AdapterGone;
                     }
-                    Err(e) => debug!(%e, "listing the adapters failed"),
                 }
-                if expired && self.count > 1 {
-                    return NxError::ConnectTimeout(limit.as_secs());
-                }
+                Err(e) => debug!(%e, "listing the adapters failed"),
+            }
+            if expired && self.count > 1 {
+                return NxError::ConnectTimeout(limit.as_secs());
             }
             let wait = match give_up.saturating_duration_since(Instant::now()) {
                 Duration::ZERO => RELIST_EVERY,
@@ -300,13 +253,7 @@ impl Adapters {
     /// Move to the adapter after the current one, by name, among those there
     /// are now (wrapping round; the same one when it is the only one). None at
     /// all is an error.
-    ///
-    /// Where there is a single adapter ([`SINGLE_ADAPTER`]) the current one is
-    /// kept as it is.
     pub async fn advance(&mut self) -> Result<(), NxError> {
-        if SINGLE_ADAPTER {
-            return Ok(());
-        }
         let mut listed = Self::listed(&self.manager).await?;
         if listed.is_empty() {
             return Err(NxError::NoAdapter);
@@ -331,9 +278,6 @@ impl Adapters {
     /// If the current adapter is gone (unplugged, hci0 replaced by hci1),
     /// start again from the first one there is now. Whether it was replaced.
     pub async fn replace_if_gone(&mut self) -> Result<bool, NxError> {
-        if SINGLE_ADAPTER {
-            return Ok(false);
-        }
         let Err(gone) = self.current.adapter_info().await else {
             return Ok(false);
         };
@@ -344,124 +288,6 @@ impl Adapters {
         self.key = key;
         self.current = adapter;
         Ok(true)
-    }
-}
-
-/// How long the system is given to list the trackers it holds connected.
-const RETRIEVE_TIMEOUT: Duration = Duration::from_secs(8);
-
-/// The Nx trackers the system holds connected (for another process, such as
-/// the engine's helper), and the device `address` names if the system knows
-/// it. WinRT and CoreBluetooth list (`peripherals()`) only what this
-/// process's own discovery heard, and a connected tracker has stopped
-/// advertising: without these it is never found while in use. Empty under
-/// BlueZ, whose list has every device it knows. A failure is logged and the
-/// search goes on with what the discovery hears.
-async fn held_by_system(
-    adapter: &Adapter,
-    address: Option<&DeviceAddress>,
-    limit: Duration,
-) -> Vec<Peripheral> {
-    if !cfg!(any(windows, target_os = "macos")) {
-        return Vec::new();
-    }
-    let options = RetrievePeripheralsOptions {
-        identifiers: address
-            .and_then(DeviceAddress::peripheral_id)
-            .map(|id| vec![id]),
-        services: Some(vec![uuids::SERVICE]),
-    };
-    let limit = limit.min(RETRIEVE_TIMEOUT);
-    match tokio::time::timeout(limit, adapter.retrieve_peripherals(options)).await {
-        Ok(Ok(held)) => held,
-        Ok(Err(e)) => {
-            info!(%e, "the system did not list its connected trackers: one in use elsewhere may be missed");
-            Vec::new()
-        }
-        Err(_) => {
-            info!(
-                "the system took too long to list its connected trackers: one in use elsewhere may be missed"
-            );
-            Vec::new()
-        }
-    }
-}
-
-/// `listed` without those of `held` (by `id`).
-fn without<T, Id: PartialEq>(listed: Vec<T>, held: &[T], id: impl Fn(&T) -> Id) -> Vec<T> {
-    let held: Vec<Id> = held.iter().map(&id).collect();
-    listed
-        .into_iter()
-        .filter(|l| !held.contains(&id(l)))
-        .collect()
-}
-
-/// Whether a tracker the system holds connected ([`held_by_system`]: it has
-/// the Nx service) is one looked for by name. Its service says more than its
-/// name, which the system may not give for a device this process never
-/// heard: any is a match for the default name; another name must be shown.
-fn held_matches(props: Option<&PeripheralProperties>, wanted: &str) -> bool {
-    wanted == DEFAULT_NAME || props.is_some_and(|props| name_matches(props, wanted))
-}
-
-/// Whether the link to one device was lost since the watch began, even for
-/// a moment between two looks at its state: the adapter's disconnection
-/// events are followed. A link lost takes with it this process's
-/// subscription and its claim to the link (one that is up again is whoever
-/// reconnected's), and what was counted across the loss measures nothing.
-#[derive(Clone)]
-pub struct LinkWatch {
-    lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The adapter's events ended: nothing is known of the link any more.
-    blind: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    _task: std::sync::Arc<Watcher>,
-}
-
-/// The task following the events, stopped with its last watch.
-struct Watcher(tokio::task::JoinHandle<()>);
-
-impl Drop for Watcher {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-impl LinkWatch {
-    /// Watch `id` from now on: started before the link is looked at or made.
-    pub async fn start(adapter: &Adapter, id: PeripheralId) -> Result<Self, NxError> {
-        use futures::StreamExt as _;
-        use std::sync::atomic::Ordering;
-        let mut events = adapter.events().await?;
-        let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let blind = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (flag, ended) = (std::sync::Arc::clone(&lost), std::sync::Arc::clone(&blind));
-        let task = tokio::spawn(async move {
-            while let Some(event) = events.next().await {
-                if matches!(&event, CentralEvent::DeviceDisconnected(gone) if *gone == id) {
-                    flag.store(true, Ordering::Relaxed);
-                }
-            }
-            // The adapter went, and its links with it.
-            ended.store(true, Ordering::Relaxed);
-        });
-        Ok(Self {
-            lost,
-            blind,
-            _task: std::sync::Arc::new(Watcher(task)),
-        })
-    }
-
-    pub fn lost(&self) -> bool {
-        use std::sync::atomic::Ordering;
-        self.lost.load(Ordering::Relaxed) || self.blind.load(Ordering::Relaxed)
-    }
-
-    /// The link was just brought up by this process: what was lost before
-    /// (an attempt that came up and fell while the tracker woke, a status
-    /// change reported while the connect was still pending) was not this
-    /// link. Only a loss from now on counts.
-    pub fn made(&self) {
-        self.lost.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -477,35 +303,8 @@ pub async fn interruptible<T>(
     }
 }
 
-/// Issue one `connect()`. `ours` is set when the link, if one comes up, is
-/// this request's doing (also while it is in flight, for a caller that
-/// abandons it): not when another client's was already in progress. A
-/// request of ours that outlived its reply stays ours. A link that came up
-/// just before the request is a success, and whoever's it was.
-async fn request_connection(target: &Peripheral, ours: &mut bool) -> Result<(), btleplug::Error> {
-    let before = std::mem::replace(ours, true);
-    let result = target.connect().await;
-    match result {
-        Err(e) if is_already_connected(&e) => {
-            *ours = before;
-            Ok(())
-        }
-        Err(e) => {
-            if is_in_progress(&e) {
-                *ours = before;
-            }
-            Err(e)
-        }
-        Ok(()) => Ok(()),
-    }
-}
-
-/// BlueZ's answer once the device is connected.
-fn is_already_connected(error: &btleplug::Error) -> bool {
-    format!("{error} {error:?}").contains(ALREADY_CONNECTED)
-}
-
-/// BlueZ's answer while a connection to the device is already being made.
+/// BlueZ's answer while a connection to the device is already being made,
+/// or to a client whose discovery or subscription is already running.
 fn is_in_progress(error: &btleplug::Error) -> bool {
     format!("{error} {error:?}").contains("org.bluez.Error.InProgress")
 }
@@ -513,7 +312,6 @@ fn is_in_progress(error: &btleplug::Error) -> bool {
 /// How long a connected device has to have its services resolved, and how
 /// often that is asked meanwhile.
 const SERVICES_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(target_os = "linux")]
 const SERVICES_POLL: Duration = Duration::from_millis(200);
 
 /// Read the device's services once they are all there: BlueZ reports a link
@@ -521,10 +319,8 @@ const SERVICES_POLL: Duration = Duration::from_millis(200);
 /// as it finds them, and a characteristic not listed yet is not an absent
 /// one. Only its `ServicesResolved` says the list is complete: an error if
 /// it does not come within [`SERVICES_TIMEOUT`], or the link is lost first.
-/// The callers make the wait interruptible. Elsewhere the backend's own
-/// discovery returns once it is complete.
+/// The callers make the wait interruptible.
 async fn discover(target: &Peripheral) -> Result<(), NxError> {
-    #[cfg(target_os = "linux")]
     resolved::wait(target).await?;
     match tokio::time::timeout(SERVICES_TIMEOUT, target.discover_services()).await {
         Ok(listed) => Ok(listed?),
@@ -533,7 +329,6 @@ async fn discover(target: &Peripheral) -> Result<(), NxError> {
 }
 
 /// BlueZ's `ServicesResolved`, which btleplug does not expose.
-#[cfg(target_os = "linux")]
 mod resolved {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -616,12 +411,9 @@ mod resolved {
 /// Scan until the tracker matching `opts` is seen (or the scan window elapses),
 /// then stop scanning and return its handle (NOT connected).
 ///
-/// Every window starts discovery afresh, so one the system aborted (WinRT can
-/// stop a running watcher) is recovered by the next window, and nothing scans
-/// while the tracker is connected. Discovery is stopped on every return path
-/// once it has started, errors included: BlueZ rejects a second discovery request from a client that
-/// already owns one, so a retry on the same adapter after a failed
-/// enumeration would otherwise stay stuck on "busy".
+/// Every window starts discovery afresh, and nothing scans while the tracker
+/// is connected. Discovery is stopped on every return path once it was asked
+/// for, errors included ([`start_discovery`]).
 ///
 /// When looking by name, a match that is heard in this window or connected is
 /// returned at once, unless it is in `tried` (did not answer, or not
@@ -629,31 +421,33 @@ mod resolved {
 /// is taken, or a tried one that is heard or connected, and at the window's
 /// end any. The least recently tried comes first. A device asked for by
 /// address is returned as is.
+///
+/// Heard means an advertisement came in this window ([`Heard`]), not that
+/// BlueZ lists a signal strength: it keeps the one of an earlier
+/// advertisement for as long as any client's discovery runs, a sleeping
+/// tracker's included.
 pub async fn scan_for_match(
     adapter: &Adapter,
     opts: &ConnectOptions,
     tried: &[PeripheralId],
 ) -> Result<Peripheral, NxError> {
     let tried = if opts.address.is_some() { &[] } else { tried };
-    // WinRT and CoreBluetooth keep every device ever seen: start each window
-    // without the previous ones' (nothing is connected while scanning).
-    if cfg!(any(windows, target_os = "macos"))
-        && let Err(e) = adapter.clear_peripherals().await
-    {
-        debug!(%e, "clearing the discovery cache failed");
-    }
-    adapter.start_scan(ScanFilter::default()).await?;
+    // Followed from before discovery starts: no advertisement is missed.
+    let heard = Heard::start(adapter).await;
+    // A device BlueZ did not know before this window was heard in it.
+    let known: HashSet<PeripheralId> = adapter
+        .peripherals()
+        .await?
+        .iter()
+        .map(|p| p.id())
+        .collect();
+    start_discovery(adapter).await?;
     let result = async {
         let started = Instant::now();
         let window = Duration::from_secs(opts.scan_secs.max(1));
         let deadline = started + window;
-        // Beside the discovery, not before it: the system may take seconds
-        // to answer, and a tracker that advertises is found meanwhile.
-        let retrieval = held_by_system(adapter, opts.address.as_ref(), window);
-        tokio::pin!(retrieval);
-        let mut held: Option<Vec<Peripheral>> = None;
         loop {
-            let matches = find_matches(adapter, opts, held.as_deref().unwrap_or_default()).await?;
+            let matches = find_matches(adapter, opts, heard.as_ref(), &known).await?;
             let now = Instant::now();
             let expired = now >= deadline;
             let candidates: Vec<_> = matches.iter().map(|(p, live)| (p.id(), *live)).collect();
@@ -667,16 +461,82 @@ pub async fn scan_for_match(
                     None => NxError::NotFound(opts.name_contains.clone()),
                 });
             }
-            let pause = tokio::time::sleep(Duration::from_millis(300));
-            tokio::select! {
-                found = &mut retrieval, if held.is_none() => held = Some(found),
-                _ = pause => {}
-            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
     .await;
     stop_scan(adapter).await;
     result
+}
+
+/// Start this window's discovery. BlueZ keeps one discovery session per
+/// client: a stop that failed leaves this process's running, and BlueZ then
+/// answers the next start `InProgress`. That session is this window's: it
+/// runs, and the window's own stop ends it. A start that failed otherwise may
+/// have started one all the same (its answer timed out): it is stopped, so
+/// the next window starts clean.
+async fn start_discovery(adapter: &Adapter) -> Result<(), NxError> {
+    match adapter.start_scan(ScanFilter::default()).await {
+        Ok(()) => Ok(()),
+        Err(e) if is_in_progress(&e) => {
+            debug!("discovery still running from an earlier window: kept");
+            Ok(())
+        }
+        Err(e) => {
+            stop_scan(adapter).await;
+            Err(e.into())
+        }
+    }
+}
+
+/// The devices heard advertising since the watch began, from the adapter's
+/// events. The events BlueZ sends for advertisements only: the ones btleplug
+/// makes up for every device it lists when the stream opens are not.
+struct Heard {
+    ids: Arc<Mutex<HashSet<PeripheralId>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Heard {
+    /// `None` if the adapter's events cannot be followed: then a signal
+    /// strength listed is taken for an advertisement heard.
+    async fn start(adapter: &Adapter) -> Option<Self> {
+        use futures::StreamExt as _;
+        let mut events = match adapter.events().await {
+            Ok(events) => events,
+            Err(e) => {
+                debug!(%e, "advertisements cannot be followed");
+                return None;
+            }
+        };
+        let ids = Arc::new(Mutex::new(HashSet::new()));
+        let heard = Arc::clone(&ids);
+        let task = tokio::spawn(async move {
+            while let Some(event) = events.next().await {
+                let id = match event {
+                    CentralEvent::RssiUpdate { id, .. }
+                    | CentralEvent::ManufacturerDataAdvertisement { id, .. }
+                    | CentralEvent::ServiceDataAdvertisement { id, .. } => id,
+                    _ => continue,
+                };
+                heard.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+            }
+        });
+        Some(Self { ids, task })
+    }
+
+    fn contains(&self, id: &PeripheralId) -> bool {
+        self.ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
+}
+
+impl Drop for Heard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// How long a window leaves live trackers to show up before one that is only
@@ -765,7 +625,12 @@ pub async fn subscribe_on(target: Peripheral, name: Option<String>) -> Result<Tr
         );
     }
 
-    target.subscribe(&notify_char).await?;
+    match target.subscribe(&notify_char).await {
+        // This process's subscription was kept by BlueZ (one whose release
+        // failed): it comes back with the link.
+        Err(e) if is_in_progress(&e) => debug!("already subscribed"),
+        subscribed => subscribed?,
+    }
     Ok(Tracker {
         peripheral: target,
         notify_char,
@@ -814,66 +679,89 @@ pub fn log_battery(battery: BatteryStatus) {
     }
 }
 
+/// A link up, and whose: brought up by a request of this process (`ours`),
+/// or found up. Known by the generation it came up in (see [`DeviceLink`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Held {
+    pub generation: u64,
+    pub ours: bool,
+}
+
 /// Bring up the link to a possibly-asleep tracker without spamming BlueZ.
 ///
 /// BlueZ keeps a *pending* connection to a known device and completes it the
 /// moment the device re-advertises (i.e. when the user short-presses its
-/// button). So we issue `connect()` once and then **wait, polling
-/// `is_connected`** — re-issuing Connect each retry only returns `In Progress`
-/// while one is pending (and the call that does wait returns `Timeout waiting
-/// for reply` after BlueZ's D-Bus timeout); both are pure log noise. The first
-/// connect also covers the normal fast path. We re-arm occasionally in case
-/// BlueZ drops the pending connection, and remind the user periodically.
+/// button). So the link is asked for once and then waited for, as BlueZ
+/// signals it: asking again while one is pending only returns `In Progress`.
+/// The request is asked again when BlueZ ends it without a link, and now and
+/// then when it is another client's, and the user is reminded periodically.
 ///
 /// A connect error that waiting cannot cure ([`is_definitive`]: pairing
-/// rejected, permission denied, the attempt failed, the device or adapter gone)
-/// is returned, so
-/// the caller reports it instead of showing a sleeping tracker.
+/// rejected, permission denied, the attempt failed, the device or adapter
+/// gone) is returned, so the caller reports it instead of showing a sleeping
+/// tracker.
 ///
 /// Waits for as long as it takes, the right thing for a sleeping tracker on
 /// the only adapter; the caller bounds it when there is another adapter to
-/// try ([`Adapters::handoff_due`]).
-///
-/// `ours` tells whether the link (or the pending request, if the wait is
-/// abandoned) is this process's, see [`request_connection`].
-pub async fn wait_for_connection(target: &Peripheral, ours: &mut bool) -> Result<(), NxError> {
-    const POLL: Duration = Duration::from_secs(2);
+/// try ([`Adapters::handoff_due`]). Abandoned, it leaves a request of this
+/// process pending ([`super::link::LinkState::pending`]).
+pub async fn wait_for_connection(target: &Peripheral, link: &DeviceLink) -> Result<Held, NxError> {
     const REARM_EVERY: Duration = Duration::from_secs(60);
+    const RETRY_AFTER: Duration = Duration::from_secs(2);
     const HINT_EVERY: Duration = Duration::from_secs(120);
 
-    if let Err(e) = request_connection(target, ours).await {
-        if attempt_over(&e) {
-            return Err(e.into());
-        }
-        debug!(%e, "connect pending — waiting for the tracker to wake");
-    }
-    let mut last_rearm = Instant::now();
-    let mut last_hint = Instant::now();
+    let mut changes = link.changes();
+    let mut ask_at = Some(Instant::now());
+    let mut next_hint = Instant::now() + HINT_EVERY;
     loop {
-        match target.is_connected().await {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            // The device (or its adapter) is gone: a replacement adapter only
-            // turns up through a new discovery, so hand back to the caller.
-            Err(e) if is_definitive(&e) => return Err(e.into()),
-            Err(e) => debug!(%e, "connection state unreadable — still waiting"),
-        }
-        tokio::time::sleep(POLL).await;
-        let now = Instant::now();
-        if now.duration_since(last_rearm) >= REARM_EVERY {
-            // Re-arm in case the pending connect was dropped; "In Progress" (one
-            // is still pending) is expected and harmless here.
-            if let Err(e) = request_connection(target, ours).await {
-                if attempt_over(&e) {
-                    return Err(e.into());
+        if ask_at.is_some_and(|at| Instant::now() >= at) {
+            match link.request().await {
+                Started::Pending => debug!("connect pending — waiting for the tracker to wake"),
+                Started::Up => {}
+                Started::Elsewhere => {
+                    debug!("another client's connection is being made — waiting for it")
                 }
-                debug!(%e, "re-arm connect");
+                Started::Refused(e) if is_definitive(&e) => return Err(e.into()),
+                Started::Refused(e) => debug!(%e, "connect refused for now"),
+                Started::Unknown => debug!("BlueZ did not answer the connect in time"),
             }
-            last_rearm = Instant::now();
+            ask_at = None;
         }
-        if now.duration_since(last_hint) >= HINT_EVERY {
+        let state = link.state();
+        if state.gone {
+            return Err(NxError::Bt(btleplug::Error::DeviceNotFound));
+        }
+        if state.connected {
+            return Ok(Held {
+                generation: state.generation,
+                ours: state.ours == Some(state.generation),
+            });
+        }
+        if let Some(e) = link.take_failure() {
+            if is_definitive(&e) {
+                return Err(e.into());
+            }
+            debug!(%e, "the connect ended without a link — asking again");
+            ask_at = Some(Instant::now() + RETRY_AFTER);
+        }
+        // Another client's, or not taken: asked again now and then, in case
+        // it was dropped.
+        if ask_at.is_none() && !state.pending {
+            ask_at = Some(Instant::now() + REARM_EVERY);
+        }
+        let wake = ask_at.map_or(next_hint, |at| at.min(next_hint));
+        tokio::select! {
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return Err(NxError::Bus("the device watch ended".into()));
+                }
+            }
+            _ = tokio::time::sleep_until(wake.into()) => {}
+        }
+        let now = Instant::now();
+        if now >= next_hint {
             info!(address = %device_address(target), "waiting for the tracker — short-press its button to wake it");
-            last_hint = now;
+            next_hint = now + HINT_EVERY;
         }
     }
 }
@@ -892,19 +780,6 @@ const BLUEZ_ERROR: &str = "org.bluez.Error.";
 const BLUEZ_NOT_OVER: [&str; 2] = ["org.bluez.Error.InProgress", ALREADY_CONNECTED];
 const ALREADY_CONNECTED: &str = "org.bluez.Error.AlreadyConnected";
 
-/// Whether the attempt `connect()` made is over with this error. On Windows
-/// any error is: WinRT keeps nothing pending once the call returned (an
-/// unreachable device is reported as `NotConnected`), and btleplug drops the
-/// handle it would be noticed connected by.
-fn attempt_over(error: &btleplug::Error) -> bool {
-    cfg!(windows) || is_definitive(error)
-}
-
-/// What CoreBluetooth answers once it has discarded the peripheral (Bluetooth
-/// turned off, say): the handle never connects again, only a new discovery
-/// yields a working one.
-const DISCARDED_PERIPHERAL: [&str; 2] = ["Device disconnected", "Peripheral no longer available"];
-
 /// Whether a connect error is a definitive failure rather than a pending
 /// connection to a tracker that is asleep (`In Progress`, a D-Bus reply
 /// timeout, "not connected" — all cured by waiting).
@@ -913,7 +788,6 @@ pub fn is_definitive(error: &btleplug::Error) -> bool {
     match error {
         E::PermissionDenied | E::DeviceNotFound | E::NotSupported(_) => true,
         E::TimedOut(_) | E::NotConnected => false,
-        E::RuntimeError(text) if DISCARDED_PERIPHERAL.contains(&text.as_str()) => true,
         // BlueZ errors arrive boxed (bluez-async's `DbusError`): their
         // display text is the D-Bus message alone ("Authentication
         // Rejected"); the error name is only in the debug form ("D-Bus
@@ -927,25 +801,17 @@ pub fn is_definitive(error: &btleplug::Error) -> bool {
     }
 }
 
-/// Drop the BLE link so the next connect starts from a clean state. Used after
-/// the notification stream genuinely ends so a stale link is released before
-/// reconnecting, and on shutdown.
-pub async fn disconnect(tracker: &Tracker) -> Result<(), NxError> {
-    tracker.peripheral.disconnect().await?;
-    Ok(())
-}
-
-/// Release this process's notification subscription, leaving the link up.
+/// Release this process's notification subscription, whatever became of the
+/// link: BlueZ keeps it across a loss, and enables it again when the link
+/// comes back, whoever brings it up. Released already, or with the device's
+/// object, is released.
 pub async fn unsubscribe(tracker: &Tracker) -> Result<(), NxError> {
-    tracker.peripheral.unsubscribe(&tracker.notify_char).await?;
-    Ok(())
-}
-
-/// Whether the underlying BLE link is still up. Used to tell an idle/asleep but
-/// still-connected tracker (hold the link and wait — reconnect churn is what
-/// wedges this device) from a genuine disconnection (reconnect).
-pub async fn is_connected(tracker: &Tracker) -> bool {
-    tracker.peripheral.is_connected().await.unwrap_or(false)
+    match tracker.peripheral.unsubscribe(&tracker.notify_char).await {
+        Err(e) if format!("{e} {e:?}").contains("org.freedesktop.DBus.Error.UnknownObject") => {
+            Ok(())
+        }
+        released => Ok(released?),
+    }
 }
 
 /// Whether either of the device's names contains `wanted` (lower case): the
@@ -970,36 +836,36 @@ async fn properties(p: &Peripheral) -> Option<PeripheralProperties> {
     }
 }
 
-/// The peripherals known to the adapter, and those the system holds
-/// connected (`held`, see [`held_by_system`]), that match `opts`, and whether
-/// each is live: heard in this window (BlueZ lists cached devices too, but
-/// those have no RSSI) or connected. The one asked for by address counts as
-/// live.
+/// The peripherals known to the adapter that match `opts`, and whether each
+/// is live: heard in this window ([`Heard`]; with no events, one with a
+/// signal strength), new in this window (not `known` before it: BlueZ only
+/// lists a device it has heard), or connected. The one asked for by address
+/// counts as live.
 async fn find_matches(
     adapter: &Adapter,
     opts: &ConnectOptions,
-    held: &[Peripheral],
+    heard: Option<&Heard>,
+    known: &HashSet<PeripheralId>,
 ) -> Result<Vec<(Peripheral, bool)>, NxError> {
     let wanted_name = opts.name_contains.to_lowercase();
     let listed = adapter.peripherals().await?;
     if let Some(addr) = &opts.address {
-        let named = |p: &&Peripheral| addr.names(p);
-        let found = listed.iter().chain(held).find(named);
-        return Ok(found.map(|p| (p.clone(), true)).into_iter().collect());
+        let found = listed.into_iter().find(|p| addr.names(p));
+        return Ok(found.map(|p| (p, true)).into_iter().collect());
     }
     let mut found = Vec::new();
-    for p in held {
-        if held_matches(properties(p).await.as_ref(), &wanted_name) {
-            found.push((p.clone(), true));
-        }
-    }
-    // Judged above, as held: the backends also add them to their list, where
-    // they would be judged by a name and a signal they may not have.
-    for p in without(listed, held, |p| p.id()) {
+    for p in listed {
         if let Some(props) = properties(&p).await
             && name_matches(&props, &wanted_name)
         {
-            let live = props.rssi.is_some() || p.is_connected().await.unwrap_or(false);
+            let id = p.id();
+            let advertised = match heard {
+                Some(heard) => {
+                    heard.contains(&id) || (!known.contains(&id) && props.rssi.is_some())
+                }
+                None => props.rssi.is_some(),
+            };
+            let live = advertised || p.is_connected().await.unwrap_or(false);
             found.push((p, live));
         }
     }
@@ -1047,47 +913,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_tracker_held_connected_matches_by_its_service_or_its_name() {
-        let named = |name: &str| PeripheralProperties {
-            local_name: Some(name.into()),
-            ..Default::default()
-        };
-        // Whatever the system says of its name, for the default search.
-        assert!(held_matches(None, DEFAULT_NAME));
-        assert!(held_matches(
-            Some(&named("Studio headphones")),
-            DEFAULT_NAME
-        ));
-        assert!(held_matches(Some(&Default::default()), DEFAULT_NAME));
-        // Held ones are judged once, as held, though the backend lists them
-        // too.
-        assert_eq!(without(vec![1, 2, 3], &[2, 4], |n| *n), [1, 3]);
-        assert_eq!(without(vec![1, 2], &[], |n| *n), [1, 2]);
-        // Another name was asked for: only one shown to be it.
-        assert!(held_matches(Some(&named("Nx Tracker 2")), "tracker 2"));
-        assert!(!held_matches(Some(&named("Nx Tracker 1")), "tracker 2"));
-        assert!(!held_matches(None, "tracker 2"));
-    }
-
-    #[test]
-    fn an_address_names_an_identifier_only_where_one_can_be_made() {
-        #[cfg(not(target_os = "macos"))]
-        let written = "AA:BB:CC:DD:EE:01";
-        #[cfg(target_os = "macos")]
-        let written = "6f1c2a3b-4d5e-4f60-8172-8394a5b6c7d8";
-        let address: DeviceAddress = written.parse().unwrap();
-        assert_eq!(
-            address.peripheral_id().is_some(),
-            cfg!(any(windows, target_os = "macos"))
-        );
-    }
-
     /// Every way of writing one device names the same one; anything else is
     /// refused rather than never found.
     #[test]
     fn an_address_is_one_device_however_it_is_written() {
-        #[cfg(not(target_os = "macos"))]
         let (canonical, others, foreign): (_, &[&str], _) = (
             "AA:BB:CC:DD:EE:01",
             &[
@@ -1097,15 +926,6 @@ mod tests {
                 " AA:BB:CC:DD:EE:01 ",
             ],
             "6f1c2a3b-4d5e-4f60-8172-8394a5b6c7d8",
-        );
-        #[cfg(target_os = "macos")]
-        let (canonical, others, foreign): (_, &[&str], _) = (
-            "6f1c2a3b-4d5e-4f60-8172-8394a5b6c7d8",
-            &[
-                "6F1C2A3B-4D5E-4F60-8172-8394A5B6C7D8",
-                "6f1c2a3b4d5e4f6081728394a5b6c7d8",
-            ],
-            "AA:BB:CC:DD:EE:01",
         );
         let address: DeviceAddress = canonical.parse().unwrap();
         for other in others {
@@ -1196,7 +1016,6 @@ mod definitive_tests {
 
     /// As BlueZ reports it: the error name and message apart, the display
     /// text only the message.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_bluez_rejection_is_definitive_by_its_dbus_name() {
         let rejected = E::from(bluez_async::BluetoothError::DbusError(
@@ -1228,15 +1047,6 @@ mod definitive_tests {
         )));
     }
 
-    /// As CoreBluetooth reports a peripheral it has dropped.
-    #[test]
-    fn a_discarded_peripheral_is_definitive() {
-        for text in ["Device disconnected", "Peripheral no longer available"] {
-            assert!(is_definitive(&E::RuntimeError(text.into())), "{text}");
-        }
-        assert!(!is_definitive(&E::RuntimeError("busy".into())));
-    }
-
     #[test]
     fn another_clients_request_is_recognised() {
         assert!(super::is_in_progress(&other(
@@ -1245,23 +1055,12 @@ mod definitive_tests {
         assert!(!super::is_in_progress(&E::TimedOut(Duration::from_secs(
             25
         ))));
-        #[cfg(target_os = "linux")]
         assert!(super::is_in_progress(&E::from(
             bluez_async::BluetoothError::DbusError(dbus::Error::new_custom(
                 "org.bluez.Error.InProgress",
                 "In Progress"
             ))
         )));
-    }
-
-    /// WinRT reports an unreachable device so; elsewhere a link may still
-    /// come up.
-    #[test]
-    fn an_unreachable_device_ends_the_attempt_on_windows() {
-        for error in [E::NotConnected, E::TimedOut(Duration::from_secs(25))] {
-            assert_eq!(super::attempt_over(&error), cfg!(windows), "{error}");
-        }
-        assert!(super::attempt_over(&E::DeviceNotFound));
     }
 
     #[test]

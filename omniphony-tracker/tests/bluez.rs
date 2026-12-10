@@ -157,6 +157,51 @@ fn a_live_tracker_comes_before_a_cached_one() {
     assert_eq!(sim.calls("Connect hci0/01"), 0, "{}", sim.log());
 }
 
+/// BlueZ keeps a sleeping tracker's signal strength from an earlier
+/// advertisement while another client's discovery runs: it is still not
+/// heard, and one that advertises soon after the window opens comes first.
+#[test]
+fn a_tracker_with_a_signal_strength_kept_from_before_is_not_live() {
+    let sim = Sim::new(&["hci0"]);
+    sim.discover_for_another("hci0");
+    sim.device("hci0", 1, |d| {
+        d.awake = false;
+        d.rssi_retained = true;
+    });
+    sim.device("hci0", 2, |d| d.found_after = Some(SECOND / 5));
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    assert_eq!(sim.calls("Connect hci0/01"), 0, "{}", sim.log());
+}
+
+/// BlueZ refused to stop a discovery, which goes on for this client: the
+/// next window does not stay stuck on "busy", and finds the tracker.
+#[test]
+fn a_refused_discovery_stop_does_not_stop_the_search() {
+    let sim = Sim::new(&["hci0"]);
+    sim.trouble_discovery("hci0", 1, 0);
+    sim.device("hci0", 1, |d| d.awake = false);
+    let helper = Helper::start(&sim, &["--nx-scan-secs", "1", "--nx-name", "tracker 2"]);
+    wait(5 * SECOND, || {
+        sim.log().contains("StopDiscovery hci0 refused")
+    })
+    .unwrap_or_else(|| panic!("{}", sim.log()));
+    sim.device("hci0", 2, |d| d.name = "Nx Tracker 2".into());
+    helper.first_pose(&sim, 10 * SECOND);
+}
+
+/// A discovery start whose answer timed out may have started it all the
+/// same: the next window starts clean, and finds the tracker.
+#[test]
+fn a_discovery_start_that_timed_out_does_not_stop_the_search() {
+    let sim = Sim::new(&["hci0"]);
+    sim.trouble_discovery("hci0", 0, 1);
+    sim.device("hci0", 1, |_| {});
+    let helper = Helper::start(&sim, &["--nx-scan-secs", "1"]);
+    helper.first_pose(&sim, 10 * SECOND);
+    assert!(sim.calls("StartDiscovery hci0") >= 2, "{}", sim.log());
+}
+
 #[test]
 fn a_sleeping_tracker_is_waited_for_and_wakes() {
     let sim = Sim::new(&["hci0"]);
@@ -266,6 +311,71 @@ fn a_second_helper_leaves_the_first_ones_link_up() {
     second.stop();
     assert_eq!(sim.calls("Disconnect hci0/01"), 0, "{}", sim.log());
     first.assert_streams_for(2 * SECOND);
+}
+
+/// Another client brought the link up between the helper's look at it and
+/// its request, which BlueZ answers with a success: still not the helper's.
+#[test]
+fn a_link_another_client_brought_up_just_before_the_request_is_left_up() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| d.raced_up = true);
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    helper.stop();
+    assert!(sim.connected("hci0", 1), "{}", sim.log());
+    assert_eq!(sim.calls("Disconnect hci0/01"), 0, "{}", sim.log());
+}
+
+/// An exit while BlueZ has not answered the request yet (it answers another
+/// client's connection in progress): that connection is not cancelled.
+#[test]
+fn an_exit_before_the_request_is_answered_leaves_another_clients_connection() {
+    let sim = Sim::new(&["hci0"]);
+    let address = sim.device("hci0", 1, |d| {
+        d.awake = false;
+        d.slow_replies = SECOND / 2;
+    });
+    sim.connect_for_another("hci0", 1);
+    let helper = Helper::start(&sim, &["--address", &address]);
+    wait(10 * SECOND, || sim.calls("Connect hci0/01") == 1).expect("a request");
+    helper.stop();
+    assert!(sim.connecting("hci0", 1), "{}", sim.log());
+    assert_eq!(sim.calls("Disconnect hci0/01"), 0, "{}", sim.log());
+}
+
+/// The link the helper made fell and another client brought it up again
+/// while its services were being resolved: that link is not the helper's.
+#[test]
+fn a_link_lost_and_retaken_before_it_was_seen_up_is_not_the_helpers() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.services_after = Some(Instant::now() + 2 * SECOND)
+    });
+    let helper = Helper::start(&sim, &[]);
+    wait(5 * SECOND, || sim.connected("hci0", 1)).expect("a link");
+    sim.edit("hci0", 1, |d| d.blip = true);
+    helper.first_pose(&sim, 10 * SECOND);
+    helper.stop();
+    assert!(sim.connected("hci0", 1), "{}", sim.log());
+}
+
+/// The adapter's event stream lags behind reads of another device's
+/// properties: the loss of the helper's link and its retaking by another
+/// client are still known before the exit releases anything.
+#[test]
+fn a_loss_behind_a_slow_event_stream_still_keeps_another_clients_link() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    sim.device("hci0", 2, |d| d.name = "Other".into());
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    sim.edit("hci0", 2, |d| d.props_delay = SECOND);
+    sim.discover_for_another("hci0");
+    std::thread::sleep(SECOND / 2);
+    sim.edit("hci0", 1, |d| d.blip = true);
+    wait(SECOND, || !sim.edit("hci0", 1, |d| d.blip)).expect("retaken");
+    helper.stop();
+    assert!(sim.connected("hci0", 1), "{}", sim.log());
 }
 
 #[test]
@@ -419,9 +529,21 @@ fn a_helper_whose_readers_left_drops_the_link_it_opened() {
         .spawn()
         .unwrap();
     let stdout = child.stdout.take().unwrap();
-    let mut lines = BufReader::new(stdout).lines().map_while(Result::ok);
-    assert!(lines.any(|l| l.starts_with("P ")));
-    drop((lines, child.stderr.take()));
+    // Read beside the test, so that a helper that never sends a pose fails
+    // it in time rather than hanging it on a read.
+    let (tx, poses) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut lines = BufReader::new(stdout).lines().map_while(Result::ok);
+        if lines.any(|l| l.starts_with("P ")) {
+            let _ = tx.send(());
+        }
+        // Dropped here: the helper's stdout is closed.
+    });
+    poses
+        .recv_timeout(5 * SECOND)
+        .unwrap_or_else(|_| panic!("no pose\n{}", sim.log()));
+    reader.join().unwrap();
+    drop(child.stderr.take());
     wait(5 * SECOND, || child.try_wait().unwrap().is_some()).expect("helper exits");
     assert!(!sim.connected("hci0", 1), "{}", sim.log());
 }
@@ -515,6 +637,85 @@ fn a_low_battery_is_reported() {
         .unwrap_or_else(|| panic!("{}", helper.statuses()));
 }
 
+/// A dozing tracker wakes while BlueZ is slow to say whether its link is
+/// up: its poses are forwarded meanwhile.
+#[test]
+fn poses_flow_while_the_link_check_waits_for_an_answer() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    sim.edit("hci0", 1, |d| {
+        d.streaming = false;
+        d.props_delay = 6 * SECOND;
+    });
+    // The link is checked after 3 s of silence.
+    std::thread::sleep(4 * SECOND + SECOND / 2);
+    sim.edit("hci0", 1, |d| d.streaming = true);
+    let woke = Instant::now();
+    std::thread::sleep(SECOND);
+    assert!(
+        helper.poses_since(woke) > 25,
+        "{} poses\n{}\n{}",
+        helper.poses_since(woke),
+        sim.log(),
+        helper.statuses()
+    );
+}
+
+/// A read of the link's state that fails on a live link says nothing: the
+/// link is held, not dropped.
+#[test]
+fn a_failed_link_check_does_not_drop_a_live_link() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    sim.edit("hci0", 1, |d| {
+        d.streaming = false;
+        d.fail_props = 1;
+    });
+    wait(8 * SECOND, || sim.edit("hci0", 1, |d| d.fail_props == 0)).expect("a link check");
+    std::thread::sleep(SECOND);
+    sim.edit("hci0", 1, |d| d.streaming = true);
+    let woke = Instant::now();
+    std::thread::sleep(SECOND);
+    assert!(helper.poses_since(woke) > 25, "{}", helper.statuses());
+    assert_eq!(sim.calls("Disconnect hci0/01"), 0, "{}", sim.log());
+    assert_eq!(sim.calls("Connect hci0/01"), 1, "{}", sim.log());
+}
+
+/// BlueZ keeps a client's notification registration across a loss and
+/// brings it back with the link: the helper releases its own when it
+/// leaves a tracker, lost or disconnected here.
+#[test]
+fn the_subscription_is_released_when_the_helper_leaves_a_tracker() {
+    // Lost.
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| d.retain_notify = true);
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    sim.edit("hci0", 1, |d| {
+        d.awake = false;
+        d.lose_link = true;
+    });
+    sim.device("hci0", 2, |_| {});
+    wait(15 * SECOND, || sim.connected("hci0", 2)).expect("the other tracker");
+    assert_eq!(sim.notifying("hci0", 1), 0, "{}", sim.log());
+    helper.stop();
+    // Disconnected here: the start command was refused.
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.retain_notify = true;
+        d.refuse_write = 1;
+    });
+    let helper = Helper::start(&sim, &[]);
+    wait(10 * SECOND, || sim.calls("Disconnect hci0/01") > 0).expect("a release");
+    assert_eq!(sim.notifying("hci0", 1), 0, "{}", sim.log());
+    // And the tracker streams on the next attempt.
+    helper.first_pose(&sim, 10 * SECOND);
+}
+
 #[test]
 fn a_lost_link_comes_back() {
     let sim = Sim::new(&["hci0"]);
@@ -573,6 +774,9 @@ struct OscHelper {
     child: Child,
     arrivals: Arc<Mutex<Vec<Instant>>>,
     started: Instant,
+    /// Ends the receiver's thread, which is joined on drop.
+    done: Arc<std::sync::atomic::AtomicBool>,
+    receiver: Option<std::thread::JoinHandle<()>>,
 }
 
 impl OscHelper {
@@ -591,16 +795,23 @@ impl OscHelper {
             .unwrap();
         let arrivals = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&arrivals);
-        std::thread::spawn(move || {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended = Arc::clone(&done);
+        receiver.set_read_timeout(Some(SECOND / 10)).unwrap();
+        let receiver = std::thread::spawn(move || {
             let mut buf = [0_u8; 256];
-            while receiver.recv(&mut buf).is_ok() {
-                sink.lock().unwrap().push(Instant::now());
+            while !ended.load(std::sync::atomic::Ordering::Relaxed) {
+                if receiver.recv(&mut buf).is_ok() {
+                    sink.lock().unwrap().push(Instant::now());
+                }
             }
         });
         Self {
             child,
             arrivals,
             started,
+            done,
+            receiver: Some(receiver),
         }
     }
 
@@ -622,6 +833,10 @@ impl Drop for OscHelper {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(receiver) = self.receiver.take() {
+            let _ = receiver.join();
+        }
     }
 }
 
@@ -790,8 +1005,8 @@ fn an_exit_releases_every_link_made_here_at_once() {
 }
 
 /// A connection asked for, given up on and whose cancel was refused stays
-/// this process's when it completes later: asked for again meanwhile, BlueZ
-/// answers "in progress", and the link that comes up is released on exit.
+/// this process's when it completes later: taken up again meanwhile, it is
+/// not asked for twice, and the link that comes up is released on exit.
 #[test]
 fn a_pending_connection_that_completes_after_a_refused_cancel_is_ours() {
     let sim = Sim::new(&["hci0"]);
@@ -800,9 +1015,13 @@ fn a_pending_connection_that_completes_after_a_refused_cancel_is_ours() {
         d.refuse_disconnect = 1;
     });
     let helper = Helper::start(&sim, &[]);
-    // Given up on after the pending limit (20 s), and asked for again.
-    wait(40 * SECOND, || sim.calls("Connect hci0/01") >= 2)
-        .unwrap_or_else(|| panic!("asked again\n{}", sim.log()));
+    // Given up on after the pending limit (20 s), and taken up again after
+    // the next scan.
+    wait(40 * SECOND, || sim.calls("Disconnect hci0/01") >= 1)
+        .unwrap_or_else(|| panic!("given up on\n{}", sim.log()));
+    std::thread::sleep(3 * SECOND);
+    assert!(sim.connecting("hci0", 1), "{}", sim.log());
+    assert_eq!(sim.calls("Connect hci0/01"), 1, "{}", sim.log());
     sim.edit("hci0", 1, |d| d.awake = true);
     helper.first_pose(&sim, 10 * SECOND);
     helper.stop();

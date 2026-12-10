@@ -4,12 +4,15 @@
 //!
 //! What it models on purpose, because the helper depends on it:
 //! - a device is listed from a cache whether or not it is awake; only one heard
-//!   by a running discovery has an RSSI;
+//!   by a running discovery has an RSSI (unless it keeps an earlier one,
+//!   `rssi_retained`), and each advertisement heard is signalled;
 //! - `Connect` stays pending until the device wakes; another request meanwhile
 //!   gets `InProgress`; a pending one outlives its client's reply timeout;
 //! - `Disconnect` is device-wide: it drops every client's link, and cancels a
 //!   pending connection whoever asked for it;
-//! - discovery and notifications are per client, released when it leaves.
+//! - `Connect` to a device already up succeeds at once, whoever brought it up;
+//! - discovery and notifications are per client, released when it leaves; a
+//!   notification registration outlives the link when `retain_notify` is set.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::{Child, Command, Stdio};
@@ -43,6 +46,10 @@ const CHARS: [(&str, &str, &str, &str, &[&str]); 3] = [
 const CONNECT_TIME: Duration = Duration::from_millis(100);
 /// Pose period of a streaming device (50 Hz).
 const FRAME: Duration = Duration::from_millis(20);
+/// How often an awake device's advertisement is heard by a discovery.
+const ADVERTISING: Duration = Duration::from_millis(100);
+/// The client name another discovering client is known by.
+pub const OTHER_CLIENT: &str = ":other";
 
 pub type Refusal = (&'static str, &'static str);
 // For the diagnostics' scenarios.
@@ -77,6 +84,22 @@ pub struct Device {
     pub unresolved: bool,
     /// Another client connects it just before the next `Connect` is handled.
     pub raced: bool,
+    /// The same, and BlueZ answers that `Connect` with a success, as it does
+    /// for a device whose LE link is up.
+    pub raced_up: bool,
+    /// Its RSSI stays listed while asleep, from an advertisement heard
+    /// before (BlueZ keeps it while another client's discovery runs).
+    pub rssi_retained: bool,
+    /// Every answer to a call on its object comes this late (in order).
+    pub slow_replies: Duration,
+    /// Reads of its properties are answered this late.
+    pub props_delay: Duration,
+    /// Fail this many reads of its properties.
+    pub fail_props: u32,
+    /// Notification registrations outlive the link, and come back with it.
+    pub retain_notify: bool,
+    /// Refuse this many start / stop commands.
+    pub refuse_write: u32,
     /// Refuse this many `StartNotify` calls (`u32::MAX`: all).
     pub refuse_notify: u32,
     /// Refuse this many `Disconnect` calls, the link staying up.
@@ -146,14 +169,17 @@ impl Device {
         self.connected = false;
         self.announced = false;
         self.streaming = false;
-        self.notifying.clear();
+        if !self.retain_notify {
+            self.notifying.clear();
+        }
     }
 }
 
-/// A connection being made: its answers, and when it succeeds.
+/// A connection being made: its answers (none for another client's), and
+/// when it succeeds.
 struct Pending {
-    done: Message,
-    cancelled: Message,
+    done: Option<Message>,
+    cancelled: Option<Message>,
     due: Option<Instant>,
 }
 
@@ -162,6 +188,13 @@ struct Adapter {
     /// Discovering clients, since when.
     discovering: HashMap<String, Instant>,
     devices: BTreeMap<String, Device>,
+    /// Refuse this many `StopDiscovery` calls, the discovery going on.
+    refuse_stop: u32,
+    /// Answer this many `StartDiscovery` calls with a timeout, the discovery
+    /// started all the same.
+    ambiguous_start: u32,
+    /// When advertisements were last signalled.
+    advertised: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -300,6 +333,40 @@ impl Sim {
         self.edit(adapter, n, |d| d.pending.is_some())
     }
 
+    /// Another client asks for device `n`'s link.
+    pub fn connect_for_another(&self, adapter: &str, n: u8) {
+        self.edit(adapter, n, |d| {
+            d.pending = Some(Pending {
+                done: None,
+                cancelled: None,
+                due: None,
+            })
+        })
+    }
+
+    /// How many clients are registered for device `n`'s notifications.
+    pub fn notifying(&self, adapter: &str, n: u8) -> usize {
+        self.edit(adapter, n, |d| d.notifying.len())
+    }
+
+    /// Another client runs a discovery on `adapter` from now on.
+    pub fn discover_for_another(&self, adapter: &str) {
+        let mut state = self.lock();
+        let adapter = state.adapters.get_mut(adapter).unwrap();
+        adapter
+            .discovering
+            .insert(OTHER_CLIENT.into(), Instant::now());
+    }
+
+    /// Refuse the next `stops` `StopDiscovery` calls on `adapter`, and answer
+    /// the next `starts` `StartDiscovery` calls with a timeout.
+    pub fn trouble_discovery(&self, adapter: &str, stops: u32, starts: u32) {
+        let mut state = self.lock();
+        let adapter = state.adapters.get_mut(adapter).unwrap();
+        adapter.refuse_stop = stops;
+        adapter.ambiguous_start = starts;
+    }
+
     /// How many calls of `what` were made (`Connect hci0/01`, ...).
     pub fn calls(&self, what: &str) -> usize {
         self.lock().log.iter().filter(|l| *l == what).count()
@@ -339,7 +406,12 @@ fn serve(conn: &Connection, state: &Mutex<State>) {
             match msg.msg_type() {
                 dbus::MessageType::MethodCall => {
                     if let Some(reply) = handle(conn, &mut state, &msg) {
-                        let _ = conn.send(reply);
+                        match reply_delay(&state, &msg) {
+                            Duration::ZERO => {
+                                let _ = conn.send(reply);
+                            }
+                            delay => state.delayed.push((Instant::now() + delay, reply)),
+                        }
                     }
                 }
                 dbus::MessageType::Signal => client_left(&mut state, &msg),
@@ -348,6 +420,27 @@ fn serve(conn: &Connection, state: &Mutex<State>) {
         }
         tick(conn, &mut state);
     }
+}
+
+/// How late the answer to `msg` comes: a call on a device's own object.
+fn reply_delay(state: &State, msg: &Message) -> Duration {
+    let Some(path) = msg.path() else {
+        return Duration::ZERO;
+    };
+    let mut parts = path.strip_prefix("/org/bluez/").unwrap_or("").split('/');
+    let (Some(a), Some(node), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Duration::ZERO;
+    };
+    let Some(device) = state.adapters.get(a).and_then(|a| a.devices.get(node)) else {
+        return Duration::ZERO;
+    };
+    let read = msg.interface().as_deref() == Some("org.freedesktop.DBus.Properties");
+    let props = if read {
+        device.props_delay
+    } else {
+        Duration::ZERO
+    };
+    device.slow_replies.max(props)
 }
 
 /// A client is gone: so are its discovery and notifications.
@@ -372,6 +465,19 @@ fn tick(conn: &Connection, state: &mut State) {
         let _ = conn.send(reply);
     }
     for (a, adapter) in &mut state.adapters {
+        // Every awake device a discovery hears advertises its RSSI.
+        let due = adapter.advertised.is_none_or(|t| now >= t + ADVERTISING);
+        if due && !adapter.discovering.is_empty() {
+            adapter.advertised = Some(now);
+            for (node, device) in &adapter.devices {
+                if device.awake && !device.connected && !device.ghost && listed(adapter, device) {
+                    let mut changed = PropMap::new();
+                    put(&mut changed, "RSSI", -50_i16);
+                    let path = format!("/org/bluez/{a}/{node}");
+                    emit(conn, &path, "org.bluez.Device1", changed);
+                }
+            }
+        }
         for (node, device) in &mut adapter.devices {
             let path = format!("/org/bluez/{a}/{node}");
             if let Some(pending) = &mut device.pending
@@ -384,7 +490,9 @@ fn tick(conn: &Connection, state: &mut State) {
                     let mut changed = PropMap::new();
                     put(&mut changed, "Connected", true);
                     emit(conn, &path, "org.bluez.Device1", changed);
-                    let _ = conn.send(pending.done);
+                    if let Some(done) = pending.done {
+                        let _ = conn.send(done);
+                    }
                 }
             }
             if device.connected && !device.announced && device.resolved() {
@@ -479,6 +587,11 @@ const IN_PROGRESS: Refusal = (
 const ALREADY_CONNECTED: Refusal = ("org.bluez.Error.AlreadyConnected", "Already Connected");
 const FAILED: Refusal = ("org.bluez.Error.Failed", "Operation failed");
 const NOT_CONNECTED: Refusal = ("org.bluez.Error.NotConnected", "Not Connected");
+const NO_REPLY: Refusal = (
+    "org.freedesktop.DBus.Error.NoReply",
+    "Did not receive a reply",
+);
+const NO_NOTIFY: Refusal = ("org.bluez.Error.Failed", "No notify session started");
 
 fn adapter_props(name: &str, adapter: &Adapter) -> PropMap {
     let mut p = PropMap::new();
@@ -526,7 +639,7 @@ fn device_props(adapter: &str, device: &Device, discovering: bool) -> PropMap {
         "Adapter",
         dbus::Path::from(format!("/org/bluez/{adapter}")),
     );
-    if discovering && device.awake && !device.connected {
+    if discovering && (device.awake || device.rssi_retained) && !device.connected {
         put(&mut p, "RSSI", -50_i16);
     }
     p
@@ -598,12 +711,22 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
         }
         return match member.as_str() {
             "StartDiscovery" if adapter.discovering.contains_key(&client) => {
+                state.log.push(format!("StartDiscovery {a} busy"));
                 error(msg, IN_PROGRESS)
             }
             "StartDiscovery" => {
                 adapter.discovering.insert(client, Instant::now());
                 state.log.push(format!("StartDiscovery {a}"));
+                if adapter.ambiguous_start > 0 {
+                    adapter.ambiguous_start -= 1;
+                    return error(msg, NO_REPLY);
+                }
                 Some(msg.method_return())
+            }
+            "StopDiscovery" if adapter.refuse_stop > 0 => {
+                adapter.refuse_stop -= 1;
+                state.log.push(format!("StopDiscovery {a} refused"));
+                error(msg, FAILED)
             }
             "StopDiscovery" if adapter.discovering.remove(&client).is_none() => error(msg, FAILED),
             _ => Some(msg.method_return()),
@@ -639,6 +762,10 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
         return Some(msg.method_return().append1(format!("<node>{nodes}</node>")));
     }
     if rest.len() == 1 {
+        if is_get && device.fail_props > 0 {
+            device.fail_props -= 1;
+            return error(msg, FAILED);
+        }
         if is_get {
             return get(device_props(&a, device, discovering));
         }
@@ -648,6 +775,13 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
                 if std::mem::take(&mut device.raced) {
                     device.connected = true;
                     return error(msg, ALREADY_CONNECTED);
+                }
+                if std::mem::take(&mut device.raced_up) {
+                    device.connected = true;
+                    let mut changed = PropMap::new();
+                    put(&mut changed, "Connected", true);
+                    emit(conn, &path, "org.bluez.Device1", changed);
+                    return Some(msg.method_return());
                 }
                 if device.connected {
                     return Some(msg.method_return());
@@ -659,8 +793,8 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
                     return error(msg, refusal);
                 }
                 device.pending = Some(Pending {
-                    done: msg.method_return(),
-                    cancelled: error(msg, FAILED)?,
+                    done: Some(msg.method_return()),
+                    cancelled: error(msg, FAILED),
                     due: None,
                 });
                 return None;
@@ -676,8 +810,8 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
                     device.ignore_disconnect -= 1;
                     return None;
                 }
-                if let Some(pending) = device.pending.take() {
-                    let _ = conn.send(pending.cancelled);
+                if let Some(cancelled) = device.pending.take().and_then(|p| p.cancelled) {
+                    let _ = conn.send(cancelled);
                 }
                 device.drop_link();
                 emit_dropped(conn, &path);
@@ -702,6 +836,14 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
     if is_get {
         return get(char_props(c.3, c.4, &service));
     }
+    // A registration is released whatever became of the link.
+    if member == "StopNotify" {
+        state.log.push(format!("StopNotify {id}"));
+        if !device.notifying.remove(&client) {
+            return error(msg, NO_NOTIFY);
+        }
+        return Some(msg.method_return());
+    }
     if !device.connected {
         return error(msg, NOT_CONNECTED);
     }
@@ -714,16 +856,18 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
                 }
                 return error(msg, NOT_AUTHORIZED);
             }
-            device.notifying.insert(client);
+            if !device.notifying.insert(client) {
+                return error(msg, IN_PROGRESS);
+            }
             let due = Instant::now() + device.notify_delay;
             state.delayed.push((due, msg.method_return()));
             return None;
         }
-        "StopNotify" => {
-            state.log.push(format!("StopNotify {id}"));
-            device.notifying.remove(&client);
-        }
         "WriteValue" => {
+            if device.refuse_write > 0 {
+                device.refuse_write -= 1;
+                return error(msg, FAILED);
+            }
             let value: Vec<u8> = msg.get1().unwrap_or_default();
             let start = value.get(4) == Some(&1);
             if start || !device.ignore_stop {
