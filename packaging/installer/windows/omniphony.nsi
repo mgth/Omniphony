@@ -321,13 +321,24 @@ Section "Player, Studio and engine" SecCore
   ; the service is changed, so that a run interrupted after the hold leaves
   ; it for the next run to restore.
   StrCpy $HeldStart ""
+  ${If} $0 == ""
+  ${AndIf} $Machine == "1"
+    ; No service: a record left by an earlier run is about none.
+    DeleteRegValue HKLM "${UNINST_KEY}" "HeldServiceStart"
+  ${EndIf}
   ${If} $0 != ""
   ${AndIf} $Machine == "1"
     ReadRegStr $6 HKLM "${UNINST_KEY}" "HeldServiceStart"
     ReadRegStr $4 HKLM "SYSTEM\CurrentControlSet\Services\${SERVICE_NAME}" "ObjectName"
     ${If} $4 == "${SERVICE_ACCOUNT}"
-      ; Moved by an earlier run that stopped before restoring it.
-      StrCpy $HeldStart $6
+      ; Moved by an earlier run that stopped before restoring it, and still
+      ; held: a start type set since (disabled, or by hand) is the user's.
+      ReadRegDWORD $4 HKLM "SYSTEM\CurrentControlSet\Services\${SERVICE_NAME}" "Start"
+      ${If} $4 == 3
+        StrCpy $HeldStart $6
+      ${Else}
+        DeleteRegValue HKLM "${UNINST_KEY}" "HeldServiceStart"
+      ${EndIf}
     ${Else}
       ReadRegDWORD $4 HKLM "SYSTEM\CurrentControlSet\Services\${SERVICE_NAME}" "Start"
       ReadRegDWORD $5 HKLM "SYSTEM\CurrentControlSet\Services\${SERVICE_NAME}" "DelayedAutostart"
@@ -339,12 +350,17 @@ Section "Player, Studio and engine" SecCore
       ${ElseIf} $4 == 3
         ; Held by an earlier run that stopped: what it recorded, if any.
         StrCpy $HeldStart $6
+      ${Else}
+        ; Disabled since: the user's choice, and nothing to restore.
+        DeleteRegValue HKLM "${UNINST_KEY}" "HeldServiceStart"
       ${EndIf}
       ; A disabled service is left so: holding it to demand would loosen it.
       ${If} $HeldStart != ""
         ClearErrors
         WriteRegStr HKLM "${UNINST_KEY}" "HeldServiceStart" "$HeldStart"
         ${If} ${Errors}
+          ; Not held yet: the failure message must not say it was.
+          StrCpy $HeldStart ""
           !insertmacro Fail "The renderer service's start type could not be recorded before it is held for the upgrade. ${SERVICE_HINT}"
         ${EndIf}
         nsExec::ExecToLog 'sc.exe config ${SERVICE_NAME} start= demand'
@@ -559,6 +575,9 @@ Section "-Renderer service"
       ${If} $Machine == "1"
         nsExec::ExecToLog 'sc.exe delete ${SERVICE_NAME}'
         Pop $1
+        ; Removed: nothing held is left to restore.
+        DeleteRegValue HKLM "${UNINST_KEY}" "HeldServiceStart"
+        StrCpy $HeldStart ""
         !insertmacro Fail "The renderer service could not be moved to this release's renderer on its own account ($0), and was removed."
       ${EndIf}
       ; A per-user run has no rights over a service: it stays as it was, and
