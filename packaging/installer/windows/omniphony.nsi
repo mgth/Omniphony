@@ -72,6 +72,7 @@ Var EngineDir      ; the per-user engine folder of the installing account
 Var ConfigDir      ; %ProgramData%\omniphony
 Var BridgeReport   ; what the last page says about the decoder bridge
 Var WasRunning     ; "1" when the service was stopped for an upgrade
+Var HeldStart      ; the start type of a service held to demand for the upgrade
 
 ; ── Pages ────────────────────────────────────────────────────────────────────
 !define MUI_ABORTWARNING
@@ -100,6 +101,20 @@ Var WasRunning     ; "1" when the service was stopped for an upgrade
     MessageBox MB_OK|MB_ICONSTOP "${MESSAGE}"
   SetErrorLevel 2
   Abort "${MESSAGE}"
+!macroend
+
+; The config directory is granted to every user (and to the service): never
+; through a junction or a symbolic link someone put at its name, which would
+; carry the grant to wherever it points (`%ProgramData%` lets any user create
+; a folder there). Checked before each grant.
+!macro RefuseReparseConfigDir
+  System::Call 'kernel32::GetFileAttributesW(w "$ConfigDir") i .R9'
+  ${If} $R9 != -1
+    IntOp $R9 $R9 & 0x400
+    ${If} $R9 != 0
+      !insertmacro Fail "$ConfigDir is a link (a junction or a symbolic link), not a folder: nothing is granted through it. Remove it, then run this again."
+    ${EndIf}
+  ${EndIf}
 !macroend
 
 ; Per machine needs an administrator. A wizard asks once, through UAC, and
@@ -291,6 +306,35 @@ Section "Player, Studio and engine" SecCore
     ${EndIf}
     StrCpy $WasRunning "1"
   ${EndIf}
+  ; A service not yet on its own account (an earlier release's LocalSystem
+  ; one) is held to start by hand while its files are replaced: an upgrade
+  ; interrupted before the account is moved (below, "-Renderer service")
+  ; must not boot the new binary as LocalSystem. Its start type comes back
+  ; once the account is checked.
+  StrCpy $HeldStart ""
+  ${If} $0 != ""
+  ${AndIf} $Machine == "1"
+    ReadRegStr $4 HKLM "SYSTEM\CurrentControlSet\Services\${SERVICE_NAME}" "ObjectName"
+    ${If} $4 != "${SERVICE_ACCOUNT}"
+      ReadRegDWORD $4 HKLM "SYSTEM\CurrentControlSet\Services\${SERVICE_NAME}" "Start"
+      ReadRegDWORD $5 HKLM "SYSTEM\CurrentControlSet\Services\${SERVICE_NAME}" "DelayedAutostart"
+      ${If} $4 == 2
+        StrCpy $HeldStart "auto"
+        ${If} $5 == 1
+          StrCpy $HeldStart "delayed-auto"
+        ${EndIf}
+      ${ElseIf} $4 == 4
+        StrCpy $HeldStart "disabled"
+      ${EndIf}
+      ${If} $HeldStart != ""
+        nsExec::ExecToLog 'sc.exe config ${SERVICE_NAME} start= demand'
+        Pop $5
+        ${If} $5 != 0
+          !insertmacro Fail "The renderer service (${SERVICE_NAME}) runs on another account and could not be held from starting at boot while it is upgraded (sc.exe returned $5). ${SERVICE_HINT}"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
   !insertmacro RefuseIfLocked "$INSTDIR\player\mpv.exe"
   !insertmacro RefuseIfLocked "$INSTDIR\studio\omniphony-studio-egui.exe"
   !insertmacro RefuseIfLocked "$INSTDIR\studio\orender.exe"
@@ -323,7 +367,9 @@ Section "Player, Studio and engine" SecCore
   ; The engine's config directory, for every account and for a service. Made
   ; ahead with the grant Studio's service install applies, so a second account
   ; can write the file the first one created. No config.yaml is written.
+  !insertmacro RefuseReparseConfigDir
   CreateDirectory "$ConfigDir"
+  !insertmacro RefuseReparseConfigDir
   nsExec::ExecToLog 'icacls.exe "$ConfigDir" /grant *S-1-5-32-545:(OI)(CI)M'
   Pop $0
 
@@ -502,6 +548,7 @@ Section "-Renderer service"
     ${Else}
       ; Its config, its live sidecar and the HRTFs uploaded to it are written
       ; there, by that account.
+      !insertmacro RefuseReparseConfigDir
       nsExec::ExecToLog 'icacls.exe "$ConfigDir" /grant "${SERVICE_ACCOUNT}:(OI)(CI)M"'
       Pop $0
       ${If} $Service != ""
@@ -512,6 +559,14 @@ Section "-Renderer service"
           !insertmacro Fail "The renderer service is installed on its own account, but its start type could not be set (sc.exe returned $0)."
         ${EndIf}
         WriteRegStr HKLM "${UNINST_KEY}" "Service" "1"
+      ${ElseIf} $HeldStart != ""
+        ; Held to demand for the upgrade: on its own account now, it gets
+        ; its start type back.
+        nsExec::ExecToLog 'sc.exe config ${SERVICE_NAME} start= $HeldStart'
+        Pop $0
+        ${If} $0 != 0
+          !insertmacro Fail "The renderer service is on its own account, but its start type ($HeldStart) could not be restored (sc.exe returned $0)."
+        ${EndIf}
       ${EndIf}
     ${EndIf}
   ${EndIf}

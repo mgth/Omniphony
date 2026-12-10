@@ -515,52 +515,96 @@ fn windows_service_account() -> String {
 #[cfg(any(target_os = "windows", test))]
 const WINDOWS_SERVICE_PRIVILEGES: &str = "SeChangeNotifyPrivilege/SeCreateGlobalPrivilege";
 
+/// `arg` quoted for a Windows command line as the C runtime splits it (what
+/// `sc.exe` reads): in double quotes, a quote inside escaped, and the
+/// backslashes before a quote (or before the closing one) doubled.
+#[cfg(any(target_os = "windows", test))]
+fn windows_command_line_arg(arg: &str) -> String {
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        if c == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        if c == '"' {
+            out.push_str(&"\\".repeat(backslashes * 2 + 1));
+        } else {
+            out.push_str(&"\\".repeat(backslashes));
+        }
+        backslashes = 0;
+        out.push(c);
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
 /// The elevated script that creates the renderer service: the shared config
 /// directory every account may write, the service on its own account with
 /// [`WINDOWS_SERVICE_PRIVILEGES`], and that account's write access to the
-/// config. A service that could not be moved off LocalSystem is deleted
-/// rather than left behind. It is created to start by hand only and is not
-/// started here: it never runs before its account and privileges are set
-/// (New-Service, not `sc.exe create`, because Windows PowerShell does not
-/// escape the quotes of the binary path for a native command).
+/// config.
+///
+/// The service is created on its own account in one `sc.exe create`: it
+/// never exists as a LocalSystem service, even one that only starts by
+/// hand. `sc.exe` gets its command line verbatim through `Start-Process`
+/// (Windows PowerShell does not escape the binary path's quotes for a
+/// native command), quoted by [`windows_command_line_arg`]. It starts by
+/// hand and is not started here; one whose privileges could not be set is
+/// deleted.
 ///
 /// The grants are inheritable on the directory and explicit on `config.yaml`
 /// only, never recursive (`/T`): the engine's remote-control identity and
 /// client registry sit in that directory with a protected DACL of their own
 /// (SYSTEM, administrators, owner), which a recursive grant would open to
-/// every user.
+/// every user. Nothing is granted through a link: the directory (which any
+/// user may have created under `%ProgramData%`) and `config.yaml` are
+/// refused when they are a junction or a symbolic link, checked right
+/// before each grant, and `icacls /L` acts on a link itself, not its target.
 #[cfg(any(target_os = "windows", test))]
 fn windows_service_install_script(bin_path: &str) -> String {
     let account = windows_service_account();
+    let create = format!(
+        "create {name} binPath= {bin} start= demand obj= {account} DisplayName= {display}",
+        name = windows_command_line_arg(ORENDER_SERVICE_NAME),
+        bin = windows_command_line_arg(bin_path),
+        account = windows_command_line_arg(&account),
+        display = windows_command_line_arg("Omniphony Renderer"),
+    );
     format!(
         "$created = $false\r\n\
+         function Assert-NotLink($path) {{\r\n\
+         $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue\r\n\
+         if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{ throw \"$path is a link: nothing is granted through it\" }}\r\n\
+         }}\r\n\
          try {{\r\n\
          $cfgDir = Join-Path $env:ProgramData 'omniphony'\r\n\
-         New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null\r\n\
-         icacls $cfgDir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null\r\n\
          $cfgFile = Join-Path $cfgDir 'config.yaml'\r\n\
-         if (Test-Path -LiteralPath $cfgFile) {{ icacls $cfgFile /grant '*S-1-5-32-545:M' | Out-Null }}\r\n\
-         New-Service -Name {name} -BinaryPathName {bin} \
-         -DisplayName {display} -StartupType Manual -ErrorAction Stop | Out-Null\r\n\
+         Assert-NotLink $cfgDir\r\n\
+         New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null\r\n\
+         Assert-NotLink $cfgDir\r\n\
+         icacls $cfgDir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null\r\n\
+         Assert-NotLink $cfgFile\r\n\
+         if (Test-Path -LiteralPath $cfgFile -PathType Leaf) {{ icacls $cfgFile /grant '*S-1-5-32-545:M' /L | Out-Null }}\r\n\
+         $sc = Start-Process -FilePath 'sc.exe' -ArgumentList {create} -NoNewWindow -Wait -PassThru\r\n\
+         if ($sc.ExitCode -ne 0) {{ throw \"sc.exe create returned $($sc.ExitCode)\" }}\r\n\
          $created = $true\r\n\
          & sc.exe description {name} {desc} | Out-Null\r\n\
-         & sc.exe config {name} obj= {account} | Out-Null\r\n\
-         if ($LASTEXITCODE -ne 0) {{ throw \"sc.exe config obj= returned $LASTEXITCODE\" }}\r\n\
          & sc.exe privs {name} {privs} | Out-Null\r\n\
          if ($LASTEXITCODE -ne 0) {{ throw \"sc.exe privs returned $LASTEXITCODE\" }}\r\n\
+         Assert-NotLink $cfgDir\r\n\
          icacls $cfgDir /grant {grant} | Out-Null\r\n\
-         if (Test-Path -LiteralPath $cfgFile) {{ icacls $cfgFile /grant {file_grant} | Out-Null }}\r\n\
+         Assert-NotLink $cfgFile\r\n\
+         if (Test-Path -LiteralPath $cfgFile -PathType Leaf) {{ icacls $cfgFile /grant {file_grant} /L | Out-Null }}\r\n\
          exit 0\r\n\
          }} catch {{\r\n\
          Write-Error $_\r\n\
          if ($created) {{ & sc.exe delete {name} | Out-Null }}\r\n\
          exit 1\r\n\
          }}\r\n",
+        create = powershell_single_quote(&create),
         name = powershell_single_quote(ORENDER_SERVICE_NAME),
-        bin = powershell_single_quote(bin_path),
-        display = powershell_single_quote("Omniphony Renderer"),
         desc = powershell_single_quote("Omniphony spatial audio renderer"),
-        account = powershell_single_quote(&account),
         privs = powershell_single_quote(WINDOWS_SERVICE_PRIVILEGES),
         grant = powershell_single_quote(&format!("{account}:(OI)(CI)M")),
         file_grant = powershell_single_quote(&format!("{account}:M")),
@@ -1313,12 +1357,18 @@ mod tests {
     fn the_windows_service_is_not_local_system() {
         let script =
             windows_service_install_script(r#""C:\Program Files\Omniphony\orender.exe" render"#);
+        // Created on its account in one call, its command line verbatim.
         assert!(
             script.contains(
-                "& sc.exe config 'omniphony-renderer' obj= 'NT SERVICE\\omniphony-renderer'"
+                r#"Start-Process -FilePath 'sc.exe' -ArgumentList 'create "omniphony-renderer" binPath= "\"C:\Program Files\Omniphony\orender.exe\" render" start= demand obj= "NT SERVICE\omniphony-renderer" DisplayName= "Omniphony Renderer"'"#
             ),
             "{script}"
         );
+        assert!(
+            !script.contains("New-Service"),
+            "never a LocalSystem service first"
+        );
+        assert!(!script.contains("obj= 'LocalSystem'"));
         assert!(
             script.contains(
                 "& sc.exe privs 'omniphony-renderer' 'SeChangeNotifyPrivilege/SeCreateGlobalPrivilege'"
@@ -1328,15 +1378,22 @@ mod tests {
         assert!(!WINDOWS_SERVICE_PRIVILEGES.contains("SeImpersonate"));
         assert!(script.contains("if ($created) { & sc.exe delete 'omniphony-renderer'"));
         assert!(script.contains("'NT SERVICE\\omniphony-renderer:(OI)(CI)M'"));
-        assert!(
-            script.contains("-StartupType Manual"),
-            "never started before its account"
-        );
-        // Never recursive: the credential files keep their own DACL.
+        // Never recursive, never through a link.
         assert!(!script.contains(" /T"), "{script}");
-        // The binary path's embedded quotes survive PowerShell's quoting.
-        assert!(
-            script.contains(r#"-BinaryPathName '"C:\Program Files\Omniphony\orender.exe" render'"#)
+        assert_eq!(script.matches("Assert-NotLink $cfg").count(), 5, "{script}");
+        assert_eq!(script.matches("/L | Out-Null").count(), 2, "{script}");
+    }
+
+    /// A Windows argument quoted for the C runtime splits back to itself.
+    #[test]
+    fn a_windows_argument_is_quoted_as_the_runtime_reads_it() {
+        assert_eq!(windows_command_line_arg("plain"), r#""plain""#);
+        assert_eq!(windows_command_line_arg(r#"a "b" c"#), r#""a \"b\" c""#);
+        assert_eq!(windows_command_line_arg(r"C:\dir\"), r#""C:\dir\\""#);
+        assert_eq!(windows_command_line_arg(r#"x\"y"#), r#""x\\\"y""#);
+        assert_eq!(
+            windows_command_line_arg(r"NT SERVICE\x"),
+            r#""NT SERVICE\x""#
         );
     }
 
