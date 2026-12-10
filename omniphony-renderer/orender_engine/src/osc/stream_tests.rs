@@ -411,15 +411,23 @@ fn a_successor_that_gets_the_datagram_port_gets_the_stream_port_too() {
             }
         };
         let tcp = std::net::TcpListener::bind(("127.0.0.1", port));
-        assert!(
-            tcp.is_ok(),
-            "attempt {attempt}: the datagram port was free while the stream port was not"
-        );
-        drop((udp, tcp));
+        let held_then = tcp.is_err();
+        drop(tcp);
         if let Some(handle) = sender.listener_thread.lock().unwrap().take() {
             handle.join().unwrap();
         }
         drop(sender);
+        if held_then {
+            // Still taken with the listener gone: another socket of this
+            // test binary holds that number (an ephemeral port of a parallel
+            // test, as seen on Windows), not the listener. Not this race.
+            let foreign = std::net::TcpListener::bind(("127.0.0.1", port)).is_err();
+            assert!(
+                foreign,
+                "attempt {attempt}: the datagram port was free while the stream port was not"
+            );
+        }
+        drop(udp);
     }
 }
 
