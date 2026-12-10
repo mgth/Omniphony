@@ -62,10 +62,15 @@ fn is_probe_path(path: &Path) -> bool {
     let mut components = path.components();
     let rooted = match components.next() {
         #[cfg(windows)]
-        Some(Component::Prefix(prefix)) => {
-            matches!(prefix.kind(), Prefix::Disk(_))
-                && matches!(components.next(), Some(Component::RootDir))
-        }
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            // A drive letter that is a fixed local disk: a mapped network
+            // drive (or a removable or virtual one) is never looked into,
+            // so that nothing the peer names reaches the network.
+            Prefix::Disk(letter) => {
+                is_fixed_drive(letter) && matches!(components.next(), Some(Component::RootDir))
+            }
+            _ => false,
+        },
         #[cfg(not(windows))]
         Some(Component::RootDir) => true,
         _ => false,
@@ -78,6 +83,15 @@ fn is_probe_path(path: &Path) -> bool {
             .and_then(|name| name.strip_prefix("omniphony-engine-"))
             .and_then(|rest| rest.strip_suffix(".locality"))
             .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether drive `letter` (`b'C'`) is a fixed local disk, as the system's
+/// own table of drives says (no access to the drive itself).
+#[cfg(windows)]
+fn is_fixed_drive(letter: u8) -> bool {
+    const DRIVE_FIXED: u32 = 3;
+    let root: Vec<u16> = [letter as u16, b':' as u16, b'\\' as u16, 0].to_vec();
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
 }
 
 /// Whether the probe file at `path` holds `token`: a regular file (not a
