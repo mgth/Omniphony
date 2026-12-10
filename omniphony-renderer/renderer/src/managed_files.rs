@@ -181,6 +181,9 @@ static ACTIVE_CONFIG_DIR: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock
 /// the default config directory. Two engines started under one account with
 /// `--config` files in different directories share none of them.
 pub fn set_active_config(path: &Path) {
+    // Where the file is, not where a relative name would later point if
+    // the working directory changed.
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
         _ => PathBuf::from("."),
@@ -264,6 +267,10 @@ mod tests {
         set_active_config(&dir.join("config.yaml"));
         assert_eq!(config_dir().as_deref(), Some(dir.as_path()));
         assert_eq!(locate(Store::Filters, "room.wav"), filters.join("room.wav"));
+        // A relative name is taken where it is now.
+        set_active_config(Path::new("config.yaml"));
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(config_dir().as_deref(), Some(here.as_path()));
         clear_active_config();
         assert_ne!(config_dir().as_deref(), Some(dir.as_path()));
         let _ = std::fs::remove_dir_all(&dir);

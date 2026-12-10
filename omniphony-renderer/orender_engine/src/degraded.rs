@@ -129,6 +129,11 @@ impl NoBridgeRuntime {
             render_cfg,
         )?;
 
+        // As an engine does (`Engine::from_host`): its stores, remote-control
+        // identity and client registry go with the config it runs from.
+        if let Some(path) = setup.config_path.as_deref() {
+            renderer::managed_files::set_active_config(path);
+        }
         let control = renderer.renderer_control();
         // No bridge hint: the grid is not migrated here, and a save keeps the
         // file's grid keys for the next start with a bridge.
