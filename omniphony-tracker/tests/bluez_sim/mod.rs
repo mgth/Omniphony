@@ -156,6 +156,10 @@ pub struct Device {
     /// this long after its first registration: BlueZ still exporting them.
     pub chars_listed_late: Duration,
     first_notify: Option<Instant>,
+    /// From its first registration, BlueZ's object listings are held this
+    /// long (BlueZ busy: answered in order, all at the end).
+    pub objects_stall: Duration,
+    objects_stalled_until: Option<Instant>,
     pub streaming: bool,
     notifying: HashSet<String>,
     /// The end of the resolution was signalled on this link.
@@ -955,7 +959,25 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
                 }
             }
         }
-        return Some(msg.method_return().append1(objects));
+        let reply = msg.method_return().append1(objects);
+        let now = Instant::now();
+        let stalled = state
+            .adapters
+            .values_mut()
+            .flat_map(|a| a.devices.values_mut())
+            .find_map(|d| {
+                let since = d.first_notify.filter(|_| !d.objects_stall.is_zero())?;
+                let until = *d
+                    .objects_stalled_until
+                    .get_or_insert(since + d.objects_stall);
+                (now < until).then_some(until)
+            });
+        if let Some(due) = stalled {
+            state.log.push("GetManagedObjects stalled".into());
+            state.delayed.push((due, reply));
+            return None;
+        }
+        return Some(reply);
     }
     let mut parts = path.strip_prefix("/org/bluez/").unwrap_or("").split('/');
     let a = parts.next().unwrap_or("").to_string();
@@ -1143,6 +1165,10 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
         }
         return Some(msg.method_return());
     }
+    // Every attempt, refused or not.
+    if member == "WriteValue" {
+        state.log.push(format!("WriteValue {id}"));
+    }
     if !device.connected {
         return error(msg, NOT_CONNECTED);
     }
@@ -1175,7 +1201,6 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
             }
             let value: Vec<u8> = msg.get1().unwrap_or_default();
             let start = value.get(4) == Some(&1);
-            state.log.push(format!("WriteValue {id}"));
             if start || !device.ignore_stop {
                 device.command = Some((Instant::now() + device.apply_delay, start));
             }

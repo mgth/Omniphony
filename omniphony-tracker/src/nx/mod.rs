@@ -26,7 +26,8 @@ use error::NxError;
 /// *why*: see [`never_started_hint`].
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the start command waits for the stream to take notifications
-/// (BlueZ to list the characteristic): sent after it all the same.
+/// (BlueZ to list the characteristic). Never sent before: past it, the
+/// session ends (subscription and link released) and is set up again.
 const TAKEN_WAIT: Duration = Duration::from_secs(5);
 /// Mid-stream silence after which the link is checked and the doze hint
 /// logged. A stream that ran and stopped means the device was alive a moment
@@ -395,9 +396,15 @@ async fn sessions(
                     Some(Ok(Ok(()))) => start = Some(tokio::spawn(ble::send_start(&tracker, opts.rate_hz))),
                     // The stream ended (the watch with it): said at once below.
                     Some(Ok(Err(_))) => {}
+                    // A start now would make the tracker stream into a watch
+                    // that cannot take its notifications: set up again.
                     Some(Err(_)) => {
-                        warn!("BlueZ does not list the orientation characteristic yet — starting the tracker all the same");
-                        start = Some(tokio::spawn(ble::send_start(&tracker, opts.rate_hz)));
+                        warn!("BlueZ does not list the orientation characteristic — setting up again");
+                        out.set_state(
+                            State::Connecting,
+                            Some("the orientation characteristic is not listed yet".into()),
+                        );
+                        return false;
                     }
                 }
                 follow_stream(
@@ -679,7 +686,12 @@ where
             }
             battery.begin();
         }
-        battery.collect(out).await;
+        // The first reading may say why a tracker never streamed: the hint
+        // given at the first silence did not know it yet.
+        if battery.collect(out).await && last_frame.is_none() && idle_logged.is_some() {
+            let hint = never_started_hint(battery.known());
+            out.update(|s| s.message = Some(format!("connected but not streaming. {hint}")));
+        }
         // What an earlier session left registered, asked again beside the
         // stream.
         releases.poll();
@@ -794,18 +806,22 @@ impl Battery {
 
     /// Publish a finished read, or start the next one when it is due. Costs
     /// a flag check (or a clock read) otherwise.
-    async fn collect(&mut self, out: &mut Output) {
+    /// Whether the first reading came now.
+    async fn collect(&mut self, out: &mut Output) -> bool {
         match &self.task {
             Some(task) if task.is_finished() => {
                 let task = self.task.take().expect("matched Some");
                 let status = task.await.unwrap_or(BatteryStatus::Unreadable);
                 self.last_read = Instant::now();
+                let first = self.known.is_none();
                 publish_battery(&mut self.known, status, out);
+                return first;
             }
             Some(_) => {}
             None if self.begun && self.last_read.elapsed() >= BATTERY_REFRESH => self.spawn_read(),
             None => {}
         }
+        false
     }
 
     /// The status message the battery calls for, once read.

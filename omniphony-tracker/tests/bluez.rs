@@ -1417,3 +1417,46 @@ fn a_link_lost_before_the_start_command_is_not_started() {
     assert!(!log.contains("WriteValue"), "started a lost link\n{log}");
     helper.stop();
 }
+
+/// BlueZ's first object listing after the subscription stalls past the
+/// start command's wait: the tracker is never started without the
+/// characteristic's path. The setup ends and is made again, and the frames
+/// sent once started are all output.
+#[test]
+fn a_stalled_object_listing_sets_up_again_rather_than_start_blind() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.frames_limit = Some(8);
+        d.objects_stall = 5200 * SECOND / 1000;
+    });
+    let helper = Helper::start(&sim, &[]);
+    wait(20 * SECOND, || sim.edit("hci0", 1, |d| d.frames_sent) == 8).expect("eight frames");
+    std::thread::sleep(SECOND / 2);
+    let log = sim.log();
+    assert_eq!(helper.poses_since(helper.started), 8, "{log}");
+    let stalled = log.find("GetManagedObjects stalled").expect("stalled");
+    let second = log.rfind("StartNotify hci0/01").expect("subscribed");
+    let started = log.find("WriteValue hci0/01").expect("start command");
+    assert!(stalled < second, "subscribed once\n{log}");
+    assert!(started > second, "started before the second setup\n{log}");
+}
+
+/// A tracker that never streams, whose start command is acknowledged
+/// late and whose battery is low: once the gauge is read, the silence is
+/// put down to the battery, not left to the next reminder.
+#[test]
+fn a_silent_tracker_with_a_low_battery_is_told_so_once_read() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.ack_delay = 8 * SECOND;
+        d.apply_delay = 60 * SECOND;
+        d.battery = 8;
+    });
+    let helper = Helper::start(&sim, &[]);
+    wait(10 * SECOND, || {
+        helper
+            .statuses()
+            .contains("Battery is low: replace the batteries before chasing")
+    })
+    .unwrap_or_else(|| panic!("no battery hint\n{}\n{}", sim.log(), helper.statuses()));
+}
