@@ -1,0 +1,157 @@
+//! What this process left registered with BlueZ and could not release yet: a
+//! discovery whose stop failed, a notification subscription whose release
+//! failed (or whose start had no clear answer). Each is asked again, with a
+//! growing pause, beside whatever runs meanwhile (a stream, a scan on another
+//! adapter) until BlueZ takes it. The process's exit ends them all anyway,
+//! with its bus connections.
+
+use std::time::{Duration, Instant};
+
+use futures::FutureExt as _;
+use tracing::debug;
+
+use super::{Discovery, Tracker, unsubscribe};
+
+/// How long BlueZ has to answer one release.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+/// The pause after a first failure, doubled after each next one up to
+/// [`MAX_BACKOFF`].
+const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+pub enum Release {
+    /// This process's discovery on adapter `adapter` (`hci0`).
+    Discovery {
+        discovery: Discovery,
+        adapter: String,
+    },
+    /// This process's notification subscription on the tracker.
+    Subscription(Tracker),
+}
+
+impl Release {
+    async fn attempt(&self) -> bool {
+        let released = match self {
+            Self::Discovery { discovery, adapter } => {
+                tokio::time::timeout(ATTEMPT_TIMEOUT, discovery.stop(adapter)).await
+            }
+            Self::Subscription(tracker) => {
+                tokio::time::timeout(ATTEMPT_TIMEOUT, unsubscribe(tracker)).await
+            }
+        };
+        match released {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                debug!("{}: release failed: {e}", self.what());
+                false
+            }
+            Err(_) => {
+                debug!("{}: release timed out", self.what());
+                false
+            }
+        }
+    }
+
+    fn what(&self) -> String {
+        match self {
+            Self::Discovery { adapter, .. } => format!("discovery on {adapter}"),
+            Self::Subscription(tracker) => format!("subscription on {}", tracker.address),
+        }
+    }
+}
+
+struct Queued {
+    release: Release,
+    due: Instant,
+    backoff: Duration,
+}
+
+#[derive(Default)]
+pub struct Releases {
+    queued: Vec<Queued>,
+    /// The attempts running in the background ([`Releases::poll`]).
+    running: Option<tokio::task::JoinHandle<Vec<(Queued, bool)>>>,
+}
+
+impl Releases {
+    /// Keep `release` until BlueZ takes it; first asked at the next
+    /// [`Releases::poll`] or [`Releases::flush`].
+    pub fn push(&mut self, release: Release) {
+        self.queued.push(Queued {
+            release,
+            due: Instant::now(),
+            backoff: FIRST_BACKOFF,
+        });
+    }
+
+    /// Forget the queued releases `adopted` matches: what is about to be used
+    /// again (a discovery started afresh, a subscription taken anew) is not
+    /// released behind its new user. Only what is not being attempted.
+    pub fn adopt(&mut self, adopted: impl Fn(&Release) -> bool) {
+        self.queued.retain(|q| !adopted(&q.release));
+    }
+
+    /// Without waiting: take in what the attempts running have done, and
+    /// start the ones due, in the background.
+    pub fn poll(&mut self) {
+        if self.running.as_ref().is_some_and(|t| t.is_finished()) {
+            let done = self.running.take().expect("checked above");
+            if let Some(Ok(done)) = done.now_or_never() {
+                self.settle(done);
+            }
+        }
+        if self.running.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queued)
+            .into_iter()
+            .partition(|q| q.due <= now);
+        self.queued = later;
+        if !due.is_empty() {
+            self.running = Some(tokio::spawn(attempt_all(due)));
+        }
+    }
+
+    /// Wait for the attempts running, then ask every one left at once,
+    /// whatever its pause.
+    pub async fn flush(&mut self) {
+        if let Some(running) = self.running.take()
+            && let Ok(done) = running.await
+        {
+            self.settle(done);
+        }
+        if self.queued.is_empty() {
+            return;
+        }
+        let all = std::mem::take(&mut self.queued);
+        let done = attempt_all(all).await;
+        self.settle(done);
+    }
+
+    fn settle(&mut self, done: Vec<(Queued, bool)>) {
+        let now = Instant::now();
+        for (mut q, released) in done {
+            if released {
+                debug!("{}: released", q.release.what());
+                continue;
+            }
+            q.due = now + q.backoff;
+            q.backoff = (q.backoff * 2).min(MAX_BACKOFF);
+            self.queued.push(q);
+        }
+    }
+}
+
+impl Drop for Releases {
+    fn drop(&mut self) {
+        if let Some(running) = &self.running {
+            running.abort();
+        }
+    }
+}
+
+async fn attempt_all(all: Vec<Queued>) -> Vec<(Queued, bool)> {
+    let released = futures::future::join_all(all.iter().map(|q| q.release.attempt())).await;
+    all.into_iter().zip(released).collect()
+}

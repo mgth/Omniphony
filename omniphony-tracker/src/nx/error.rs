@@ -34,6 +34,9 @@ pub enum NxError {
     #[error("the Bluetooth adapter was removed")]
     AdapterGone,
 
+    #[error("the Bluetooth adapter {0} is powered off — not scanned")]
+    AdapterOff(String),
+
     #[error("interrupted")]
     Interrupted,
 

@@ -141,6 +141,11 @@ request brought up is released when it leaves, even if another application
 that asked for the same link meanwhile (BlueZ answered it "in progress")
 streams over it; that application has to connect again.
 
+The helper never powers a Bluetooth controller on: one switched off is skipped
+(its status says so) until it is switched on again. Link state is taken only
+from BlueZ itself (the current owner of `org.bluez`, on the device's own
+object); other applications cannot make the helper drop or release a link.
+
 The `a015` notification carries a unit quaternion as four little-endian
 `int16` in Q1.14 (`x, y, z, w`) followed by a constant `00 03`. The start
 command written to `a011` is `[rate u32 LE, 0x01]`. When the tracker dozes the

@@ -7,12 +7,14 @@ use std::sync::{Arc, Mutex};
 
 use btleplug::api::{
     Central, CentralEvent, CharPropFlags, Characteristic, Manager as _, Peripheral as _,
-    PeripheralProperties, ScanFilter, WriteType,
+    PeripheralProperties, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use tracing::{debug, info, warn};
 
+use super::discovery::Discovery;
 use super::link::{DeviceLink, Started};
+use super::release::{Release, Releases};
 use super::uuids;
 use crate::nx::error::NxError;
 use crate::shutdown::Shutdown;
@@ -213,6 +215,11 @@ impl Adapters {
         &self.current
     }
 
+    /// The current adapter's name in BlueZ (`hci0`).
+    pub fn current_name(&self) -> &str {
+        self.key.split_whitespace().next().unwrap_or(&self.key)
+    }
+
     /// Resolve once a connection pending for `limit` should be given up for a
     /// new discovery: at `limit` when the tracker is looked for by name
     /// (`by_name`: another one may have turned up, on this adapter or on
@@ -411,9 +418,12 @@ mod resolved {
 /// Scan until the tracker matching `opts` is seen (or the scan window elapses),
 /// then stop scanning and return its handle (NOT connected).
 ///
-/// Every window starts discovery afresh, and nothing scans while the tracker
-/// is connected. Discovery is stopped on every return path once it was asked
-/// for, errors included ([`start_discovery`]).
+/// A controller that is powered off is not scanned ([`NxError::AdapterOff`]):
+/// discovery never powers it on ([`Discovery`]). Every window starts
+/// discovery afresh, and nothing scans while the tracker is connected.
+/// Discovery is stopped on every return path once it was asked for, errors
+/// included; a stop that fails is kept in `releases`, asked again until
+/// BlueZ takes it.
 ///
 /// When looking by name, a match that is heard in this window or connected is
 /// returned at once, unless it is in `tried` (did not answer, or not
@@ -431,9 +441,15 @@ mod resolved {
 /// [`LIVE_FIRST`] later (or, tried before, at the window's end).
 pub async fn scan_for_match(
     adapter: &Adapter,
+    name: &str,
+    discovery: &Discovery,
+    releases: &mut Releases,
     opts: &ConnectOptions,
     tried: &[PeripheralId],
 ) -> Result<Peripheral, NxError> {
+    if !discovery.powered(name).await? {
+        return Err(NxError::AdapterOff(name.to_string()));
+    }
     let tried = if opts.address.is_some() { &[] } else { tried };
     // Followed from before discovery starts: no advertisement is missed.
     let heard = Heard::start(adapter).await;
@@ -444,7 +460,14 @@ pub async fn scan_for_match(
         .iter()
         .map(|p| p.id())
         .collect();
-    start_discovery(adapter).await?;
+    // This window's discovery is the one a failed stop left, if any.
+    releases.adopt(|r| matches!(r, Release::Discovery { adapter, .. } if adapter == name));
+    if let Err(e) = discovery.start(name).await {
+        // Its answer may have been lost with the discovery started all the
+        // same: stopped, so the next window starts clean.
+        stop_discovery(discovery, name, releases).await;
+        return Err(e);
+    }
     let result = async {
         let started = Instant::now();
         let window = Duration::from_secs(opts.scan_secs.max(1));
@@ -468,27 +491,19 @@ pub async fn scan_for_match(
         }
     }
     .await;
-    stop_scan(adapter).await;
+    stop_discovery(discovery, name, releases).await;
     result
 }
 
-/// Start this window's discovery. BlueZ keeps one discovery session per
-/// client: a stop that failed leaves this process's running, and BlueZ then
-/// answers the next start `InProgress`. That session is this window's: it
-/// runs, and the window's own stop ends it. A start that failed otherwise may
-/// have started one all the same (its answer timed out): it is stopped, so
-/// the next window starts clean.
-async fn start_discovery(adapter: &Adapter) -> Result<(), NxError> {
-    match adapter.start_scan(ScanFilter::default()).await {
-        Ok(()) => Ok(()),
-        Err(e) if is_in_progress(&e) => {
-            debug!("discovery still running from an earlier window: kept");
-            Ok(())
-        }
-        Err(e) => {
-            stop_scan(adapter).await;
-            Err(e.into())
-        }
+/// Stop this process's discovery on `adapter`; kept in `releases` if BlueZ
+/// refuses.
+async fn stop_discovery(discovery: &Discovery, adapter: &str, releases: &mut Releases) {
+    if let Err(e) = discovery.stop(adapter).await {
+        debug!(%e, "stopping discovery failed: asked again later");
+        releases.push(Release::Discovery {
+            discovery: discovery.clone(),
+            adapter: adapter.to_string(),
+        });
     }
 }
 
@@ -572,14 +587,6 @@ fn choose<Id: PartialEq>(
         .map(|(i, _)| i)
 }
 
-/// Stop discovery, logging (not propagating) a failure: callers stop on every
-/// path, including error paths whose own error is the one worth reporting.
-async fn stop_scan(adapter: &Adapter) {
-    if let Err(e) = adapter.stop_scan().await {
-        debug!(%e, "stop_scan failed");
-    }
-}
-
 /// Write type a characteristic supports (`WithResponse` when it advertises
 /// `WRITE`, else `WithoutResponse`).
 pub(super) fn write_type_for(c: &Characteristic) -> WriteType {
@@ -599,8 +606,9 @@ pub(super) fn find_char(peripheral: &Peripheral, uuid: uuid::Uuid) -> Option<Cha
 }
 
 /// On a peripheral found by [`scan_for_match`] whose link is up (see
-/// [`wait_for_connection`]): discover services and subscribe to `a015`. The
-/// start command is the caller's ([`send_start`]), written once it has opened
+/// [`wait_for_connection`]): discover services and find `a015` and `a011`,
+/// so that the subscription ([`subscribe`]) is known before it is asked for.
+/// The start command is the caller's ([`send_start`]), written once it has opened
 /// the notification stream ([`super::frames`]), so frames the tracker sends
 /// before acknowledging the write are not lost.
 ///
@@ -611,7 +619,7 @@ pub(super) fn find_char(peripheral: &Peripheral, uuid: uuid::Uuid) -> Option<Cha
 /// sleeping tracker through [`wait_for_connection`], which issues `connect()`
 /// once and then waits, so BlueZ is never spammed with repeated Connect calls
 /// (`In Progress` / `Timeout waiting for reply`).
-pub async fn subscribe_on(target: Peripheral, name: Option<String>) -> Result<Tracker, NxError> {
+pub async fn prepare(target: Peripheral, name: Option<String>) -> Result<Tracker, NxError> {
     let address = device_address(&target);
     discover(&target).await?;
 
@@ -628,12 +636,6 @@ pub async fn subscribe_on(target: Peripheral, name: Option<String>) -> Result<Tr
         );
     }
 
-    match target.subscribe(&notify_char).await {
-        // This process's subscription was kept by BlueZ (one whose release
-        // failed): it comes back with the link.
-        Err(e) if is_in_progress(&e) => debug!("already subscribed"),
-        subscribed => subscribed?,
-    }
     Ok(Tracker {
         peripheral: target,
         notify_char,
@@ -641,6 +643,21 @@ pub async fn subscribe_on(target: Peripheral, name: Option<String>) -> Result<Tr
         name,
         address,
     })
+}
+
+/// Subscribe to the tracker's `a015` notifications. On an error the caller
+/// keeps the tracker for a release ([`unsubscribe`]): BlueZ may have taken
+/// the subscription before its answer was lost.
+pub async fn subscribe(tracker: &Tracker) -> Result<(), NxError> {
+    match tracker.peripheral.subscribe(&tracker.notify_char).await {
+        // This process's subscription was kept by BlueZ (one whose release
+        // failed): it comes back with the link.
+        Err(e) if is_in_progress(&e) => {
+            debug!("already subscribed");
+            Ok(())
+        }
+        subscribed => Ok(subscribed?),
+    }
 }
 
 /// The start-command write to `a011`, owned so it can run beside the

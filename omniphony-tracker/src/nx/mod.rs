@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 
 use crate::output::{Output, STALE_AFTER, State, resumes};
 use crate::shutdown::Shutdown;
-use ble::{BatteryStatus, ConnectOptions, Tracker};
+use ble::{BatteryStatus, ConnectOptions, Release, Releases};
 use error::NxError;
 
 /// No-data window on a fresh connection before the "never started" hint.
@@ -87,28 +87,31 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
     // a new Manager per attempt leaks a socket each time until the process hits
     // EMFILE.
     let mut adapters = ble::Adapters::open().await?;
+    let discovery = ble::Discovery::open().await?;
     // The devices whose link a request of this process may have brought up
     // and that were not seen released yet, each with the watch that follows
     // it (see `ble::DeviceLink`): it tells whether the link up now is the one
     // made here. A link found up otherwise is borrowed (another helper may
     // stream over it) and is never disconnected here.
     let mut opened: Vec<Opened> = Vec::new();
-    // Subscriptions whose release failed: BlueZ would enable them again when
-    // their tracker's link comes back.
-    let mut subscriptions: Vec<Tracker> = Vec::new();
+    // Discoveries and subscriptions whose release failed, asked again until
+    // BlueZ takes them: BlueZ would enable a subscription again when its
+    // tracker's link comes back.
+    let mut releases = Releases::default();
     let result = sessions(
         opts,
         out,
         shutdown,
         &mut adapters,
+        &discovery,
         &mut opened,
-        &mut subscriptions,
+        &mut releases,
     )
     .await;
     // Whichever way the loop ended: no link made here outlives the process,
     // not even one whose release failed. All of them at once, each asked
-    // again while refused, within what the exit leaves. The subscriptions
-    // end with the process's bus connection.
+    // again while refused, within what the exit leaves. The discoveries and
+    // subscriptions end with the process's bus connections.
     let budget = if shutdown.requested() {
         EXIT_RELEASE
     } else {
@@ -123,8 +126,9 @@ async fn sessions(
     out: &mut Output,
     shutdown: &Shutdown,
     adapters: &mut ble::Adapters,
+    discovery: &ble::Discovery,
     opened: &mut Vec<Opened>,
-    subscriptions: &mut Vec<Tracker>,
+    releases: &mut Releases,
 ) -> Result<()> {
     // Devices tried since one last streamed, the oldest first: the next scan
     // prefers another match.
@@ -140,7 +144,14 @@ async fn sessions(
             s.message = None;
         });
         let found = tokio::select! {
-            r = ble::scan_for_match(adapters.current(), opts, &tried) => r,
+            r = ble::scan_for_match(
+                adapters.current(),
+                adapters.current_name(),
+                discovery,
+                releases,
+                opts,
+                &tried,
+            ) => r,
             // The dropped scan never reached its own stop: BlueZ ends the
             // discovery with this client's bus connection, on exit. Not
             // stopped here, where BlueZ may take long enough to answer that
@@ -149,6 +160,13 @@ async fn sessions(
         };
         let target = match found {
             Ok(t) => t,
+            Err(e @ NxError::AdapterOff(_)) => {
+                info!("{e}");
+                out.set_state(State::Scanning, Some(e.to_string()));
+                adapters.advance().await?;
+                pause(RETRY_DELAY, shutdown).await;
+                continue;
+            }
             Err(NxError::NotFound(_) | NxError::NotFoundAddress(_)) => {
                 info!("{NOT_FOUND_HINT}");
                 out.set_state(State::Scanning, Some(NOT_FOUND_HINT.into()));
@@ -194,12 +212,12 @@ async fn sessions(
         // subscription BlueZ would bring back with its link, this tracker's
         // included (BlueZ refuses a second one).
         release_leftovers(opened, Some(&id), DISCONNECT_TIMEOUT, false, Some(shutdown)).await;
-        if release_subscriptions(subscriptions, shutdown)
-            .await
-            .is_none()
-        {
+        if until_shutdown(shutdown, releases.flush()).await.is_none() {
             break;
         }
+        // A watch whose BlueZ or device object is gone is over: nothing of
+        // this process's is left there, and a replacement gets its own.
+        opened.retain(|o| !o.link.state().gone);
         // From before the link is looked at: a link lost later, even for a
         // moment, is no longer the one found or made here.
         let watched = match opened.iter().find(|o| o.peripheral.id() == id) {
@@ -280,26 +298,46 @@ async fn sessions(
             keep_opened(opened, &target, &link);
         }
 
-        let tracker =
-            match ble::interruptible(shutdown, ble::subscribe_on(target.clone(), name)).await {
-                Ok(t) => t,
-                // On exit, released with the other links made here.
-                Err(NxError::Interrupted) => return Ok(()),
-                Err(e) => {
-                    warn!("subscribing to the tracker failed: {e} — retrying");
-                    out.set_state(State::Connecting, Some(e.to_string()));
-                    // A shutdown meanwhile leaves it to the exit's release.
-                    if release_now(opened, &id, shutdown).await.is_none() {
-                        break;
+        let subscribed = match ble::interruptible(shutdown, ble::prepare(target.clone(), name))
+            .await
+        {
+            Ok(tracker) => {
+                // Its subscription left by an earlier session is this one's:
+                // BlueZ answers it is in progress.
+                releases
+                    .adopt(|r| matches!(r, Release::Subscription(t) if t.peripheral.id() == id));
+                match ble::interruptible(shutdown, ble::subscribe(&tracker)).await {
+                    Ok(()) => Ok(tracker),
+                    Err(e) => {
+                        // BlueZ may have taken it all the same: released.
+                        releases.push(Release::Subscription(tracker));
+                        Err(e)
                     }
-                    // Another adapter may be allowed what this one is refused.
-                    if !adapters.replace_if_gone().await? {
-                        adapters.advance().await?;
-                    }
-                    pause(RETRY_DELAY, shutdown).await;
-                    continue;
                 }
-            };
+            }
+            Err(e) => Err(e),
+        };
+        let tracker = match subscribed {
+            Ok(t) => t,
+            // On exit, released with the other links made here.
+            Err(NxError::Interrupted) => return Ok(()),
+            Err(e) => {
+                warn!("subscribing to the tracker failed: {e} — retrying");
+                out.set_state(State::Connecting, Some(e.to_string()));
+                // A shutdown meanwhile leaves it to the exit's release.
+                if until_shutdown(shutdown, releases.flush()).await.is_none()
+                    || release_now(opened, &id, shutdown).await.is_none()
+                {
+                    break;
+                }
+                // Another adapter may be allowed what this one is refused.
+                if !adapters.replace_if_gone().await? {
+                    adapters.advance().await?;
+                }
+                pause(RETRY_DELAY, shutdown).await;
+                continue;
+            }
+        };
         info!(
             name = ?tracker.name,
             address = %tracker.address,
@@ -324,10 +362,10 @@ async fn sessions(
                 streamed = tokio::select! {
                     streamed = follow_stream(
                         &mut stream,
-                        &link,
-                        held.generation,
+                        (&link, held.generation),
                         &mut start,
                         &mut battery,
+                        releases,
                         out,
                         shutdown,
                     ) => streamed,
@@ -363,10 +401,8 @@ async fn sessions(
         // became of the link (BlueZ would bring it back with the link), and
         // a link made here and still up with it, so that the next connect
         // starts clean. A borrowed link is left up.
-        subscriptions.push(tracker);
-        if release_subscriptions(subscriptions, shutdown)
-            .await
-            .is_none()
+        releases.push(Release::Subscription(tracker));
+        if until_shutdown(shutdown, releases.flush()).await.is_none()
             || release_now(opened, &id, shutdown).await.is_none()
         {
             break;
@@ -411,35 +447,6 @@ fn keep_opened(
             link: link.clone(),
         });
     }
-}
-
-/// Release the subscriptions left registered, all at once. Those that fail
-/// are kept for the next attempt (the process's exit ends them all). `None`
-/// if a shutdown came first.
-async fn release_subscriptions(
-    subscriptions: &mut Vec<Tracker>,
-    shutdown: &Shutdown,
-) -> Option<()> {
-    if subscriptions.is_empty() {
-        return Some(());
-    }
-    let releases = futures::future::join_all(subscriptions.iter().map(|tracker| async move {
-        match tokio::time::timeout(DISCONNECT_TIMEOUT, ble::unsubscribe(tracker)).await {
-            Ok(Ok(())) => true,
-            Ok(Err(e)) => {
-                debug!(address = %tracker.address, "releasing the subscription failed: {e}");
-                false
-            }
-            Err(_) => {
-                debug!(address = %tracker.address, "releasing the subscription timed out");
-                false
-            }
-        }
-    }));
-    let released = until_shutdown(shutdown, releases).await?;
-    let mut released = released.into_iter();
-    subscriptions.retain(|_| !released.next().unwrap_or(false));
-    Some(())
 }
 
 /// Release the link of `id` if it is one made here (see [`release_one`]),
@@ -515,6 +522,10 @@ async fn release_leftovers(
 /// cannot be read is not shown to be: nothing is sent.
 async fn release_one(o: &Opened, deadline: tokio::time::Instant, again: bool) -> bool {
     loop {
+        // BlueZ or the device object gone: so is the link.
+        if o.link.state().gone {
+            return true;
+        }
         match tokio::time::timeout_at(deadline, o.link.sync()).await {
             Ok(Ok(state)) if !state.pending && !state.ours_up() => return true,
             Ok(Ok(_)) => match tokio::time::timeout_at(deadline, o.link.disconnect()).await {
@@ -557,10 +568,10 @@ impl Drop for Probe {
 /// any pose came.
 async fn follow_stream<S>(
     stream: &mut S,
-    link: &ble::DeviceLink,
-    generation: u64,
+    (link, generation): (&ble::DeviceLink, u64),
     start: &mut Option<tokio::task::JoinHandle<Result<(), NxError>>>,
     battery: &mut Battery,
+    releases: &mut Releases,
     out: &mut Output,
     shutdown: &Shutdown,
 ) -> bool
@@ -635,6 +646,9 @@ where
             }
         }
         battery.collect(out).await;
+        // What an earlier session left registered, asked again beside the
+        // stream.
+        releases.poll();
         // A look at the link that answered. Poses since say more than it
         // does; one that could not be read says nothing: the link is held.
         if probe.as_ref().is_some_and(|p| p.task.is_finished()) {

@@ -1062,3 +1062,182 @@ fn a_dozing_tracker_keeps_its_link_and_resumes() {
     wait(SECOND, || helper.poses_since(awake) > 0).expect("poses resume");
     assert_eq!(sim.calls("Connect hci0/01"), 1, "{}", sim.log());
 }
+
+// ── Round 1 of #1002's review ───────────────────────────────────────────────
+
+/// Signals another client sends the helper directly (past every match rule)
+/// saying the link dropped, the device went and BlueZ left are not believed:
+/// the stream goes on, and the link made here is still released on exit.
+#[test]
+fn signals_forged_by_another_client_are_not_believed() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    let forged = Instant::now();
+    sim.forge_signals("hci0", 1);
+    helper.assert_streams_for(2 * SECOND);
+    assert!(
+        !helper
+            .lines_since(forged)
+            .iter()
+            .any(|l| l.contains("connection to the tracker lost")),
+        "{}",
+        helper.statuses()
+    );
+    helper.stop();
+    assert!(!sim.connected("hci0", 1), "{}", sim.log());
+}
+
+/// The test bus admits only the account running the tests, and nobody may
+/// read the messages sent to others.
+#[test]
+fn the_test_bus_admits_no_other_account_and_no_eavesdropper() {
+    use dbus::channel::Channel;
+    let sim = Sim::new(&["hci0"]);
+    assert!(!sim.policy.contains("user="), "{}", sim.policy);
+    assert!(!sim.policy.contains("eavesdrop"), "{}", sim.policy);
+    let mut spy = Channel::open_private(&sim.bus).unwrap();
+    spy.register().unwrap();
+    let add = dbus::Message::new_method_call(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "AddMatch",
+    )
+    .unwrap()
+    .append1("type='method_call',eavesdrop='true'");
+    let _ = spy.send_with_reply_and_block(add, 2 * SECOND);
+    let mut caller = Channel::open_private(&sim.bus).unwrap();
+    caller.register().unwrap();
+    let call = dbus::Message::new_method_call(
+        "org.bluez",
+        "/",
+        "org.freedesktop.DBus.ObjectManager",
+        "GetManagedObjects",
+    )
+    .unwrap();
+    caller.send_with_reply_and_block(call, 2 * SECOND).unwrap();
+    let deadline = Instant::now() + SECOND / 2;
+    while Instant::now() < deadline {
+        spy.read_write(Some(Duration::from_millis(50))).unwrap();
+        while let Some(m) = spy.pop_message() {
+            assert_ne!(
+                m.member().as_deref(),
+                Some("GetManagedObjects"),
+                "another client's call was read"
+            );
+        }
+    }
+}
+
+/// BlueZ answered the helper's own `Connect` with success but never signalled
+/// the link up (BlueZ 5.66 to 5.72): it is still the helper's, streamed
+/// from, and released on exit.
+#[test]
+fn a_link_up_without_its_signal_is_still_the_helpers() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| d.quiet_connect = true);
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    helper.stop();
+    assert!(!sim.connected("hci0", 1), "{}", sim.log());
+}
+
+/// BlueZ restarted during a stream: the helper follows the device anew, and
+/// the link it makes with the new BlueZ is its own, released on exit.
+#[test]
+fn after_a_bluez_restart_the_link_made_again_is_the_helpers() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    sim.restart_bluez(SECOND);
+    std::thread::sleep(3 * SECOND / 2);
+    let back = Instant::now();
+    wait(20 * SECOND, || helper.poses_since(back) > 0).unwrap_or_else(|| {
+        panic!(
+            "no pose after the restart\n{}\n{}",
+            sim.log(),
+            helper.statuses()
+        )
+    });
+    helper.stop();
+    assert!(!sim.connected("hci0", 1), "{}", sim.log());
+}
+
+/// A controller the user powered off is never powered on: not at start, not
+/// after a stream it ended. It is skipped until the user powers it on.
+#[test]
+fn a_powered_off_adapter_is_never_powered_on() {
+    let sim = Sim::new(&["hci0"]);
+    sim.power("hci0", false);
+    sim.device("hci0", 1, |_| {});
+    let helper = Helper::start(&sim, &[]);
+    wait(5 * SECOND, || helper.statuses().contains("powered off"))
+        .unwrap_or_else(|| panic!("{}", helper.statuses()));
+    std::thread::sleep(2 * SECOND);
+    assert_eq!(sim.calls("Set hci0 Powered"), 0, "{}", sim.log());
+    assert_eq!(sim.calls("StartDiscovery hci0"), 0, "{}", sim.log());
+    sim.power("hci0", true);
+    helper.first_pose(&sim, 10 * SECOND);
+    sim.power("hci0", false);
+    std::thread::sleep(4 * SECOND);
+    assert_eq!(sim.calls("Set hci0 Powered"), 0, "{}", sim.log());
+    assert!(!sim.connected("hci0", 1), "{}", sim.log());
+}
+
+/// A stop BlueZ refused once, after the scan that found the tracker, is
+/// asked again while the tracker streams: no discovery of the helper's is
+/// left running.
+#[test]
+fn a_refused_discovery_stop_is_asked_again_while_streaming() {
+    let sim = Sim::new(&["hci0"]);
+    sim.trouble_discovery("hci0", 1, 0);
+    sim.device("hci0", 1, |_| {});
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    assert_eq!(sim.calls("StopDiscovery hci0 refused"), 1, "{}", sim.log());
+    wait(5 * SECOND, || sim.discovering("hci0") == 0)
+        .unwrap_or_else(|| panic!("discovery left running\n{}", sim.log()));
+    helper.assert_streams_for(SECOND);
+}
+
+/// BlueZ registered the subscription but its answer was lost: it is released,
+/// though the helper streams from another tracker meanwhile.
+#[test]
+fn a_subscription_whose_answer_was_lost_is_released() {
+    let sim = Sim::new(&["hci0", "hci1"]);
+    // Another client's link, its first subscription taken unanswered.
+    sim.device("hci0", 1, |d| {
+        d.connected = true;
+        d.notify_ambiguous = 1;
+        d.refuse_notify = u32::MAX;
+    });
+    sim.device("hci1", 2, |_| {});
+    let helper = Helper::start(&sim, &[]);
+    wait(10 * SECOND, || sim.calls("StartNotify hci0/01") > 0).expect("a subscription");
+    helper.first_pose(&sim, 15 * SECOND);
+    wait(5 * SECOND, || sim.notifying("hci0", 1) == 0)
+        .unwrap_or_else(|| panic!("subscription left registered\n{}", sim.log()));
+}
+
+/// Another client's connection being made, answered `Failed` "Operation
+/// already in progress" by BlueZ 5.66 to 5.72: waited for, not taken for a
+/// refusal (no new scan, no second `Connect`).
+#[test]
+fn an_older_bluez_busy_answer_is_waited_on() {
+    let sim = Sim::new(&["hci0"]);
+    let address = sim.device("hci0", 1, |d| {
+        d.awake = false;
+        d.busy_as_failed = true;
+    });
+    sim.connect_for_another("hci0", 1);
+    let helper = Helper::start(&sim, &["--nx-address", &address]);
+    wait(5 * SECOND, || sim.calls("Connect hci0/01") > 0).expect("a connect");
+    std::thread::sleep(4 * SECOND);
+    assert_eq!(sim.calls("Connect hci0/01"), 1, "{}", sim.log());
+    assert_eq!(sim.calls("StartDiscovery hci0"), 1, "{}", sim.log());
+    sim.edit("hci0", 1, |d| d.awake = true);
+    helper.first_pose(&sim, 10 * SECOND);
+}
