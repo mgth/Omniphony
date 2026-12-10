@@ -235,6 +235,17 @@ render_field! {
     eq = bool::eq
 }
 
+/// Store whether OSC is on, so that it reads back the same. Off is
+/// normally left out (the default), but a config with a
+/// `remote_control_port` and no `osc` key starts the control server (the
+/// documented one-key setup): there an off is written out, explicit.
+pub fn store_osc_enabled(cfg: &mut RenderConfig, enabled: bool) {
+    osc::store(cfg, enabled);
+    if !enabled && cfg.remote_control_port.is_some() {
+        cfg.osc = Some(false);
+    }
+}
+
 render_field_str! {
     /// OSC target host (`render.osc_host`).
     pub osc_host = "127.0.0.1",

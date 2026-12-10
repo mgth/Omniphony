@@ -301,7 +301,7 @@ pub(super) fn effective_to_config(
     // only read, as a migration. Move them into the bag here too, in the
     // precedence the config seed replays them with (legacy over bag).
     migrate_legacy_spread_keys(&mut render);
-    renderer::config_fields::osc::store(&mut render, args.osc);
+    renderer::config_fields::store_osc_enabled(&mut render, args.osc);
     renderer::config_fields::osc_metering::store(&mut render, args.osc_metering);
     renderer::config_fields::osc_rx_port::store(&mut render, args.osc_rx_port);
     renderer::config_fields::osc_host::store(&mut render, &args.osc_host);
@@ -500,6 +500,27 @@ mod tests {
         let out = effective_to_config(&args, &cli.render_sources(), &cli.cli, Some(&existing))
             .expect("build config");
         assert_eq!(out.render.unwrap().vbap_distance_res, Some(12));
+    }
+
+    /// `osc: false` beside a `remote_control_port` survives a save: left
+    /// out, the port alone would start the control server at the next run.
+    #[test]
+    fn save_config_keeps_an_explicit_osc_off_beside_a_remote_port() {
+        let (cli, args) = default_render_invocation();
+        assert!(!args.osc);
+        let existing = renderer::config::Config {
+            render: Some(renderer::config::RenderConfig {
+                osc: Some(false),
+                remote_control_port: Some(9443),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let out = effective_to_config(&args, &cli.render_sources(), &cli.cli, Some(&existing))
+            .expect("build config");
+        let render = out.render.unwrap();
+        assert_eq!(render.osc, Some(false));
+        assert_eq!(render.remote_control_port, Some(9443));
     }
 
     /// A flag left at its default does not mask the file: the saved value is

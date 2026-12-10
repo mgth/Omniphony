@@ -297,6 +297,22 @@ mod tests {
                     .options()
                     .is_none()
             );
+            // Saved with OSC off, it reads back off: the save writes the
+            // off out rather than leaving the key to the remote port.
+            let mut saved = remote.clone();
+            renderer::config_fields::store_osc_enabled(&mut saved, false);
+            assert_eq!(saved.osc, Some(false));
+            assert!(
+                OscSettings::resolve(Some(&saved), &OscOverrides::default(), false)
+                    .options()
+                    .is_none()
+            );
+            let mut plain = RenderConfig::default();
+            renderer::config_fields::store_osc_enabled(&mut plain, false);
+            assert_eq!(
+                plain.osc, None,
+                "without a remote port, off stays the default"
+            );
             let host_off = OscOverrides {
                 enabled: Some(false),
                 ..OscOverrides::default()

@@ -1308,6 +1308,10 @@ impl Config {
             // Who may reach the engine is the machine's too: a profile
             // saved before these were set must not close the authenticated
             // listener, nor one saved with them reopen a port.
+            // Whether the control server runs at all is part of it: a
+            // profile saved with `osc: false` must not turn this machine's
+            // listeners off, nor one saved with it on turn them on.
+            incoming.osc = outgoing.osc;
             incoming.osc_bind = outgoing.osc_bind.clone();
             incoming.remote_control_port = outgoing.remote_control_port;
             incoming.remote_control_bind = outgoing.remote_control_bind.clone();
@@ -2586,6 +2590,7 @@ mod profile_tests {
         };
         cfg.create_profile("old").unwrap();
         cfg.profiles.get_mut("old").unwrap().osc_bind = Some("0.0.0.0".into());
+        cfg.profiles.get_mut("old").unwrap().osc = Some(false);
         let render = cfg.render.as_mut().unwrap();
         render.osc_bind = Some("127.0.0.1".into());
         render.remote_control_port = Some(9443);
@@ -2596,6 +2601,10 @@ mod profile_tests {
         assert_eq!(render.osc_bind.as_deref(), Some("127.0.0.1"));
         assert_eq!(render.remote_control_port, Some(9443));
         assert_eq!(render.remote_control_bind.as_deref(), Some("192.168.1.5"));
+        assert_eq!(
+            render.osc, None,
+            "the profile's osc: false does not come along"
+        );
 
         cfg.switch_profile(DEFAULT_PROFILE).unwrap();
         assert_eq!(cfg.render.as_ref().unwrap().remote_control_port, Some(9443));
