@@ -68,7 +68,9 @@ Nothing stored or exchanged fixes an algorithm or a size:
 - Both credential files are their owner's only: mode 0600 on Unix; on
   Windows a protected DACL (SYSTEM, administrators, owner; nothing
   inherited from the shared config directory), set when the file is created
-  and set again each time the engine reads it. The installer and Studio
+  and set again each time the engine reads it, on the very handle it reads
+  from (opened without following a link, its type and owner checked there);
+  if any of that fails, nothing is read. The installer and Studio
   grant the config directory inheritably, never recursively. A credential
   file owned by another account (one a user left at that name before the
   engine wrote it) is never read: the listener stays off, or nobody is let

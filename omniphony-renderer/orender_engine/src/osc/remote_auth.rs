@@ -150,33 +150,26 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
-/// Check a credential file before it is read: one another account owns
-/// (left at that name in a directory every user may write, on Windows) is
-/// refused, never trusted; one of the engine's own gets its private access
-/// again, which a grant on the config directory may have opened since it
-/// was written. `Ok` when there is no file.
-fn check_credential_file(path: &Path) -> Result<(), String> {
-    match sys::private_file::owner_is_trusted(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!(
-            "{}: its owner could not be read: {e}",
-            path.display()
-        )),
-        Ok(false) => Err(format!(
-            "{}: owned by another account, so not this engine's own. It is left as it \
-             is; delete it (as an administrator) to start over",
-            path.display()
-        )),
-        Ok(true) => {
-            if let Err(e) = sys::private_file::protect(path) {
-                log::warn!(
-                    "{}: its access could not be restricted: {e}",
-                    path.display()
-                );
-            }
-            Ok(())
-        }
+/// Read a credential file, at most `limit` bytes, only if it is the
+/// engine's own (`sys::private_file::open_private`: no link, owned by the
+/// engine's account, its private access set again on the same handle the
+/// bytes are read from). `Ok(None)` when there is none; any doubt is an
+/// error, never a read.
+fn read_credential(path: &Path, limit: u64) -> Result<Option<String>, String> {
+    use std::io::Read;
+    let file = match sys::private_file::open_private(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut text = String::new();
+    file.take(limit + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if text.len() as u64 > limit {
+        return Err(format!("{}: larger than {limit} bytes", path.display()));
     }
+    Ok(Some(text))
 }
 
 fn pem_blocks(text: &str) -> Vec<(String, Vec<u8>)> {
@@ -237,17 +230,15 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 /// call (deleting the file), never a read error's.
 pub(crate) fn load_or_create_identity(dir: &Path) -> Result<Identity, String> {
     let path = dir.join(IDENTITY_FILE);
-    check_credential_file(&path)?;
-    match renderer::bounded_read::read_to_string(&path, 64 << 10) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    match read_credential(&path, 64 << 10) {
+        Ok(None) => {}
         Err(e) => {
             return Err(format!(
-                "{}: {e}. The identity is kept; the authenticated listener is off until it \
-                 can be read (delete the file to make a new one, and pair the clients again)",
-                path.display()
+                "{e}. The identity is kept; the authenticated listener is off until it \
+                 can be read (delete the file to make a new one, and pair the clients again)"
             ));
         }
-        Ok(text) => {
+        Ok(Some(text)) => {
             let blocks = pem_blocks(&text);
             let cert = blocks.iter().find(|(label, _)| label == "CERTIFICATE");
             let key = blocks.iter().find(|(label, _)| label == "PRIVATE KEY");
@@ -403,15 +394,7 @@ impl RemoteAuth {
         // A file that is there but is not the engine's own, or cannot be
         // read, lets nobody in and is left where it is (not moved aside as
         // a list of another format is): what it holds is not known.
-        let read =
-            check_credential_file(&path).and_then(
-                |()| match renderer::bounded_read::read_to_string(&path, 1 << 20) {
-                    Ok(text) => Ok(Some(text)),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                    Err(e) => Err(format!("{}: {e}", path.display())),
-                },
-            );
-        let text = match read {
+        let text = match read_credential(&path, 1 << 20) {
             Ok(text) => text,
             Err(error) => {
                 log::error!("remote control: nobody is let in: {error}");

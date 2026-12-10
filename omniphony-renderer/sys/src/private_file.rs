@@ -6,8 +6,10 @@
 //! and Studio grant the Users group Modify on it, recursively), so the files
 //! carry their own protected DACL — SYSTEM, the administrators and the
 //! file's owner, nobody else — set when the file is created, before any byte
-//! is written, and set again over whatever a recursive grant added since
-//! each time the engine reads them ([`protect`]).
+//! is written. An existing one is read only through [`open_private`]: one
+//! handle, opened without following a link, on which its type and owner are
+//! checked and its private access set again, failing closed, before a byte
+//! of it is read.
 
 use std::fs::File;
 use std::io;
@@ -38,48 +40,58 @@ pub fn create_new(path: &Path) -> io::Result<File> {
     }
 }
 
-/// Give the existing file at `path` its private access again: on Windows
-/// its protected DACL, replacing whatever was added to it; on Unix mode
-/// 0600.
-pub fn protect(path: &Path) -> io::Result<()> {
+/// Open the existing credential file at `path` for reading, only if it is
+/// the engine's own: a regular file (never through a link: a symbolic link
+/// or a junction at that name is refused), owned by the engine's account,
+/// SYSTEM or the administrators (on Unix its own user or root), whose
+/// private access (the protected DACL, mode 0600) is set again on the same
+/// handle. Any of these that cannot be established is an error, and nothing
+/// is read: the checks, the repair and the read all go through the handle
+/// returned, so the file read is the file checked. `NotFound` when there is
+/// none.
+pub fn open_private(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
-        windows_impl::protect(path)
+        windows_impl::open_private(path)
     }
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = path;
-        Ok(())
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+            let file = options.open(path).map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    untrusted(path, "a link")
+                } else {
+                    e
+                }
+            })?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(untrusted(path, "not a regular file"));
+            }
+            if meta.uid() != 0 && meta.uid() != unsafe { libc::geteuid() } {
+                return Err(untrusted(path, "owned by another account"));
+            }
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            options.open(path)
+        }
     }
 }
 
-/// Whether the existing file at `path` belongs to an account the engine
-/// can trust with it: its own, SYSTEM or the administrators (on Unix, its
-/// own user or root). A file another account left at that name — the
-/// Windows config directory lets every user create files — is not to be
-/// read as the engine's own credential: its owner could read and rewrite it
-/// whatever DACL [`protect`] sets.
-pub fn owner_is_trusted(path: &Path) -> io::Result<bool> {
-    #[cfg(windows)]
-    {
-        windows_impl::owner_is_trusted(path)
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let owner = std::fs::symlink_metadata(path)?.uid();
-        Ok(owner == 0 || owner == unsafe { libc::geteuid() })
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = path;
-        Ok(true)
-    }
+/// The error for a credential file that is not the engine's own.
+fn untrusted(path: &Path, why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{}: {why}, so not this engine's own", path.display()),
+    )
 }
 
 #[cfg(windows)]
@@ -243,22 +255,56 @@ mod windows_impl {
         sid_string(user.User.Sid)
     }
 
-    pub(super) fn owner_is_trusted(path: &Path) -> io::Result<bool> {
-        use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
-        use windows::Win32::Security::OWNER_SECURITY_INFORMATION;
+    pub(super) fn open_private(path: &Path) -> io::Result<File> {
+        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::PSID;
+        use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+        use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, SetKernelObjectSecurity};
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, OPEN_EXISTING,
+        };
+        const READ_CONTROL: u32 = 0x0002_0000;
+        const WRITE_DAC: u32 = 0x0004_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+        // Not through a link, and nobody else writes or deletes it while
+        // it is open (shared for reading only).
         let name = wide(path.as_os_str());
-        let mut owner = windows::Win32::Foundation::PSID::default();
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(name.as_ptr()),
+                GENERIC_READ.0 | READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_READ,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                HANDLE::default(),
+            )
+        }
+        .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xffff))?;
+        let file = unsafe { File::from_raw_handle(handle.0 as _) };
+        let meta = file.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(super::untrusted(path, "a link"));
+        }
+        if !meta.is_file() {
+            return Err(super::untrusted(path, "not a regular file"));
+        }
+        let handle = HANDLE(file.as_raw_handle() as _);
+
+        let mut owner = PSID::default();
         let mut psd = PSECURITY_DESCRIPTOR::default();
         let status = unsafe {
-            GetNamedSecurityInfoW(
-                PCWSTR(name.as_ptr()),
+            GetSecurityInfo(
+                handle,
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION,
                 Some(&mut owner),
                 None,
                 None,
                 None,
-                &mut psd,
+                Some(&mut psd),
             )
         };
         if status.0 != 0 {
@@ -269,27 +315,22 @@ mod windows_impl {
         let owner = sid_string(owner)?;
         drop(descriptor);
         // SYSTEM, the administrators, or this process's own account.
-        Ok(owner == "S-1-5-18" || owner == "S-1-5-32-544" || owner == own_sid()?)
-    }
+        if owner != "S-1-5-18" && owner != "S-1-5-32-544" && owner != own_sid()? {
+            return Err(super::untrusted(path, "owned by another account"));
+        }
 
-    pub(super) fn protect(path: &Path) -> io::Result<()> {
-        use windows::Win32::Security::SetFileSecurityW;
         // The whole descriptor, its "protected" control bit included: the
         // DACL replaces every entry the file had, inherited or added.
-        let descriptor = Descriptor::private()?;
-        let name = wide(path.as_os_str());
-        let done = unsafe {
-            SetFileSecurityW(
-                PCWSTR(name.as_ptr()),
+        let private = Descriptor::private()?;
+        unsafe {
+            SetKernelObjectSecurity(
+                handle,
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                descriptor.0,
+                private.0,
             )
-        };
-        if done.as_bool() {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
         }
+        .map_err(io::Error::other)?;
+        Ok(file)
     }
 }
 
@@ -307,6 +348,7 @@ mod tests {
 
     #[test]
     fn a_private_file_is_created_anew_and_its_owners_only() {
+        use std::io::Read;
         let dir = std::env::temp_dir().join(format!("private-file-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -326,8 +368,17 @@ mod tests {
             let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode(&path), 0o600);
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
-            protect(&path).unwrap();
-            assert_eq!(mode(&path), 0o600);
+            drop(open_private(&path).unwrap());
+            assert_eq!(mode(&path), 0o600, "its access set again on open");
+            // A link at the name is never followed, a folder never read.
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert_eq!(
+                open_private(&link).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            std::fs::create_dir(dir.join("folder")).unwrap();
+            assert!(open_private(&dir.join("folder")).is_err());
         }
         #[cfg(windows)]
         {
@@ -336,12 +387,17 @@ mod tests {
             for broad in [";BU)", ";AU)", ";WD)"] {
                 assert!(!sddl.contains(broad), "{sddl}");
             }
-            protect(&path).unwrap();
+            drop(open_private(&path).unwrap());
             let again = windows_impl::dacl_sddl(&path).unwrap();
-            assert!(again.starts_with("D:P"), "after protect: {again}");
+            assert!(again.starts_with("D:P"), "after open: {again}");
         }
-        assert_eq!(std::fs::read(&path).unwrap(), b"key");
-        assert!(owner_is_trusted(&path).unwrap(), "its creator owns it");
+        assert_eq!(
+            open_private(&dir.join("absent")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let mut text = Vec::new();
+        open_private(&path).unwrap().read_to_end(&mut text).unwrap();
+        assert_eq!(text, b"key", "its creator owns it, and reads it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
