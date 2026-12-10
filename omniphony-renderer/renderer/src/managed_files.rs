@@ -127,7 +127,9 @@ pub fn store_name(handle: &str) -> Option<&str> {
 /// still found and listed.
 pub fn creatable_store_name(handle: &str) -> Option<&str> {
     let name = store_name(handle)?;
-    if name.len() > MAX_NAME_BYTES
+    // As sent: a leading or trailing space is not trimmed into another name.
+    if name != handle
+        || name.len() > MAX_NAME_BYTES
         || name.contains(['<', '>', '"', '|', '?', '*'])
         || name.chars().any(char::is_control)
         || name.ends_with(['.', ' '])
@@ -248,6 +250,8 @@ mod tests {
             "com1.wav",
             "LPT9.sofa",
             "COM\u{b9}.wav",
+            "Room.wav ",
+            " Room.wav",
             long.as_str(),
         ] {
             assert_eq!(creatable_store_name(refused), None, "{refused:?}");

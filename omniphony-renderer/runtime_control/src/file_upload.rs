@@ -255,8 +255,10 @@ impl<O: PartialEq> FileUpload<O> {
     ) -> ControlEffects {
         let mut effects = ControlEffects::default();
         let store_name = parse_string_arg(msg.args.first()).unwrap_or_default();
+        // Validated as sent: trimmed, "Room.wav " would silently become
+        // another file's name.
         let name = parse_string_arg(msg.args.get(1)).unwrap_or_default();
-        let name = name.trim();
+        let name = name.as_str();
         let total = total_bytes(msg.args.get(2));
         let opened = (|| {
             let store = Store::from_name(&store_name)
