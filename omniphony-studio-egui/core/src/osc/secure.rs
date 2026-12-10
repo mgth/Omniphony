@@ -458,6 +458,9 @@ fn refusal(reason: &str, unknown: &str) -> String {
     match reason {
         "not_recognised" => unknown.to_string(),
         "locked_out" => "too many failed attempts from this machine: wait a minute".into(),
+        "not_saved" => {
+            "the engine could not save the pairing: the code still works, try again".into()
+        }
         other => format!("the engine refused the connection ({other})"),
     }
 }

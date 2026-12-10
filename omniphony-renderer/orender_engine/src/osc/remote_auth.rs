@@ -313,6 +313,18 @@ pub(crate) enum Refusal {
     Locked,
     /// No such code or token.
     Unknown,
+    /// The code was right, but the client could not be written down: it is
+    /// not paired, and the code still works once the engine can save.
+    NotSaved,
+}
+
+/// What an admitted connection was let in with: the client's name and the
+/// token hash it held. It stays valid while that client still holds that
+/// hash; re-pairing the name or revoking it ends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Credential {
+    pub(crate) name: String,
+    token_hash: String,
 }
 
 impl Refusal {
@@ -320,6 +332,7 @@ impl Refusal {
         match self {
             Refusal::Locked => "locked_out",
             Refusal::Unknown => "not_recognised",
+            Refusal::NotSaved => "not_saved",
         }
     }
 }
@@ -462,7 +475,10 @@ impl RemoteAuth {
             .collect();
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
-        state.pending.retain(|pending| pending.expires > now);
+        // One code per name: the latest replaces any earlier one.
+        state
+            .pending
+            .retain(|pending| pending.expires > now && pending.name != name);
         if state.pending.len() >= MAX_PENDING_CODES {
             state.pending.remove(0);
         }
@@ -502,9 +518,22 @@ impl RemoteAuth {
         entry.1 = now;
     }
 
-    /// Exchange a pairing code for a long-term token. The code is spent
-    /// whether or not the client file could be written.
+    /// Exchange a pairing code for a long-term token. The client is kept
+    /// only once the registry holding it is written: when it cannot be, the
+    /// pairing is refused ([`Refusal::NotSaved`]), nothing changes, and the
+    /// code still works.
+    #[cfg(test)]
     pub(crate) fn pair(&self, code: &str, from: IpAddr) -> Result<(String, Role, String), Refusal> {
+        self.pair_credential(code, from)
+            .map(|(token, role, credential)| (token, role, credential.name))
+    }
+
+    /// [`Self::pair`], with the credential the new connection holds.
+    pub(crate) fn pair_credential(
+        &self,
+        code: &str,
+        from: IpAddr,
+    ) -> Result<(String, Role, Credential), Refusal> {
         let code = normalise_code(code);
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
@@ -520,33 +549,72 @@ impl RemoteAuth {
             Self::failed(&mut state, from, now);
             return Err(Refusal::Unknown);
         };
-        let pending = state.pending.remove(index);
         let Ok(token) = self.random_bytes::<32>().map(|bytes| hex(&bytes)) else {
-            return Err(Refusal::Unknown);
+            return Err(Refusal::NotSaved);
         };
-        // A name paired again replaces the client it named.
-        state.clients.retain(|client| client.name != pending.name);
-        if state.clients.len() >= MAX_CLIENTS {
+        let pending = &state.pending[index];
+        // A name paired again replaces the client it named (and ends its
+        // connections: `Credential`).
+        let mut candidate: Vec<Client> = state
+            .clients
+            .iter()
+            .filter(|client| client.name != pending.name)
+            .cloned()
+            .collect();
+        if candidate.len() >= MAX_CLIENTS {
             log::warn!("remote control: {MAX_CLIENTS} clients are paired; revoke one first");
+            state.pending.remove(index);
             return Err(Refusal::Unknown);
         }
-        state.clients.push(Client {
+        let credential = Credential {
             name: pending.name.clone(),
-            role: pending.role,
             token_hash: digest(token.as_bytes()),
+        };
+        let role = pending.role;
+        candidate.push(Client {
+            name: credential.name.clone(),
+            role,
+            token_hash: credential.token_hash.clone(),
         });
-        if let Err(error) = self.save(&state.clients) {
-            log::error!("remote control: the paired clients could not be saved: {error}");
+        // Written first, published after: a client that is not on disk is
+        // not paired, and is not told it is.
+        if let Err(error) = self.save(&candidate) {
+            log::error!(
+                "remote control: '{}' not paired, the clients could not be saved: {error}",
+                credential.name
+            );
+            return Err(Refusal::NotSaved);
         }
-        Ok((token, pending.role, pending.name))
+        state.pending.remove(index);
+        state.clients = candidate;
+        Ok((token, role, credential))
+    }
+
+    /// Whether `credential` is still what its client holds: false once the
+    /// name was revoked or paired again.
+    pub(crate) fn is_current(&self, credential: &Credential) -> bool {
+        self.state.lock().unwrap().clients.iter().any(|client| {
+            client.name == credential.name && client.token_hash == credential.token_hash
+        })
     }
 
     /// The client a token belongs to.
+    #[cfg(test)]
     pub(crate) fn authenticate(
         &self,
         token: &str,
         from: IpAddr,
     ) -> Result<(Role, String), Refusal> {
+        self.authenticate_credential(token, from)
+            .map(|(role, credential)| (role, credential.name))
+    }
+
+    /// [`Self::authenticate`], with the credential the connection holds.
+    pub(crate) fn authenticate_credential(
+        &self,
+        token: &str,
+        from: IpAddr,
+    ) -> Result<(Role, Credential), Refusal> {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
         if Self::locked(&mut state, from, now) {
@@ -557,7 +625,15 @@ impl RemoteAuth {
             .clients
             .iter()
             .find(|client| digest_matches(&client.token_hash, token))
-            .map(|client| (client.role, client.name.clone()));
+            .map(|client| {
+                (
+                    client.role,
+                    Credential {
+                        name: client.name.clone(),
+                        token_hash: client.token_hash.clone(),
+                    },
+                )
+            });
         if found.is_none() {
             Self::failed(&mut state, from, now);
         }
@@ -575,16 +651,26 @@ impl RemoteAuth {
             .collect()
     }
 
-    /// Forget the client `name`: its token stops working at its next
-    /// connection. False when there is no such client.
+    /// Forget the client `name`, and any pairing code still out for it: its
+    /// token stops working. False when there is no such client. Kept until
+    /// the registry without it is written: a save error is returned and
+    /// nothing changes, so the revocation can be tried again.
     pub(crate) fn revoke(&self, name: &str) -> Result<bool, String> {
+        let name = name.trim();
         let mut state = self.state.lock().unwrap();
-        let before = state.clients.len();
-        state.clients.retain(|client| client.name != name.trim());
-        if state.clients.len() == before {
+        state.pending.retain(|pending| pending.name != name);
+        if !state.clients.iter().any(|client| client.name == name) {
             return Ok(false);
         }
-        self.save(&state.clients).map(|()| true)
+        let candidate: Vec<Client> = state
+            .clients
+            .iter()
+            .filter(|client| client.name != name)
+            .cloned()
+            .collect();
+        self.save(&candidate)?;
+        state.clients = candidate;
+        Ok(true)
     }
 }
 
@@ -655,6 +741,59 @@ mod tests {
             .filter(|n| n.ends_with(".tmp"))
             .collect();
         assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name paired again: the credential the earlier client held is no
+    /// longer current. A revoked name's pending code no longer pairs, and a
+    /// newer code for a name replaces the earlier one.
+    #[test]
+    fn a_name_paired_again_or_revoked_leaves_nothing_behind() {
+        let dir = dir("replace");
+        let auth = RemoteAuth::open(&dir);
+        let code = auth.begin_pairing("tablet", Role::Admin).unwrap();
+        let (_, _, first) = auth.pair_credential(&code, ip(1)).unwrap();
+        assert!(auth.is_current(&first));
+        let code = auth.begin_pairing("tablet", Role::Viewer).unwrap();
+        let (_, role, second) = auth.pair_credential(&code, ip(1)).unwrap();
+        assert_eq!(role, Role::Viewer);
+        assert!(!auth.is_current(&first), "the admin it replaced is gone");
+        assert!(auth.is_current(&second));
+
+        let stale = auth.begin_pairing("phone", Role::Admin).unwrap();
+        let fresh = auth.begin_pairing("phone", Role::Viewer).unwrap();
+        assert_eq!(auth.pair(&stale, ip(2)), Err(Refusal::Unknown), "replaced");
+        assert_eq!(auth.revoke("phone"), Ok(false));
+        assert_eq!(
+            auth.pair(&fresh, ip(3)),
+            Err(Refusal::Unknown),
+            "revoked with its name"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Nothing is reported that is not written: a pairing that cannot be
+    /// saved is refused and its code still works; a revocation that cannot
+    /// be saved changes nothing and can be tried again.
+    #[test]
+    fn a_change_that_cannot_be_saved_is_not_reported() {
+        let dir = dir("unsaved");
+        let auth = RemoteAuth::open(&dir);
+        let code = auth.begin_pairing("tablet", Role::Admin).unwrap();
+        // A folder where the registry goes: it cannot be written.
+        std::fs::create_dir(dir.join(CLIENTS_FILE)).unwrap();
+        assert_eq!(auth.pair(&code, ip(1)), Err(Refusal::NotSaved));
+        assert!(auth.clients().is_empty());
+        std::fs::remove_dir(dir.join(CLIENTS_FILE)).unwrap();
+        let (token, ..) = auth.pair(&code, ip(1)).expect("the code still works");
+
+        std::fs::remove_file(dir.join(CLIENTS_FILE)).unwrap();
+        std::fs::create_dir(dir.join(CLIENTS_FILE)).unwrap();
+        assert!(auth.revoke("tablet").is_err());
+        assert!(auth.authenticate(&token, ip(1)).is_ok(), "still paired");
+        std::fs::remove_dir(dir.join(CLIENTS_FILE)).unwrap();
+        assert_eq!(auth.revoke("tablet"), Ok(true), "tried again");
+        assert_eq!(auth.authenticate(&token, ip(1)), Err(Refusal::Unknown));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

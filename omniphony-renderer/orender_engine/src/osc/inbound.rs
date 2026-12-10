@@ -21,7 +21,7 @@ use std::time::Duration;
 use super::RX_DATAGRAM_MAX;
 use super::client_registry::OscClientRegistry;
 use super::peer::{Peer, StreamPeer};
-use super::remote_auth::{self, RemoteAuth};
+use super::remote_auth::{self, Credential, RemoteAuth};
 use super::tls;
 use rosc::{OscMessage, OscPacket, OscType};
 use runtime_control::osc_contract;
@@ -286,22 +286,36 @@ pub(crate) struct PairingDesk {
     sessions: Sessions,
 }
 
-type Sessions = Arc<std::sync::Mutex<Vec<(String, Weak<StreamPeer>)>>>;
+type Sessions = Arc<std::sync::Mutex<Vec<(Credential, Weak<StreamPeer>)>>>;
+
+/// End every open connection whose credential its client no longer holds
+/// (revoked, or paired again under its name). The session list is locked
+/// before the registry, here and wherever a connection joins it, so a
+/// connection is either in the list when a change sweeps it, or checked
+/// against the changed registry when it joins.
+fn sweep(sessions: &std::sync::Mutex<Vec<(Credential, Weak<StreamPeer>)>>, auth: &RemoteAuth) {
+    let mut sessions = sessions.lock().unwrap();
+    sessions.retain(|(credential, peer)| match peer.upgrade() {
+        Some(peer) if !auth.is_current(credential) => {
+            log::info!(
+                "remote control: a connection of '{}' ended, its pairing changed",
+                credential.name
+            );
+            peer.revoke();
+            false
+        }
+        Some(_) => true,
+        None => false,
+    });
+}
 
 impl PairingDesk {
-    /// Forget `name`, and end its connections. `Ok(false)`: no such client.
+    /// Forget `name` and its pending code, and end its connections.
+    /// `Ok(false)`: no such client. An error (the registry could not be
+    /// written) changes nothing and can be tried again.
     pub(crate) fn revoke(&self, name: &str) -> Result<bool, String> {
-        let name = name.trim();
         let known = self.auth.revoke(name)?;
-        let mut sessions = self.sessions.lock().unwrap();
-        sessions.retain(|(owner, peer)| match peer.upgrade() {
-            Some(peer) if owner == name => {
-                peer.close();
-                false
-            }
-            Some(_) => true,
-            None => false,
-        });
+        sweep(&self.sessions, &self.auth);
         Ok(known)
     }
 }
@@ -386,11 +400,12 @@ fn accept_remote(
                     std::thread::Builder::new()
                         .name("osc-tls-rx".into())
                         .spawn(move || {
-                            let admitted = admit(&stream, addr, &tls, &auth);
+                            let admitted = admit(&stream, addr, &tls, &auth, &open);
                             pending_in.fetch_sub(1, Ordering::SeqCst);
                             match admitted {
-                                Ok((reader, writer, role, name)) => serve_remote(
-                                    stream, addr, reader, writer, role, &name, tx, clients, &open,
+                                Ok((reader, writer, role, credential)) => serve_remote(
+                                    stream, addr, reader, writer, role, credential, tx, clients,
+                                    &auth, &open,
                                 ),
                                 Err(reason) => {
                                     log::info!("remote control: {addr} not admitted: {reason}");
@@ -434,7 +449,8 @@ fn admit(
     addr: SocketAddr,
     tls: &Arc<rustls::ServerConfig>,
     auth: &RemoteAuth,
-) -> Result<(tls::TlsReader, tls::TlsWriter, Role, String), String> {
+    sessions: &std::sync::Mutex<Vec<(Credential, Weak<StreamPeer>)>>,
+) -> Result<(tls::TlsReader, tls::TlsWriter, Role, Credential), String> {
     stream.set_nonblocking(false).map_err(|e| e.to_string())?;
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
     let (mut reader, mut writer) =
@@ -451,36 +467,43 @@ fn admit(
         _ => "",
     };
     let admitted = match message.addr.as_str() {
-        osc_contract::AUTH => auth.authenticate(secret, addr.ip()),
-        osc_contract::PAIR => auth.pair(secret, addr.ip()).map(|(token, role, name)| {
-            let _ = write_packet(
-                &mut writer,
-                osc_contract::PAIR_TOKEN,
-                vec![OscType::String(token)],
-            );
-            log::info!(
-                "remote control: paired '{name}' ({}) from {addr}",
-                role.as_str()
-            );
-            (role, name)
-        }),
+        osc_contract::AUTH => auth.authenticate_credential(secret, addr.ip()),
+        osc_contract::PAIR => {
+            auth.pair_credential(secret, addr.ip())
+                .map(|(token, role, credential)| {
+                    // The client this name named before is gone: so are its
+                    // connections, whatever this one does next.
+                    sweep(sessions, auth);
+                    let _ = write_packet(
+                        &mut writer,
+                        osc_contract::PAIR_TOKEN,
+                        vec![OscType::String(token)],
+                    );
+                    log::info!(
+                        "remote control: paired '{}' ({}) from {addr}",
+                        credential.name,
+                        role.as_str()
+                    );
+                    (role, credential)
+                })
+        }
         other => return Err(format!("first packet is {other}, not an authentication")),
     };
     match admitted {
-        Ok((role, name)) => {
+        Ok((role, credential)) => {
             write_packet(
                 &mut writer,
                 osc_contract::AUTH_OK,
                 vec![
                     OscType::String(role.as_str().to_string()),
-                    OscType::String(name.clone()),
+                    OscType::String(credential.name.clone()),
                 ],
             )
             .map_err(|e| e.to_string())?;
             // Authenticated: a quiet connection is no longer a failed one.
             stream.set_read_timeout(None).map_err(|e| e.to_string())?;
             stream.set_write_timeout(None).map_err(|e| e.to_string())?;
-            Ok((reader, writer, role, name))
+            Ok((reader, writer, role, credential))
         }
         Err(refusal) => {
             let _ = write_packet(
@@ -502,16 +525,28 @@ fn serve_remote(
     reader: tls::TlsReader,
     writer: tls::TlsWriter,
     role: Role,
-    name: &str,
+    credential: Credential,
     tx: SyncSender<Inbound>,
     clients: Arc<OscClientRegistry>,
-    open: &std::sync::Mutex<Vec<(String, Weak<StreamPeer>)>>,
+    auth: &RemoteAuth,
+    open: &std::sync::Mutex<Vec<(Credential, Weak<StreamPeer>)>>,
 ) {
+    let name = credential.name.clone();
+    let name = name.as_str();
     let peer = StreamPeer::with_role(stream, addr, role);
     {
+        // Joined under the session lock, then checked: a revocation or a
+        // re-pairing that came after the token was checked either finds
+        // this connection in the list, or is seen here.
         let mut open = open.lock().unwrap();
         open.retain(|(_, p)| p.strong_count() > 0);
-        open.push((name.to_string(), Arc::downgrade(&peer)));
+        if !auth.is_current(&credential) {
+            drop(open);
+            log::info!("remote control: '{name}' from {addr} was revoked while it connected");
+            peer.revoke();
+            return;
+        }
+        open.push((credential, Arc::downgrade(&peer)));
     }
     let spawned = {
         let peer = Arc::clone(&peer);

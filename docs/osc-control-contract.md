@@ -1005,9 +1005,17 @@ the first packet of a connection is `/omniphony/auth [token s]`, or
 `/omniphony/pair [code s]` from a client not paired yet. The engine answers
 `/omniphony/pair/token [token s]` (after a pairing only), then
 `/omniphony/auth/ok [role s, name s]`; or `/omniphony/auth/refused [reason s]`
-(`not_recognised`, or `locked_out` after too many failed attempts from that
-address) and closes. After `auth/ok` the connection is a stream client like any
-other, held to its role (`viewer`, `operator` or `admin`). A client on the
+(`not_recognised`; `locked_out` after too many failed attempts from that
+address; `not_saved` when a right pairing code could not be written down: the
+client is not paired and the code still works) and closes. After `auth/ok` the
+connection is a stream client like any other, held to its role (`viewer`,
+`operator` or `admin`), for as long as its client holds the token it came in
+with: pairing its name again or revoking it ends the connection, and what it
+had sent but the engine had not handled yet is dropped. A pairing or a
+revocation is reported only once the client registry is written; a revocation
+that could not be is answered `{ok: false, error}` and changes nothing. A newer
+code for a name replaces the one still pending, and revoking a name withdraws
+its pending code. A client on the
 engine's own machine manages the pairings on the loopback transports:
 `/omniphony/pair/begin [name s, role s]`, `/omniphony/pair/list` and
 `/omniphony/pair/revoke [name s]`, each answered to its sender alone on

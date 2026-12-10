@@ -54,6 +54,21 @@ impl<S: Read + Write> Wire<S> {
         }
     }
 
+    /// Whether the engine has ended this connection: a sync it is sent goes
+    /// unanswered (a live connection answers it, whatever its role).
+    fn is_disconnected(&mut self) -> bool {
+        let bytes = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+            addr: osc_contract::SYNC.to_string(),
+            args: vec![OscType::Int(99)],
+        }))
+        .unwrap();
+        let sent = self
+            .stream
+            .write_all(&frame(&bytes).unwrap())
+            .and_then(|()| self.stream.flush());
+        sent.is_err() || self.until(osc_contract::SYNC_ACK).is_none()
+    }
+
     /// The next message alone.
     fn next(&mut self) -> Option<OscMessage> {
         let packet = read_frame(&mut self.stream, MAX_PACKET).ok()??;
@@ -316,9 +331,28 @@ fn a_paired_administrator_controls_the_engine_but_never_its_bridges() {
     // Revoking the client ends its connections and its token.
     let reply = bench.ask(osc_contract::PAIR_REVOKE, vec![s("tablet")]);
     assert_eq!(reply["ok"], true, "{reply}");
+    assert!(admin.is_disconnected(), "a revoked client is disconnected");
+    let mut late = tls_connect(port, &fingerprint);
+    late.send(osc_contract::AUTH, vec![s(&token)]);
+    assert_eq!(
+        late.next().map(|m| m.addr),
+        Some(osc_contract::AUTH_REFUSED.to_string())
+    );
+    drop(bench);
+}
+
+/// Pairing a name again replaces the client it named: the admin
+/// connection still open under that name ends, its token stops working, and
+/// the new client has only the role it was paired with now.
+#[test]
+fn pairing_a_name_again_ends_the_connections_it_had() {
+    let mut bench = Bench::new("repair");
+    let (mut admin, token, port, fingerprint) = bench.pair("tablet", "admin");
+    assert!(refusals(&mut admin).is_empty());
+    let (mut viewer, ..) = bench.pair("tablet", "viewer");
     assert!(
-        admin.until(osc_contract::SYNC_ACK).is_none(),
-        "a revoked client is disconnected"
+        admin.is_disconnected(),
+        "the replaced admin is disconnected"
     );
     let mut late = tls_connect(port, &fingerprint);
     late.send(osc_contract::AUTH, vec![s(&token)]);
@@ -326,6 +360,7 @@ fn a_paired_administrator_controls_the_engine_but_never_its_bridges() {
         late.next().map(|m| m.addr),
         Some(osc_contract::AUTH_REFUSED.to_string())
     );
+    assert!(refusals(&mut viewer).is_empty(), "the new client is in");
     drop(bench);
 }
 

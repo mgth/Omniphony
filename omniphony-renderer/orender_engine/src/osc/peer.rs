@@ -88,6 +88,15 @@ impl Peer {
         }
     }
 
+    /// A stream client whose credential was revoked or replaced: nothing it
+    /// sent is acted on any more, queued or not.
+    pub(crate) fn is_revoked(&self) -> bool {
+        match self {
+            Self::Udp(_) => false,
+            Self::Tcp(peer) => peer.revoked.load(Ordering::SeqCst),
+        }
+    }
+
     /// A stream client's liveness is its connection, not a heartbeat.
     pub(crate) fn is_stream(&self) -> bool {
         matches!(self, Self::Tcp(_))
@@ -165,6 +174,10 @@ pub(crate) struct StreamPeer {
     /// Who the client is: local on the loopback listener, the role it was
     /// paired with on the authenticated one.
     role: Role,
+    /// Its credential was revoked or replaced: what it sent and is still
+    /// queued is not to be acted on. A connection that merely ended keeps
+    /// its last packets.
+    revoked: std::sync::atomic::AtomicBool,
     queue: Mutex<Outbox>,
     ready: Condvar,
 }
@@ -192,6 +205,7 @@ impl StreamPeer {
             addr,
             stream,
             role,
+            revoked: std::sync::atomic::AtomicBool::new(false),
             queue: Mutex::new(Outbox::default()),
             ready: Condvar::new(),
         })
@@ -203,6 +217,13 @@ impl StreamPeer {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.queue.lock().unwrap().closed
+    }
+
+    /// End the connection because its client no longer holds the credential
+    /// it was let in with: [`Peer::is_revoked`] from here on.
+    pub(crate) fn revoke(&self) {
+        self.revoked.store(true, Ordering::SeqCst);
+        self.close();
     }
 
     /// Queue one packet, framed. Never blocks on the connection.

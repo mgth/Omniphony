@@ -963,6 +963,10 @@ impl OscSender {
                             hrtf_upload_peer_closed(&mut hrtf_upload, &peer);
                             store_upload_peer_closed(&mut store_upload, &peer, &socket, &clients);
                         }
+                        // A connection whose credential was revoked or
+                        // replaced since: what it queued before is dropped,
+                        // never dispatched with the role it no longer has.
+                        Ok(inbound::Inbound::Packet { from, .. }) if from.is_revoked() => {}
                         Ok(inbound::Inbound::Packet { bytes, from }) => {
                             let src = &from;
                             let len = bytes.len();
