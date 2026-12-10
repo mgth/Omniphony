@@ -519,7 +519,16 @@ const WINDOWS_SERVICE_PRIVILEGES: &str = "SeChangeNotifyPrivilege/SeCreateGlobal
 /// directory every account may write, the service on its own account with
 /// [`WINDOWS_SERVICE_PRIVILEGES`], and that account's write access to the
 /// config. A service that could not be moved off LocalSystem is deleted
-/// rather than left behind.
+/// rather than left behind. It is created to start by hand only and is not
+/// started here: it never runs before its account and privileges are set
+/// (New-Service, not `sc.exe create`, because Windows PowerShell does not
+/// escape the quotes of the binary path for a native command).
+///
+/// The grants are inheritable on the directory and explicit on `config.yaml`
+/// only, never recursive (`/T`): the engine's remote-control identity and
+/// client registry sit in that directory with a protected DACL of their own
+/// (SYSTEM, administrators, owner), which a recursive grant would open to
+/// every user.
 #[cfg(any(target_os = "windows", test))]
 fn windows_service_install_script(bin_path: &str) -> String {
     let account = windows_service_account();
@@ -528,7 +537,9 @@ fn windows_service_install_script(bin_path: &str) -> String {
          try {{\r\n\
          $cfgDir = Join-Path $env:ProgramData 'omniphony'\r\n\
          New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null\r\n\
-         icacls $cfgDir /grant '*S-1-5-32-545:(OI)(CI)M' /T | Out-Null\r\n\
+         icacls $cfgDir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null\r\n\
+         $cfgFile = Join-Path $cfgDir 'config.yaml'\r\n\
+         if (Test-Path -LiteralPath $cfgFile) {{ icacls $cfgFile /grant '*S-1-5-32-545:M' | Out-Null }}\r\n\
          New-Service -Name {name} -BinaryPathName {bin} \
          -DisplayName {display} -StartupType Manual -ErrorAction Stop | Out-Null\r\n\
          $created = $true\r\n\
@@ -537,7 +548,8 @@ fn windows_service_install_script(bin_path: &str) -> String {
          if ($LASTEXITCODE -ne 0) {{ throw \"sc.exe config obj= returned $LASTEXITCODE\" }}\r\n\
          & sc.exe privs {name} {privs} | Out-Null\r\n\
          if ($LASTEXITCODE -ne 0) {{ throw \"sc.exe privs returned $LASTEXITCODE\" }}\r\n\
-         icacls $cfgDir /grant {grant} /T | Out-Null\r\n\
+         icacls $cfgDir /grant {grant} | Out-Null\r\n\
+         if (Test-Path -LiteralPath $cfgFile) {{ icacls $cfgFile /grant {file_grant} | Out-Null }}\r\n\
          exit 0\r\n\
          }} catch {{\r\n\
          Write-Error $_\r\n\
@@ -551,6 +563,7 @@ fn windows_service_install_script(bin_path: &str) -> String {
         account = powershell_single_quote(&account),
         privs = powershell_single_quote(WINDOWS_SERVICE_PRIVILEGES),
         grant = powershell_single_quote(&format!("{account}:(OI)(CI)M")),
+        file_grant = powershell_single_quote(&format!("{account}:M")),
     )
 }
 
@@ -1315,6 +1328,12 @@ mod tests {
         assert!(!WINDOWS_SERVICE_PRIVILEGES.contains("SeImpersonate"));
         assert!(script.contains("if ($created) { & sc.exe delete 'omniphony-renderer'"));
         assert!(script.contains("'NT SERVICE\\omniphony-renderer:(OI)(CI)M'"));
+        assert!(
+            script.contains("-StartupType Manual"),
+            "never started before its account"
+        );
+        // Never recursive: the credential files keep their own DACL.
+        assert!(!script.contains(" /T"), "{script}");
         // The binary path's embedded quotes survive PowerShell's quoting.
         assert!(
             script.contains(r#"-BinaryPathName '"C:\Program Files\Omniphony\orender.exe" render'"#)

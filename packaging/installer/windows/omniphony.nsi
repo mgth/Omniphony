@@ -398,9 +398,13 @@ Section "-Renderer service"
   ${If} $Service != ""
     StrCpy $3 "1"
     ${If} $0 != ""
-      nsExec::ExecToLog 'sc.exe config ${SERVICE_NAME} binPath= "\"$INSTDIR\studio\orender.exe\" ${RENDER_ARGS}" start= $Service DisplayName= "Omniphony Renderer"'
+      ; Its start type is set only once its account is checked (below).
+      nsExec::ExecToLog 'sc.exe config ${SERVICE_NAME} binPath= "\"$INSTDIR\studio\orender.exe\" ${RENDER_ARGS}" DisplayName= "Omniphony Renderer"'
     ${Else}
-      nsExec::ExecToLog 'sc.exe create ${SERVICE_NAME} binPath= "\"$INSTDIR\studio\orender.exe\" ${RENDER_ARGS}" start= $Service DisplayName= "Omniphony Renderer"'
+      ; Created on its own account and started by hand only: it never
+      ; exists as a LocalSystem service, nor one that starts at boot before
+      ; its account and privileges are checked (below).
+      nsExec::ExecToLog 'sc.exe create ${SERVICE_NAME} binPath= "\"$INSTDIR\studio\orender.exe\" ${RENDER_ARGS}" start= demand obj= "${SERVICE_ACCOUNT}" DisplayName= "Omniphony Renderer"'
     ${EndIf}
     Pop $0
     ${If} $0 != 0
@@ -501,6 +505,12 @@ Section "-Renderer service"
       nsExec::ExecToLog 'icacls.exe "$ConfigDir" /grant "${SERVICE_ACCOUNT}:(OI)(CI)M"'
       Pop $0
       ${If} $Service != ""
+        ; Its account and privileges checked: now it may start on its own.
+        nsExec::ExecToLog 'sc.exe config ${SERVICE_NAME} start= $Service'
+        Pop $0
+        ${If} $0 != 0
+          !insertmacro Fail "The renderer service is installed on its own account, but its start type could not be set (sc.exe returned $0)."
+        ${EndIf}
         WriteRegStr HKLM "${UNINST_KEY}" "Service" "1"
       ${EndIf}
     ${EndIf}

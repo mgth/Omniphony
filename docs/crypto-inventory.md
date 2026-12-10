@@ -61,7 +61,15 @@ Nothing stored or exchanged fixes an algorithm or a size:
   says so in its log at every start; only a new identity is made with the
   current algorithm. Replacing an identity means deleting the file: every
   client must then be paired again, because the fingerprint it pinned is
-  gone. The engine never does that on its own.
+  gone. The engine never does that on its own: a `remote-identity.pem`
+  that cannot be read, or is not a certificate and its key, keeps the
+  authenticated listener off and is left as it is; a new identity is made
+  only when there is no file.
+- Both credential files are their owner's only: mode 0600 on Unix; on
+  Windows a protected DACL (SYSTEM, administrators, owner; nothing
+  inherited from the shared config directory), set when the file is created
+  and set again each time the engine reads it. The installer and Studio
+  grant the config directory inheritably, never recursively.
 - `remote-clients.json` (engine) and `remote-engines.json` (Studio) carry a
   `version`. A file of another version, or one that does not read at all,
   is not guessed at: the engine lets nobody in, Studio asks to pair again,

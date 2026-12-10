@@ -151,7 +151,8 @@ no OSC control and no Studio widget writes them
 
 **Engine identity.** On first enable the engine generates a key pair and a
 self-signed certificate, kept in the config directory
-(`remote-identity.pem`, owner-only). There is
+(`remote-identity.pem`, owner-only: mode 0600, or a protected DACL on
+Windows). There is
 no certificate authority: clients pin the certificate's fingerprint
 (`sha384:<hex>`) at pairing and refuse any other afterwards. The algorithms,
 and how one is replaced, are in [crypto-inventory.md](crypto-inventory.md).

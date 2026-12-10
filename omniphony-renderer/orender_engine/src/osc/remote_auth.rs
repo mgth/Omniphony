@@ -117,22 +117,51 @@ pub(crate) fn digest_matches(labelled: &str, bytes: &[u8]) -> bool {
         .is_some_and(|computed| same(&computed, labelled))
 }
 
-/// Write a file only its owner reads.
+/// Write a file only its owner reads (`sys::private_file`): to a file of its
+/// own first, created anew with that access before any byte goes in (never
+/// opened through a file or a link someone left at its name), which then
+/// takes the name.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let mut options = std::fs::File::options();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.{}-{}-{nanos:08x}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let mut file = sys::private_file::create_new(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    let mut file = options.open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)
+    written
+}
+
+/// Give a credential file read here its private access again: a recursive
+/// grant on the config directory (the installer's, Studio's) may have
+/// opened it since it was written.
+fn reprotect(path: &Path) {
+    if path.exists()
+        && let Err(e) = sys::private_file::protect(path)
+    {
+        log::warn!(
+            "{}: its access could not be restricted: {e}",
+            path.display()
+        );
+    }
 }
 
 fn pem_blocks(text: &str) -> Vec<(String, Vec<u8>)> {
@@ -186,36 +215,52 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 }
 
 /// The identity kept in `dir`, made and stored there the first time.
+///
+/// A new identity is made only when there is none: a file that cannot be
+/// read, or is not a certificate and its key, is an error, and the file is
+/// left as it is. Replacing it unpairs every client, which is its owner's
+/// call (deleting the file), never a read error's.
 pub(crate) fn load_or_create_identity(dir: &Path) -> Result<Identity, String> {
     let path = dir.join(IDENTITY_FILE);
-    if let Ok(text) = renderer::bounded_read::read_to_string(&path, 64 << 10) {
-        let blocks = pem_blocks(&text);
-        let cert = blocks.iter().find(|(label, _)| label == "CERTIFICATE");
-        let key = blocks.iter().find(|(label, _)| label == "PRIVATE KEY");
-        if let (Some((_, cert)), Some((_, key))) = (cert, key) {
-            // Kept as it is: replacing it unpairs every client, which is the
-            // owner's call. But it is said, so that it is a choice.
-            if !key
-                .windows(IDENTITY_CURVE_OID.len())
-                .any(|window| window == IDENTITY_CURVE_OID)
-            {
-                log::warn!(
-                    "{}: this identity was not made with the current algorithm (ECDSA P-384). \
-                     It still works; to replace it, delete the file and pair the clients again",
-                    path.display()
-                );
-            }
-            return Ok(Identity {
-                fingerprint: digest(cert),
-                cert_der: cert.clone(),
-                key_der: key.clone(),
-            });
+    reprotect(&path);
+    match renderer::bounded_read::read_to_string(&path, 64 << 10) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "{}: {e}. The identity is kept; the authenticated listener is off until it \
+                 can be read (delete the file to make a new one, and pair the clients again)",
+                path.display()
+            ));
         }
-        log::warn!(
-            "{}: not a certificate and its key; a new identity replaces it, and \
-             paired clients must be paired again",
-            path.display()
-        );
+        Ok(text) => {
+            let blocks = pem_blocks(&text);
+            let cert = blocks.iter().find(|(label, _)| label == "CERTIFICATE");
+            let key = blocks.iter().find(|(label, _)| label == "PRIVATE KEY");
+            if let (Some((_, cert)), Some((_, key))) = (cert, key) {
+                // Kept as it is: replacing it unpairs every client, which is the
+                // owner's call. But it is said, so that it is a choice.
+                if !key
+                    .windows(IDENTITY_CURVE_OID.len())
+                    .any(|window| window == IDENTITY_CURVE_OID)
+                {
+                    log::warn!(
+                        "{}: this identity was not made with the current algorithm (ECDSA P-384). \
+                     It still works; to replace it, delete the file and pair the clients again",
+                        path.display()
+                    );
+                }
+                return Ok(Identity {
+                    fingerprint: digest(cert),
+                    cert_der: cert.clone(),
+                    key_der: key.clone(),
+                });
+            }
+            return Err(format!(
+                "{}: not a certificate and its key. It is kept; the authenticated listener is \
+             off (delete the file to make a new identity, and pair the clients again)",
+                path.display()
+            ));
+        }
     }
     // ECDSA P-384: no post-quantum signature is usable in a TLS certificate
     // yet, and a 256-bit curve is not what a key kept for years starts on.
@@ -323,6 +368,7 @@ impl RemoteAuth {
     /// next pairing does not write over it.
     pub(crate) fn open(dir: &Path) -> Self {
         let path = dir.join(CLIENTS_FILE);
+        reprotect(&path);
         let clients = renderer::bounded_read::read_to_string(&path, 1 << 20)
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -576,6 +622,39 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o077, 0, "the key is its owner's only");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An identity file that is there but cannot be used is never replaced:
+    /// the listener stays off and the file stays as it was. Only a missing
+    /// file makes a new identity.
+    #[test]
+    fn an_unusable_identity_is_kept_not_replaced() {
+        let dir = dir("identity-kept");
+        let path = dir.join(IDENTITY_FILE);
+        std::fs::write(
+            &path,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let error = load_or_create_identity(&dir).err().expect("refused");
+        assert!(error.contains("not a certificate and its key"), "{error}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("AAAA"));
+        // Unreadable (a folder in its place): refused, kept.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(load_or_create_identity(&dir).is_err());
+        assert!(path.is_dir());
+        std::fs::remove_dir(&path).unwrap();
+        assert!(load_or_create_identity(&dir).is_ok(), "none: one is made");
+        // No staging file is left beside it.
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
