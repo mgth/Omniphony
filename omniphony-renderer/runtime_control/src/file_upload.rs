@@ -292,8 +292,11 @@ impl<O: PartialEq> FileUpload<O> {
         let store_name = parse_string_arg(msg.args.first()).unwrap_or_default();
         // Validated as sent: trimmed, "Room.wav " would silently become
         // another file's name.
-        let name = parse_string_arg(msg.args.get(1)).unwrap_or_default();
-        let name = name.as_str();
+        // `parse_string_arg` trims: read the name as it came.
+        let name = match msg.args.get(1) {
+            Some(OscType::String(name)) => name.as_str(),
+            _ => "",
+        };
         let total = total_bytes(msg.args.get(2));
         let id = upload_id(msg.args.get(3));
         let opened = (|| {
@@ -657,6 +660,29 @@ mod tests {
                 )
                 .map(|ended| ended.effects)
         }
+    }
+
+    /// A name is judged as it came on the wire: one with a space at either
+    /// end is refused, never trimmed into another file's name, and the
+    /// transfer in progress is left alone.
+    #[test]
+    fn an_upload_name_is_judged_as_sent() {
+        let stores = Stores::new("untrimmed");
+        let mut up = Slot::new(&stores);
+        assert!(status(&up.begin(A, "Room.wav", WAV.len())).is_none());
+        for name in ["Room.wav ", " Room.wav"] {
+            let refused = up.begin(B, name, WAV.len());
+            assert_eq!(
+                status(&refused).map(|(s, _)| s),
+                Some("error".into()),
+                "{name:?}"
+            );
+        }
+        up.chunk(A, 0, WAV).unwrap();
+        assert_eq!(
+            status(&up.end(A, 1).unwrap()),
+            Some(("stored".into(), String::new()))
+        );
     }
 
     /// The id a client gives its upload comes back in every outcome of it,
