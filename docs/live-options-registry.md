@@ -153,7 +153,7 @@ Declared options (`renderer::options::LIVE_OPTIONS`):
 | `head_tracking_source` | `osc` \| `nx` \| `sony` | `"osc"` | `head_tracking` (live, none) | — | `/control/head/tracking/source` |
 | `head_tracking_sony_port` | int [1, 65535] | `4243` | `head_tracking` (live, none) | — | `/control/head/tracking/sony_port` |
 | `binaural_ear_gains` | 2 floats [0, 4], step 0.01 | `[1, 1]` | — | — | — |
-| `master_gain` | float [0, 1000], step 0.01 | `1` | — | — | `/control/gain` |
+| `master_gain` | float [0, 4], step 0.01 | `1` | — | — | `/control/gain` |
 <!-- END GENERATED live-options -->
 
 Generated from the registry (`renderer::options::doc_table`; a test fails

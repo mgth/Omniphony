@@ -154,7 +154,7 @@ impl ControlEffects {
 /// +12 dB, the bound the headphone ears already had (Studio's sliders stop at
 /// 2, +6 dB). Without it a client could drive every output as hard as a
 /// float carries, into the speakers and the listener's ears.
-pub const MAX_LINEAR_GAIN: f32 = 4.0;
+pub const MAX_LINEAR_GAIN: f32 = renderer::live_params::MAX_LINEAR_GAIN;
 
 /// Validate and apply a master gain (linear) from any control address.
 ///
@@ -166,7 +166,7 @@ pub const MAX_LINEAR_GAIN: f32 = 4.0;
 /// polarity flip, never what a gain control means; or above
 /// [`MAX_LINEAR_GAIN`]).
 pub fn set_master_gain(control: &renderer::live_params::RendererControl, gain: f32) -> Option<f32> {
-    if !gain.is_finite() || !(0.0..=MAX_LINEAR_GAIN).contains(&gain) {
+    if !renderer::live_params::is_settable_gain(gain) {
         log::warn!("OSC master gain: rejected value {gain}");
         return None;
     }
@@ -654,7 +654,12 @@ fn build_layout_speaker_from_patch(
         speaker.freq_high = freq_high.filter(|value| *value > 0.0);
     }
     if let Some(gain_db) = patch.gain_db.filter(|value| value.is_finite()) {
-        speaker.gain_db = gain_db.max(renderer::live_params::SPEAKER_GAIN_FLOOR_DB);
+        // Under the ceiling every gain path shares; the layout's dB is
+        // clamped into it, as the rest of a layout patch is.
+        speaker.gain_db = gain_db.clamp(
+            renderer::live_params::SPEAKER_GAIN_FLOOR_DB,
+            renderer::live_params::MAX_GAIN_DB,
+        );
     }
     speaker.correction_filter = patch
         .correction_filter

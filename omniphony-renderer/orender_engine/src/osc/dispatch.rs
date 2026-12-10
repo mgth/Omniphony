@@ -2198,6 +2198,15 @@ mod notify_tests {
             vec![OscType::Float(0.75), OscType::Int(2)],
         );
         assert_eq!(control.live.read().master_gain, 0.75);
+        // Above the ceiling, through the registry's address: rejected like
+        // the realtime one, not clamped.
+        send(
+            &wire,
+            &control,
+            osc_contract::CONTROL_GAIN,
+            vec![OscType::Float(runtime_control::osc::MAX_LINEAR_GAIN * 2.0)],
+        );
+        assert_eq!(control.live.read().master_gain, 0.75);
         let messages = received(&wire.bystander);
         assert!(saw_dirty(&messages));
         assert!(

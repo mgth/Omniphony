@@ -310,7 +310,9 @@ mod reconnect_tests {
         *state.stats.target.lock().unwrap() = Some(target);
         state.inner.lock().unwrap().engine_shares_files = Some(true);
         assert!(renderer_is_local(&state));
-        assert!(crate::host::commands::engine_files::engine_shares_files(&state));
+        assert!(crate::host::commands::engine_files::engine_shares_files(
+            &state
+        ));
         state.stats.remote.insert(
             target,
             crate::osc::secure::Pairing {
@@ -323,7 +325,9 @@ mod reconnect_tests {
             },
         );
         assert!(!renderer_is_local(&state));
-        assert!(!crate::host::commands::engine_files::engine_shares_files(&state));
+        assert!(!crate::host::commands::engine_files::engine_shares_files(
+            &state
+        ));
     }
 
     #[test]
