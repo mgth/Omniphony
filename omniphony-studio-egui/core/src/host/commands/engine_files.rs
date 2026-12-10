@@ -432,6 +432,16 @@ fn upload_id(ticket: u64, attempt: u32) -> String {
     format!("{:x}-{nanos:x}-{ticket}-{attempt}", std::process::id())
 }
 
+/// Whether the engine dropped a transfer for its link (its client gone, or
+/// nothing received for too long), which a new attempt can mend. Any other
+/// drop (more bytes than announced, a write error) would come again: it is
+/// the upload's error, not a retry.
+fn is_lost_link_drop(message: &str) -> bool {
+    message.starts_with("dropped")
+        && (message.ends_with("its client disconnected")
+            || message.ends_with("nothing received for too long"))
+}
+
 /// An upload given up for a newer one.
 const SUPERSEDED: &str = "another upload was started meanwhile";
 
@@ -481,7 +491,7 @@ fn wait_for_stored(
                     // Displaced by a newer upload, this client's or another's:
                     // over, and never begun again over it.
                     Stored::No(SUPERSEDED.to_string())
-                } else if outcome.message.starts_with("dropped") {
+                } else if is_lost_link_drop(&outcome.message) {
                     // Its link went, or it went idle: begin again.
                     Stored::LinkLost
                 } else {
@@ -666,6 +676,25 @@ mod tests {
             "mine",
         );
         assert_eq!(stored(before), Stored::No(SUPERSEDED.to_string()));
+
+        // A drop that would come again is the upload's error, not a retry.
+        for permanent in ["dropped: more bytes than announced", "dropped: disk full"] {
+            let before = state.inner.lock().unwrap().file_upload_seq;
+            outcome(&state, "a.wav", false, permanent, "mine");
+            let Stored::No(reason) = stored(before) else {
+                panic!("{permanent}")
+            };
+            assert!(reason.contains(permanent), "{reason}");
+        }
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        outcome(
+            &state,
+            "a.wav",
+            false,
+            "dropped at 0/9 bytes: nothing received for too long",
+            "mine",
+        );
+        assert_eq!(stored(before), Stored::LinkLost);
 
         let before = state.inner.lock().unwrap().file_upload_seq;
         outcome(&state, "a.wav", true, "", "mine");

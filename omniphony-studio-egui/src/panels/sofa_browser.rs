@@ -91,7 +91,9 @@ pub struct SofaBrowser {
     pub active_remote: String,
     /// Remote path of a downloaded file still being sent to the engine: it
     /// becomes [`Self::active_remote`] only once the engine has stored it.
-    pub pending_remote: Option<String>,
+    /// With its licence label and whether it is a warning, shown once it
+    /// is active, as for a file the engine reads in place.
+    pub pending_remote: Option<(String, String, bool)>,
 }
 
 impl SofaBrowser {
@@ -840,8 +842,9 @@ impl StudioSpike {
                                 browser.pending_remote = None;
                                 browser.status(format!("✓ Active: {name} — ⚖ {label}"), warn);
                             } else {
-                                // Marked active once the engine stored it.
-                                browser.pending_remote = Some(remote);
+                                // Marked active once the engine stored it,
+                                // its licence shown then.
+                                browser.pending_remote = Some((remote, label, warn));
                             }
                         }
                     }
@@ -860,18 +863,19 @@ impl StudioSpike {
             Job::Uploaded { name, result } => {
                 if let Some(browser) = &mut self.sofa_browser {
                     let pending = browser.pending_remote.take();
-                    if let (Ok(_), Some(remote)) = (&result, pending) {
-                        browser.active_remote = remote;
-                    }
-                    match result {
-                        Ok(chunks) => browser.status(
+                    match (result, pending) {
+                        (Ok(_), Some((remote, label, warn))) => {
+                            browser.active_remote = remote;
+                            browser.status(format!("✓ Active: {name} — ⚖ {label}"), warn);
+                        }
+                        (Ok(chunks), None) => browser.status(
                             format!(
                                 "✓ Sent {name} ({chunks} chunks) — the renderer stores and \
                                  activates it (see the HRTF file line)."
                             ),
                             false,
                         ),
-                        Err(error) => browser.status(error, true),
+                        (Err(error), _) => browser.status(error, true),
                     }
                 }
             }
