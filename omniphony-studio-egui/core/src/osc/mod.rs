@@ -236,6 +236,9 @@ pub struct UploadLink {
 struct UploadLinkState {
     /// The transfer in progress: the last one begun.
     transfer: u64,
+    /// The last upload the user asked for ([`UploadLink::ticket`]): only it
+    /// may begin a transfer.
+    latest_ticket: u64,
     /// Its messages the listener has dealt with, sent or not.
     handled: u32,
     /// One of them was not sent on the link of its `begin`.
@@ -262,14 +265,41 @@ pub enum UploadFate {
 }
 
 impl UploadLink {
-    /// Begin a transfer: the number its messages carry.
-    pub fn begin(&self) -> u64 {
+    /// A new upload the user asked for: from now on only it may begin a
+    /// transfer ([`Self::begin_as`]), so an older one retrying never
+    /// supersedes it.
+    pub fn ticket(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
+        state.latest_ticket += 1;
+        state.latest_ticket
+    }
+
+    /// Begin a transfer for upload `ticket`, if it is still the latest one
+    /// asked for: the number its messages carry. `None` once a newer upload
+    /// was asked for. Checked and begun under one lock.
+    pub fn begin_as(&self, ticket: u64) -> Option<u64> {
+        let mut state = self.state.lock().unwrap();
+        if state.latest_ticket != ticket {
+            return None;
+        }
+        Some(Self::begin_locked(&mut state, &self.moved))
+    }
+
+    /// Begin a transfer for a new upload: the number its messages carry.
+    pub fn begin(&self) -> u64 {
+        let ticket = self.ticket();
+        self.begin_as(ticket).unwrap_or_else(|| {
+            let mut state = self.state.lock().unwrap();
+            Self::begin_locked(&mut state, &self.moved)
+        })
+    }
+
+    fn begin_locked(state: &mut UploadLinkState, moved: &std::sync::Condvar) -> u64 {
         state.transfer += 1;
         state.handled = 0;
         state.lost = false;
         state.stream = false;
-        self.moved.notify_all();
+        moved.notify_all();
         state.transfer
     }
 

@@ -200,10 +200,13 @@ pub struct Live {
     /// The files of the engine's own stores (`hrtf`, `filters`, `clips`), by
     /// store: what a Studio on another machine selects in place of a path.
     pub engine_files: HashMap<String, Vec<EngineFile>>,
-    /// How the last upload into a store ended.
-    pub file_upload: Option<FileUploadOutcome>,
-    /// Counts the outcomes received, so an uploader tells the one after its
-    /// `end` from an earlier one.
+    /// How the last uploads into a store ended (every client's: the engine
+    /// tells them all), each with its place in [`Self::file_upload_seq`].
+    /// Several, so that an uploader polling for its own does not miss it
+    /// behind another one received meanwhile.
+    pub file_uploads: std::collections::VecDeque<(u64, FileUploadOutcome)>,
+    /// Counts the outcomes received, so an uploader tells the ones after its
+    /// `begin` from earlier ones.
     pub file_upload_seq: u64,
     /// Whether the engine proved it is on this file system (its `locality`
     /// capability): a path chosen here then means the same file to it. `None`
@@ -620,7 +623,7 @@ impl Live {
             object_test_clip: None,
             backend_files: HashMap::new(),
             engine_files: HashMap::new(),
-            file_upload: None,
+            file_uploads: std::collections::VecDeque::new(),
             file_upload_seq: 0,
             engine_shares_files: None,
             locality_probe: None,
@@ -1408,14 +1411,22 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             name,
             status,
             message,
+            id,
         } => {
-            live.file_upload = Some(FileUploadOutcome {
-                store,
-                name,
-                stored: status == "stored",
-                message,
-            });
             live.file_upload_seq += 1;
+            if live.file_uploads.len() >= RECENT_FILE_UPLOADS {
+                live.file_uploads.pop_front();
+            }
+            live.file_uploads.push_back((
+                live.file_upload_seq,
+                FileUploadOutcome {
+                    store,
+                    name,
+                    stored: status == "stored",
+                    message,
+                    id,
+                },
+            ));
             Change::Snapshot
         }
         OscEvent::StateBackendFileList { backend, json } => {
@@ -1495,6 +1506,9 @@ pub struct EngineFile {
     pub bytes: u64,
 }
 
+/// How many upload outcomes are kept ([`Live::file_uploads`]).
+pub const RECENT_FILE_UPLOADS: usize = 16;
+
 /// How an upload into one of the engine's stores ended (`/state/file/upload`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileUploadOutcome {
@@ -1502,6 +1516,8 @@ pub struct FileUploadOutcome {
     pub name: String,
     pub stored: bool,
     pub message: String,
+    /// The uploader's id for it, empty from an engine that echoes none.
+    pub id: String,
 }
 
 #[cfg(test)]

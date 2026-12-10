@@ -89,6 +89,9 @@ pub struct SofaBrowser {
     /// Remote path of the active file, so the entry stays marked while
     /// navigating away and back.
     pub active_remote: String,
+    /// Remote path of a downloaded file still being sent to the engine: it
+    /// becomes [`Self::active_remote`] only once the engine has stored it.
+    pub pending_remote: Option<String>,
 }
 
 impl SofaBrowser {
@@ -379,7 +382,9 @@ impl StudioSpike {
         let mut upload: Option<LocalSofa> = None;
         let mut delete: Option<LocalSofa> = None;
         for file in &files {
-            let is_active = active.as_deref() == Some(file.path.as_path());
+            let is_active = active
+                .as_deref()
+                .is_some_and(|active| is_active_sofa(active, &file.path));
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     let name = if is_active {
@@ -753,16 +758,19 @@ impl StudioSpike {
         });
     }
 
-    /// Tell the renderer to use this file, and mark it active: by its path
-    /// when the renderer shares this file system, else sent to it first.
-    fn activate_sofa(&mut self, path: &Path) {
-        if !sofa::activate_if_shared(&self.host, path) {
-            let name = path
-                .file_name()
-                .map(|f| f.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            self.upload_sofa_path(path.to_path_buf(), name);
+    /// Tell the renderer to use this file: by its path when the renderer
+    /// shares this file system (`true`: it is in use now), else sent to it
+    /// first (`false`: in use only once the upload is stored).
+    fn activate_sofa(&mut self, path: &Path) -> bool {
+        if sofa::activate_if_shared(&self.host, path) {
+            return true;
         }
+        let name = path
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.upload_sofa_path(path.to_path_buf(), name);
+        false
     }
 
     pub(crate) fn poll_sofa_job(&mut self) {
@@ -824,11 +832,17 @@ impl StudioSpike {
                 }
                 match result {
                     Ok((path, meta)) => {
-                        self.activate_sofa(&path);
+                        let in_use = self.activate_sofa(&path);
                         let (label, warn) = license_label(&meta.license);
                         if let Some(browser) = &mut self.sofa_browser {
-                            browser.active_remote = remote;
-                            browser.status(format!("✓ Active: {name} — ⚖ {label}"), warn);
+                            if in_use {
+                                browser.active_remote = remote;
+                                browser.pending_remote = None;
+                                browser.status(format!("✓ Active: {name} — ⚖ {label}"), warn);
+                            } else {
+                                // Marked active once the engine stored it.
+                                browser.pending_remote = Some(remote);
+                            }
                         }
                     }
                     Err(error) => {
@@ -845,6 +859,10 @@ impl StudioSpike {
             }
             Job::Uploaded { name, result } => {
                 if let Some(browser) = &mut self.sofa_browser {
+                    let pending = browser.pending_remote.take();
+                    if let (Ok(_), Some(remote)) = (&result, pending) {
+                        browser.active_remote = remote;
+                    }
                     match result {
                         Ok(chunks) => browser.status(
                             format!(
@@ -945,5 +963,34 @@ mod tests {
         assert!(label.ends_with('…') && !warn);
         // A short one is shown as it is.
         assert_eq!(license_label("Ask the lab").0, "Ask the lab");
+    }
+}
+
+/// Whether `file`, in the local cache, is the engine's active SOFA file,
+/// `active` as the engine reports it: a path when it shares this file
+/// system, else the bare name it has in the engine's store.
+fn is_active_sofa(active: &Path, file: &Path) -> bool {
+    let bare = active.parent().is_none_or(|dir| dir.as_os_str().is_empty());
+    if bare {
+        file.file_name() == Some(active.as_os_str())
+    } else {
+        active == file
+    }
+}
+
+#[cfg(test)]
+mod active_sofa_tests {
+    use super::is_active_sofa;
+    use std::path::Path;
+
+    /// A file uploaded to the engine is reported by its bare store name; one
+    /// it reads in place, by its path.
+    #[test]
+    fn the_active_row_is_found_by_store_name_or_by_path() {
+        let cached = Path::new("/home/u/.cache/omniphony/sofa/KEMAR.sofa");
+        assert!(is_active_sofa(Path::new("KEMAR.sofa"), cached));
+        assert!(!is_active_sofa(Path::new("Other.sofa"), cached));
+        assert!(is_active_sofa(cached, cached));
+        assert!(!is_active_sofa(Path::new("/elsewhere/KEMAR.sofa"), cached));
     }
 }
