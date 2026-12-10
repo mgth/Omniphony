@@ -360,6 +360,7 @@ mod reconnect_tests {
                     host: "LOCALHOST".into(),
                     port: 9000,
                     addr: None,
+                    previous: Vec::new(),
                 }];
             })
             .unwrap();
@@ -430,6 +431,7 @@ mod reconnect_tests {
             host: "nas".into(),
             port: 9443,
             addr: Some(nas),
+            previous: Vec::new(),
         }));
         assert_eq!(recorded.len(), 2, "{recorded:?}");
         assert!(state.stats.remote.secure_only(nas) && state.stats.remote.secure_only(htpc));
@@ -479,12 +481,14 @@ mod reconnect_tests {
         assert!(kept.contains(&PairedTarget {
             host: "nas".into(),
             port: 9443,
-            addr: Some(x)
+            addr: Some(x),
+            previous: Vec::new(),
         }));
         assert!(kept.contains(&PairedTarget {
             host: "htpc".into(),
             port: 9443,
-            addr: Some(y)
+            addr: Some(y),
+            previous: Vec::new(),
         }));
         // Lost registry: the records alone still hold both addresses.
         let restarted = crate::host::commands::tests::state();
@@ -494,22 +498,26 @@ mod reconnect_tests {
             .unwrap();
         super::super::remote::hold_paired(&restarted);
         assert!(restarted.stats.remote.secure_only(x) && restarted.stats.remote.secure_only(y));
-        // "htpc" moved to z for good: its record follows, y is let go.
+        // Records only, no rekey to refuse it: "nas" now leads to htpc's
+        // address. Its record does not move there, and x stays held.
+        let _ = connect_resolved(&restarted, "nas", 9443, begin_connection(&restarted), at(y));
+        assert!(restarted.stats.remote.secure_only(x));
+        let nas = records(&restarted);
+        let nas = nas.iter().find(|p| p.named("nas", 9443)).unwrap();
+        assert_eq!(nas.addr, Some(x));
+        // "htpc" moved to z: its record follows, and y stays held until
+        // Forget (a name resolving elsewhere is no proof the engine left).
         connect_resolved(&state, "htpc", 9443, begin_connection(&state), at(z)).unwrap();
-        assert!(state.stats.remote.secure_only(z));
-        assert!(
-            !state.stats.remote.secure_only(y),
-            "the old address is released"
-        );
-        assert!(records(&state).contains(&PairedTarget {
-            host: "htpc".into(),
-            port: 9443,
-            addr: Some(z),
-        }));
-        // Forget htpc: z is released and its record goes; nas stays held.
+        assert!(state.stats.remote.secure_only(z) && state.stats.remote.secure_only(y));
+        let htpc = records(&state);
+        let htpc = htpc.iter().find(|p| p.named("htpc", 9443)).unwrap();
+        assert_eq!((htpc.addr, htpc.previous.as_slice()), (Some(z), &[y][..]));
+        // Forget htpc: every address it had is released, its record goes;
+        // nas stays held.
         *state.stats.target.lock().unwrap() = Some(z);
         super::super::remote::forget(&state).unwrap();
         assert!(!state.stats.remote.secure_only(z));
+        assert!(!state.stats.remote.secure_only(y));
         assert!(state.stats.remote.secure_only(x));
         assert_eq!(records(&state).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);

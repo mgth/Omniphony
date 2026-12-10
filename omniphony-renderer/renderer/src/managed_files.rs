@@ -196,9 +196,10 @@ impl StoreRoot {
         Self(Some(config_path))
     }
 
-    /// The directory the stores are under: that of the config file, made
-    /// absolute (a relative `--config` names a file where it was given),
-    /// else the default config directory.
+    /// The directory the stores are under: that of the config file (made
+    /// absolute where it is set, `RendererControl::set_config_path`; a path
+    /// still relative is taken against the working directory), else the
+    /// default config directory.
     pub fn dir(&self) -> Option<PathBuf> {
         let config = self.0.as_ref().and_then(|path| path.lock().clone());
         match config {
@@ -302,10 +303,12 @@ mod tests {
             mine.locate(Store::Filters, "room.wav"),
             filters.join("room.wav")
         );
-        // A relative name is taken where it is now.
-        *path.lock() = Some(PathBuf::from("config.yaml"));
+        // A relative name is made absolute where it is given, once.
+        let control = crate::test_support::fixture_control();
+        control.set_config_path(PathBuf::from("config.yaml"));
         let here = std::env::current_dir().unwrap();
-        assert_eq!(mine.dir().as_deref(), Some(here.as_path()));
+        assert_eq!(control.config_path(), Some(here.join("config.yaml")));
+        assert_eq!(control.stores().dir().as_deref(), Some(here.as_path()));
         // No config: the default directory.
         assert_eq!(StoreRoot::default().dir(), config_dir());
         let _ = std::fs::remove_dir_all(&dir);

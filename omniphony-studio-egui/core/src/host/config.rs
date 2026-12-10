@@ -37,9 +37,22 @@ pub struct PairedTarget {
     /// before it is named again, it is still held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addr: Option<std::net::SocketAddr>,
+    /// Addresses it resolved to before, still held: only Forget lets them
+    /// go, since a name that now resolves elsewhere is not proof the engine
+    /// left them. The most recent [`PairedTarget::PREVIOUS_MAX`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous: Vec<std::net::SocketAddr>,
 }
 
 impl PairedTarget {
+    /// How many earlier addresses an entry keeps.
+    pub const PREVIOUS_MAX: usize = 8;
+
+    /// Every address held for this engine.
+    pub fn addrs(&self) -> impl Iterator<Item = std::net::SocketAddr> + '_ {
+        self.addr.iter().chain(self.previous.iter()).copied()
+    }
+
     /// `host:port` as asked for names this engine.
     pub fn named(&self, host: &str, port: u16) -> bool {
         self.port == port

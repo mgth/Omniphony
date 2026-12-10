@@ -2684,7 +2684,11 @@ impl RendererControl {
     }
 
     /// Store the active config file path so the save-config OSC handler can use it.
+    /// Made absolute here, once: a relative `--config` names a file where it
+    /// was given, and this engine's stores stay next to it whatever the
+    /// process's working directory becomes.
     pub fn set_config_path(&self, path: PathBuf) {
+        let path = std::path::absolute(&path).unwrap_or(path);
         *self.config_path.lock() = Some(path);
     }
 
