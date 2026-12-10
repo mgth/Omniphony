@@ -119,24 +119,51 @@ pub fn pair(state: &SharedState, link: &str) -> Result<(), String> {
     })
 }
 
-/// `host:port` at `addr` is paired: hold `addr`, and keep it in
-/// `paired_targets` as that engine's one entry.
+/// `host:port` at `addr` is paired: hold `addr`, and keep it as that
+/// name's entry in `paired_targets`. Only that name's entry changes: another
+/// engine's, even one recorded at the same address, is never dropped here.
+/// The address the name had before is released, unless something else
+/// still holds it there.
 fn record(state: &SharedState, host: &str, port: u16, addr: SocketAddr) -> Result<(), String> {
     state.stats.remote.hold(addr);
-    let entry = PairedTarget {
-        host: host.to_string(),
-        port,
-        addr: Some(addr),
-    };
-    if state.config.snapshot().paired_targets.contains(&entry) {
+    let config = state.config.snapshot();
+    let before = config.paired_targets.iter().find(|p| p.named(host, port));
+    if before.is_some_and(|p| p.addr == Some(addr)) {
         return Ok(());
     }
+    let previous = before.and_then(|p| p.addr);
     state.config.update(|config| {
-        config
+        match config
             .paired_targets
-            .retain(|paired| !paired.named(host, port) && paired.addr != Some(addr));
-        config.paired_targets.push(entry);
-    })
+            .iter_mut()
+            .find(|p| p.named(host, port))
+        {
+            Some(entry) => entry.addr = Some(addr),
+            None => config.paired_targets.push(PairedTarget {
+                host: host.to_string(),
+                port,
+                addr: Some(addr),
+            }),
+        }
+    })?;
+    if let Some(previous) = previous.filter(|previous| *previous != addr) {
+        release_unless_held(state, previous);
+    }
+    Ok(())
+}
+
+/// Lift the hold on `addr` unless an engine that was paired is still
+/// recorded there, or a pairing is kept for it.
+fn release_unless_held(state: &SharedState, addr: SocketAddr) {
+    let recorded = state
+        .config
+        .snapshot()
+        .paired_targets
+        .iter()
+        .any(|p| p.addr == Some(addr));
+    if !recorded && state.stats.remote.pairing_for(addr).is_none() {
+        state.stats.remote.release(addr);
+    }
 }
 
 /// At startup, before anything is sent: every engine in the pairing
@@ -155,9 +182,20 @@ pub(crate) fn hold_paired(state: &SharedState) {
     }
 }
 
-/// `host:port`, now at `addr`, was paired: hold `addr`, and remember it as
-/// where that engine is.
+/// `host:port`, now resolving to `addr`, was paired: hold `addr` before
+/// anything is sent there. Nothing is recorded yet: the connection may
+/// still be refused ([`follow`]), and a name that led to another engine's
+/// address must not move its record there ([`moved`] does, once accepted).
 pub(crate) fn hold_if_paired(state: &SharedState, host: &str, port: u16, addr: SocketAddr) {
+    let named = |p: &PairedTarget| p.named(host, port);
+    if state.config.snapshot().paired_targets.iter().any(named) {
+        state.stats.remote.hold(addr);
+    }
+}
+
+/// The connection to `host:port` at `addr` went ahead ([`follow`] accepted
+/// it): a paired name's record follows it there.
+pub(crate) fn moved(state: &SharedState, host: &str, port: u16, addr: SocketAddr) {
     let named = |p: &PairedTarget| p.named(host, port);
     if state.config.snapshot().paired_targets.iter().any(named) {
         if let Err(error) = record(state, host, port, addr) {
@@ -182,17 +220,31 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
     if state.stats.remote.remove(target) {
         save(state)?;
     }
+    let mine = |paired: &PairedTarget| {
+        paired.addr == Some(target)
+            || named
+                .as_ref()
+                .is_some_and(|(host, port)| paired.named(host, *port))
+    };
+    let released: Vec<SocketAddr> = state
+        .config
+        .snapshot()
+        .paired_targets
+        .iter()
+        .filter(|paired| mine(paired))
+        .filter_map(|paired| paired.addr)
+        .collect();
+    state
+        .config
+        .update(|config| config.paired_targets.retain(|paired| !mine(paired)))?;
     // Reached without authentication from now on, as the user chose: a
-    // pairing that could not be read no longer holds it offline.
+    // pairing that could not be read no longer holds it offline, at its
+    // address nor at any the record still had for it.
     state.stats.remote.release(target);
-    state.config.update(|config| {
-        config.paired_targets.retain(|paired| {
-            paired.addr != Some(target)
-                && !named
-                    .as_ref()
-                    .is_some_and(|(host, port)| paired.named(host, *port))
-        });
-    })
+    for addr in released {
+        release_unless_held(state, addr);
+    }
+    Ok(())
 }
 
 /// A host that was paired under `host:port` now resolves to `addr`: the
@@ -209,10 +261,8 @@ pub(crate) fn follow(
         if let Err(error) = save(state) {
             log::warn!("[remote] the paired engines could not be saved: {error}");
         }
-        if let Err(error) = record(state, host, port, addr) {
-            log::warn!("[remote] the paired engines could not be recorded: {error}");
-        }
     }
+    moved(state, host, port, addr);
     Ok(())
 }
 

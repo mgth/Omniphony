@@ -450,6 +450,75 @@ mod reconnect_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A paired name that now resolves to another paired engine's address
+    /// is refused, and neither engine's record moves; a name that moved
+    /// for good takes its record along and gives its old address back.
+    #[test]
+    fn a_paired_name_keeps_its_record_through_a_conflict_and_a_move() {
+        use crate::host::config::PairedTarget;
+        let pairing = |host: &str| crate::osc::secure::Pairing {
+            host: host.into(),
+            port: 9443,
+            fingerprint: format!("sha384:{}", "0".repeat(96)),
+            token: "t".into(),
+            name: "studio".into(),
+            role: "admin".into(),
+        };
+        let mut state = crate::host::commands::tests::state();
+        let dir = std::env::temp_dir().join(format!("paired-move-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        state.config_dir = dir.clone();
+        let x: std::net::SocketAddr = "192.168.1.10:9443".parse().unwrap();
+        let y: std::net::SocketAddr = "192.168.1.11:9443".parse().unwrap();
+        let z: std::net::SocketAddr = "192.168.1.12:9443".parse().unwrap();
+        state.stats.remote.insert(x, pairing("nas"));
+        state.stats.remote.insert(y, pairing("htpc"));
+        super::super::remote::hold_paired(&state);
+        let at = |addr: std::net::SocketAddr| move |_: &str| Some(addr);
+        let records = |state: &SharedState| state.config.snapshot().paired_targets;
+        // "nas" now leads to htpc's address: refused, both records kept.
+        let refused = connect_resolved(&state, "nas", 9443, begin_connection(&state), at(y));
+        assert!(refused.is_err());
+        let kept = records(&state);
+        assert!(kept.contains(&PairedTarget {
+            host: "nas".into(),
+            port: 9443,
+            addr: Some(x)
+        }));
+        assert!(kept.contains(&PairedTarget {
+            host: "htpc".into(),
+            port: 9443,
+            addr: Some(y)
+        }));
+        // Lost registry: the records alone still hold both addresses.
+        let restarted = crate::host::commands::tests::state();
+        restarted
+            .config
+            .update(|config| config.paired_targets = kept)
+            .unwrap();
+        super::super::remote::hold_paired(&restarted);
+        assert!(restarted.stats.remote.secure_only(x) && restarted.stats.remote.secure_only(y));
+        // "htpc" moved to z for good: its record follows, y is let go.
+        connect_resolved(&state, "htpc", 9443, begin_connection(&state), at(z)).unwrap();
+        assert!(state.stats.remote.secure_only(z));
+        assert!(
+            !state.stats.remote.secure_only(y),
+            "the old address is released"
+        );
+        assert!(records(&state).contains(&PairedTarget {
+            host: "htpc".into(),
+            port: 9443,
+            addr: Some(z),
+        }));
+        // Forget htpc: z is released and its record goes; nas stays held.
+        *state.stats.target.lock().unwrap() = Some(z);
+        super::super::remote::forget(&state).unwrap();
+        assert!(!state.stats.remote.secure_only(z));
+        assert!(state.stats.remote.secure_only(x));
+        assert_eq!(records(&state).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A path goes only where the engine gives the local role: not to its
     /// LAN address, even with its proof read back here (raw datagrams from
     /// there are an operator's), nor over an authenticated stream still
