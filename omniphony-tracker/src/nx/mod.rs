@@ -383,11 +383,19 @@ async fn sessions(
         // Interruptible as a whole: BlueZ can keep it waiting.
         let streamed = tokio::select! {
             streamed = async {
-                match tokio::time::timeout(TAKEN_WAIT, taken).await {
-                    Ok(Ok(())) => start = Some(tokio::spawn(ble::send_start(&tracker, opts.rate_hz))),
+                // The link lost meanwhile: nothing to start, said at once below.
+                let mut changes = link.changes();
+                let lost = changes.wait_for(|s| !s.holds(held.generation));
+                let taken = tokio::select! {
+                    taken = tokio::time::timeout(TAKEN_WAIT, taken) => Some(taken),
+                    _ = lost => None,
+                };
+                match taken {
+                    None => {}
+                    Some(Ok(Ok(()))) => start = Some(tokio::spawn(ble::send_start(&tracker, opts.rate_hz))),
                     // The stream ended (the watch with it): said at once below.
-                    Ok(Err(_)) => {}
-                    Err(_) => {
+                    Some(Ok(Err(_))) => {}
+                    Some(Err(_)) => {
                         warn!("BlueZ does not list the orientation characteristic yet — starting the tracker all the same");
                         start = Some(tokio::spawn(ble::send_start(&tracker, opts.rate_hz)));
                     }

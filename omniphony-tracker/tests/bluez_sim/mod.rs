@@ -918,6 +918,7 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
     let member = msg.member()?.to_string();
     let client = msg.sender()?.to_string();
     if member == "GetManagedObjects" {
+        state.log.push("GetManagedObjects".into());
         let mut objects: HashMap<dbus::Path, HashMap<String, PropMap>> = HashMap::new();
         for (a, adapter) in &state.adapters {
             let one = HashMap::from([("org.bluez.Adapter1".into(), adapter_props(a, adapter))]);
@@ -932,10 +933,9 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
                 if !device.connected || device.ghost {
                     continue;
                 }
-                let chars_listed = device.chars_listed_late.is_zero()
-                    || device
-                        .first_notify
-                        .is_some_and(|t| t.elapsed() >= device.chars_listed_late);
+                let chars_listed = device
+                    .first_notify
+                    .is_none_or(|t| t.elapsed() >= device.chars_listed_late);
                 for (service, service_uuid, characteristic, uuid, flags) in CHARS {
                     if !device.shows(service) {
                         continue;

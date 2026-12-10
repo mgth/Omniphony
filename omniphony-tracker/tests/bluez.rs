@@ -1355,8 +1355,9 @@ fn an_exit_during_a_slow_stop_retry_releases_the_link() {
 
 /// A tracker that sends a few frames at once and then dozes: every one is
 /// output. Its first poses must not be lost to a stream not yet taking
-/// notifications when the start command goes. The battery is read once the
-/// start command is out, not before it on the same link.
+/// notifications when the start command goes (a race: this is run in a
+/// loop; the late listing below is the deterministic case). The battery is
+/// read once the start command is out, not before it on the same link.
 #[test]
 fn the_first_frames_after_the_start_command_are_all_output() {
     let sim = Sim::new(&["hci0"]);
@@ -1384,4 +1385,35 @@ fn the_first_frames_are_output_when_the_characteristic_is_listed_late() {
     wait(10 * SECOND, || sim.edit("hci0", 1, |d| d.frames_sent) == 8).expect("eight frames");
     std::thread::sleep(SECOND / 2);
     assert_eq!(helper.poses_since(helper.started), 8, "{}", sim.log());
+    // The first lookup found nothing: the start waited for a second one.
+    let log = sim.log();
+    let subscribed = log.find("StartNotify hci0/01").expect("subscribed");
+    let started = log.find("WriteValue hci0/01").expect("start command");
+    assert!(
+        log[subscribed..started]
+            .matches("GetManagedObjects")
+            .count()
+            >= 2,
+        "the first lookup found it\n{log}"
+    );
+}
+
+/// A link lost while the start command waits for the characteristic ends
+/// the wait at once (its subscription released), not after the whole wait,
+/// and the dead link gets no start command.
+#[test]
+fn a_link_lost_before_the_start_command_is_not_started() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| d.chars_listed_late = 3600 * SECOND);
+    let helper = Helper::start(&sim, &[]);
+    wait(10 * SECOND, || sim.calls("StartNotify hci0/01") == 1).expect("subscribed");
+    std::thread::sleep(SECOND / 5);
+    sim.edit("hci0", 1, |d| d.lose_link = true);
+    let lost = Instant::now();
+    wait(10 * SECOND, || sim.calls("StopNotify hci0/01") == 1).expect("released");
+    let ended = lost.elapsed();
+    let log = sim.log();
+    assert!(ended < 2 * SECOND, "the wait ended after {ended:?}\n{log}");
+    assert!(!log.contains("WriteValue"), "started a lost link\n{log}");
+    helper.stop();
 }

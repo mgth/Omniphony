@@ -490,6 +490,8 @@ impl Watcher {
                 while let Ok(command) = inbox.recv() {
                     self.command(command);
                     self.fail_all();
+                    // No notification comes any more: the stream ends.
+                    self.notify = None;
                 }
                 return;
             }
