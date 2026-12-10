@@ -95,20 +95,43 @@ fn extension_of(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// The longest store name: what a file system takes for one component.
+pub const MAX_NAME_BYTES: usize = 255;
+
 /// `handle` as a name in a store: itself when it is a bare file name, with
-/// nothing that could leave the folder. `None` for a path, `.`, `..`, an
-/// empty name, or a name Windows reads as a drive or a stream (`c:x`).
+/// nothing that could leave the folder, that every system the engine runs on
+/// can create. `None` for a path, `.`, `..`, an empty name, one longer than
+/// [`MAX_NAME_BYTES`], or one Windows refuses or reads otherwise: a drive or
+/// a stream (`c:x`), a character it does not allow in a name (`<>"|?*`, a
+/// control character), a trailing dot or space, a device name (`CON`,
+/// `NUL`, `COM1`… with any extension).
 pub fn store_name(handle: &str) -> Option<&str> {
     let name = handle.trim();
     if name.is_empty()
         || name == "."
         || name == ".."
-        || name.contains(['/', '\\', ':', '\0'])
+        || name.len() > MAX_NAME_BYTES
+        || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+        || name.chars().any(char::is_control)
+        || name.ends_with(['.', ' '])
+        || is_windows_device_name(name)
         || Path::new(name).file_name().and_then(|f| f.to_str()) != Some(name)
     {
         return None;
     }
     Some(name)
+}
+
+/// Whether Windows reads `name` as a device, whatever its extension.
+fn is_windows_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+        && upper.len() == 4
+        && upper.as_bytes()[3].is_ascii_digit())
 }
 
 /// Whether `handle` is a name `store` takes: a bare name with one of its
@@ -167,6 +190,38 @@ pub fn list(config_dir: &Path, store: Store) -> Vec<(String, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name is taken only if every system the engine runs on can create
+    /// it: what Windows refuses is refused everywhere, before any byte.
+    #[test]
+    fn a_store_name_is_one_windows_can_create() {
+        for ok in [
+            "Room A.wav",
+            "left.wav",
+            "com10.wav",
+            "console.wav",
+            "a.b.wav",
+        ] {
+            assert_eq!(store_name(ok), Some(ok), "{ok}");
+        }
+        let long = format!("{}.wav", "n".repeat(MAX_NAME_BYTES));
+        for refused in [
+            r#"Room "A".wav"#,
+            "a<b.wav",
+            "a|b.wav",
+            "what?.wav",
+            "star*.wav",
+            "tab\tname.wav",
+            "trailing.wav.",
+            "CON.wav",
+            "nul.wav",
+            "com1.wav",
+            "LPT9.sofa",
+            long.as_str(),
+        ] {
+            assert_eq!(store_name(refused), None, "{refused:?}");
+        }
+    }
 
     /// A folder of this test's own, removed when the guard drops.
     struct TestDir(PathBuf);
