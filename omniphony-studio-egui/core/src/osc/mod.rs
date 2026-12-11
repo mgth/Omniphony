@@ -1654,7 +1654,6 @@ pub fn spawn_synthetic(
     })
 }
 
-/// The contract's bound on nesting, where the Studio's datagrams arrive.
 /// Test fixtures shared by the listener's tests.
 #[cfg(test)]
 pub(crate) mod test_ports {
@@ -1712,6 +1711,7 @@ pub(crate) mod test_ports {
     }
 }
 
+/// The contract's bound on nesting, where the Studio's datagrams arrive.
 #[cfg(test)]
 mod nesting_tests {
     use super::*;
