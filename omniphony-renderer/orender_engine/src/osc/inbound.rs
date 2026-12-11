@@ -63,8 +63,13 @@ impl Feeds {
     /// the stream port once, right after it got it. The receiver may well end
     /// before the acceptor wakes from its poll; the port must not.
     pub(crate) fn join(mut self) {
+        #[cfg(test)]
+        let port = self.udp_socket.local_addr().map_or(0, |a| a.port());
         if let Some(handle) = self.tcp.take() {
             let _ = handle.join();
+            // The acceptor owned the stream listener: closed now.
+            #[cfg(test)]
+            releases::record(port, releases::Release::Stream);
         }
         if let Some(handle) = self.remote.take() {
             let _ = handle.join();
@@ -72,7 +77,54 @@ impl Feeds {
         if let Some(handle) = self.udp.take() {
             let _ = handle.join();
         }
-        drop(self.udp_socket);
+        // The last holder of the datagram socket, or the port is not free
+        // yet: the record says which.
+        match Arc::try_unwrap(self.udp_socket) {
+            Ok(socket) => {
+                drop(socket);
+                #[cfg(test)]
+                releases::record(port, releases::Release::Datagram);
+            }
+            Err(_shared) => {
+                #[cfg(test)]
+                releases::record(port, releases::Release::DatagramStillShared);
+            }
+        }
+    }
+}
+
+/// What [`Feeds::join`] released, and in which order, per port: tests read
+/// it to see the order itself rather than infer it from binds.
+#[cfg(test)]
+pub(crate) mod releases {
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Release {
+        Stream,
+        Datagram,
+        /// The datagram socket had another holder: not released by `join`.
+        DatagramStillShared,
+    }
+
+    static LOG: Mutex<Vec<(u16, Release)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn record(port: u16, release: Release) {
+        LOG.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((port, release));
+    }
+
+    /// What was released for `port`, in order, and forget it.
+    pub(crate) fn take(port: u16) -> Vec<Release> {
+        let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = log
+            .iter()
+            .filter(|(p, _)| *p == port)
+            .map(|(_, r)| *r)
+            .collect();
+        log.retain(|(p, _)| *p != port);
+        mine
     }
 }
 

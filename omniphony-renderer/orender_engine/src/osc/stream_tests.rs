@@ -386,9 +386,12 @@ fn stopping_the_listener_ends_the_connections() {
 /// A successor (a track handoff, a standby resuming) polls the datagram port
 /// and binds the stream port once, right after it got it: the stream port
 /// must already be free by then, while the old listener is still shutting
-/// down, not only once it has been joined.
+/// down, not only once it has been joined. What the listener released, and
+/// in which order, is read from its own record (`inbound::releases`), not
+/// inferred from binds another test's socket could disturb.
 #[test]
 fn a_successor_that_gets_the_datagram_port_gets_the_stream_port_too() {
+    use super::inbound::releases::{self, Release};
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for attempt in 0..10 {
         let control = fixture_control();
@@ -397,42 +400,22 @@ fn a_successor_that_gets_the_datagram_port_gets_the_stream_port_too() {
             .listener_stop
             .store(true, std::sync::atomic::Ordering::Relaxed);
         // A datagram wakes the receiver at once, while the acceptor may still
-        // be in its poll sleep: the order the releases must not depend on.
+        // be in its poll sleep: the order of the releases must not depend on
+        // which thread ends first.
         std::net::UdpSocket::bind("127.0.0.1:0")
             .unwrap()
             .send_to(b"", ("127.0.0.1", port))
             .unwrap();
-        // Probed where the listener binds it (127.0.0.1): a wildcard bind is
-        // allowed beside it on Windows, and would see the port free while
-        // the listener still holds it. The stream port is probed only once
-        // the datagram port is ours: from then on it must already be free,
-        // which is the order `Feeds::join` keeps.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let udp = loop {
-            match std::net::UdpSocket::bind(("127.0.0.1", port)) {
-                Ok(socket) => break socket,
-                Err(e) if Instant::now() > deadline => panic!("never released: {e}"),
-                Err(_) => std::thread::sleep(Duration::from_millis(1)),
-            }
-        };
-        let tcp = std::net::TcpListener::bind(("127.0.0.1", port));
-        let taken = tcp.is_err();
-        drop(tcp);
         if let Some(handle) = sender.listener_thread.lock().unwrap().take() {
             handle.join().unwrap();
         }
         drop(sender);
-        if taken {
-            // Still taken with the listener joined: a socket of a parallel
-            // test took the number once the listener let it go (seen on
-            // Windows). Free now: the listener released it after the
-            // datagram port, which is the race.
-            assert!(
-                std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
-                "attempt {attempt}: the datagram port was free while the stream port was not"
-            );
-        }
-        drop(udp);
+        assert_eq!(
+            releases::take(port),
+            [Release::Stream, Release::Datagram],
+            "attempt {attempt}: the stream port must be released first, and the datagram \
+             port by the listener itself"
+        );
     }
 }
 
