@@ -291,7 +291,9 @@ pub fn activate_if_shared_as(
     if !super::engine_files::engine_shares_files(state) {
         return None;
     }
-    Some(ticket.select_if_latest(state, || select_path(state, path)))
+    // A choice made effective now: an older HRIR transfer still under way
+    // is over (an old engine would activate it on its `end`).
+    Some(ticket.enact(state, || select_path(state, path)))
 }
 
 /// Push a cached .sofa to the renderer over OSC (chunked blobs) — for setups

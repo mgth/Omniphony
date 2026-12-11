@@ -308,6 +308,13 @@ impl UploadTicket {
         state.stats.upload_link.select_if_latest(self.0, select)
     }
 
+    /// A choice taken earlier (a download chosen then) made effective now
+    /// without an upload: as [`choose`], unless chosen over since. Whether
+    /// `select` ran.
+    pub fn enact(self, state: &SharedState, select: impl FnOnce()) -> bool {
+        state.stats.upload_link.enact(self.0, select)
+    }
+
     /// A choice taken earlier (a download chosen then), still the last for
     /// its setting, made an upload asked for now. `None` once chosen over.
     pub fn renew(self, state: &SharedState) -> Option<UploadTicket> {

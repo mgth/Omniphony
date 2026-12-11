@@ -341,15 +341,37 @@ impl UploadLink {
         let ticket = {
             let mut state = self.state.lock().unwrap();
             let ticket = Self::chosen_locked(&mut state, setting);
-            if state.transfer_for == Some(setting) {
-                state.transfer += 1;
-                state.handled = 0;
-                state.lost = false;
-                self.moved.notify_all();
-            }
+            self.end_transfer_for_locked(&mut state, setting);
             ticket
         };
         select(ticket)
+    }
+
+    /// A transfer under way for `setting` is over: nothing more of it is
+    /// sent, its `end` included.
+    fn end_transfer_for_locked(&self, state: &mut UploadLinkState, setting: Setting) {
+        if state.transfer_for == Some(setting) {
+            state.transfer += 1;
+            state.handled = 0;
+            state.lost = false;
+            self.moved.notify_all();
+        }
+    }
+
+    /// A choice made earlier (a download chosen then) whose file needs no
+    /// upload, made effective now: as [`Self::choose`], if it is still the
+    /// last choice for its setting. Whether `select` ran.
+    pub fn enact(&self, ticket: Ticket, select: impl FnOnce()) -> bool {
+        let _choice = self.choice.lock().unwrap();
+        {
+            let mut state = self.state.lock().unwrap();
+            if !Self::is_latest_choice(&state, ticket) {
+                return false;
+            }
+            self.end_transfer_for_locked(&mut state, ticket.setting);
+        }
+        select();
+        true
     }
 
     /// A choice for `setting` made now whose file is not there yet (a
@@ -616,6 +638,37 @@ pub enum Control {
 
 pub type ControlTx = Sender<Control>;
 
+/// A legacy HRTF transfer superseded before its `end` (a newer choice for
+/// the binaural source, another upload): the renderer is told to drop it,
+/// on the link its `begin` left on. An `end` without a chunk count
+/// activates nothing: a renderer of contract revision 13 takes it for the
+/// sender giving up, an older one (0.7.0) for an incomplete transfer, and
+/// both free what they held of it (up to the announced size, which an
+/// older one reserves and never expires).
+fn abort_abandoned_legacy(
+    open: &mut Option<(u64, u64, SocketAddr)>,
+    stats: &OscStats,
+    link: &mut Link,
+    socket: &UdpSocket,
+) {
+    let Some((transfer, link_id, addr)) = *open else {
+        return;
+    };
+    if stats.upload_link.is_current(transfer) {
+        return;
+    }
+    *open = None;
+    if link.id() == link_id {
+        send_args(
+            link,
+            socket,
+            addr,
+            crate::osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
+            Vec::new(),
+        );
+    }
+}
+
 /// What the listener does with [`Control::Forgotten`]: the holds go.
 pub(crate) fn forgotten(stats: &OscStats, release: &[SocketAddr]) {
     for addr in release {
@@ -730,6 +783,9 @@ fn listener_loop(
     // The upload in progress and where its `begin` went: the transfer, the
     // link (`Link::id`) and the renderer. See `UploadLink`.
     let mut upload_on: Option<(u64, u64, SocketAddr)> = None;
+    // A legacy HRTF transfer begun and not yet ended, and where: one
+    // superseded is aborted there (`abort_abandoned_legacy`).
+    let mut legacy_open: Option<(u64, u64, SocketAddr)> = None;
     // An authenticated stream was closed for its forgotten pairing: the
     // controls queued until the next drain were queued under it (or right
     // after Forget, before the listener saw it), and none of them is sent,
@@ -912,6 +968,7 @@ fn listener_loop(
         // Drain the control channel. `Reconnect` works without a target;
         // everything else needs one and is dropped otherwise (the host does
         // the same: no socket target, no send).
+        abort_abandoned_legacy(&mut legacy_open, &stats, &mut link, &socket);
         while let Ok(msg) = control.try_recv() {
             match msg {
                 Control::Reconnect { target, request } => {
@@ -1001,8 +1058,14 @@ fn listener_loop(
                     args,
                     bytes,
                 } => {
+                    // Before anything of a replacement leaves.
+                    abort_abandoned_legacy(&mut legacy_open, &stats, &mut link, &socket);
                     let on_stream = link.is_stream();
                     let mut refused_by_stream = false;
+                    let legacy_begin =
+                        first && address == crate::osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN;
+                    let legacy_end =
+                        address == crate::osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END;
                     let sent = match register.filter(|_| !drop_queued_sends) {
                         // Nothing of a transfer another one has replaced.
                         Some(addr) if stats.upload_link.is_current(transfer) => {
@@ -1021,6 +1084,11 @@ fn listener_loop(
                             // the rest of it is not sent either.
                             if !sent {
                                 upload_on = None;
+                            }
+                            if sent && legacy_begin {
+                                legacy_open = Some(here);
+                            } else if sent && legacy_end {
+                                legacy_open = None;
                             }
                             sent
                         }
@@ -1943,6 +2011,18 @@ mod connection_tests {
         let download = link.reserve(Setting::Hrir);
         let upload = link.renew(download).expect("still the last choice");
         assert!(link.begin_as(upload).is_some());
+
+        // An upload under way, then a download chosen that arrives on a
+        // path the engine reads: made effective, it ends that transfer.
+        let older = link.ticket(Setting::Hrir);
+        let transfer = link.begin_as(older).unwrap();
+        let download = link.reserve(Setting::Hrir);
+        assert!(link.enact(download, || ()));
+        assert_eq!(
+            link.settled(transfer, 1, Duration::from_millis(10)),
+            UploadFate::Superseded
+        );
+        assert!(!link.select_if_latest(older, || panic!("chosen over")));
     }
 
     /// Forget while the engine is held offline (no stream to revoke): what
@@ -2004,6 +2084,10 @@ mod connection_tests {
                 break;
             }
         }
+        // Read while the listener runs: its shutdown clears `registered`
+        // itself.
+        let registered = stats.registered.load(Ordering::Relaxed);
+        let snapshot_ready = live.lock().unwrap().app.osc_snapshot_ready;
         worker.shutdown();
         let has = |needle: &[u8]| {
             heard
@@ -2013,11 +2097,70 @@ mod connection_tests {
         assert!(has(b"/after/forget"), "what follows Forget reaches it");
         assert!(!has(b"/before/forget"), "nothing queued before Forget");
         assert!(!stats.remote.secure_only(local));
-        assert!(
-            !stats.registered.load(Ordering::Relaxed),
-            "no longer connected"
-        );
-        assert!(!live.lock().unwrap().app.osc_snapshot_ready);
+        assert!(!registered, "no longer connected");
+        assert!(!snapshot_ready, "its state is asked for again");
+    }
+
+    /// A legacy HRTF transfer superseded by a newer choice before its `end`
+    /// is aborted on its link with an `end` that activates nothing: an old
+    /// renderer frees what it reserved for it.
+    #[test]
+    fn a_superseded_legacy_transfer_is_aborted() {
+        use crate::osc_contract::{
+            CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN as BEGIN, CONTROL_BINAURAL_HRTF_UPLOAD_END as END,
+        };
+        let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        renderer
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let local = renderer.local_addr().unwrap();
+        let stats = OscStats::new();
+        let (_, tx, mut worker) = spawn_listener(
+            Arc::new(Mutex::new(Live::new(
+                crate::model::app_state::AppState::new(Vec::new()),
+            ))),
+            Arc::new(|| {}),
+            stats.clone(),
+            ListenerConfig {
+                listen_port: 0,
+                register: Some(local),
+                metering: false,
+                playout_sync: true,
+            },
+        )
+        .unwrap();
+        let ticket = stats.upload_link.ticket(Setting::Hrir);
+        let transfer = stats.upload_link.begin_as(ticket).unwrap();
+        tx.send(Control::SendUpload {
+            transfer,
+            first: true,
+            address: BEGIN.into(),
+            args: vec![OscType::String("old.sofa".into()), OscType::Int(1 << 20)],
+            bytes: 0,
+        })
+        .unwrap();
+        let mut buf = [0; 4096];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut aborted = None;
+        let mut chosen = false;
+        while Instant::now() < deadline && aborted.is_none() {
+            let Ok((n, _)) = renderer.recv_from(&mut buf) else {
+                continue;
+            };
+            let Ok((_, rosc::OscPacket::Message(m))) = rosc::decoder::decode_udp(&buf[..n]) else {
+                continue;
+            };
+            if m.addr == BEGIN && !chosen {
+                // A built-in source chosen while it is under way.
+                stats.upload_link.choose(Setting::Hrir, |_| ());
+                chosen = true;
+            } else if m.addr == END {
+                aborted = Some(m.args);
+            }
+        }
+        worker.shutdown();
+        assert!(chosen, "the begin was sent");
+        assert_eq!(aborted, Some(Vec::new()), "an end without a chunk count");
     }
 
     #[test]
