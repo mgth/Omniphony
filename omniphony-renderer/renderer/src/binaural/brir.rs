@@ -1557,7 +1557,9 @@ impl BrirSet {
         opts: &BrirLoadOptions,
     ) -> anyhow::Result<Self> {
         // A bare name is a file of the engine's own HRTF store.
-        let file = stores.locate(crate::managed_files::Store::Hrtf, path);
+        let file = stores
+            .locate(crate::managed_files::Store::Hrtf, path)
+            .map_err(|e| anyhow::anyhow!("read '{path}': {e}"))?;
         let bytes = crate::bounded_read::read(&file, BRIR_MAX_FILE_BYTES)
             .map_err(|e| anyhow::anyhow!("read '{path}': {e}"))?;
         Self::from_sofa_bytes(path, &bytes, engine_rate, opts)

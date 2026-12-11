@@ -506,7 +506,9 @@ pub fn read_hrtf_file(
     stores: &crate::managed_files::StoreRoot,
 ) -> Result<Vec<u8>, String> {
     // A bare name is a file of the engine's own HRTF store.
-    let file = stores.locate(crate::managed_files::Store::Hrtf, path);
+    let file = stores
+        .locate(crate::managed_files::Store::Hrtf, path)
+        .map_err(|e| format!("open SOFA '{path}': {e}"))?;
     let len = std::fs::metadata(&file)
         .map_err(|e| format!("open SOFA '{path}': {e}"))?
         .len();
