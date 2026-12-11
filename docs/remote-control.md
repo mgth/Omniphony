@@ -183,8 +183,9 @@ state, and is listed as such in the persistence policy's exceptions).
 
 `orender pair --list` and `orender pair --revoke <name>` manage clients;
 revoking one also ends the connections it has open. Failed codes and failed
-tokens are rate limited per source address (five in a minute, then that
-address waits).
+tokens are rate limited per source address: five within any one minute,
+then that address is refused for a minute. Failures further apart than that
+never add up to a lockout.
 
 **Session.** Each connection starts with one message,
 `/omniphony/auth token`, answered by the client's role or by a close.

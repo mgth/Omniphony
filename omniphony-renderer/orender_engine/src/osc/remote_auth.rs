@@ -43,9 +43,12 @@ pub(crate) const CODE_LIFETIME: Duration = Duration::from_secs(600);
 const MAX_PENDING_CODES: usize = 4;
 /// Clients the engine keeps.
 const MAX_CLIENTS: usize = 64;
-/// Wrong codes or tokens from one address before it is refused unheard.
-const MAX_FAILURES: u32 = 5;
-/// For how long failures are remembered, and an address refused.
+/// Wrong codes or tokens from one address within [`FAILURE_WINDOW`] before
+/// it is refused unheard.
+const MAX_FAILURES: usize = 5;
+/// The window failures are counted in: five within any one minute.
+const FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// For how long an address that reached [`MAX_FAILURES`] is refused.
 const LOCKOUT: Duration = Duration::from_secs(60);
 /// Addresses whose failures are remembered: beyond it the oldest is dropped.
 const MAX_TRACKED_ADDRESSES: usize = 1024;
@@ -347,7 +350,43 @@ impl Refusal {
 struct State {
     clients: Vec<Client>,
     pending: Vec<PendingCode>,
-    failures: HashMap<IpAddr, (u32, Instant)>,
+    failures: HashMap<IpAddr, Failures>,
+}
+
+/// One address's recent failures, and its lockout.
+#[derive(Default)]
+struct Failures {
+    /// When each failure within the window happened, oldest first; at most
+    /// [`MAX_FAILURES`].
+    recent: std::collections::VecDeque<Instant>,
+    /// Refused unheard until then.
+    locked_until: Option<Instant>,
+}
+
+impl Failures {
+    /// Forget what is older than the window, and a lockout that is over.
+    fn expire(&mut self, now: Instant) {
+        while self
+            .recent
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= FAILURE_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        if self.locked_until.is_some_and(|until| until <= now) {
+            self.locked_until = None;
+        }
+    }
+
+    /// Nothing left to remember.
+    fn is_empty(&self) -> bool {
+        self.recent.is_empty() && self.locked_until.is_none()
+    }
+
+    /// The last thing that happened to it: what eviction goes by.
+    fn last(&self) -> Option<Instant> {
+        self.recent.back().copied().max(self.locked_until)
+    }
 }
 
 /// The paired clients and the pairing in progress.
@@ -520,29 +559,37 @@ impl RemoteAuth {
 
     /// Whether `from` has failed too often to be heard.
     fn locked(state: &mut State, from: IpAddr, now: Instant) -> bool {
-        state
-            .failures
-            .retain(|_, (_, last)| now.duration_since(*last) < LOCKOUT);
+        state.failures.retain(|_, failures| {
+            failures.expire(now);
+            !failures.is_empty()
+        });
         state
             .failures
             .get(&from)
-            .is_some_and(|(count, _)| *count >= MAX_FAILURES)
+            .is_some_and(|failures| failures.locked_until.is_some())
     }
 
+    /// A wrong code or token from `from`: the fifth within a minute locks
+    /// it out for [`LOCKOUT`]. Failures further apart than that never add
+    /// up to a lockout.
     fn failed(state: &mut State, from: IpAddr, now: Instant) {
         if state.failures.len() >= MAX_TRACKED_ADDRESSES
             && !state.failures.contains_key(&from)
             && let Some(oldest) = state
                 .failures
                 .iter()
-                .min_by_key(|(_, (_, last))| *last)
+                .min_by_key(|(_, failures)| failures.last())
                 .map(|(addr, _)| *addr)
         {
             state.failures.remove(&oldest);
         }
-        let entry = state.failures.entry(from).or_insert((0, now));
-        entry.0 += 1;
-        entry.1 = now;
+        let failures = state.failures.entry(from).or_default();
+        failures.expire(now);
+        failures.recent.push_back(now);
+        if failures.recent.len() >= MAX_FAILURES {
+            failures.recent.clear();
+            failures.locked_until = Some(now + LOCKOUT);
+        }
     }
 
     /// Exchange a pairing code for a long-term token. The client is kept
@@ -898,6 +945,40 @@ mod tests {
         // Another address is heard, and the code was not spent.
         assert!(auth.pair(&code, ip(10)).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Five failures within a minute lock an address out for a minute;
+    /// failures further apart never add up to a lockout, however many.
+    #[test]
+    fn failures_count_within_one_minute() {
+        let mut state = State::default();
+        let from = ip(11);
+        let start = Instant::now();
+        // One every 40 s: never five in a minute.
+        for n in 0..10u64 {
+            let now = start + Duration::from_secs(40 * n);
+            assert!(!RemoteAuth::locked(&mut state, from, now), "failure {n}");
+            RemoteAuth::failed(&mut state, from, now);
+        }
+        // Five within a minute: locked, for a minute.
+        let burst = start + Duration::from_secs(1000);
+        for n in 0..MAX_FAILURES as u64 {
+            RemoteAuth::failed(&mut state, from, burst + Duration::from_secs(n));
+        }
+        let fifth = burst + Duration::from_secs(MAX_FAILURES as u64 - 1);
+        assert!(RemoteAuth::locked(&mut state, from, fifth));
+        assert!(RemoteAuth::locked(
+            &mut state,
+            from,
+            fifth + LOCKOUT - Duration::from_secs(1)
+        ));
+        assert!(!RemoteAuth::locked(&mut state, from, fifth + LOCKOUT));
+        // Over: the count starts again from nothing.
+        RemoteAuth::failed(&mut state, from, fifth + LOCKOUT);
+        assert!(!RemoteAuth::locked(&mut state, from, fifth + LOCKOUT));
+        // Nothing left to remember is not kept.
+        assert!(!RemoteAuth::locked(&mut state, ip(12), fifth + LOCKOUT * 3));
+        assert!(state.failures.is_empty());
     }
 
     #[test]
