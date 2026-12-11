@@ -498,10 +498,36 @@ fn is_lost_link_drop(message: &str, datagrams: bool) -> bool {
     (message.starts_with("dropped")
         && (message.ends_with("its client disconnected")
             || message.ends_with("nothing received for too long")))
-        // Over datagrams a chunk lost or out of order is the link's doing.
+        // Over datagrams a chunk lost or out of order is the link's doing;
+        // every chunk arrived with the bytes short or over is not.
         || (datagrams
-            && (message == "dropped: chunk out of sequence" || message.starts_with("incomplete:")))
+            && (message == "dropped: chunk out of sequence"
+                || (message.starts_with("incomplete:") && !file_changed(message))))
 }
+
+/// The engine's `incomplete: W/T bytes, C/E chunks` with every chunk there
+/// (C = E) and the bytes not (W ≠ T): the chunks were in sequence, so none
+/// was lost; the file was not the size it had when the upload began. Sent
+/// again, it would be refused again while it keeps changing.
+fn file_changed(message: &str) -> bool {
+    let Some(rest) = message.strip_prefix("incomplete: ") else {
+        return false;
+    };
+    let pair = |part: &str, unit: &str| -> Option<(u64, u64)> {
+        let (got, want) = part.trim().strip_suffix(unit)?.trim().split_once('/')?;
+        Some((got.parse().ok()?, want.parse().ok()?))
+    };
+    let Some((bytes, chunks)) = rest.split_once(',') else {
+        return false;
+    };
+    matches!(
+        (pair(bytes, "bytes"), pair(chunks, "chunks")),
+        (Some((written, total)), Some((got, sent))) if got == sent && written != total
+    )
+}
+
+/// What the user is told of [`file_changed`].
+const FILE_CHANGED: &str = "the file changed during the upload; send it again once it is complete";
 
 /// An upload given up for a newer one.
 pub(crate) const SUPERSEDED: &str =
@@ -563,6 +589,8 @@ fn wait_for_stored(
                     // Displaced by a newer upload, this client's or another's:
                     // over, and never begun again over it.
                     Stored::No(SUPERSEDED.to_string())
+                } else if file_changed(&outcome.message) {
+                    Stored::No(format!("{FILE_CHANGED} ({})", outcome.message))
                 } else if is_lost_link_drop(&outcome.message, datagrams) {
                     // Its link went, or it went idle: begin again.
                     Stored::LinkLost
@@ -776,6 +804,44 @@ mod tests {
                 std::mem::discriminant(&expected),
                 "datagrams {datagrams}: {got:?}"
             );
+        }
+
+        // Over datagrams: a chunk missing is the link's, every chunk there
+        // with the bytes off is the file's, told as such and not retried.
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        outcome(
+            &state,
+            "a.wav",
+            false,
+            "incomplete: 8/9 bytes, 1/2 chunks",
+            "mine",
+        );
+        assert_eq!(
+            wait_for_stored(&state, STORE_FILTERS, "a.wav", "mine", true, before, wait),
+            Stored::LinkLost
+        );
+        for datagrams in [true, false] {
+            let before = state.inner.lock().unwrap().file_upload_seq;
+            outcome(
+                &state,
+                "a.wav",
+                false,
+                "incomplete: 8/9 bytes, 2/2 chunks",
+                "mine",
+            );
+            let got = wait_for_stored(
+                &state,
+                STORE_FILTERS,
+                "a.wav",
+                "mine",
+                datagrams,
+                before,
+                wait,
+            );
+            let Stored::No(reason) = got else {
+                panic!("datagrams {datagrams}: {got:?}")
+            };
+            assert!(reason.starts_with(FILE_CHANGED), "{reason}");
         }
 
         // A drop that would come again is the upload's error, not a retry.
