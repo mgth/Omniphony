@@ -640,10 +640,10 @@ pub type ControlTx = Sender<Control>;
 
 /// A legacy HRTF transfer superseded before its `end` (a newer choice for
 /// the binaural source, another upload): the renderer is told to drop it,
-/// on the link its `begin` left on. An `end` without a chunk count
-/// activates nothing: a renderer of contract revision 13 takes it for the
-/// sender giving up, an older one (0.7.0) for an incomplete transfer, and
-/// both free what they held of it (up to the announced size, which an
+/// on the link its `begin` left on. An `end` with a chunk count of -1
+/// activates nothing: a renderer of contract revision 13 takes a negative
+/// count for the sender giving up, an older one (0.7.0) reads it as 0 and
+/// drops the transfer as incomplete, and both free what they held of it (up to the announced size, which an
 /// older one reserves and never expires).
 fn abort_abandoned_legacy(
     open: &mut Option<(u64, u64, SocketAddr)>,
@@ -664,7 +664,7 @@ fn abort_abandoned_legacy(
             socket,
             addr,
             crate::osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
-            Vec::new(),
+            vec![OscType::Int(-1)],
         );
     }
 }
@@ -2102,7 +2102,7 @@ mod connection_tests {
     }
 
     /// A legacy HRTF transfer superseded by a newer choice before its `end`
-    /// is aborted on its link with an `end` that activates nothing: an old
+    /// is aborted on its link with an `end` of -1 that activates nothing: an old
     /// renderer frees what it reserved for it.
     #[test]
     fn a_superseded_legacy_transfer_is_aborted() {
@@ -2160,7 +2160,11 @@ mod connection_tests {
         }
         worker.shutdown();
         assert!(chosen, "the begin was sent");
-        assert_eq!(aborted, Some(Vec::new()), "an end without a chunk count");
+        assert_eq!(
+            aborted,
+            Some(vec![OscType::Int(-1)]),
+            "an end that gives the transfer up"
+        );
     }
 
     #[test]
