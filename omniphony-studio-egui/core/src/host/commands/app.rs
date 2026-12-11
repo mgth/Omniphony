@@ -578,10 +578,15 @@ mod reconnect_tests {
             .unwrap();
         super::super::remote::hold_paired(&state);
         *state.stats.target.lock().unwrap() = Some(x);
-        // Neither is the saved target: nothing is forgotten.
+        // Neither is the saved target: nothing is forgotten, nothing queued,
+        // and the panel offers each name on its own.
         assert!(super::super::remote::forget(&state).is_err());
         assert_eq!(state.config.snapshot().paired_targets.len(), 2);
         assert!(state.stats.remote.secure_only(x));
+        assert!(outbox.try_recv().is_err(), "no Forgotten queued");
+        let held = super::super::remote::status(&state).held_names;
+        assert_eq!(held.len(), 2);
+        assert!(super::super::remote::forget_named(&state, "other", 9443).is_err());
         // Connected by "htpc": that one goes; x stays held for "nas".
         state
             .config
@@ -597,6 +602,15 @@ mod reconnect_tests {
         assert_eq!(left.len(), 1);
         assert!(left[0].named("nas", 9443));
         assert!(state.stats.remote.secure_only(x), "still nas's");
+        // The way out when no name can be connected: forget it by name.
+        super::super::remote::forget_named(&state, "NAS", 9443).unwrap();
+        while let Ok(control) = outbox.try_recv() {
+            if let crate::osc::Control::Forgotten { release } = control {
+                crate::osc::forgotten(&state.stats, &release);
+            }
+        }
+        assert!(state.config.snapshot().paired_targets.is_empty());
+        assert!(!state.stats.remote.secure_only(x));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

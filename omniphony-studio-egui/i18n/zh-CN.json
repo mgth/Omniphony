@@ -177,6 +177,7 @@
   "osc.pair": "配对",
   "osc.pairedAs": "已配对为 {name}({role})",
   "osc.forgetPairing": "忘记配对",
+  "osc.forgetPairingNamed": "忘记 {name}",
   "osc.pairingError": "安全连接未建立:{error}",
   "osc.service.install": "安装服务",
   "osc.service.uninstall": "卸载服务",

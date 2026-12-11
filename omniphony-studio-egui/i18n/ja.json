@@ -177,6 +177,7 @@
   "osc.pair": "ペアリング",
   "osc.pairedAs": "{name}({role})としてペアリング済み",
   "osc.forgetPairing": "ペアリングを解除",
+  "osc.forgetPairingNamed": "{name} を解除",
   "osc.pairingError": "安全な接続が開いていません: {error}",
   "osc.service.install": "サービスをインストール",
   "osc.service.uninstall": "サービスをアンインストール",

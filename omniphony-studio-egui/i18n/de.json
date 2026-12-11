@@ -177,6 +177,7 @@
   "osc.pair": "Koppeln",
   "osc.pairedAs": "Gekoppelt als {name} ({role})",
   "osc.forgetPairing": "Kopplung vergessen",
+  "osc.forgetPairingNamed": "{name} vergessen",
   "osc.pairingError": "Sichere Verbindung nicht offen: {error}",
   "osc.service.install": "Dienst installieren",
   "osc.service.uninstall": "Dienst deinstallieren",

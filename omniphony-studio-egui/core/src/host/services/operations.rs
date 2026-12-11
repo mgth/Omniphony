@@ -19,6 +19,12 @@ pub enum Action {
     },
     /// Forget the pairing with the engine Studio is pointed at.
     ForgetPairing,
+    /// Forget the engine recorded under this name at the address Studio is
+    /// pointed at (several were last reached there).
+    ForgetPairingNamed {
+        host: String,
+        port: u16,
+    },
     Launch,
     /// Quit the renderer this Studio launched and launch it again, so a
     /// rebuilt binary is the one running.
@@ -70,7 +76,10 @@ impl Operations {
         self.pending = Some(super::jobs::run(state, move || {
             let refresh = !matches!(
                 &action,
-                Action::Connect { .. } | Action::Pair { .. } | Action::ForgetPairing
+                Action::Connect { .. }
+                    | Action::Pair { .. }
+                    | Action::ForgetPairing
+                    | Action::ForgetPairingNamed { .. }
             );
             let pairing = matches!(&action, Action::Pair { .. });
             let result = execute(&host, action);
@@ -147,6 +156,9 @@ fn execute(state: &SharedState, action: Action) -> Result<(), String> {
         }
         Action::Pair { link } => crate::host::commands::remote::pair(state, &link),
         Action::ForgetPairing => crate::host::commands::remote::forget(state),
+        Action::ForgetPairingNamed { host, port } => {
+            crate::host::commands::remote::forget_named(state, &host, port)
+        }
         Action::Stop => {
             orender::stop_orender(state);
             Ok(())

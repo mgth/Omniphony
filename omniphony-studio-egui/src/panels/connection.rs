@@ -608,12 +608,34 @@ impl StudioSpike {
                         .color(theme::WARN),
                 );
             }
-            if ui
-                .add_enabled(idle, egui::Button::new(t("osc.forgetPairing")))
-                .clicked()
-            {
-                self.host_operations
-                    .request(&self.host, Action::ForgetPairing);
+            if status.held_names.is_empty() {
+                if ui
+                    .add_enabled(idle, egui::Button::new(t("osc.forgetPairing")))
+                    .clicked()
+                {
+                    self.host_operations
+                        .request(&self.host, Action::ForgetPairing);
+                }
+            } else {
+                // Several engines were last reached here: one button each.
+                for (host, port) in &status.held_names {
+                    let name = format!("{host}:{port}");
+                    if ui
+                        .add_enabled(
+                            idle,
+                            egui::Button::new(tf("osc.forgetPairingNamed", &[("name", &name)])),
+                        )
+                        .clicked()
+                    {
+                        self.host_operations.request(
+                            &self.host,
+                            Action::ForgetPairingNamed {
+                                host: host.clone(),
+                                port: *port,
+                            },
+                        );
+                    }
+                }
             }
         }
         widgets::label_row_help(ui, t("osc.pairingLink"), "help.osc.pairingLink", |ui| {

@@ -177,6 +177,7 @@
   "osc.pair": "Emparejar",
   "osc.pairedAs": "Emparejado como {name} ({role})",
   "osc.forgetPairing": "Olvidar emparejamiento",
+  "osc.forgetPairingNamed": "Olvidar {name}",
   "osc.pairingError": "Conexión segura no abierta: {error}",
   "osc.service.install": "Instalar servicio",
   "osc.service.uninstall": "Desinstalar servicio",

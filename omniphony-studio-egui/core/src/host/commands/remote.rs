@@ -251,6 +251,17 @@ pub(crate) fn moved(state: &SharedState, host: &str, port: u16, addr: SocketAddr
 /// Forget the pairing with the engine Studio is pointed at. The engine
 /// keeps its side until `orender pair --revoke` there.
 pub fn forget(state: &SharedState) -> Result<(), String> {
+    forget_engine(state, None)
+}
+
+/// Forget the engine recorded as `host:port` at the address Studio is
+/// pointed at: the way out when several were last reached there and none
+/// can be connected by name ([`RemoteStatus::held_names`]).
+pub fn forget_named(state: &SharedState, host: &str, port: u16) -> Result<(), String> {
+    forget_engine(state, Some((host.to_string(), port)))
+}
+
+fn forget_engine(state: &SharedState, chosen: Option<(String, u16)>) -> Result<(), String> {
     let Some(target) = *state.stats.target.lock().unwrap() else {
         return Ok(());
     };
@@ -270,9 +281,14 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
         .iter()
         .filter(|paired| paired.addr == Some(target))
         .collect();
-    let names: Vec<(String, u16)> = match named {
-        Some(name) => vec![name],
-        None => match at_target
+    if let Some((host, port)) = &chosen {
+        if !at_target.iter().any(|paired| paired.named(host, *port)) {
+            return Err(format!("{host}:{port} is not recorded at {target}"));
+        }
+    }
+    let names: Vec<(String, u16)> = match (chosen, named) {
+        (Some(name), _) | (None, Some(name)) => vec![name],
+        (None, None) => match at_target
             .iter()
             .find(|paired| paired.named(&config.host, config.osc_rx_port))
             .or(match at_target.as_slice() {
@@ -283,8 +299,8 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
             None if at_target.is_empty() => Vec::new(),
             None => {
                 return Err(format!(
-                    "several paired engines were last reached at {target}; connect by the \
-                     name of the one to forget, then forget it"
+                    "several paired engines were last reached at {target}: choose the one \
+                     to forget"
                 ));
             }
         },
@@ -306,25 +322,27 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
         save(state)?;
     }
     let mine = |paired: &PairedTarget| names.iter().any(|(host, port)| paired.named(host, *port));
-    let mut released: Vec<SocketAddr> = state
-        .config
-        .snapshot()
-        .paired_targets
-        .iter()
-        .filter(|paired| mine(paired))
-        .flat_map(|paired| paired.addrs().collect::<Vec<_>>())
-        .collect();
-    released.extend(also);
-    // Forgotten at an address an engine that moved on had before: that
-    // address leaves its history (it would be held again at the next
-    // start); the engine's record and its current address stay. The user's
-    // Forget at that address is what lets it go, even if the engine still
-    // answers there too (a name with an address in each family): it stays
-    // held at the address it is recorded at.
+    // Read and removed under one update: a record a connection moves
+    // meanwhile is not left out.
+    let mut released: Vec<SocketAddr> = also;
     state.config.update(|config| {
+        released.extend(
+            config
+                .paired_targets
+                .iter()
+                .filter(|paired| mine(paired))
+                .flat_map(|paired| paired.addrs().collect::<Vec<_>>()),
+        );
         config.paired_targets.retain(|paired| !mine(paired));
-        for paired in &mut config.paired_targets {
-            paired.previous.retain(|held| *held != target);
+        // Forgotten at an address no engine is recorded at any more, only
+        // one that moved on had before: that address leaves its history
+        // (it would be held again at the next start); the engine's record
+        // and its current address stay. Not when an engine was picked:
+        // another's history is that other's to forget.
+        if names.is_empty() {
+            for paired in &mut config.paired_targets {
+                paired.previous.retain(|held| *held != target);
+            }
         }
     })?;
     // No upload the user chose before Forget begins again, whatever the
@@ -423,15 +441,32 @@ pub struct RemoteStatus {
     /// Paired once, its pairing lost: held offline until it is paired
     /// again or forgotten (`error` says so).
     pub held_offline: bool,
+    /// Held offline where several paired engines were last reached and
+    /// none is told apart by a pairing or the saved target: their names,
+    /// each to be forgotten on its own ([`forget_named`]).
+    pub held_names: Vec<(String, u16)>,
 }
 
 pub fn status(state: &SharedState) -> RemoteStatus {
     let target = *state.stats.target.lock().unwrap();
     let Some(pairing) = target.and_then(|target| state.stats.remote.pairing_for(target)) else {
-        if target.is_some_and(|target| state.stats.remote.secure_only(target)) {
+        if let Some(target) = target.filter(|target| state.stats.remote.secure_only(*target)) {
+            let config = state.config.snapshot();
+            let at_target: Vec<(String, u16)> = config
+                .paired_targets
+                .iter()
+                .filter(|paired| paired.addr == Some(target))
+                .map(|paired| (paired.host.clone(), paired.port))
+                .collect();
+            let told_apart = at_target.len() < 2
+                || config
+                    .paired_targets
+                    .iter()
+                    .any(|p| p.addr == Some(target) && p.named(&config.host, config.osc_rx_port));
             return RemoteStatus {
                 error: Some(crate::osc::LOST_PAIRING.to_string()),
                 held_offline: true,
+                held_names: if told_apart { Vec::new() } else { at_target },
                 ..Default::default()
             };
         }
@@ -443,6 +478,7 @@ pub fn status(state: &SharedState) -> RemoteStatus {
         role: session.role,
         error: session.error,
         held_offline: false,
+        held_names: Vec::new(),
     }
 }
 

@@ -202,8 +202,10 @@ impl Remote {
     /// name now leads to an engine this Studio holds another pin and token
     /// for, and connecting would use them for the wrong engine.
     pub fn rekey(&self, host: &str, port: u16, addr: SocketAddr) -> Result<bool, String> {
-        let same =
-            |pairing: &Pairing| pairing.port == port && pairing.host.eq_ignore_ascii_case(host);
+        // As records match names: case and IPv6 brackets aside.
+        let same = |pairing: &Pairing| {
+            crate::host::config::same_engine_name(&pairing.host, pairing.port, host, port)
+        };
         let mut pairings = self.pairings.lock().unwrap();
         let Some(at) = pairings
             .iter()
