@@ -323,9 +323,7 @@ pub fn load_filter(
             // A regular file, read within the bound: a device (`/dev/zero`)
             // or a FIFO reports a length of 0 and never ends.
             // A bare name is a file of the engine's own filter store.
-            let file = stores
-                .locate(crate::managed_files::Store::Filters, path)
-                .map_err(|e| format!("{path}: {e}"))?;
+            let file = stores.locate(crate::managed_files::Store::Filters, path);
             let bytes = crate::bounded_read::read(&file, MAX_FILE_BYTES)
                 .map_err(|e| format!("{path}: {e}"))?;
             filter_from_wav(&bytes, sample_rate)

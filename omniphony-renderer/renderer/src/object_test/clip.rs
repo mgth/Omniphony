@@ -59,9 +59,7 @@ pub fn load(
     target_rate: u32,
 ) -> Result<ObjectTestClip, String> {
     // A bare name is a file of the engine's own clip store.
-    let file = stores
-        .locate(crate::managed_files::Store::Clips, path)
-        .map_err(|e| format!("{path}: {e}"))?;
+    let file = stores.locate(crate::managed_files::Store::Clips, path);
     let bytes = crate::bounded_read::read(&file, CLIP_MAX_FILE_BYTES)
         .map_err(|e| format!("{path}: {e}"))?;
     from_bytes(path, &bytes, target_rate)

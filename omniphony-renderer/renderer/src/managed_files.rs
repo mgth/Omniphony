@@ -216,7 +216,7 @@ impl StoreRoot {
 
     /// The path to open for `handle` in this engine's `store`
     /// ([`locate_in`]).
-    pub fn locate(&self, store: Store, handle: &str) -> std::io::Result<PathBuf> {
+    pub fn locate(&self, store: Store, handle: &str) -> PathBuf {
         locate_in(self.dir().as_deref(), store, handle)
     }
 }
@@ -232,54 +232,48 @@ pub fn store_dir(config_dir: &Path, store: Store) -> PathBuf {
     config_dir.join(store.name())
 }
 
-/// The path to open for `handle` with the stores under `config_dir`.
-///
-/// A name `store` takes (a bare name with one of its extensions,
-/// [`is_store_name`]) is a file of that store and nothing else: missing
-/// there, it is not found, rather than taken against the working
-/// directory, and an entry that leads out of the store (a link to a file
-/// elsewhere) is refused. That is the only kind of name a client on another
-/// machine may select (`remote_policy`), so what it selects stays in the
-/// store. Anything else is the path it already was (a path given on the
-/// machine or in `config.yaml`). Without a config directory there is no
-/// store, and a name is taken as it was given.
-pub fn locate_in(
-    config_dir: Option<&Path>,
-    store: Store,
-    handle: &str,
-) -> std::io::Result<PathBuf> {
-    match config_dir {
-        Some(dir) if is_store_name(store, handle) => {
-            let name = store_name(handle).unwrap_or(handle);
-            let folder = store_dir(dir, store);
-            let stored = folder.join(name);
-            inside_store(&folder, &stored)?;
-            Ok(stored)
+/// The path to open for `handle` with the stores under `config_dir`: a bare
+/// name found in `store` is that file; anything else is the path it already
+/// was (a path given on the machine or in `config.yaml`, or a bare name
+/// relative to the working directory, as before the stores).
+pub fn locate_in(config_dir: Option<&Path>, store: Store, handle: &str) -> PathBuf {
+    if let (Some(dir), Some(name)) = (config_dir, store_name(handle)) {
+        let stored = store_dir(dir, store).join(name);
+        if stored.is_file() {
+            return stored;
         }
-        _ => Ok(PathBuf::from(handle)),
     }
+    PathBuf::from(handle)
 }
 
-/// Whether `entry` of the store at `folder` is a file that stays in it: a
-/// regular file, or a link to one in the same store.
-fn inside_store(folder: &Path, entry: &Path) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(entry).map_err(|e| {
-        std::io::Error::new(
-            e.kind(),
-            format!("not in the {} store: {e}", folder.display()),
-        )
-    })?;
+/// Whether `handle` names a file `store` holds now, under `config_dir`: a
+/// name the store takes ([`is_store_name`]) whose entry is a regular file, or
+/// a link to one in that same store. What a client on another machine may
+/// select (`remote_policy`): a name missing from the store would be taken
+/// against the working directory by [`locate_in`] (as a local name from the
+/// command line or `config.yaml` still is), and a link may lead anywhere.
+pub fn holds(config_dir: Option<&Path>, store: Store, handle: &str) -> bool {
+    let (Some(dir), true) = (config_dir, is_store_name(store, handle)) else {
+        return false;
+    };
+    let Some(name) = store_name(handle) else {
+        return false;
+    };
+    let folder = store_dir(dir, store);
+    let entry = folder.join(name);
+    let Ok(meta) = std::fs::symlink_metadata(&entry) else {
+        return false;
+    };
     if meta.file_type().is_symlink() {
-        let target = std::fs::canonicalize(entry)?;
-        let folder = std::fs::canonicalize(folder)?;
-        if target.parent() != Some(folder.as_path()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} leads out of its store", entry.display()),
-            ));
-        }
+        let (Ok(target), Ok(folder)) = (
+            std::fs::canonicalize(&entry),
+            std::fs::canonicalize(&folder),
+        ) else {
+            return false;
+        };
+        return target.parent() == Some(folder.as_path()) && target.is_file();
     }
-    Ok(())
+    meta.is_file()
 }
 
 /// The files of `store`, by name, with their sizes: what a client on another
@@ -341,7 +335,7 @@ mod tests {
         assert_eq!(mine.dir().as_deref(), Some(dir.as_path()));
         assert_eq!(other.dir(), Some(std::env::temp_dir().join("elsewhere")));
         assert_eq!(
-            mine.locate(Store::Filters, "room.wav").unwrap(),
+            mine.locate(Store::Filters, "room.wav"),
             filters.join("room.wav")
         );
         // A relative name is made absolute where it is given, once.
@@ -448,48 +442,51 @@ mod tests {
         std::fs::create_dir_all(&store).unwrap();
         std::fs::write(store.join("left.wav"), b"x").unwrap();
         assert_eq!(
-            locate_in(Some(dir.path()), Store::Filters, "left.wav").unwrap(),
+            locate_in(Some(dir.path()), Store::Filters, "left.wav"),
             store.join("left.wav")
         );
-        // Not in the store: not found, never taken against the working
-        // directory.
-        let err = locate_in(Some(dir.path()), Store::Filters, "right.wav").unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-        // In another store: not found from this one.
-        assert!(locate_in(Some(dir.path()), Store::Clips, "left.wav").is_err());
-        // A path, or a name the store does not take, is left alone.
+        // Not in the store: the name as it was given.
         assert_eq!(
-            locate_in(Some(dir.path()), Store::Filters, "/abs/left.wav").unwrap(),
-            PathBuf::from("/abs/left.wav")
+            locate_in(Some(dir.path()), Store::Filters, "right.wav"),
+            PathBuf::from("right.wav")
+        );
+        // In another store: not found from this one.
+        assert_eq!(
+            locate_in(Some(dir.path()), Store::Clips, "left.wav"),
+            PathBuf::from("left.wav")
         );
         assert_eq!(
-            locate_in(None, Store::Filters, "left.wav").unwrap(),
-            PathBuf::from("left.wav")
+            locate_in(Some(dir.path()), Store::Filters, "/abs/left.wav"),
+            PathBuf::from("/abs/left.wav")
         );
     }
 
-    /// A link in a store is followed only to a file of that same store: one
-    /// to a file elsewhere is not found.
-    #[cfg(unix)]
+    /// A store holds a name when its entry is a file there, or a link to
+    /// one of the same store: not a missing name (which a local client's
+    /// name still finds in the working directory), not a link out, not a
+    /// folder, not another store's file.
     #[test]
-    fn a_link_out_of_the_store_is_refused() {
-        let dir = TestDir::new("locate-link");
+    fn a_store_holds_its_own_files_only() {
+        let dir = TestDir::new("holds");
         let store = store_dir(dir.path(), Store::Filters);
-        std::fs::create_dir_all(&store).unwrap();
-        let outside = dir.path().join("secret.wav");
-        std::fs::write(&outside, b"x").unwrap();
+        std::fs::create_dir_all(store.join("folder.wav")).unwrap();
         std::fs::write(store.join("real.wav"), b"x").unwrap();
-        std::os::unix::fs::symlink(&outside, store.join("out.wav")).unwrap();
-        std::os::unix::fs::symlink(store.join("real.wav"), store.join("alias.wav")).unwrap();
-        let err = locate_in(Some(dir.path()), Store::Filters, "out.wav").unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-        assert!(locate_in(Some(dir.path()), Store::Filters, "alias.wav").is_ok());
-        let names: Vec<String> = list(dir.path(), Store::Filters)
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
-        // Links are not listed at all (the entry's own type is read).
-        assert_eq!(names, ["real.wav"]);
+        let root = Some(dir.path());
+        assert!(holds(root, Store::Filters, "real.wav"));
+        assert!(!holds(root, Store::Filters, "missing.wav"));
+        assert!(!holds(root, Store::Filters, "folder.wav"));
+        assert!(!holds(root, Store::Clips, "real.wav"));
+        assert!(!holds(root, Store::Filters, "../real.wav"));
+        assert!(!holds(None, Store::Filters, "real.wav"));
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("secret.wav");
+            std::fs::write(&outside, b"x").unwrap();
+            std::os::unix::fs::symlink(&outside, store.join("out.wav")).unwrap();
+            std::os::unix::fs::symlink(store.join("real.wav"), store.join("alias.wav")).unwrap();
+            assert!(!holds(root, Store::Filters, "out.wav"));
+            assert!(holds(root, Store::Filters, "alias.wav"));
+        }
     }
 
     #[test]

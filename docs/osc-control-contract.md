@@ -268,11 +268,12 @@ A file of a store is selected by its bare name wherever a path is taken:
 `sofa:<name>` and `brir:<name>` (`hrtf`), a speaker's `correctionFilter`
 (`filters`), `/control/object_test/clip` (`clips`). From another machine these
 controls are for an `admin` (`docs/remote-control.md`), which may name a
-store's file and never a path. A bare name with one of the store's
-extensions is that store's file and nothing else, from any client and in
-`config.yaml` alike: missing from the store, it is not found (it is no longer
-looked for in the working directory; write `./room.wav` for that), and an
-entry that links out of the store is refused.
+store's file and never a path: one the store holds when it is selected (a
+regular file there, or a link to one in the same store). A name missing from
+the store, or a link out of it, is refused from another machine, since the
+engine would take it as given (against its working directory, or wherever
+the link leads), as it still does for a name from its own command line or
+`config.yaml`.
 
 A client advertising `fileRequestIds` gets its optional `request_id` echoed as
 the last argument of the reply; older clients omit it and get the original

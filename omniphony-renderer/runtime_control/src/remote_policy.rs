@@ -22,7 +22,7 @@ use rosc::{OscMessage, OscType};
 
 use renderer::backend_params::{ParamKind, ParamValue};
 use renderer::live_params::RendererControl;
-use renderer::managed_files::{Store, is_store_name};
+use renderer::managed_files::{Store, holds};
 use renderer::plugin::{PHANTOM_EXTRACT_ID, PluginKind};
 
 use crate::HostControlHandler;
@@ -171,13 +171,17 @@ fn names_a_path(
     store_names: bool,
 ) -> Option<String> {
     let addr = msg.addr.as_str();
+    // A store's file is one it holds now: a name missing from it would be
+    // looked for in the working directory, and a link may lead anywhere.
+    let dir = store_names.then(|| control.stores().dir()).flatten();
+    let held = |store: Store, name: &str| holds(dir.as_deref(), store, name);
     for (key, args) in crate::live_control::written_options(msg, host) {
-        if option_write_names_a_path(key, args.first(), store_names) {
+        if option_write_names_a_path(key, args.first(), &held) {
             return Some(refused(&format!("option {key}")));
         }
     }
     if (addr == c::CONTROL_CONFIG_SPEAKERS || addr == c::CONTROL_CONFIG_LAYOUT)
-        && json_names_a_correction_filter(msg.args.first(), store_names)
+        && json_names_a_correction_filter(msg.args.first(), &held)
     {
         return Some(refused("a correction filter file"));
     }
@@ -188,7 +192,7 @@ fn names_a_path(
     // open.
     if addr == c::CONTROL_OBJECT_TEST_CLIP
         && matches!(msg.args.first(), Some(OscType::String(path))
-            if !path.trim().is_empty() && !(store_names && is_store_name(Store::Clips, path)))
+            if !path.trim().is_empty() && !held(Store::Clips, path))
     {
         return Some(refused("an object test clip file"));
     }
@@ -208,12 +212,16 @@ pub fn refused(what: &str) -> String {
 /// that names a file (`sofa:<path>`, `brir:<path>`). The bare selectors
 /// (`sofa`, `brir`, which reopen the file a local client chose) stay open.
 pub fn option_write_is_local_only(key: &str, value: Option<&OscType>) -> bool {
-    option_write_names_a_path(key, value, false)
+    option_write_names_a_path(key, value, &|_, _| false)
 }
 
-/// [`option_write_is_local_only`], for a client that may name a file of the
-/// HRTF store when `store_names` (`sofa:<name>`, `brir:<name>`).
-fn option_write_names_a_path(key: &str, value: Option<&OscType>, store_names: bool) -> bool {
+/// [`option_write_is_local_only`], for a client that may name a file the
+/// HRTF store holds, as `held` says (`sofa:<name>`, `brir:<name>`).
+fn option_write_names_a_path(
+    key: &str,
+    value: Option<&OscType>,
+    held: &dyn Fn(Store, &str) -> bool,
+) -> bool {
     if LOCAL_ONLY_OPTIONS.contains(&key) {
         return true;
     }
@@ -227,9 +235,7 @@ fn option_write_names_a_path(key: &str, value: Option<&OscType>, store_names: bo
                 .get(..prefix.len())
                 .filter(|head| head.eq_ignore_ascii_case(prefix))
                 .map(|_| value[prefix.len()..].trim())
-                .is_some_and(|file| {
-                    !file.is_empty() && !(store_names && is_store_name(Store::Hrtf, file))
-                })
+                .is_some_and(|file| !file.is_empty() && !held(Store::Hrtf, file))
         });
     }
     false
@@ -239,25 +245,27 @@ fn option_write_names_a_path(key: &str, value: Option<&OscType>, store_names: bo
 /// a correction filter file: a non-empty `correctionFilter` anywhere in it.
 /// Removing one (`null`, `""`) stays open. A patch that is not JSON names
 /// nothing (its handler drops it).
-fn json_names_a_correction_filter(arg: Option<&OscType>, store_names: bool) -> bool {
-    fn walk(value: &serde_json::Value, store_names: bool) -> bool {
+fn json_names_a_correction_filter(
+    arg: Option<&OscType>,
+    held: &dyn Fn(Store, &str) -> bool,
+) -> bool {
+    fn walk(value: &serde_json::Value, held: &dyn Fn(Store, &str) -> bool) -> bool {
         match value {
             serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
                 (key == "correctionFilter"
-                    && value.as_str().is_some_and(|path| {
-                        !path.trim().is_empty()
-                            && !(store_names && is_store_name(Store::Filters, path))
-                    }))
-                    || walk(value, store_names)
+                    && value
+                        .as_str()
+                        .is_some_and(|path| !path.trim().is_empty() && !held(Store::Filters, path)))
+                    || walk(value, held)
             }),
-            serde_json::Value::Array(items) => items.iter().any(|item| walk(item, store_names)),
+            serde_json::Value::Array(items) => items.iter().any(|item| walk(item, held)),
             _ => false,
         }
     }
     let Some(OscType::String(text)) = arg else {
         return false;
     };
-    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| walk(&value, store_names))
+    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| walk(&value, held))
 }
 
 /// What a backend, generator or phantom-extraction parameter write names, when
@@ -419,6 +427,23 @@ mod tests {
 
     #[test]
     fn an_admin_names_a_file_of_a_store_and_an_operator_does_not() {
+        use renderer::managed_files::{Store, store_dir};
+        // An engine whose stores hold the files named below.
+        let dir = std::env::temp_dir().join(format!("remote-policy-stores-{}", std::process::id()));
+        for (store, name) in [
+            (Store::Hrtf, "kemar.sofa"),
+            (Store::Hrtf, "room.sofa"),
+            (Store::Clips, "voice.wav"),
+            (Store::Filters, "left.wav"),
+        ] {
+            std::fs::create_dir_all(store_dir(&dir, store)).unwrap();
+            std::fs::write(store_dir(&dir, store).join(name), b"x").unwrap();
+        }
+        let control = fixture_control();
+        control.set_config_path(dir.join("config.yaml"));
+        let refusal_for = |role: Role, addr: &str, args: Vec<OscType>| {
+            super::refusal(&msg(addr, args), role, &control, None)
+        };
         let cases: Vec<(&str, Vec<OscType>)> = vec![
             (
                 c::CONTROL_OPTION,
@@ -461,6 +486,19 @@ mod tests {
                 c::CONTROL_CONFIG_SPEAKERS,
                 vec![s(r#"[{"correctionFilter":"/etc/left.wav"}]"#)],
             ),
+            // A store name the store does not hold: the engine would look
+            // for it in its working directory.
+            (
+                c::CONTROL_OPTION,
+                vec![s("hrir_source"), s("sofa:missing.sofa")],
+            ),
+            (c::CONTROL_OBJECT_TEST_CLIP, vec![s("missing.wav")]),
+            (
+                c::CONTROL_CONFIG_SPEAKERS,
+                vec![s(r#"[{"correctionFilter":"right.wav"}]"#)],
+            ),
+            // Held, but by another store.
+            (c::CONTROL_OBJECT_TEST_CLIP, vec![s("left.wav")]),
         ];
         for (addr, args) in paths {
             assert!(
@@ -468,6 +506,7 @@ mod tests {
                 "{addr} {args:?}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
