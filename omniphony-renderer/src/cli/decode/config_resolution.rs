@@ -393,6 +393,28 @@ mod tests {
         (parsed, *args)
     }
 
+    /// A CLI save keeps an explicit `osc: false` with a LAN bind, with no
+    /// TLS port and no `OMNIPHONY_OSC_PORT` at save time: the same file read
+    /// later under that variable must not open the raw listener.
+    #[test]
+    fn a_cli_save_keeps_an_explicit_osc_off() {
+        // Meaningful where OMNIPHONY_OSC_PORT is unset (CI); set, the off
+        // must be kept all the same.
+        let (cli, args) = default_render_invocation();
+        let existing = renderer::config::Config {
+            render: Some(renderer::config::RenderConfig {
+                osc: Some(false),
+                osc_bind: Some("0.0.0.0".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let out = effective_to_config(&args, &cli.render_sources(), &cli.cli, Some(&existing))
+            .expect("build config");
+        let render = out.render.expect("render section present");
+        assert_eq!(render.osc, Some(false));
+    }
+
     /// Build a fully-defaulted `render` arg set + `Cli`.
     fn default_render_invocation() -> (ParsedCli, crate::cli::command::RenderArgs) {
         render_invocation(&[])

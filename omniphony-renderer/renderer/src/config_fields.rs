@@ -239,11 +239,21 @@ render_field! {
 /// normally left out (the default), but a config with a
 /// `remote_control_port` and no `osc` key starts the control server (the
 /// documented one-key setup): there an off is written out, explicit.
+///
+/// An off the file already said explicitly is kept, whatever the
+/// environment of this save: the same file read later under
+/// `OMNIPHONY_OSC_PORT` (a workflow launcher) would otherwise open the
+/// unauthenticated control port the user turned off.
 pub fn store_osc_enabled(cfg: &mut RenderConfig, enabled: bool) {
+    let explicit_off = cfg.osc == Some(false);
     osc::store(cfg, enabled);
     // So does `OMNIPHONY_OSC_PORT` in the environment the config is read
     // in: an off saved without the key would come back on.
-    if !enabled && (cfg.remote_control_port.is_some() || crate::runtime_env::osc_port().is_some()) {
+    if !enabled
+        && (explicit_off
+            || cfg.remote_control_port.is_some()
+            || crate::runtime_env::osc_port().is_some())
+    {
         cfg.osc = Some(false);
     }
 }
@@ -543,6 +553,15 @@ mod tests {
             cfg.remote_control_port = Some(9443);
             store_osc_enabled(&mut cfg, false);
             assert_eq!(cfg.osc, Some(false));
+            // An explicit off is kept with neither a remote port nor the
+            // environment's port at save time.
+            let mut explicit = RenderConfig {
+                osc: Some(false),
+                osc_bind: Some("0.0.0.0".into()),
+                ..RenderConfig::default()
+            };
+            store_osc_enabled(&mut explicit, false);
+            assert_eq!(explicit.osc, Some(false), "the user's off stays");
         });
         crate::runtime_env::with_var("OMNIPHONY_OSC_PORT", Some("9100"), || {
             let mut cfg = RenderConfig::default();
