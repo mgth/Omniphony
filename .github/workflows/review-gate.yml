@@ -28,11 +28,6 @@ run-name: Review gate ${{ github.event.pull_request.head.sha || github.event.wor
 # no longer ticks on every run of this workflow, which found nothing to do
 # almost every time (19 sampled ticks out of 19, 2026-12-08 to 12-11).
 #
-# A draft is not judged on its own events: it is still under local review,
-# and nothing merges it. It is judged when marked ready for review (or by the
-# sweep, which takes every open head). Its pushes still re-check the head it
-# left, which may be another pull request's.
-#
 # A dispatch can name another branch, whose copy of this file a pull request
 # could have changed: a dispatch only runs on main, which holds in main's copy.
 # Any workflow with a write token can still set a commit status, so the
@@ -158,12 +153,11 @@ jobs:
     # A dispatch must be of main; the other triggers already run a protected
     # branch's copy (pull_request_target: the base, here main or release).
     # Runs after the label record, whether that job ran, was skipped or failed.
-    # Not on a draft's own events, but on its closing (see the top of this file).
+    # Drafts too: a draft can share its head with a ready pull request, whose
+    # status its events change.
     if: >-
       !cancelled()
       && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
-      && !(github.event_name == 'pull_request_target' && github.event.pull_request.draft
-           && github.event.action != 'closed')
     # One writer per commit: a status belongs to a commit, and two pull
     # requests can share a head. Runs queue rather than overlap, so a run that
     # read an older review never publishes after one that read a newer one;
@@ -195,9 +189,13 @@ jobs:
           fi
           .github/scripts/review-gate.sh
 
-      # The train reads the status just published. A sweep (`all`) starts
-      # nothing: the train has its own schedule.
+      # The train reads the status just published, an `error` one included
+      # (the script then fails): it takes a pull request on board off the
+      # train. A sweep (`all`) starts nothing: the train has its own schedule.
+      # The filter is the train's: on board (labelled), or a candidate it
+      # could board (auto-merge, not a draft, not a fork).
       - name: Start the merge train if it waits for this head
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || inputs.sha || 'all' }}
@@ -205,9 +203,11 @@ jobs:
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || exit 0
           # Unknown (the API failed): start it, as every run used to.
           if ! waiting="$(gh pr list -R "$GITHUB_REPOSITORY" --base main --state open --limit 1000 \
-                --json headRefOid,isDraft,autoMergeRequest,labels \
-                --jq "map(select(.headRefOid == \"$SHA\" and (.isDraft | not)
-                                 and (.autoMergeRequest != null or any(.labels[]; .name == \"merge-train\"))))
+                --json headRefOid,isDraft,isCrossRepository,autoMergeRequest,labels \
+                --jq "map(select(.headRefOid == \"$SHA\"
+                                 and (any(.labels[]; .name == \"merge-train\")
+                                      or (.autoMergeRequest != null and (.isDraft | not)
+                                          and (.isCrossRepository | not)))))
                       | length")"; then
             waiting=1
           fi

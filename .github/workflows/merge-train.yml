@@ -27,10 +27,6 @@ on:
     - cron: '*/15 * * * *'
   workflow_dispatch:
 
-# Ticks run one after another: two at once could board two pull requests.
-concurrency:
-  group: merge-train
-  cancel-in-progress: false
 
 permissions:
   contents: write       # merge main into the pull request on board
@@ -42,6 +38,12 @@ permissions:
 jobs:
   tick:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'skipped'
+    # Ticks run one after another: two at once could board two pull requests.
+    # On the job, not the workflow: GitHub keeps one waiting run per group, and
+    # a skipped tick (a draft's CI) must not take the place of a waiting one.
+    concurrency:
+      group: merge-train
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
