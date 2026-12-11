@@ -295,6 +295,7 @@ fn forget_engine(state: &SharedState, chosen: Option<(String, u16)>) -> Result<(
             }
         }
     }
+    let unidentified = named.is_none();
     let names: Vec<(String, u16)> = match (chosen, named) {
         (Some(name), _) | (None, Some(name)) => vec![name],
         (None, None) => match at_target
@@ -308,7 +309,15 @@ fn forget_engine(state: &SharedState, chosen: Option<(String, u16)>) -> Result<(
                 _ => None,
             }) {
             Some(paired) => vec![(paired.host.clone(), paired.port)],
-            None if at_target.is_empty() => Vec::new(),
+            // No record here: the engine Studio is pointed at is its saved
+            // target, when that is a paired engine recorded elsewhere (its
+            // name now resolving here); else nobody's.
+            None if at_target.is_empty() => config
+                .paired_targets
+                .iter()
+                .find(|paired| paired.named(&config.host, config.osc_rx_port))
+                .map(|paired| vec![(paired.host.clone(), paired.port)])
+                .unwrap_or_default(),
             None if at_target.len() == 1 => {
                 return Err(format!(
                     "{}:{} was last reached at {target}, not the engine Studio is set to \
@@ -374,8 +383,22 @@ fn forget_engine(state: &SharedState, chosen: Option<(String, u16)>) -> Result<(
     // still meets them (`Control::Forgotten`).
     // An address another engine's record or pairing still has stays held:
     // that engine is reached with authentication only, as before.
+    // Nothing read at the target says which engine answers there, and the
+    // engine Studio is pointed at (its saved target) is still paired: the
+    // target may be where that engine answers now, and stays held for it.
+    let saved_still_paired = {
+        let config = state.config.snapshot();
+        config
+            .paired_targets
+            .iter()
+            .any(|paired| paired.named(&config.host, config.osc_rx_port))
+    };
+    let keep_target = unidentified && saved_still_paired;
     let mut release = Vec::new();
     for addr in std::iter::once(target).chain(released) {
+        if keep_target && addr == target {
+            continue;
+        }
         if !release.contains(&addr) && !still_held(state, addr) {
             release.push(addr);
         }

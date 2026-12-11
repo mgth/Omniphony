@@ -589,6 +589,28 @@ mod reconnect_tests {
         // The panel names it, to be forgotten only if the user says so.
         let held = super::super::remote::status(&state).held_names;
         assert_eq!(held, vec![("htpc".to_string(), 9443)]);
+        // Forgotten by its own button: htpc goes, but .40 is where Studio
+        // reaches nas, still paired: it stays held.
+        super::super::remote::forget_named(&state, "htpc", 9443).unwrap();
+        while let Ok(control) = outbox.try_recv() {
+            if let crate::osc::Control::Forgotten { release } = control {
+                assert!(!release.contains(&x), "nas's active address released");
+                crate::osc::forgotten(&state.stats, &release);
+            }
+        }
+        let left = state.config.snapshot().paired_targets;
+        assert_eq!(left.len(), 1);
+        assert!(left[0].named("nas", 9443));
+        assert!(state.stats.remote.secure_only(x));
+        // Forgetting nas itself lets it go.
+        super::super::remote::forget(&state).unwrap();
+        while let Ok(control) = outbox.try_recv() {
+            if let crate::osc::Control::Forgotten { release } = control {
+                crate::osc::forgotten(&state.stats, &release);
+            }
+        }
+        assert!(state.config.snapshot().paired_targets.is_empty());
+        assert!(!state.stats.remote.secure_only(x));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
