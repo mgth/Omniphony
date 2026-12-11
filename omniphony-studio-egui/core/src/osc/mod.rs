@@ -967,9 +967,15 @@ fn listener_loop(
                     // What follows Forget was given after it: sent.
                     drop_queued_sends = false;
                     // Reached as the user now chose: register again, on
-                    // whatever link its pairing (or none) gives it.
+                    // whatever link its pairing (or none) gives it. Until
+                    // that link acknowledges and sends its state, Studio is
+                    // not connected: the stream that answered is gone.
                     upload_on = None;
                     if let Some(addr) = register {
+                        stats.registered.store(false, Ordering::Relaxed);
+                        live.lock().unwrap().app.osc_snapshot_ready = false;
+                        last_snapshot_request = Instant::now();
+                        repaint_pending = true;
                         link.close();
                         backoff.reset();
                         register_with(
@@ -1949,10 +1955,11 @@ mod connection_tests {
         let stats = OscStats::new();
         // Paired once, its pairing gone: held, offline.
         stats.remote.hold(local);
+        let live = Arc::new(Mutex::new(Live::new(
+            crate::model::app_state::AppState::new(Vec::new()),
+        )));
         let (_, tx, mut worker) = spawn_listener(
-            Arc::new(Mutex::new(Live::new(
-                crate::model::app_state::AppState::new(Vec::new()),
-            ))),
+            live.clone(),
             Arc::new(|| {}),
             stats.clone(),
             ListenerConfig {
@@ -1969,6 +1976,10 @@ mod connection_tests {
         };
         tx.send(send("/before/forget")).unwrap();
         tx.send(Control::SetMetering { enabled: true }).unwrap();
+        // As if the stream Forget closes had been connected and ready: it
+        // is not, once Forget has closed it.
+        stats.registered.store(true, Ordering::Relaxed);
+        live.lock().unwrap().app.osc_snapshot_ready = true;
         tx.send(Control::Forgotten {
             release: vec![local],
         })
@@ -2002,6 +2013,11 @@ mod connection_tests {
         assert!(has(b"/after/forget"), "what follows Forget reaches it");
         assert!(!has(b"/before/forget"), "nothing queued before Forget");
         assert!(!stats.remote.secure_only(local));
+        assert!(
+            !stats.registered.load(Ordering::Relaxed),
+            "no longer connected"
+        );
+        assert!(!live.lock().unwrap().app.osc_snapshot_ready);
     }
 
     #[test]
