@@ -302,6 +302,12 @@ pub(super) fn effective_to_config(
     // precedence the config seed replays them with (legacy over bag).
     migrate_legacy_spread_keys(&mut render);
     renderer::config_fields::store_osc_enabled(&mut render, args.osc);
+    // `--no-osc` given now is as explicit as an off the file held: kept, so
+    // the file read later under `OMNIPHONY_OSC_PORT` stays off. (Off left
+    // to the default stays out: the embedded engine's default is on.)
+    if !args.osc && sources.is_explicit("no_osc") {
+        render.osc = Some(false);
+    }
     renderer::config_fields::osc_metering::store(&mut render, args.osc_metering);
     renderer::config_fields::osc_rx_port::store(&mut render, args.osc_rx_port);
     renderer::config_fields::osc_host::store(&mut render, &args.osc_host);
@@ -413,6 +419,30 @@ mod tests {
             .expect("build config");
         let render = out.render.expect("render section present");
         assert_eq!(render.osc, Some(false));
+    }
+
+    /// `--save-config render --no-osc` writes the off out, whatever the file
+    /// said before (on, or nothing), with no TLS port and no environment port.
+    #[test]
+    fn a_cli_no_osc_is_saved_explicitly() {
+        for before in [Some(true), None] {
+            let (cli, args) = render_invocation(&["--no-osc"]);
+            let existing = renderer::config::Config {
+                render: Some(renderer::config::RenderConfig {
+                    osc: before,
+                    osc_bind: Some("0.0.0.0".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut args = args;
+            let osc =
+                super::resolve_osc_settings(existing.render.as_ref(), &args, &cli.render_sources());
+            super::apply_osc_settings(&mut args, osc);
+            let out = effective_to_config(&args, &cli.render_sources(), &cli.cli, Some(&existing))
+                .expect("build config");
+            assert_eq!(out.render.unwrap().osc, Some(false), "before: {before:?}");
+        }
     }
 
     /// Build a fully-defaulted `render` arg set + `Cli`.
