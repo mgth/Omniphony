@@ -999,12 +999,16 @@ Contract revision 13 adds the upload into the engine's stores,
 and `/omniphony/state/file/list`. An engine before it answers them like any
 unknown address; a client then falls back to
 `/omniphony/control/binaural/hrtf_upload/*` for a SOFA file, and has no
-upload for a filter or a clip. An engine before it has one upload slot for the
-whole process, with no owner and no expiry: a client cannot cancel its own
-transfer there without discarding another client's begun since, so it does
-not try. A transfer it gives up (a newer choice, another engine) keeps what
-that engine reserved for it until the next `hrtf_upload/begin`, `end` or
-refused chunk from any client, or until the engine exits.
+upload for a filter or a clip. What an engine before it does with a transfer a client
+gives up depends on the build, not on its revision: 0.7.0 (revision 7) has
+one upload slot for the whole process, with no owner and no expiry, so what
+it reserved for an abandoned transfer is kept until the next
+`hrtf_upload/begin`, `end` or refused chunk from any client, or until the
+engine exits; later builds of revision 12 bind the transfer to its sender
+and drop it when it goes idle or its stream closes. A client cannot tell the
+two apart, and on the first an `end` meant to give up its own transfer would
+discard another client's begun since: so it never sends one, and a transfer
+it gives up (a newer choice, another engine) is simply not continued.
 
 The same revision adds the authenticated listener's session addresses
 (`docs/remote-control.md`). On that listener (TLS, `render.remote_control_port`)

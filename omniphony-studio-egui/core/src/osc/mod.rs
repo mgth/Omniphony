@@ -1655,6 +1655,63 @@ pub fn spawn_synthetic(
 }
 
 /// The contract's bound on nesting, where the Studio's datagrams arrive.
+/// Test fixtures shared by the listener's tests.
+#[cfg(test)]
+pub(crate) mod test_ports {
+    use std::net::UdpSocket;
+
+    /// A renderer on 127.0.0.1 over datagrams only: its UDP socket, and the
+    /// same port number held over TCP without listening, so Studio's stream
+    /// attempt to it is refused rather than reaching another test's
+    /// listener. Kept alive for as long as the renderer is needed.
+    ///
+    /// A port free over both protocols is looked for three ways in turn,
+    /// as `stream_link_tests::FakeEngine` does: Windows reserves ranges of
+    /// ports per protocol inside the range it hands out. So: the port TCP
+    /// picks, the port UDP picks, and one drawn below that range.
+    pub(crate) fn datagram_renderer() -> (UdpSocket, socket2::Socket) {
+        let tcp_socket = || {
+            socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )
+            .unwrap()
+        };
+        let at = |port: u16| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let seed = std::process::id()
+            ^ std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos());
+        for attempt in 0..96u32 {
+            let tcp = tcp_socket();
+            let pair = match attempt % 3 {
+                0 => tcp
+                    .bind(&at(0).into())
+                    .ok()
+                    .and_then(|()| tcp.local_addr().ok()?.as_socket())
+                    .and_then(|addr| UdpSocket::bind(addr).ok()),
+                1 => {
+                    let udp = UdpSocket::bind(at(0)).unwrap();
+                    let addr = udp.local_addr().unwrap();
+                    tcp.bind(&addr.into()).ok().map(|()| udp)
+                }
+                _ => {
+                    let drawn = seed.wrapping_add(attempt.wrapping_mul(7919)) % 25_000;
+                    let addr = at(20_000 + drawn as u16);
+                    UdpSocket::bind(addr)
+                        .ok()
+                        .filter(|_| tcp.bind(&addr.into()).is_ok())
+                }
+            };
+            if let Some(udp) = pair {
+                return (udp, tcp);
+            }
+        }
+        panic!("no port free over both UDP and TCP");
+    }
+}
+
 #[cfg(test)]
 mod nesting_tests {
     use super::*;
@@ -1676,7 +1733,7 @@ mod nesting_tests {
     /// the limit is decoded and its message handled.
     #[test]
     fn a_deeply_nested_datagram_does_not_take_the_listener_down() {
-        let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (renderer, _tcp) = super::test_ports::datagram_renderer();
         let stats = OscStats::new();
         let (port, _control, mut worker) = spawn_listener(
             Arc::new(Mutex::new(Live::new(
@@ -1744,7 +1801,7 @@ mod connection_tests {
     #[test]
     fn listener_shutdown_flushes_final_commands_and_releases_its_port() {
         for _ in 0..4 {
-            let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let (renderer, _tcp) = super::test_ports::datagram_renderer();
             renderer
                 .set_read_timeout(Some(Duration::from_secs(1)))
                 .unwrap();
@@ -1840,7 +1897,7 @@ mod connection_tests {
     #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn a_reconnect_reopens_the_socket_for_the_new_target() {
-        let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (renderer, _tcp) = super::test_ports::datagram_renderer();
         renderer
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -1986,7 +2043,7 @@ mod connection_tests {
     fn controls_queued_before_forget_are_not_sent_in_the_clear() {
         // The TCP port held too, not listening: Studio's stream attempt is
         // refused, never taken by a parallel test's listener.
-        let (renderer, _tcp) = datagram_renderer();
+        let (renderer, _tcp) = super::test_ports::datagram_renderer();
         let local = renderer.local_addr().unwrap();
         let stats = OscStats::new();
         // Paired once, its pairing gone: held, offline.
@@ -2057,23 +2114,87 @@ mod connection_tests {
         assert!(!snapshot_ready, "its state is asked for again");
     }
 
-    /// A renderer on 127.0.0.1 over datagrams only: its UDP socket, and
-    /// the same port number held over TCP without listening, so a stream
-    /// attempt to it is refused rather than reaching another test's.
-    fn datagram_renderer() -> (UdpSocket, socket2::Socket) {
-        for _ in 0..64 {
-            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-            let tcp = socket2::Socket::new(
-                socket2::Domain::IPV4,
-                socket2::Type::STREAM,
-                Some(socket2::Protocol::TCP),
-            )
+    /// A legacy HRTF transfer superseded after its `begin` sends nothing
+    /// more to the renderer: none of its chunks, no `end`, and no abort.
+    /// An engine before revision 13 has one ownerless upload slot, which
+    /// another Studio's transfer may hold by then: any `end` from this one
+    /// would discard that transfer (or, from the old code, activate this
+    /// one's stale file).
+    #[test]
+    fn a_superseded_legacy_transfer_sends_nothing_more() {
+        use crate::osc_contract::{
+            CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN as BEGIN,
+            CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK as CHUNK, CONTROL_BINAURAL_HRTF_UPLOAD_END as END,
+        };
+        let (renderer, _tcp) = super::test_ports::datagram_renderer();
+        renderer
+            .set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
-            if tcp.bind(&udp.local_addr().unwrap().into()).is_ok() {
-                return (udp, tcp);
+        let local = renderer.local_addr().unwrap();
+        let stats = OscStats::new();
+        let (_, tx, mut worker) = spawn_listener(
+            Arc::new(Mutex::new(Live::new(
+                crate::model::app_state::AppState::new(Vec::new()),
+            ))),
+            Arc::new(|| {}),
+            stats.clone(),
+            ListenerConfig {
+                listen_port: 0,
+                register: Some(local),
+                metering: false,
+                playout_sync: true,
+            },
+        )
+        .unwrap();
+        let ticket = stats.upload_link.ticket(Setting::Hrir);
+        let transfer = stats.upload_link.begin_as(ticket).unwrap();
+        let upload = |first: bool, address: &str, args: Vec<OscType>| Control::SendUpload {
+            transfer,
+            first,
+            address: address.into(),
+            args,
+            bytes: 0,
+        };
+        tx.send(upload(
+            true,
+            BEGIN,
+            vec![OscType::String("a.sofa".into()), OscType::Int(8)],
+        ))
+        .unwrap();
+        let mut buf = [0; 4096];
+        let mut next = |within: Duration| {
+            let deadline = Instant::now() + within;
+            while Instant::now() < deadline {
+                let Ok((n, _)) = renderer.recv_from(&mut buf) else {
+                    continue;
+                };
+                if let Ok((_, rosc::OscPacket::Message(m))) = rosc::decoder::decode_udp(&buf[..n]) {
+                    if m.addr
+                        .starts_with("/omniphony/control/binaural/hrtf_upload")
+                    {
+                        return Some(m);
+                    }
+                }
             }
-        }
-        panic!("no port free over both UDP and TCP");
+            None
+        };
+        assert_eq!(
+            next(Duration::from_secs(3)).map(|m| m.addr),
+            Some(BEGIN.to_string())
+        );
+        // A built-in source chosen while it is under way; the rest of it was
+        // already queued.
+        stats.upload_link.choose(Setting::Hrir, |_| ());
+        tx.send(upload(
+            false,
+            CHUNK,
+            vec![OscType::Int(0), OscType::Blob(vec![0; 8])],
+        ))
+        .unwrap();
+        tx.send(upload(false, END, vec![OscType::Int(1)])).unwrap();
+        let after = next(Duration::from_millis(600));
+        worker.shutdown();
+        assert!(after.is_none(), "sent after it was superseded: {after:?}");
     }
 
     #[test]
@@ -2498,7 +2619,7 @@ mod send_size_tests {
 
     #[test]
     fn a_maximum_size_backend_file_put_leaves_the_listener_socket() {
-        let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (renderer, _tcp) = super::test_ports::datagram_renderer();
         renderer
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -2589,6 +2710,9 @@ mod stream_link_tests {
     struct FakeEngine {
         udp: UdpSocket,
         tcp: Option<TcpListener>,
+        /// Without `stream`: the TCP side of the port, held and not
+        /// listening, so a stream attempt is refused.
+        _reserved: Option<socket2::Socket>,
     }
 
     impl FakeEngine {
@@ -2610,9 +2734,11 @@ mod stream_link_tests {
                 udp
             };
             if !stream {
+                let (udp, reserved) = super::test_ports::datagram_renderer();
                 return Self {
-                    udp: timed(UdpSocket::bind("127.0.0.1:0").unwrap()),
+                    udp: timed(udp),
                     tcp: None,
+                    _reserved: Some(reserved),
                 };
             }
             let seed = std::process::id()
@@ -2646,6 +2772,7 @@ mod stream_link_tests {
                         return Self {
                             udp: timed(udp),
                             tcp: Some(tcp),
+                            _reserved: None,
                         };
                     }
                     (Err(e), _) | (_, Err(e)) => last_error = Some(e),
