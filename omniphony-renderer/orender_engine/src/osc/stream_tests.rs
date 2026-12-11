@@ -418,12 +418,8 @@ fn a_successor_that_gets_the_datagram_port_gets_the_stream_port_too() {
             "attempt {attempt}: the stream port must be released first, and the datagram \
              port by the listener itself"
         );
-        // And the kernel agrees: nothing listens there any more (a socket
-        // the listener kept alive past its record would answer).
-        assert!(
-            std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
-            "attempt {attempt}: the stream port still accepts"
-        );
+        // No probe of the port itself: another test's socket may be bound to
+        // that number by now, and would answer for the listener.
     }
 }
 
