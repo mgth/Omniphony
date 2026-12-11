@@ -46,7 +46,8 @@ const TOKEN_LEN: usize = 32;
 
 /// Whether `path` names a probe file the engine writes: an absolute path on
 /// a local disk, with nothing that leaves a folder, whose file name is the
-/// engine's (`omniphony-engine-<pid>.locality`). A path from the network is
+/// engine's (`omniphony-engine-<pid>-<token>.locality`, or
+/// `omniphony-engine-<pid>.locality` from an earlier release). A path from the network is
 /// never opened otherwise: on Windows a `\\host\share` path would have
 /// this machine authenticate to that host.
 fn is_probe_path(path: &Path) -> bool {
@@ -82,7 +83,22 @@ fn is_probe_path(path: &Path) -> bool {
             .and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix("omniphony-engine-"))
             .and_then(|rest| rest.strip_suffix(".locality"))
-            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            .is_some_and(is_probe_stem)
+}
+
+/// `<pid>` or `<pid>-<token>`: digits, then 32 lowercase hex digits.
+fn is_probe_stem(stem: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match stem.split_once('-') {
+        None => digits(stem),
+        Some((pid, token)) => {
+            digits(pid)
+                && token.len() == TOKEN_LEN
+                && token
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+    }
 }
 
 /// Whether drive `letter` (`b'C'`) is a fixed local disk, as the system's
@@ -973,8 +989,12 @@ mod tests {
     #[test]
     fn the_engine_shares_files_when_its_probe_reads_back() {
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("omniphony-engine-{}9.locality", std::process::id()));
         let token = "0123456789abcdef0123456789abcdef";
+        // Named as the engine names it now: its pid, then its token.
+        let path = dir.join(format!(
+            "omniphony-engine-{}9-{token}.locality",
+            std::process::id()
+        ));
         std::fs::write(&path, token).unwrap();
         let here = path.to_string_lossy();
         assert!(probe_reads_back(&here, token));
@@ -1004,6 +1024,9 @@ mod tests {
     fn only_a_local_probe_file_is_opened() {
         let ok = std::env::temp_dir().join("omniphony-engine-42.locality");
         assert!(is_probe_path(&ok));
+        let named = std::env::temp_dir()
+            .join("omniphony-engine-42-0123456789abcdef0123456789abcdef.locality");
+        assert!(is_probe_path(&named));
         for refused in [
             r"\\attacker\share\omniphony-engine-1.locality",
             r"\\?\UNC\attacker\share\omniphony-engine-1.locality",
@@ -1012,6 +1035,11 @@ mod tests {
             "/tmp/../etc/omniphony-engine-1.locality",
             "/tmp/omniphony-engine-.locality",
             "/tmp/omniphony-engine-1.txt",
+            "/tmp/omniphony-engine-1-.locality",
+            "/tmp/omniphony-engine-1-0123.locality",
+            "/tmp/omniphony-engine--0123456789abcdef0123456789abcdef.locality",
+            "/tmp/omniphony-engine-1-0123456789ABCDEF0123456789abcdef.locality",
+            "/tmp/omniphony-engine-1-0123456789abcdef0123456789abcdef-2.locality",
             "/tmp/passwd",
         ] {
             assert!(!is_probe_path(Path::new(refused)), "{refused}");

@@ -847,16 +847,20 @@ fn object(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffect
             }
         }) {
             if let Some(muted) = parse_bool_arg(msg.args.first()) {
-                {
+                // Unmuting an object nothing was set for changes nothing: no
+                // entry and no render update (the state is still published,
+                // for a client that thought otherwise).
+                let stored = {
                     let mut live = ctx.renderer.live.write();
-                    // Unmuting an object nothing was set for changes nothing:
-                    // no entry is made for it.
-                    if !muted && !live.objects.contains_key(&idx) {
-                        return Some(effects);
+                    let stored = muted || live.objects.contains_key(&idx);
+                    if stored {
+                        live.objects.entry(idx).or_default().muted = muted;
                     }
-                    live.objects.entry(idx).or_default().muted = muted;
+                    stored
+                };
+                if stored {
+                    ctx.renderer.mark_object_params_dirty();
                 }
-                ctx.renderer.mark_object_params_dirty();
                 // Transient, like a speaker mute: its own state address
                 // publishes it, and no Save is for it.
                 effects.broadcasts.push(BroadcastUpdate {
