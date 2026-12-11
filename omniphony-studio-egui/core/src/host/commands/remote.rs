@@ -254,26 +254,41 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
     let Some(target) = *state.stats.target.lock().unwrap() else {
         return Ok(());
     };
-    // This engine's entries only: at its address, or under the name its
-    // pairing was made with. Never another engine's.
+    // The one engine forgotten, by its name: its pairing's at the target;
+    // else the record at the target named as Studio was told to connect
+    // (the saved target); else the only record at the target. Never another
+    // engine's: an address reassigned may be the current one of several
+    // names, and each keeps its own requirement until forgotten itself.
     let named = state
         .stats
         .remote
         .pairing_for(target)
         .map(|pairing| (pairing.host, pairing.port));
-    // The names this engine goes by: its pairing's, and that of the record
-    // it is the current address of (its pairing unreadable, or kept under
-    // another address).
-    let mut names: Vec<(String, u16)> = named.iter().cloned().collect();
-    names.extend(
-        state
-            .config
-            .snapshot()
-            .paired_targets
+    let config = state.config.snapshot();
+    let at_target: Vec<&PairedTarget> = config
+        .paired_targets
+        .iter()
+        .filter(|paired| paired.addr == Some(target))
+        .collect();
+    let names: Vec<(String, u16)> = match named {
+        Some(name) => vec![name],
+        None => match at_target
             .iter()
-            .filter(|paired| paired.addr == Some(target))
-            .map(|paired| (paired.host.clone(), paired.port)),
-    );
+            .find(|paired| paired.named(&config.host, config.osc_rx_port))
+            .or(match at_target.as_slice() {
+                [only] => Some(only),
+                _ => None,
+            }) {
+            Some(paired) => vec![(paired.host.clone(), paired.port)],
+            None if at_target.is_empty() => Vec::new(),
+            None => {
+                return Err(format!(
+                    "several paired engines were last reached at {target}; connect by the \
+                     name of the one to forget, then forget it"
+                ));
+            }
+        },
+    };
     let mut removed = state.stats.remote.remove(target);
     // Every pairing kept under those names, at any address (one re-paired
     // at a new address before the old entry was rekeyed).
@@ -290,9 +305,7 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
     if removed {
         save(state)?;
     }
-    let mine = |paired: &PairedTarget| {
-        paired.addr == Some(target) || names.iter().any(|(host, port)| paired.named(host, *port))
-    };
+    let mine = |paired: &PairedTarget| names.iter().any(|(host, port)| paired.named(host, *port));
     let mut released: Vec<SocketAddr> = state
         .config
         .snapshot()
@@ -322,8 +335,10 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
     // address nor at any the record still had for it. The holds go once
     // the listener has handled everything queued before Forget, which
     // still meets them (`Control::Forgotten`).
-    let mut release = vec![target];
-    for addr in released {
+    // An address another engine's record or pairing still has stays held:
+    // that engine is reached with authentication only, as before.
+    let mut release = Vec::new();
+    for addr in std::iter::once(target).chain(released) {
         if !release.contains(&addr) && !still_held(state, addr) {
             release.push(addr);
         }

@@ -550,6 +550,56 @@ mod reconnect_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An address reassigned is the current one of two names: Forget there
+    /// forgets the one Studio was told to connect by, and the address stays
+    /// held for the other. With nothing to tell them apart, it forgets none.
+    #[test]
+    fn forget_at_a_shared_address_keeps_the_other_names_requirement() {
+        use crate::host::config::PairedTarget;
+        let (mut state, outbox) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        let dir = std::env::temp_dir().join(format!("forget-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        state.config_dir = dir.clone();
+        let x: std::net::SocketAddr = "192.168.1.40:9443".parse().unwrap();
+        let record = |host: &str| PairedTarget {
+            host: host.into(),
+            port: 9443,
+            addr: Some(x),
+            previous: Vec::new(),
+        };
+        state
+            .config
+            .update(|config| {
+                config.paired_targets = vec![record("nas"), record("htpc")];
+                config.host = "elsewhere".into();
+                config.osc_rx_port = 9443;
+            })
+            .unwrap();
+        super::super::remote::hold_paired(&state);
+        *state.stats.target.lock().unwrap() = Some(x);
+        // Neither is the saved target: nothing is forgotten.
+        assert!(super::super::remote::forget(&state).is_err());
+        assert_eq!(state.config.snapshot().paired_targets.len(), 2);
+        assert!(state.stats.remote.secure_only(x));
+        // Connected by "htpc": that one goes; x stays held for "nas".
+        state
+            .config
+            .update(|config| config.host = "HTPC".into())
+            .unwrap();
+        super::super::remote::forget(&state).unwrap();
+        while let Ok(control) = outbox.try_recv() {
+            if let crate::osc::Control::Forgotten { release } = control {
+                crate::osc::forgotten(&state.stats, &release);
+            }
+        }
+        let left = state.config.snapshot().paired_targets;
+        assert_eq!(left.len(), 1);
+        assert!(left[0].named("nas", 9443));
+        assert!(state.stats.remote.secure_only(x), "still nas's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Forget lets go of every address an engine held, and nothing comes
     /// back: a pairing kept under its name at another address, an address
     /// it was forgotten at after it moved on, and one evicted from its
