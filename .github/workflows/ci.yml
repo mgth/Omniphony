@@ -15,11 +15,20 @@ name: CI
 # omniphony-renderer/scripts/clippy-ratchet.sh), runs cargo-deny and checks
 # that every action is pinned by commit; `msrv` builds the renderer on its
 # declared minimum Rust.
+#
+# A draft pull request is not tested: every job skips it, and CI runs when it
+# is marked ready for review. A draft is still under local review, which runs
+# the Linux tests on each round; CI ran on every push of those rounds (55 runs
+# for 60 rounds from 2026-12-08 to 12-11), each about 25 minutes of runners.
+# To test a draft on every platform anyway, run this workflow on its branch:
+# `gh workflow run ci.yml --ref <branch>`.
 on:
   push:
     branches: [main, release, dev/calibration]
   pull_request:
     branches: [main, release, dev/calibration]
+    # The default three, and the end of a draft.
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 # Cancel superseded runs on the same ref to save Actions minutes.
@@ -38,6 +47,8 @@ env:
 
 jobs:
   build-and-test:
+    # Not on a draft (see the top of this file).
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # Ubuntu 24.04: its stock PipeWire (1.0) satisfies pipewire-rs 0.9
     # (>= 0.3.65), so the gate needs nothing from Launchpad. On 22.04 it
     # needed the pipewire-upstream PPA, and every Launchpad outage blocked
@@ -357,6 +368,8 @@ jobs:
   # every job. Anything but a pull request, and any failure to list the
   # files, runs everything.
   changes:
+    # Not on a draft (see the top of this file).
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -406,8 +419,11 @@ jobs:
   # nothing it would need a -dev package for.
   studio:
     needs: changes
-    # Skipped only on an explicit "false": if `changes` failed, run.
-    if: ${{ !cancelled() && needs.changes.outputs.studio != 'false' }}
+    # Skipped only on an explicit "false": if `changes` failed, run. Not on a
+    # draft: `changes` is skipped then, and `!cancelled()` would still run this.
+    if: >-
+      ${{ !cancelled() && needs.changes.outputs.studio != 'false'
+      && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -549,6 +565,8 @@ jobs:
         run: node omniphony-studio-egui/scripts/check-i18n.mjs
 
   build-macos:
+    # Not on a draft (see the top of this file).
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # macOS arm64 build and test gate. The renderer workspace pulls the
     # CoreAudio output backend (cpal) and the `sys` signal/IO layer, both of
     # which carry macOS-specific code paths. No PipeWire; the
@@ -653,6 +671,8 @@ jobs:
         run: cargo test --locked --no-fail-fast
 
   build-windows:
+    # Not on a draft (see the top of this file).
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # Windows x64 build and test gate. On Windows cpal always pulls its ASIO backend
     # (audio_output enables the feature per-target; the workspace `asio` feature
     # is a legacy no-op alias), so this is the only job that exercises asio-sys:
@@ -769,6 +789,8 @@ jobs:
         run: DOCS_RS=1 cargo test --locked -p asio-sys --lib --target-dir target/asio-stub
 
   build-linux-arm64:
+    # Not on a draft (see the top of this file).
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # Linux arm64 build and test gate, on GitHub's native arm64 runner (no
     # emulation). The embedded target — an aarch64 box running mpv with
     # liborender — is this platform, and until this job existed CI compiled
@@ -857,6 +879,8 @@ jobs:
         run: cargo test --locked --no-fail-fast
 
   lint:
+    # Not on a draft (see the top of this file).
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # Static gates that need no test run: action pinning, cargo-deny and the
     # clippy ratchet for the renderer workspace.
     #
@@ -966,6 +990,8 @@ jobs:
         run: packaging/installer/linux/test.sh
 
   msrv:
+    # Not on a draft (see the top of this file).
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # The renderer workspace on the minimum Rust it declares
     # (`rust-version` in omniphony-renderer/Cargo.toml, read from there so the
     # two cannot drift). Every other job builds on the latest stable, so a

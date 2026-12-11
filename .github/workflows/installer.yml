@@ -11,7 +11,8 @@ name: Installer
 # - By hand, for any published release, with or without attaching.
 # - A pull request that touches the installer: composed from the rolling
 #   integration builds of `main` (Studio's and the player's) and checked,
-#   nothing attached.
+#   nothing attached. Not while it is a draft, as in ci.yml: it runs when the
+#   pull request is marked ready for review.
 on:
   release:
     types: [published]
@@ -31,6 +32,7 @@ on:
         type: boolean
         default: false
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'packaging/installer/**'
       - 'packaging/systemd/**'
@@ -43,6 +45,8 @@ jobs:
   # Which Omniphony release and which player release, and whether both have
   # the files an installer is made of.
   resolve:
+    # Not on a draft; the jobs that need this one skip with it.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -200,7 +204,9 @@ jobs:
   # touches the installer. The installers are compiled on Linux, as the real
   # one is: the same NSIS everywhere, and none to install on the Windows runner.
   windows-standins:
-    if: github.event_name != 'release'
+    if: >-
+      github.event_name != 'release'
+      && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

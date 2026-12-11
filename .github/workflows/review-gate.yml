@@ -23,7 +23,15 @@ run-name: Review gate ${{ github.event.pull_request.head.sha || github.event.wor
 # remove that relay, so the local review queue also dispatches this workflow
 # after posting a review, and a schedule sweeps every open head. The merge
 # train dispatches this workflow for the heads it pushes, which start no
-# event.
+# event. In turn, a run that judged the head of a pull request the train is
+# waiting for (auto-merge enabled, or on board) starts the train: the train
+# no longer ticks on every run of this workflow, which found nothing to do
+# almost every time (19 sampled ticks out of 19, 2026-12-08 to 12-11).
+#
+# A draft is not judged on its own events: it is still under local review,
+# and nothing merges it. It is judged when marked ready for review (or by the
+# sweep, which takes every open head). Its pushes still re-check the head it
+# left, which may be another pull request's.
 #
 # A dispatch can name another branch, whose copy of this file a pull request
 # could have changed: a dispatch only runs on main, which holds in main's copy.
@@ -121,13 +129,27 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      # Only when it is: a head no open pull request carries has no status
+      # anyone reads. Dispatching for every push started a run, and a train
+      # tick after it, for a commit nobody used (most of the 133 dispatched
+      # runs from 2026-12-08 to 12-11, the same commit up to five times).
       - name: Dispatch the review gate for the old head
         env:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
         run: |
           if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
-            gh workflow run review-gate.yml -R "$GITHUB_REPOSITORY" --ref main -f sha="$BEFORE"
+            # Every open pull request, forks and other bases included: the
+            # script decides what counts. Unknown (the API failed): dispatch.
+            if ! carried="$(gh pr list -R "$GITHUB_REPOSITORY" --state open --limit 1000 --json headRefOid \
+                  --jq "map(select(.headRefOid == \"$BEFORE\")) | length")"; then
+              carried=1
+            fi
+            if [ "$carried" != 0 ]; then
+              gh workflow run review-gate.yml -R "$GITHUB_REPOSITORY" --ref main -f sha="$BEFORE"
+            else
+              echo "${BEFORE:0:8} is no open pull request's head: nothing to re-check"
+            fi
           fi
 
   evaluate:
@@ -136,9 +158,12 @@ jobs:
     # A dispatch must be of main; the other triggers already run a protected
     # branch's copy (pull_request_target: the base, here main or release).
     # Runs after the label record, whether that job ran, was skipped or failed.
+    # Not on a draft's own events, but on its closing (see the top of this file).
     if: >-
       !cancelled()
       && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
+      && !(github.event_name == 'pull_request_target' && github.event.pull_request.draft
+           && github.event.action != 'closed')
     # One writer per commit: a status belongs to a commit, and two pull
     # requests can share a head. Runs queue rather than overlap, so a run that
     # read an older review never publishes after one that read a newer one;
@@ -169,3 +194,23 @@ jobs:
             exit 0
           fi
           .github/scripts/review-gate.sh
+
+      # The train reads the status just published. A sweep (`all`) starts
+      # nothing: the train has its own schedule.
+      - name: Start the merge train if it waits for this head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || inputs.sha || 'all' }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || exit 0
+          # Unknown (the API failed): start it, as every run used to.
+          if ! waiting="$(gh pr list -R "$GITHUB_REPOSITORY" --base main --state open --limit 1000 \
+                --json headRefOid,isDraft,autoMergeRequest,labels \
+                --jq "map(select(.headRefOid == \"$SHA\" and (.isDraft | not)
+                                 and (.autoMergeRequest != null or any(.labels[]; .name == \"merge-train\"))))
+                      | length")"; then
+            waiting=1
+          fi
+          if [ "$waiting" != 0 ]; then
+            gh workflow run merge-train.yml -R "$GITHUB_REPOSITORY" --ref main
+          fi
