@@ -107,6 +107,14 @@ pub fn pair(state: &SharedState, link: &str) -> Result<(), String> {
             link.host, link.port, pairing.name, pairing.role
         ),
     );
+    // Paired again under the same name: the engine replaced its earlier
+    // token, so a pairing kept for it at another address is gone too (its
+    // address stays held, in the name's record, until Forget).
+    for (addr, kept) in state.stats.remote.entries() {
+        if addr != target && kept.host == link.host && kept.port == link.port {
+            state.stats.remote.remove(addr);
+        }
+    }
     state.stats.remote.insert(target, pairing);
     save(state)?;
     // Recorded before anything else can fail: once the pairing exists, this
@@ -127,6 +135,26 @@ pub fn pair(state: &SharedState, link: &str) -> Result<(), String> {
 /// before stays held, in its entry, until Forget.
 fn record(state: &SharedState, host: &str, port: u16, addr: SocketAddr) -> Result<(), String> {
     state.stats.remote.hold(addr);
+    let mut evicted = Vec::new();
+    record_moving(state, host, port, addr, &mut evicted)?;
+    // An address that fell off the end of the name's history is held no
+    // longer, as after a restart: nothing would release it but Forget,
+    // which no longer knows it (unless another record or pairing has it).
+    for old in evicted {
+        if !still_held(state, old) {
+            state.stats.remote.release(old);
+        }
+    }
+    Ok(())
+}
+
+fn record_moving(
+    state: &SharedState,
+    host: &str,
+    port: u16,
+    addr: SocketAddr,
+    evicted: &mut Vec<SocketAddr>,
+) -> Result<(), String> {
     let config = state.config.snapshot();
     let before = config.paired_targets.iter().find(|p| p.named(host, port));
     if before.is_some_and(|p| p.addr == Some(addr)) {
@@ -153,7 +181,9 @@ fn record(state: &SharedState, host: &str, port: u16, addr: SocketAddr) -> Resul
                 if let Some(old) = entry.addr.replace(addr) {
                     entry.previous.retain(|held| *held != old && *held != addr);
                     entry.previous.insert(0, old);
-                    entry.previous.truncate(PairedTarget::PREVIOUS_MAX);
+                    if entry.previous.len() > PairedTarget::PREVIOUS_MAX {
+                        evicted.extend(entry.previous.drain(PairedTarget::PREVIOUS_MAX..));
+                    }
                 }
             }
             None => config.paired_targets.push(PairedTarget {
@@ -229,7 +259,19 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
         .remote
         .pairing_for(target)
         .map(|pairing| (pairing.host, pairing.port));
-    if state.stats.remote.remove(target) {
+    let mut removed = state.stats.remote.remove(target);
+    // Every pairing kept under that name, at any address (one re-paired at
+    // a new address before the old entry was rekeyed).
+    let mut also: Vec<SocketAddr> = Vec::new();
+    if let Some((host, port)) = &named {
+        for (addr, kept) in state.stats.remote.entries() {
+            if kept.host == *host && kept.port == *port && state.stats.remote.remove(addr) {
+                removed = true;
+                also.push(addr);
+            }
+        }
+    }
+    if removed {
         save(state)?;
     }
     let mine = |paired: &PairedTarget| {
@@ -238,7 +280,7 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
                 .as_ref()
                 .is_some_and(|(host, port)| paired.named(host, *port))
     };
-    let released: Vec<SocketAddr> = state
+    let mut released: Vec<SocketAddr> = state
         .config
         .snapshot()
         .paired_targets
@@ -246,9 +288,16 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
         .filter(|paired| mine(paired))
         .flat_map(|paired| paired.addrs().collect::<Vec<_>>())
         .collect();
-    state
-        .config
-        .update(|config| config.paired_targets.retain(|paired| !mine(paired)))?;
+    released.extend(also);
+    // Forgotten at an address an engine that moved on had before: that
+    // address leaves its history (it would be held again at the next
+    // start); the engine's record and its current address stay.
+    state.config.update(|config| {
+        config.paired_targets.retain(|paired| !mine(paired));
+        for paired in &mut config.paired_targets {
+            paired.previous.retain(|held| *held != target);
+        }
+    })?;
     // No upload the user chose before Forget begins again, whatever the
     // link is doing now (closed, retrying): its ticket is gone.
     state.stats.upload_link.revoke();

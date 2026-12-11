@@ -550,6 +550,88 @@ mod reconnect_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Forget lets go of every address an engine held, and nothing comes
+    /// back: a pairing kept under its name at another address, an address
+    /// it was forgotten at after it moved on, and one evicted from its
+    /// bounded history.
+    #[test]
+    fn forget_leaves_no_address_of_the_engine_held() {
+        let pairing = |host: &str| crate::osc::secure::Pairing {
+            host: host.into(),
+            port: 9443,
+            fingerprint: format!("sha384:{}", "0".repeat(96)),
+            token: "t".into(),
+            name: "studio".into(),
+            role: "admin".into(),
+        };
+        let addr =
+            |n: u8| -> std::net::SocketAddr { format!("192.168.1.{n}:9443").parse().unwrap() };
+        let at = |a: std::net::SocketAddr| move |_: &str| Some(a);
+        let records = |state: &SharedState| state.config.snapshot().paired_targets;
+        let (mut state, outbox) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        let dir = std::env::temp_dir().join(format!("forget-all-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        state.config_dir = dir.clone();
+
+        // Paired again at its new address before the old entry was moved:
+        // two pairings under one name. Forget at the new one drops both.
+        state.stats.remote.insert(addr(10), pairing("nas"));
+        super::super::remote::hold_paired(&state);
+        state.stats.remote.insert(addr(11), pairing("nas"));
+        connect_resolved(&state, "nas", 9443, begin_connection(&state), at(addr(11))).unwrap();
+        *state.stats.target.lock().unwrap() = Some(addr(11));
+        forget_settled(&state, &outbox);
+        assert!(state.stats.remote.entries().is_empty());
+        assert!(!state.stats.remote.secure_only(addr(10)));
+        assert!(!state.stats.remote.secure_only(addr(11)));
+        assert!(records(&state).is_empty());
+
+        // Moved from .20 to .21; forgotten at .20: .20 leaves its history,
+        // and is not held again at the next start. The engine at .21 stays.
+        state.stats.remote.insert(addr(20), pairing("htpc"));
+        super::super::remote::hold_paired(&state);
+        connect_resolved(&state, "htpc", 9443, begin_connection(&state), at(addr(21))).unwrap();
+        *state.stats.target.lock().unwrap() = Some(addr(20));
+        forget_settled(&state, &outbox);
+        assert!(!state.stats.remote.secure_only(addr(20)));
+        assert!(state.stats.remote.secure_only(addr(21)));
+        let restarted = crate::host::commands::tests::state();
+        let kept = records(&state);
+        restarted
+            .config
+            .update(|config| config.paired_targets = kept)
+            .unwrap();
+        super::super::remote::hold_paired(&restarted);
+        assert!(!restarted.stats.remote.secure_only(addr(20)));
+        assert!(restarted.stats.remote.secure_only(addr(21)));
+
+        // More moves than the history keeps: what falls off is released.
+        let max = crate::host::config::PairedTarget::PREVIOUS_MAX as u8;
+        for n in 0..=max + 1 {
+            connect_resolved(
+                &state,
+                "htpc",
+                9443,
+                begin_connection(&state),
+                at(addr(30 + n)),
+            )
+            .unwrap();
+        }
+        assert!(!state.stats.remote.secure_only(addr(21)), "evicted");
+        assert!(!state.stats.remote.secure_only(addr(30)), "evicted");
+        assert!(
+            state.stats.remote.secure_only(addr(31)),
+            "still in its history"
+        );
+        *state.stats.target.lock().unwrap() = Some(addr(31 + max));
+        forget_settled(&state, &outbox);
+        for n in 21..=31 + max {
+            assert!(!state.stats.remote.secure_only(addr(n)), ".{n}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An engine that was paired, reached on loopback (a tunnel to another
     /// machine), is not this machine's: no start, stop or service action is
     /// offered for it, as the watchdog starts nothing in its place.
