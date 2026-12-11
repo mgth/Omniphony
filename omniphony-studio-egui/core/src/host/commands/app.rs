@@ -632,6 +632,52 @@ mod reconnect_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// No address yet (a paired engine's hostname whose lookup failed at
+    /// start): the saved target decides, and a paired or unresolved name is
+    /// not this machine, so no local process action is offered for it.
+    #[test]
+    fn an_unresolved_paired_name_gets_no_local_recovery_actions() {
+        use crate::host::capabilities::ActionPolicy;
+        use crate::host::config::PairedTarget;
+        let state = crate::host::commands::tests::state();
+        assert!(state.stats.target.lock().unwrap().is_none());
+        let saved = |host: &str| {
+            state
+                .config
+                .update(|config| {
+                    config.host = host.into();
+                    config.osc_rx_port = 9000;
+                })
+                .unwrap()
+        };
+        saved("127.0.0.1");
+        assert!(
+            ActionPolicy::of(&state).manage_process,
+            "the default: this machine"
+        );
+        saved("localhost");
+        assert!(ActionPolicy::of(&state).manage_process);
+        saved("nas.lan");
+        assert!(
+            !ActionPolicy::of(&state).manage_process,
+            "a name not resolved"
+        );
+        // A tunnel's loopback, paired under that name: not this machine.
+        saved("127.0.0.1");
+        state
+            .config
+            .update(|config| {
+                config.paired_targets.push(PairedTarget {
+                    host: "127.0.0.1".into(),
+                    port: 9000,
+                    addr: None,
+                    previous: Vec::new(),
+                })
+            })
+            .unwrap();
+        assert!(!ActionPolicy::of(&state).manage_process);
+    }
+
     /// An engine that was paired, reached on loopback (a tunnel to another
     /// machine), is not this machine's: no start, stop or service action is
     /// offered for it, as the watchdog starts nothing in its place.

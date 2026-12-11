@@ -21,9 +21,9 @@ pub struct ActionPolicy {
 impl ActionPolicy {
     pub fn of(state: &SharedState) -> Self {
         let connection = state.stats.connection_state();
-        let local = state.stats.target.lock().unwrap().is_none_or(|target| {
-            crate::host::commands::remote::target_on_this_machine(state, target)
-        });
+        // Before any address is known too (a name whose lookup failed):
+        // the saved target says whether the engine is meant to be here.
+        let local = crate::host::commands::remote::intended_target_on_this_machine(state);
         let live = state.read();
         Self::from_producer(
             connection,

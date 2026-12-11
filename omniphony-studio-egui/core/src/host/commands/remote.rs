@@ -348,6 +348,37 @@ pub fn target_on_this_machine(state: &SharedState, target: SocketAddr) -> bool {
         && !state.stats.remote.secure_only(target)
 }
 
+/// [`target_on_this_machine`] for the engine Studio is meant to reach:
+/// its address once resolved, else the saved connection target. A name not
+/// resolved yet (a paired engine's hostname whose lookup failed at start)
+/// is not this machine: only a loopback literal or `localhost`, under no
+/// paired name and not held, is.
+pub fn intended_target_on_this_machine(state: &SharedState) -> bool {
+    if let Some(target) = *state.stats.target.lock().unwrap() {
+        return target_on_this_machine(state, target);
+    }
+    let config = state.config.snapshot();
+    let host = config.host.trim();
+    if config
+        .paired_targets
+        .iter()
+        .any(|p| p.named(host, config.osc_rx_port))
+    {
+        return false;
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => target_on_this_machine(state, SocketAddr::new(ip, config.osc_rx_port)),
+        Err(_) if bare.eq_ignore_ascii_case("localhost") => [
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
+        ]
+        .into_iter()
+        .all(|ip| target_on_this_machine(state, SocketAddr::new(ip, config.osc_rx_port))),
+        Err(_) => false,
+    }
+}
+
 /// What the connection panel shows about the engine Studio is pointed at.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteStatus {
