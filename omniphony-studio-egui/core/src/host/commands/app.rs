@@ -342,6 +342,30 @@ mod reconnect_tests {
         ));
     }
 
+    /// Forget, then what the listener does with what it queued: until the
+    /// listener gets there the forgotten engine is still held, so nothing
+    /// queued before Forget reaches it in the clear.
+    fn forget_settled(
+        state: &SharedState,
+        outbox: &std::sync::mpsc::Receiver<crate::osc::Control>,
+    ) {
+        let target = state.stats.target.lock().unwrap().expect("a target");
+        // An upload chosen before Forget, its link down (no revocation to
+        // hear): it may not begin after.
+        let ticket = state.stats.upload_link.ticket();
+        super::super::remote::forget(state).unwrap();
+        assert_eq!(state.stats.upload_link.begin_as(ticket), None);
+        assert!(
+            state.stats.remote.secure_only(target),
+            "held until the listener has drained what came before Forget"
+        );
+        while let Ok(control) = outbox.try_recv() {
+            if let crate::osc::Control::Forgotten { release } = control {
+                crate::osc::forgotten(&state.stats, &release);
+            }
+        }
+    }
+
     /// An engine that was paired stays held to authentication when its
     /// pairing is not in the registry (one Studio could not read): under
     /// its name, under the address it resolved to, after a visit to another
@@ -350,7 +374,8 @@ mod reconnect_tests {
     fn a_paired_engine_whose_pairing_is_lost_is_held_offline() {
         use crate::host::config::PairedTarget;
         let remote = super::super::remote::hold_paired;
-        let state = crate::host::commands::tests::state();
+        let (state, outbox) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
         state
             .config
             .update(|config| {
@@ -390,7 +415,7 @@ mod reconnect_tests {
         assert!(restarted.stats.remote.secure_only(addr));
         // Forget: an ordinary engine again.
         *state.stats.target.lock().unwrap() = Some(addr);
-        super::super::remote::forget(&state).unwrap();
+        forget_settled(&state, &outbox);
         assert!(!state.stats.remote.secure_only(addr));
         assert!(state.config.snapshot().paired_targets.is_empty());
     }
@@ -408,7 +433,8 @@ mod reconnect_tests {
             name: "studio".into(),
             role: "admin".into(),
         };
-        let mut state = crate::host::commands::tests::state();
+        let (mut state, outbox) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
         // Forget rewrites the registry.
         let dir = std::env::temp_dir().join(format!("forget-per-engine-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -436,7 +462,7 @@ mod reconnect_tests {
         assert_eq!(recorded.len(), 2, "{recorded:?}");
         assert!(state.stats.remote.secure_only(nas) && state.stats.remote.secure_only(htpc));
         *state.stats.target.lock().unwrap() = Some(htpc);
-        super::super::remote::forget(&state).unwrap();
+        forget_settled(&state, &outbox);
         assert!(!state.stats.remote.secure_only(htpc));
         assert!(
             state.stats.remote.secure_only(nas),
@@ -462,7 +488,8 @@ mod reconnect_tests {
             name: "studio".into(),
             role: "admin".into(),
         };
-        let mut state = crate::host::commands::tests::state();
+        let (mut state, outbox) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
         let dir = std::env::temp_dir().join(format!("paired-move-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         state.config_dir = dir.clone();
@@ -515,7 +542,7 @@ mod reconnect_tests {
         // Forget htpc: every address it had is released, its record goes;
         // nas stays held.
         *state.stats.target.lock().unwrap() = Some(z);
-        super::super::remote::forget(&state).unwrap();
+        forget_settled(&state, &outbox);
         assert!(!state.stats.remote.secure_only(z));
         assert!(!state.stats.remote.secure_only(y));
         assert!(state.stats.remote.secure_only(x));

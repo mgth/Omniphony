@@ -486,9 +486,24 @@ pub enum Control {
         speaker_index: i32,
     },
     UnsubscribeGainTable,
+    /// A pairing was forgotten: lift the holds on `release`. Queued behind
+    /// every control the user gave before Forget, so all of them meet the
+    /// engine still held (offline, or its revoked stream: nothing goes in
+    /// the clear), and only what follows Forget may reach it without
+    /// authentication.
+    Forgotten {
+        release: Vec<SocketAddr>,
+    },
 }
 
 pub type ControlTx = Sender<Control>;
+
+/// What the listener does with [`Control::Forgotten`]: the holds go.
+pub(crate) fn forgotten(stats: &OscStats, release: &[SocketAddr]) {
+    for addr in release {
+        stats.remote.release(*addr);
+    }
+}
 
 /// Resolve a `host:port` spec to the renderer's address.
 ///
@@ -818,7 +833,7 @@ fn listener_loop(
                 }
                 Control::SetMetering { enabled } => {
                     metering = enabled;
-                    if let Some(addr) = register {
+                    if let Some(addr) = register.filter(|_| !drop_queued_sends) {
                         send_ints(
                             &mut link,
                             &socket,
@@ -829,6 +844,25 @@ fn listener_loop(
                     }
                 }
                 Control::SetPlayoutSync { enabled } => playout.set_enabled(enabled),
+                Control::Forgotten { release } => {
+                    forgotten(&stats, &release);
+                    // Reached as the user now chose: register again, on
+                    // whatever link its pairing (or none) gives it.
+                    upload_on = None;
+                    if let Some(addr) = register {
+                        link.close();
+                        backoff.reset();
+                        register_with(
+                            &mut link,
+                            &mut backoff,
+                            &stats.remote,
+                            &socket,
+                            addr,
+                            port,
+                            metering,
+                        );
+                    }
+                }
                 Control::Send { address, args } => {
                     if let Some(addr) = register.filter(|_| !drop_queued_sends) {
                         send_args(&mut link, &socket, addr, &address, args);
@@ -879,7 +913,7 @@ fn listener_loop(
                     have_version,
                     speaker_index,
                 } => {
-                    if let Some(addr) = register {
+                    if let Some(addr) = register.filter(|_| !drop_queued_sends) {
                         send_ints(
                             &mut link,
                             &socket,
@@ -890,7 +924,7 @@ fn listener_loop(
                     }
                 }
                 Control::UnsubscribeGainTable => {
-                    if let Some(addr) = register {
+                    if let Some(addr) = register.filter(|_| !drop_queued_sends) {
                         send_ints(
                             &mut link,
                             &socket,
@@ -1715,6 +1749,71 @@ mod connection_tests {
         assert_eq!(from.port(), port, "from the same port as before");
         assert_eq!(stats.listen_port.load(Ordering::Relaxed), u64::from(port));
         worker.shutdown();
+    }
+
+    /// Forget while the engine is held offline (no stream to revoke): what
+    /// was queued before Forget, metering included, never reaches it in the
+    /// clear; what follows does, once the holds are lifted in queue order.
+    #[test]
+    fn controls_queued_before_forget_are_not_sent_in_the_clear() {
+        let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = renderer.local_addr().unwrap();
+        let stats = OscStats::new();
+        // Paired once, its pairing gone: held, offline.
+        stats.remote.hold(local);
+        let (_, tx, mut worker) = spawn_listener(
+            Arc::new(Mutex::new(Live::new(
+                crate::model::app_state::AppState::new(Vec::new()),
+            ))),
+            Arc::new(|| {}),
+            stats.clone(),
+            ListenerConfig {
+                listen_port: 0,
+                register: Some(local),
+                metering: false,
+                playout_sync: true,
+            },
+        )
+        .unwrap();
+        let send = |address: &str| Control::Send {
+            address: address.into(),
+            args: Vec::new(),
+        };
+        tx.send(send("/before/forget")).unwrap();
+        tx.send(Control::SetMetering { enabled: true }).unwrap();
+        tx.send(Control::Forgotten {
+            release: vec![local],
+        })
+        .unwrap();
+        tx.send(send("/after/forget")).unwrap();
+        renderer
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut heard: Vec<Vec<u8>> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut buf = [0; 4096];
+        while Instant::now() < deadline {
+            if let Ok((n, _)) = renderer.recv_from(&mut buf) {
+                heard.push(buf[..n].to_vec());
+            }
+            let has = |needle: &[u8]| {
+                heard
+                    .iter()
+                    .any(|p| p.windows(needle.len()).any(|w| w == needle))
+            };
+            if has(b"/after/forget") {
+                break;
+            }
+        }
+        worker.shutdown();
+        let has = |needle: &[u8]| {
+            heard
+                .iter()
+                .any(|p| p.windows(needle.len()).any(|w| w == needle))
+        };
+        assert!(has(b"/after/forget"), "what follows Forget reaches it");
+        assert!(!has(b"/before/forget"), "nothing queued before Forget");
+        assert!(!stats.remote.secure_only(local));
     }
 
     #[test]

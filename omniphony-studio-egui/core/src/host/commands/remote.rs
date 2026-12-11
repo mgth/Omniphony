@@ -166,18 +166,16 @@ fn record(state: &SharedState, host: &str, port: u16, addr: SocketAddr) -> Resul
     })
 }
 
-/// Lift the hold on `addr` unless an engine that was paired is still
-/// recorded there, or a pairing is kept for it.
-fn release_unless_held(state: &SharedState, addr: SocketAddr) {
+/// Whether an engine that was paired is still recorded at `addr`, or a
+/// pairing is kept for it: its hold stays.
+fn still_held(state: &SharedState, addr: SocketAddr) -> bool {
     let recorded = state
         .config
         .snapshot()
         .paired_targets
         .iter()
         .any(|p| p.addrs().any(|held| held == addr));
-    if !recorded && state.stats.remote.pairing_for(addr).is_none() {
-        state.stats.remote.release(addr);
-    }
+    recorded || state.stats.remote.pairing_for(addr).is_some()
 }
 
 /// At startup, before anything is sent: every engine in the pairing
@@ -251,13 +249,23 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
     state
         .config
         .update(|config| config.paired_targets.retain(|paired| !mine(paired)))?;
+    // No upload the user chose before Forget begins again, whatever the
+    // link is doing now (closed, retrying): its ticket is gone.
+    state.stats.upload_link.revoke();
     // Reached without authentication from now on, as the user chose: a
     // pairing that could not be read no longer holds it offline, at its
-    // address nor at any the record still had for it.
-    state.stats.remote.release(target);
+    // address nor at any the record still had for it. The holds go once
+    // the listener has handled everything queued before Forget, which
+    // still meets them (`Control::Forgotten`).
+    let mut release = vec![target];
     for addr in released {
-        release_unless_held(state, addr);
+        if !release.contains(&addr) && !still_held(state, addr) {
+            release.push(addr);
+        }
     }
+    let _ = state
+        .osc_tx
+        .send(crate::osc::Control::Forgotten { release });
     Ok(())
 }
 
