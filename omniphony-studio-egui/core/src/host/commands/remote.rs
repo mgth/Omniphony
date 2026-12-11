@@ -282,7 +282,14 @@ fn forget_engine(state: &SharedState, chosen: Option<(String, u16)>) -> Result<(
         .filter(|paired| paired.addr == Some(target))
         .collect();
     if let Some((host, port)) = &chosen {
-        if !at_target.iter().any(|paired| paired.named(host, *port)) {
+        // A record at the target, or the saved target itself, named by the
+        // user (its button): the address may be where it answers now.
+        let saved = config
+            .paired_targets
+            .iter()
+            .any(|paired| paired.named(host, *port))
+            && crate::host::config::same_engine_name(host, *port, &config.host, config.osc_rx_port);
+        if !saved && !at_target.iter().any(|paired| paired.named(host, *port)) {
             return Err(format!("{host}:{port} is not recorded at {target}"));
         }
         // Paired again meanwhile, under another name (the panel's list was
@@ -309,15 +316,7 @@ fn forget_engine(state: &SharedState, chosen: Option<(String, u16)>) -> Result<(
                 _ => None,
             }) {
             Some(paired) => vec![(paired.host.clone(), paired.port)],
-            // No record here: the engine Studio is pointed at is its saved
-            // target, when that is a paired engine recorded elsewhere (its
-            // name now resolving here); else nobody's.
-            None if at_target.is_empty() => config
-                .paired_targets
-                .iter()
-                .find(|paired| paired.named(&config.host, config.osc_rx_port))
-                .map(|paired| vec![(paired.host.clone(), paired.port)])
-                .unwrap_or_default(),
+            None if at_target.is_empty() => Vec::new(),
             None if at_target.len() == 1 => {
                 return Err(format!(
                     "{}:{} was last reached at {target}, not the engine Studio is set to \
@@ -515,10 +514,29 @@ pub fn status(state: &SharedState) -> RemoteStatus {
                     .paired_targets
                     .iter()
                     .any(|p| p.addr == Some(target) && p.named(&config.host, config.osc_rx_port));
+            // No record here, and the saved target a paired engine recorded
+            // elsewhere: this may be where it answers now. Its own button,
+            // so that it goes only when the user names it.
+            let saved_elsewhere: Vec<(String, u16)> = if at_target.is_empty() {
+                config
+                    .paired_targets
+                    .iter()
+                    .filter(|paired| paired.named(&config.host, config.osc_rx_port))
+                    .map(|paired| (paired.host.clone(), paired.port))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             return RemoteStatus {
                 error: Some(crate::osc::LOST_PAIRING.to_string()),
                 held_offline: true,
-                held_names: if told_apart { Vec::new() } else { at_target },
+                held_names: if !saved_elsewhere.is_empty() {
+                    saved_elsewhere
+                } else if told_apart {
+                    Vec::new()
+                } else {
+                    at_target
+                },
                 ..Default::default()
             };
         }

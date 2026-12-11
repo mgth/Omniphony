@@ -602,8 +602,13 @@ mod reconnect_tests {
         assert_eq!(left.len(), 1);
         assert!(left[0].named("nas", 9443));
         assert!(state.stats.remote.secure_only(x));
-        // Forgetting nas itself lets it go.
-        super::super::remote::forget(&state).unwrap();
+        // nas, the saved target recorded elsewhere, is offered by name:
+        // it goes only when the user picks it.
+        assert_eq!(
+            super::super::remote::status(&state).held_names,
+            vec![("nas".to_string(), 9443)]
+        );
+        super::super::remote::forget_named(&state, "nas", 9443).unwrap();
         while let Ok(control) = outbox.try_recv() {
             if let crate::osc::Control::Forgotten { release } = control {
                 crate::osc::forgotten(&state.stats, &release);
