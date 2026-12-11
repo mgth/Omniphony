@@ -871,7 +871,8 @@ impl StudioSpike {
                                         browser.status(
                                             format!(
                                                 "Downloaded {name}; not made active: another \
-                                                 HRTF was chosen meanwhile."
+                                                 HRTF was chosen meanwhile, or the pairing \
+                                                 was forgotten."
                                             ),
                                             false,
                                         );
