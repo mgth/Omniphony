@@ -470,10 +470,9 @@ impl StudioSpike {
                 crate::ui::file_dialogs::Purpose::CorrectionFilter { speaker: index },
                 &["wav".to_owned()],
             ),
-            Some(1) => crate::host::commands::speakers::control_speaker_correction_filter(
+            Some(1) => crate::host::commands::speakers::clear_speaker_correction_filter(
                 &self.host,
                 index as i32,
-                None,
             ),
             _ => {}
         }

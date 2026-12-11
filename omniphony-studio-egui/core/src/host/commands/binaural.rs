@@ -26,7 +26,7 @@ pub fn select_output_mode(state: &SharedState, mode: OutputMode) {
         OutputMode::Speaker => control_output_mode(state, "speaker".into()),
         OutputMode::BinauralDirect => {
             if leaves_room {
-                control_hrir_source(state, "saf".into());
+                choose_hrir_source(state, "saf".into());
             }
             control_output_mode(state, "binaural".into());
             control_binaural_mode(state, "direct".into());
@@ -609,4 +609,10 @@ mod tests {
             )]
         );
     }
+}
+
+/// The user chose a built-in HRIR source (or one the engine reads by path):
+/// a choice, so an HRTF upload or download still under way loses to it.
+pub fn choose_hrir_source(state: &SharedState, value: String) {
+    super::engine_files::choose(state, |_| control_hrir_source(state, value));
 }

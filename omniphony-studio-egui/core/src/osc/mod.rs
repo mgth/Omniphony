@@ -302,6 +302,9 @@ impl UploadLink {
     /// is over, and no upload asked for before may begin again (over a link
     /// in the clear, it would resend the whole file there).
     pub(crate) fn revoke(&self) {
+        // Not while a finished upload selects: one that passed its check
+        // before the revocation has queued its selection before Forget's.
+        let _choice = self.choice.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         state.latest_ticket += 1;
         state.transfer += 1;
@@ -869,6 +872,8 @@ fn listener_loop(
                 Control::SetPlayoutSync { enabled } => playout.set_enabled(enabled),
                 Control::Forgotten { release } => {
                     forgotten(&stats, &release);
+                    // What follows Forget was given after it: sent.
+                    drop_queued_sends = false;
                     // Reached as the user now chose: register again, on
                     // whatever link its pairing (or none) gives it.
                     upload_on = None;

@@ -332,3 +332,11 @@ pub fn control_speakers_move(state: &SharedState, from: i32, to: i32) {
     );
     control_speakers_apply(state);
 }
+
+/// The user cleared speaker `index`'s correction filter: a choice, so a
+/// filter upload still under way loses to it.
+pub fn clear_speaker_correction_filter(state: &SharedState, index: i32) {
+    super::engine_files::choose(state, |_| {
+        control_speaker_correction_filter(state, index, None)
+    });
+}
