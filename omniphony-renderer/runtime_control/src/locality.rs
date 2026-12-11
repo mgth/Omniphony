@@ -53,10 +53,10 @@ impl Drop for Holder {
     fn drop(&mut self) {
         let mut probe = lock();
         probe.holders = probe.holders.saturating_sub(1);
-        if probe.holders == 0 {
-            if let Some((path, _)) = probe.file.take() {
-                let _ = std::fs::remove_file(path);
-            }
+        if probe.holders == 0
+            && let Some((path, _)) = probe.file.take()
+        {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
