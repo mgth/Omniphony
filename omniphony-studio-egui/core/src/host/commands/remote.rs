@@ -301,14 +301,17 @@ fn forget_engine(state: &SharedState, chosen: Option<(String, u16)>) -> Result<(
             .iter()
             .find(|paired| paired.named(&config.host, config.osc_rx_port))
             .or(match at_target.as_slice() {
-                [only] => Some(only),
+                // The only record here, unless the name Studio was told to
+                // connect by is recorded elsewhere: that engine was reached
+                // here without its credentials, and this record is another's.
+                [only] if !saved_name_elsewhere(&config, target) => Some(only),
                 _ => None,
             }) {
             Some(paired) => vec![(paired.host.clone(), paired.port)],
             None if at_target.is_empty() => Vec::new(),
             None => {
                 return Err(format!(
-                    "several paired engines were last reached at {target}: choose the one \
+                    "another paired engine was last reached at {target}: choose the one \
                      to forget"
                 ));
             }
@@ -437,6 +440,16 @@ pub fn intended_target_on_this_machine(state: &SharedState) -> bool {
     }
 }
 
+/// Whether the name Studio was told to connect by is recorded at another
+/// address than `target`: the engine at `target` is then not told apart by
+/// being the only record there.
+fn saved_name_elsewhere(config: &crate::host::config::OscConfig, target: SocketAddr) -> bool {
+    config
+        .paired_targets
+        .iter()
+        .any(|paired| paired.named(&config.host, config.osc_rx_port) && paired.addr != Some(target))
+}
+
 /// What the connection panel shows about the engine Studio is pointed at.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteStatus {
@@ -467,7 +480,7 @@ pub fn status(state: &SharedState) -> RemoteStatus {
                 .filter(|paired| paired.addr == Some(target))
                 .map(|paired| (paired.host.clone(), paired.port))
                 .collect();
-            let told_apart = at_target.len() < 2
+            let told_apart = (at_target.len() < 2 && !saved_name_elsewhere(&config, target))
                 || config
                     .paired_targets
                     .iter()

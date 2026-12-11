@@ -550,6 +550,48 @@ mod reconnect_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The saved target's name is recorded at another address, and the
+    /// engine reached here is another's only record: Forget does not take
+    /// it for the engine asked for, and the panel names it instead.
+    #[test]
+    fn forget_by_a_name_recorded_elsewhere_keeps_the_record_here() {
+        use crate::host::config::PairedTarget;
+        let (mut state, outbox) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        let dir = std::env::temp_dir().join(format!("forget-elsewhere-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        state.config_dir = dir.clone();
+        let x: std::net::SocketAddr = "192.168.1.40:9443".parse().unwrap();
+        let y: std::net::SocketAddr = "192.168.1.41:9443".parse().unwrap();
+        let record = |host: &str, at| PairedTarget {
+            host: host.into(),
+            port: 9443,
+            addr: Some(at),
+            previous: Vec::new(),
+        };
+        // "nas" (the saved target) is recorded at .41, "htpc" at .40; "nas"
+        // now resolves to .40, its credentials unreadable.
+        state
+            .config
+            .update(|config| {
+                config.paired_targets = vec![record("nas", y), record("htpc", x)];
+                config.host = "nas".into();
+                config.osc_rx_port = 9443;
+            })
+            .unwrap();
+        super::super::remote::hold_paired(&state);
+        *state.stats.target.lock().unwrap() = Some(x);
+        // htpc is not taken for the engine asked for.
+        assert!(super::super::remote::forget(&state).is_err());
+        assert_eq!(state.config.snapshot().paired_targets.len(), 2);
+        assert!(outbox.try_recv().is_err(), "no Forgotten queued");
+        assert!(state.stats.remote.secure_only(x));
+        // The panel names it, to be forgotten only if the user says so.
+        let held = super::super::remote::status(&state).held_names;
+        assert_eq!(held, vec![("htpc".to_string(), 9443)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An address reassigned is the current one of two names: Forget there
     /// forgets the one Studio was told to connect by, and the address stays
     /// held for the other. With nothing to tell them apart, it forgets none.
