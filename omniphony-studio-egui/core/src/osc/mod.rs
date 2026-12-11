@@ -231,6 +231,11 @@ impl SendWindow {
 pub struct UploadLink {
     state: Mutex<UploadLinkState>,
     moved: std::sync::Condvar,
+    /// Held while a choice takes its ticket and selects its file, and while
+    /// a finished upload checks its ticket and selects: an older upload's
+    /// selection never lands after a newer choice's. Taken before any other
+    /// lock a selection takes, and never while one is held.
+    choice: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -273,6 +278,24 @@ impl UploadLink {
         let mut state = self.state.lock().unwrap();
         state.latest_ticket += 1;
         state.latest_ticket
+    }
+
+    /// A choice the user made now: its ticket, with `select` run before any
+    /// upload that finishes meanwhile may select its own file.
+    pub fn choose<R>(&self, select: impl FnOnce(u64) -> R) -> R {
+        let _choice = self.choice.lock().unwrap();
+        select(self.ticket())
+    }
+
+    /// Run `select` if `ticket` is still the last choice made, and say
+    /// whether it ran. No newer choice can be made while it runs.
+    pub fn select_if_latest(&self, ticket: u64, select: impl FnOnce()) -> bool {
+        let _choice = self.choice.lock().unwrap();
+        if self.state.lock().unwrap().latest_ticket != ticket {
+            return false;
+        }
+        select();
+        true
     }
 
     /// The pairing the transfer in progress was sent under is forgotten: it
@@ -1749,6 +1772,39 @@ mod connection_tests {
         assert_eq!(from.port(), port, "from the same port as before");
         assert_eq!(stats.listen_port.load(Ordering::Relaxed), u64::from(port));
         worker.shutdown();
+    }
+
+    /// An upload that finishes after a newer choice does not select its
+    /// file, and a choice made while one selects lands after it.
+    #[test]
+    fn a_stale_upload_never_selects_over_a_newer_choice() {
+        let link = Arc::new(UploadLink::default());
+        let older = link.ticket();
+        let newer = link.choose(|ticket| ticket);
+        assert!(!link.select_if_latest(older, || panic!("stale selection")));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (entered, go) = (mpsc::channel(), mpsc::channel::<()>());
+        let worker = {
+            let (link, order) = (link.clone(), order.clone());
+            let (entered, go) = (entered.0, go.1);
+            std::thread::spawn(move || {
+                link.select_if_latest(newer, || {
+                    entered.send(()).unwrap();
+                    go.recv().unwrap();
+                    order.lock().unwrap().push("upload");
+                })
+            })
+        };
+        entered.1.recv().unwrap();
+        let chooser = {
+            let (link, order) = (link.clone(), order.clone());
+            std::thread::spawn(move || link.choose(|_| order.lock().unwrap().push("choice")))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        go.0.send(()).unwrap();
+        assert!(worker.join().unwrap());
+        chooser.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["upload", "choice"]);
     }
 
     /// Forget while the engine is held offline (no stream to revoke): what

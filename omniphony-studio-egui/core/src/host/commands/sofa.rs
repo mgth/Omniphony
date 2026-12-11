@@ -268,8 +268,28 @@ pub fn activate_if_shared(state: &SharedState, path: &Path) -> bool {
     if !super::engine_files::engine_shares_files(state) {
         return false;
     }
-    super::binaural::control_hrir_source(state, format!("sofa:{}", path.display()));
+    // A choice too: an upload still under way loses to it.
+    super::engine_files::choose(state, |_| select_path(state, path));
     true
+}
+
+fn select_path(state: &SharedState, path: &Path) {
+    super::binaural::control_hrir_source(state, format!("sofa:{}", path.display()));
+}
+
+/// [`activate_if_shared`] for a choice made earlier under `ticket` (a
+/// download chosen then, finished now): `None` when the file must be sent,
+/// else whether it was selected, which it is not once a newer choice was
+/// made meanwhile.
+pub fn activate_if_shared_as(
+    state: &SharedState,
+    path: &Path,
+    ticket: super::engine_files::UploadTicket,
+) -> Option<bool> {
+    if !super::engine_files::engine_shares_files(state) {
+        return None;
+    }
+    Some(ticket.select_if_latest(state, || select_path(state, path)))
 }
 
 /// Push a cached .sofa to the renderer over OSC (chunked blobs) — for setups
@@ -310,7 +330,12 @@ pub fn upload_to_renderer(
     if engine_revision >= 13 {
         let (name, chunks) =
             super::engine_files::upload(state, super::engine_files::STORE_HRTF, path, ticket)?;
-        super::binaural::control_hrir_source(state, format!("sofa:{name}"));
+        // Stored, but chosen over since: the newer choice stands.
+        if !ticket.select_if_latest(state, || {
+            super::binaural::control_hrir_source(state, format!("sofa:{name}"))
+        }) {
+            return Err(super::engine_files::SUPERSEDED.to_string());
+        }
         return Ok(chunks);
     }
     let tx = &state.osc_tx;

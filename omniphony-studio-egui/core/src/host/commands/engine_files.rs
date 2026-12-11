@@ -221,8 +221,7 @@ impl FileUse {
 pub fn use_file(state: &Arc<SharedState>, purpose: FileUse, path: String) {
     if engine_shares_files(state) {
         // A choice too: an upload still under way loses to it.
-        upload_ticket(state);
-        purpose.select(state, path);
+        choose(state, |_| purpose.select(state, path));
         return;
     }
     // Taken now, at the user's choice: a later choice wins, however long
@@ -231,7 +230,17 @@ pub fn use_file(state: &Arc<SharedState>, purpose: FileUse, path: String) {
     let worker = Arc::clone(state);
     let started = state.jobs_start(move || {
         match upload(&worker, purpose.store(), Path::new(&path), ticket) {
-            Ok((name, _)) => purpose.select(&worker, name),
+            // Stored, but chosen over since: the newer choice stands.
+            Ok((name, _)) => {
+                if !ticket.select_if_latest(&worker, || purpose.select(&worker, name)) {
+                    super::app::push_log(
+                        &worker,
+                        "info",
+                        "upload",
+                        format!("{path}: {SUPERSEDED}"),
+                    );
+                }
+            }
             Err(error) => super::app::push_log(
                 &worker,
                 "error",
@@ -256,9 +265,25 @@ pub fn upload_ticket(state: &SharedState) -> UploadTicket {
     UploadTicket(state.stats.upload_link.ticket())
 }
 
+/// A choice the user made now that needs no upload (a path the engine
+/// reads itself): it wins over every upload under way, and its `select`
+/// lands after any of theirs.
+pub fn choose<R>(state: &SharedState, select: impl FnOnce(UploadTicket) -> R) -> R {
+    state
+        .stats
+        .upload_link
+        .choose(|ticket| select(UploadTicket(ticket)))
+}
+
 impl UploadTicket {
     pub(crate) fn raw(self) -> u64 {
         self.0
+    }
+
+    /// Select what this upload sent, unless a newer choice was made since:
+    /// whether it was selected.
+    pub fn select_if_latest(self, state: &SharedState, select: impl FnOnce()) -> bool {
+        state.stats.upload_link.select_if_latest(self.0, select)
     }
 }
 
@@ -479,7 +504,7 @@ fn is_lost_link_drop(message: &str, datagrams: bool) -> bool {
 }
 
 /// An upload given up for a newer one.
-const SUPERSEDED: &str =
+pub(crate) const SUPERSEDED: &str =
     "another upload was started meanwhile, or the pairing it was sent under was forgotten";
 
 /// What became of a transfer the engine was sent whole.

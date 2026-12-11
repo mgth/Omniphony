@@ -58,6 +58,9 @@ pub enum Job {
     Downloaded {
         name: String,
         remote: String,
+        /// Taken when the download was chosen: a choice made while it
+        /// downloads wins over it.
+        ticket: engine_files::UploadTicket,
         result: Result<(PathBuf, SofaMeta), String>,
     },
     Uploaded {
@@ -689,6 +692,8 @@ impl StudioSpike {
         }
         let job_name = name.clone();
         let job_remote = remote.clone();
+        // At the choice, not when the file arrives.
+        let ticket = engine_files::upload_ticket(&self.host);
         self.start_sofa_job(move || {
             let progress = |bytes: u64, total: Option<u64>| {
                 download.bytes.store(bytes, Ordering::Relaxed);
@@ -705,6 +710,7 @@ impl StudioSpike {
             Job::Downloaded {
                 name: job_name,
                 remote: job_remote,
+                ticket,
                 result,
             }
         });
@@ -715,10 +721,20 @@ impl StudioSpike {
     }
 
     fn upload_sofa_path(&mut self, path: PathBuf, name: String) -> engine_files::UploadTicket {
-        let dir = self.sofa_dir();
-        let host = self.host.clone();
         // At the choice: a later one wins over this one's upload.
         let ticket = engine_files::upload_ticket(&self.host);
+        self.upload_sofa_as(path, name, ticket)
+    }
+
+    /// Upload under a ticket taken at the user's choice.
+    fn upload_sofa_as(
+        &mut self,
+        path: PathBuf,
+        name: String,
+        ticket: engine_files::UploadTicket,
+    ) -> engine_files::UploadTicket {
+        let dir = self.sofa_dir();
+        let host = self.host.clone();
         if let Some(browser) = &mut self.sofa_browser {
             browser.status(format!("Uploading {name} to the renderer…"), false);
         }
@@ -774,8 +790,6 @@ impl StudioSpike {
     /// first (the ticket of its upload: in use only once it is stored).
     fn activate_sofa(&mut self, path: &Path) -> Option<engine_files::UploadTicket> {
         if sofa::activate_if_shared(&self.host, path) {
-            // A choice too: an upload still under way loses to it.
-            engine_files::upload_ticket(&self.host);
             return None;
         }
         let name = path
@@ -837,6 +851,7 @@ impl StudioSpike {
             Job::Downloaded {
                 name,
                 remote,
+                ticket,
                 result,
             } => {
                 if let Some(browser) = &mut self.sofa_browser {
@@ -844,7 +859,24 @@ impl StudioSpike {
                 }
                 match result {
                     Ok((path, meta)) => {
-                        let upload = self.activate_sofa(&path);
+                        // Under the ticket of the download's choice: one
+                        // made while it downloaded wins.
+                        let upload = match sofa::activate_if_shared_as(&self.host, &path, ticket) {
+                            None => Some(self.upload_sofa_as(path.clone(), name.clone(), ticket)),
+                            Some(true) => None,
+                            Some(false) => {
+                                if let Some(browser) = &mut self.sofa_browser {
+                                    browser.status(
+                                        format!(
+                                            "Downloaded {name}; not made active: another HRTF \
+                                             was chosen meanwhile."
+                                        ),
+                                        false,
+                                    );
+                                }
+                                return;
+                            }
+                        };
                         let (label, warn) = license_label(&meta.license);
                         if let Some(browser) = &mut self.sofa_browser {
                             if let Some(ticket) = upload {
