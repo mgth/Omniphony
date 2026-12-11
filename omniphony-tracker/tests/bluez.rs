@@ -1404,7 +1404,11 @@ fn the_first_frames_are_output_when_the_characteristic_is_listed_late() {
 #[test]
 fn a_link_lost_before_the_start_command_is_not_started() {
     let sim = Sim::new(&["hci0"]);
-    sim.device("hci0", 1, |d| d.chars_listed_late = 3600 * SECOND);
+    // Registrations outlive the link: only the helper's own drop ends its.
+    sim.device("hci0", 1, |d| {
+        d.chars_listed_late = 3600 * SECOND;
+        d.retain_notify = true;
+    });
     let helper = Helper::start(&sim, &[]);
     wait(10 * SECOND, || sim.calls("StartNotify hci0/01") == 1).expect("subscribed");
     std::thread::sleep(SECOND / 5);
@@ -1484,13 +1488,17 @@ fn notifications_acquired_by_another_client_are_left_alone() {
     assert_eq!(sim.calls("StopNotify hci0/01"), 0, "{}", sim.log());
 }
 
-/// The helper's registration is released at the end of a session even if
-/// BlueZ's answer would be lost, and another application then acquires the
-/// notifications: no later stop reaches (and closes) its socket.
+/// The helper's registration is released at the end of a session (by its
+/// connection: BlueZ keeps registrations across a link loss), and another
+/// application then acquires the notifications: no stop reaches (and
+/// closes) its socket, not even a retry of one whose answer was lost.
 #[test]
 fn a_released_registration_sends_no_stop_to_a_later_acquirer() {
     let sim = Sim::new(&["hci0"]);
-    sim.device("hci0", 1, |d| d.lose_stop_reply = 1);
+    sim.device("hci0", 1, |d| {
+        d.retain_notify = true;
+        d.lose_stop_reply = 1;
+    });
     let helper = Helper::start(&sim, &[]);
     helper.first_pose(&sim, 10 * SECOND);
     sim.edit("hci0", 1, |d| d.lose_link = true);

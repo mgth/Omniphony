@@ -79,7 +79,7 @@ impl Releases {
     }
 
     /// Forget the releases `adopted` matches: what is about to be used again
-    /// (a discovery started afresh, a subscription taken anew) is not
+    /// (a discovery started afresh) is not
     /// released behind its new user. The attempts running are waited for
     /// first, so none of them lands after.
     pub async fn adopt(&mut self, adopted: impl Fn(&Release) -> bool) {

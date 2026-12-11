@@ -27,7 +27,7 @@ use error::NxError;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the start command waits for the stream to take notifications
 /// (BlueZ to list the characteristic). Never sent before: past it, the
-/// session ends (subscription and link released) and is set up again.
+/// session ends (registration and link released) and is set up again.
 const TAKEN_WAIT: Duration = Duration::from_secs(5);
 /// Mid-stream silence after which the link is checked and the doze hint
 /// logged. A stream that ran and stopped means the device was alive a moment
@@ -98,9 +98,8 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
     // made here. A link found up otherwise is borrowed (another helper may
     // stream over it) and is never disconnected here.
     let mut opened: Vec<Opened> = Vec::new();
-    // Discoveries and subscriptions whose release failed, asked again until
-    // BlueZ takes them: BlueZ would enable a subscription again when its
-    // tracker's link comes back.
+    // Discoveries whose stop failed, asked again until BlueZ takes them. (A
+    // notification registration goes with its own connection.)
     let mut releases = Releases::default();
     let result = sessions(
         opts,
@@ -115,7 +114,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
     // Whichever way the loop ended: no link made here outlives the process,
     // not even one whose release failed. All of them at once, each asked
     // again while refused, within what the exit leaves. The discoveries and
-    // subscriptions end with the process's bus connections.
+    // registrations end with the process's bus connections.
     let budget = if shutdown.requested() {
         EXIT_RELEASE
     } else {
@@ -213,8 +212,7 @@ async fn sessions(
 
         // A link made here and left up by a release that failed is not this
         // tracker's: released before another one is brought up. So is a
-        // subscription BlueZ would bring back with its link, this tracker's
-        // included (BlueZ refuses a second one).
+        // discovery whose stop failed.
         release_leftovers(opened, Some(&id), DISCONNECT_TIMEOUT, false, Some(shutdown)).await;
         if until_shutdown(shutdown, releases.flush()).await.is_none() {
             break;
@@ -417,8 +415,8 @@ async fn sessions(
         }
         if shutdown.requested() {
             // A link made here is released with the others, at once, by the
-            // exit. A borrowed one keeps its link; the subscription ends
-            // with this process.
+            // exit. A borrowed one keeps its link; the registration goes with
+            // its connection, now.
             break;
         }
         // Stream ended, link dropped: the registration is released whatever
