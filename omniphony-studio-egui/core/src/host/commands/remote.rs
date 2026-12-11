@@ -285,6 +285,15 @@ fn forget_engine(state: &SharedState, chosen: Option<(String, u16)>) -> Result<(
         if !at_target.iter().any(|paired| paired.named(host, *port)) {
             return Err(format!("{host}:{port} is not recorded at {target}"));
         }
+        // Paired again meanwhile, under another name (the panel's list was
+        // older): that engine's pairing is not this one's to drop.
+        if let Some((paired_host, paired_port)) = &named {
+            if !crate::host::config::same_engine_name(paired_host, *paired_port, host, *port) {
+                return Err(format!(
+                    "{paired_host}:{paired_port} is paired at {target} now; forget it from there"
+                ));
+            }
+        }
     }
     let names: Vec<(String, u16)> = match (chosen, named) {
         (Some(name), _) | (None, Some(name)) => vec![name],

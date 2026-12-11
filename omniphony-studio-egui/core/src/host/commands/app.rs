@@ -556,6 +556,14 @@ mod reconnect_tests {
     #[test]
     fn forget_at_a_shared_address_keeps_the_other_names_requirement() {
         use crate::host::config::PairedTarget;
+        let pairing = |host: &str| crate::osc::secure::Pairing {
+            host: host.into(),
+            port: 9443,
+            fingerprint: format!("sha384:{}", "0".repeat(96)),
+            token: "t".into(),
+            name: "studio".into(),
+            role: "admin".into(),
+        };
         let (mut state, outbox) =
             crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
         let dir = std::env::temp_dir().join(format!("forget-shared-{}", std::process::id()));
@@ -587,6 +595,11 @@ mod reconnect_tests {
         let held = super::super::remote::status(&state).held_names;
         assert_eq!(held.len(), 2);
         assert!(super::super::remote::forget_named(&state, "other", 9443).is_err());
+        // Paired again as "nas" meanwhile: "htpc" cannot drop nas's pairing.
+        state.stats.remote.insert(x, pairing("nas"));
+        assert!(super::super::remote::forget_named(&state, "htpc", 9443).is_err());
+        assert!(state.stats.remote.pairing_for(x).is_some());
+        state.stats.remote.remove(x);
         // Connected by "htpc": that one goes; x stays held for "nas".
         state
             .config

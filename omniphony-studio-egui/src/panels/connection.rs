@@ -619,7 +619,11 @@ impl StudioSpike {
             } else {
                 // Several engines were last reached here: one button each.
                 for (host, port) in &status.held_names {
-                    let name = format!("{host}:{port}");
+                    let name = if host.contains(':') && !host.starts_with('[') {
+                        format!("[{host}]:{port}")
+                    } else {
+                        format!("{host}:{port}")
+                    };
                     if ui
                         .add_enabled(
                             idle,
