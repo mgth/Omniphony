@@ -309,9 +309,16 @@ fn forget_engine(state: &SharedState, chosen: Option<(String, u16)>) -> Result<(
             }) {
             Some(paired) => vec![(paired.host.clone(), paired.port)],
             None if at_target.is_empty() => Vec::new(),
+            None if at_target.len() == 1 => {
+                return Err(format!(
+                    "{}:{} was last reached at {target}, not the engine Studio is set to \
+                     connect to: forget it by its name if that is the one",
+                    at_target[0].host, at_target[0].port
+                ));
+            }
             None => {
                 return Err(format!(
-                    "another paired engine was last reached at {target}: choose the one \
+                    "several paired engines were last reached at {target}: choose the one \
                      to forget"
                 ));
             }
