@@ -348,6 +348,24 @@ mod platform {
                 return Err(std::io::Error::last_os_error());
             }
         }
+        // A pipe input is a FIFO: anything else at that path (a device, a
+        // regular file, a directory) is refused before it is opened, so
+        // opening it has no effect, and again on what was opened below.
+        let not_a_fifo = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "input pipe {} is not a FIFO: remove it, or choose another input path",
+                    path.display()
+                ),
+            )
+        };
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if !std::fs::metadata(path)?.file_type().is_fifo() {
+                return Err(not_a_fifo());
+            }
+        }
         // SAFETY: valid path; O_RDWR on a FIFO keeps a writer attached so
         // reads never see end-of-file.
         let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
@@ -363,6 +381,13 @@ mod platform {
             // forgotten, not dropped, so it is closed once, by `source`.
             let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
             let meta = file.metadata()?;
+            {
+                use std::os::unix::fs::FileTypeExt;
+                // Replaced between the check above and the open.
+                if !meta.file_type().is_fifo() {
+                    return Err(not_a_fifo());
+                }
+            }
             sys::input::check_input_fifo(&meta, path).map_err(|e| {
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{e:#}"))
             })?;
@@ -635,6 +660,23 @@ mod tests {
         let source = platform::open_pipe(&shared.0, false).expect("this user's FIFO");
         assert_eq!(mode(&shared.0), 0o620);
         drop(source);
+    }
+
+    /// A pipe input that is not a FIFO is refused: a regular file and a
+    /// device are never opened as a pipe, nor drained.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_input_that_is_not_a_fifo_is_refused() {
+        let file = scratch_file("not-a-fifo.pipe", b"keep me");
+        let err = platform::open_pipe(&file.0, true)
+            .err()
+            .expect("a regular file");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&file.0).unwrap(), b"keep me");
+        let err = platform::open_pipe(Path::new("/dev/null"), true)
+            .err()
+            .expect("a device");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     fn next(capture: &Capture) -> Option<ReaderMsg> {
