@@ -829,20 +829,33 @@ fn hybrid(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffect
     Some(effects)
 }
 
+/// The highest object index a control may name, plus one: above every
+/// stream's object count, so a mute set before its object appears is kept,
+/// while a sender cannot make the live map grow without bound.
+pub const MAX_OBJECT_INDEX: usize = 4096;
+
 /// `object/<index>/mute`; any other tail passes on.
 fn object(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffects> {
     let mut effects = ControlEffects::default();
     let rest = msg.addr.strip_prefix(osc_contract::CONTROL_OBJECT_PREFIX)?;
     if let Some(idx_str) = rest.strip_suffix("/mute") {
-        if let Ok(idx) = idx_str.parse::<usize>() {
+        if let Ok(idx) = idx_str.parse::<usize>().map_err(|_| ()).and_then(|idx| {
+            if idx < MAX_OBJECT_INDEX {
+                Ok(idx)
+            } else {
+                Err(())
+            }
+        }) {
             if let Some(muted) = parse_bool_arg(msg.args.first()) {
-                ctx.renderer
-                    .live
-                    .write()
-                    .objects
-                    .entry(idx)
-                    .or_default()
-                    .muted = muted;
+                {
+                    let mut live = ctx.renderer.live.write();
+                    // Unmuting an object nothing was set for changes nothing:
+                    // no entry is made for it.
+                    if !muted && !live.objects.contains_key(&idx) {
+                        return Some(effects);
+                    }
+                    live.objects.entry(idx).or_default().muted = muted;
+                }
                 ctx.renderer.mark_object_params_dirty();
                 // Transient, like a speaker mute: its own state address
                 // publishes it, and no Save is for it.
@@ -1225,6 +1238,45 @@ mod persistence_class_tests {
         }
     }
 
+    /// A speaker past the layout, an object index past any stream, or an
+    /// unmute of an object nothing was set for: nothing is stored, so a
+    /// sender cannot grow the live maps.
+    #[test]
+    fn controls_naming_nothing_store_nothing() {
+        let ctx = RuntimeControlContext::new(crate::test_support::fixture_control());
+        let send = |addr: &str, args: Vec<OscType>| {
+            let msg = OscMessage {
+                addr: addr.to_string(),
+                args,
+            };
+            apply_simple_osc_control(&msg, &ctx).expect("handled")
+        };
+        let past = ctx.renderer.editable_layout().speakers.len();
+        let effects = send(
+            osc_contract::CONTROL_CONFIG_SPEAKERS,
+            vec![OscType::String(format!(
+                r#"{{"speakerEdits":[{{"id":{past},"muted":true,"delayMs":2.5}},{{"id":1000000,"delayMs":1.0}}]}}"#
+            ))],
+        );
+        assert!(!effects.mark_dirty);
+        assert!(ctx.renderer.live.read().speakers.is_empty());
+
+        let mute = |idx: usize, on: i32| {
+            send(
+                &format!("{}{idx}/mute", osc_contract::CONTROL_OBJECT_PREFIX),
+                vec![OscType::Int(on)],
+            )
+        };
+        mute(MAX_OBJECT_INDEX, 1);
+        mute(usize::MAX, 1);
+        mute(7, 0);
+        assert!(ctx.renderer.live.read().objects.is_empty());
+        // One that may still appear is kept, and its unmute applies.
+        mute(MAX_OBJECT_INDEX - 1, 1);
+        mute(MAX_OBJECT_INDEX - 1, 0);
+        assert!(!ctx.renderer.live.read().objects[&(MAX_OBJECT_INDEX - 1)].muted);
+    }
+
     /// Source bounds missing a side are refused whole: nothing changes.
     #[test]
     fn source_bounds_need_every_side() {
@@ -1579,7 +1631,13 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
     if let Some(patch) = patch {
         let mut changed = false;
         if let Some(speaker_edits) = patch.speaker_edits {
+            let speakers = ctx.renderer.editable_layout().speakers.len();
             for speaker_patch in speaker_edits {
+                // A speaker of the layout only: an index past it would make
+                // a live entry, and a render update, for nothing.
+                if speaker_patch.id >= speakers {
+                    continue;
+                }
                 if let Some(delay_ms) = speaker_patch.delay_ms.map(|value| value.max(0.0)) {
                     ctx.renderer
                         .live
