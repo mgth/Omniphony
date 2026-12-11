@@ -64,6 +64,7 @@ pub const AUTH_REJECTED: Refusal = (
 );
 pub const ABORTED: Refusal = ("org.bluez.Error.Failed", "le-connection-abort-by-local");
 pub const NOT_AUTHORIZED: Refusal = ("org.bluez.Error.NotAuthorized", "Not Authorized");
+pub const NOT_PERMITTED: Refusal = ("org.bluez.Error.NotPermitted", "Notify acquired");
 
 #[derive(Default)]
 pub struct Device {
@@ -116,6 +117,12 @@ pub struct Device {
     rssi_signalled: bool,
     /// Refuse this many `StartNotify` calls (`u32::MAX`: all).
     pub refuse_notify: u32,
+    /// Another client holds its notifications through `AcquireNotify`:
+    /// `StartNotify` is refused, and any `StopNotify` closes that client's
+    /// socket first, whoever sends it (BlueZ 5.66 to 5.88).
+    pub acquired: bool,
+    /// The answer to this many `StopNotify` calls that released is lost.
+    pub lose_stop_reply: u32,
     /// Refuse this many `Disconnect` calls, the link staying up.
     pub refuse_disconnect: u32,
     /// Never answer this many `Disconnect` calls, the link staying up.
@@ -1160,8 +1167,15 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
     // A registration is released whatever became of the link.
     if member == "StopNotify" {
         state.log.push(format!("StopNotify {id}"));
+        if std::mem::take(&mut device.acquired) {
+            state.log.push(format!("acquired socket closed {id}"));
+        }
         if !device.notifying.remove(&client) {
             return error(msg, NO_NOTIFY);
+        }
+        if device.lose_stop_reply > 0 {
+            device.lose_stop_reply -= 1;
+            return error(msg, NO_REPLY);
         }
         return Some(msg.method_return());
     }
@@ -1175,6 +1189,9 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
     match member.as_str() {
         "StartNotify" => {
             state.log.push(format!("StartNotify {id}"));
+            if device.acquired {
+                return error(msg, NOT_PERMITTED);
+            }
             if device.notify_ambiguous > 0 {
                 device.notify_ambiguous -= 1;
                 device.notifying.insert(client);

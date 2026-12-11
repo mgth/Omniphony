@@ -1,16 +1,16 @@
 //! What this process left registered with BlueZ and could not release yet: a
-//! discovery whose stop failed, a notification subscription whose release
-//! failed (or whose start had no clear answer). Each is asked again, with a
-//! growing pause, beside whatever runs meanwhile (a stream, a scan on another
-//! adapter) until BlueZ takes it. The process's exit ends them all anyway,
-//! with its bus connections.
+//! discovery whose stop failed. Each is asked again, with a growing pause,
+//! beside whatever runs meanwhile (a stream, a scan on another adapter) until
+//! BlueZ takes it. The process's exit ends them all anyway, with its bus
+//! connections. (A notification registration needs none: it goes with its
+//! own connection, [`super::Registration`].)
 
 use std::time::{Duration, Instant};
 
 use futures::FutureExt as _;
 use tracing::debug;
 
-use super::{Discovery, Tracker, unsubscribe};
+use super::Discovery;
 
 /// How long BlueZ has to answer one release.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -25,8 +25,6 @@ pub enum Release {
         discovery: Discovery,
         adapter: String,
     },
-    /// This process's notification subscription on the tracker.
-    Subscription(Tracker),
 }
 
 impl Release {
@@ -34,9 +32,6 @@ impl Release {
         let released = match self {
             Self::Discovery { discovery, adapter } => {
                 tokio::time::timeout(ATTEMPT_TIMEOUT, discovery.stop(adapter)).await
-            }
-            Self::Subscription(tracker) => {
-                tokio::time::timeout(ATTEMPT_TIMEOUT, unsubscribe(tracker)).await
             }
         };
         match released {
@@ -55,7 +50,6 @@ impl Release {
     fn what(&self) -> String {
         match self {
             Self::Discovery { adapter, .. } => format!("discovery on {adapter}"),
-            Self::Subscription(tracker) => format!("subscription on {}", tracker.address),
         }
     }
 }

@@ -62,6 +62,73 @@ const CHARACTERISTIC: &str = "org.bluez.GattCharacteristic1";
 /// a `Disconnect` (then they fail); also how long opening the watch may take.
 /// `Connect` itself has no limit: BlueZ answers it once the link is made.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long BlueZ has to answer `StartNotify`: it writes the device's
+/// configuration descriptor first.
+const START_NOTIFY_TIMEOUT: Duration = Duration::from_secs(30);
+
+type Objects = HashMap<dbus::Path<'static>, HashMap<String, PropMap>>;
+
+/// The object of `device`'s characteristic `uuid`, under its service
+/// `service`, among BlueZ's `objects`.
+fn characteristic_in(objects: &Objects, device: &str, service: &str, uuid: &str) -> Option<String> {
+    let under = format!("{device}/");
+    let uuid_of = |path: &str, interface: &str| {
+        objects
+            .get(&dbus::Path::from(path))
+            .and_then(|i| i.get(interface))
+            .and_then(|p| prop_cast::<String>(p, "UUID"))
+            .cloned()
+    };
+    objects.keys().find_map(|path| {
+        let found = uuid_of(path, CHARACTERISTIC)?;
+        let (parent, _) = path.rsplit_once('/')?;
+        let parent_uuid = uuid_of(parent, "org.bluez.GattService1")?;
+        (path.starts_with(&under)
+            && found.eq_ignore_ascii_case(uuid)
+            && parent_uuid.eq_ignore_ascii_case(service))
+        .then(|| path.to_string())
+    })
+}
+
+/// This process's registration for a characteristic's notifications, made
+/// on a bus connection of its own. Dropped, the connection closes and BlueZ
+/// drops the registration with it: this one alone. A `StopNotify` is never
+/// sent, since BlueZ's would also close a socket another client acquired
+/// (`AcquireNotify`); a start refused or never answered is released the
+/// same way, by the drop.
+pub struct Registration {
+    _bus: BluezBus,
+}
+
+impl Registration {
+    fn start(device: &str, service: &str, uuid: &str) -> Result<Self, NxError> {
+        let mut bus = BluezBus::open(&[])?;
+        let list = Message::new_method_call(BLUEZ, "/", OBJECT_MANAGER, "GetManagedObjects")
+            .map_err(NxError::Bus)?;
+        let listed = bus.call(list)?;
+        if listed.sender().as_deref() != Some(&*bus.owner) {
+            return Err(NxError::Bus(
+                "BlueZ's objects listed by another client".into(),
+            ));
+        }
+        let objects: Objects = listed.read1().map_err(|e| NxError::Bus(e.to_string()))?;
+        let at = characteristic_in(&objects, device, service, uuid)
+            .ok_or(NxError::MissingCharacteristic("a015 (orientation)"))?;
+        let start = Message::new_method_call(BLUEZ, at, CHARACTERISTIC, "StartNotify")
+            .map_err(NxError::Bus)?;
+        bus.channel
+            .send_with_reply_and_block(start, START_NOTIFY_TIMEOUT)
+            .map_err(|e| {
+                let what = format!(
+                    "StartNotify: {} ({})",
+                    e.message().unwrap_or_default(),
+                    e.name().unwrap_or_default()
+                );
+                NxError::Bt(btleplug::Error::Other(what.into()))
+            })?;
+        Ok(Self { _bus: bus })
+    }
+}
 
 /// What is known of the device's link.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -118,6 +185,8 @@ pub struct DeviceLink {
 }
 
 struct Inner {
+    /// The device's object.
+    path: String,
     commands: Sender<Command>,
     /// Wakes the thread for a command: it sleeps on the bus otherwise.
     wake: UnixStream,
@@ -144,6 +213,7 @@ impl DeviceLink {
     /// Follow `target` from now on.
     pub async fn open(target: &Peripheral) -> Result<Self, NxError> {
         let path = format!("/org/bluez/{}", target.id());
+        let watched = path.clone();
         let (commands, inbox) = std::sync::mpsc::channel();
         let (opened, opening) = oneshot::channel();
         let failure = Arc::new(Mutex::new(None));
@@ -154,7 +224,7 @@ impl DeviceLink {
         }
         std::thread::Builder::new()
             .name("bluez-device".into())
-            .spawn(move || match Watcher::open(path, failed) {
+            .spawn(move || match Watcher::open(watched, failed) {
                 Ok((watcher, state)) => {
                     let _ = opened.send(Ok(state));
                     watcher.run(inbox, woken);
@@ -171,6 +241,7 @@ impl DeviceLink {
         };
         Ok(Self {
             inner: Arc::new(Inner {
+                path,
                 commands,
                 wake,
                 state,
@@ -226,6 +297,22 @@ impl DeviceLink {
         self.ask(Command::Sync)
             .await
             .unwrap_or_else(|| Err(NxError::Bus("the device watch ended".into())))
+    }
+
+    /// Register for the notifications of the device's characteristic `uuid`
+    /// under service `service` ([`Registration`]). Dropped before it is
+    /// done (a shutdown), the registration made meanwhile is dropped too.
+    pub async fn register(
+        &self,
+        service: uuid::Uuid,
+        uuid: uuid::Uuid,
+    ) -> Result<Registration, NxError> {
+        let device = self.inner.path.clone();
+        tokio::task::spawn_blocking(move || {
+            Registration::start(&device, &service.to_string(), &uuid.to_string())
+        })
+        .await
+        .unwrap_or_else(|e| Err(NxError::Bus(e.to_string())))
     }
 
     /// The notifications of the device's characteristic `uuid`, as BlueZ
@@ -971,31 +1058,14 @@ impl Watcher {
     /// BlueZ's objects: the characteristic notified is the device's one with
     /// the UUID asked for, under the service asked for.
     fn objects(&mut self, lookup: u64, message: &Message) {
-        type Objects = HashMap<dbus::Path<'static>, HashMap<String, PropMap>>;
         let Some(notify) = &mut self.notify else {
             return;
         };
         if notify.lookup != lookup {
             return;
         }
-        let under = format!("{}/", self.path);
         let found = message.read1::<Objects>().ok().and_then(|objects| {
-            let uuid_of = |path: &str, interface: &str| {
-                objects
-                    .get(&dbus::Path::from(path))
-                    .and_then(|i| i.get(interface))
-                    .and_then(|p| prop_cast::<String>(p, "UUID"))
-                    .cloned()
-            };
-            objects.keys().find_map(|path| {
-                let uuid = uuid_of(path, CHARACTERISTIC)?;
-                let (service, _) = path.rsplit_once('/')?;
-                let service_uuid = uuid_of(service, "org.bluez.GattService1")?;
-                (path.starts_with(&under)
-                    && uuid.eq_ignore_ascii_case(&notify.uuid)
-                    && service_uuid.eq_ignore_ascii_case(&notify.service))
-                .then(|| path.to_string())
-            })
+            characteristic_in(&objects, &self.path, &notify.service, &notify.uuid)
         });
         match found {
             Some(path) => {

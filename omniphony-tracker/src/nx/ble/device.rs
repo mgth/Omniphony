@@ -16,7 +16,7 @@ use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use tracing::{debug, info, warn};
 
 use super::discovery::Discovery;
-use super::link::{BluezBus, DeviceLink, Started};
+use super::link::{BluezBus, DeviceLink, Registration, Started};
 use super::release::{Release, Releases};
 use super::uuids;
 use crate::nx::error::NxError;
@@ -315,12 +315,6 @@ pub async fn interruptible<T>(
         r = work => r,
         _ = crate::nx::wait_shutdown(stop) => Err(NxError::Interrupted),
     }
-}
-
-/// BlueZ's answer while a connection to the device is already being made,
-/// or to a client whose discovery or subscription is already running.
-fn is_in_progress(error: &btleplug::Error) -> bool {
-    format!("{error} {error:?}").contains("org.bluez.Error.InProgress")
 }
 
 /// How long a connected device has to have its services resolved, and how
@@ -717,19 +711,12 @@ pub async fn prepare(target: Peripheral, name: Option<String>) -> Result<Tracker
     })
 }
 
-/// Subscribe to the tracker's `a015` notifications. On an error the caller
-/// keeps the tracker for a release ([`unsubscribe`]): BlueZ may have taken
-/// the subscription before its answer was lost.
-pub async fn subscribe(tracker: &Tracker) -> Result<(), NxError> {
-    match tracker.peripheral.subscribe(&tracker.notify_char).await {
-        // This process's subscription was kept by BlueZ (one whose release
-        // failed): it comes back with the link.
-        Err(e) if is_in_progress(&e) => {
-            debug!("already subscribed");
-            Ok(())
-        }
-        subscribed => Ok(subscribed?),
-    }
+/// Register for the tracker's `a015` notifications, on a connection of this
+/// registration's own: held for the session, dropped at its end, which
+/// releases it ([`Registration`]). A failed start leaves nothing to release.
+pub async fn subscribe(tracker: &Tracker, link: &DeviceLink) -> Result<Registration, NxError> {
+    link.register(tracker.notify_char.service_uuid, tracker.notify_char.uuid)
+        .await
 }
 
 /// The start-command write to `a011`, owned so it can run beside the
@@ -919,19 +906,6 @@ pub fn is_definitive(error: &btleplug::Error) -> bool {
             named(&DEFINITIVE_CONNECT_ERRORS)
                 || (text.contains(BLUEZ_ERROR) && !named(&BLUEZ_NOT_OVER))
         }
-    }
-}
-
-/// Release this process's notification subscription, whatever became of the
-/// link: BlueZ keeps it across a loss, and enables it again when the link
-/// comes back, whoever brings it up. Released already, or with the device's
-/// object, is released.
-pub async fn unsubscribe(tracker: &Tracker) -> Result<(), NxError> {
-    match tracker.peripheral.unsubscribe(&tracker.notify_char).await {
-        Err(e) if format!("{e} {e:?}").contains("org.freedesktop.DBus.Error.UnknownObject") => {
-            Ok(())
-        }
-        released => Ok(released?),
     }
 }
 
@@ -1165,22 +1139,6 @@ mod definitive_tests {
         )));
         assert!(is_definitive(&other(
             "org.freedesktop.DBus.Error.UnknownObject: Method \"Connect\" doesn't exist"
-        )));
-    }
-
-    #[test]
-    fn another_clients_request_is_recognised() {
-        assert!(super::is_in_progress(&other(
-            "org.bluez.Error.InProgress: In Progress"
-        )));
-        assert!(!super::is_in_progress(&E::TimedOut(Duration::from_secs(
-            25
-        ))));
-        assert!(super::is_in_progress(&E::from(
-            bluez_async::BluetoothError::DbusError(dbus::Error::new_custom(
-                "org.bluez.Error.InProgress",
-                "In Progress"
-            ))
         )));
     }
 

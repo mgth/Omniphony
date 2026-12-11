@@ -1410,7 +1410,7 @@ fn a_link_lost_before_the_start_command_is_not_started() {
     std::thread::sleep(SECOND / 5);
     sim.edit("hci0", 1, |d| d.lose_link = true);
     let lost = Instant::now();
-    wait(10 * SECOND, || sim.calls("StopNotify hci0/01") == 1).expect("released");
+    wait(10 * SECOND, || sim.notifying("hci0", 1) == 0).expect("released");
     let ended = lost.elapsed();
     let log = sim.log();
     assert!(ended < 2 * SECOND, "the wait ended after {ended:?}\n{log}");
@@ -1461,4 +1461,74 @@ fn a_silent_tracker_with_a_low_battery_is_told_so_once_read() {
             .contains("Battery is low: replace the batteries before chasing")
     })
     .unwrap_or_else(|| panic!("no battery hint\n{}\n{}", sim.log(), helper.statuses()));
+}
+
+/// Another application holds the tracker's notifications through
+/// `AcquireNotify`: the helper's start is refused, and it sends no
+/// `StopNotify`, which BlueZ would carry out by closing that application's
+/// socket, link up or not.
+#[test]
+fn notifications_acquired_by_another_client_are_left_alone() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| d.acquired = true);
+    let helper = Helper::start(&sim, &[]);
+    wait(15 * SECOND, || sim.calls("StartNotify hci0/01") >= 2).expect("refused twice");
+    std::thread::sleep(SECOND);
+    let log = sim.log();
+    assert_eq!(sim.calls("StopNotify hci0/01"), 0, "{log}");
+    assert!(
+        sim.edit("hci0", 1, |d| d.acquired),
+        "its socket was closed\n{log}"
+    );
+    helper.stop();
+    assert_eq!(sim.calls("StopNotify hci0/01"), 0, "{}", sim.log());
+}
+
+/// The helper's registration is released at the end of a session even if
+/// BlueZ's answer would be lost, and another application then acquires the
+/// notifications: no later stop reaches (and closes) its socket.
+#[test]
+fn a_released_registration_sends_no_stop_to_a_later_acquirer() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| d.lose_stop_reply = 1);
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 10 * SECOND);
+    sim.edit("hci0", 1, |d| d.lose_link = true);
+    wait(5 * SECOND, || sim.notifying("hci0", 1) == 0).expect("released");
+    sim.edit("hci0", 1, |d| d.acquired = true);
+    wait(15 * SECOND, || sim.calls("StartNotify hci0/01") >= 2).expect("tried again");
+    std::thread::sleep(3 * SECOND);
+    let log = sim.log();
+    assert_eq!(sim.calls("StopNotify hci0/01"), 0, "{log}");
+    assert!(
+        sim.edit("hci0", 1, |d| d.acquired),
+        "its socket was closed\n{log}"
+    );
+    helper.stop();
+}
+
+/// The same tracker, still silent at the battery's next reading (a minute
+/// later): the diagnosis stays, not replaced by the general low-battery
+/// warning.
+#[test]
+fn a_silent_trackers_diagnosis_survives_the_battery_refresh() {
+    const HINT: &str = "Battery is low: replace the batteries before chasing";
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.ack_delay = 8 * SECOND;
+        d.apply_delay = 600 * SECOND;
+        d.battery = 8;
+    });
+    let helper = Helper::start(&sim, &[]);
+    wait(10 * SECOND, || helper.statuses().contains(HINT)).expect("diagnosis");
+    wait(75 * SECOND, || sim.calls("ReadValue hci0/01") >= 2).expect("battery read again");
+    std::thread::sleep(SECOND);
+    let statuses = helper.statuses();
+    let since = &statuses[statuses.find(HINT).expect("diagnosis")..];
+    assert!(
+        !since.contains("battery low — replace the batteries soon"),
+        "{since}"
+    );
+    let last = statuses.lines().last().unwrap_or_default();
+    assert!(last.contains(HINT), "{last}");
 }
