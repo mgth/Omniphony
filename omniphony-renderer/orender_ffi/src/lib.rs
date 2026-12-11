@@ -486,11 +486,6 @@ pub unsafe extern "C" fn orender_destroy(r: *mut OrenderRenderer) {
         // Disarm the overlay as this session goes away (clears the scene when it
         // was the last one), so the box can't linger past the stream.
         orender_engine::overlay::session_ended();
-        // The locality probe is not left in the shared temporary directory.
-        // An engine still running here writes a new one with its next
-        // capabilities; a client that read the old path meanwhile treats the
-        // engine as remote and uploads, which is always safe.
-        runtime_control::locality::remove();
     }));
 }
 

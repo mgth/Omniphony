@@ -417,6 +417,10 @@ pub struct OscSender {
     /// swap) even when the link never visibly dropped, and can re-handshake.
     /// Stable for the lifetime of the instance (incl. standby/resume cycles).
     instance_epoch: i32,
+    /// Keeps the locality probe this engine advertises (`locality` in its
+    /// capabilities) for as long as the sender exists: the file goes with
+    /// the last engine of the process that holds it.
+    _locality: runtime_control::locality::Holder,
     /// Stop flag for the background OSC listener thread.
     listener_stop: Arc<AtomicBool>,
     /// Join handle for the background OSC listener thread.
@@ -598,6 +602,7 @@ impl OscSender {
             force_full_next,
             telemetry,
             instance_epoch,
+            _locality: runtime_control::locality::Holder::new(),
             listener_stop: Arc::new(AtomicBool::new(false)),
             listener_thread: Mutex::new(None),
             rx_port: 0,
@@ -2014,6 +2019,23 @@ mod head_tracking_packet_tests {
         ));
         assert_eq!(left(&control), (true, HeadPose::identity()));
         assert!(control.live.write().binaural.tracking.recenter().is_ok());
+    }
+}
+
+/// The locality probe lives as long as an engine that advertises it: one
+/// engine of the process going (a session destroyed) leaves the probe the
+/// other still advertises in place.
+#[cfg(test)]
+mod locality_tests {
+    #[test]
+    fn one_engine_going_leaves_the_others_probe() {
+        let first = super::test_support::test_sender();
+        let second = super::test_support::test_sender();
+        let (path, token) = runtime_control::locality::probe().expect("probe written");
+        drop(first);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), token);
+        assert_eq!(runtime_control::locality::probe().unwrap().1, token);
+        drop(second);
     }
 }
 
