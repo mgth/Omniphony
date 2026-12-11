@@ -91,6 +91,14 @@ fn run_as_service() -> anyhow::Result<()> {
 }
 
 fn main() -> Result<()> {
+    let result = run();
+    // The locality probe is the engine's own file in the shared temporary
+    // directory: not left behind.
+    runtime_control::locality::remove();
+    result
+}
+
+fn run() -> Result<()> {
     // Seed the machine-wide Windows config from the legacy per-user location
     // once, before any path resolution and before the service dispatch loop so
     // both the console and service flows are covered. No-op on Linux/macOS.
