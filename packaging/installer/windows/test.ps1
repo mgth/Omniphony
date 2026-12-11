@@ -141,6 +141,11 @@ if ($LASTEXITCODE -ne 0) { Fail "could not put the service back on LocalSystem (
 & sc.exe privs omniphony-renderer 'SeChangeNotifyPrivilege/SeImpersonatePrivilege' | Out-Null
 $service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
 if ($service.StartName -ne 'LocalSystem') { Fail "the stand-in for an old service: $($service.StartName)" }
+# A per-user install cannot move it, and could replace a binary it runs:
+# refused, the service left as it was.
+if ((Setup $v2 @('/S')) -eq 0) { Fail 'a per-user install went ahead over a LocalSystem service' }
+$service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
+if ($service.StartName -ne 'LocalSystem') { Fail "the refused per-user install changed the service: $($service.StartName)" }
 if ((Setup $v2 @('/S', '/ALLUSERS')) -ne 0) { Fail 'per-machine upgrade without /SERVICE' }
 $service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
 if ($null -eq $service) { Fail 'the upgrade removed the service' }

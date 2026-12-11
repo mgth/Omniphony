@@ -303,6 +303,22 @@ Var HeldStart      ; the start type of a service held to demand for the upgrade
 Section "Player, Studio and engine" SecCore
   SectionIn RO
 
+  ; A per-user install cannot move a service to its own account (that needs
+  ; the machine install's rights, "-Renderer service"), yet may replace the
+  ; binary an earlier release's service runs: Studio's "Install service"
+  ; registered a per-user engine as well. Left so, that service would start
+  ; the replaced binary as LocalSystem, or whatever account it has. So a
+  ; per-user install refuses while a service exists on any other account
+  ; than its own; nothing has been changed yet.
+  !insertmacro ServiceState $0
+  ${If} $0 != ""
+  ${AndIf} $Machine != "1"
+    ReadRegStr $4 HKLM "SYSTEM\CurrentControlSet\Services\${SERVICE_NAME}" "ObjectName"
+    ${If} $4 != "${SERVICE_ACCOUNT}"
+      !insertmacro Fail "The renderer service (${SERVICE_NAME}) of an earlier release runs as $4. Install for all users (/ALLUSERS) to move it to its own account, or remove the service first. ${SERVICE_HINT}"
+    ${EndIf}
+  ${EndIf}
+
   ; The renderer service of an earlier install, or Studio's, holds orender.exe.
   StrCpy $WasRunning ""
   !insertmacro ServiceState $0
