@@ -2176,6 +2176,31 @@ mod notify_tests {
         assert!(!saw_dirty(&received(&wire.bystander)));
     }
 
+    /// A realtime speaker gain for a speaker of the layout is stored; one
+    /// past it (a slider left over from a larger layout) is refused, and
+    /// stores neither its gain nor its sequence number.
+    #[test]
+    fn a_realtime_speaker_gain_past_the_layout_is_refused() {
+        let control = fixture_control();
+        let wire = wire();
+        let speakers = control.with_editable_layout(|layout| layout.speakers.len());
+        assert!(speakers > 0);
+        let gain = |idx: i32, value: f32, seq: i32| {
+            send(
+                &wire,
+                &control,
+                osc_contract::CONTROL_REALTIME_SPEAKER_GAIN,
+                vec![OscType::Int(idx), OscType::Float(value), OscType::Int(seq)],
+            )
+        };
+        gain(speakers as i32, 0.5, 1);
+        gain(4095, 0.5, 1);
+        assert!(control.live.read().speakers.is_empty());
+        gain(speakers as i32 - 1, 0.5, 1);
+        assert_eq!(control.live.read().speakers[&(speakers - 1)].gain, 0.5);
+        assert_eq!(control.live.read().speakers.len(), 1);
+    }
+
     #[test]
     fn both_master_gain_addresses_share_one_validation() {
         let control = fixture_control();
@@ -3227,9 +3252,14 @@ fn realtime_speaker_gain(d: &mut Dispatch) -> ControlOutcome {
             runtime_control::osc::MAX_LINEAR_GAIN
         ));
     }
-    // Each index makes an entry: one past any layout is refused, not stored.
-    if idx >= MAX_SPEAKER_INDEX {
-        return ControlOutcome::invalid(format!("speaker index {idx} out of range"));
+    // Each index makes an entry: one past the layout (a stale slider after
+    // the layout shrank) is refused, and neither its gain nor its sequence
+    // number is stored.
+    let speakers = control.with_editable_layout(|layout| layout.speakers.len());
+    if idx >= speakers.min(MAX_SPEAKER_INDEX) {
+        return ControlOutcome::invalid(format!(
+            "speaker index {idx} out of range ({speakers} speakers)"
+        ));
     }
     realtime_seq.speaker_gain.insert(idx, seq);
     control.live.write().speakers.entry(idx).or_default().gain = value;
