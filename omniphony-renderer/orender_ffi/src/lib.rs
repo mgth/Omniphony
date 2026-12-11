@@ -41,6 +41,10 @@ static DEGRADED_ACTIVE: AtomicBool = AtomicBool::new(false);
 fn start_degraded_reporter(setup: NoBridgeSetup, opts: &OscOptions) -> Result<NoBridgeRuntime> {
     let mut runtime = NoBridgeRuntime::build(setup)?;
     runtime.start_osc(opts, None, false)?;
+    // Kept in a process-wide static the host may exit with: a probe file of
+    // its own would be left behind, and there is no engine to share files
+    // with anyway.
+    runtime.without_locality();
     Ok(runtime)
 }
 

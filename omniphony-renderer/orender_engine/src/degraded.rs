@@ -190,6 +190,13 @@ impl NoBridgeRuntime {
         Ok(())
     }
 
+    /// [`OscSender::without_locality`] on this runtime's OSC server.
+    pub fn without_locality(&mut self) {
+        if let Some(osc) = self.osc.as_mut() {
+            osc.without_locality();
+        }
+    }
+
     /// Hand the renderer and the OSC server over to a host that drives its
     /// own loop around them (the CLI's idle runtime).
     pub fn into_parts(self) -> (SpatialRenderer, Option<OscSender>) {

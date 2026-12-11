@@ -420,7 +420,7 @@ pub struct OscSender {
     /// Keeps the locality probe this engine advertises (`locality` in its
     /// capabilities) for as long as the sender exists: the file goes with
     /// the last engine of the process that holds it.
-    _locality: runtime_control::locality::Holder,
+    locality: Option<runtime_control::locality::Holder>,
     /// Stop flag for the background OSC listener thread.
     listener_stop: Arc<AtomicBool>,
     /// Join handle for the background OSC listener thread.
@@ -602,7 +602,7 @@ impl OscSender {
             force_full_next,
             telemetry,
             instance_epoch,
-            _locality: runtime_control::locality::Holder::new(),
+            locality: Some(runtime_control::locality::Holder::new()),
             listener_stop: Arc::new(AtomicBool::new(false)),
             listener_thread: Mutex::new(None),
             rx_port: 0,
@@ -660,6 +660,14 @@ impl OscSender {
     #[cfg(test)]
     pub(crate) fn set_remote_control_dir(&mut self, dir: std::path::PathBuf) {
         self.remote_control_dir = Some(dir);
+    }
+
+    /// Advertise no locality probe: for a sender that may outlive every
+    /// exit path that would remove it (the library's process-wide degraded
+    /// reporter), and that has no engine whose files a client could share.
+    /// Its clients treat it as remote, which is always safe.
+    pub fn without_locality(&mut self) {
+        self.locality = None;
     }
 
     /// Start the OSC registration listener on `rx_port`.
