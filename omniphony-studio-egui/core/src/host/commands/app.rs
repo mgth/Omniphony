@@ -629,6 +629,22 @@ mod reconnect_tests {
         for n in 21..=31 + max {
             assert!(!state.stats.remote.secure_only(addr(n)), ".{n}");
         }
+
+        // The name in another case, and a pairing kept at another address
+        // than the record's current one: Forget at the record's address
+        // goes by the record's name, case aside, and drops it too.
+        state.stats.remote.insert(addr(60), pairing("NAS"));
+        super::super::remote::hold_paired(&state);
+        connect_resolved(&state, "nas", 9443, begin_connection(&state), at(addr(61))).unwrap();
+        // Its pairing unreadable at .61; one kept under "NAS" at .60.
+        state.stats.remote.remove(addr(61));
+        state.stats.remote.insert(addr(60), pairing("NAS"));
+        *state.stats.target.lock().unwrap() = Some(addr(61));
+        forget_settled(&state, &outbox);
+        assert!(state.stats.remote.entries().is_empty());
+        assert!(!state.stats.remote.secure_only(addr(60)));
+        assert!(!state.stats.remote.secure_only(addr(61)));
+        assert!(records(&state).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

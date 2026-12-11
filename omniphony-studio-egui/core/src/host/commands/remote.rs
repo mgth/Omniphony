@@ -111,7 +111,9 @@ pub fn pair(state: &SharedState, link: &str) -> Result<(), String> {
     // token, so a pairing kept for it at another address is gone too (its
     // address stays held, in the name's record, until Forget).
     for (addr, kept) in state.stats.remote.entries() {
-        if addr != target && kept.host == link.host && kept.port == link.port {
+        if addr != target
+            && crate::host::config::same_engine_name(&kept.host, kept.port, &link.host, link.port)
+        {
             state.stats.remote.remove(addr);
         }
     }
@@ -259,26 +261,37 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
         .remote
         .pairing_for(target)
         .map(|pairing| (pairing.host, pairing.port));
+    // The names this engine goes by: its pairing's, and that of the record
+    // it is the current address of (its pairing unreadable, or kept under
+    // another address).
+    let mut names: Vec<(String, u16)> = named.iter().cloned().collect();
+    names.extend(
+        state
+            .config
+            .snapshot()
+            .paired_targets
+            .iter()
+            .filter(|paired| paired.addr == Some(target))
+            .map(|paired| (paired.host.clone(), paired.port)),
+    );
     let mut removed = state.stats.remote.remove(target);
-    // Every pairing kept under that name, at any address (one re-paired at
-    // a new address before the old entry was rekeyed).
+    // Every pairing kept under those names, at any address (one re-paired
+    // at a new address before the old entry was rekeyed).
     let mut also: Vec<SocketAddr> = Vec::new();
-    if let Some((host, port)) = &named {
-        for (addr, kept) in state.stats.remote.entries() {
-            if kept.host == *host && kept.port == *port && state.stats.remote.remove(addr) {
-                removed = true;
-                also.push(addr);
-            }
+    for (addr, kept) in state.stats.remote.entries() {
+        let under = names.iter().any(|(host, port)| {
+            crate::host::config::same_engine_name(&kept.host, kept.port, host, *port)
+        });
+        if under && state.stats.remote.remove(addr) {
+            removed = true;
+            also.push(addr);
         }
     }
     if removed {
         save(state)?;
     }
     let mine = |paired: &PairedTarget| {
-        paired.addr == Some(target)
-            || named
-                .as_ref()
-                .is_some_and(|(host, port)| paired.named(host, *port))
+        paired.addr == Some(target) || names.iter().any(|(host, port)| paired.named(host, *port))
     };
     let mut released: Vec<SocketAddr> = state
         .config
@@ -291,7 +304,10 @@ pub fn forget(state: &SharedState) -> Result<(), String> {
     released.extend(also);
     // Forgotten at an address an engine that moved on had before: that
     // address leaves its history (it would be held again at the next
-    // start); the engine's record and its current address stay.
+    // start); the engine's record and its current address stay. The user's
+    // Forget at that address is what lets it go, even if the engine still
+    // answers there too (a name with an address in each family): it stays
+    // held at the address it is recorded at.
     state.config.update(|config| {
         config.paired_targets.retain(|paired| !mine(paired));
         for paired in &mut config.paired_targets {

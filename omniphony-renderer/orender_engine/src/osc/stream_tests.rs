@@ -396,6 +396,8 @@ fn a_successor_that_gets_the_datagram_port_gets_the_stream_port_too() {
     for attempt in 0..10 {
         let control = fixture_control();
         let (sender, port) = listening_sender(&control);
+        // What a listener of another test left under this port number.
+        releases::take(port);
         sender
             .listener_stop
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -415,6 +417,12 @@ fn a_successor_that_gets_the_datagram_port_gets_the_stream_port_too() {
             [Release::Stream, Release::Datagram],
             "attempt {attempt}: the stream port must be released first, and the datagram \
              port by the listener itself"
+        );
+        // And the kernel agrees: nothing listens there any more (a socket
+        // the listener kept alive past its record would answer).
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "attempt {attempt}: the stream port still accepts"
         );
     }
 }

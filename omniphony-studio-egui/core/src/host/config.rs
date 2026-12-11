@@ -55,13 +55,15 @@ impl PairedTarget {
 
     /// `host:port` as asked for names this engine.
     pub fn named(&self, host: &str, port: u16) -> bool {
-        self.port == port
-            && self
-                .host
-                .trim()
-                .trim_matches(['[', ']'])
-                .eq_ignore_ascii_case(host.trim().trim_matches(['[', ']']))
+        same_engine_name(&self.host, self.port, host, port)
     }
+}
+
+/// Whether `a_host:a_port` and `b_host:b_port` name the same engine: case
+/// and IPv6 brackets aside, as a name lookup sees them.
+pub fn same_engine_name(a_host: &str, a_port: u16, b_host: &str, b_port: u16) -> bool {
+    let bare = |host: &str| host.trim().trim_matches(['[', ']']).to_owned();
+    a_port == b_port && bare(a_host).eq_ignore_ascii_case(&bare(b_host))
 }
 
 fn default_true() -> bool {
