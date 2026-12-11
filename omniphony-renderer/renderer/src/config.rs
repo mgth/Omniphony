@@ -1269,8 +1269,8 @@ impl Config {
     /// the outgoing profile, install the target profile's content as the new
     /// `render:` — carrying over the machine-level input plumbing
     /// (`input_mode`, `input_pipe`, `live_input`, `bridge_path`) and who may
-    /// reach the engine (`osc_bind`, `remote_control_port`,
-    /// `remote_control_bind`), which belong to the machine, not to a
+    /// reach the engine (`osc`, `osc_rx_port`, `osc_bind`,
+    /// `remote_control_port`, `remote_control_bind`), which belong to the machine, not to a
     /// listening setup — and point
     /// `active_profile` at it. Fails without touching anything if the target
     /// does not exist. The caller re-seeds the live state and rebuilds the
