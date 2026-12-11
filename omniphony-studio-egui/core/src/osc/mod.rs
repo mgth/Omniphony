@@ -2116,8 +2116,9 @@ mod connection_tests {
 
     /// A legacy HRTF transfer superseded after its `begin` sends nothing
     /// more to the renderer: none of its chunks, no `end`, and no abort.
-    /// An engine before revision 13 has one ownerless upload slot, which
-    /// another Studio's transfer may hold by then: any `end` from this one
+    /// 0.7.0 through early revision 12 have one ownerless upload slot,
+    /// which another Studio's transfer may hold by then (a client cannot
+    /// tell those from later revision-12 builds): any `end` from this one
     /// would discard that transfer (or, from the old code, activate this
     /// one's stale file).
     #[test]
