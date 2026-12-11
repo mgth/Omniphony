@@ -352,7 +352,7 @@ mod reconnect_tests {
         let target = state.stats.target.lock().unwrap().expect("a target");
         // An upload chosen before Forget, its link down (no revocation to
         // hear): it may not begin after.
-        let ticket = state.stats.upload_link.ticket();
+        let ticket = state.stats.upload_link.ticket(crate::osc::Setting::Hrir);
         super::super::remote::forget(state).unwrap();
         assert_eq!(state.stats.upload_link.begin_as(ticket), None);
         assert!(

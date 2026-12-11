@@ -15,7 +15,7 @@ use std::time::Duration;
 use rosc::OscType;
 
 use super::{OscControlMsg, SharedState, send_control};
-use crate::osc::UploadFate;
+use crate::osc::{Setting, Ticket, UploadFate};
 use crate::osc_contract;
 
 /// One of the engine's stores, by its name on the wire.
@@ -194,6 +194,15 @@ pub enum FileUse {
 }
 
 impl FileUse {
+    /// The setting the file is chosen for.
+    pub fn setting(&self) -> Setting {
+        match self {
+            FileUse::ObjectClip => Setting::ObjectClip,
+            FileUse::CorrectionFilter { speaker } => Setting::CorrectionFilter(*speaker),
+            FileUse::Brir => Setting::Hrir,
+        }
+    }
+
     fn store(&self) -> &'static str {
         match self {
             FileUse::ObjectClip => STORE_CLIPS,
@@ -221,12 +230,12 @@ impl FileUse {
 pub fn use_file(state: &Arc<SharedState>, purpose: FileUse, path: String) {
     if engine_shares_files(state) {
         // A choice too: an upload still under way loses to it.
-        choose(state, |_| purpose.select(state, path));
+        choose(state, purpose.setting(), |_| purpose.select(state, path));
         return;
     }
     // Taken now, at the user's choice: a later choice wins, however long
     // this one's worker takes to open its file.
-    let ticket = upload_ticket(state);
+    let ticket = upload_ticket(state, purpose.setting());
     let worker = Arc::clone(state);
     let started = state.jobs_start(move || {
         match upload(&worker, purpose.store(), Path::new(&path), ticket) {
@@ -255,35 +264,54 @@ pub fn use_file(state: &Arc<SharedState>, purpose: FileUse, path: String) {
 }
 
 /// An upload's place among the ones the user asked for: only the latest may
-/// begin a transfer. Taken when the user makes the choice, before its worker
-/// opens anything, and handed to [`upload`].
+/// begin a transfer, and only the latest choice for its setting may select
+/// its file. Taken when the user makes the choice, before its worker opens
+/// anything, and handed to [`upload`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UploadTicket(u64);
+pub struct UploadTicket(Ticket);
 
-/// A ticket for an upload the user just asked for (see [`UploadTicket`]).
-pub fn upload_ticket(state: &SharedState) -> UploadTicket {
-    UploadTicket(state.stats.upload_link.ticket())
+/// A ticket for an upload the user just asked for, for `setting` (see
+/// [`UploadTicket`]).
+pub fn upload_ticket(state: &SharedState, setting: Setting) -> UploadTicket {
+    UploadTicket(state.stats.upload_link.ticket(setting))
 }
 
-/// A choice the user made now that needs no upload (a path the engine
-/// reads itself): it wins over every upload under way, and its `select`
-/// lands after any of theirs.
-pub fn choose<R>(state: &SharedState, select: impl FnOnce(UploadTicket) -> R) -> R {
+/// A choice the user made now for `setting` whose file is still to come
+/// (a download): see [`UploadTicket::renew`].
+pub fn reserve_choice(state: &SharedState, setting: Setting) -> UploadTicket {
+    UploadTicket(state.stats.upload_link.reserve(setting))
+}
+
+/// A choice the user made now for `setting` that needs no upload (a path
+/// the engine reads itself, a built-in source, a filter cleared): it wins
+/// over every upload for that setting under way, and its `select` lands
+/// after any of theirs. Other settings' uploads go on.
+pub fn choose<R>(
+    state: &SharedState,
+    setting: Setting,
+    select: impl FnOnce(UploadTicket) -> R,
+) -> R {
     state
         .stats
         .upload_link
-        .choose(|ticket| select(UploadTicket(ticket)))
+        .choose(setting, |ticket| select(UploadTicket(ticket)))
 }
 
 impl UploadTicket {
-    pub(crate) fn raw(self) -> u64 {
+    pub(crate) fn raw(self) -> Ticket {
         self.0
     }
 
-    /// Select what this upload sent, unless a newer choice was made since:
-    /// whether it was selected.
+    /// Select what this upload sent, unless a newer choice was made for its
+    /// setting since: whether it was selected.
     pub fn select_if_latest(self, state: &SharedState, select: impl FnOnce()) -> bool {
         state.stats.upload_link.select_if_latest(self.0, select)
+    }
+
+    /// A choice taken earlier (a download chosen then), still the last for
+    /// its setting, made an upload asked for now. `None` once chosen over.
+    pub fn renew(self, state: &SharedState) -> Option<UploadTicket> {
+        state.stats.upload_link.renew(self.0).map(UploadTicket)
     }
 }
 
@@ -343,7 +371,7 @@ pub fn upload(
         };
         // Its id, echoed in the engine's outcome of it: every client gets
         // every outcome, and another may upload the same name meanwhile.
-        let id = upload_id(ticket, attempt);
+        let id = upload_id(ticket.number(), attempt);
         let queued = std::cell::Cell::new(0u32);
         let queue = |first: bool, address: &str, args: Vec<OscType>, bytes: usize| {
             send_control(
@@ -896,13 +924,13 @@ mod tests {
         let link = &state.stats.upload_link;
         // Chosen first, its worker slow to open its file: the second choice,
         // made meanwhile, wins even though the first begins after it.
-        let first = upload_ticket(&state);
-        let second = upload_ticket(&state);
+        let first = upload_ticket(&state, Setting::ObjectClip);
+        let second = upload_ticket(&state, Setting::CorrectionFilter(0));
         assert!(link.begin_as(second.0).is_some());
         assert!(link.begin_as(first.0).is_none());
         // Its pairing forgotten, the upload under way is over and never
         // begun again (it would resend the whole file in the clear).
-        let third = upload_ticket(&state);
+        let third = upload_ticket(&state, Setting::Hrir);
         let transfer = link.begin_as(third.0).unwrap();
         link.revoke();
         assert_eq!(
@@ -910,9 +938,9 @@ mod tests {
             crate::osc::UploadFate::Superseded
         );
         assert!(link.begin_as(third.0).is_none());
-        let older = link.ticket();
+        let older = link.ticket(Setting::Hrir);
         assert!(link.begin_as(older).is_some());
-        let newer = link.ticket();
+        let newer = link.ticket(Setting::ObjectClip);
         assert!(link.begin_as(older).is_none(), "the older one retrying");
         assert!(link.begin_as(newer).is_some());
     }

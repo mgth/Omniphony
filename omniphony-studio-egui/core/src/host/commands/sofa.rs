@@ -269,7 +269,9 @@ pub fn activate_if_shared(state: &SharedState, path: &Path) -> bool {
         return false;
     }
     // A choice too: an upload still under way loses to it.
-    super::engine_files::choose(state, |_| select_path(state, path));
+    super::engine_files::choose(state, crate::osc::Setting::Hrir, |_| {
+        select_path(state, path)
+    });
     true
 }
 
@@ -622,7 +624,10 @@ mod tests {
                     &state,
                     &dir,
                     &file,
-                    crate::host::commands::engine_files::upload_ticket(&state),
+                    crate::host::commands::engine_files::upload_ticket(
+                        &state,
+                        crate::osc::Setting::Hrir,
+                    ),
                 )
             })
         };
@@ -878,7 +883,10 @@ mod tests {
                     &state,
                     &dir,
                     &file,
-                    crate::host::commands::engine_files::upload_ticket(&state),
+                    crate::host::commands::engine_files::upload_ticket(
+                        &state,
+                        crate::osc::Setting::Hrir,
+                    ),
                 )
             })
         }
@@ -1089,7 +1097,7 @@ mod tests {
             &state,
             dir.path(),
             &file,
-            crate::host::commands::engine_files::upload_ticket(&state),
+            crate::host::commands::engine_files::upload_ticket(&state, crate::osc::Setting::Hrir),
         )
         .unwrap_err();
         assert!(refused.contains("no renderer"), "{refused}");

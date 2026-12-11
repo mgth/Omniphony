@@ -693,7 +693,7 @@ impl StudioSpike {
         let job_name = name.clone();
         let job_remote = remote.clone();
         // At the choice, not when the file arrives.
-        let ticket = engine_files::upload_ticket(&self.host);
+        let ticket = engine_files::reserve_choice(&self.host, crate::osc::Setting::Hrir);
         self.start_sofa_job(move || {
             let progress = |bytes: u64, total: Option<u64>| {
                 download.bytes.store(bytes, Ordering::Relaxed);
@@ -722,7 +722,7 @@ impl StudioSpike {
 
     fn upload_sofa_path(&mut self, path: PathBuf, name: String) -> engine_files::UploadTicket {
         // At the choice: a later one wins over this one's upload.
-        let ticket = engine_files::upload_ticket(&self.host);
+        let ticket = engine_files::upload_ticket(&self.host, crate::osc::Setting::Hrir);
         self.upload_sofa_as(path, name, ticket)
     }
 
@@ -862,7 +862,23 @@ impl StudioSpike {
                         // Under the ticket of the download's choice: one
                         // made while it downloaded wins.
                         let upload = match sofa::activate_if_shared_as(&self.host, &path, ticket) {
-                            None => Some(self.upload_sofa_as(path.clone(), name.clone(), ticket)),
+                            None => match ticket.renew(&self.host) {
+                                Some(ticket) => {
+                                    Some(self.upload_sofa_as(path.clone(), name.clone(), ticket))
+                                }
+                                None => {
+                                    if let Some(browser) = &mut self.sofa_browser {
+                                        browser.status(
+                                            format!(
+                                                "Downloaded {name}; not made active: another \
+                                                 HRTF was chosen meanwhile."
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                    return;
+                                }
+                            },
                             Some(true) => None,
                             Some(false) => {
                                 if let Some(browser) = &mut self.sofa_browser {

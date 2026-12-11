@@ -238,13 +238,45 @@ pub struct UploadLink {
     choice: Mutex<()>,
 }
 
+/// The setting a file is chosen for: a choice supersedes earlier choices
+/// for the same setting only (clearing one speaker's filter leaves another
+/// speaker's upload alone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Setting {
+    ObjectClip,
+    CorrectionFilter(i32),
+    /// The binaural source: SOFA, BRIR or a built-in one.
+    Hrir,
+}
+
+/// A choice of a file for a [`Setting`] ([`UploadLink::ticket`],
+/// [`UploadLink::choose`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ticket {
+    n: u64,
+    setting: Setting,
+}
+
+impl Ticket {
+    /// Its number, unique in this run.
+    pub fn number(self) -> u64 {
+        self.n
+    }
+}
+
 #[derive(Default)]
 struct UploadLinkState {
     /// The transfer in progress: the last one begun.
     transfer: u64,
+    /// The setting the transfer in progress (or last done) is for.
+    transfer_for: Option<Setting>,
+    /// Where ticket numbers come from.
+    next: u64,
     /// The last upload the user asked for ([`UploadLink::ticket`]): only it
-    /// may begin a transfer.
+    /// may begin a transfer (the engine takes one at a time).
     latest_ticket: u64,
+    /// The last choice made for each setting: only it may select its file.
+    choices: Vec<(Setting, u64)>,
     /// Its messages the listener has dealt with, sent or not.
     handled: u32,
     /// One of them was not sent on the link of its `begin`.
@@ -274,24 +306,78 @@ impl UploadLink {
     /// A new upload the user asked for: from now on only it may begin a
     /// transfer ([`Self::begin_as`]), so an older one retrying never
     /// supersedes it.
-    pub fn ticket(&self) -> u64 {
+    pub fn ticket(&self, setting: Setting) -> Ticket {
         let mut state = self.state.lock().unwrap();
-        state.latest_ticket += 1;
-        state.latest_ticket
+        let ticket = Self::chosen_locked(&mut state, setting);
+        state.latest_ticket = ticket.n;
+        ticket
     }
 
-    /// A choice the user made now: its ticket, with `select` run before any
-    /// upload that finishes meanwhile may select its own file.
-    pub fn choose<R>(&self, select: impl FnOnce(u64) -> R) -> R {
-        let _choice = self.choice.lock().unwrap();
-        select(self.ticket())
+    /// A new choice for `setting`: the last one for it from now on.
+    fn chosen_locked(state: &mut UploadLinkState, setting: Setting) -> Ticket {
+        state.next += 1;
+        let n = state.next;
+        match state.choices.iter_mut().find(|(s, _)| *s == setting) {
+            Some(entry) => entry.1 = n,
+            None => state.choices.push((setting, n)),
+        }
+        Ticket { n, setting }
     }
 
-    /// Run `select` if `ticket` is still the last choice made, and say
-    /// whether it ran. No newer choice can be made while it runs.
-    pub fn select_if_latest(&self, ticket: u64, select: impl FnOnce()) -> bool {
+    fn is_latest_choice(state: &UploadLinkState, ticket: Ticket) -> bool {
+        state
+            .choices
+            .iter()
+            .any(|&(s, n)| s == ticket.setting && n == ticket.n)
+    }
+
+    /// A choice the user made now for `setting` that needs no upload (a
+    /// path the engine reads, a built-in source, a filter cleared): `select`
+    /// runs before any upload for that setting that finishes meanwhile may
+    /// select its own file, and a transfer under way for it is over (an
+    /// engine that activates a file on its `end` must not get it).
+    pub fn choose<R>(&self, setting: Setting, select: impl FnOnce(Ticket) -> R) -> R {
         let _choice = self.choice.lock().unwrap();
-        if self.state.lock().unwrap().latest_ticket != ticket {
+        let ticket = {
+            let mut state = self.state.lock().unwrap();
+            let ticket = Self::chosen_locked(&mut state, setting);
+            if state.transfer_for == Some(setting) {
+                state.transfer += 1;
+                state.handled = 0;
+                state.lost = false;
+                self.moved.notify_all();
+            }
+            ticket
+        };
+        select(ticket)
+    }
+
+    /// A choice for `setting` made now whose file is not there yet (a
+    /// download): it supersedes earlier choices for the setting, and begins
+    /// nothing until [`Self::renew`]ed.
+    pub fn reserve(&self, setting: Setting) -> Ticket {
+        Self::chosen_locked(&mut self.state.lock().unwrap(), setting)
+    }
+
+    /// A choice taken earlier (a download chosen then, done now) that is
+    /// still the last for its setting becomes an upload asked for now: it
+    /// may begin a transfer. `None` once chosen over.
+    pub fn renew(&self, ticket: Ticket) -> Option<Ticket> {
+        let mut state = self.state.lock().unwrap();
+        if !Self::is_latest_choice(&state, ticket) {
+            return None;
+        }
+        let renewed = Self::chosen_locked(&mut state, ticket.setting);
+        state.latest_ticket = renewed.n;
+        Some(renewed)
+    }
+
+    /// Run `select` if `ticket` is still the last choice made for its
+    /// setting, and say whether it ran. No newer choice can be made while it
+    /// runs.
+    pub fn select_if_latest(&self, ticket: Ticket, select: impl FnOnce()) -> bool {
+        let _choice = self.choice.lock().unwrap();
+        if !Self::is_latest_choice(&self.state.lock().unwrap(), ticket) {
             return false;
         }
         select();
@@ -306,7 +392,9 @@ impl UploadLink {
         // before the revocation has queued its selection before Forget's.
         let _choice = self.choice.lock().unwrap();
         let mut state = self.state.lock().unwrap();
-        state.latest_ticket += 1;
+        state.next += 1;
+        state.latest_ticket = state.next;
+        state.choices.clear();
         state.transfer += 1;
         state.handled = 0;
         state.lost = false;
@@ -316,11 +404,13 @@ impl UploadLink {
     /// Begin a transfer for upload `ticket`, if it is still the latest one
     /// asked for: the number its messages carry. `None` once a newer upload
     /// was asked for. Checked and begun under one lock.
-    pub fn begin_as(&self, ticket: u64) -> Option<u64> {
+    /// Nor once another choice was made for its setting.
+    pub fn begin_as(&self, ticket: Ticket) -> Option<u64> {
         let mut state = self.state.lock().unwrap();
-        if state.latest_ticket != ticket {
+        if state.latest_ticket != ticket.n || !Self::is_latest_choice(&state, ticket) {
             return None;
         }
+        state.transfer_for = Some(ticket.setting);
         Some(Self::begin_locked(&mut state, &self.moved))
     }
 
@@ -329,7 +419,9 @@ impl UploadLink {
     /// for meanwhile is superseded by it.
     pub fn begin(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
-        state.latest_ticket += 1;
+        state.next += 1;
+        state.latest_ticket = state.next;
+        state.transfer_for = None;
         Self::begin_locked(&mut state, &self.moved)
     }
 
@@ -1784,8 +1876,8 @@ mod connection_tests {
     #[test]
     fn a_stale_upload_never_selects_over_a_newer_choice() {
         let link = Arc::new(UploadLink::default());
-        let older = link.ticket();
-        let newer = link.choose(|ticket| ticket);
+        let older = link.ticket(Setting::Hrir);
+        let newer = link.choose(Setting::Hrir, |ticket| ticket);
         assert!(!link.select_if_latest(older, || panic!("stale selection")));
         let order = Arc::new(Mutex::new(Vec::new()));
         let (entered, go) = (mpsc::channel(), mpsc::channel::<()>());
@@ -1803,13 +1895,48 @@ mod connection_tests {
         entered.1.recv().unwrap();
         let chooser = {
             let (link, order) = (link.clone(), order.clone());
-            std::thread::spawn(move || link.choose(|_| order.lock().unwrap().push("choice")))
+            std::thread::spawn(move || {
+                link.choose(Setting::Hrir, |_| order.lock().unwrap().push("choice"))
+            })
         };
         std::thread::sleep(Duration::from_millis(50));
         go.0.send(()).unwrap();
         assert!(worker.join().unwrap());
         chooser.join().unwrap();
         assert_eq!(*order.lock().unwrap(), ["upload", "choice"]);
+    }
+
+    /// A choice supersedes only the choices for its own setting: clearing
+    /// speaker 1's filter leaves speaker 0's upload to select its file. And
+    /// it ends a transfer under way for that setting (an engine that
+    /// activates a file on its `end` must not get it), not another's.
+    #[test]
+    fn a_choice_supersedes_its_own_setting_only() {
+        let link = UploadLink::default();
+        let speaker0 = link.ticket(Setting::CorrectionFilter(0));
+        let transfer = link.begin_as(speaker0).unwrap();
+        link.choose(Setting::CorrectionFilter(1), |_| ());
+        link.choose(Setting::Hrir, |_| ());
+        assert!(link.steady(transfer), "another setting's transfer goes on");
+        assert!(link.select_if_latest(speaker0, || ()));
+
+        let sofa = link.ticket(Setting::Hrir);
+        let transfer = link.begin_as(sofa).unwrap();
+        link.choose(Setting::Hrir, |_| ());
+        assert_eq!(
+            link.settled(transfer, 1, Duration::from_millis(10)),
+            UploadFate::Superseded
+        );
+        assert!(!link.select_if_latest(sofa, || panic!("chosen over")));
+
+        // A download reserved, chosen over before it arrives: it never
+        // becomes an upload. Not chosen over: it does.
+        let download = link.reserve(Setting::Hrir);
+        link.choose(Setting::Hrir, |_| ());
+        assert_eq!(link.renew(download), None);
+        let download = link.reserve(Setting::Hrir);
+        let upload = link.renew(download).expect("still the last choice");
+        assert!(link.begin_as(upload).is_some());
     }
 
     /// Forget while the engine is held offline (no stream to revoke): what
