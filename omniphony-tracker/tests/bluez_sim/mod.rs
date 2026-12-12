@@ -113,6 +113,16 @@ pub struct Device {
     pub slow_replies: Duration,
     /// Reads of its properties are answered this late.
     pub props_delay: Duration,
+    /// Reads of its properties are answered this late only when device
+    /// `.0` of its adapter was read under its new name ([`renamed_after`])
+    /// since the last listing: a slow device a look reaches after the
+    /// renamed one (BlueZ lists in a hash's order, different every time).
+    ///
+    /// [`renamed_after`]: Device::renamed_after
+    pub slow_behind: Option<(u8, Duration)>,
+    /// Read under this name once a discovery on its adapter has run this
+    /// long: renamed after the first look of every window.
+    pub renamed_after: Option<(Duration, String)>,
     /// Fail this many reads of its properties.
     pub fail_props: u32,
     /// Notification registrations outlive the link, and come back with it.
@@ -260,6 +270,9 @@ struct State {
     delayed: Vec<(Instant, Message)>,
     /// Objects removed, whose removal is not signalled yet.
     removed: Vec<String>,
+    /// The devices whose properties were read under a new name since the
+    /// last listing.
+    renamed_reads: Vec<String>,
     /// BlueZ is to leave the bus for this long ([`Sim::restart_bluez`]).
     restart: Option<Duration>,
     stop: bool,
@@ -686,10 +699,14 @@ fn reply_delay(state: &State, msg: &Message) -> Duration {
         return Duration::ZERO;
     };
     let read = msg.interface().as_deref() == Some("org.freedesktop.DBus.Properties");
-    let props = if read {
-        device.props_delay
-    } else {
-        Duration::ZERO
+    let behind = device.slow_behind.as_ref().filter(|(n, _)| {
+        let ahead = format!("{a}/{n:02X}");
+        state.renamed_reads.contains(&ahead)
+    });
+    let props = match (read, behind) {
+        (false, _) => Duration::ZERO,
+        (true, Some((_, delay))) => device.props_delay.max(*delay),
+        (true, None) => device.props_delay,
     };
     device.slow_replies.max(props)
 }
@@ -914,12 +931,18 @@ fn adapter_props(name: &str, adapter: &Adapter) -> PropMap {
     p
 }
 
-fn device_props(adapter: &str, device: &Device, discovering: bool) -> PropMap {
+/// `discovering`: since how long the adapter's longest discovery runs.
+fn device_props(adapter: &str, device: &Device, discovering: Option<Duration>) -> PropMap {
     let mut p = PropMap::new();
     put(&mut p, "Address", device.address.clone());
     put(&mut p, "AddressType", "random".to_string());
-    put(&mut p, "Name", device.name.clone());
-    let alias = device.alias.clone().unwrap_or(device.name.clone());
+    let renamed = renamed(device, discovering);
+    let name = renamed.unwrap_or(&device.name).clone();
+    put(&mut p, "Name", name.clone());
+    let alias = match renamed {
+        Some(_) => name,
+        None => device.alias.clone().unwrap_or(name),
+    };
     put(&mut p, "Alias", alias);
     put(&mut p, "Paired", false);
     put(&mut p, "Bonded", false);
@@ -938,7 +961,7 @@ fn device_props(adapter: &str, device: &Device, discovering: bool) -> PropMap {
         "Adapter",
         dbus::Path::from(format!("/org/bluez/{adapter}")),
     );
-    if discovering && (device.awake || device.rssi_retained) && !device.connected {
+    if discovering.is_some() && (device.awake || device.rssi_retained) && !device.connected {
         put(&mut p, "RSSI", -50_i16);
     }
     p
@@ -952,6 +975,24 @@ fn char_props(uuid: &str, flags: &[&str], service: &str) -> PropMap {
     put(&mut p, "Service", dbus::Path::from(service.to_string()));
     put(&mut p, "MTU", 23_u16);
     p
+}
+
+/// The name the device is read under, if [`Device::renamed_after`] applies.
+fn renamed(device: &Device, discovering: Option<Duration>) -> Option<&String> {
+    device
+        .renamed_after
+        .as_ref()
+        .filter(|(after, _)| discovering.is_some_and(|d| d >= *after))
+        .map(|(_, name)| name)
+}
+
+/// Since how long the adapter's longest discovery runs.
+fn discovering_for(adapter: &Adapter) -> Option<Duration> {
+    adapter
+        .discovering
+        .values()
+        .map(|since| since.elapsed())
+        .max()
 }
 
 /// Whether BlueZ knows the device yet.
@@ -971,13 +1012,14 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
     let client = msg.sender()?.to_string();
     if member == "GetManagedObjects" {
         state.log.push("GetManagedObjects".into());
+        state.renamed_reads.clear();
         let mut objects: HashMap<dbus::Path, HashMap<String, PropMap>> = HashMap::new();
         for (a, adapter) in &state.adapters {
             let one = HashMap::from([("org.bluez.Adapter1".into(), adapter_props(a, adapter))]);
             objects.insert(format!("/org/bluez/{a}").into(), one);
             for (node, device) in &adapter.devices {
                 if listed(adapter, device) {
-                    let props = device_props(a, device, !adapter.discovering.is_empty());
+                    let props = device_props(a, device, discovering_for(adapter));
                     let one = HashMap::from([("org.bluez.Device1".into(), props)]);
                     objects.insert(format!("/org/bluez/{a}/{node}").into(), one);
                 }
@@ -1099,7 +1141,7 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
             _ => Some(msg.method_return()),
         };
     }
-    let discovering = !adapter.discovering.is_empty();
+    let discovering = discovering_for(adapter);
     let off = adapter.off;
     let Some(device) = adapter.devices.get_mut(rest[0]) else {
         return error(msg, UNKNOWN);
@@ -1135,7 +1177,11 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
             return error(msg, FAILED);
         }
         if is_get {
-            return get(device_props(&a, device, discovering));
+            let props = device_props(&a, device, discovering);
+            if renamed(device, discovering).is_some() {
+                state.renamed_reads.push(id);
+            }
+            return get(props);
         }
         match member.as_str() {
             "Connect" => {

@@ -476,16 +476,20 @@ pub async fn scan_for_match(
         let window = Duration::from_secs(opts.scan_secs.max(1));
         let deadline = started + window;
         // The latest view of every match: a look the deadline cut short
-        // updates the ones it reached and keeps the others as last seen, so
-        // the window's end still chooses among all of them.
+        // updates the devices it reached and keeps the matches on devices
+        // still listed it did not reach, as last seen, so the window's end
+        // still chooses among all of them.
         let mut matches: Vec<(Peripheral, bool)> = Vec::new();
         loop {
-            let (seen, complete) =
-                find_matches(adapter, opts, heard.as_ref(), &known, deadline).await?;
-            matches = if complete {
-                seen
-            } else {
-                merge_matches(std::mem::take(&mut matches), seen, |p| p.id())
+            let look = find_matches(adapter, opts, heard.as_ref(), &known, deadline).await?;
+            matches = match look.cut_short {
+                None => look.found,
+                Some(cut) => merge_matches(
+                    std::mem::take(&mut matches),
+                    look.found,
+                    |id| cut.unread(id),
+                    |p| p.id(),
+                ),
             };
             let now = Instant::now();
             let expired = now >= deadline;
@@ -963,33 +967,51 @@ fn advertises(heard: Option<bool>, known_before: bool, rssi: bool) -> bool {
 ///
 /// Within the scan's `deadline`: the listing and each read stop when it
 /// comes (slow devices cannot hold the window open), and what was found by
-/// then is returned, with whether every device listed was looked at.
+/// then is returned, with the devices left unread if not every one listed was
+/// read.
 async fn find_matches(
     adapter: &Adapter,
     opts: &ConnectOptions,
     heard: Option<&Heard>,
     known: &HashSet<PeripheralId>,
     deadline: Instant,
-) -> Result<(Vec<(Peripheral, bool)>, bool), NxError> {
+) -> Result<Look, NxError> {
     let deadline = tokio::time::Instant::from_std(deadline);
     let wanted_name = opts.name_contains.to_lowercase();
     let Ok(listed) = tokio::time::timeout_at(deadline, adapter.peripherals()).await else {
-        return Ok((Vec::new(), false));
+        return Ok(Look {
+            found: Vec::new(),
+            cut_short: Some(CutShort::Unlisted),
+        });
     };
     let listed = listed?;
     if let Some(addr) = &opts.address {
         let found = listed.into_iter().find(|p| addr.names(p));
-        return Ok((found.map(|p| (p, true)).into_iter().collect(), true));
+        return Ok(Look {
+            found: found.map(|p| (p, true)).into_iter().collect(),
+            cut_short: None,
+        });
     }
     let mut found = Vec::new();
-    for p in listed {
+    // Listed but not read (a failed read says nothing): a match an earlier
+    // look made is only kept on one of these when this look is cut short,
+    // not on a device read as no longer matching, nor one no longer listed.
+    let mut unread = Vec::new();
+    let mut listed = listed.into_iter();
+    while let Some(p) = listed.next() {
         let Ok(props) = tokio::time::timeout_at(deadline, properties(&p)).await else {
-            return Ok((found, false));
+            unread.extend(std::iter::once(p).chain(listed).map(|p| p.id()));
+            return Ok(Look {
+                found,
+                cut_short: Some(CutShort::Unread(unread)),
+            });
         };
-        if let Some(props) = props
-            && name_matches(&props, &wanted_name)
-        {
-            let id = p.id();
+        let Some(props) = props else {
+            unread.push(p.id());
+            continue;
+        };
+        let id = p.id();
+        if name_matches(&props, &wanted_name) {
             let advertised = advertises(
                 heard.map(|h| h.contains(&id)),
                 known.contains(&id),
@@ -1002,19 +1024,53 @@ async fn find_matches(
             found.push((p, live));
         }
     }
-    Ok((found, true))
+    Ok(Look {
+        found,
+        cut_short: None,
+    })
 }
 
-/// `kept` updated by a look the deadline cut short: the matches it reached
-/// as it saw them, then the others as last seen.
+/// What one look at an adapter's devices found.
+struct Look {
+    /// The matches, and whether each is live.
+    found: Vec<(Peripheral, bool)>,
+    /// Whether the deadline cut the look short, and where. `None`: every
+    /// device listed was read (or its read failed).
+    cut_short: Option<CutShort>,
+}
+
+/// Where the deadline cut a look short.
+enum CutShort {
+    /// Before the listing came: nothing is known of any device.
+    Unlisted,
+    /// Among the reads: the devices listed and not read.
+    Unread(Vec<PeripheralId>),
+}
+
+impl CutShort {
+    /// Whether the look left `id` unread, so a match made on it before is
+    /// kept as last seen.
+    fn unread(&self, id: &PeripheralId) -> bool {
+        match self {
+            CutShort::Unlisted => true,
+            CutShort::Unread(unread) => unread.contains(id),
+        }
+    }
+}
+
+/// `kept` updated by a look the deadline cut short: the matches it found as
+/// it saw them, then the kept ones on devices it left `unread` (one it read
+/// and found no longer matching, or no longer listed, is dropped).
 fn merge_matches<P, I: PartialEq>(
     kept: Vec<(P, bool)>,
     seen: Vec<(P, bool)>,
+    unread: impl Fn(&I) -> bool,
     id: impl Fn(&P) -> I,
 ) -> Vec<(P, bool)> {
     let mut merged = seen;
     for (p, live) in kept {
-        if !merged.iter().any(|(q, _)| id(q) == id(&p)) {
+        let i = id(&p);
+        if unread(&i) && !merged.iter().any(|(q, _)| id(q) == i) {
             merged.push((p, live));
         }
     }
@@ -1030,12 +1086,29 @@ mod tests {
         let kept = vec![(1, false), (2, false), (3, true)];
         // Reached 2 (now live) and a new 4, not 1 nor 3.
         let seen = vec![(2, true), (4, false)];
-        let merged = merge_matches(kept, seen, |p| *p);
+        let merged = merge_matches(kept, seen, |i| [1, 3].contains(i), |p| *p);
         assert_eq!(merged, vec![(2, true), (4, false), (1, false), (3, true)]);
         assert_eq!(
-            merge_matches(Vec::new(), vec![(5, true)], |p| *p),
+            merge_matches(Vec::new(), vec![(5, true)], |_| true, |p| *p),
             vec![(5, true)]
         );
+    }
+
+    #[test]
+    fn a_look_cut_short_drops_the_matches_it_read_as_no_longer_matching() {
+        let kept = vec![(1, true), (2, false), (3, false)];
+        // Read 1 (renamed: no match) and 2 (still a match), not 3.
+        let seen = vec![(2, true)];
+        let merged = merge_matches(kept, seen, |i| *i == 3, |p| *p);
+        assert_eq!(merged, vec![(2, true), (3, false)]);
+    }
+
+    #[test]
+    fn a_look_cut_short_drops_the_matches_no_longer_listed() {
+        let kept = vec![(1, false), (2, false)];
+        // 1 is gone from the listing; 2 listed, not read.
+        let merged = merge_matches(kept, Vec::new(), |i| *i == 2, |p| *p);
+        assert_eq!(merged, vec![(2, false)]);
     }
 
     #[test]

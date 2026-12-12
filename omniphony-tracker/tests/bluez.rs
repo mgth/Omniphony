@@ -1736,6 +1736,31 @@ fn a_cached_sleeping_tracker_gets_its_connection_when_a_short_window_ends() {
         .unwrap_or_else(|| panic!("no connection asked for\n{}", sim.log()));
 }
 
+/// A sleeping tracker renamed after a window's first look, read again under
+/// its new name by a look the deadline then cuts short (on a slow device
+/// reached after it): it is no longer a match, and no connection is asked
+/// for it. Every window renames it again; BlueZ's listing order varies, so
+/// several windows have a look reach it first.
+#[test]
+fn a_tracker_renamed_during_a_short_window_is_not_connected() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.awake = false;
+        d.renamed_after = Some((SECOND / 4, "Other".into()));
+    });
+    sim.device("hci0", 2, |d| {
+        d.name = "Speaker".into();
+        d.slow_behind = Some((1, 5 * SECOND));
+    });
+    let _helper = Helper::start(&sim, &["--nx-scan-secs", "2"]);
+    wait(40 * SECOND, || {
+        sim.calls("StartDiscovery hci0") >= 9 || sim.calls("Connect hci0/01") > 0
+    })
+    .unwrap_or_else(|| panic!("windows not ending\n{}", sim.log()));
+    let log = sim.log();
+    assert_eq!(sim.calls("Connect hci0/01"), 0, "{log}");
+}
+
 /// A connection asked for and given up on, whose cancel is refused at the
 /// session's end and before the next tracker, is cancelled while that next
 /// tracker streams; the tracker waking later does not leave its link up.
