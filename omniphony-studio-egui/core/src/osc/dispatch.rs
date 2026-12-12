@@ -208,8 +208,8 @@ pub struct Live {
     /// Counts the outcomes received, so an uploader tells the ones after its
     /// `begin` from earlier ones.
     pub file_upload_seq: u64,
-    /// The engine's refusals of this Studio's upload messages (a `begin` its
-    /// role may not send, say), each with its place in
+    /// The engine's refusals of this Studio's upload `begin` (its role may
+    /// not send one, say), each with its place in
     /// [`Self::upload_refusal_seq`]: they come as control errors, with no
     /// outcome of the upload, and the uploader stops on them.
     pub upload_refusals: std::collections::VecDeque<(u64, String)>,
@@ -1143,15 +1143,11 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             code,
             message,
         } => {
-            // A refused upload message: its uploader stops on it, whether or
-            // not the log line below repeats.
-            if [
-                crate::osc_contract::CONTROL_FILE_UPLOAD_BEGIN,
-                crate::osc_contract::CONTROL_FILE_UPLOAD_CHUNK,
-                crate::osc_contract::CONTROL_FILE_UPLOAD_END,
-            ]
-            .contains(&address.as_str())
-            {
+            // A refused upload `begin`: its uploader stops on it, whether or
+            // not the log line below repeats. A refused chunk or end says
+            // nothing more (a `begin` refused is refused first), and may be
+            // an earlier attempt's, late: it must not end a newer one.
+            if address == crate::osc_contract::CONTROL_FILE_UPLOAD_BEGIN {
                 live.upload_refusal_seq += 1;
                 if live.upload_refusals.len() >= RECENT_FILE_UPLOADS {
                     live.upload_refusals.pop_front();

@@ -383,8 +383,14 @@ pub fn upload(
 ) -> Result<(String, u32), String> {
     let name = store_name(path)?;
     // Uploads are an admin's (the engine's remote policy): a Studio paired
-    // with another role is told so now, not after sending the file.
-    if let Some(role) = state.stats.remote.session().role
+    // with another role is told so now, not after sending the file. Only
+    // once registered with the engine now chosen: until then, the role is
+    // the last link's.
+    if state
+        .stats
+        .registered
+        .load(std::sync::atomic::Ordering::Relaxed)
+        && let Some(role) = state.stats.remote.session().role
         && role != "admin"
     {
         return Err(format!(
@@ -1119,6 +1125,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("left.wav");
         std::fs::write(&path, b"RIFF....WAVE").unwrap();
+        state
+            .stats
+            .registered
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         state.stats.remote.set_session(crate::osc::secure::Session {
             role: Some("operator".into()),
             error: None,
