@@ -151,7 +151,9 @@ jobs:
       # ── Platform dependencies ─────────────────────────────────────────────
       # What the renderer workspace links: PipeWire for the output and input
       # backends, ALSA, xkbcommon and Wayland, and libclang for the bindgen
-      # run in pipewire-sys and libspa-sys. All from Ubuntu's own archive.
+      # run in pipewire-sys and libspa-sys. D-Bus for the head-tracker
+      # helper's Bluetooth source (btleplug, through libdbus-sys). All from
+      # Ubuntu's own archive.
       - name: Install Linux system dependencies
         run: |
           # `apt-get update` can hang rather than fail when a mirror is
@@ -176,12 +178,14 @@ jobs:
           done
           for attempt in 1 2 3; do
             if sudo apt-get install -y \
+              dbus-daemon \
               libpipewire-0.3-dev \
               libasound2-dev \
               libxkbcommon-dev \
               libwayland-dev \
               libclang-dev \
               clang \
+              libdbus-1-dev \
               pkg-config; then
               break
             fi
@@ -310,7 +314,11 @@ jobs:
       # The head-tracker helper the engine starts as a child process: a
       # workspace of its own (so the Bluetooth stack is never linked into the
       # renderer), shipped next to orender and liborender. Its end-to-end
-      # tests spawn the built binary on loopback; no tracker is needed.
+      # tests spawn the built binary on loopback and against a simulated BlueZ
+      # (tests/bluez.rs, on a private dbus-daemon); no tracker is needed. Both
+      # feature sets are tested: the default one (the `nx` Bluetooth source,
+      # btleplug and tokio, what the releases ship) and the `sony`-only one
+      # without them.
       - name: Build the head-tracker helper
         working-directory: omniphony-tracker
         run: cargo build --locked
@@ -318,6 +326,10 @@ jobs:
       - name: Test the head-tracker helper
         working-directory: omniphony-tracker
         run: cargo test --locked
+
+      - name: Test the head-tracker helper without the Bluetooth source
+        working-directory: omniphony-tracker
+        run: cargo test --locked --no-default-features
 
       # ── C ABI smoke test (liborender) ──────────────────────────────────────
       # Compile and run the header/link smoke test against the debug cdylib
@@ -672,12 +684,15 @@ jobs:
         working-directory: omniphony-studio-egui
         run: cargo test --workspace --locked --no-fail-fast
 
-      # The head-tracker helper ships beside orender here too. No tracker is
-      # needed by the tests.
+      # The head-tracker helper ships beside orender here too; its default
+      # build takes btleplug's CoreBluetooth backend, which only this job
+      # compiles. No tracker is needed by the tests.
       - name: Test the head-tracker helper (macOS arm64)
         if: ${{ !cancelled() }}
         working-directory: omniphony-tracker
-        run: cargo test --locked --no-fail-fast
+        run: |
+          cargo test --locked --no-fail-fast --no-default-features
+          cargo test --locked --no-fail-fast
 
   build-windows:
     # Not on a draft, and under another name then (see the top of this file).
@@ -766,8 +781,17 @@ jobs:
         working-directory: omniphony-studio-egui
         run: cargo test --workspace --locked --no-fail-fast
 
-      # The head-tracker helper ships beside orender here too. No tracker is
-      # needed by the tests.
+      # The head-tracker helper ships beside orender here too; its default
+      # build takes btleplug's WinRT backend, which only this job compiles.
+      # No tracker is needed by the tests. The default build runs last, so
+      # the executable the import check below reads is the shipped one.
+      # Two steps, not two lines of one: PowerShell takes the step's exit
+      # code from its last command, so a failed first run would pass.
+      - name: Test the head-tracker helper without the Bluetooth source (Windows x64)
+        if: ${{ !cancelled() }}
+        working-directory: omniphony-tracker
+        run: cargo test --locked --no-fail-fast --no-default-features
+
       - name: Test the head-tracker helper (Windows x64)
         if: ${{ !cancelled() }}
         working-directory: omniphony-tracker
@@ -843,13 +867,14 @@ jobs:
         run: git ls-files -z | xargs -0 touch -c
 
       # PipeWire for the output and input backends; libclang for the
-      # bindgen run in pipewire-sys and libspa-sys. Bounded and retried for
-      # the same reasons as the x64 job's install.
+      # bindgen run in pipewire-sys and libspa-sys; D-Bus for the head-tracker
+      # helper's Bluetooth source. Bounded and retried for the same reasons
+      # as the x64 job's install.
       - name: Install Linux system dependencies
         run: |
           for attempt in 1 2 3; do
             if sudo timeout 180 apt-get update \
-              && sudo apt-get install -y libpipewire-0.3-dev libclang-dev clang pkg-config; then
+              && sudo apt-get install -y libpipewire-0.3-dev libclang-dev clang libdbus-1-dev dbus-daemon pkg-config; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -887,7 +912,9 @@ jobs:
       - name: Test the head-tracker helper (Linux arm64)
         if: ${{ !cancelled() }}
         working-directory: omniphony-tracker
-        run: cargo test --locked --no-fail-fast
+        run: |
+          cargo test --locked --no-fail-fast --no-default-features
+          cargo test --locked --no-fail-fast
 
   lint:
     # Not on a draft, and under another name then (see the top of this file).
