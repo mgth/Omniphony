@@ -210,6 +210,13 @@ async fn sessions(
             s.message = None;
         });
 
+        // The tracker about to be used again: a retry still queued for its
+        // link is not sent behind the session that reuses that link.
+        let reused =
+            releases.adopt(|r| matches!(r, Release::Link { address: a, .. } if *a == address));
+        if until_shutdown(shutdown, reused).await.is_none() {
+            break;
+        }
         // A link made here and left up by a release that failed is not this
         // tracker's: released before another one is brought up. So is a
         // discovery whose stop failed.
@@ -509,15 +516,16 @@ fn retry_beside(releases: &mut Releases, o: &Opened) {
         return;
     }
     let generation = state.generation;
+    let address = ble::device_address(&o.peripheral);
     let queued = releases.holds(|r| {
-        matches!(r, Release::Link { link, generation: g, .. }
-            if *g == generation && link.same(&o.link))
+        matches!(r, Release::Link { generation: g, address: a, .. }
+            if *g == generation && *a == address)
     });
     if !queued {
         releases.push(Release::Link {
             link: o.link.clone(),
             generation,
-            address: ble::device_address(&o.peripheral),
+            address,
         });
     }
 }

@@ -1008,8 +1008,9 @@ fn an_exit_releases_every_link_made_here_at_once() {
         let sim = Sim::new(&["hci0"]);
         sim.device("hci0", 1, |d| {
             d.refuse_notify = u32::MAX;
-            // On the failed subscription, and before the next tracker.
-            d.refuse_disconnect = 2;
+            // On the failed subscription, and by every retry until the next
+            // tracker streams.
+            d.refuse_disconnect = 5;
         });
         sim.device("hci0", 2, |d| d.found_after = Some(SECOND));
         let helper = Helper::start(&sim, &[]);
@@ -1602,18 +1603,25 @@ fn wire_values_go_through_in_both_directions() {
 #[test]
 fn a_link_left_up_is_released_while_the_next_tracker_streams() {
     let sim = Sim::new(&["hci0"]);
+    // Refused more often than the session boundaries ask: the last ones are
+    // asked while the second tracker streams.
     sim.device("hci0", 1, |d| {
         d.refuse_notify = u32::MAX;
-        d.refuse_disconnect = 2;
+        d.refuse_disconnect = 5;
     });
     sim.device("hci0", 2, |d| d.found_after = Some(SECOND));
     let helper = Helper::start(&sim, &[]);
     helper.first_pose(&sim, 20 * SECOND);
     let streaming = Instant::now();
-    wait(6 * SECOND, || !sim.connected("hci0", 1))
+    assert!(
+        sim.connected("hci0", 1),
+        "released before streaming\n{}",
+        sim.log()
+    );
+    wait(30 * SECOND, || !sim.connected("hci0", 1))
         .unwrap_or_else(|| panic!("first link left up\n{}", sim.log()));
     let log = sim.log();
-    assert_eq!(sim.calls("Disconnect hci0/01"), 3, "{log}");
+    assert_eq!(sim.calls("Disconnect hci0/01"), 6, "{log}");
     assert!(sim.connected("hci0", 2), "{log}");
     std::thread::sleep(SECOND / 2);
     assert!(
@@ -1660,4 +1668,28 @@ fn a_discovery_in_progress_not_ours_moves_to_the_next_adapter() {
         "first pose after {took:?}\n{}",
         sim.log()
     );
+}
+
+/// A link made here whose release was refused until the next session took
+/// it up again (the same tracker, still connected) is not released behind
+/// that session by the retry still queued for it.
+#[test]
+fn a_link_taken_up_again_is_not_released_by_its_queued_retry() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.refuse_notify = 1;
+        // Every release asked before the tracker is taken up again.
+        d.refuse_disconnect = 3;
+    });
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 20 * SECOND);
+    let streaming = Instant::now();
+    let asked = sim.calls("Disconnect hci0/01");
+    std::thread::sleep(8 * SECOND);
+    let log = sim.log();
+    assert_eq!(sim.calls("Connect hci0/01"), 1, "taken up again\n{log}");
+    assert_eq!(sim.calls("Disconnect hci0/01"), asked, "{log}");
+    assert!(sim.connected("hci0", 1), "{log}");
+    assert!(helper.poses_since(streaming + 7 * SECOND) > 10, "{log}");
+    helper.stop();
 }

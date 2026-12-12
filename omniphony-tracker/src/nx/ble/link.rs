@@ -299,11 +299,6 @@ impl DeviceLink {
             .unwrap_or_else(|| Err(NxError::Bus("the device watch ended".into())))
     }
 
-    /// Whether `other` follows the same device as this one.
-    pub fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-    }
-
     /// Register for the notifications of the device's characteristic `uuid`
     /// under service `service` ([`Registration`]). Dropped before it is
     /// done (a shutdown), the registration made meanwhile is dropped too.
