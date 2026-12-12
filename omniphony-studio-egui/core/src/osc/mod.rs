@@ -961,7 +961,11 @@ fn listener_loop(
         // when it is dropped (a revoked stream's queue), which is quick and
         // must not reach the next link.
         let turn = Instant::now();
+        // Closing: whatever is queued goes first, all of it (a last stop of
+        // the test signal among it), as before the turns were bounded.
+        let stopping = stop.cancelled();
         let send_now = !control_backlog
+            || stopping
             || drop_queued_sends
             || !received
             || turns_without_control + 1 >= RECEIVE_FIRST;
@@ -1122,7 +1126,7 @@ fn listener_loop(
                     }
                 }
             }
-            if turn.elapsed() >= CONTROL_TURN && !drop_queued_sends {
+            if turn.elapsed() >= CONTROL_TURN && !drop_queued_sends && !stopping {
                 control_backlog = true;
                 break;
             }
@@ -1138,7 +1142,9 @@ fn listener_loop(
         drop_queued_sends = false;
 
         stats.stream_link.store(link.is_stream(), Ordering::Relaxed);
-        if stop.cancelled() {
+        // Closing with messages left by a turn bounded before it knew: one
+        // more turn sends them.
+        if stop.cancelled() && !control_backlog {
             stats.registered.store(false, Ordering::Relaxed);
             stats.stream_link.store(false, Ordering::Relaxed);
             stats.send_window.close();
@@ -1146,7 +1152,8 @@ fn listener_loop(
             link.close();
             return;
         }
-        if let Some(addr) = register {
+        // The turn left to a closing listener only sends what is queued.
+        if let Some(addr) = register.filter(|_| !stop.cancelled()) {
             let now = Instant::now();
             // On datagrams with a renderer on this machine: try the stream
             // again on a timer of its own. Nothing else would once the
@@ -3045,6 +3052,59 @@ mod stream_link_tests {
             "heard after {heard_at} of {MESSAGES} messages"
         );
         worker.shutdown();
+    }
+
+    /// Closing while a slowed link still has messages queued: they all go
+    /// before the link is closed, the last one (a stop of the test signal)
+    /// included, as before the turns were bounded (review remark 62).
+    #[test]
+    fn closing_sends_what_is_still_queued() {
+        let engine = FakeEngine::new(true);
+        let (stats, tx, mut worker) = start(&engine);
+        let mut stream = engine.accept(Duration::from_secs(5)).unwrap();
+        for _ in 0..3 {
+            read_message(&mut stream).expect("the session opens");
+        }
+        send_message(
+            &mut stream,
+            crate::osc_contract::HEARTBEAT_ACK,
+            vec![OscType::Int(7), OscType::Int(0)],
+        );
+        wait_for("registered", || stats.registered.load(Ordering::Relaxed));
+
+        const MESSAGES: usize = 200;
+        let blob = vec![0u8; 128 * 1024];
+        for _ in 0..MESSAGES {
+            tx.send(Control::Send {
+                address: "/test/bulk".into(),
+                args: vec![OscType::Blob(blob.clone())],
+            })
+            .unwrap();
+        }
+        tx.send(Control::Send {
+            address: "/test/last".into(),
+            args: vec![],
+        })
+        .unwrap();
+        // The engine reads nothing for a while: the listener's turns end
+        // with messages left, then it is told to close.
+        std::thread::sleep(Duration::from_millis(300));
+        let closing = std::thread::spawn(move || worker.shutdown());
+        let mut bulk = 0;
+        let mut last = false;
+        while let Some(message) = read_message(&mut stream) {
+            match message.addr.as_str() {
+                "/test/bulk" => bulk += 1,
+                "/test/last" => {
+                    last = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        closing.join().unwrap();
+        assert_eq!(bulk, MESSAGES, "what came before");
+        assert!(last, "the last message goes before the link is closed");
     }
 
     /// No stream at the engine's port: datagrams, as before revision 2.
