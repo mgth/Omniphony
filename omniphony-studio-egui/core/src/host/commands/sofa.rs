@@ -70,7 +70,7 @@ pub fn sanitize(rel: &str) -> Result<String, String> {
     Ok(rel.to_string())
 }
 
-fn agent() -> Result<ureq::Agent, String> {
+fn agent() -> Result<crate::host::https::Client, String> {
     crate::host::https::agent(
         std::time::Duration::from_secs(10),
         std::time::Duration::from_secs(60),

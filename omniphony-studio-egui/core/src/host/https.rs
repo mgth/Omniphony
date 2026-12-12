@@ -140,8 +140,23 @@ fn client_config() -> Result<Arc<ClientConfig>, String> {
 }
 
 /// An HTTPS client that speaks [`POLICY`].
-pub fn agent(connect: Duration, read: Duration) -> Result<ureq::Agent, String> {
-    Ok(agent_with(client_config()?, connect, read))
+///
+/// It wraps the `ureq` agent rather than handing it out, so no code outside
+/// this module has a reason to name `ureq` at all, and the guard test can
+/// refuse every mention of it there.
+#[derive(Clone)]
+pub struct Client(ureq::Agent);
+
+impl Client {
+    /// A GET request to `url`, sent with `.call()`.
+    pub fn get(&self, url: &str) -> ureq::Request {
+        self.0.get(url)
+    }
+}
+
+/// A [`Client`] with these timeouts.
+pub fn agent(connect: Duration, read: Duration) -> Result<Client, String> {
+    Ok(Client(agent_with(client_config()?, connect, read)))
 }
 
 fn agent_with(config: Arc<ClientConfig>, connect: Duration, read: Duration) -> ureq::Agent {
@@ -342,12 +357,43 @@ mod tests {
         );
     }
 
+    /// The lines of `text` that mention `ureq` as a word: a path, an import,
+    /// a rename, a glob or a comment alike.
+    fn ureq_mentions(text: &str) -> Vec<usize> {
+        let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let bytes = text.as_bytes();
+        text.match_indices("ureq")
+            .filter(|(at, _)| {
+                let before = at.checked_sub(1).map(|i| bytes[i]);
+                let after = bytes.get(at + 4).copied();
+                !before.is_some_and(ident) && !after.is_some_and(ident)
+            })
+            .map(|(at, _)| text[..at].lines().count().max(1))
+            .collect()
+    }
+
+    #[test]
+    fn ureq_mentions_catches_every_way_in() {
+        for (source, line) in [
+            ("use ureq::Agent;\nfn f() { Agent::new(); }", 1),
+            ("use ureq::Agent as Client;\nfn f() { Client::new(); }", 1),
+            ("use ureq::{AgentBuilder};", 1),
+            ("use ureq::*;", 1),
+            ("use ureq as http;", 1),
+            ("fn f() { let _ = ureq::Agent::new(); }", 1),
+            ("fn f() {\n    ureq::get(\"http://x/\");\n}", 2),
+            ("fn f() -> ureq::Agent { todo!() }", 1),
+        ] {
+            assert_eq!(ureq_mentions(source), [line], "{source}");
+        }
+        assert!(ureq_mentions("let sureq = 1; let ureq_like = 2;").is_empty());
+    }
+
     /// Nothing else in the Studio builds an HTTP client or uses ureq's default
-    /// one, which would leave the policy and `https_only` behind. Every
-    /// source of the workspace (the app, the core, the scene, the examples)
-    /// may name ureq only as the type `ureq::Agent` that [`agent`] returns:
-    /// any other path, an import, a rename or a glob is refused, so a new way
-    /// in cannot slip past a list of known constructors.
+    /// one, which would leave the policy and `https_only` behind. No source of
+    /// the workspace (the app, the core, the scene, the examples) other than
+    /// this module mentions `ureq`: callers hold a [`Client`], so a mention
+    /// elsewhere can only be a new way around it.
     #[test]
     fn only_this_module_builds_clients() {
         let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -358,34 +404,17 @@ mod tests {
             .filter(|dir| dir.is_dir())
             .collect();
         assert!(stack.len() >= 3, "workspace layout moved: {stack:?}");
-        let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
         let mut offenders = Vec::new();
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     stack.push(path);
-                    continue;
-                }
-                if path.extension().is_none_or(|e| e != "rs")
-                    || path == core.join("src/host/https.rs")
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && path != core.join("src/host/https.rs")
                 {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).unwrap();
-                let bytes = text.as_bytes();
-                for (at, _) in text.match_indices("ureq") {
-                    let before = at.checked_sub(1).map(|i| bytes[i]);
-                    let after = bytes.get(at + 4).copied();
-                    if before.is_some_and(ident) || after.is_some_and(ident) {
-                        continue; // part of another identifier
-                    }
-                    let rest = &text[at..];
-                    let allowed = rest.strip_prefix("ureq::Agent").is_some_and(|tail| {
-                        !tail.starts_with("::") && !tail.bytes().next().is_some_and(ident)
-                    });
-                    if !allowed {
-                        let line = text[..at].lines().count().max(1);
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for line in ureq_mentions(&text) {
                         offenders.push(format!("{}:{line}", path.display()));
                     }
                 }
@@ -393,8 +422,7 @@ mod tests {
         }
         assert!(
             offenders.is_empty(),
-            "build HTTP clients with host::https::agent, and name ureq only as \
-             `ureq::Agent`: {offenders:?}"
+            "use host::https::agent, and leave ureq to that module: {offenders:?}"
         );
     }
 
