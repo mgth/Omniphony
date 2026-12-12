@@ -14,7 +14,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -33,13 +33,28 @@ use runtime_control::remote_policy::Role;
 /// only that connection.
 const INBOUND_QUEUE: usize = 1024;
 
+/// The most one stream connection may hold in [`INBOUND_QUEUE`], in bytes,
+/// before its reader waits for the listener to dispatch some (one packet,
+/// however large, always goes). Without it one connection uploading to slow
+/// storage could fill the queue with hundreds of MB of chunks, and every
+/// client's heartbeat and control would wait behind them; with it, TCP
+/// slows that client down instead, and the others wait at most for this
+/// much of it.
+pub(crate) const STREAM_BACKLOG: usize = 4 << 20;
+
 /// How often the receive and accept threads look at the stop flag.
 const POLL: Duration = Duration::from_millis(50);
 
 /// What the listener is fed, in order.
 pub(crate) enum Inbound {
-    /// One packet, and who sent it.
-    Packet { bytes: Vec<u8>, from: Peer },
+    /// One packet, and who sent it. `credit`, for a stream connection, is
+    /// its share of [`STREAM_BACKLOG`], given back when the packet is
+    /// dropped: once dispatched.
+    Packet {
+        bytes: Vec<u8>,
+        from: Peer,
+        credit: Option<Credit>,
+    },
     /// A stream connection ended. Queued by its reader after the last packet
     /// it read, so the listener learns of it once it has dispatched them
     /// all, and never before.
@@ -188,6 +203,7 @@ fn receive_datagrams(socket: &UdpSocket, tx: SyncSender<Inbound>, stop: Arc<Atom
                 let packet = Inbound::Packet {
                     bytes: buf[..len].to_vec(),
                     from: Peer::Udp(src),
+                    credit: None,
                 };
                 match tx.try_send(packet) {
                     Ok(()) => {}
@@ -284,12 +300,17 @@ fn read_stream(
     tx: SyncSender<Inbound>,
     clients: Arc<OscClientRegistry>,
 ) {
+    let backlog = Arc::new(Backlog::default());
     loop {
         match read_frame(&mut stream, STREAM_PACKET_MAX) {
             Ok(Some(bytes)) => {
+                let Some(credit) = backlog.take(bytes.len(), || peer.is_closed()) else {
+                    break;
+                };
                 let packet = Inbound::Packet {
                     bytes,
                     from: Peer::Tcp(Arc::clone(&peer)),
+                    credit: Some(credit),
                 };
                 if tx.send(packet).is_err() {
                     break;
@@ -311,6 +332,48 @@ fn read_stream(
     // the listener has dispatched everything queued above. No listener left
     // to tell is no state left to drop.
     let _ = tx.send(Inbound::Closed(Peer::Tcp(peer)));
+}
+
+/// What one stream connection has queued for the listener and not yet seen
+/// dispatched, in bytes.
+#[derive(Default)]
+pub(crate) struct Backlog {
+    held: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Backlog {
+    /// Room for `bytes` more: waits while the connection holds
+    /// [`STREAM_BACKLOG`] already (one packet always fits), and gives up
+    /// once `closed` says the connection went.
+    fn take(self: &Arc<Self>, bytes: usize, closed: impl Fn() -> bool) -> Option<Credit> {
+        let mut held = self.held.lock().unwrap();
+        while *held > 0 && *held + bytes > STREAM_BACKLOG {
+            if closed() {
+                return None;
+            }
+            held = self.freed.wait_timeout(held, POLL).unwrap().0;
+        }
+        *held += bytes;
+        Some(Credit {
+            backlog: Arc::clone(self),
+            bytes,
+        })
+    }
+}
+
+/// A packet's share of its connection's [`Backlog`], given back on drop.
+pub(crate) struct Credit {
+    backlog: Arc<Backlog>,
+    bytes: usize,
+}
+
+impl Drop for Credit {
+    fn drop(&mut self) {
+        let mut held = self.backlog.held.lock().unwrap();
+        *held -= self.bytes;
+        self.backlog.freed.notify_all();
+    }
 }
 
 // ── The authenticated listener (docs/remote-control.md, part B) ───────────
@@ -617,4 +680,46 @@ fn serve_remote(
         peer.id()
     );
     read_stream(reader, peer, tx, clients);
+}
+
+#[cfg(test)]
+mod backlog_tests {
+    use super::*;
+
+    /// A stream connection holds no more than [`STREAM_BACKLOG`] of the
+    /// listener's queue: its reader waits until dispatched packets give
+    /// their share back, and gives up once the connection is closed.
+    #[test]
+    fn a_connection_holds_no_more_than_its_backlog() {
+        let backlog = Arc::new(Backlog::default());
+        let never = || false;
+        // One packet always goes, however large.
+        let big = backlog.take(2 * STREAM_BACKLOG, never).unwrap();
+        drop(big);
+        let half = STREAM_BACKLOG / 2;
+        let first = backlog.take(half, never).unwrap();
+        let second = backlog.take(half, never).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiting = {
+            let backlog = Arc::clone(&backlog);
+            std::thread::spawn(move || {
+                let third = backlog.take(1, || false);
+                tx.send(()).unwrap();
+                third
+            })
+        };
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "full: the reader waits"
+        );
+        drop(first);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("dispatched: it goes on");
+        drop(waiting.join().unwrap().unwrap());
+        // Full again, and closed while it waits: it gives up.
+        let fourth = backlog.take(half, never).unwrap();
+        assert!(backlog.take(half, || true).is_none());
+        drop((second, fourth));
+        assert_eq!(*backlog.held.lock().unwrap(), 0);
+    }
 }

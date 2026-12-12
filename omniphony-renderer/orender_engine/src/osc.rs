@@ -985,7 +985,13 @@ impl OscSender {
                         // replaced since: what it queued before is dropped,
                         // never dispatched with the role it no longer has.
                         Ok(inbound::Inbound::Packet { from, .. }) if from.is_revoked() => {}
-                        Ok(inbound::Inbound::Packet { bytes, from }) => {
+                        // The credit goes back once the packet is dispatched,
+                        // at the end of this arm.
+                        Ok(inbound::Inbound::Packet {
+                            bytes,
+                            from,
+                            credit: _credit,
+                        }) => {
                             let src = &from;
                             let len = bytes.len();
                             match decode::decode_datagram(&bytes) {

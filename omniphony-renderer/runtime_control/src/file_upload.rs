@@ -55,6 +55,10 @@ use renderer::managed_files::{self, Store};
 use crate::osc::{BroadcastUpdate, BroadcastValue, ControlEffects, parse_string_arg};
 use crate::osc_contract as c;
 
+/// How much of an upload is written between two flushes to storage: what
+/// the flush at its end may still have to write, on the control thread.
+pub const SYNC_EVERY: u64 = 4 << 20;
+
 /// How long the listener may wait, in all, without accepting a chunk of a
 /// transfer before dropping it: the HRTF upload's.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -68,6 +72,8 @@ struct Upload<O> {
     id: String,
     total: u64,
     written: u64,
+    /// What of `written` was last flushed to storage.
+    synced: u64,
     chunks: u32,
     dir: PathBuf,
     /// The staging file, until it takes the upload's name.
@@ -353,6 +359,7 @@ impl<O: PartialEq> FileUpload<O> {
                     id: id.clone(),
                     total,
                     written: 0,
+                    synced: 0,
                     chunks: 0,
                     dir,
                     part: Some(part),
@@ -405,7 +412,22 @@ impl<O: PartialEq> FileUpload<O> {
         } else if data.len() as u64 > upload.total - upload.written {
             Some("more bytes than announced".to_string())
         } else {
-            upload.file.write_all(data).err().map(|e| e.to_string())
+            upload
+                .file
+                .write_all(data)
+                .and_then(|()| {
+                    // Flushed as it comes, a little at a time: the end's
+                    // flush, on the control thread every client waits on,
+                    // is then of the last few MB only, not of the file.
+                    let written = upload.written + data.len() as u64;
+                    if written - upload.synced >= SYNC_EVERY {
+                        upload.file.sync_data()?;
+                        upload.synced = written;
+                    }
+                    Ok(())
+                })
+                .err()
+                .map(|e| e.to_string())
         };
         match failure {
             None => {
@@ -796,6 +818,32 @@ mod tests {
         }
         assert_eq!(up.end(A, 0).err(), Some(Refusal::NoTransfer));
         assert_eq!(stores.entries(), ["left.wav"]);
+    }
+
+    /// A large upload is flushed to storage as it comes, every
+    /// [`SYNC_EVERY`]: what the end still has to flush is less than that.
+    #[test]
+    fn a_large_upload_is_flushed_as_it_comes() {
+        let stores = Stores::new("flushed");
+        let mut up = Slot::new(&stores);
+        let chunk = 512 * 1024;
+        let mut file = WAV.to_vec();
+        file.resize(3 * SYNC_EVERY as usize + 7, 0);
+        assert!(status(&up.begin(A, "long.wav", file.len())).is_none());
+        let mut chunks = 0;
+        for (index, data) in file.chunks(chunk).enumerate() {
+            assert!(status(&up.chunk(A, index as i32, data).unwrap()).is_none());
+            let open = up.slot.open.as_ref().unwrap();
+            assert!(open.written - open.synced < SYNC_EVERY, "chunk {index}");
+            chunks += 1;
+        }
+        assert_eq!(up.slot.open.as_ref().unwrap().synced, 3 * SYNC_EVERY);
+        let done = up.end(A, chunks).unwrap();
+        assert_eq!(status(&done), Some(("stored".into(), String::new())));
+        assert_eq!(
+            std::fs::read(stores.filters().join("long.wav")).unwrap(),
+            file
+        );
     }
 
     /// Nothing another sender sends feeds, ends or gives up a transfer: it is
