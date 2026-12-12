@@ -494,6 +494,11 @@ pub fn upload(
     Err("the link to the engine kept changing, or there is no engine".to_string())
 }
 
+/// The longest an upload waits for the engine to say it stored it, however
+/// long the engine keeps answering meanwhile: about 2 MB/s for the most
+/// Studio and the engine may hold of it after its end.
+const STORE_PATIENCE_MAX: Duration = Duration::from_secs(60);
+
 /// How many times an upload is begun before it is given up: once, and again
 /// for each change of link under it.
 const ATTEMPTS: u32 = 3;
@@ -599,6 +604,12 @@ enum Stored {
 /// `after`. An engine that echoes no id answers for `name` in `store`, minus
 /// a dropped transfer's (an earlier attempt's, reported late). The link
 /// going meanwhile (Studio no longer registered) is [`Stored::LinkLost`].
+///
+/// `patience` is how long it waits without hearing from the engine at all,
+/// up to [`STORE_PATIENCE_MAX`] in all: an engine on slow storage still
+/// working through the end of a large file keeps answering between its
+/// flushes, and is waited for rather than taken for a lost link (which
+/// would upload it all again).
 fn wait_for_stored(
     state: &SharedState,
     store: &str,
@@ -608,7 +619,7 @@ fn wait_for_stored(
     after: u64,
     patience: Duration,
 ) -> Stored {
-    let deadline = std::time::Instant::now() + patience;
+    let start = std::time::Instant::now();
     loop {
         {
             let inner = state.inner.lock().unwrap();
@@ -657,7 +668,12 @@ fn wait_for_stored(
         {
             return Stored::LinkLost;
         }
-        if std::time::Instant::now() >= deadline {
+        let waited = start.elapsed();
+        let quiet = state
+            .stats
+            .since_last_packet()
+            .is_none_or(|since| since >= patience);
+        if waited >= patience && (quiet || waited >= STORE_PATIENCE_MAX) {
             return Stored::No("the engine did not confirm the upload".to_string());
         }
         std::thread::sleep(POLL);
@@ -828,6 +844,29 @@ mod tests {
             "mine",
         );
         assert_eq!(stored(before), Stored::No(SUPERSEDED.to_string()));
+
+        // No answer yet, but the engine still heard from (still flushing
+        // the end of a large file): waited for past `patience`.
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..12 {
+                    state.stats.packets.fetch_add(1, Ordering::Relaxed);
+                    state.stats.last_packet_ms.store(
+                        state.stats.start.elapsed().as_millis() as u64,
+                        Ordering::Relaxed,
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                outcome(&state, "a.wav", true, "", "mine");
+            });
+            assert_eq!(stored(before), Stored::Yes, "waited for while heard from");
+        });
+        // Heard from no more: given up after `patience`.
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        let started = std::time::Instant::now();
+        assert!(matches!(stored(before), Stored::No(_)));
+        assert!(started.elapsed() < 3 * wait, "{:?}", started.elapsed());
 
         // Over datagrams a chunk lost or out of order is a retry; over a
         // stream it is not the link's doing.

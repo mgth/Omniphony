@@ -57,7 +57,7 @@ use crate::osc_contract as c;
 
 /// How much of an upload is written between two flushes to storage: what
 /// the flush at its end may still have to write, on the control thread.
-pub const SYNC_EVERY: u64 = 4 << 20;
+pub const SYNC_EVERY: u64 = 1 << 20;
 
 /// How long the listener may wait, in all, without accepting a chunk of a
 /// transfer before dropping it: the HRTF upload's.
