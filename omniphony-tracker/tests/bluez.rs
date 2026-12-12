@@ -1670,28 +1670,40 @@ fn a_discovery_in_progress_not_ours_moves_to_the_next_adapter() {
     );
 }
 
-/// A link made here whose release was refused until the next session took
-/// it up again (the same tracker, still connected) is not released behind
-/// that session by the retry still queued for it.
+/// A link made here whose release is refused, retried while another
+/// tracker streams (queued when that one was chosen), is not released
+/// behind the session that takes the first tracker up again (still
+/// connected): its queued retry is dropped first.
 #[test]
 fn a_link_taken_up_again_is_not_released_by_its_queued_retry() {
     let sim = Sim::new(&["hci0"]);
     sim.device("hci0", 1, |d| {
         d.refuse_notify = 1;
-        // Every release asked before the tracker is taken up again.
-        d.refuse_disconnect = 3;
+        d.refuse_disconnect = u32::MAX;
     });
     let helper = Helper::start(&sim, &[]);
+    wait(10 * SECOND, || sim.calls("Disconnect hci0/01") >= 1)
+        .unwrap_or_else(|| panic!("{}", sim.log()));
+    // The next tracker is chosen (a retry is queued for the first), and its
+    // session fails: the first, still up, is taken up again.
+    sim.device("hci0", 2, |d| d.refuse_notify = u32::MAX);
     helper.first_pose(&sim, 20 * SECOND);
-    let streaming = Instant::now();
-    let asked = sim.calls("Disconnect hci0/01");
-    std::thread::sleep(8 * SECOND);
+    assert!(sim.calls("Connect hci0/02") >= 1, "{}", sim.log());
+    // Longer than the retries' longest backoff (30 s).
+    std::thread::sleep(32 * SECOND);
     let log = sim.log();
-    assert_eq!(sim.calls("Connect hci0/01"), 1, "taken up again\n{log}");
-    assert_eq!(sim.calls("Disconnect hci0/01"), asked, "{log}");
+    let lines: Vec<&str> = log.lines().collect();
+    let reused = lines
+        .iter()
+        .rposition(|l| *l == "StartNotify hci0/01")
+        .expect("taken up again");
+    let after = lines[reused..]
+        .iter()
+        .filter(|l| **l == "Disconnect hci0/01")
+        .count();
+    assert_eq!(after, 0, "{log}");
     assert!(sim.connected("hci0", 1), "{log}");
-    assert!(helper.poses_since(streaming + 7 * SECOND) > 10, "{log}");
-    helper.stop();
+    assert_eq!(sim.calls("Connect hci0/01"), 1, "{log}");
 }
 
 /// A one-second window while another client discovers: an awake tracker
@@ -1732,8 +1744,9 @@ fn a_pending_connection_whose_cancels_were_refused_does_not_stay_up() {
     let sim = Sim::new(&["hci0"]);
     sim.device("hci0", 1, |d| {
         d.awake = false;
-        // Every cancel asked before the next tracker streams.
-        d.refuse_disconnect = 3;
+        // Every cancel asked until the tracker has woken: the retry then
+        // finds the link up, as this process's.
+        d.refuse_disconnect = 6;
     });
     let helper = Helper::start(&sim, &[]);
     // Given up on after the pending limit (20 s); the next tracker appears.
@@ -1748,7 +1761,9 @@ fn a_pending_connection_whose_cancels_were_refused_does_not_stay_up() {
     );
     let streaming = Instant::now();
     sim.edit("hci0", 1, |d| d.awake = true);
-    wait(15 * SECOND, || {
+    wait(5 * SECOND, || sim.connected("hci0", 1))
+        .unwrap_or_else(|| panic!("never came up\n{}", sim.log()));
+    wait(25 * SECOND, || {
         !sim.connected("hci0", 1) && !sim.connecting("hci0", 1)
     })
     .unwrap_or_else(|| panic!("first link left up\n{}", sim.log()));
