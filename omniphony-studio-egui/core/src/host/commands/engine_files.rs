@@ -338,6 +338,30 @@ impl UploadTicket {
     }
 }
 
+/// Open a file to upload, refusing anything but a regular file: a pipe
+/// (a FIFO named `stream.wav`) would block the open, and the worker with it,
+/// which Studio waits for when it closes. Opened without waiting on Unix,
+/// then checked on what was opened, not on the name.
+fn open_source(path: &Path) -> Result<std::fs::File, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    Ok(file)
+}
+
 /// The name a file takes in a store: its own file name.
 fn store_name(path: &Path) -> Result<String, String> {
     path.file_name()
@@ -367,8 +391,7 @@ pub fn upload(
             "this Studio is paired with the engine as {role}: only an admin can upload files"
         ));
     }
-    let mut file =
-        std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut file = open_source(path)?;
     let total = file
         .metadata()
         .map_err(|e| format!("{}: {e}", path.display()))?
@@ -446,8 +469,10 @@ pub fn upload(
         };
         let mut stalled = false;
         let mut stopped = false;
+        // What the size said, and no more: a file that grew since is not
+        // sent past what the `begin` announced.
         let chunks = send_chunks(
-            &mut file,
+            &mut (&mut file).take(total),
             || on_stream,
             |index, chunk| {
                 // The rest of a transfer the link was lost for is not sent,
@@ -1103,6 +1128,29 @@ mod tests {
         let refused = upload(&state, STORE_FILTERS, &path, ticket).unwrap_err();
         assert!(refused.contains("only an admin"), "{refused}");
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A pipe with no writer chosen for upload is refused at once, rather
+    /// than blocking the worker (and Studio's closing, which waits for it)
+    /// until something writes to it (review remark 65). A directory too.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_source_that_is_not_a_regular_file_is_refused() {
+        let state = crate::host::commands::tests::state();
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("stream.wav");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        let ticket = upload_ticket(&state, Setting::ObjectClip);
+        let refused = upload(&state, STORE_FILTERS, &fifo, ticket).unwrap_err();
+        assert!(refused.contains("not a regular file"), "{refused}");
+        assert!(started.elapsed() < Duration::from_secs(1), "not blocked");
+        let refused = open_source(dir.path()).unwrap_err();
+        assert!(refused.contains("not a regular file"), "{refused}");
+        let file = dir.path().join("ok.wav");
+        std::fs::write(&file, b"RIFF").unwrap();
+        assert!(open_source(&file).is_ok());
     }
 
     /// The engine refusing a message of the upload, or answering it early
