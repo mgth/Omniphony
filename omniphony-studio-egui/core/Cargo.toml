@@ -33,6 +33,15 @@ memory-stats = "1"
 # Tauri host's; `rustls` rather than a system TLS stack so the three CI
 # targets build the same way.
 ureq = { version = "2", default-features = false, features = ["tls", "json", "gzip"] }
+# The TLS of those requests (host::https): TLS 1.3 with the hybrid
+# post-quantum key exchange, which only `aws-lc-rs` has among rustls'
+# providers. `ureq` still builds rustls with `ring`; the client configuration
+# names `aws-lc-rs`, so `ring` is never used. `prebuilt-nasm` spares a Windows
+# build NASM.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+# The roots `ureq` used to load itself, now passed to that configuration.
+webpki-roots = "1"
 # SOFA global attributes for the HRTF browser's licence line. Same pin as the
 # renderer (fix/no-debug-panics: a corrupt download is an error, not a panic,
 # in debug builds too); pure Rust, and without the default features it brings
@@ -55,3 +64,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+# host::https's tests: a throwaway CA and server certificate.
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
