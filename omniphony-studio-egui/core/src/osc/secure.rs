@@ -547,6 +547,13 @@ fn refusal(reason: &str, unknown: &str) -> String {
 const TOKEN_UNKNOWN: &str = "the engine no longer knows this Studio (revoked?): pair it again";
 const CODE_UNKNOWN: &str = "the code is wrong, was already used, or has expired";
 
+/// Whether `error`, from [`connect`], is the engine saying it no longer
+/// knows this pairing's token: retrying it can only count as more failed
+/// attempts, and lock this machine's address out on the engine.
+pub(super) fn is_token_unknown(error: &str) -> bool {
+    error == TOKEN_UNKNOWN
+}
+
 /// The admission the engine sends once it knows the client: its role, and
 /// the name it was paired under.
 fn admission(reader: &mut impl Read, unknown: &str) -> Result<(String, String), String> {
@@ -614,7 +621,7 @@ pub fn pair(target: SocketAddr, link: &PairingLink) -> Result<Pairing, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// A stream's authority goes with its pairing: forgetting it (and only
@@ -716,12 +723,12 @@ mod tests {
 
     /// A stand-in for the engine's listener: one certificate, and for each
     /// connection the answer to its first packet.
-    struct Engine {
-        addr: SocketAddr,
-        fingerprint: String,
+    pub(in crate::osc) struct Engine {
+        pub(in crate::osc) addr: SocketAddr,
+        pub(in crate::osc) fingerprint: String,
     }
 
-    fn engine(connections: usize) -> Engine {
+    pub(in crate::osc) fn engine(connections: usize) -> Engine {
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
         let cert = rcgen::CertificateParams::new(vec!["omniphony-engine".to_string()])

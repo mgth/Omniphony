@@ -310,7 +310,7 @@ impl Link {
         remote: &Remote,
     ) -> bool {
         *self = Self::Offline;
-        if backoff.active() {
+        if backoff.active() || backoff.revoked.as_deref() == Some(pairing.token.as_str()) {
             return false;
         }
         let opened = secure::connect(target, pairing).and_then(|admitted| {
@@ -338,10 +338,19 @@ impl Link {
             }
             Err(error) => {
                 log::warn!("[osc] no authenticated connection to {target}: {error}");
+                let revoked = secure::is_token_unknown(&error);
                 remote.set_session(Session {
                     role: None,
                     error: Some(error),
                 });
+                // A token the engine no longer knows is not retried: each
+                // attempt would count as a failure there, and five a minute
+                // lock this machine's address out, other clients included.
+                // Pairing again (another token) or another target tries
+                // again.
+                if revoked {
+                    backoff.revoked = Some(pairing.token.clone());
+                }
                 backoff.until = Some(Instant::now() + SECURE_RETRY);
                 false
             }
@@ -353,6 +362,8 @@ impl Link {
 #[derive(Default)]
 pub(super) struct Backoff {
     until: Option<Instant>,
+    /// The token the engine said it no longer knows: not presented again.
+    revoked: Option<String>,
 }
 
 impl Backoff {
@@ -363,6 +374,7 @@ impl Backoff {
     /// A new target: whatever failed with the old one says nothing about it.
     pub(super) fn reset(&mut self) {
         self.until = None;
+        self.revoked = None;
     }
 }
 
@@ -543,6 +555,62 @@ mod tests {
             .unwrap();
         assert!(matches!(received, Received::Revoked));
         assert!(matches!(link, Link::Datagram));
+    }
+
+    /// A token the engine says it no longer knows is not presented again:
+    /// each attempt would count as a failure there and lock this machine's
+    /// address out. Another token (paired again) is.
+    #[test]
+    fn a_token_the_engine_no_longer_knows_is_not_retried() {
+        // One connection only: a second attempt would find nothing there.
+        let engine = super::super::secure::tests::engine(1);
+        let remote = Remote::default();
+        let mut pairing = Pairing {
+            host: "127.0.0.1".into(),
+            port: engine.addr.port(),
+            token: "revoked-token".into(),
+            name: "studio".into(),
+            role: "admin".into(),
+            fingerprint: engine.fingerprint.clone(),
+        };
+        let mut link = Link::Offline;
+        let mut backoff = Backoff::default();
+        assert!(!link.prepare_secure(
+            engine.addr,
+            &pairing,
+            remote.authority(),
+            &mut backoff,
+            &remote
+        ));
+        let refused = remote.session().error.expect("refused");
+        assert!(
+            super::super::secure::is_token_unknown(&refused),
+            "{refused}"
+        );
+        // Past the usual retry delay: still not presented.
+        backoff.until = None;
+        assert!(!link.prepare_secure(
+            engine.addr,
+            &pairing,
+            remote.authority(),
+            &mut backoff,
+            &remote
+        ));
+        assert_eq!(remote.session().error.as_deref(), Some(refused.as_str()));
+        // Paired again: the new token is tried (and finds no engine now).
+        pairing.token = "new-token".into();
+        assert!(!link.prepare_secure(
+            engine.addr,
+            &pairing,
+            remote.authority(),
+            &mut backoff,
+            &remote
+        ));
+        let error = remote.session().error.expect("tried");
+        assert!(!super::super::secure::is_token_unknown(&error), "{error}");
+        // A new target forgets the refusal.
+        backoff.reset();
+        assert!(backoff.revoked.is_none());
     }
 
     /// A renderer sending faster than the listener handles: the reader stops
