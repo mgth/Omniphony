@@ -13,6 +13,18 @@ pub enum Action {
         host: String,
         port: u16,
     },
+    /// Pair with the engine a pairing link names, then connect to it.
+    Pair {
+        link: String,
+    },
+    /// Forget the pairing with the engine Studio is pointed at.
+    ForgetPairing,
+    /// Forget the engine recorded under this name at the address Studio is
+    /// pointed at (several were last reached there).
+    ForgetPairingNamed {
+        host: String,
+        port: u16,
+    },
     Launch,
     /// Quit the renderer this Studio launched and launch it again, so a
     /// rebuilt binary is the one running.
@@ -27,6 +39,8 @@ pub enum Action {
 struct Completion {
     result: Result<(), String>,
     status: Option<Result<orender::OrenderServiceStatus, String>>,
+    /// A pairing done: the host and port Studio now connects to.
+    paired: Option<(String, u16)>,
 }
 
 #[derive(Default)]
@@ -36,6 +50,9 @@ pub struct Operations {
     launching: bool,
     pub status: Option<Result<orender::OrenderServiceStatus, String>>,
     pub error: Option<String>,
+    /// The engine a pairing just connected to (host, port), for the
+    /// connection form to show and connect to next; taken by the panel.
+    pub paired: Option<(String, u16)>,
 }
 
 impl Operations {
@@ -57,14 +74,26 @@ impl Operations {
         self.launching = matches!(action, Action::Launch | Action::Restart);
         let host = state.clone();
         self.pending = Some(super::jobs::run(state, move || {
-            let refresh = !matches!(&action, Action::Connect { .. });
+            let refresh = !matches!(
+                &action,
+                Action::Connect { .. }
+                    | Action::Pair { .. }
+                    | Action::ForgetPairing
+                    | Action::ForgetPairingNamed { .. }
+            );
+            let pairing = matches!(&action, Action::Pair { .. });
             let result = execute(&host, action);
+            let paired = (pairing && result.is_ok()).then(|| {
+                let config = host.config.snapshot();
+                (config.host, config.osc_rx_port)
+            });
             if let Err(error) = &result {
                 app::push_log(&host, "error", "host", error.clone());
             }
             Completion {
                 result,
                 status: refresh.then(orender::get_orender_service_status),
+                paired,
             }
         }));
         true
@@ -97,6 +126,9 @@ impl Operations {
             Ok(done) => {
                 self.pending = None;
                 self.error = done.result.err();
+                if done.paired.is_some() {
+                    self.paired = done.paired;
+                }
                 if let Some(status) = done.status {
                     self.status = Some(status);
                 }
@@ -121,6 +153,11 @@ fn execute(state: &SharedState, action: Action) -> Result<(), String> {
                 config.osc_rx_port = port;
                 config.osc_metering_enabled = metering;
             })
+        }
+        Action::Pair { link } => crate::host::commands::remote::pair(state, &link),
+        Action::ForgetPairing => crate::host::commands::remote::forget(state),
+        Action::ForgetPairingNamed { host, port } => {
+            crate::host::commands::remote::forget_named(state, &host, port)
         }
         Action::Stop => {
             orender::stop_orender(state);
@@ -183,10 +220,32 @@ mod tests {
         tx.send(Completion {
             result: Err("failed".into()),
             status: None,
+            paired: None,
         })
         .unwrap();
         operations.poll();
         assert!(!operations.pending());
         assert_eq!(operations.error.as_deref(), Some("failed"));
+        assert_eq!(operations.paired, None);
+    }
+
+    /// A pairing done hands the form the engine it connected to, until
+    /// the form takes it, whichever poll received it.
+    #[test]
+    fn a_pairing_hands_back_the_engine_it_connected_to() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut operations = Operations {
+            pending: Some(rx),
+            ..Default::default()
+        };
+        tx.send(Completion {
+            result: Ok(()),
+            status: None,
+            paired: Some(("htpc.local".into(), 9000)),
+        })
+        .unwrap();
+        operations.poll();
+        operations.poll();
+        assert_eq!(operations.paired.take(), Some(("htpc.local".into(), 9000)));
     }
 }

@@ -403,10 +403,12 @@ impl StudioSpike {
                 None => widgets::note(ui, t("objectTest.clipNone")),
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let local = crate::host::commands::app::renderer_is_local(&self.host);
+                // A clip picked here reaches the engine by its path, or is
+                // uploaded into its `clips` store.
+                let usable = crate::host::commands::engine_files::can_use_picked_files(&self.host);
                 if ui
                     .add_enabled(
-                        local && self.file_picker.is_none(),
+                        usable && self.file_picker.is_none(),
                         egui::Button::new(t("objectTest.clipChoose")),
                     )
                     .clicked()

@@ -259,6 +259,22 @@ rebuild the topology.
 | `/control/backend/file/list` | backend_id s | List the managed store's files; replies `/state/backend/file/list` `[backend_id, json array]`. |
 | `/control/backend/file/put` | backend_id s, key s, name s, content s, request_id s? | Write the file (≤ 60 000 bytes), set the param to its handle and rebuild the backend; replies `/state/backend/file/content` as the save ack. An absolute path is only honoured from a loopback client. |
 
+| `/control/file/upload/begin` | store s, name s, total_bytes int \| long, upload_id s? | Start uploading a file into one of the engine's stores: `hrtf` (`.sofa`, HRTF and BRIR sets), `filters` (`.wav` correction filters), `clips` (`.wav` test clips). `name` is a bare file name. One upload at a time, belonging to the sender that began it, under the same rules as `/control/binaural/hrtf_upload/*`: a new `begin`, from it or from another client, replaces the one in progress; an upload the engine waited 30 s for a chunk of, or whose stream connection closed, is dropped. A `begin` refused (`/state/file/upload` `error`: unknown store, a name the store does not take, a size out of range) drops the sender's own upload in progress, if any. The bytes go to a staging file of their own in the store, never listed, deleted whenever the upload ends without being stored (one left by an engine that died mid-upload is deleted by a later `begin` in that store once it has gone 10 minutes unwritten). An `upload_id` (1 to 64 visible ASCII characters) is echoed as a fifth argument of every `/state/file/upload` about this upload, which every client receives: the uploader tells its own outcome from another client's upload of the same name. An engine that echoes ids says so in its capabilities (`uploadIds: true`): there, an outcome with no id is another client's. Anything else as `upload_id` (empty, longer, other characters) is no id. Every dropped upload is reported on `/state/file/upload` (`error`), except one ended by the listener itself going away (standby, shutdown, a port change): its staging file is deleted with no final status, so a client waiting for completion also ends that wait when its connection or the engine's heartbeat goes. Name rules: a bare name of at most 255 bytes that every system the engine runs on can create (no `<>:"/\\|?*` or control characters, no trailing dot or space, no device name such as `CON` or `COM1`), refused at `begin`. |
+| `/control/file/upload/chunk` | index int, blob | One chunk, in order, from the sender that began the upload. From any other sender it is refused (`not_allowed`) and the upload is untouched; with no upload in progress, or with malformed arguments, it is refused (`invalid_arguments`). The owner's chunk out of order, past `total_bytes` or that cannot be written drops the upload (`/state/file/upload` `error`). |
+| `/control/file/upload/end` | chunk_count int | Finish: the file takes its name once whole and its header is what the store holds. Only the upload's own sender ends it: from any other sender an `end` is refused (`not_allowed`) and the upload is untouched; with no upload in progress it is refused (`invalid_arguments`). Answered on `/state/file/upload` `[store, name, status, message, upload_id?]` (`stored` or `error`; a count or size that does not match, a negative count included, drops the upload), then, once stored, the store's `/state/file/list`. |
+| `/control/file/list` | store s | The store's files: `/state/file/list` `[store, json array of {name, bytes}]`. |
+
+A file of a store is selected by its bare name wherever a path is taken:
+`sofa:<name>` and `brir:<name>` (`hrtf`), a speaker's `correctionFilter`
+(`filters`), `/control/object_test/clip` (`clips`). From another machine these
+controls are for an `admin` (`docs/remote-control.md`), which may name a
+store's file and never a path: one the store holds when it is selected (a
+regular file there, or a link to one in the same store). A name missing from
+the store, or a link out of it, is refused from another machine, since the
+engine would take it as given (against its working directory, or wherever
+the link leads), as it still does for a name from its own command line or
+`config.yaml`.
+
 A client advertising `fileRequestIds` gets its optional `request_id` echoed as
 the last argument of the reply; older clients omit it and get the original
 payload shape.
@@ -282,7 +298,7 @@ payload shape.
 | Address | Args | Meaning |
 |---|---|---|
 | `/control/realtime/master_gain` | f `≥0` (linear), seq int | Master gain; echoed on `/state/realtime/master_gain`. Studio sends `[0,2]`. |
-| `/control/realtime/speaker_gain` | id int, f `≥0` (linear), seq int | Per-speaker output gain; echoed on `/state/realtime/speaker_gain`. Saved as the layout speaker's `gain_db` (0.1 dB), which seeds it at the next start. |
+| `/control/realtime/speaker_gain` | id int, f `[0,4]` (linear; the layout's `gainDb` is clamped to the same +12 dB), seq int | Per-speaker output gain; echoed on `/state/realtime/speaker_gain`. Saved as the layout speaker's `gain_db` (0.1 dB), which seeds it at the next start. |
 | `/control/gain` | f `≥0` (linear) | Master gain without a sequence number (scripts). Same field as the realtime address. Registry option `master_gain` (the file stores dB). |
 | `/control/object/{id}/mute` | int bool | Per-object mute. Transient: never saved. |
 | `/control/source_bounds` | enabled int bool, x_min f, x_max f, y_min f, y_max f, z_min f, z_max f `[-1,1]` | The box a source must sit in to be heard (`x` left → right, `y` back → front, `z` floor → ceiling). While enabled, every input channel outside it is muted: an object at its position, a bed channel at its speaker's, through the same gain slew as a mute. A side at the end of the cube bounds nothing. A min above its max is swapped. Transient, like a mute: never saved, off at start. Echoed on `/state/source_bounds`. |
@@ -396,7 +412,7 @@ values are dropped.
 | `/control/binaural/hrir_source` | s | `synthetic` \| `saf_kemar` \| `sofa[:<path>]` \| `brir[:<path>]` \| `pinna[:<preset>:<d_scale %>:<depth %>]` \| `prtf[:<freq_scale %>:<depth %>]`. Registry option `hrir_source` (group `hrir_source`). With `brir` on the headphones, once the set is loaded the render pans onto the set's own loudspeakers (one per emitter, plus a direct `LFE`; no per-speaker gain, mute, delay or band) instead of the editable layout, which is kept as is: `/state/renderer` carries them as `binaural.brir.layout` (layout-state shape, `null` otherwise) and `binaural.brir.layoutError` says why a set's loudspeakers cannot be used. The render then pans in the set's measured room rather than the user's room ratio (#803): the loudspeakers are placed as fractions of the box the file states (`RoomCornerA`/`RoomCornerB`, grown to hold them) or, without one, of a box estimated around them, and `binaural.brir.room` publishes that room (`boxM`, `estimated`, and `ratio` in the `roomRatio` shape with `scaleM` the metres to one unit; `null` with `layout`). A `room_ratio` write changes nothing of that render. |
 | `/control/binaural/hrtf_upload/begin` | name s, total_bytes int | Start uploading a SOFA file (≤ 1 GiB; one upload at a time). The upload belongs to the sender that began it: the source address and port of its datagrams, or its stream connection. A new `begin`, from it or from another client, replaces the one in progress (the newer upload wins, so a client that died mid-upload never keeps the others waiting). A client that moves to another link or port mid-upload is another sender: it begins again. An upload the engine waited 30 s for a chunk of (the time it spends waiting for packets, so an engine too busy to wait expires nothing), or whose stream connection closed, is dropped and its memory released. A name that is not a `.sofa` file name of at most 255 bytes, or a size out of range, is refused (`invalid_arguments`) and drops the sender's own upload in progress, if any. The three upload controls are dispatched as plain messages only, never from inside a bundle, and are refused like every control (`not_allowed`) while a measurement session owns the renderer. |
 | `/control/binaural/hrtf_upload/chunk` | index int, blob | One chunk, in order, from the sender that began the upload. From any other sender it is refused (`not_allowed`, or `invalid_arguments` when its arguments are malformed) and the upload is untouched. The owner's chunk out of order or past `total_bytes` drops the upload and is refused (`invalid_arguments`), as is a chunk when no upload is in progress. |
-| `/control/binaural/hrtf_upload/end` | chunk_count int | Finish: the file is written to `hrtf/` next to the default config file (whole, under another name, before it takes its own; a regular file of that name already there keeps its access permissions, and is not replaced when the engine may not write it) and selected as the `sofa` source. Only the upload's own sender ends it: from any other sender an `end`, matching or not, is refused (`not_allowed`) and the upload is untouched. The owner's `end` whose count or received size does not match drops the upload, selects nothing and is refused (`invalid_arguments`), as is a complete upload the engine could not write. A non-negative count with no upload in progress is refused (`invalid_arguments`). A negative count (`-1`) gives an upload up, with three outcomes: from the upload's own sender, the upload is dropped and nothing is selected (not a refusal); with no upload in progress, nothing happens (not a refusal); with another sender's upload in progress, it is refused (`not_allowed`) and that upload is untouched. |
+| `/control/binaural/hrtf_upload/end` | chunk_count int | Finish: the file is written to `hrtf/` next to the config the engine runs from (its `--config`, else the default one) (whole, under another name, before it takes its own; a regular file of that name already there keeps its access permissions, and is not replaced when the engine may not write it) and selected as the `sofa` source. Only the upload's own sender ends it: from any other sender an `end`, matching or not, is refused (`not_allowed`) and the upload is untouched. The owner's `end` whose count or received size does not match drops the upload, selects nothing and is refused (`invalid_arguments`), as is a complete upload the engine could not write. A non-negative count with no upload in progress is refused (`invalid_arguments`). A negative count (`-1`) gives an upload up, with three outcomes: from the upload's own sender, the upload is dropped and nothing is selected (not a refusal); with no upload in progress, nothing happens (not a refusal); with another sender's upload in progress, it is refused (`not_allowed`) and that upload is untouched. |
 | `/control/binaural/unit_scale` | f `[0.01,100]` m | Metres per ADM unit. Registry option `binaural_unit_scale_m`. |
 | `/control/binaural/head_radius` | f `[0.05,0.15]` m | Head radius for the ITD model. Registry option `binaural_head_radius_m`. |
 | `/control/binaural/ear_gain` | ear int (`0` L, `1` R), f `[0,4]` | Headphone output gain per ear. Hand-wired (one ear by index); both ears at once is the registry option `binaural_ear_gains`. |
@@ -546,7 +562,7 @@ dedicated address, under `/omniphony`):
 | `head_tracking_source` | `osc` \| `nx` \| `sony` | `"osc"` | `head_tracking` (live, none) | — | `/control/head/tracking/source` |
 | `head_tracking_sony_port` | int [1, 65535] | `4243` | `head_tracking` (live, none) | — | `/control/head/tracking/sony_port` |
 | `binaural_ear_gains` | 2 floats [0, 4], step 0.01 | `[1, 1]` | — | — | — |
-| `master_gain` | float [0, 1000], step 0.01 | `1` | — | — | `/control/gain` |
+| `master_gain` | float [0, 4], step 0.01 | `1` | — | — | `/control/gain` |
 <!-- END GENERATED live-options -->
 
 The standalone renderer's host declares its own options (audio output,
@@ -938,8 +954,10 @@ directory), then `PATH`, only in absolute folders and, on Unix, skipping a
 file it cannot execute. A developer points it at another build with the environment
 variable `ORENDER_TRACKER_HELPER` (the helper's full path), which only the
 user who launches the engine controls and which is then the only place
-looked at. Standalone `orender` running as a Windows service (LocalSystem)
-starts no helper at all: those folders may be writable by the accounts that
+looked at. Standalone `orender` running as a Windows service starts no
+helper at all, whatever its account (both the installer and Studio register
+it as `NT SERVICE\omniphony-renderer`): the service entry point refuses
+helper launches, because those folders may be writable by the accounts that
 reach its control port, so a helper source is reported as `error` there.
 
 The engine starts the helper while the options select `nx` or `sony` with the
@@ -978,6 +996,52 @@ stopped. A helper's poses after a silence of 2.25 s, or from another device
 it names, are another session: a recenter or calibration step never
 combines them with what came before.
 
+## Engine stores and the authenticated listener
+
+Contract revision 13 adds the upload into the engine's stores,
+`/omniphony/control/file/upload/{begin,chunk,end}` and
+`/omniphony/control/file/list`, answered on `/omniphony/state/file/upload`
+and `/omniphony/state/file/list`. An engine before it answers them like any
+unknown address; a client then falls back to
+`/omniphony/control/binaural/hrtf_upload/*` for a SOFA file, and has no
+upload for a filter or a clip. What an engine before it does with a transfer a client
+gives up depends on the build, not on its revision: 0.7.0 (revision 7), and
+every build up to early revision 12, has one upload slot for the whole process, with no owner and no expiry, so what
+it reserved for an abandoned transfer is kept until the next
+`hrtf_upload/begin`, `end` or refused chunk from any client, or until the
+engine exits; later builds of revision 12 (from #939) bind the transfer to its sender
+and drop it when it goes idle or its stream closes. A client cannot tell the
+two apart, and on the first an `end` meant to give up its own transfer would
+discard another client's begun since: so it never sends one, and a transfer
+it gives up (a newer choice, another engine) is simply not continued.
+
+The same revision adds the authenticated listener's session addresses
+(`docs/remote-control.md`). On that listener (TLS, `render.remote_control_port`)
+the first packet of a connection is `/omniphony/auth [token s]`, or
+`/omniphony/pair [code s]` from a client not paired yet. The engine answers
+`/omniphony/pair/token [token s]` (after a pairing only), then
+`/omniphony/auth/ok [role s, name s]`; or `/omniphony/auth/refused [reason s]`
+(`not_recognised`; `locked_out` after too many failed attempts from that
+address; `not_saved` when a right pairing code could not be written down: the
+client is not paired and the code still works) and closes. After `auth/ok` the
+connection is a stream client like any other, held to its role (`viewer`,
+`operator` or `admin`), for as long as its client holds the token it came in
+with: pairing its name again or revoking it ends the connection, and what it
+had sent but the engine had not handled yet is dropped. A pairing or a
+revocation is reported only once the client registry is written; a revocation
+that could not be is answered `{ok: false, error}` and changes nothing. A newer
+code for a name replaces the one still pending, and revoking a name withdraws
+its pending code. A client on the
+engine's own machine manages the pairings on the loopback transports:
+`/omniphony/pair/begin [name s, role s]`, `/omniphony/pair/list` and
+`/omniphony/pair/revoke [name s]`, each answered to its sender alone on
+`/omniphony/pair/reply [json s]` (`{ok, error?, code?, expiresSeconds?,
+fingerprint?, port?, clients?: [{name, role}]}`). From any other client they
+are answered `{ok: false}`. `fingerprint` is the digest of the engine's
+certificate with the name of its algorithm, `sha384:<hex>`; a client checks it
+with the digest it names (`sha384` or `sha512`) and refuses one it does not
+know.
+
 ## Address index
 
 Every address the contract catalogues, generated from `ALL_CONTROL`,
@@ -992,7 +1056,7 @@ not catalogued: `/omniphony/control/object/{id}/mute`,
 `/omniphony/control/render_evaluation/polar/…` (see above), plus the
 per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id}`.
 
-<details><summary>Control (146)</summary>
+<details><summary>Control (150)</summary>
 
 - `/omniphony/control/audio/output_backend`
 - `/omniphony/control/audio/output_device`
@@ -1052,6 +1116,10 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/control/diag/rate_hz`
 - `/omniphony/control/distance_model`
 - `/omniphony/control/distance_model_metric`
+- `/omniphony/control/file/list`
+- `/omniphony/control/file/upload/begin`
+- `/omniphony/control/file/upload/chunk`
+- `/omniphony/control/file/upload/end`
 - `/omniphony/control/gain`
 - `/omniphony/control/head/calibrate`
 - `/omniphony/control/head/orientation`
@@ -1143,7 +1211,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 
 </details>
 
-<details><summary>State (73)</summary>
+<details><summary>State (75)</summary>
 
 - `/omniphony/state/audio`
 - `/omniphony/state/backend/file/content`
@@ -1162,6 +1230,8 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/state/decode_time_ms`
 - `/omniphony/state/diag_schema`
 - `/omniphony/state/diag_values`
+- `/omniphony/state/file/list`
+- `/omniphony/state/file/upload`
 - `/omniphony/state/frame_duration_ms`
 - `/omniphony/state/generation`
 - `/omniphony/state/head_pose`
@@ -1221,8 +1291,11 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 
 </details>
 
-<details><summary>Session and streams (15)</summary>
+<details><summary>Session and streams (24)</summary>
 
+- `/omniphony/auth`
+- `/omniphony/auth/ok`
+- `/omniphony/auth/refused`
 - `/omniphony/bed/config`
 - `/omniphony/heartbeat`
 - `/omniphony/heartbeat/ack`
@@ -1230,6 +1303,12 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/log`
 - `/omniphony/meter/drc_gain`
 - `/omniphony/meter/master`
+- `/omniphony/pair`
+- `/omniphony/pair/begin`
+- `/omniphony/pair/list`
+- `/omniphony/pair/reply`
+- `/omniphony/pair/revoke`
+- `/omniphony/pair/token`
 - `/omniphony/playout/block`
 - `/omniphony/playout/heard`
 - `/omniphony/register`

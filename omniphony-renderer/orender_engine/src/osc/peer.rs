@@ -21,6 +21,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 
 use runtime_control::osc_contract;
+use runtime_control::remote_policy::Role;
 use std::net::{Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -65,13 +66,17 @@ impl Peer {
         }
     }
 
-    /// Whether the client is on this machine: what gates absolute paths in
-    /// the backend-file controls. A stream client always is (the listener
-    /// binds loopback only).
-    pub(crate) fn is_loopback(&self) -> bool {
+    /// Who the client is to `runtime_control::remote_policy`: what gates
+    /// its controls, and absolute paths in the backend-file controls. A
+    /// datagram from this machine and a client of the loopback stream
+    /// listener are local; a datagram from another machine has no identity,
+    /// and is an operator; a client of the authenticated listener is what it
+    /// was paired as.
+    pub(crate) fn role(&self) -> Role {
         match self {
-            Self::Udp(addr) => addr.ip().is_loopback(),
-            Self::Tcp(_) => true,
+            Self::Udp(addr) if addr.ip().is_loopback() => Role::Local,
+            Self::Udp(_) => Role::Operator,
+            Self::Tcp(peer) => peer.role,
         }
     }
 
@@ -80,6 +85,15 @@ impl Peer {
         match self {
             Self::Udp(_) => false,
             Self::Tcp(peer) => peer.is_closed(),
+        }
+    }
+
+    /// A stream client whose credential was revoked or replaced: nothing it
+    /// sent is acted on any more, queued or not.
+    pub(crate) fn is_revoked(&self) -> bool {
+        match self {
+            Self::Udp(_) => false,
+            Self::Tcp(peer) => peer.revoked.load(Ordering::SeqCst),
         }
     }
 
@@ -157,6 +171,13 @@ pub(crate) struct StreamPeer {
     /// A handle on the connection, to shut it down from any thread (which
     /// also wakes the reader blocked on it).
     stream: TcpStream,
+    /// Who the client is: local on the loopback listener, the role it was
+    /// paired with on the authenticated one.
+    role: Role,
+    /// Its credential was revoked or replaced: what it sent and is still
+    /// queued is not to be acted on. A connection that merely ended keeps
+    /// its last packets.
+    revoked: std::sync::atomic::AtomicBool,
     queue: Mutex<Outbox>,
     ready: Condvar,
 }
@@ -174,10 +195,17 @@ impl StreamPeer {
     /// Wrap an accepted connection. `stream` is a clone kept for shutdown;
     /// the reader and the writer own their own.
     pub(crate) fn new(stream: TcpStream, addr: SocketAddr) -> Arc<Self> {
+        Self::with_role(stream, addr, Role::Local)
+    }
+
+    /// [`Self::new`] for a client of the authenticated listener, as `role`.
+    pub(crate) fn with_role(stream: TcpStream, addr: SocketAddr, role: Role) -> Arc<Self> {
         Arc::new(Self {
             id: NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed),
             addr,
             stream,
+            role,
+            revoked: std::sync::atomic::AtomicBool::new(false),
             queue: Mutex::new(Outbox::default()),
             ready: Condvar::new(),
         })
@@ -189,6 +217,13 @@ impl StreamPeer {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.queue.lock().unwrap().closed
+    }
+
+    /// End the connection because its client no longer holds the credential
+    /// it was let in with: [`Peer::is_revoked`] from here on.
+    pub(crate) fn revoke(&self) {
+        self.revoked.store(true, Ordering::SeqCst);
+        self.close();
     }
 
     /// Queue one packet, framed. Never blocks on the connection.
@@ -233,7 +268,7 @@ impl StreamPeer {
 
     /// The writer thread's loop: write queued frames in order until the
     /// connection closes or a write fails.
-    pub(crate) fn run_writer(&self, mut out: TcpStream) {
+    pub(crate) fn run_writer(&self, mut out: impl Write) {
         loop {
             let (frame, dropped) = {
                 let mut queue = self.queue.lock().unwrap();

@@ -33,10 +33,11 @@ memory-stats = "1"
 # Tauri host's; `rustls` rather than a system TLS stack so the three CI
 # targets build the same way.
 ureq = { version = "2", default-features = false, features = ["tls", "json", "gzip"] }
-# The TLS of those requests (host::https): TLS 1.3 with the hybrid
-# post-quantum key exchange, which only `aws-lc-rs` has among rustls'
-# providers. `ureq` still builds rustls with `ring`; the client configuration
-# names `aws-lc-rs`, so `ring` is never used. `prebuilt-nasm` spares a Windows
+# TLS, with the hybrid post-quantum key exchange, which only `aws-lc-rs` has
+# among rustls' providers (../docs/crypto-inventory.md): to an engine on
+# another machine (`osc::secure`) and for those requests (`host::https`).
+# `ureq` still builds rustls with `ring`; each client configuration names
+# `aws-lc-rs`, so `ring` is never used. `prebuilt-nasm` spares a Windows
 # build NASM.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
@@ -60,11 +61,18 @@ sys-locale = "0.3"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
 
+# The engine's locality probe is opened without following a link or waiting
+# on a pipe (`O_NOFOLLOW | O_NONBLOCK`), whose values differ by platform.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
-# host::https's tests: a throwaway CA and server certificate.
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
+# A self-signed certificate for the engine's side of `osc::secure`'s tests,
+# and a throwaway CA and server certificate for host::https's.
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }

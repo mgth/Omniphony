@@ -164,6 +164,19 @@ pub struct OutputFilters {
     pub sources: Arc<[Option<FilterSource>]>,
 }
 
+/// Whether two names (or paths) of a filter name the same file: as the
+/// file system compares them, so case-insensitively on Windows, where
+/// `Room.wav` uploaded as `room.wav` is the file a layout names `Room.wav`,
+/// and with either separator there.
+fn same_file_name(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        let fold = |s: &str| s.replace('/', "\\").to_lowercase();
+        fold(a) == fold(b)
+    } else {
+        a == b
+    }
+}
+
 impl OutputFilters {
     /// The filters `sources` name, with a fresh generation; the empty set
     /// when none does.
@@ -217,6 +230,23 @@ impl OutputFilters {
         }
         sources[index] = source;
         Some(Self::new(sources))
+    }
+
+    /// This set again, under a new generation so every filter is read
+    /// anew, when one of its files is `file` (its content was replaced under
+    /// the same name): named by that path, or by its bare name, as a store's
+    /// file is. `None` when no output uses it.
+    pub fn reloaded(&self, file: &std::path::Path) -> Option<Self> {
+        let name = file.file_name().and_then(|n| n.to_str());
+        let file = file.to_str();
+        let uses = self.sources.iter().flatten().any(|source| match source {
+            FilterSource::File(path) => {
+                file.is_some_and(|file| same_file_name(path, file))
+                    || name.is_some_and(|name| same_file_name(path, name))
+            }
+            FilterSource::Samples(_) => false,
+        });
+        uses.then(|| Self::new(self.sources.to_vec()))
     }
 
     /// The filter of output `index`.
@@ -279,21 +309,23 @@ pub struct LoadedFilter {
 }
 
 /// Read a filter and bring it to `sample_rate`.
-pub fn load_filter(source: &FilterSource, sample_rate: u32) -> Result<LoadedFilter, String> {
+pub fn load_filter(
+    source: &FilterSource,
+    stores: &crate::managed_files::StoreRoot,
+    sample_rate: u32,
+) -> Result<LoadedFilter, String> {
     match source {
         FilterSource::File(path) => {
             let path: &str = path;
             if path.trim().is_empty() {
                 return Err("no filter file selected".to_string());
             }
-            let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
-            if meta.len() > MAX_FILE_BYTES {
-                return Err(format!(
-                    "{path}: {} MB is too large for a filter",
-                    meta.len() / (1024 * 1024)
-                ));
-            }
-            let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            // A regular file, read within the bound: a device (`/dev/zero`)
+            // or a FIFO reports a length of 0 and never ends.
+            // A bare name is a file of the engine's own filter store.
+            let file = stores.locate(crate::managed_files::Store::Filters, path);
+            let bytes = crate::bounded_read::read(&file, MAX_FILE_BYTES)
+                .map_err(|e| format!("{path}: {e}"))?;
             filter_from_wav(&bytes, sample_rate)
         }
         FilterSource::Samples(samples) => {
@@ -616,6 +648,8 @@ enum Retired {
 struct Request {
     key: Key,
     filters: OutputFilters,
+    /// Where a bare name is looked up: this engine's filter store.
+    stores: crate::managed_files::StoreRoot,
     /// The geometry of the streams the stage runs: the bank is cut for it
     /// when it fits, so the swap keeps them.
     current: Option<Geometry>,
@@ -739,6 +773,8 @@ pub struct OutputCorrectionStage {
     fade_from: Option<Arc<Bank>>,
     incoming: Arc<ArcSwapOption<Prepared>>,
     request_tx: mpsc::SyncSender<Request>,
+    /// Where a bare name is looked up ([`Self::set_stores`]).
+    stores: crate::managed_files::StoreRoot,
     /// Requests sent and not yet taken by the worker.
     requests_in_flight: Arc<AtomicUsize>,
     reclaim: Reclaim,
@@ -774,6 +810,11 @@ impl OutputCorrectionStage {
     /// A stage whose status goes nowhere.
     pub fn new(sample_rate: u32) -> Self {
         Self::with_status_sink(sample_rate, Arc::new(|_| {}))
+    }
+
+    /// Look bare names up in `stores`: the engine's own filter store.
+    pub fn set_stores(&mut self, stores: crate::managed_files::StoreRoot) {
+        self.stores = stores;
     }
 
     /// A stage reporting every prepared set to `sink`.
@@ -830,6 +871,7 @@ impl OutputCorrectionStage {
             fade_from: None,
             incoming,
             request_tx,
+            stores: crate::managed_files::StoreRoot::default(),
             requests_in_flight,
             reclaim,
             streams: Streams::empty(),
@@ -912,9 +954,11 @@ impl OutputCorrectionStage {
             let Request {
                 key,
                 filters,
+                stores,
                 current,
             } = latest;
-            let prepared = Self::prepare(&plan, key, &filters, current, sample_rate, &sink);
+            let prepared =
+                Self::prepare(&plan, key, &filters, current, sample_rate, &sink, &stores);
             slot.store(Some(Arc::new(prepared)));
         }
     }
@@ -930,6 +974,7 @@ impl OutputCorrectionStage {
         current: Option<Geometry>,
         sample_rate: u32,
         sink: &OutputCorrectionStatusSink,
+        stores: &crate::managed_files::StoreRoot,
     ) -> Prepared {
         let mut loaded: Vec<Option<LoadedFilter>> = Vec::with_capacity(key.outputs);
         let mut statuses = Vec::with_capacity(key.outputs);
@@ -943,7 +988,7 @@ impl OutputCorrectionStage {
                 source: source.describe().into_owned(),
                 ..FilterStatus::default()
             };
-            match load_filter(source, sample_rate) {
+            match load_filter(source, stores, sample_rate) {
                 Ok(filter) => {
                     status.taps = filter.taps.len() - filter.delay.min(filter.taps.len());
                     status.source_rate = filter.source_rate;
@@ -1065,6 +1110,7 @@ impl OutputCorrectionStage {
                 current,
                 self.sample_rate,
                 &self.sink,
+                &self.stores,
             );
             self.incoming.store(Some(Arc::new(prepared)));
             return true;
@@ -1078,6 +1124,7 @@ impl OutputCorrectionStage {
         let request = Request {
             key,
             filters: filters.clone(),
+            stores: self.stores.clone(),
             current,
         };
         match self.request_tx.try_send(request) {
@@ -1318,6 +1365,46 @@ pub(crate) fn test_wav(rate: u32, samples: &[f32]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Names are compared as the file system does: case-insensitively, and
+    /// with either separator, on Windows.
+    #[test]
+    fn a_filter_name_is_compared_as_the_file_system_does() {
+        assert!(same_file_name("Room.wav", "Room.wav"));
+        assert_eq!(same_file_name("Room.wav", "room.wav"), cfg!(windows));
+        assert_eq!(
+            same_file_name(r"C:\store\filters\Room.wav", "c:/store/filters/room.wav"),
+            cfg!(windows)
+        );
+    }
+
+    /// A filter file replaced under its name: the set that uses it, by path
+    /// or by bare name, comes back under a new generation; one that does not
+    /// is left alone.
+    #[test]
+    fn a_replaced_file_reloads_the_filters_that_use_it() {
+        let filters = OutputFilters::new(vec![
+            Some(FilterSource::File("left.wav".into())),
+            None,
+            Some(FilterSource::File("/store/filters/right.wav".into())),
+        ]);
+        let by_name = filters
+            .reloaded(std::path::Path::new("/store/filters/left.wav"))
+            .expect("left.wav is used");
+        assert_ne!(by_name.generation, filters.generation);
+        assert_eq!(*by_name.sources, *filters.sources);
+        assert!(
+            filters
+                .reloaded(std::path::Path::new("/store/filters/right.wav"))
+                .is_some()
+        );
+        assert!(
+            filters
+                .reloaded(std::path::Path::new("/store/filters/other.wav"))
+                .is_none()
+        );
+    }
+
     use super::*;
 
     const RATE: u32 = 48_000;
@@ -1344,6 +1431,20 @@ mod tests {
     }
 
     use super::test_wav as wav_f32;
+
+    /// A filter path that is not a regular file is refused, not read: a
+    /// character device reports a length of 0 and never ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_device_is_not_read_as_a_filter() {
+        let err = load_filter(
+            &FilterSource::File("/dev/zero".into()),
+            &crate::managed_files::StoreRoot::default(),
+            RATE,
+        )
+        .expect_err("/dev/zero was taken as a filter");
+        assert!(err.contains("not a regular file"), "{err}");
+    }
 
     /// `taps` written as a WAV file in a fresh temporary directory.
     fn filter_file(name: &str, rate: u32, taps: &[f32]) -> (tempdir::Dir, FilterSource) {
@@ -1569,8 +1670,9 @@ mod tests {
         let inline = OutputFilters::new(vec![Some(FilterSource::Samples(Arc::clone(&samples)))]);
         let from_samples = run(&mut stage(&SMALL_LADDER), &inline, true, &x, 1, 256);
         assert_eq!(from_file, from_samples);
-        let a = load_filter(&file, RATE).unwrap();
-        let b = load_filter(&FilterSource::Samples(Arc::clone(&samples)), RATE).unwrap();
+        let stores = crate::managed_files::StoreRoot::default();
+        let a = load_filter(&file, &stores, RATE).unwrap();
+        let b = load_filter(&FilterSource::Samples(Arc::clone(&samples)), &stores, RATE).unwrap();
         assert_eq!((a.source_taps, a.hash), (b.source_taps, b.hash));
         assert_eq!(b.hash, samples.hash);
         // Checked as a file is.

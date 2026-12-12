@@ -70,6 +70,13 @@ fn join(worker: JoinHandle<()>) {
     }
 }
 
+impl SharedState {
+    /// Start `work` on a worker, when there is room for one more.
+    pub(crate) fn jobs_start(&self, work: impl FnOnce() + Send + 'static) -> Result<(), String> {
+        self.jobs.start(work)
+    }
+}
+
 pub fn try_run<T, F>(state: &Arc<SharedState>, work: F) -> Result<Receiver<T>, String>
 where
     T: Send + 'static,

@@ -20,6 +20,50 @@ pub struct OscConfig {
     /// first import so users can find the presets, then tracks their last pick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_layout_import_dir: Option<String>,
+    /// Every engine this Studio paired with, kept apart from the pairing
+    /// registry: one whose pairing cannot be read (a damaged registry,
+    /// another format) is held offline rather than reached in the clear.
+    /// Only Forget removes an entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paired_targets: Vec<PairedTarget>,
+}
+
+/// An engine that was paired, as the user named it and as it last resolved.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PairedTarget {
+    pub host: String,
+    pub port: u16,
+    /// The address it last resolved to: reached under another name, or
+    /// before it is named again, it is still held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<std::net::SocketAddr>,
+    /// Addresses it resolved to before, still held: only Forget lets them
+    /// go, since a name that now resolves elsewhere is not proof the engine
+    /// left them. The most recent [`PairedTarget::PREVIOUS_MAX`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous: Vec<std::net::SocketAddr>,
+}
+
+impl PairedTarget {
+    /// How many earlier addresses an entry keeps.
+    pub const PREVIOUS_MAX: usize = 8;
+
+    /// Every address held for this engine.
+    pub fn addrs(&self) -> impl Iterator<Item = std::net::SocketAddr> + '_ {
+        self.addr.iter().chain(self.previous.iter()).copied()
+    }
+
+    /// `host:port` as asked for names this engine.
+    pub fn named(&self, host: &str, port: u16) -> bool {
+        same_engine_name(&self.host, self.port, host, port)
+    }
+}
+
+/// Whether `a_host:a_port` and `b_host:b_port` name the same engine: case
+/// and IPv6 brackets aside, as a name lookup sees them.
+pub fn same_engine_name(a_host: &str, a_port: u16, b_host: &str, b_port: u16) -> bool {
+    let bare = |host: &str| host.trim().trim_matches(['[', ']']).to_owned();
+    a_port == b_port && bare(a_host).eq_ignore_ascii_case(&bare(b_host))
 }
 
 fn default_true() -> bool {
@@ -38,6 +82,7 @@ impl Default for OscConfig {
             auto_start_renderer: true,
             keep_renderer_alive_on_quit: false,
             last_layout_import_dir: None,
+            paired_targets: Vec::new(),
         }
     }
 }

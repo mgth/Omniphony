@@ -75,9 +75,12 @@ saves keep the new keys through `extra`.
 
 Everything in `render:` — with one carve-out at **switch time**: the
 machine-level input plumbing (`input_mode`, `input_pipe`, `live_input`,
-`bridge_path` / `bridge_paths`) is carried over from the outgoing render section instead of
-taken from the incoming profile. Profiles describe the *output/listening*
-side; the input side belongs to the machine. Output-side device fields stay
+`bridge_path` / `bridge_paths`) and who may reach the engine (`osc`,
+`osc_rx_port`, `osc_bind`, `remote_control_port`, `remote_control_bind`) are
+carried over from the
+outgoing render section instead of taken from the incoming profile. Profiles
+describe the *output/listening* side; the input side and the listeners belong
+to the machine. Output-side device fields stay
 per-profile on purpose (a different speaker set is often a different DAC).
 
 Fields that are only read at engine construction (input plumbing, output

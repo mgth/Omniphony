@@ -1,0 +1,321 @@
+# RFC: authenticated remote control, for a headless engine
+
+Status: **in progress**, for 0.8.0. It builds on the restrictions that ship in
+0.8.0 with the security fixes, and is released with them (not before: see
+`SECURITY.md`).
+
+## Problem
+
+Until 0.8.0 the control port listened on every interface and had no
+authentication: whoever reached it drove the engine, files, native code and
+process included. 0.8.0 closes that in two ways
+(`OSC_PROTOCOL.md`, *Listening address*):
+
+- the port listens on loopback by default (`render.osc_bind`);
+- when a user opens it (`osc_bind: 0.0.0.0`), a sender on another machine
+  gets the live controls only. `runtime_control/src/remote_policy.rs`
+  refuses the rest: save, reload, profiles, restart, quit, HRTF upload,
+  script upload, layout export, and anything that names a file.
+
+That is the right default, and the wrong end state. The long-term target is
+a headless engine on a dedicated machine. There, *every* client is remote:
+saving, switching profile, loading an HRTF or a correction filter, editing
+the Lua backend's script and restarting the engine all have to work from a
+Studio on another machine.
+
+The refusals answer two different questions with one rule:
+
+1. **Who is asking?** The port cannot tell a Studio from any other host on
+   the network, so "another machine" is treated as "anyone".
+2. **What may be asked?** Some controls hand the engine a path on its own
+   machine. Even from a known client, "read this path" and "write that
+   file" are more than a control surface should offer.
+
+This RFC answers them separately: an authenticated channel for the first,
+content instead of paths for the second.
+
+## Goals
+
+- A paired client on another machine can do everything Studio does today on
+  the engine's machine, except install native code.
+- A client that is not paired gets nothing more than in 0.8.0.
+- Clients do not all get the same rights: a phone sending head tracking is
+  not an administrator.
+- No path on the engine's file system is ever chosen by a remote client.
+- The realtime path is untouched: this is control-plane work only.
+
+## Non-goals
+
+- Protecting the engine from other accounts on its own machine. Loopback
+  stays trusted, as today; the target is a dedicated machine.
+- Remote installation of bridges or of the engine itself. That is software
+  deployment (packages, SSH), not control.
+- A new control vocabulary. The OSC addresses stay; only who may send them,
+  and through which channel, changes.
+
+## Threat model
+
+| Attacker | Wants | Answer |
+|---|---|---|
+| A host on the network, not paired | Drive the engine, read or write files, run code | Nothing beyond 0.8.0's remote set; the authenticated listener gives nothing before authentication |
+| A passive listener on the network | Read tokens, replay controls | The authenticated channel is encrypted; tokens never cross UDP |
+| An active man in the middle | Impersonate the engine at pairing or later | The client pins the engine's key at pairing, from a fingerprint obtained out of band |
+| A paired low-privilege client (stolen phone) | Become administrator | Roles are enforced by the engine per connection; a client's token can be revoked |
+| A paired administrator | Read or write arbitrary files, load native code | Controls take names in a managed store, never paths; bridge paths stay in `config.yaml` |
+
+## What works today: a tunnel
+
+Nothing has to be built for this. The engine stays on `127.0.0.1`; the
+remote Studio reaches it through `ssh -L 9000:127.0.0.1:9000` (the stream
+transport is TCP on the same port number) or a VPN interface. The engine
+sees a loopback client and gives it everything.
+
+It is the recommended setup for 0.8.0 and should be in its release notes.
+Its limits are why this RFC goes further: it needs SSH or a VPN on both
+ends, it cannot give a phone less than full rights, and every local process
+on the engine's machine has the same rights.
+
+## Proposal
+
+### Part A: content, not paths
+
+Most refused controls already take a *name*, resolved inside the config
+directory, and are refused only because the sender is unknown:
+
+| Control | Takes | Path-free today |
+|---|---|---|
+| `profile/switch`, `create`, `delete`, `rename` | profile name | yes |
+| `save_config`, `reload_config` | nothing | yes |
+| `binaural/hrtf_upload/*` | name + content, written to `hrtf/` | yes |
+| `backend/file/put`, `get` | handle in `backend-files/<backend>/` | yes for a bare name (`backend_files::resolve`) |
+| `layout/export` | optional name | yes |
+| `restart`, `quit`, `yield_port`, `resume` | nothing | yes |
+
+These need no redesign. Once Part B says who is asking, they open to the
+right role as they are.
+
+The ones that take a path need a store-based form:
+
+| Control | Today | Proposed |
+|---|---|---|
+| `hrir_source` = `sofa:<path>`, `brir:<path>` | absolute path | `sofa:<name>`, `brir:<name>` in `hrtf/`; the upload already puts files there. BRIR gets the same upload. |
+| `correctionFilter` in `config/speakers`, `config/layout` | path | name in a `filters/` store, with an upload control shaped like the HRTF one |
+| `object_test/clip` | path | name in a `clips/` store, same upload |
+| `output_file` | path, created and truncated | **0.8.0: local only, for every role.** Later: a file name only, inside a `render.output_dir` set in `config.yaml`, refused when that directory is not set |
+| `Path` / `File` plugin parameters | absolute path or store handle | store handle only for a non-local client (`allow_absolute` is already per caller) |
+| `render/bridge_path(s)`, `render/input_pipe` | path | **unchanged: local only, for every role.** Native code and the engine's input are configuration, not control |
+
+One upload protocol serves all stores: `begin(store, name, bytes)`,
+`chunk`, `end`, generalised from `binaural/hrtf_upload`. Each store has a
+size cap and validates what it takes before it is selectable (a SOFA file
+parses, a filter is a WAV of bounded length, a clip decodes). Names go
+through `backend_files::sanitize_name`. A listing control per store lets a
+remote Studio show what the engine has, in place of a file dialog.
+
+Absolute paths stay accepted from a loopback client and from `config.yaml`,
+so existing configs keep working.
+
+**Which one a client sends.** The address does not tell a client whether a
+path of its own means anything to the engine: through a tunnel an engine on
+another machine is at `127.0.0.1`. The engine therefore writes a random
+token to a file of its own and advertises both in its capabilities
+(`locality: {path, token}`); a client that reads that token at that path
+shares the engine's file system and sends paths, any other uploads. This
+only spares an upload: what a sender may ask stays decided by the engine,
+from the transport.
+
+Part A is useful on its own: it shrinks the list of things only a local
+client can do, and a remote Studio through a tunnel no longer needs the
+file to exist on the engine's machine beforehand.
+
+### Part B: an authenticated stream listener
+
+The stream transport of `docs/control-transport.md` (OSC 1.0 framing over
+TCP) stays loopback only and unauthenticated. A **second listener** carries
+the same framing inside TLS 1.3, for other machines:
+
+```yaml
+render:
+  remote_control_port: 9001     # 0, the default: no listener
+  remote_control_bind: 0.0.0.0  # default
+```
+
+A non-zero `remote_control_port` turns the control server on too when
+nothing else decides it (`render.osc`, the host); an explicit `osc: false`
+leaves both off. Profile switches keep both settings and `osc_bind`: they
+belong to the machine (`docs/config-profiles.md`).
+
+Both are startup settings read from `config.yaml` only, like `osc_bind`:
+no OSC control and no Studio widget writes them
+(`docs/persistence-policy.md`).
+
+**Engine identity.** On first enable the engine generates a key pair and a
+self-signed certificate, kept in the directory of the config it runs
+from (its `--config`, else the default one; so are the client registry and
+the file stores: two engines with configs in different directories share
+none of them) (`remote-identity.pem`, owner-only: mode 0600, or a protected DACL on
+Windows). There is
+no certificate authority: clients pin the certificate's fingerprint
+(`sha384:<hex>`) at pairing and refuse any other afterwards. The algorithms,
+and how one is replaced, are in [crypto-inventory.md](crypto-inventory.md).
+
+**Pairing.** A new client is introduced from the engine's machine, where
+trust already exists:
+
+```
+$ orender pair --name "living-room laptop" --role admin --host 192.168.1.20
+pairing 'living-room laptop' as admin
+code: 7Q4K-M2PX-9TRD
+valid for: 10 min, once
+port: 9001
+certificate: sha384:3f9a…c2
+link: omniphony://192.168.1.20:9001/?fp=sha384:3f9a…c2&code=7Q4K-M2PX-9TRD
+```
+
+`orender pair` talks to the running engine over loopback. On a headless
+machine it is run over SSH, once per client; a local Studio can offer the
+same thing and show the string as a QR code for a phone. The client
+connects, checks the fingerprint, presents the code and receives a
+long-term 256-bit token. The engine stores only a hash of it, with the
+client's name and role, in `remote-clients.json` (owner-only, written by
+pairing and revocation, never by Save: it holds credentials, not render
+state, and is listed as such in the persistence policy's exceptions).
+
+`orender pair --list` and `orender pair --revoke <name>` manage clients;
+revoking one also ends the connections it has open. Failed codes and failed
+tokens are rate limited per source address: five within any one minute,
+then that address is refused for a minute. Failures further apart than that
+never add up to a lockout.
+
+**Session.** Each connection starts with one message,
+`/omniphony/auth token`, answered by the client's role or by a close.
+Nothing else is dispatched before it. From then on the connection is an
+ordinary stream client: registration, state, telemetry, controls, request
+ids, exactly as on the loopback stream.
+
+**Roles.**
+
+| Role | May send |
+|---|---|
+| `viewer` | registration, telemetry subscriptions, state refresh |
+| `operator` | viewer + what a remote sender gets in 0.8.0: gains, positions, live options, head tracking |
+| `admin` | operator + save, reload, profiles, uploads to the stores, store-named files, output file name, restart, quit |
+
+No role may send `render/bridge_path(s)` or `render/input_pipe`.
+
+`remote_policy` becomes a function of the role instead of a yes/no on the
+source address: `refusal(msg, role)`, with loopback mapped to a `local`
+role above `admin`, an authenticated connection to its own role, and a
+plain UDP sender from another machine to `operator` (0.8.0's behaviour,
+unchanged). The dispatcher's `src.is_loopback()` checks (`dispatch.rs`,
+`measurement.rs`) all go through it. Its tests keep `OSC_PROTOCOL.md` in
+step with the table, as they do today.
+
+**UDP stays as it is.** `osc_bind: 0.0.0.0` keeps giving unauthenticated
+senders the operator set, for existing head trackers and automation. A
+user who has paired every client can leave `osc_bind` on loopback and have
+no unauthenticated surface at all. That becomes the documented
+recommendation.
+
+**Persistence.** A remote `save_config` from an `admin` is the Save button
+pressed from another machine: the policy is unchanged, only who may press
+it.
+
+**Restart.** `restart` never starts another process: the engine ends its
+render pipeline and builds it again from `config.yaml` inside the process it
+already is (`cmd_render`'s loop: the CLI, a systemd unit and the Windows
+service alike; the engine a player embeds rebuilds inside the player). So a
+remote administrator's `restart` stays under the account, the limits and the
+supervision the engine was started with, and there is nothing for the
+service manager to do. `quit` ends the process; under systemd
+(`Restart=on-failure`) and under the Windows service a clean exit is not
+restarted, so a remote `quit` leaves a headless engine down until someone
+starts it on its machine. It stays an administrator's control for that
+reason.
+
+### Studio
+
+- The target becomes `host:port` plus, for another machine, a stored
+  pairing (fingerprint and token in Studio's prefs, owner-only file).
+  A "Pair with an engine" dialog takes the pairing string.
+- Which engines were paired (the name and port asked for, and the address
+  each last resolved to) is kept in Studio's connection settings too, apart
+  from the pairings: when the pairings cannot be read (a damaged file,
+  another format), such an engine is held offline, never reached in the
+  clear, under its name or its address, until it is paired again or its
+  pairing is forgotten. Connecting to another engine lifts nothing.
+- File pickers stay local to Studio. For an engine that does not share its
+  file system the chosen file is uploaded to the matching store and
+  referenced by name (`core/src/host/commands/engine_files.rs`: HRTF and
+  BRIR sets, correction filters, test clips); otherwise the path is sent,
+  as today. The scriptable backend's files keep their own editor and store.
+- Controls the current role cannot send are disabled with the reason,
+  rather than failing with `not_allowed`.
+- All of it lives in the core (`osc/`, `host/`), per
+  `omniphony-studio-egui/ARCHITECTURE.md`; the TLS client adds no UI crate.
+
+## Why TLS with a pinned certificate and a token
+
+- **TLS 1.3 over the existing framing** keeps one vocabulary and one
+  dispatcher, and every language a third-party client is written in has a
+  TLS client. `rustls` with `aws-lc-rs` is the new dependency, on the
+  control thread only. The key exchange is the hybrid post-quantum
+  `X25519MLKEM768` when the client has it, so that a session recorded today
+  stays private ([crypto-inventory.md](crypto-inventory.md)).
+- **Pinning instead of a CA** suits a machine with no public name, and
+  makes pairing the single moment where trust is established.
+- **A bearer token instead of client certificates** keeps clients simple
+  (a phone app, a script) and revocation a one-line edit. Inside a pinned
+  TLS session it cannot be observed or replayed.
+
+Alternatives considered:
+
+| Alternative | Why not |
+|---|---|
+| Tunnel only (SSH, VPN) | Works today and stays supported. No roles, needs infrastructure on both ends, awkward for phones. |
+| Noise (`snow`) instead of TLS | Smaller, but every client needs a Noise library and its framing; TLS is everywhere. Worth revisiting if `rustls` proves too heavy for an embedded target. |
+| Mutual TLS | Same security as a token inside TLS, with certificate handling pushed onto every client. |
+| A shared key with a MAC on each UDP datagram | No confidentiality, replay protection to design by hand, and the uploads need a reliable stream anyway. |
+| A separate HTTPS/JSON admin API | A second vocabulary for save, profiles and uploads, to keep in step with the OSC one; the reason `control-transport.md` rejected JSON. |
+| A password in `config.yaml` | One secret for all clients: no roles, no revocation, and it invites weak values. |
+
+## Steps
+
+Each is one PR and leaves the engine shippable.
+
+1. **Release notes and docs for the tunnel** (0.8.0, no code).
+2. **Role-shaped policy.** `remote_policy::refusal(msg, role)` with the
+   three sources that exist today (`local`, UDP-remote = `operator`). No
+   behaviour change; the tests are restated per role.
+3. **Stores and the generic upload** (Part A): `filters/`, `clips/`, BRIR
+   into `hrtf/`, listing controls, `render.output_dir`. Loopback only at
+   this point, so nothing new is exposed.
+4. **Studio uploads instead of sending paths** when its target is not
+   loopback. Usable at once through a tunnel.
+5. **The TLS listener, pairing and `remote-clients.json`**, with
+   `orender pair`. Roles enforced through step 2's policy.
+6. **Studio pairing dialog and role-aware UI.**
+7. **Restart under a service manager**: checked, nothing to change (see
+   *Restart* above).
+
+Steps 2 to 4 need no cryptography and already make a tunnelled headless
+engine fully usable. Steps 5 and 6 remove the need for the tunnel.
+
+## Open questions
+
+- **Head tracking latency.** Should a paired phone send head tracking over
+  the TLS stream, or keep UDP for it? If UDP, an authenticated variant
+  (a session key from the TLS connection, a MAC and a counter per
+  datagram) could let `osc_bind` stay closed to everyone else.
+- **Bridges on a headless machine.** Installing or switching a bridge stays
+  out of the control surface here. Is a package or SSH step acceptable for
+  the headless product, or does it need a signed-bundle mechanism of its
+  own?
+- **Discovery.** Should the engine announce the listener (mDNS) so Studio
+  can list engines, with pairing still required? It reveals the engine's
+  presence, nothing more.
+- **Windows service account.** The virtual account must own the key, the
+  certificate and `remote-clients.json`; the installer already grants it
+  the config directory. To check with the installer's tests.
+- **Token lifetime.** Tokens do not expire in this draft; revocation is
+  manual. An optional expiry per client is cheap to add.

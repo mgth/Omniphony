@@ -20,6 +20,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use egui::{Color32, RichText, Sense, Ui};
 
 use crate::app::StudioSpike;
+use crate::host::commands::engine_files;
 use crate::host::commands::sofa::{self, LocalSofa, SofaEntry, SofaMeta};
 use crate::ui::{theme, widgets};
 
@@ -57,10 +58,15 @@ pub enum Job {
     Downloaded {
         name: String,
         remote: String,
+        /// Taken when the download was chosen: a choice made while it
+        /// downloads wins over it.
+        ticket: engine_files::UploadTicket,
         result: Result<(PathBuf, SofaMeta), String>,
     },
     Uploaded {
         name: String,
+        /// The upload's ticket: what its pending activation is kept under.
+        ticket: engine_files::UploadTicket,
         result: Result<u32, String>,
     },
     Imported(Result<usize, String>),
@@ -89,6 +95,13 @@ pub struct SofaBrowser {
     /// Remote path of the active file, so the entry stays marked while
     /// navigating away and back.
     pub active_remote: String,
+    /// Remote path of a downloaded file still being sent to the engine: it
+    /// becomes [`Self::active_remote`] only once the engine has stored it.
+    /// With its licence label and whether it is a warning, shown once it
+    /// is active, as for a file the engine reads in place.
+    /// Kept under the ticket of its upload, so that another upload's
+    /// outcome never takes it.
+    pub pending_remote: Option<(engine_files::UploadTicket, String, String, bool)>,
 }
 
 impl SofaBrowser {
@@ -379,7 +392,9 @@ impl StudioSpike {
         let mut upload: Option<LocalSofa> = None;
         let mut delete: Option<LocalSofa> = None;
         for file in &files {
-            let is_active = active.as_deref() == Some(file.path.as_path());
+            let is_active = active
+                .as_deref()
+                .is_some_and(|active| is_active_sofa(active, &file.path));
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     let name = if is_active {
@@ -677,6 +692,8 @@ impl StudioSpike {
         }
         let job_name = name.clone();
         let job_remote = remote.clone();
+        // At the choice, not when the file arrives.
+        let ticket = engine_files::reserve_choice(&self.host, crate::osc::Setting::Hrir);
         self.start_sofa_job(move || {
             let progress = |bytes: u64, total: Option<u64>| {
                 download.bytes.store(bytes, Ordering::Relaxed);
@@ -693,23 +710,40 @@ impl StudioSpike {
             Job::Downloaded {
                 name: job_name,
                 remote: job_remote,
+                ticket,
                 result,
             }
         });
     }
 
     fn upload_sofa(&mut self, file: &LocalSofa) {
+        self.upload_sofa_path(file.path.clone(), file.name.clone());
+    }
+
+    fn upload_sofa_path(&mut self, path: PathBuf, name: String) -> engine_files::UploadTicket {
+        // At the choice: a later one wins over this one's upload.
+        let ticket = engine_files::upload_ticket(&self.host, crate::osc::Setting::Hrir);
+        self.upload_sofa_as(path, name, ticket)
+    }
+
+    /// Upload under a ticket taken at the user's choice.
+    fn upload_sofa_as(
+        &mut self,
+        path: PathBuf,
+        name: String,
+        ticket: engine_files::UploadTicket,
+    ) -> engine_files::UploadTicket {
         let dir = self.sofa_dir();
-        let path = file.path.clone();
-        let name = file.name.clone();
         let host = self.host.clone();
         if let Some(browser) = &mut self.sofa_browser {
             browser.status(format!("Uploading {name} to the renderer…"), false);
         }
         self.start_sofa_job(move || Job::Uploaded {
             name,
-            result: sofa::upload_to_renderer(&host, &dir, &path),
+            ticket,
+            result: sofa::upload_to_renderer(&host, &dir, &path, ticket),
         });
+        ticket
     }
 
     fn delete_sofa(&mut self, paths: &[PathBuf], note: &str) {
@@ -751,12 +785,18 @@ impl StudioSpike {
         });
     }
 
-    /// Tell the renderer to use this file, and mark it active.
-    fn activate_sofa(&mut self, path: &Path) {
-        crate::host::commands::binaural::control_hrir_source(
-            &self.host,
-            format!("sofa:{}", path.display()),
-        );
+    /// Tell the renderer to use this file: by its path when the renderer
+    /// shares this file system (`None`: it is in use now), else sent to it
+    /// first (the ticket of its upload: in use only once it is stored).
+    fn activate_sofa(&mut self, path: &Path) -> Option<engine_files::UploadTicket> {
+        if sofa::activate_if_shared(&self.host, path) {
+            return None;
+        }
+        let name = path
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Some(self.upload_sofa_path(path.to_path_buf(), name))
     }
 
     pub(crate) fn poll_sofa_job(&mut self) {
@@ -811,6 +851,7 @@ impl StudioSpike {
             Job::Downloaded {
                 name,
                 remote,
+                ticket,
                 result,
             } => {
                 if let Some(browser) = &mut self.sofa_browser {
@@ -818,11 +859,52 @@ impl StudioSpike {
                 }
                 match result {
                     Ok((path, meta)) => {
-                        self.activate_sofa(&path);
+                        // Under the ticket of the download's choice: one
+                        // made while it downloaded wins.
+                        let upload = match sofa::activate_if_shared_as(&self.host, &path, ticket) {
+                            None => match ticket.renew(&self.host) {
+                                Some(ticket) => {
+                                    Some(self.upload_sofa_as(path.clone(), name.clone(), ticket))
+                                }
+                                None => {
+                                    if let Some(browser) = &mut self.sofa_browser {
+                                        browser.status(
+                                            format!(
+                                                "Downloaded {name}; not made active: another \
+                                                 HRTF was chosen meanwhile, or the pairing \
+                                                 was forgotten."
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                    return;
+                                }
+                            },
+                            Some(true) => None,
+                            Some(false) => {
+                                if let Some(browser) = &mut self.sofa_browser {
+                                    browser.status(
+                                        format!(
+                                            "Downloaded {name}; not made active: another HRTF \
+                                             was chosen meanwhile."
+                                        ),
+                                        false,
+                                    );
+                                }
+                                return;
+                            }
+                        };
                         let (label, warn) = license_label(&meta.license);
                         if let Some(browser) = &mut self.sofa_browser {
-                            browser.active_remote = remote;
-                            browser.status(format!("✓ Active: {name} — ⚖ {label}"), warn);
+                            if let Some(ticket) = upload {
+                                // Marked active once the engine stored it,
+                                // its licence shown then.
+                                browser.pending_remote = Some((ticket, remote, label, warn));
+                            } else {
+                                browser.active_remote = remote;
+                                browser.pending_remote = None;
+                                browser.status(format!("✓ Active: {name} — ⚖ {label}"), warn);
+                            }
                         }
                     }
                     Err(error) => {
@@ -837,17 +919,30 @@ impl StudioSpike {
                     }
                 }
             }
-            Job::Uploaded { name, result } => {
+            Job::Uploaded {
+                name,
+                ticket,
+                result,
+            } => {
                 if let Some(browser) = &mut self.sofa_browser {
-                    match result {
-                        Ok(chunks) => browser.status(
+                    // Only this upload's own pending activation.
+                    let pending = browser
+                        .pending_remote
+                        .take_if(|(waiting, ..)| *waiting == ticket)
+                        .map(|(_, remote, label, warn)| (remote, label, warn));
+                    match (result, pending) {
+                        (Ok(_), Some((remote, label, warn))) => {
+                            browser.active_remote = remote;
+                            browser.status(format!("✓ Active: {name} — ⚖ {label}"), warn);
+                        }
+                        (Ok(chunks), None) => browser.status(
                             format!(
                                 "✓ Sent {name} ({chunks} chunks) — the renderer stores and \
                                  activates it (see the HRTF file line)."
                             ),
                             false,
                         ),
-                        Err(error) => browser.status(error, true),
+                        (Err(error), _) => browser.status(error, true),
                     }
                 }
             }
@@ -939,5 +1034,34 @@ mod tests {
         assert!(label.ends_with('…') && !warn);
         // A short one is shown as it is.
         assert_eq!(license_label("Ask the lab").0, "Ask the lab");
+    }
+}
+
+/// Whether `file`, in the local cache, is the engine's active SOFA file,
+/// `active` as the engine reports it: a path when it shares this file
+/// system, else the bare name it has in the engine's store.
+fn is_active_sofa(active: &Path, file: &Path) -> bool {
+    let bare = active.parent().is_none_or(|dir| dir.as_os_str().is_empty());
+    if bare {
+        file.file_name() == Some(active.as_os_str())
+    } else {
+        active == file
+    }
+}
+
+#[cfg(test)]
+mod active_sofa_tests {
+    use super::is_active_sofa;
+    use std::path::Path;
+
+    /// A file uploaded to the engine is reported by its bare store name; one
+    /// it reads in place, by its path.
+    #[test]
+    fn the_active_row_is_found_by_store_name_or_by_path() {
+        let cached = Path::new("/home/u/.cache/omniphony/sofa/KEMAR.sofa");
+        assert!(is_active_sofa(Path::new("KEMAR.sofa"), cached));
+        assert!(!is_active_sofa(Path::new("Other.sofa"), cached));
+        assert!(is_active_sofa(cached, cached));
+        assert!(!is_active_sofa(Path::new("/elsewhere/KEMAR.sofa"), cached));
     }
 }

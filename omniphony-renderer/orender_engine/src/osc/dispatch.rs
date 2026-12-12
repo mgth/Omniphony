@@ -20,6 +20,7 @@ use runtime_control::osc::{
     parse_string_arg,
 };
 use runtime_control::osc_contract;
+use runtime_control::remote_policy::Role;
 
 use super::client_registry::OscClientRegistry;
 use super::export::{broadcast_live_state, export_current_layout, save_live_config};
@@ -32,6 +33,7 @@ use super::transport::{
     broadcast_string, resolve_register_addr, send_diag_state, send_message_to_client,
     send_metering_state, send_update_to_client,
 };
+use runtime_control::file_upload::{self, FileUpload};
 
 /// What became of a control message, for its sender
 /// ([`osc_contract::STATE_CONTROL_ERROR`]).
@@ -73,6 +75,7 @@ pub(crate) struct Dispatch<'a> {
     host: Option<&'a Arc<dyn HostControlHandler>>,
     realtime_seq: &'a mut RealtimeSeqState,
     hrtf_upload: &'a mut HrtfUpload<Peer>,
+    store_upload: &'a mut FileUpload<Peer>,
     socket: &'a Arc<UdpSocket>,
     clients: &'a Arc<OscClientRegistry>,
     gaintable_cache: &'a Arc<GaintableCache>,
@@ -152,6 +155,10 @@ pub(crate) static ENGINE_COMMANDS: &[Command<EngineHandler>] = &[
         osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
         hrtf_upload_end,
     ),
+    Command::exact(osc_contract::CONTROL_FILE_UPLOAD_BEGIN, file_upload_begin),
+    Command::exact(osc_contract::CONTROL_FILE_UPLOAD_CHUNK, file_upload_chunk),
+    Command::exact(osc_contract::CONTROL_FILE_UPLOAD_END, file_upload_end),
+    Command::exact(osc_contract::CONTROL_FILE_LIST, file_list),
     Command::any(
         &[
             osc_contract::CONTROL_PROFILE_SWITCH,
@@ -245,8 +252,11 @@ fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
     let mut effects = ControlEffects::default();
     match d.hrtf_upload.end(d.src, chunks) {
         End::Complete { name, segments } => {
-            let dir = renderer::config::default_config_path()
-                .and_then(|p| p.parent().map(|d| d.join("hrtf")))
+            // The active config's directory, as for the stores.
+            let dir = stores_config_dir(d.control)
+                .map(|dir| {
+                    renderer::managed_files::store_dir(&dir, renderer::managed_files::Store::Hrtf)
+                })
                 .unwrap_or_else(|| PathBuf::from("hrtf"));
             match write_hrtf_file(&dir, &name, &segments) {
                 Ok(file) => {
@@ -462,6 +472,146 @@ fn log_expired_upload(expired: Option<hrtf_upload::Expired>) {
     }
 }
 
+/// Upload into one of the engine's stores (`runtime_control::file_upload`,
+/// which says whose a transfer is and how it ends). The outcome of a
+/// transfer is published to every client on `/state/file/upload`; a chunk
+/// or an `end` that is not for the sender's own transfer is refused to it,
+/// and changes nothing.
+fn file_upload_begin(d: &mut Dispatch) -> ControlOutcome {
+    let effects = d.store_upload.begin(
+        d.src.clone(),
+        d.msg,
+        stores_config_dir(d.control).as_deref(),
+    );
+    d.apply(effects)
+}
+
+/// The directory the stores are under: next to this engine's config
+/// (`RendererControl::stores`), which is also where its stages look a
+/// selected name up. Never another engine's of the same process.
+fn stores_config_dir(control: &RendererControl) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_STORES_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Some(dir);
+    }
+    control.stores().dir()
+}
+
+/// Where the listeners started by a test that holds the tests' serial lock
+/// keep their stores, instead of the user's configuration.
+#[cfg(test)]
+pub(crate) static TEST_STORES_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+fn file_upload_chunk(d: &mut Dispatch) -> ControlOutcome {
+    match d.store_upload.chunk(d.src, d.msg) {
+        Ok(effects) => d.apply(effects),
+        Err(refusal) => file_upload_refused(refusal),
+    }
+}
+
+fn file_upload_end(d: &mut Dispatch) -> ControlOutcome {
+    match d.store_upload.end(d.src, d.msg) {
+        Ok(ended) => {
+            if let Some((store, file)) = &ended.stored {
+                reload_replaced_file(d.control, *store, file);
+            }
+            d.apply(ended.effects)
+        }
+        Err(refusal) => file_upload_refused(refusal),
+    }
+}
+
+/// A file was stored under a name it may already have had: what uses that
+/// name reads it again. The correction filters are reloaded whole under a
+/// new generation (their stage keys on it, not on the unchanged names).
+fn reload_replaced_file(
+    control: &RendererControl,
+    store: renderer::managed_files::Store,
+    file: &Path,
+) {
+    if store != renderer::managed_files::Store::Filters {
+        return;
+    }
+    let mut live = control.live.write();
+    if let Some(reloaded) = live.output_filters.reloaded(file) {
+        live.output_filters = reloaded;
+        log::info!(
+            "correction filters reloaded: {} was replaced",
+            file.display()
+        );
+    }
+}
+
+fn file_upload_refused(refusal: file_upload::Refusal) -> ControlOutcome {
+    match refusal {
+        file_upload::Refusal::NoTransfer => ControlOutcome::invalid(UPLOAD_NONE),
+        file_upload::Refusal::NotOwner => ControlOutcome::NotAllowed(UPLOAD_NOT_OWNER.into()),
+        file_upload::Refusal::Malformed(reason) => ControlOutcome::invalid(reason),
+    }
+}
+
+fn file_list(d: &mut Dispatch) -> ControlOutcome {
+    let effects = file_upload::list(d.msg, stores_config_dir(d.control).as_deref());
+    d.apply(effects)
+}
+
+impl Dispatch<'_> {
+    fn apply(&self, effects: ControlEffects) -> ControlOutcome {
+        apply_control_effects(
+            effects,
+            self.control,
+            self.host,
+            self.socket,
+            self.clients,
+            self.gaintable_cache,
+        )
+    }
+}
+
+/// The listener waited `wait` for a packet, which it has not dispatched yet:
+/// drop the store upload it waited the idle time for in all, and say so.
+pub(crate) fn store_upload_waited(
+    upload: &mut FileUpload<Peer>,
+    wait: std::time::Duration,
+    socket: &Arc<UdpSocket>,
+    clients: &Arc<OscClientRegistry>,
+) {
+    publish_expired_upload(upload.waited(wait), socket, clients);
+}
+
+/// A stream connection closed, and everything it sent has been dispatched:
+/// drop its store upload, and say so.
+pub(crate) fn store_upload_peer_closed(
+    upload: &mut FileUpload<Peer>,
+    peer: &Peer,
+    socket: &Arc<UdpSocket>,
+    clients: &Arc<OscClientRegistry>,
+) {
+    publish_expired_upload(upload.closed(peer), socket, clients);
+}
+
+/// An expired upload's effects are its outcome and a log line, nothing that
+/// needs the renderer.
+fn publish_expired_upload(
+    effects: Option<ControlEffects>,
+    socket: &Arc<UdpSocket>,
+    clients: &Arc<OscClientRegistry>,
+) {
+    let Some(effects) = effects else { return };
+    for update in effects.broadcasts {
+        if let BroadcastValue::Args(args) = update.value {
+            broadcast_args(socket, clients, &update.addr, args);
+        }
+    }
+    if let Some(message) = effects.log_message {
+        log::warn!("{message}");
+    }
+}
+
 /// Named config profiles: switch / create / delete / rename
 /// (docs/config-profiles.md). In the engine's table, so the profile
 /// addresses never fall through to the host.
@@ -484,11 +634,25 @@ pub(crate) fn handle_control_message(
     host: Option<&Arc<dyn HostControlHandler>>,
     realtime_seq: &mut RealtimeSeqState,
     hrtf_upload: &mut HrtfUpload<Peer>,
+    store_upload: &mut FileUpload<Peer>,
     socket: &Arc<UdpSocket>,
     clients: &Arc<OscClientRegistry>,
     gaintable_cache: &Arc<GaintableCache>,
 ) -> ControlOutcome {
     let addr = msg.addr.as_str();
+
+    // What the sender's role may not send (`runtime_control::remote_policy`):
+    // a client on another machine never reaches the controls that touch
+    // files by path or native code, and an unauthenticated one (the port
+    // opened with `render.osc_bind`) none that save or reach the process
+    // either — quit, yield and resume included (#680). Asked before any
+    // handler.
+    if let Some(reason) =
+        runtime_control::remote_policy::refusal(msg, src.role(), control, host.map(|h| h.as_ref()))
+    {
+        return ControlOutcome::NotAllowed(reason);
+    }
+
     let runtime_ctx = RuntimeControlContext::new(Arc::clone(control));
 
     // Pure live-state writes (declared live options, monitoring cadences,
@@ -510,6 +674,7 @@ pub(crate) fn handle_control_message(
             host,
             realtime_seq,
             hrtf_upload,
+            store_upload,
             socket,
             clients,
             gaintable_cache,
@@ -517,18 +682,8 @@ pub(crate) fn handle_control_message(
     }
 
     if let Some(command) = parse_process_command(msg) {
-        // The OSC/UDP socket listens on the network (head tracking from a
-        // phone, a remote Studio); stopping the engine or taking its port is
-        // for a client on this machine only (#680).
-        if matches!(
-            command,
-            RuntimeCommand::Quit | RuntimeCommand::YieldPort | RuntimeCommand::Resume
-        ) && !src.is_loopback()
-        {
-            return ControlOutcome::NotAllowed(
-                "only a client on this machine may stop the engine or take its port".into(),
-            );
-        }
+        // Save, reload, restart, quit, yield and resume from another machine
+        // were refused above (`remote_policy`); the log level is open.
         match command {
             RuntimeCommand::SaveConfig => save_live_config(control, host, socket, clients),
             RuntimeCommand::ReloadConfig => {
@@ -797,7 +952,7 @@ fn handle_backend_file_get(
             .unwrap_or_default(),
     };
     let config_dir = backend_file_config_dir(control);
-    let allow_absolute = src.is_loopback();
+    let allow_absolute = src.role() == Role::Local;
     let Some(path) =
         backend_files::resolve(config_dir.as_deref(), &backend_id, &handle, allow_absolute)
     else {
@@ -811,7 +966,9 @@ fn handle_backend_file_get(
         );
         return;
     };
-    match std::fs::read_to_string(&path) {
+    // A regular file no larger than the store takes (a local client may name
+    // any path, `/dev/zero` included).
+    match renderer::bounded_read::read_to_string(&path, BACKEND_FILE_MAX_BYTES as u64) {
         Ok(content) => send_message_to_client(
             socket,
             src,
@@ -896,7 +1053,7 @@ fn handle_backend_file_put(
         return;
     }
     let config_dir = backend_file_config_dir(control);
-    let allow_absolute = src.is_loopback();
+    let allow_absolute = src.role() == Role::Local;
     let Some(path) =
         backend_files::resolve(config_dir.as_deref(), &backend_id, &name, allow_absolute)
     else {
@@ -1136,6 +1293,7 @@ mod hrtf_upload_tests {
     struct Engine {
         control: Arc<RendererControl>,
         upload: HrtfUpload<Peer>,
+        store_upload: FileUpload<Peer>,
         socket: Arc<UdpSocket>,
         host: Option<Arc<dyn HostControlHandler>>,
     }
@@ -1145,6 +1303,7 @@ mod hrtf_upload_tests {
             Self {
                 control: fixture_control(),
                 upload: HrtfUpload::default(),
+                store_upload: FileUpload::default(),
                 socket: Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
                 host: None,
             }
@@ -1161,6 +1320,7 @@ mod hrtf_upload_tests {
                 self.host.as_ref(),
                 &mut RealtimeSeqState::default(),
                 &mut self.upload,
+                &mut self.store_upload,
                 &self.socket,
                 &Arc::new(OscClientRegistry::new(std::time::Duration::from_secs(60))),
                 &Arc::new(GaintableCache::new()),
@@ -1624,6 +1784,7 @@ mod lifecycle_tests {
             None,
             &mut RealtimeSeqState::default(),
             &mut HrtfUpload::default(),
+            &mut FileUpload::default(),
             &socket,
             &Arc::new(OscClientRegistry::new(std::time::Duration::from_secs(60))),
             &Arc::new(GaintableCache::new()),
@@ -1648,6 +1809,83 @@ mod lifecycle_tests {
             );
         }
         assert_eq!(sys::shutdown::is_standby_requested(), standby_before);
+    }
+
+    fn outcome_on(
+        control: &Arc<RendererControl>,
+        addr: &str,
+        args: Vec<OscType>,
+        from: &Peer,
+    ) -> ControlOutcome {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        handle_control_message(
+            &OscMessage {
+                addr: addr.to_string(),
+                args,
+            },
+            from,
+            control,
+            None,
+            &mut RealtimeSeqState::default(),
+            &mut HrtfUpload::default(),
+            &mut FileUpload::default(),
+            &socket,
+            &Arc::new(OscClientRegistry::new(std::time::Duration::from_secs(60))),
+            &Arc::new(GaintableCache::new()),
+        )
+    }
+
+    /// The remote-code chain the policy exists for: from another machine,
+    /// naming a bridge is refused and leaves the requested bridges as they
+    /// were, and so is the restart that would load it. From this machine the
+    /// same control is taken.
+    #[test]
+    fn bridges_are_named_from_this_machine_only() {
+        let control = fixture_control();
+        let remote = Peer::Udp("192.0.2.10:9000".parse().unwrap());
+        let local = Peer::Udp("127.0.0.1:9000".parse().unwrap());
+        let library = || vec![OscType::String("/tmp/planted_bridge.so".into())];
+        let before = control.bridge_paths();
+        for addr in [
+            osc_contract::CONTROL_RENDER_BRIDGE_PATH,
+            osc_contract::CONTROL_RENDER_BRIDGE_PATHS,
+        ] {
+            assert!(
+                matches!(
+                    outcome_on(&control, addr, library(), &remote),
+                    ControlOutcome::NotAllowed(_)
+                ),
+                "{addr} from another machine"
+            );
+            assert_eq!(control.bridge_paths(), before, "{addr} changed the bridges");
+        }
+        for addr in [
+            osc_contract::CONTROL_RESTART,
+            osc_contract::CONTROL_RELOAD_CONFIG,
+            osc_contract::CONTROL_SAVE_CONFIG,
+            osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
+        ] {
+            assert!(
+                matches!(
+                    outcome_on(&control, addr, Vec::new(), &remote),
+                    ControlOutcome::NotAllowed(_)
+                ),
+                "{addr} from another machine"
+            );
+        }
+        assert_eq!(
+            outcome_on(
+                &control,
+                osc_contract::CONTROL_RENDER_BRIDGE_PATHS,
+                library(),
+                &local
+            ),
+            ControlOutcome::Handled
+        );
+        assert_eq!(
+            control.bridge_paths(),
+            vec![std::path::PathBuf::from("/tmp/planted_bridge.so")]
+        );
     }
 
     /// Everything else stays open to the network: a remote control reaches
@@ -1717,6 +1955,7 @@ mod notify_tests {
             None,
             &mut RealtimeSeqState::default(),
             &mut HrtfUpload::default(),
+            &mut FileUpload::default(),
             &wire.engine,
             &wire.clients,
             &wire.gaintable_cache,
@@ -1937,6 +2176,31 @@ mod notify_tests {
         assert!(!saw_dirty(&received(&wire.bystander)));
     }
 
+    /// A realtime speaker gain for a speaker of the layout is stored; one
+    /// past it (a slider left over from a larger layout) is refused, and
+    /// stores neither its gain nor its sequence number.
+    #[test]
+    fn a_realtime_speaker_gain_past_the_layout_is_refused() {
+        let control = fixture_control();
+        let wire = wire();
+        let speakers = control.with_editable_layout(|layout| layout.speakers.len());
+        assert!(speakers > 0);
+        let gain = |idx: i32, value: f32, seq: i32| {
+            send(
+                &wire,
+                &control,
+                osc_contract::CONTROL_REALTIME_SPEAKER_GAIN,
+                vec![OscType::Int(idx), OscType::Float(value), OscType::Int(seq)],
+            )
+        };
+        gain(speakers as i32, 0.5, 1);
+        gain(4095, 0.5, 1);
+        assert!(control.live.read().speakers.is_empty());
+        gain(speakers as i32 - 1, 0.5, 1);
+        assert_eq!(control.live.read().speakers[&(speakers - 1)].gain, 0.5);
+        assert_eq!(control.live.read().speakers.len(), 1);
+    }
+
     #[test]
     fn both_master_gain_addresses_share_one_validation() {
         let control = fixture_control();
@@ -1963,6 +2227,15 @@ mod notify_tests {
             &control,
             osc_contract::CONTROL_REALTIME_MASTER_GAIN,
             vec![OscType::Float(0.75), OscType::Int(2)],
+        );
+        assert_eq!(control.live.read().master_gain, 0.75);
+        // Above the ceiling, through the registry's address: rejected like
+        // the realtime one, not clamped.
+        send(
+            &wire,
+            &control,
+            osc_contract::CONTROL_GAIN,
+            vec![OscType::Float(runtime_control::osc::MAX_LINEAR_GAIN * 2.0)],
         );
         assert_eq!(control.live.read().master_gain, 0.75);
         let messages = received(&wire.bystander);
@@ -2774,8 +3047,14 @@ fn debug_speaker_gaintable_subscribe(d: &mut Dispatch) -> ControlOutcome {
     };
     let client = &resolve_register_addr(src, &[]);
     // Ensure the client exists in the registry (refreshes liveness) so the
-    // subscribe flag sticks and the 5 s heartbeat keeps it alive.
-    clients.register(client);
+    // subscribe flag sticks and the 5 s heartbeat keeps it alive. A client
+    // the full registry does not take is not served a table either.
+    if clients.register(client).is_none() {
+        return ControlOutcome::NotAllowed(format!(
+            "{} clients already: not served",
+            super::client_registry::MAX_CLIENTS
+        ));
+    }
     clients.set_gaintable(client, true);
     // Additive: a client showing several heatmaps subscribes once per
     // target, and each must keep receiving pushes.
@@ -2907,7 +3186,10 @@ fn realtime_master_gain(d: &mut Dispatch) -> ControlOutcome {
     }
     // Same setter as `/control/gain`: one validation, one field.
     let Some(value) = runtime_control::osc::set_master_gain(control, value) else {
-        return ControlOutcome::invalid("the gain must be finite and non-negative");
+        return ControlOutcome::invalid(format!(
+            "the gain must be finite, non-negative and at most {}",
+            runtime_control::osc::MAX_LINEAR_GAIN
+        ));
     };
     realtime_seq.master_gain = Some(seq);
     // The realtime echo below is for the sender's own sequencing; the
@@ -2922,6 +3204,11 @@ fn realtime_master_gain(d: &mut Dispatch) -> ControlOutcome {
     }
     ControlOutcome::Handled
 }
+
+/// Speaker indices a realtime gain may name: far past any layout (the engine
+/// is tested to 128 speakers), a bound on the per-speaker entries a client
+/// can make.
+const MAX_SPEAKER_INDEX: usize = 4096;
 
 fn realtime_speaker_gain(d: &mut Dispatch) -> ControlOutcome {
     let msg = d.msg;
@@ -2958,9 +3245,21 @@ fn realtime_speaker_gain(d: &mut Dispatch) -> ControlOutcome {
     {
         return ControlOutcome::Handled;
     }
-    if !value.is_finite() || value < 0.0 {
+    if !value.is_finite() || !(0.0..=runtime_control::osc::MAX_LINEAR_GAIN).contains(&value) {
         log::warn!("OSC speaker gain: rejected value {value}");
-        return ControlOutcome::invalid("the gain must be finite and non-negative");
+        return ControlOutcome::invalid(format!(
+            "the gain must be finite, non-negative and at most {}",
+            runtime_control::osc::MAX_LINEAR_GAIN
+        ));
+    }
+    // Each index makes an entry: one past the layout (a stale slider after
+    // the layout shrank) is refused, and neither its gain nor its sequence
+    // number is stored.
+    let speakers = control.with_editable_layout(|layout| layout.speakers.len());
+    if idx >= speakers.min(MAX_SPEAKER_INDEX) {
+        return ControlOutcome::invalid(format!(
+            "speaker index {idx} out of range ({speakers} speakers)"
+        ));
     }
     realtime_seq.speaker_gain.insert(idx, seq);
     control.live.write().speakers.entry(idx).or_default().gain = value;

@@ -45,12 +45,9 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn read(state: &SharedState) -> Self {
-        let local = state
-            .stats
-            .target
-            .lock()
-            .unwrap()
-            .is_some_and(|target| target.ip().is_loopback());
+        let local = state.stats.target.lock().unwrap().is_some_and(|target| {
+            crate::host::commands::remote::target_on_this_machine(state, target)
+        });
         let live = state.read();
         Self {
             list: live.app.render_bridges.as_ref().map(|bridges| {

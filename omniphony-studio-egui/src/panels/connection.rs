@@ -139,7 +139,7 @@ impl StudioSpike {
         // starting the engine on this machine.
         if bridge_problem.is_none() && self.osc_state() != OscState::Connected {
             let can_start = crate::host::capabilities::ActionPolicy::of(&self.host).manage_process;
-            self.host_operations.poll();
+            self.poll_host_operations();
             let pending = self.host_operations.pending();
             // What the watchdog is about to do, or has just done: a launch
             // under way here is a start as much as one it made.
@@ -307,7 +307,7 @@ impl StudioSpike {
     /// renderer: the one it launched, or the OS service.
     fn replaced_renderer_banner(&mut self, ui: &mut egui::Ui, path: &str) {
         let restart = self.host_operations.restart_action(&self.host);
-        self.host_operations.poll();
+        self.poll_host_operations();
         let pending = self.host_operations.pending();
         let mut clicked = false;
         widgets::banner_with(
@@ -358,7 +358,7 @@ impl StudioSpike {
     /// renderer's host and port, this client's listen port and the metering
     /// switch, with a Connect button that re-registers.
     pub(crate) fn osc_section(&mut self, ui: &mut egui::Ui) {
-        self.host_operations.poll();
+        self.poll_host_operations();
         let listen_port = self.osc_stats.listen_port.load(Ordering::Relaxed);
         let shown = Section::new("oscSection", "osc.configTitle")
             .icon(&crate::ui::icons::SECTION_CONNECTION)
@@ -393,6 +393,7 @@ impl StudioSpike {
                 {
                     self.connect();
                 }
+                self.pairing_rows(ui);
                 ui.separator();
                 self.renderer_controls(ui);
             });
@@ -565,6 +566,112 @@ impl StudioSpike {
     /// owns the child and the two-second grace.
     pub(crate) fn stop_launched_renderer(&mut self) {
         crate::host::commands::orender::stop_launched_renderer(&self.host);
+    }
+
+    /// Pairing with an engine on another machine (`docs/remote-control.md`):
+    /// the link `orender pair` prints there, or, once paired with the engine
+    /// Studio is pointed at, who this Studio is to it.
+    fn pairing_rows(&mut self, ui: &mut egui::Ui) {
+        use crate::host::services::operations::Action;
+        let status = crate::host::commands::remote::status(&self.host);
+        let idle = !self.host_operations.pending();
+        if let Some((name, role)) = &status.paired {
+            // The role of the open session when there is one: the engine's
+            // word, which a later re-pairing there may have changed.
+            let role = status.role.as_deref().unwrap_or(role);
+            ui.label(
+                egui::RichText::new(tf("osc.pairedAs", &[("name", name), ("role", role)]))
+                    .size(theme::FONT_SIZE_SMALL)
+                    .color(theme::TEXT_MUTED),
+            );
+            if let Some(error) = &status.error {
+                ui.label(
+                    egui::RichText::new(tf("osc.pairingError", &[("error", error)]))
+                        .size(theme::FONT_SIZE_SMALL)
+                        .color(theme::WARN),
+                );
+            }
+            if ui
+                .add_enabled(idle, egui::Button::new(t("osc.forgetPairing")))
+                .clicked()
+            {
+                self.host_operations
+                    .request(&self.host, Action::ForgetPairing);
+            }
+            return;
+        }
+        if status.held_offline {
+            if let Some(error) = &status.error {
+                ui.label(
+                    egui::RichText::new(tf("osc.pairingError", &[("error", error)]))
+                        .size(theme::FONT_SIZE_SMALL)
+                        .color(theme::WARN),
+                );
+            }
+            if status.held_names.is_empty() {
+                if ui
+                    .add_enabled(idle, egui::Button::new(t("osc.forgetPairing")))
+                    .clicked()
+                {
+                    self.host_operations
+                        .request(&self.host, Action::ForgetPairing);
+                }
+            } else {
+                // Several engines were last reached here: one button each.
+                for (host, port) in &status.held_names {
+                    let name = if host.contains(':') && !host.starts_with('[') {
+                        format!("[{host}]:{port}")
+                    } else {
+                        format!("{host}:{port}")
+                    };
+                    if ui
+                        .add_enabled(
+                            idle,
+                            egui::Button::new(tf("osc.forgetPairingNamed", &[("name", &name)])),
+                        )
+                        .clicked()
+                    {
+                        self.host_operations.request(
+                            &self.host,
+                            Action::ForgetPairingNamed {
+                                host: host.clone(),
+                                port: *port,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        widgets::label_row_help(ui, t("osc.pairingLink"), "help.osc.pairingLink", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.pairing_link)
+                    .hint_text("omniphony://…")
+                    .desired_width(140.0),
+            );
+        });
+        let ready = idle && !self.pairing_link.trim().is_empty();
+        if ui
+            .add_enabled(ready, egui::Button::new(t("osc.pair")))
+            .clicked()
+            && self.host_operations.request(
+                &self.host,
+                Action::Pair {
+                    link: self.pairing_link.clone(),
+                },
+            )
+        {
+            self.pairing_link.clear();
+        }
+    }
+
+    /// Take the host operation's result: after a pairing, the form shows
+    /// (and its Connect uses) the engine paired with, not the one before.
+    fn poll_host_operations(&mut self) {
+        self.host_operations.poll();
+        if let Some((host, port)) = self.host_operations.paired.take() {
+            self.osc_host = host;
+            self.osc_port = port;
+        }
     }
 
     /// Point the client at the configured renderer and save the choice, like

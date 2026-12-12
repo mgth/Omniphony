@@ -202,12 +202,18 @@ step 2.
 3. **Large payloads over TCP:** gain tables in one packet, and the HRTF
    upload without pacing.
 4. **Housekeeping:** fix the 10/15 s timeout drift in the contract doc
-   (done in step 1). The UDP control socket keeps listening on the network:
-   head tracking from a phone (Sensors2OSC) and a remote Studio reach the
-   engine that way, and loopback by default would break both. What a remote
-   sender may not do is stop the engine or take its port: `quit`,
+   (done in step 1). The UDP control socket kept listening on the network,
+   for head tracking from a phone (Sensors2OSC) and a remote Studio; a
+   remote sender could not stop the engine or take its port: `quit`,
    `yield_port` and `resume` from another machine are refused with
    `control_error … not_allowed` (contract revision 3).
+
+   **Since then** the socket listens on loopback by default, and the network
+   is opt-in (`render.osc_bind: 0.0.0.0`): the port had no authentication
+   and its controls could load a native library (`render/bridge_paths`,
+   then `restart`), write and truncate files. Even with the port open, a
+   remote client is refused every control that touches files, native code
+   or the process (`OSC_PROTOCOL.md`, *Listening address*).
 
 Status: steps 1 to 3 are #763, #764 and #765; step 4 is the pull request
 that adds this paragraph.

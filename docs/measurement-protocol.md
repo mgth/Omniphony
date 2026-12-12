@@ -175,7 +175,8 @@ same recorded samples, not a replay or a recording from another session.
 
 Version 4 adds `set_outputs`, with `expected_revision` and a nonempty `settings`
 array of `{output_id, gain_db, delay_ms}`. Values are absolute, limited to
--60..24 dB and 0..250 ms. Duplicate/unknown outputs and nonfinite values reject
+-60..+12.04 dB (the engine's gain ceiling, linear 4, shared by every gain
+control) and 0..250 ms; one setting out of range refuses the whole batch. Duplicate/unknown outputs and nonfinite values reject
 all changes. An active measurement session blocks application. The current
 revision is checked while holding the live-state writer lock; all selected outputs
 are published together, then a fresh snapshot is returned. Repeated application

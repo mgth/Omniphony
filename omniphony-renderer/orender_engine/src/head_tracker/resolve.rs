@@ -36,12 +36,12 @@
 //! This search is for a host that runs as the user who started it (a
 //! player, Studio, `orender` from a shell), whose environment already
 //! decides what that user runs. Standalone `orender` can also run as a
-//! Windows service (`run_as_service`, registered as LocalSystem by Studio's
-//! Install service action or the installer's `/ALLUSERS /SERVICE`), with
-//! more privileges than the accounts that reach its control port: there,
-//! `run_as_service` calls [`super::refuse_helper_launches`] and the
-//! supervisor starts no helper at all, so this search never runs as
-//! LocalSystem.
+//! Windows service (`run_as_service`, registered as
+//! `NT SERVICE\omniphony-renderer` by Studio's Install service action or the
+//! installer's `/ALLUSERS /SERVICE`), an account other than those that reach
+//! its control port: there, whatever the account, `run_as_service` calls
+//! [`super::refuse_helper_launches`] and the supervisor starts no helper at
+//! all, so this search never runs in the service.
 //!
 //! The search only looks in absolute directories: a bare library name in
 //! `$ORENDER_LIBRARY`, one the loader searches for, or a relative `PATH`

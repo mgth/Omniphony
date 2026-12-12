@@ -1,5 +1,7 @@
 pub mod input;
+pub mod private_file;
 pub mod shutdown;
+pub mod trust;
 
 #[cfg(windows)]
 pub mod windows;

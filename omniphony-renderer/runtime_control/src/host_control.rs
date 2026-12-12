@@ -82,6 +82,14 @@ pub trait HostControlHandler: Send + Sync {
     // no settings (or the embedded engine, which registers no host) needs
     // nothing here.
 
+    /// Why a client on another machine may not send `msg` to this host, if it
+    /// may not: one of this host's own addresses (a JSON patch, an option's
+    /// dedicated address) writing an option [`crate::remote_policy`] keeps
+    /// local. The generic setters are checked by the policy itself.
+    fn remote_refusal(&self, _addr: &str, _msg: &OscMessage) -> Option<String> {
+        None
+    }
+
     /// The kind of this host's option `key` — how `/control/options` knows
     /// how many arguments its value takes. `None`: not one of this host's.
     fn option_kind(&self, _key: &str) -> Option<renderer::options::OptionKind> {

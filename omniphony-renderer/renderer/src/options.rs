@@ -973,10 +973,10 @@ const EAR_GAINS_KIND: OptionKind = OptionKind::FloatArray {
     max: 4.0,
     step: 0.01,
 };
-/// Linear master gain: at most +60 dB.
+/// Linear master gain: at most `live_params::MAX_LINEAR_GAIN` (+12 dB).
 const MASTER_GAIN_KIND: OptionKind = OptionKind::Float {
     min: 0.0,
-    max: 1000.0,
+    max: crate::live_params::MAX_LINEAR_GAIN,
     step: 0.01,
 };
 
@@ -3022,10 +3022,12 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
         i18n_key: "master.title",
         help_i18n_key: Some("help.master.gain"),
         legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_GAIN),
-        // Linear. A negative gain is a polarity flip, never what a gain
-        // control means: rejected, as `/control/realtime/master_gain` does.
+        // Linear, under the rule every gain path shares
+        // (`live_params::is_settable_gain`): negative or above the ceiling
+        // is rejected, as `/control/realtime/master_gain` does, never
+        // clamped into a level the client did not ask for.
         set: |live, raw, _env| {
-            let gain = raw_float_if(raw, MASTER_GAIN_KIND, non_negative)?;
+            let gain = raw_float_if(raw, MASTER_GAIN_KIND, crate::live_params::is_settable_gain)?;
             live.master_gain = gain;
             Some(format!("{gain}"))
         },
@@ -3036,7 +3038,10 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
         },
         config_seed: |live, render, _env| {
             if let Some(db) = crate::config_fields::master_gain::get(render) {
-                live.master_gain = crate::dsp::db::db_to_linear(db);
+                let gain = crate::dsp::db::db_to_linear(db);
+                if gain.is_finite() {
+                    live.master_gain = gain.clamp(0.0, crate::live_params::MAX_LINEAR_GAIN);
+                }
             }
         },
     },

@@ -19,9 +19,79 @@ This document describes the OSC messages exchanged between `orender`, Omniphony 
 | `--osc-host` | `127.0.0.1` | Fixed OSC client target |
 | `--osc-port` | `9000` | Fixed OSC client port |
 | `--osc-rx-port` | `9000` | `orender` receive port for registration and control |
+| `--osc-bind` | `127.0.0.1` | Address the receive port listens on (`render.osc_bind`) |
 
 The fixed client defined by `--osc-host:--osc-port` always receives broadcasts.
 Additional clients can register dynamically.
+
+### Listening address
+
+The receive port listens on **loopback only** by default: only a client on
+the same machine reaches it. `render.osc_bind: 0.0.0.0` (or `--osc-bind
+0.0.0.0`, or the `osc_bind` field of liborender's config struct) opens it to
+the network, for head tracking from a phone or a Studio on another machine.
+Only a loopback address or `0.0.0.0` is taken; anything else listens on
+loopback, with a warning. The stream transport (TCP) is always loopback only.
+A starting engine asks the one that holds the port to yield at that same
+address (at `127.0.0.1` for `0.0.0.0`), so the engines of one machine must
+share the setting: they do when they read the same `config.yaml`.
+
+That port has no authentication: whoever reaches it drives the engine. So a
+datagram client on another machine never gets the controls that touch files, native
+code or the process, whatever `osc_bind` says. They are refused with
+`/omniphony/state/control_error … not_allowed`:
+
+- `render/bridge_path`, `render/bridge_paths` (native libraries the engine
+  loads), `render/input_pipe`;
+- `backend/file/put` (a remote `backend/file/get` reads the managed store
+  only), and a file or path parameter through `backend/param`,
+  `object_generator/param` or `phantom_extract/param` (or text for a
+  parameter no plugin declares);
+- `binaural/hrtf_upload/*`, and an `hrir_source` naming a file
+  (`sofa:<path>`, `brir:<path>`; the bare `sofa` and `brir` stay open);
+- a correction filter file (a non-empty `correctionFilter` in
+  `config/speakers` or `config/layout`; removing one stays open);
+- an object test clip file (`object_test/clip` with a path; clearing it
+  stays open);
+- the output file and output backend (`audio/output_file`,
+  `audio/output_backend`, the same keys through `option` and `options`,
+  and `config/audio` setting either);
+- `file/upload/*` and `file/list` (the engine's stores);
+- `layout/export`, the `profile/*` controls, `save_config`,
+  `reload_config`, `restart`, `quit`, `yield_port`, `resume`.
+
+The list lives in `runtime_control/src/remote_policy.rs`, whose tests hold
+it; the engine asks it before any handler runs.
+
+Everything else — gains, positions, the live options, head tracking,
+telemetry subscriptions — stays available to a remote client once the port
+is open.
+
+### Authenticated listener
+
+A client on another machine that must do more (save, switch profile, upload
+a file, restart) connects to the authenticated listener instead
+(`docs/remote-control.md`). It is off by default; `render.remote_control_port`
+(and `render.remote_control_bind`, `0.0.0.0` by default) in `config.yaml`
+opens it at the next start. It carries the stream transport's framed OSC
+packets inside TLS 1.3, with a certificate the engine makes for itself
+(`remote-identity.pem` in the config directory) and that a client pins by
+its fingerprint, written with the name of its digest (`sha384:<hex>` today).
+
+`orender pair --name <client> --role viewer|operator|admin`, run on the
+engine's machine, prints a one-time code (ten minutes) and the fingerprint.
+The client opens its first connection with `/omniphony/pair [code]` and
+receives its own token (`/omniphony/pair/token`); every later connection
+starts with `/omniphony/auth [token]`. The engine keeps only a hash of the
+token (`remote-clients.json`). `orender pair --list` and `orender pair
+--revoke <client>` show and forget the paired clients; revoking one ends its
+connections.
+
+| Role | May |
+|------|-----|
+| `viewer` | register, receive state and telemetry, and manage its own subscriptions (`metering`, `diag/enabled`, the gain-table stream, `state/refresh`); changes nothing |
+| `operator` | what a datagram client on another machine may (above) |
+| `admin` | also save, reload, restart, profiles, uploads into the engine's stores and selecting a stored file by name; never a path on the engine's machine, a bridge library or the input pipe |
 
 ## Registration
 

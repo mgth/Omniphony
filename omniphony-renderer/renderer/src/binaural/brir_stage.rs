@@ -240,6 +240,8 @@ enum Request {
     Load {
         key: LoadKey,
         buses: usize,
+        /// Where a bare name is looked up: this engine's HRTF store.
+        stores: crate::managed_files::StoreRoot,
     },
     Bank {
         set: Arc<BrirSet>,
@@ -267,6 +269,8 @@ pub struct BrirStage {
     incoming_set: Arc<ArcSwapOption<Loaded>>,
     incoming_bank: Arc<ArcSwapOption<KernelBank>>,
     request_tx: mpsc::Sender<Request>,
+    /// Where a bare name is looked up ([`Self::set_stores`]).
+    stores: crate::managed_files::StoreRoot,
     /// Per bus: the kernel it is rendered from - an emitter's, or the
     /// room's LFE past them - `None` for a bus fed to both ears.
     bus_emitter: Vec<Option<usize>>,
@@ -335,6 +339,7 @@ impl BrirStage {
             incoming_set,
             incoming_bank,
             request_tx,
+            stores: crate::managed_files::StoreRoot::default(),
             bus_emitter: Vec::new(),
             geometry_id: usize::MAX,
             mapped_set_id: 0,
@@ -375,11 +380,11 @@ impl BrirStage {
         bank_slot: Arc<ArcSwapOption<KernelBank>>,
     ) {
         while let Ok(first) = rx.recv() {
-            let mut load: Option<(LoadKey, usize)> = None;
+            let mut load: Option<(LoadKey, usize, crate::managed_files::StoreRoot)> = None;
             let mut bank: Option<(Arc<BrirSet>, usize)> = None;
             let mut handle = |req: Request| match req {
-                Request::Load { key, buses } => {
-                    load = Some((key, buses));
+                Request::Load { key, buses, stores } => {
+                    load = Some((key, buses, stores));
                     bank = None;
                 }
                 Request::Bank { set, orientation } => bank = Some((set, orientation)),
@@ -389,8 +394,10 @@ impl BrirStage {
             while let Ok(next) = rx.try_recv() {
                 handle(next);
             }
-            if let Some((key, buses)) = load {
-                if let Some(loaded) = Self::load_ready(&plan, key, buses, sample_rate, &sink) {
+            if let Some((key, buses, stores)) = load {
+                if let Some(loaded) =
+                    Self::load_ready(&plan, key, buses, sample_rate, &sink, &stores)
+                {
                     set_slot.store(Some(Arc::new(loaded)));
                 }
             } else if let Some((set, orientation)) = bank {
@@ -408,8 +415,9 @@ impl BrirStage {
         buses: usize,
         sample_rate: u32,
         sink: &BrirStatusSink,
+        stores: &crate::managed_files::StoreRoot,
     ) -> Option<Loaded> {
-        match Self::load(&key, sample_rate) {
+        match Self::load(&key, sample_rate, stores) {
             Ok(set) => {
                 let set = Arc::new(set);
                 let (yaw, pitch) = (0.0, 0.0);
@@ -444,16 +452,29 @@ impl BrirStage {
     }
 
     #[cfg(feature = "sofa")]
-    fn load(key: &LoadKey, sample_rate: u32) -> Result<BrirSet, String> {
+    fn load(
+        key: &LoadKey,
+        sample_rate: u32,
+        stores: &crate::managed_files::StoreRoot,
+    ) -> Result<BrirSet, String> {
         if key.path.trim().is_empty() {
             return Err("no BRIR file selected".to_string());
         }
-        BrirSet::from_sofa(&key.path, sample_rate, &key.opts).map_err(|e| e.to_string())
+        BrirSet::from_sofa(&key.path, stores, sample_rate, &key.opts).map_err(|e| e.to_string())
     }
 
     #[cfg(not(feature = "sofa"))]
-    fn load(_key: &LoadKey, _sample_rate: u32) -> Result<BrirSet, String> {
+    fn load(
+        _key: &LoadKey,
+        _sample_rate: u32,
+        _stores: &crate::managed_files::StoreRoot,
+    ) -> Result<BrirSet, String> {
         Err("SOFA support not built into this renderer (enable the 'sofa' feature)".to_string())
+    }
+
+    /// Look bare names up in `stores`: the engine's own HRTF store.
+    pub fn set_stores(&mut self, stores: crate::managed_files::StoreRoot) {
+        self.stores = stores;
     }
 
     /// Engine rate the stage was built for.
@@ -513,13 +534,22 @@ impl BrirStage {
             if self.synchronous_builds {
                 // Published through the slot the worker uses, so the swap
                 // below takes it exactly as it takes the worker's.
-                if let Some(loaded) =
-                    Self::load_ready(&self.plan, key, buses, self.sample_rate, &self.sink)
-                {
+                if let Some(loaded) = Self::load_ready(
+                    &self.plan,
+                    key,
+                    buses,
+                    self.sample_rate,
+                    &self.sink,
+                    &self.stores,
+                ) {
                     self.incoming_set.store(Some(Arc::new(loaded)));
                 }
             } else {
-                let _ = self.request_tx.send(Request::Load { key, buses });
+                let _ = self.request_tx.send(Request::Load {
+                    key,
+                    buses,
+                    stores: self.stores.clone(),
+                });
             }
         }
         if let Some(loaded) = self.incoming_set.swap(None) {

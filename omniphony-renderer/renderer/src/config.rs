@@ -235,6 +235,15 @@ pub struct RenderConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub osc_bind: Option<String>,
+    /// Port of the authenticated control listener for clients on other
+    /// machines (`docs/remote-control.md`); absent or 0, there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_control_port: Option<u16>,
+    /// Address that listener binds (default every interface).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_control_bind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_port: Option<u16>,
     #[serde(
         skip_serializing_if = "Option::is_none",
@@ -1069,7 +1078,8 @@ impl ConfigLoadStatus {
 
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
+        // A regular file within a bound far above any config.
+        let content = crate::bounded_read::read_to_string(path, 64 << 20)?;
         let mut config: Self = serde_yaml_ng::from_str(&content)?;
         if let Some(render) = config.render.as_mut() {
             render.normalize_room_meters();
@@ -1258,8 +1268,10 @@ impl Config {
     /// Switch the active profile to `name`: mirror the current `render:` into
     /// the outgoing profile, install the target profile's content as the new
     /// `render:` — carrying over the machine-level input plumbing
-    /// (`input_mode`, `input_pipe`, `live_input`, `bridge_path`), which
-    /// belongs to the machine, not to a listening setup — and point
+    /// (`input_mode`, `input_pipe`, `live_input`, `bridge_path`) and who may
+    /// reach the engine (`osc`, `osc_rx_port`, `osc_bind`,
+    /// `remote_control_port`, `remote_control_bind`), which belong to the machine, not to a
+    /// listening setup — and point
     /// `active_profile` at it. Fails without touching anything if the target
     /// does not exist. The caller re-seeds the live state and rebuilds the
     /// topology from the new `render:` (see docs/config-profiles.md).
@@ -1293,6 +1305,19 @@ impl Config {
             incoming.live_input = outgoing.live_input.clone();
             incoming.bridge_path = outgoing.bridge_path.clone();
             incoming.bridge_paths = outgoing.bridge_paths.clone();
+            // Who may reach the engine is the machine's too: a profile
+            // saved before these were set must not close the authenticated
+            // listener, nor one saved with them reopen a port.
+            // Whether the control server runs at all is part of it: a
+            // profile saved with `osc: false` must not turn this machine's
+            // listeners off, nor one saved with it on turn them on.
+            // So is the port the control server listens on: local
+            // controllers and pairing reach the machine there.
+            incoming.osc = outgoing.osc;
+            incoming.osc_rx_port = outgoing.osc_rx_port;
+            incoming.osc_bind = outgoing.osc_bind.clone();
+            incoming.remote_control_port = outgoing.remote_control_port;
+            incoming.remote_control_bind = outgoing.remote_control_bind.clone();
         }
         incoming.normalize_room_meters();
         self.render = Some(incoming);
@@ -1711,7 +1736,7 @@ pub fn discard_live_sidecar(config_path: &Path) {
 /// - Windows: `%ProgramData%\omniphony\config.yaml`  (fallback: `C:\ProgramData\omniphony\config.yaml`)
 ///
 /// On Windows the config is machine-wide so that the user-mode renderer and a
-/// LocalSystem service resolve the *same* file — `%ProgramData%` is account
+/// service resolve the *same* file — `%ProgramData%` is account
 /// independent, unlike `%APPDATA%` which differs between the logged-in user and
 /// the service's system profile.
 pub fn default_config_path() -> Option<PathBuf> {
@@ -2553,6 +2578,42 @@ mod profile_tests {
             cfg.profiles["headphones"].render_backend.as_deref(),
             Some("barycenter")
         );
+    }
+
+    /// A profile from before the listeners were configured, or saved with
+    /// other ones, takes nothing of them: the machine's stay.
+    #[test]
+    fn switching_profiles_keeps_the_machines_listeners() {
+        let mut cfg = Config {
+            render: Some(RenderConfig {
+                render_backend: Some("vbap".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cfg.create_profile("old").unwrap();
+        cfg.profiles.get_mut("old").unwrap().osc_bind = Some("0.0.0.0".into());
+        cfg.profiles.get_mut("old").unwrap().osc = Some(false);
+        cfg.profiles.get_mut("old").unwrap().osc_rx_port = Some(9100);
+        let render = cfg.render.as_mut().unwrap();
+        render.osc_rx_port = Some(9900);
+        render.osc_bind = Some("127.0.0.1".into());
+        render.remote_control_port = Some(9443);
+        render.remote_control_bind = Some("192.168.1.5".into());
+
+        cfg.switch_profile("old").unwrap();
+        let render = cfg.render.as_ref().unwrap();
+        assert_eq!(render.osc_rx_port, Some(9900), "the machine's port");
+        assert_eq!(render.osc_bind.as_deref(), Some("127.0.0.1"));
+        assert_eq!(render.remote_control_port, Some(9443));
+        assert_eq!(render.remote_control_bind.as_deref(), Some("192.168.1.5"));
+        assert_eq!(
+            render.osc, None,
+            "the profile's osc: false does not come along"
+        );
+
+        cfg.switch_profile(DEFAULT_PROFILE).unwrap();
+        assert_eq!(cfg.render.as_ref().unwrap().remote_control_port, Some(9443));
     }
 
     #[test]

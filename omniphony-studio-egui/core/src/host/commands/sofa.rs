@@ -260,6 +260,42 @@ pub fn import_local(dir: &Path, src: &Path) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
+/// Select the SOFA file at `path` by its path when the renderer shares this
+/// file system (`engine_files::engine_shares_files`). `false` when it does
+/// not: the file must be sent to it ([`upload_to_renderer`]), a path on this
+/// machine meaning nothing there, and refused over a paired link.
+pub fn activate_if_shared(state: &SharedState, path: &Path) -> bool {
+    if !super::engine_files::engine_shares_files(state) {
+        return false;
+    }
+    // A choice too: an upload still under way loses to it.
+    super::engine_files::choose(state, crate::osc::Setting::Hrir, |_| {
+        select_path(state, path)
+    });
+    true
+}
+
+fn select_path(state: &SharedState, path: &Path) {
+    super::binaural::control_hrir_source(state, format!("sofa:{}", path.display()));
+}
+
+/// [`activate_if_shared`] for a choice made earlier under `ticket` (a
+/// download chosen then, finished now): `None` when the file must be sent,
+/// else whether it was selected, which it is not once a newer choice was
+/// made meanwhile.
+pub fn activate_if_shared_as(
+    state: &SharedState,
+    path: &Path,
+    ticket: super::engine_files::UploadTicket,
+) -> Option<bool> {
+    if !super::engine_files::engine_shares_files(state) {
+        return None;
+    }
+    // A choice made effective now: an older HRIR transfer still under way
+    // is over (an old engine would activate it on its `end`).
+    Some(ticket.enact(state, || select_path(state, path)))
+}
+
 /// Push a cached .sofa to the renderer over OSC (chunked blobs) — for setups
 /// where Studio does not share a filesystem with the renderer. The renderer
 /// stores it under its own config dir and activates it on completion.
@@ -272,11 +308,41 @@ pub fn import_local(dir: &Path, src: &Path) -> Result<PathBuf, String> {
 /// Takes the state rather than the channel: handing a `ControlTx` out to a
 /// caller is handing out the ability to send anything, which is the one thing
 /// the UI is not allowed to have.
-pub fn upload_to_renderer(state: &SharedState, dir: &Path, path: &Path) -> Result<u32, String> {
-    let tx = &state.osc_tx;
+/// `ticket` is taken when the user chooses the file
+/// ([`super::engine_files::upload_ticket`]): a later choice wins.
+pub fn upload_to_renderer(
+    state: &SharedState,
+    dir: &Path,
+    path: &Path,
+    ticket: super::engine_files::UploadTicket,
+) -> Result<u32, String> {
     if path.parent() != Some(dir) {
         return Err("upload source must be a cached file".into());
     }
+    // An engine with stores (contract revision 13): the file goes into its
+    // `hrtf` store, read from disk as it is sent, then is selected by name.
+    let engine_revision = state
+        .inner
+        .lock()
+        .unwrap()
+        .app
+        .producer_capabilities
+        .as_ref()
+        .and_then(|caps| caps.get("contractRevision"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if engine_revision >= 13 {
+        let (name, chunks) =
+            super::engine_files::upload(state, super::engine_files::STORE_HRTF, path, ticket)?;
+        // Stored, but chosen over since: the newer choice stands.
+        if !ticket.select_if_latest(state, || {
+            super::binaural::control_hrir_source(state, format!("sofa:{name}"))
+        }) {
+            return Err(super::engine_files::SUPERSEDED.to_string());
+        }
+        return Ok(chunks);
+    }
+    let tx = &state.osc_tx;
     let name = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
@@ -301,7 +367,9 @@ pub fn upload_to_renderer(state: &SharedState, dir: &Path, path: &Path) -> Resul
             // The listener settles on its new link first.
             std::thread::sleep(UPLOAD_RETRY_PAUSE);
         }
-        let transfer = link.begin();
+        let Some(transfer) = link.begin_as(ticket.raw()) else {
+            return Err(SUPERSEDED.to_string());
+        };
         let queued = std::cell::Cell::new(0u32);
         let queue = |first: bool, address: &str, args: Vec<OscType>, bytes: usize| {
             send_control(
@@ -553,7 +621,17 @@ mod tests {
         let uploader = {
             let state = state.clone();
             let dir = dir.path().to_path_buf();
-            std::thread::spawn(move || upload_to_renderer(&state, &dir, &file))
+            std::thread::spawn(move || {
+                upload_to_renderer(
+                    &state,
+                    &dir,
+                    &file,
+                    crate::host::commands::engine_files::upload_ticket(
+                        &state,
+                        crate::osc::Setting::Hrir,
+                    ),
+                )
+            })
         };
 
         // The listener's part: every message of the upload counts as sent
@@ -802,7 +880,17 @@ mod tests {
             let state = self.state.clone();
             let dir = self.dir.path().to_path_buf();
             let file = self.file.clone();
-            std::thread::spawn(move || upload_to_renderer(&state, &dir, &file))
+            std::thread::spawn(move || {
+                upload_to_renderer(
+                    &state,
+                    &dir,
+                    &file,
+                    crate::host::commands::engine_files::upload_ticket(
+                        &state,
+                        crate::osc::Setting::Hrir,
+                    ),
+                )
+            })
         }
 
         fn open_window(&self) {
@@ -1007,7 +1095,13 @@ mod tests {
             Arc::new(|| {}),
         );
         let started = std::time::Instant::now();
-        let refused = upload_to_renderer(&state, dir.path(), &file).unwrap_err();
+        let refused = upload_to_renderer(
+            &state,
+            dir.path(),
+            &file,
+            crate::host::commands::engine_files::upload_ticket(&state, crate::osc::Setting::Hrir),
+        )
+        .unwrap_err();
         assert!(refused.contains("no renderer"), "{refused}");
         assert!(
             started.elapsed() < UPLOAD_PATIENCE / 2,

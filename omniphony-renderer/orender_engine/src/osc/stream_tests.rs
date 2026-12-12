@@ -386,40 +386,40 @@ fn stopping_the_listener_ends_the_connections() {
 /// A successor (a track handoff, a standby resuming) polls the datagram port
 /// and binds the stream port once, right after it got it: the stream port
 /// must already be free by then, while the old listener is still shutting
-/// down, not only once it has been joined.
+/// down, not only once it has been joined. What the listener released, and
+/// in which order, is read from its own record (`inbound::releases`), not
+/// inferred from binds another test's socket could disturb.
 #[test]
 fn a_successor_that_gets_the_datagram_port_gets_the_stream_port_too() {
+    use super::inbound::releases::{self, Release};
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for attempt in 0..10 {
         let control = fixture_control();
         let (sender, port) = listening_sender(&control);
+        // What a listener of another test left under this port number.
+        releases::take(port);
         sender
             .listener_stop
             .store(true, std::sync::atomic::Ordering::Relaxed);
         // A datagram wakes the receiver at once, while the acceptor may still
-        // be in its poll sleep: the order the releases must not depend on.
+        // be in its poll sleep: the order of the releases must not depend on
+        // which thread ends first.
         std::net::UdpSocket::bind("127.0.0.1:0")
             .unwrap()
             .send_to(b"", ("127.0.0.1", port))
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let udp = loop {
-            match std::net::UdpSocket::bind(("0.0.0.0", port)) {
-                Ok(socket) => break socket,
-                Err(e) if Instant::now() > deadline => panic!("never released: {e}"),
-                Err(_) => std::thread::sleep(Duration::from_millis(1)),
-            }
-        };
-        let tcp = std::net::TcpListener::bind(("127.0.0.1", port));
-        assert!(
-            tcp.is_ok(),
-            "attempt {attempt}: the datagram port was free while the stream port was not"
-        );
-        drop((udp, tcp));
         if let Some(handle) = sender.listener_thread.lock().unwrap().take() {
             handle.join().unwrap();
         }
         drop(sender);
+        assert_eq!(
+            releases::take(port),
+            [Release::Stream, Release::Datagram],
+            "attempt {attempt}: the stream port must be released first, and the datagram \
+             port by the listener itself"
+        );
+        // No probe of the port itself: another test's socket may be bound to
+        // that number by now, and would answer for the listener.
     }
 }
 
@@ -1080,5 +1080,251 @@ fn the_listener_drops_an_upload_it_waited_the_idle_time_for() {
         [(CHUNK, INVALID), (END, INVALID)],
         "its owner finds no upload, and nothing is selected"
     );
+    drop(sender);
+}
+
+// ── The upload into a store, through the listener ───────────────────────────
+//
+// The same rules as the HRTF upload's, over the real listener: the transfer
+// is its sender's, and goes with its connection or after the idle time,
+// leaving nothing in the store. The stores are a directory of the test's.
+
+const STORE_CHUNK: &str = osc_contract::CONTROL_FILE_UPLOAD_CHUNK;
+const STORE_END: &str = osc_contract::CONTROL_FILE_UPLOAD_END;
+const WAV: &[u8] = b"RIFF\x04\0\0\0WAVEfmt data";
+
+/// The stores of the listeners started while it lives, removed with it.
+struct TestStores(std::path::PathBuf);
+
+impl TestStores {
+    fn new(tag: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("stream-store-upload-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        *super::dispatch::TEST_STORES_DIR.lock().unwrap() = Some(dir.clone());
+        Self(dir)
+    }
+
+    fn filters(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.0.join("filters"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for TestStores {
+    fn drop(&mut self) {
+        *super::dispatch::TEST_STORES_DIR.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn store_begin(name: &str, total: usize) -> (&'static str, Vec<OscType>) {
+    (
+        osc_contract::CONTROL_FILE_UPLOAD_BEGIN,
+        vec![
+            OscType::String("filters".into()),
+            OscType::String(name.into()),
+            OscType::Int(total as i32),
+        ],
+    )
+}
+
+fn store_chunk(index: i32, data: &[u8]) -> (&'static str, Vec<OscType>) {
+    (
+        STORE_CHUNK,
+        vec![OscType::Int(index), OscType::Blob(data.to_vec())],
+    )
+}
+
+fn store_end(chunks: i32) -> (&'static str, Vec<OscType>) {
+    (STORE_END, vec![OscType::Int(chunks)])
+}
+
+/// Another connection's and a datagram client's chunks and `end`s are each
+/// refused as not allowed, and the owner's file is stored as it sent it; a
+/// connection that closes mid-upload takes its transfer and its staging file
+/// with it.
+#[test]
+fn a_store_upload_is_its_senders_and_goes_with_its_connection() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let stores = TestStores::new("owner");
+    let control = fixture_control();
+    let (sender, port) = listening_sender(&control);
+    let mut owner = Client::connect(port);
+    let mut other = Client::connect(port);
+    let datagrams = Datagrams::new(port);
+
+    assert_eq!(
+        stream_refusals(
+            &mut owner,
+            vec![
+                store_begin("left.wav", WAV.len()),
+                store_chunk(0, &WAV[..5])
+            ]
+        ),
+        []
+    );
+    assert_eq!(
+        codes(&stream_refusals(
+            &mut other,
+            vec![store_chunk(1, b"XXXXXXX"), store_end(-1), store_end(2)]
+        )),
+        [
+            (STORE_CHUNK, NOT_ALLOWED),
+            (STORE_END, NOT_ALLOWED),
+            (STORE_END, NOT_ALLOWED)
+        ]
+    );
+    assert_eq!(
+        codes(&datagram_refusals(
+            &datagrams,
+            vec![message(store_chunk(1, b"XXXXXXX")), message(store_end(2))]
+        )),
+        [(STORE_CHUNK, NOT_ALLOWED), (STORE_END, NOT_ALLOWED)]
+    );
+    assert_eq!(
+        stream_refusals(&mut owner, vec![store_chunk(1, &WAV[5..]), store_end(2)]),
+        []
+    );
+    assert_eq!(stores.filters(), ["left.wav"]);
+    assert_eq!(
+        std::fs::read(stores.0.join("filters/left.wav")).unwrap(),
+        WAV
+    );
+
+    // Mid-upload, the owner's connection closes: the watcher's chunk is soon
+    // refused for want of a transfer, and nothing is left staged.
+    assert_eq!(
+        stream_refusals(
+            &mut owner,
+            vec![
+                store_begin("right.wav", WAV.len()),
+                store_chunk(0, &WAV[..5])
+            ]
+        ),
+        []
+    );
+    assert_eq!(stores.filters().len(), 2, "staged: {:?}", stores.filters());
+    drop(owner);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let refused = stream_refusals(&mut other, vec![store_chunk(1, &WAV[5..])]);
+        if codes(&refused) == [(STORE_CHUNK, INVALID)] {
+            break;
+        }
+        assert_eq!(codes(&refused), [(STORE_CHUNK, NOT_ALLOWED)]);
+        assert!(
+            Instant::now() < deadline,
+            "the closed connection's transfer is still open"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(stores.filters(), ["left.wav"]);
+    drop(sender);
+}
+
+/// The listener counts its waits against a store upload too: one nothing
+/// was accepted of for the idle time is gone, its staging file with it.
+#[test]
+fn the_listener_drops_a_store_upload_it_waited_the_idle_time_for() {
+    use super::hrtf_upload::TEST_IDLE_TIMEOUT_MS;
+    use std::sync::atomic::Ordering;
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_IDLE_TIMEOUT_MS.store(0, Ordering::Relaxed);
+        }
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = Restore;
+    let stores = TestStores::new("idle");
+    TEST_IDLE_TIMEOUT_MS.store(400, Ordering::Relaxed);
+    let control = fixture_control();
+    let (sender, port) = listening_sender(&control);
+    let mut owner = Client::connect(port);
+
+    assert_eq!(
+        stream_refusals(
+            &mut owner,
+            vec![
+                store_begin("left.wav", WAV.len()),
+                store_chunk(0, &WAV[..5])
+            ]
+        ),
+        []
+    );
+    assert_eq!(stores.filters().len(), 1);
+    let started = Instant::now();
+    while !stores.filters().is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the idle upload is still staged"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "not before its idle time: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        codes(&stream_refusals(
+            &mut owner,
+            vec![store_chunk(1, &WAV[5..]), store_end(2)]
+        )),
+        [(STORE_CHUNK, INVALID), (STORE_END, INVALID)],
+        "its owner finds no upload"
+    );
+    drop(sender);
+}
+
+/// A correction filter in use, replaced in its store under the same name,
+/// is read again: the filters come back under a new generation.
+#[test]
+fn a_filter_replaced_in_its_store_is_reloaded() {
+    use renderer::output_correction::{FilterSource, OutputFilters};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let stores = TestStores::new("reload");
+    let control = fixture_control();
+    control.live.write().output_filters =
+        OutputFilters::new(vec![Some(FilterSource::File("left.wav".into()))]);
+    let before = control.live.read().output_filters.generation;
+    let (sender, port) = listening_sender(&control);
+    let mut owner = Client::connect(port);
+    assert_eq!(
+        stream_refusals(
+            &mut owner,
+            vec![
+                store_begin("left.wav", WAV.len()),
+                store_chunk(0, WAV),
+                store_end(1)
+            ]
+        ),
+        []
+    );
+    assert_eq!(stores.filters(), ["left.wav"]);
+    assert_ne!(control.live.read().output_filters.generation, before);
+
+    // Another file's upload leaves them alone.
+    let after = control.live.read().output_filters.generation;
+    assert_eq!(
+        stream_refusals(
+            &mut owner,
+            vec![
+                store_begin("other.wav", WAV.len()),
+                store_chunk(0, WAV),
+                store_end(1)
+            ]
+        ),
+        []
+    );
+    assert_eq!(control.live.read().output_filters.generation, after);
     drop(sender);
 }

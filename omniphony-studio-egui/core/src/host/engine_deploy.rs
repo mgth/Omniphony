@@ -73,6 +73,13 @@ fn deploy_dir(src_dir: &Path, dest_dir: &Path) {
             return;
         }
     };
+    // Before any file is compared: an engine that is up to date leaves its
+    // folder untouched below, and the folder must be put right all the same.
+    if dest_dir.is_dir() {
+        if let Err(e) = keep_app_dirs_to_owner(dest_dir) {
+            log::warn!("engine deploy: {dest_dir:?}: {e}");
+        }
+    }
     for entry in entries.flatten() {
         let src = entry.path();
         if !src.is_file() {
@@ -87,6 +94,42 @@ fn deploy_dir(src_dir: &Path, dest_dir: &Path) {
     }
 }
 
+/// The application's folder under the local data directory: the engine
+/// folder is `<local data>/omniphony/lib` ([`user_lib_dir`]).
+const APP_DIR: &str = "omniphony";
+
+/// [`keep_to_owner`] for the folders that are the application's own on the
+/// way to the engine folder `lib_dir`: the engine folder, and the
+/// `omniphony` folder holding it. `create_dir_all` makes both on a first
+/// start, and the engine judges every folder on a bridge's path. What is
+/// above them is the user's data directory, their choice, and is left alone.
+fn keep_app_dirs_to_owner(lib_dir: &Path) -> std::io::Result<()> {
+    keep_to_owner(lib_dir)?;
+    match lib_dir.parent() {
+        Some(app) if app.file_name().is_some_and(|name| name == APP_DIR) => keep_to_owner(app),
+        _ => Ok(()),
+    }
+}
+
+/// Take group and other write access off a folder of the application. The
+/// engine loads its bridges from the engine folder, and refuses one whose
+/// path goes through a folder a group or every user may write (a umask of
+/// 002 makes them so): they are Studio's own folders, kept to their owner.
+/// Nothing to do off Unix.
+fn keep_to_owner(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir)?.permissions().mode();
+        if mode & 0o022 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode & !0o022))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 fn deploy_one(src: &Path, dest: &Path) -> std::io::Result<()> {
     let src_bytes = fs::read(src)?;
     // Copy only when the content actually changed, so an unchanged engine
@@ -97,6 +140,7 @@ fn deploy_one(src: &Path, dest: &Path) -> std::io::Result<()> {
     }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
+        keep_app_dirs_to_owner(parent)?;
     }
     // Temp file + rename: atomic on the same filesystem, so a consumer either
     // sees the old library or the new one, never a torn write.
@@ -147,6 +191,53 @@ mod tests {
 
         assert_eq!(fs::read(dest.join("liborender.so.1")).unwrap(), b"v1");
         assert!(!dest.join("liborender.tmp-deploy").exists());
+        // Both folders the deploy made are the owner's alone, whatever the
+        // umask of the process.
+        #[cfg(unix)]
+        for dir in [&dest, &root.join("share/omniphony")] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o022, 0, "{dir:?}: {mode:o}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A first start under a umask of 002 leaves every folder it makes at
+    /// 0775. The two that are the application's are put right, on that
+    /// start and on one that finds them so; the data directory above them
+    /// is the user's and keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn both_application_folders_are_kept_to_their_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |dir: &Path| fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        let open = |dir: &Path| fs::set_permissions(dir, fs::Permissions::from_mode(0o775));
+        let root = tmp("appdirs");
+        let src = root.join("engine");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("liborender.so.1"), b"v1").unwrap();
+        let data = root.join("share");
+        let app = data.join("omniphony");
+        let lib = app.join("lib");
+
+        // The application folder exists as a umask of 002 made it, the
+        // engine folder does not yet.
+        fs::create_dir_all(&app).unwrap();
+        open(&data).unwrap();
+        open(&app).unwrap();
+        deploy_dir(&src, &lib);
+        assert_eq!(mode(&app), 0o755);
+        assert_eq!(mode(&lib) & 0o022, 0);
+        assert_eq!(mode(&data), 0o775, "the user's data directory");
+
+        // Both at 0775 and the engine up to date: nothing is copied, both
+        // are still put right.
+        open(&app).unwrap();
+        open(&lib).unwrap();
+        deploy_dir(&src, &lib);
+        assert_eq!(mode(&app), 0o755);
+        assert_eq!(mode(&lib), 0o755);
+        assert_eq!(mode(&data), 0o775, "the user's data directory");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -169,12 +260,25 @@ mod tests {
             .modified()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
+        // A folder an earlier Studio made under a umask of 002: put right
+        // even though no file needs copying.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o775)).unwrap();
+        }
         deploy_dir(&src, &dest);
         let after = fs::metadata(dest.join("orender.dll"))
             .unwrap()
             .modified()
             .unwrap();
         assert_eq!(before, after);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&dest).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "{mode:o}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

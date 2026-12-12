@@ -220,6 +220,29 @@ enum OptionTarget {
 }
 
 /// One key of `/control/option(s)` with its value's arguments.
+/// The options a message writes and the wire values it gives each, through
+/// the generic setters (`option`, `options`) or a core option's own address:
+/// what [`crate::remote_policy`] reads. Empty when it writes none, or when
+/// its keys do not parse (the apply refuses the whole message then).
+pub(crate) fn written_options<'a>(
+    msg: &'a OscMessage,
+    host: Option<&dyn HostControlHandler>,
+) -> Vec<(&'a str, &'a [OscType])> {
+    let addr = msg.addr.as_str();
+    if addr == osc_contract::CONTROL_OPTION || addr == osc_contract::CONTROL_OPTIONS {
+        let single = addr == osc_contract::CONTROL_OPTION;
+        return parse_option_pairs(&msg.args, single, host)
+            .map(|pairs| pairs.into_iter().map(|p| (p.key, p.args)).collect())
+            .unwrap_or_default();
+    }
+    renderer::options::find_by_legacy_addr(addr)
+        .and_then(|spec| {
+            let args = msg.args.get(..spec.kind.arity())?;
+            Some(vec![(spec.key, args)])
+        })
+        .unwrap_or_default()
+}
+
 struct OptionPair<'a> {
     key: &'a str,
     kind: renderer::options::OptionKind,

@@ -125,12 +125,9 @@ impl SessionToken {
 
     pub fn with_local_target<R>(&self, state: &SharedState, work: impl FnOnce() -> R) -> Option<R> {
         self.with_current(state, || {
-            let local = state
-                .stats
-                .target
-                .lock()
-                .unwrap()
-                .is_some_and(|target| target.ip().is_loopback());
+            let local = state.stats.target.lock().unwrap().is_some_and(|target| {
+                crate::host::commands::remote::target_on_this_machine(state, target)
+            });
             if local { Some(work()) } else { None }
         })
         .flatten()

@@ -501,6 +501,8 @@ struct HrirRequest {
     source: HrirSource,
     head_radius_m: f32,
     diffuse_field_eq: bool,
+    /// Where a bare SOFA name is looked up: this engine's HRTF store.
+    stores: crate::managed_files::StoreRoot,
 }
 
 /// Receives each build's [`HrirStatus`]; the renderer's owner wires it to the
@@ -557,6 +559,9 @@ pub struct BinauralRenderer {
     /// Requests to the long-lived rebuild worker. Dropping the renderer drops
     /// the sender, which terminates the worker.
     rebuild_tx: std::sync::mpsc::Sender<HrirRequest>,
+    /// Where a bare SOFA name is looked up: this engine's HRTF store
+    /// ([`Self::set_stores`]); the default config directory until then.
+    stores: crate::managed_files::StoreRoot,
     /// Grids the audio thread has swapped out, handed to the worker to be
     /// freed there: the last reference to a grid must not drop on the audio
     /// thread (half a megabyte and up).
@@ -630,6 +635,7 @@ impl BinauralRenderer {
                             req.head_radius_m,
                             req.diffuse_field_eq,
                             sample_rate,
+                            &req.stores,
                         );
                         // Reported before the grid is handed over, so the
                         // status is never behind what is being convolved.
@@ -642,7 +648,14 @@ impl BinauralRenderer {
         // The initial (default) grid is built synchronously: `new` runs on
         // a control thread, and the renderer must be usable immediately.
         let head_radius_m = itd::DEFAULT_HEAD_RADIUS_M;
-        let initial = Self::build_grid(source.clone(), head_radius_m, false, sample_rate);
+        // The default source reads no file.
+        let initial = Self::build_grid(
+            source.clone(),
+            head_radius_m,
+            false,
+            sample_rate,
+            &crate::managed_files::StoreRoot::default(),
+        );
         sink(initial.status());
         Self {
             sample_rate,
@@ -652,6 +665,7 @@ impl BinauralRenderer {
             diffuse_field_eq: false,
             incoming,
             rebuild_tx,
+            stores: crate::managed_files::StoreRoot::default(),
             retire_tx,
             status_sink: sink,
             synchronous_builds: false,
@@ -707,6 +721,11 @@ impl BinauralRenderer {
         std::sync::Arc::as_ptr(&self.hrir) as usize
     }
 
+    /// Look bare SOFA names up in `stores`: the engine's own HRTF store.
+    pub fn set_stores(&mut self, stores: crate::managed_files::StoreRoot) {
+        self.stores = stores;
+    }
+
     /// Whether a requested source change has not been swapped in yet, i.e. the
     /// grid being convolved is not the one last requested.
     ///
@@ -728,26 +747,29 @@ impl BinauralRenderer {
         head_radius_m: f32,
         diffuse_field_eq: bool,
         sample_rate: u32,
+        stores: &crate::managed_files::StoreRoot,
     ) -> Grid {
         let (set, effective, error) = match &requested {
-            HrirSource::Sofa(path) => match Self::load_sofa(path, diffuse_field_eq, sample_rate) {
-                Ok(set) => (set, requested.clone(), None),
-                Err(reason) => {
-                    log::warn!(
-                        "binaural: SOFA source '{path}' unavailable ({reason}); falling back to SAF KEMAR"
-                    );
-                    (
-                        Self::build_hrir(
-                            &HrirSource::SafKemar,
-                            head_radius_m,
-                            diffuse_field_eq,
-                            sample_rate,
-                        ),
-                        HrirSource::SafKemar,
-                        Some(reason),
-                    )
+            HrirSource::Sofa(path) => {
+                match Self::load_sofa(path, diffuse_field_eq, sample_rate, stores) {
+                    Ok(set) => (set, requested.clone(), None),
+                    Err(reason) => {
+                        log::warn!(
+                            "binaural: SOFA source '{path}' unavailable ({reason}); falling back to SAF KEMAR"
+                        );
+                        (
+                            Self::build_hrir(
+                                &HrirSource::SafKemar,
+                                head_radius_m,
+                                diffuse_field_eq,
+                                sample_rate,
+                            ),
+                            HrirSource::SafKemar,
+                            Some(reason),
+                        )
+                    }
                 }
-            },
+            }
             // A room response is rendered by the cascaded BRIR stage, which
             // reports its own load status; the direct path's grid is the
             // embedded set meanwhile, and that is not an error.
@@ -810,20 +832,24 @@ impl BinauralRenderer {
             HrirSource::SafKemar | HrirSource::Brir(_) => {
                 build(&*MeasuredHrirData::saf_kemar_shared(sample_rate))
             }
-            // Handled by `build_grid`, which owns the fallback; reaching
-            // here means a caller asked for the raw build, so no fallback.
-            HrirSource::Sofa(path) => Self::load_sofa(path, diffuse_field_eq, sample_rate)
-                .unwrap_or_else(|_| build(&*MeasuredHrirData::saf_kemar_shared(sample_rate))),
+            // Loaded by `build_grid`, which owns the store and the fallback;
+            // never asked of this one.
+            HrirSource::Sofa(_) => build(&*MeasuredHrirData::saf_kemar_shared(sample_rate)),
         }
     }
 
     /// The set from a SOFA file, or the reason it could not be loaded — the
     /// text that reaches the control surface.
-    fn load_sofa(path: &str, diffuse_field_eq: bool, sample_rate: u32) -> Result<HrirSet, String> {
+    fn load_sofa(
+        path: &str,
+        diffuse_field_eq: bool,
+        sample_rate: u32,
+        stores: &crate::managed_files::StoreRoot,
+    ) -> Result<HrirSet, String> {
         if path.trim().is_empty() {
             return Err("no SOFA file selected".to_string());
         }
-        Self::load_sofa_file(path, diffuse_field_eq, sample_rate)
+        Self::load_sofa_file(path, diffuse_field_eq, sample_rate, stores)
     }
 
     #[cfg(feature = "sofa")]
@@ -831,8 +857,10 @@ impl BinauralRenderer {
         path: &str,
         diffuse_field_eq: bool,
         sample_rate: u32,
+        stores: &crate::managed_files::StoreRoot,
     ) -> Result<HrirSet, String> {
-        measured::hrir_set_from_sofa(path, sample_rate, diffuse_field_eq).map_err(|e| e.to_string())
+        measured::hrir_set_from_sofa(path, stores, sample_rate, diffuse_field_eq)
+            .map_err(|e| e.to_string())
     }
 
     #[cfg(not(feature = "sofa"))]
@@ -840,6 +868,7 @@ impl BinauralRenderer {
         _path: &str,
         _diffuse_field_eq: bool,
         _sample_rate: u32,
+        _stores: &crate::managed_files::StoreRoot,
     ) -> Result<HrirSet, String> {
         Err("SOFA support not built into this renderer (enable the 'sofa' feature)".to_string())
     }
@@ -876,6 +905,7 @@ impl BinauralRenderer {
                     head_radius_m,
                     diffuse_field_eq,
                     self.sample_rate,
+                    &self.stores,
                 );
                 (self.status_sink)(grid.status());
                 self.install_grid(std::sync::Arc::new(grid));
@@ -888,6 +918,7 @@ impl BinauralRenderer {
                 source: source.clone(),
                 head_radius_m,
                 diffuse_field_eq,
+                stores: self.stores.clone(),
             });
         } else if radius_mm != self.head_radius_mm {
             // Measured source: remember the radius so a later switch to a

@@ -7,7 +7,11 @@
 //! A renderer on this machine is tried over TCP first, every time the
 //! listener (re)registers; a refused connection (an engine before contract
 //! revision 2, or one that could not bind the port) falls back to datagrams at
-//! once. A remote renderer is always reached by datagrams.
+//! once. A remote renderer is reached by datagrams, unless this Studio is
+//! paired with it (`secure`, `docs/remote-control.md`): then it is reached
+//! over its authenticated listener, the same stream inside TLS, and by
+//! nothing else — while that connection cannot be made the link is
+//! [`Link::Offline`], and nothing is sent in the clear.
 //!
 //! On a stream nothing is lost and nothing arrives out of order, so the
 //! repairs the listener runs for datagrams (snapshot re-requests, state
@@ -20,6 +24,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use super::secure::{self, Pairing, Remote, Session};
 use crate::osc_contract::stream;
 
 /// A loopback connection is accepted or refused at once; this only bounds a
@@ -37,6 +42,9 @@ const UNCONFIRMED_BACKOFF: Duration = Duration::from_secs(30);
 /// After an engine's connection closed, wait this long before trying TCP
 /// again, so a renderer closing connections at once cannot spin the listener.
 const CLOSED_BACKOFF: Duration = Duration::from_secs(1);
+/// After an authenticated connection that could not be made (the engine is
+/// off, or refuses us), try again this often.
+const SECURE_RETRY: Duration = Duration::from_secs(3);
 /// Bytes received and not yet handled by the listener. Past it the reader
 /// stops reading, so the connection fills and the engine sees a slow client:
 /// it drops telemetry for it, and disconnects it rather than drop state.
@@ -62,20 +70,40 @@ pub(super) struct StreamLink {
     /// Which connection this is, of all those this process opened: never 0,
     /// never given twice (see [`Link::id`]).
     id: u64,
-    /// The write half; the reader thread owns a clone.
+    /// The connection, to shut it down; the reader thread reads it.
     stream: TcpStream,
+    /// Where packets are written: the socket, or the TLS session over it.
+    writer: Box<dyn Write + Send>,
     packets: Receiver<Inbound>,
     budget: Arc<Budget>,
     peer: SocketAddr,
     opened: Instant,
     /// A decodable OSC packet has arrived: this is an engine.
     confirmed: bool,
+    /// An authenticated stream: the pairing it holds its authority from.
+    /// Revoked (the pairing forgotten), it sends nothing more and closes.
+    authority: Option<secure::Authority>,
 }
+
+impl StreamLink {
+    fn revoked(&self) -> bool {
+        self.authority
+            .as_ref()
+            .is_some_and(secure::Authority::revoked)
+    }
+}
+
+/// Why a target that was paired is held offline.
+pub(crate) const LOST_PAIRING: &str = "this engine was paired, but its pairing could not be read: \
+     pair with it again, or forget the pairing to reach it without authentication";
 
 /// The listener's way to its renderer.
 pub(super) enum Link {
     Datagram,
     Stream(StreamLink),
+    /// A paired renderer whose authenticated connection is not open:
+    /// nothing is sent and nothing received until it is.
+    Offline,
 }
 
 /// What one wait on the link gave.
@@ -88,6 +116,9 @@ pub(super) enum Received {
     /// The stream ended (or was dropped as not an engine): the listener is
     /// back on datagrams and must register again.
     StreamClosed,
+    /// [`Self::StreamClosed`] for an authenticated stream whose pairing was
+    /// forgotten: what is still queued was queued under it, and is dropped.
+    Revoked,
 }
 
 impl Link {
@@ -102,7 +133,8 @@ impl Link {
     /// transfer bound to its sender must not be split across.
     pub(super) fn id(&self) -> u64 {
         match self {
-            Self::Datagram => 0,
+            // Nothing leaves while offline, so no transfer is on it.
+            Self::Datagram | Self::Offline => 0,
             Self::Stream(link) => link.id,
         }
     }
@@ -117,9 +149,19 @@ impl Link {
     ) -> std::io::Result<()> {
         match self {
             Self::Datagram => socket.send_to(packet, to).map(|_| ()),
+            Self::Offline => Err(std::io::ErrorKind::NotConnected.into()),
+            // Its pairing forgotten: what is still queued for it is dropped,
+            // and the next `receive` closes it.
+            Self::Stream(link) if link.revoked() => {
+                let _ = link.stream.shutdown(Shutdown::Both);
+                Err(std::io::ErrorKind::NotConnected.into())
+            }
             Self::Stream(link) => {
                 let framed = stream::frame(packet)?;
-                let written = link.stream.write_all(&framed);
+                let written = link
+                    .writer
+                    .write_all(&framed)
+                    .and_then(|()| link.writer.flush());
                 if written.is_err() {
                     let _ = link.stream.shutdown(Shutdown::Both);
                 }
@@ -137,6 +179,18 @@ impl Link {
         timeout: Duration,
         backoff: &mut Backoff,
     ) -> std::io::Result<Received> {
+        if matches!(self, Self::Offline) {
+            std::thread::sleep(timeout);
+            return Ok(Received::Timeout);
+        }
+        if let Self::Stream(link) = self
+            && link.revoked()
+        {
+            log::info!("[osc] pairing with {} forgotten: stream closed", link.peer);
+            let _ = link.stream.shutdown(Shutdown::Both);
+            self.close();
+            return Ok(Received::Revoked);
+        }
         let Self::Stream(link) = self else {
             return match socket.recv_from(buf) {
                 Ok((n, from)) => Ok(Received::Datagram(n, from)),
@@ -198,8 +252,36 @@ impl Link {
     /// not to yet. Stays on datagrams when the connection is refused.
     ///
     /// Says whether it opened one now: the caller then registers over it.
-    pub(super) fn prepare(&mut self, target: SocketAddr, backoff: &Backoff) -> bool {
-        if self.is_stream() || !target.ip().is_loopback() || backoff.active() {
+    pub(super) fn prepare(
+        &mut self,
+        target: SocketAddr,
+        backoff: &mut Backoff,
+        remote: &Remote,
+    ) -> bool {
+        if self.is_stream() {
+            return false;
+        }
+        // Taken before the pairing is read: forgotten from then on, the
+        // stream opened from it is revoked.
+        let authority = remote.authority();
+        if let Some(pairing) = remote.pairing_for(target) {
+            return self.prepare_secure(target, &pairing, authority, backoff, remote);
+        }
+        if remote.secure_only(target) {
+            // Paired, its pairing lost: offline, never in the clear.
+            *self = Self::Offline;
+            remote.set_session(Session {
+                role: None,
+                error: Some(LOST_PAIRING.to_string()),
+            });
+            return false;
+        }
+        if matches!(self, Self::Offline) {
+            // The pairing was forgotten: an ordinary remote renderer again.
+            *self = Self::Datagram;
+        }
+        remote.clear_session();
+        if !target.ip().is_loopback() || backoff.active() {
             return false;
         }
         match connect(target) {
@@ -216,10 +298,72 @@ impl Link {
     }
 }
 
+impl Link {
+    /// [`Self::prepare`] for a paired renderer: the authenticated stream, or
+    /// nothing.
+    fn prepare_secure(
+        &mut self,
+        target: SocketAddr,
+        pairing: &Pairing,
+        authority: secure::Authority,
+        backoff: &mut Backoff,
+        remote: &Remote,
+    ) -> bool {
+        *self = Self::Offline;
+        if backoff.active() || backoff.revoked.as_deref() == Some(pairing.token.as_str()) {
+            return false;
+        }
+        let opened = secure::connect(target, pairing).and_then(|admitted| {
+            let role = admitted.role.clone();
+            let mut link = start(
+                admitted.socket,
+                admitted.reader,
+                Box::new(admitted.writer),
+                target,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+            link.authority = Some(authority);
+            Ok((link, role))
+        });
+        match opened {
+            Ok((link, role)) => {
+                log::info!("[osc] connected to {target} over TLS as {role}");
+                remote.set_session(Session {
+                    role: Some(role),
+                    error: None,
+                });
+                *self = Self::Stream(link);
+                true
+            }
+            Err(error) => {
+                log::warn!("[osc] no authenticated connection to {target}: {error}");
+                let revoked = secure::is_token_unknown(&error);
+                remote.set_session(Session {
+                    role: None,
+                    error: Some(error),
+                });
+                // A token the engine no longer knows is not retried: each
+                // attempt would count as a failure there, and five a minute
+                // lock this machine's address out, other clients included.
+                // Pairing again (another token) or another target tries
+                // again.
+                if revoked {
+                    backoff.revoked = Some(pairing.token.clone());
+                }
+                backoff.until = Some(Instant::now() + SECURE_RETRY);
+                false
+            }
+        }
+    }
+}
+
 /// When the next TCP attempt may be made.
 #[derive(Default)]
 pub(super) struct Backoff {
     until: Option<Instant>,
+    /// The token the engine said it no longer knows: not presented again.
+    revoked: Option<String>,
 }
 
 impl Backoff {
@@ -230,6 +374,7 @@ impl Backoff {
     /// A new target: whatever failed with the old one says nothing about it.
     pub(super) fn reset(&mut self) {
         self.until = None;
+        self.revoked = None;
     }
 }
 
@@ -290,8 +435,22 @@ impl Budget {
 fn connect(target: SocketAddr) -> std::io::Result<StreamLink> {
     let stream = TcpStream::connect_timeout(&target, CONNECT_TIMEOUT)?;
     stream.set_nodelay(true)?;
+    let reader = stream.try_clone()?;
+    let writer = Box::new(stream.try_clone()?);
+    start(stream, reader, writer, target, false)
+}
+
+/// Run a connection as the link: `reader` on a thread of its own, `writer`
+/// kept for the sends. `confirmed`: the peer is already known to be an
+/// engine (it authenticated us).
+fn start(
+    stream: TcpStream,
+    mut reader: impl std::io::Read + Send + 'static,
+    writer: Box<dyn Write + Send>,
+    target: SocketAddr,
+    confirmed: bool,
+) -> std::io::Result<StreamLink> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    let mut reader = stream.try_clone()?;
     let (tx, packets) = mpsc::channel();
     let budget = Arc::new(Budget::default());
     let reader_budget = Arc::clone(&budget);
@@ -321,11 +480,13 @@ fn connect(target: SocketAddr) -> std::io::Result<StreamLink> {
     Ok(StreamLink {
         id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         stream,
+        writer,
         packets,
         budget,
         peer: target,
         opened: Instant::now(),
-        confirmed: false,
+        confirmed,
+        authority: None,
     })
 }
 
@@ -333,6 +494,124 @@ fn connect(target: SocketAddr) -> std::io::Result<StreamLink> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// An engine that was paired, its pairing not restored, is held
+    /// offline: nothing is sent to it in the clear, and the session says why.
+    #[test]
+    fn a_paired_engine_whose_pairing_was_lost_stays_offline() {
+        let target: SocketAddr = "192.168.1.20:9000".parse().unwrap();
+        let remote = Remote::default();
+        remote.hold(target);
+        let mut link = Link::Datagram;
+        assert!(!link.prepare(target, &mut Backoff::default(), &remote));
+        assert!(matches!(link, Link::Offline));
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(
+            link.send(&socket, target, b"x").is_err(),
+            "nothing in the clear"
+        );
+        assert_eq!(remote.session().error.as_deref(), Some(LOST_PAIRING));
+        // Forgotten: an ordinary engine again.
+        remote.release(target);
+        link.prepare(target, &mut Backoff::default(), &remote);
+        assert!(matches!(link, Link::Datagram));
+    }
+
+    /// A stream opened under a pairing goes with it: once the pairing is
+    /// forgotten it sends nothing more, and the next wait closes it as
+    /// revoked (the listener then drops what is queued), back on datagrams.
+    #[test]
+    fn a_forgotten_pairing_revokes_its_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let remote = Remote::default();
+        remote.insert(
+            addr,
+            Pairing {
+                host: "127.0.0.1".into(),
+                port: addr.port(),
+                fingerprint: format!("sha384:{}", "0".repeat(96)),
+                token: "t".into(),
+                name: "studio".into(),
+                role: "admin".into(),
+            },
+        );
+        let mut stream = connect(addr).unwrap();
+        stream.authority = Some(remote.authority());
+        let mut link = Link::Stream(stream);
+        let (_engine, _) = listener.accept().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(link.send(&socket, addr, b"before").is_ok());
+
+        assert!(remote.remove(addr));
+        assert_eq!(
+            link.send(&socket, addr, b"after").unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+        let mut buf = [0u8; 64];
+        let mut backoff = Backoff::default();
+        let received = link
+            .receive(&socket, &mut buf, Duration::from_millis(10), &mut backoff)
+            .unwrap();
+        assert!(matches!(received, Received::Revoked));
+        assert!(matches!(link, Link::Datagram));
+    }
+
+    /// A token the engine says it no longer knows is not presented again:
+    /// each attempt would count as a failure there and lock this machine's
+    /// address out. Another token (paired again) is.
+    #[test]
+    fn a_token_the_engine_no_longer_knows_is_not_retried() {
+        // One connection only: a second attempt would find nothing there.
+        let engine = super::super::secure::tests::engine(1);
+        let remote = Remote::default();
+        let mut pairing = Pairing {
+            host: "127.0.0.1".into(),
+            port: engine.addr.port(),
+            token: "revoked-token".into(),
+            name: "studio".into(),
+            role: "admin".into(),
+            fingerprint: engine.fingerprint.clone(),
+        };
+        let mut link = Link::Offline;
+        let mut backoff = Backoff::default();
+        assert!(!link.prepare_secure(
+            engine.addr,
+            &pairing,
+            remote.authority(),
+            &mut backoff,
+            &remote
+        ));
+        let refused = remote.session().error.expect("refused");
+        assert!(
+            super::super::secure::is_token_unknown(&refused),
+            "{refused}"
+        );
+        // Past the usual retry delay: still not presented.
+        backoff.until = None;
+        assert!(!link.prepare_secure(
+            engine.addr,
+            &pairing,
+            remote.authority(),
+            &mut backoff,
+            &remote
+        ));
+        assert_eq!(remote.session().error.as_deref(), Some(refused.as_str()));
+        // Paired again: the new token is tried (and finds no engine now).
+        pairing.token = "new-token".into();
+        assert!(!link.prepare_secure(
+            engine.addr,
+            &pairing,
+            remote.authority(),
+            &mut backoff,
+            &remote
+        ));
+        let error = remote.session().error.expect("tried");
+        assert!(!super::super::secure::is_token_unknown(&error), "{error}");
+        // A new target forgets the refusal.
+        backoff.reset();
+        assert!(backoff.revoked.is_none());
+    }
 
     /// A renderer sending faster than the listener handles: the reader stops
     /// at the budget instead of holding everything, and goes on once the

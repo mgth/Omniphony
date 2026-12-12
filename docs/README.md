@@ -28,6 +28,7 @@ Contracts held by tests; change the page and the test together.
 |---|---|
 | [osc-control-contract.md](osc-control-contract.md) | Every OSC control and state address |
 | [persistence-policy.md](persistence-policy.md) | What is saved when, and through what |
+| [crypto-inventory.md](crypto-inventory.md) | Where cryptography is used, with what algorithms, and how one is replaced |
 | [channel-object-contract.md](channel-object-contract.md) | One channel/object contract from bridge to host |
 | [plugin-contract.md](plugin-contract.md) | Render-backend plugins |
 | [custom-render-backend-integration.md](custom-render-backend-integration.md) | Writing a render backend |

@@ -1,0 +1,1065 @@
+//! Files the engine reads, chosen in Studio: a path when Studio and the
+//! engine share a file system, an upload into one of the engine's stores
+//! when they do not (`docs/remote-control.md`, part A).
+//!
+//! The engine keeps `hrtf/`, `filters/` and `clips/` under its config
+//! directory and takes a bare file name wherever it takes a path. So a file
+//! picked here for an engine on another machine is sent whole
+//! (`/control/file/upload/*`), then named.
+
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rosc::OscType;
+
+use super::{OscControlMsg, SharedState, send_control};
+use crate::osc::{Setting, Ticket, UploadFate};
+use crate::osc_contract;
+
+/// One of the engine's stores, by its name on the wire.
+pub const STORE_HRTF: &str = "hrtf";
+pub const STORE_FILTERS: &str = "filters";
+pub const STORE_CLIPS: &str = "clips";
+
+/// Upload chunk over datagrams: well under a UDP payload.
+const DATAGRAM_CHUNK: usize = 32 * 1024;
+/// Upload chunk over a stream: a few large packets, under its packet bound
+/// (`osc_contract::stream::MAX_PACKET`).
+const STREAM_CHUNK: usize = 512 * 1024;
+/// How long an upload waits for the listener to make room before it gives up.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// The probe the engine advertises in its capabilities (`locality`): its
+/// path and token, when they have the engine's form. Parsed only: nothing is
+/// opened here.
+pub fn locality_probe(caps: &serde_json::Value) -> Option<(String, String)> {
+    let locality = caps.get("locality")?;
+    let path = locality.get("path")?.as_str()?;
+    let token = locality.get("token")?.as_str()?;
+    Some((path.to_owned(), token.to_owned()))
+}
+
+/// The length of the engine's token: 32 lowercase hex digits.
+const TOKEN_LEN: usize = 32;
+
+/// Whether `path` names a probe file the engine writes: an absolute path on
+/// a local disk, with nothing that leaves a folder, whose file name is the
+/// engine's (`omniphony-engine-<pid>-<token>.locality`, or
+/// `omniphony-engine-<pid>.locality` from an earlier release). A path from the network is
+/// never opened otherwise: on Windows a `\\host\share` path would have
+/// this machine authenticate to that host.
+fn is_probe_path(path: &Path) -> bool {
+    use std::path::Component;
+    #[cfg(windows)]
+    use std::path::Prefix;
+    // A leading double separator names a network host on Windows, and is
+    // left to the system's reading elsewhere: never taken.
+    let text = path.to_string_lossy();
+    if text.starts_with("//") || text.starts_with(r"\\") {
+        return false;
+    }
+    let mut components = path.components();
+    let rooted = match components.next() {
+        #[cfg(windows)]
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            // A drive letter that is a fixed local disk: a mapped network
+            // drive (or a removable or virtual one) is never looked into,
+            // so that nothing the peer names reaches the network.
+            Prefix::Disk(letter) => {
+                is_fixed_drive(letter) && matches!(components.next(), Some(Component::RootDir))
+            }
+            _ => false,
+        },
+        #[cfg(not(windows))]
+        Some(Component::RootDir) => true,
+        _ => false,
+    };
+    rooted
+        && components.all(|c| matches!(c, Component::Normal(_)))
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("omniphony-engine-"))
+            .and_then(|rest| rest.strip_suffix(".locality"))
+            .is_some_and(is_probe_stem)
+}
+
+/// `<pid>` or `<pid>-<token>`: digits, then 32 lowercase hex digits.
+fn is_probe_stem(stem: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match stem.split_once('-') {
+        None => digits(stem),
+        Some((pid, token)) => {
+            digits(pid)
+                && token.len() == TOKEN_LEN
+                && token
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+    }
+}
+
+/// Whether drive `letter` (`b'C'`) is a fixed local disk, as the system's
+/// own table of drives says (no access to the drive itself).
+#[cfg(windows)]
+fn is_fixed_drive(letter: u8) -> bool {
+    const DRIVE_FIXED: u32 = 3;
+    let root: Vec<u16> = [letter as u16, b':' as u16, b'\\' as u16, 0].to_vec();
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
+}
+
+/// Whether the probe file at `path` holds `token`: a regular file (not a
+/// link, a pipe or a device) of exactly the token's length, opened without
+/// waiting on anything. `false` for anything that is not the engine's form.
+pub fn probe_reads_back(path: &str, token: &str) -> bool {
+    let path = Path::new(path);
+    if token.len() != TOKEN_LEN
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
+        || !is_probe_path(path)
+    {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() != TOKEN_LEN as u64 {
+        return false;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut found = Vec::new();
+    let read = options.open(path).and_then(|file| {
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        file.take(TOKEN_LEN as u64 + 1).read_to_end(&mut found)
+    });
+    read.is_ok() && found == token.as_bytes()
+}
+
+/// Whether a path chosen here can be handed to the engine as it is: never
+/// to a paired engine (its authenticated link takes no path from any
+/// role but the engine's own machine's local connection: Studio uploads);
+/// otherwise the engine's own proof when it gives one, read here once per
+/// capabilities, never under the model's lock; failing that its address,
+/// as before.
+pub fn engine_shares_files(state: &SharedState) -> bool {
+    // The engine takes a path only from its local role: an unauthenticated
+    // connection from its own machine. Never over an authenticated link
+    // (paired, or still open after Forget), nor to an address that is not
+    // loopback, whose raw datagrams the engine gives the operator role
+    // even when it is this machine.
+    let target = *state.stats.target.lock().unwrap();
+    let local_role = target
+        .is_some_and(|target| super::remote::target_on_this_machine(state, target))
+        && state.stats.remote.session().role.is_none();
+    if !local_role {
+        return false;
+    }
+    let (known, probe) = {
+        let inner = state.inner.lock().unwrap();
+        (inner.engine_shares_files, inner.locality_probe.clone())
+    };
+    if let Some(shares) = known {
+        return shares;
+    }
+    if let Some((path, token)) = probe {
+        let shares = probe_reads_back(&path, &token);
+        let mut inner = state.inner.lock().unwrap();
+        // Kept only if the capabilities did not change meanwhile.
+        if inner.locality_probe.as_ref() == Some(&(path, token)) {
+            inner.engine_shares_files = Some(shares);
+        }
+        return shares;
+    }
+    true
+}
+
+/// Whether a file picked here can reach the engine at all: by its path, or
+/// uploaded into a store, which an engine from contract revision 13 has.
+pub fn can_use_picked_files(state: &SharedState) -> bool {
+    engine_shares_files(state)
+        || state
+            .inner
+            .lock()
+            .unwrap()
+            .app
+            .producer_capabilities
+            .as_ref()
+            .and_then(|caps| caps.get("contractRevision"))
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|revision| revision >= 13)
+}
+
+/// What a picked file is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileUse {
+    /// The clip the object test plays.
+    ObjectClip,
+    /// A speaker's room correction filter.
+    CorrectionFilter { speaker: i32 },
+    /// A room response set (BRIR).
+    Brir,
+}
+
+impl FileUse {
+    /// The setting the file is chosen for.
+    pub fn setting(&self) -> Setting {
+        match self {
+            FileUse::ObjectClip => Setting::ObjectClip,
+            FileUse::CorrectionFilter { speaker } => Setting::CorrectionFilter(*speaker),
+            FileUse::Brir => Setting::Hrir,
+        }
+    }
+
+    fn store(&self) -> &'static str {
+        match self {
+            FileUse::ObjectClip => STORE_CLIPS,
+            FileUse::CorrectionFilter { .. } => STORE_FILTERS,
+            FileUse::Brir => STORE_HRTF,
+        }
+    }
+
+    /// Tell the engine to use `file`: a path, or a name in the store.
+    fn select(&self, state: &SharedState, file: String) {
+        match self {
+            FileUse::ObjectClip => super::gain::control_object_test_clip(state, file),
+            FileUse::CorrectionFilter { speaker } => {
+                super::speakers::control_speaker_correction_filter(state, *speaker, Some(file))
+            }
+            FileUse::Brir => super::binaural::control_brir_file(state, &file),
+        }
+    }
+}
+
+/// Have the engine use the file at `path` on this machine. Sharing a file
+/// system, the path is all it needs. Otherwise the file is uploaded to the
+/// engine's store on a worker, then selected by name; a failure is logged,
+/// and the engine's own refusal arrives on `/state/file/upload`.
+pub fn use_file(state: &Arc<SharedState>, purpose: FileUse, path: String) {
+    if engine_shares_files(state) {
+        // A choice too: an upload still under way loses to it.
+        choose(state, purpose.setting(), |_| purpose.select(state, path));
+        return;
+    }
+    // Taken now, at the user's choice: a later choice wins, however long
+    // this one's worker takes to open its file.
+    let ticket = upload_ticket(state, purpose.setting());
+    let worker = Arc::clone(state);
+    let started = state.jobs_start(move || {
+        match upload(&worker, purpose.store(), Path::new(&path), ticket) {
+            // Stored, but chosen over since: the newer choice stands.
+            Ok((name, _)) => {
+                if !ticket.select_if_latest(&worker, || purpose.select(&worker, name)) {
+                    super::app::push_log(
+                        &worker,
+                        "info",
+                        "upload",
+                        format!("{path}: {SUPERSEDED}"),
+                    );
+                }
+            }
+            Err(error) => super::app::push_log(
+                &worker,
+                "error",
+                "upload",
+                format!("{path}: not sent to the engine: {error}"),
+            ),
+        }
+    });
+    if let Err(error) = started {
+        super::app::push_log(state, "error", "upload", error);
+    }
+}
+
+/// An upload's place among the ones the user asked for: only the latest may
+/// begin a transfer, and only the latest choice for its setting may select
+/// its file. Taken when the user makes the choice, before its worker opens
+/// anything, and handed to [`upload`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadTicket(Ticket);
+
+/// A ticket for an upload the user just asked for, for `setting` (see
+/// [`UploadTicket`]).
+pub fn upload_ticket(state: &SharedState, setting: Setting) -> UploadTicket {
+    UploadTicket(state.stats.upload_link.ticket(setting))
+}
+
+/// A choice the user made now for `setting` whose file is still to come
+/// (a download): see [`UploadTicket::renew`].
+pub fn reserve_choice(state: &SharedState, setting: Setting) -> UploadTicket {
+    UploadTicket(state.stats.upload_link.reserve(setting))
+}
+
+/// A choice the user made now for `setting` that needs no upload (a path
+/// the engine reads itself, a built-in source, a filter cleared): it wins
+/// over every upload for that setting under way, and its `select` lands
+/// after any of theirs. Other settings' uploads go on.
+pub fn choose<R>(
+    state: &SharedState,
+    setting: Setting,
+    select: impl FnOnce(UploadTicket) -> R,
+) -> R {
+    state
+        .stats
+        .upload_link
+        .choose(setting, |ticket| select(UploadTicket(ticket)))
+}
+
+impl UploadTicket {
+    pub(crate) fn raw(self) -> Ticket {
+        self.0
+    }
+
+    /// Select what this upload sent, unless a newer choice was made for its
+    /// setting since: whether it was selected.
+    pub fn select_if_latest(self, state: &SharedState, select: impl FnOnce()) -> bool {
+        state.stats.upload_link.select_if_latest(self.0, select)
+    }
+
+    /// A choice taken earlier (a download chosen then) made effective now
+    /// without an upload: as [`choose`], unless chosen over since. Whether
+    /// `select` ran.
+    pub fn enact(self, state: &SharedState, select: impl FnOnce()) -> bool {
+        state.stats.upload_link.enact(self.0, select)
+    }
+
+    /// A choice taken earlier (a download chosen then), still the last for
+    /// its setting, made an upload asked for now. `None` once chosen over.
+    pub fn renew(self, state: &SharedState) -> Option<UploadTicket> {
+        state.stats.upload_link.renew(self.0).map(UploadTicket)
+    }
+}
+
+/// The name a file takes in a store: its own file name.
+fn store_name(path: &Path) -> Result<String, String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{}: no file name", path.display()))
+}
+
+/// Send the file at `path` into the engine's `store`, in chunks read from
+/// disk as they go: a file is never held whole, here or in the control
+/// queue. Blocks until the last chunk is queued; run it on a worker. Returns
+/// the name the file has in the store, and the number of chunks sent.
+pub fn upload(
+    state: &SharedState,
+    store: &str,
+    path: &Path,
+    ticket: UploadTicket,
+) -> Result<(String, u32), String> {
+    let name = store_name(path)?;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let total = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    if total == 0 {
+        return Err("empty file".into());
+    }
+    let tx = &state.osc_tx;
+    // A long past 2 GiB: an OSC int is 32 bits.
+    let size = i32::try_from(total).map_or(OscType::Long(total as i64), OscType::Int);
+    const STALLED: &str = "the engine link stopped taking data";
+    let window = &state.stats.send_window;
+    let link = &state.stats.upload_link;
+    // As for the HRTF upload (`sofa::upload_to_renderer`): the listener
+    // sends nothing of a transfer on another link than its `begin`, and
+    // says so; the transfer is then begun again from the start of the file,
+    // on the link there is now. The engine drops the one it had for it.
+    // The engine this upload is for: if Studio is pointed elsewhere before it
+    // ends, it is given up rather than sent on to another engine.
+    let engine = *state.stats.target.lock().unwrap();
+    let UploadTicket(ticket) = ticket;
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            // Begun again only once the same engine is back: an attempt
+            // spent while the link reconnects would be spent for nothing.
+            wait_for_engine(state, engine, RECONNECT_PATIENCE)?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        let Some(transfer) = link.begin_as(ticket) else {
+            return Err(SUPERSEDED.to_string());
+        };
+        // Its id, echoed in the engine's outcome of it: every client gets
+        // every outcome, and another may upload the same name meanwhile.
+        let id = upload_id(ticket.number(), attempt);
+        let queued = std::cell::Cell::new(0u32);
+        let queue = |first: bool, address: &str, args: Vec<OscType>, bytes: usize| {
+            send_control(
+                tx,
+                OscControlMsg::SendUpload {
+                    transfer,
+                    first,
+                    address: address.to_string(),
+                    args,
+                    bytes,
+                },
+            );
+            queued.set(queued.get() + 1);
+        };
+        // The engine's outcomes so far: its answer to this attempt comes
+        // after, a refused `begin` included (it is answered before the
+        // chunks are, and the `end` then gets no outcome of its own).
+        let outcomes_before = state.inner.lock().unwrap().file_upload_seq;
+        queue(
+            true,
+            osc_contract::CONTROL_FILE_UPLOAD_BEGIN,
+            vec![
+                OscType::String(store.to_owned()),
+                OscType::String(name.clone()),
+                size.clone(),
+                OscType::String(id.clone()),
+            ],
+            0,
+        );
+        // The chunks are sized for the link the `begin` left on.
+        let on_stream = match link.begun(transfer, PATIENCE) {
+            Ok(on_stream) => on_stream,
+            Err(UploadFate::Superseded) => return Err(SUPERSEDED.to_string()),
+            Err(UploadFate::Stalled) => return Err(STALLED.to_string()),
+            Err(_) => continue,
+        };
+        let mut stalled = false;
+        let chunks = send_chunks(
+            &mut file,
+            || on_stream,
+            |index, chunk| {
+                // The rest of a transfer the link was lost for is not sent,
+                // nor any of it once Studio is pointed at another engine.
+                if !link.steady(transfer) || *state.stats.target.lock().unwrap() != engine {
+                    return false;
+                }
+                // Wait for the listener to have sent enough of what is queued.
+                if !window.reserve(chunk.len(), PATIENCE) {
+                    stalled = true;
+                    return false;
+                }
+                queue(
+                    false,
+                    osc_contract::CONTROL_FILE_UPLOAD_CHUNK,
+                    vec![OscType::Int(index), OscType::Blob(chunk.to_vec())],
+                    chunk.len(),
+                );
+                true
+            },
+            std::thread::sleep,
+        )?;
+        if stalled {
+            return Err(STALLED.to_string());
+        }
+        if let Some(chunks) = chunks {
+            queue(
+                false,
+                osc_contract::CONTROL_FILE_UPLOAD_END,
+                vec![OscType::Int(chunks)],
+                0,
+            );
+        }
+        // Not done until the listener has sent the `end` too, on that link.
+        match (link.settled(transfer, queued.get(), PATIENCE), chunks) {
+            (UploadFate::Delivered, Some(chunks)) => {
+                // Sent is not stored: the engine says which. A link lost
+                // before it does is a retry, as one lost while sending.
+                match wait_for_stored(
+                    state,
+                    store,
+                    &name,
+                    &id,
+                    !on_stream,
+                    outcomes_before,
+                    PATIENCE,
+                ) {
+                    Stored::Yes => return Ok((name, chunks as u32)),
+                    Stored::LinkLost => continue,
+                    Stored::No(reason) => return Err(reason),
+                }
+            }
+            (UploadFate::Delivered | UploadFate::LinkLost, _) => {}
+            (UploadFate::Superseded, _) => return Err(SUPERSEDED.to_string()),
+            (UploadFate::Stalled, _) => return Err(STALLED.to_string()),
+        }
+    }
+    Err("the link to the engine kept changing, or there is no engine".to_string())
+}
+
+/// How many times an upload is begun before it is given up: once, and again
+/// for each change of link under it.
+const ATTEMPTS: u32 = 3;
+/// How long an upload waits for the engine to be back before it begins
+/// again: well past the link's reconnect backoffs (1 s, 3 s when paired).
+const RECONNECT_PATIENCE: Duration = Duration::from_secs(15);
+/// How often a wait looks again.
+const POLL: Duration = Duration::from_millis(50);
+
+/// Wait until Studio is registered again with `engine`, the one the upload
+/// is for. `Err` when it is pointed at another, or not back in `patience`.
+fn wait_for_engine(
+    state: &SharedState,
+    engine: Option<std::net::SocketAddr>,
+    patience: Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + patience;
+    loop {
+        if *state.stats.target.lock().unwrap() != engine {
+            return Err("Studio was pointed at another engine during the upload".to_string());
+        }
+        // A pause first: the registration flag of the link that was just
+        // lost can still read true.
+        std::thread::sleep(POLL);
+        if state
+            .stats
+            .registered
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("the engine did not come back in time".to_string());
+        }
+    }
+}
+
+/// An id for attempt `attempt` of upload `ticket`, unique among the
+/// clients of one engine: this process, the time, the upload, the attempt.
+fn upload_id(ticket: u64, attempt: u32) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{:x}-{nanos:x}-{ticket}-{attempt}", std::process::id())
+}
+
+/// Whether the engine dropped a transfer for its link (its client gone,
+/// nothing received for too long, or over `datagrams` a chunk missing or
+/// out of order), which a new attempt can mend. Any other
+/// drop (more bytes than announced, a write error) would come again: it is
+/// the upload's error, not a retry.
+fn is_lost_link_drop(message: &str, datagrams: bool) -> bool {
+    (message.starts_with("dropped")
+        && (message.ends_with("its client disconnected")
+            || message.ends_with("nothing received for too long")))
+        // Over datagrams a chunk lost or out of order is the link's doing;
+        // every chunk arrived with the bytes short or over is not.
+        || (datagrams
+            && (message == "dropped: chunk out of sequence"
+                || (message.starts_with("incomplete:") && !file_changed(message))))
+}
+
+/// The engine's `incomplete: W/T bytes, C/E chunks` with every chunk there
+/// (C = E) and the bytes not (W ≠ T): the chunks were in sequence, so none
+/// was lost; the file was not the size it had when the upload began. Sent
+/// again, it would be refused again while it keeps changing.
+fn file_changed(message: &str) -> bool {
+    let Some(rest) = message.strip_prefix("incomplete: ") else {
+        return false;
+    };
+    let pair = |part: &str, unit: &str| -> Option<(u64, u64)> {
+        let (got, want) = part.trim().strip_suffix(unit)?.trim().split_once('/')?;
+        Some((got.parse().ok()?, want.parse().ok()?))
+    };
+    let Some((bytes, chunks)) = rest.split_once(',') else {
+        return false;
+    };
+    matches!(
+        (pair(bytes, "bytes"), pair(chunks, "chunks")),
+        (Some((written, total)), Some((got, sent))) if got == sent && written != total
+    )
+}
+
+/// What the user is told of [`file_changed`].
+const FILE_CHANGED: &str = "the file changed during the upload; send it again once it is complete";
+
+/// An upload given up for a newer one.
+pub(crate) const SUPERSEDED: &str =
+    "another upload was started meanwhile, or the pairing it was sent under was forgotten";
+
+/// What became of a transfer the engine was sent whole.
+#[derive(Debug, PartialEq, Eq)]
+enum Stored {
+    Yes,
+    /// The link went before the engine answered, or the engine dropped the
+    /// transfer: begin again once it is back.
+    LinkLost,
+    /// The engine refused it, or did not answer: why.
+    No(String),
+}
+
+/// Wait for the engine's outcome of this transfer, `id`, received after
+/// `after`. An engine that echoes no id answers for `name` in `store`, minus
+/// a dropped transfer's (an earlier attempt's, reported late). The link
+/// going meanwhile (Studio no longer registered) is [`Stored::LinkLost`].
+fn wait_for_stored(
+    state: &SharedState,
+    store: &str,
+    name: &str,
+    id: &str,
+    datagrams: bool,
+    after: u64,
+    patience: Duration,
+) -> Stored {
+    let deadline = std::time::Instant::now() + patience;
+    loop {
+        {
+            let inner = state.inner.lock().unwrap();
+            // An engine that echoes ids answers this upload with its id: an
+            // outcome without one is another client's, never ours by name.
+            let echoes_ids = inner
+                .app
+                .producer_capabilities
+                .as_ref()
+                .and_then(|caps| caps.get("uploadIds"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            let mine = inner
+                .file_uploads
+                .iter()
+                .filter(|(seq, _)| *seq > after)
+                .map(|(_, outcome)| outcome)
+                .find(|o| {
+                    if o.id.is_empty() && !echoes_ids {
+                        o.store == store && o.name == name && !o.message.starts_with("dropped")
+                    } else {
+                        o.id == id
+                    }
+                });
+            if let Some(outcome) = mine {
+                return if outcome.stored {
+                    Stored::Yes
+                } else if outcome.message.contains("a new upload was begun") {
+                    // Displaced by a newer upload, this client's or another's:
+                    // over, and never begun again over it.
+                    Stored::No(SUPERSEDED.to_string())
+                } else if file_changed(&outcome.message) {
+                    Stored::No(format!("{FILE_CHANGED} ({})", outcome.message))
+                } else if is_lost_link_drop(&outcome.message, datagrams) {
+                    // Its link went, or it went idle: begin again.
+                    Stored::LinkLost
+                } else {
+                    Stored::No(format!("the engine did not store it: {}", outcome.message))
+                };
+            }
+        }
+        if !state
+            .stats
+            .registered
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Stored::LinkLost;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Stored::No("the engine did not confirm the upload".to_string());
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Read `source` to its end and hand it to `send` as numbered chunks, sized
+/// for the link at the moment each one goes (`stream()`). Over datagrams a
+/// pause every 16 chunks keeps hundreds of them from leaving back to back.
+/// Returns the chunk count, or `None` when a chunk could not be queued; an
+/// `Err` is a failure to read the file.
+fn send_chunks(
+    source: &mut impl Read,
+    stream: impl Fn() -> bool,
+    mut send: impl FnMut(i32, &[u8]) -> bool,
+    mut pause: impl FnMut(Duration),
+) -> Result<Option<i32>, String> {
+    let mut buffer = vec![0u8; STREAM_CHUNK];
+    let mut index: i32 = 0;
+    loop {
+        let on_stream = stream();
+        let size = if on_stream {
+            STREAM_CHUNK
+        } else {
+            DATAGRAM_CHUNK
+        };
+        // Fill the chunk: a read may return less than asked before the end.
+        let mut filled = 0;
+        while filled < size {
+            match source.read(&mut buffer[filled..size]) {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(format!("read: {e}")),
+            }
+        }
+        if filled == 0 {
+            return Ok(Some(index));
+        }
+        if !send(index, &buffer[..filled]) {
+            return Ok(None);
+        }
+        index += 1;
+        if !on_stream && index % 16 == 0 {
+            pause(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Ask the engine for the files of `store` (`/state/file/list`).
+pub fn request_list(state: &SharedState, store: &str) {
+    send_control(
+        &state.osc_tx,
+        OscControlMsg::SendString {
+            address: osc_contract::CONTROL_FILE_LIST.to_string(),
+            value: store.to_owned(),
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_goes_out_in_numbered_chunks_sized_for_the_link() {
+        let data: Vec<u8> = (0..(DATAGRAM_CHUNK * 2 + 10)).map(|i| i as u8).collect();
+        let mut sent = Vec::new();
+        let mut sizes = Vec::new();
+        let chunks = send_chunks(
+            &mut data.as_slice(),
+            || false,
+            |index, chunk| {
+                assert_eq!(index as usize, sizes.len());
+                sizes.push(chunk.len());
+                sent.extend_from_slice(chunk);
+                true
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(chunks, Some(3));
+        assert_eq!(sizes, [DATAGRAM_CHUNK, DATAGRAM_CHUNK, 10]);
+        assert_eq!(sent, data);
+
+        let mut count = 0;
+        let chunks = send_chunks(
+            &mut data.as_slice(),
+            || true,
+            |_, _| {
+                count += 1;
+                true
+            },
+            |_| {},
+        );
+        assert_eq!((chunks, count), (Ok(Some(1)), 1));
+    }
+
+    #[test]
+    fn a_link_that_stops_taking_data_ends_the_upload() {
+        let data = vec![0u8; DATAGRAM_CHUNK * 3];
+        let result = send_chunks(&mut data.as_slice(), || false, |index, _| index < 1, |_| {});
+        assert_eq!(result, Ok(None));
+    }
+
+    fn outcome(state: &SharedState, name: &str, stored: bool, message: &str, id: &str) {
+        let mut inner = state.inner.lock().unwrap();
+        inner.file_upload_seq += 1;
+        let seq = inner.file_upload_seq;
+        inner.file_uploads.push_back((
+            seq,
+            crate::osc::dispatch::FileUploadOutcome {
+                store: STORE_FILTERS.into(),
+                name: name.into(),
+                stored,
+                message: message.into(),
+                id: id.into(),
+            },
+        ));
+    }
+
+    /// An upload succeeds only on the engine's `stored` for it, received
+    /// after its `begin`: an earlier outcome, another file's, another
+    /// client's of the same name (another id) are not its answer; its own
+    /// refusal is its error; its own drop, or the link going, is a retry.
+    #[test]
+    fn an_upload_is_done_when_the_engine_stored_it() {
+        use std::sync::atomic::Ordering;
+        let state = crate::host::commands::tests::state();
+        state.stats.registered.store(true, Ordering::Relaxed);
+        let wait = Duration::from_millis(300);
+        let stored =
+            |before| wait_for_stored(&state, STORE_FILTERS, "a.wav", "mine", false, before, wait);
+        outcome(&state, "a.wav", true, "", "mine");
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        assert!(matches!(stored(before), Stored::No(_)), "an earlier one");
+
+        outcome(&state, "b.wav", true, "", "");
+        outcome(&state, "a.wav", true, "", "another studio");
+        assert!(matches!(stored(before), Stored::No(_)), "not ours");
+
+        // Ours, behind another received after it: still found.
+        outcome(&state, "a.wav", false, "a.wav: not a .wav file", "mine");
+        outcome(&state, "a.wav", true, "", "another studio");
+        let Stored::No(refused) = stored(before) else {
+            panic!()
+        };
+        assert!(refused.contains("not a .wav file"), "{refused}");
+
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        outcome(
+            &state,
+            "a.wav",
+            false,
+            "dropped at 5/9 bytes: its client disconnected",
+            "mine",
+        );
+        assert_eq!(stored(before), Stored::LinkLost);
+
+        // Displaced by another Studio's upload of the same name: given up,
+        // not begun again over it (the two would displace each other).
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        outcome(
+            &state,
+            "a.wav",
+            false,
+            "dropped: a new upload was begun by another client",
+            "mine",
+        );
+        assert_eq!(stored(before), Stored::No(SUPERSEDED.to_string()));
+
+        // Over datagrams a chunk lost or out of order is a retry; over a
+        // stream it is not the link's doing.
+        for (datagrams, expected) in [(true, Stored::LinkLost), (false, Stored::No(String::new()))]
+        {
+            let before = state.inner.lock().unwrap().file_upload_seq;
+            outcome(
+                &state,
+                "a.wav",
+                false,
+                "dropped: chunk out of sequence",
+                "mine",
+            );
+            let got = wait_for_stored(
+                &state,
+                STORE_FILTERS,
+                "a.wav",
+                "mine",
+                datagrams,
+                before,
+                wait,
+            );
+            assert_eq!(
+                std::mem::discriminant(&got),
+                std::mem::discriminant(&expected),
+                "datagrams {datagrams}: {got:?}"
+            );
+        }
+
+        // Over datagrams: a chunk missing is the link's, every chunk there
+        // with the bytes off is the file's, told as such and not retried.
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        outcome(
+            &state,
+            "a.wav",
+            false,
+            "incomplete: 8/9 bytes, 1/2 chunks",
+            "mine",
+        );
+        assert_eq!(
+            wait_for_stored(&state, STORE_FILTERS, "a.wav", "mine", true, before, wait),
+            Stored::LinkLost
+        );
+        for datagrams in [true, false] {
+            let before = state.inner.lock().unwrap().file_upload_seq;
+            outcome(
+                &state,
+                "a.wav",
+                false,
+                "incomplete: 8/9 bytes, 2/2 chunks",
+                "mine",
+            );
+            let got = wait_for_stored(
+                &state,
+                STORE_FILTERS,
+                "a.wav",
+                "mine",
+                datagrams,
+                before,
+                wait,
+            );
+            let Stored::No(reason) = got else {
+                panic!("datagrams {datagrams}: {got:?}")
+            };
+            assert!(reason.starts_with(FILE_CHANGED), "{reason}");
+        }
+
+        // A drop that would come again is the upload's error, not a retry.
+        for permanent in ["dropped: more bytes than announced", "dropped: disk full"] {
+            let before = state.inner.lock().unwrap().file_upload_seq;
+            outcome(&state, "a.wav", false, permanent, "mine");
+            let Stored::No(reason) = stored(before) else {
+                panic!("{permanent}")
+            };
+            assert!(reason.contains(permanent), "{reason}");
+        }
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        outcome(
+            &state,
+            "a.wav",
+            false,
+            "dropped at 0/9 bytes: nothing received for too long",
+            "mine",
+        );
+        assert_eq!(stored(before), Stored::LinkLost);
+
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        outcome(&state, "a.wav", true, "", "mine");
+        assert_eq!(stored(before), Stored::Yes);
+
+        // From an engine that echoes no id: matched by name.
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        outcome(&state, "a.wav", true, "", "");
+        assert_eq!(stored(before), Stored::Yes);
+
+        // From an engine that echoes ids: an outcome without one is another
+        // client's (one that sent none), whatever its name.
+        state.inner.lock().unwrap().app.producer_capabilities =
+            Some(serde_json::json!({ "uploadIds": true }));
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        outcome(&state, "a.wav", true, "", "");
+        assert!(matches!(stored(before), Stored::No(_)), "another client's");
+        outcome(&state, "a.wav", false, "a.wav: not a .wav file", "mine");
+        assert!(matches!(stored(before), Stored::No(r) if r.contains("not a .wav")));
+
+        // The link going before the answer: a retry.
+        let before = state.inner.lock().unwrap().file_upload_seq;
+        state.stats.registered.store(false, Ordering::Relaxed);
+        assert_eq!(stored(before), Stored::LinkLost);
+    }
+
+    /// A newer upload asked for wins over an older one beginning again:
+    /// the older can no longer begin a transfer.
+    #[test]
+    fn a_newer_upload_stays_ahead_of_an_older_retry() {
+        let state = crate::host::commands::tests::state();
+        let link = &state.stats.upload_link;
+        // Chosen first, its worker slow to open its file: the second choice,
+        // made meanwhile, wins even though the first begins after it.
+        let first = upload_ticket(&state, Setting::ObjectClip);
+        let second = upload_ticket(&state, Setting::CorrectionFilter(0));
+        assert!(link.begin_as(second.0).is_some());
+        assert!(link.begin_as(first.0).is_none());
+        // Its pairing forgotten, the upload under way is over and never
+        // begun again (it would resend the whole file in the clear).
+        let third = upload_ticket(&state, Setting::Hrir);
+        let transfer = link.begin_as(third.0).unwrap();
+        link.revoke();
+        assert_eq!(
+            link.settled(transfer, 1, Duration::from_millis(10)),
+            crate::osc::UploadFate::Superseded
+        );
+        assert!(link.begin_as(third.0).is_none());
+        let older = link.ticket(Setting::Hrir);
+        assert!(link.begin_as(older).is_some());
+        let newer = link.ticket(Setting::ObjectClip);
+        assert!(link.begin_as(older).is_none(), "the older one retrying");
+        assert!(link.begin_as(newer).is_some());
+    }
+
+    /// A retry waits for the same engine to be registered again, and gives
+    /// up when Studio is pointed at another.
+    #[test]
+    fn a_retry_waits_for_the_same_engine() {
+        use std::sync::atomic::Ordering;
+        let state = crate::host::commands::tests::state();
+        let engine: std::net::SocketAddr = "192.0.2.1:9000".parse().unwrap();
+        *state.stats.target.lock().unwrap() = Some(engine);
+        state.stats.registered.store(false, Ordering::Relaxed);
+        let short = Duration::from_millis(200);
+        assert!(wait_for_engine(&state, Some(engine), short).is_err());
+        state.stats.registered.store(true, Ordering::Relaxed);
+        assert_eq!(wait_for_engine(&state, Some(engine), short), Ok(()));
+        *state.stats.target.lock().unwrap() = Some("192.0.2.2:9000".parse().unwrap());
+        let moved = wait_for_engine(&state, Some(engine), short).unwrap_err();
+        assert!(moved.contains("another engine"), "{moved}");
+    }
+
+    #[test]
+    fn the_engine_shares_files_when_its_probe_reads_back() {
+        let dir = std::env::temp_dir();
+        let token = "0123456789abcdef0123456789abcdef";
+        // Named as the engine names it now: its pid, then its token.
+        let path = dir.join(format!(
+            "omniphony-engine-{}9-{token}.locality",
+            std::process::id()
+        ));
+        std::fs::write(&path, token).unwrap();
+        let here = path.to_string_lossy();
+        assert!(probe_reads_back(&here, token));
+        // Another token, a short one, no file: no proof.
+        assert!(!probe_reads_back(&here, "ffffffffffffffffffffffffffffffff"));
+        assert!(!probe_reads_back(&here, &token[..31]));
+        let missing = dir.join("omniphony-engine-1.locality");
+        let _ = std::fs::remove_file(&missing);
+        assert!(!probe_reads_back(&missing.to_string_lossy(), token));
+        // Parsed from the capabilities, nothing opened.
+        let caps = serde_json::json!({ "locality": { "path": here, "token": token } });
+        assert_eq!(
+            locality_probe(&caps),
+            Some((here.to_string(), token.to_string()))
+        );
+        assert_eq!(locality_probe(&serde_json::json!({})), None);
+        assert_eq!(
+            locality_probe(&serde_json::json!({ "locality": null })),
+            None
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Only an engine's probe file on a local disk is ever opened: never a
+    /// network path, a path that climbs, a relative one, or another name.
+    #[test]
+    fn only_a_local_probe_file_is_opened() {
+        let ok = std::env::temp_dir().join("omniphony-engine-42.locality");
+        assert!(is_probe_path(&ok));
+        let named = std::env::temp_dir()
+            .join("omniphony-engine-42-0123456789abcdef0123456789abcdef.locality");
+        assert!(is_probe_path(&named));
+        for refused in [
+            r"\\attacker\share\omniphony-engine-1.locality",
+            r"\\?\UNC\attacker\share\omniphony-engine-1.locality",
+            "//attacker/share/omniphony-engine-1.locality",
+            "omniphony-engine-1.locality",
+            "/tmp/../etc/omniphony-engine-1.locality",
+            "/tmp/omniphony-engine-.locality",
+            "/tmp/omniphony-engine-1.txt",
+            "/tmp/omniphony-engine-1-.locality",
+            "/tmp/omniphony-engine-1-0123.locality",
+            "/tmp/omniphony-engine--0123456789abcdef0123456789abcdef.locality",
+            "/tmp/omniphony-engine-1-0123456789ABCDEF0123456789abcdef.locality",
+            "/tmp/omniphony-engine-1-0123456789abcdef0123456789abcdef-2.locality",
+            "/tmp/passwd",
+        ] {
+            assert!(!is_probe_path(Path::new(refused)), "{refused}");
+        }
+    }
+
+    /// A pipe at the probe's path is never waited on.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_at_the_probe_path_is_not_read() {
+        let path =
+            std::env::temp_dir().join(format!("omniphony-engine-{}7.locality", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        if made.is_ok_and(|s| s.success()) {
+            assert!(!probe_reads_back(
+                &path.to_string_lossy(),
+                "0123456789abcdef0123456789abcdef"
+            ));
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}

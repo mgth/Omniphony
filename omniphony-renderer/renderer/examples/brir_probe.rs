@@ -81,7 +81,12 @@ fn main() {
         ..Default::default()
     };
     let t = std::time::Instant::now();
-    let set = match BrirSet::from_sofa(&path, 48000, &opts) {
+    let set = match BrirSet::from_sofa(
+        &path,
+        &renderer::managed_files::StoreRoot::default(),
+        48000,
+        &opts,
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("load failed: {e}");

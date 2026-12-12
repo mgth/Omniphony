@@ -41,6 +41,10 @@ static DEGRADED_ACTIVE: AtomicBool = AtomicBool::new(false);
 fn start_degraded_reporter(setup: NoBridgeSetup, opts: &OscOptions) -> Result<NoBridgeRuntime> {
     let mut runtime = NoBridgeRuntime::build(setup)?;
     runtime.start_osc(opts, None, false)?;
+    // Kept in a process-wide static the host may exit with: a probe file of
+    // its own would be left behind, and there is no engine to share files
+    // with anyway.
+    runtime.without_locality();
     Ok(runtime)
 }
 
@@ -98,6 +102,7 @@ fn resolve_osc_opts(
         port_out: (cfg.osc_port_out != 0).then_some(cfg.osc_port_out),
         port_in: (cfg.osc_port_in != 0).then_some(cfg.osc_port_in),
         metering: None,
+        bind: unsafe { opt_str(cfg.osc_bind) }.map(str::to_string),
     };
     let opts = OscSettings::resolve(render_cfg, &overrides, !config_file_exists).options();
     if opts.is_none() {
@@ -174,7 +179,10 @@ pub struct OrenderConfig {
     /// Outgoing/monitoring OSC port (0 → config `render.osc_port`, else
     /// `OMNIPHONY_OSC_PORT`, else 9000).
     pub osc_port_out: u16,
-    /// OSC bind address (default "127.0.0.1").
+    /// Address the OSC control port listens on (NULL → config
+    /// `render.osc_bind`, else "127.0.0.1"). Only a loopback address or
+    /// "0.0.0.0" (every interface) is taken; anything else listens on
+    /// loopback.
     pub osc_bind: *const c_char,
     /// OSC monitoring target host.
     pub osc_host: *const c_char,
@@ -359,7 +367,7 @@ fn build_engine(cfg: &OrenderConfig) -> Result<Engine> {
         // A same-process degraded reporter may itself hold the port.
         stop_degraded_reporter_global();
         if let Some(opts) = osc_opts.as_ref()
-            && !orender_engine::osc::negotiate_rx_port(opts.port_in)
+            && !orender_engine::osc::negotiate_rx_port(opts.bind, opts.port_in)
         {
             log::warn!(
                 "OSC RX port {} still busy after yield negotiation; \

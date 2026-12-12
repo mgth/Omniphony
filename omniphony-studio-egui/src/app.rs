@@ -76,6 +76,8 @@ pub struct StudioSpike {
     pub(crate) log_filter: String,
     /// OSC form fields (`osc_config.json`, the file the Tauri Studio wrote too).
     pub(crate) osc_host: String,
+    /// The pairing link being pasted (`osc_section`); cleared once sent.
+    pub(crate) pairing_link: String,
     pub(crate) osc_port: u16,
     /// `auto_start_renderer` / `keep_renderer_alive_on_quit`, as last saved:
     /// the switches write the file straight away, the rest of the form on
@@ -457,6 +459,7 @@ impl StudioSpike {
             advanced: false,
             log_filter: String::new(),
             osc_host,
+            pairing_link: String::new(),
             osc_port,
             osc_auto_start: osc_config.auto_start_renderer,
             osc_keep_alive: osc_config.keep_renderer_alive_on_quit,

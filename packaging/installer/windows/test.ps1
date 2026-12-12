@@ -120,12 +120,102 @@ $expected = "`"$machine\studio\orender.exe`" $renderArgs"
 if ($service.PathName -ne $expected) { Fail "service command line: $($service.PathName)" }
 if ($service.StartMode -ne 'Manual') { Fail "service start mode: $($service.StartMode)" }
 if ($service.DisplayName -ne 'Omniphony Renderer') { Fail "service display name: $($service.DisplayName)" }
+# Its own virtual account, never LocalSystem, and no privilege to climb with.
+$account = 'NT SERVICE\omniphony-renderer'
+if ($service.StartName -ne $account) { Fail "service account: $($service.StartName)" }
+$privs = (& sc.exe qprivs omniphony-renderer) -join "`n"
+if ($privs -match 'SeImpersonatePrivilege' -or $privs -notmatch 'SeChangeNotifyPrivilege') { Fail "service privileges: $privs" }
 
 Write-Host '== installed again with /SERVICE=auto: the same service, reconfigured'
 if ((Setup $v2 @('/S', '/ALLUSERS', '/SERVICE=auto')) -ne 0) { Fail 'per-machine reinstall' }
 $service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
 if ($service.StartMode -ne 'Auto') { Fail "service start mode after =auto: $($service.StartMode)" }
 if ($service.PathName -ne $expected) { Fail "service command line after =auto: $($service.PathName)" }
+if ($service.StartName -ne $account) { Fail "service account after =auto: $($service.StartName)" }
+
+Write-Host '== an earlier release left the service on LocalSystem: /ALLUSERS alone moves it'
+# What 0.7.x installed. The upgrade names neither /SERVICE nor a start type:
+# the service keeps its start type and its command line, and changes account.
+& sc.exe config omniphony-renderer obj= LocalSystem | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "could not put the service back on LocalSystem ($LASTEXITCODE)" }
+& sc.exe privs omniphony-renderer 'SeChangeNotifyPrivilege/SeImpersonatePrivilege' | Out-Null
+$service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
+if ($service.StartName -ne 'LocalSystem') { Fail "the stand-in for an old service: $($service.StartName)" }
+# A per-user install cannot move it, and could replace a binary it runs:
+# refused, the service left as it was.
+if ((Setup $v2 @('/S')) -eq 0) { Fail 'a per-user install went ahead over a LocalSystem service' }
+$service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
+if ($service.StartName -ne 'LocalSystem') { Fail "the refused per-user install changed the service: $($service.StartName)" }
+if ((Setup $v2 @('/S', '/ALLUSERS')) -ne 0) { Fail 'per-machine upgrade without /SERVICE' }
+$service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
+if ($null -eq $service) { Fail 'the upgrade removed the service' }
+if ($service.StartName -ne $account) { Fail "service account after an upgrade without /SERVICE: $($service.StartName)" }
+if ($service.StartMode -ne 'Auto') { Fail "service start mode after an upgrade without /SERVICE: $($service.StartMode)" }
+if ($service.PathName -ne $expected) { Fail "service command line after an upgrade without /SERVICE: $($service.PathName)" }
+$privs = (& sc.exe qprivs omniphony-renderer) -join "`n"
+if ($privs -match 'SeImpersonatePrivilege' -or $privs -notmatch 'SeChangeNotifyPrivilege') { Fail "service privileges after an upgrade without /SERVICE: $privs" }
+
+Write-Host '== an upgrade over a running LocalSystem service: it runs again, on its own account'
+# An earlier release in use: the upgrade stops the service, and must not
+# report success before it is running again.
+& sc.exe config omniphony-renderer obj= LocalSystem | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "could not put the service back on LocalSystem ($LASTEXITCODE)" }
+Start-Service omniphony-renderer
+if ((Get-Service omniphony-renderer).Status -ne 'Running') { Fail 'the stand-in service did not start' }
+if ((Setup $v2 @('/S', '/ALLUSERS')) -ne 0) { Fail 'per-machine upgrade over a running service' }
+$service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
+if ($service.StartName -ne $account) { Fail "service account after an upgrade over a running service: $($service.StartName)" }
+if ($service.State -ne 'Running') { Fail "the service the upgrade stopped is not running again: $($service.State)" }
+
+Write-Host '== a service that takes 35 s to start is waited for'
+# The real renderer loads its tables before it reports running, and says so
+# with a wait hint of 120 s: a start slower than the installer's own 30 s is
+# not a failure.
+Stop-Service omniphony-renderer
+& sc.exe config omniphony-renderer binPath= "$expected --standin-start-delay 35" | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "could not slow the stand-in service down ($LASTEXITCODE)" }
+Start-Service omniphony-renderer
+if ((Get-Service omniphony-renderer).Status -ne 'Running') { Fail 'the slow stand-in service did not start' }
+$clock = [System.Diagnostics.Stopwatch]::StartNew()
+if ((Setup $v2 @('/S', '/ALLUSERS')) -ne 0) { Fail 'the upgrade gave up on a service that was still starting' }
+if ($clock.Elapsed.TotalSeconds -lt 35) { Fail "the upgrade did not wait for the service ($($clock.Elapsed.TotalSeconds) s)" }
+if ((Get-Service omniphony-renderer).Status -ne 'Running') { Fail 'the slow service is not running after the upgrade' }
+Stop-Service omniphony-renderer
+& sc.exe config omniphony-renderer binPath= $expected | Out-Null
+
+Write-Host '== a service registered on another folder: the upgrade points it at this install'
+# Studio's "Install service" registers whichever orender.exe it ran, which
+# may be an earlier release's in a folder this installer does not update.
+# Kept as it was, that release would run on. The account cannot even read
+# this one: started from there, it would fail.
+$denied = Join-Path $env:ProgramData 'omniphony-test-denied'
+New-Item -ItemType Directory -Force $denied | Out-Null
+Copy-Item "$machine\studio\orender.exe" "$denied\orender.exe"
+& icacls.exe $denied /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+Stop-Service omniphony-renderer
+& sc.exe config omniphony-renderer obj= LocalSystem binPath= "`"$denied\orender.exe`" $renderArgs --osc-metering" | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "could not point the service at another folder ($LASTEXITCODE)" }
+Start-Service omniphony-renderer
+if ((Setup $v2 @('/S', '/ALLUSERS')) -ne 0) { Fail 'per-machine upgrade over a service registered on another folder' }
+$service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
+if ($service.PathName -ne "$expected --osc-metering") { Fail "service command line after an upgrade from another folder: $($service.PathName)" }
+if ($service.StartName -ne $account) { Fail "service account after an upgrade from another folder: $($service.StartName)" }
+if ($service.State -ne 'Running') { Fail "the service is not running from this install: $($service.State)" }
+Stop-Service omniphony-renderer
+Remove-Item -Recurse -Force $denied
+& sc.exe config omniphony-renderer binPath= $expected | Out-Null
+
+Write-Host '== a service that cannot start again fails the upgrade'
+# The renderer it was stopped for gives up as it starts: the installer must
+# say so with its exit code.
+& sc.exe config omniphony-renderer obj= LocalSystem | Out-Null
+Start-Service omniphony-renderer
+& sc.exe config omniphony-renderer binPath= "$expected --standin-fail-start" | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "could not make the stand-in service fail ($LASTEXITCODE)" }
+$code = Setup $v2 @('/S', '/ALLUSERS')
+if ($code -eq 0) { Fail 'the upgrade reported success with its service left stopped' }
+if ((Get-Service omniphony-renderer).Status -eq 'Running') { Fail 'the stand-in that fails to start is running' }
+& sc.exe config omniphony-renderer binPath= $expected | Out-Null
 
 Write-Host '== per machine: uninstall'
 Uninstall $machine

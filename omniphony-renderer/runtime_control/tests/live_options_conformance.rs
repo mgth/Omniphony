@@ -392,9 +392,9 @@ mod registry {
             ("head_tracking_smoothing", RawOptionValue::Number(0.5)),
             ("head_tracking_invert", RawOptionValue::Bool(true)),
             ("binaural_ear_gains", RawOptionValue::Numbers(&[0.8, 1.2])),
-            // +20 dB: the file stores decibels, and 10 survives the trip
-            // exactly.
-            ("master_gain", RawOptionValue::Number(10.0)),
+            // About +6 dB, under the shared ceiling (4): the file stores
+            // decibels, and 2 survives the trip.
+            ("master_gain", RawOptionValue::Number(2.0)),
         ]
     }
 

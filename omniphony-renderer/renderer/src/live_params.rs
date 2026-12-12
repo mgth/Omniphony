@@ -1223,6 +1223,23 @@ pub fn speaker_live_from_layout(
 /// saves as this rather than as negative infinity.
 pub const SPEAKER_GAIN_FLOOR_DB: f32 = -120.0;
 
+/// The loudest linear gain any control sets, master or speaker, whatever
+/// the address, the representation (linear, dB) or the path (dedicated,
+/// generic option, batch, layout, config): 4 (+12 dB). Above it a client
+/// could drive every output as hard as a float carries, into the speakers
+/// and the listener's ears.
+pub const MAX_LINEAR_GAIN: f32 = 4.0;
+
+/// [`MAX_LINEAR_GAIN`] in dB, as a layout's `gain_db` stores it.
+pub const MAX_GAIN_DB: f32 = 12.041_2;
+
+/// Whether `gain` (linear) is one a control may set: finite, not negative
+/// (a polarity flip is never what a gain control means), at most
+/// [`MAX_LINEAR_GAIN`]. The one rule every gain path applies.
+pub fn is_settable_gain(gain: f32) -> bool {
+    gain.is_finite() && (0.0..=MAX_LINEAR_GAIN).contains(&gain)
+}
+
 /// A live linear speaker gain as the layout's `gain_db`, to 0.1 dB (the
 /// resolution Studio edits it at).
 pub fn speaker_gain_db(gain: f32) -> f32 {
@@ -1234,11 +1251,14 @@ pub fn speaker_gain_db(gain: f32) -> f32 {
 }
 
 /// A layout's `gain_db` as the live linear speaker gain.
+/// Never above [`MAX_LINEAR_GAIN`], whatever the file says.
 pub fn speaker_gain_linear(gain_db: f32) -> f32 {
     if gain_db <= SPEAKER_GAIN_FLOOR_DB {
         0.0
     } else {
-        10.0_f32.powf(gain_db / 20.0)
+        10.0_f32
+            .powf(gain_db.min(MAX_GAIN_DB) / 20.0)
+            .min(MAX_LINEAR_GAIN)
     }
 }
 
@@ -2052,7 +2072,8 @@ pub struct RendererControl {
 
     /// Path of the active config file, used by the save-config handler.
     /// Set after construction via `set_config_path()`.
-    pub config_path: Mutex<Option<PathBuf>>,
+    /// Shared with this engine's [`StoreRoot`](crate::managed_files::StoreRoot)s.
+    pub config_path: Arc<Mutex<Option<PathBuf>>>,
 
     /// Diagnostic: did the active config path actually load, or did the host
     /// silently fall back to defaults? One of "loaded"/"missing"/"parse_error",
@@ -2276,7 +2297,7 @@ impl RendererControl {
             geometry_generation: std::sync::atomic::AtomicU64::new(0),
             options_epoch: std::sync::atomic::AtomicU64::new(0),
             clip_pending: AtomicI32::new(-1),
-            config_path: Mutex::new(None),
+            config_path: Arc::new(Mutex::new(None)),
             config_status: Mutex::new(None),
             bridge_error: Mutex::new(None),
             host_abi: Mutex::new(None),
@@ -2663,7 +2684,11 @@ impl RendererControl {
     }
 
     /// Store the active config file path so the save-config OSC handler can use it.
+    /// Made absolute here, once: a relative `--config` names a file where it
+    /// was given, and this engine's stores stay next to it whatever the
+    /// process's working directory becomes.
     pub fn set_config_path(&self, path: PathBuf) {
+        let path = std::path::absolute(&path).unwrap_or(path);
         *self.config_path.lock() = Some(path);
     }
 
@@ -2673,6 +2698,12 @@ impl RendererControl {
     /// config mismatches.
     pub fn config_path(&self) -> Option<PathBuf> {
         self.config_path.lock().clone()
+    }
+
+    /// Where this engine's stores are: next to its config, whenever that is
+    /// set, and only this engine's.
+    pub fn stores(&self) -> crate::managed_files::StoreRoot {
+        crate::managed_files::StoreRoot::following(Arc::clone(&self.config_path))
     }
 
     /// Record whether the active config path actually loaded (see field docs).
@@ -3647,5 +3678,24 @@ mod helper_selection_tests {
             .tracking
             .end_helper_sessions(6);
         assert_eq!(session(), 6);
+    }
+}
+
+#[cfg(test)]
+mod gain_ceiling_tests {
+    use super::*;
+
+    /// One gain ceiling, linear and in dB: a layout's `gain_db` never turns
+    /// into more than a control may set.
+    #[test]
+    fn every_gain_representation_shares_one_ceiling() {
+        assert!((20.0 * MAX_LINEAR_GAIN.log10() - MAX_GAIN_DB).abs() < 1e-3);
+        assert!(is_settable_gain(MAX_LINEAR_GAIN));
+        for refused in [MAX_LINEAR_GAIN + 0.01, -0.1, f32::NAN, f32::INFINITY] {
+            assert!(!is_settable_gain(refused), "{refused}");
+        }
+        assert!(speaker_gain_linear(60.0) <= MAX_LINEAR_GAIN);
+        assert!(speaker_gain_linear(MAX_GAIN_DB) <= MAX_LINEAR_GAIN);
+        assert!((speaker_gain_linear(6.0) - 1.995).abs() < 1e-2);
     }
 }

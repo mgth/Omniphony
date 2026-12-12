@@ -183,9 +183,18 @@ impl NoBridgeRuntime {
         if let Some(handler) = host_handler {
             sender.attach_host_handler(handler);
         }
+        sender.set_rx_bind(opts.bind);
+        sender.set_remote_control(opts.remote_control);
         sender.start_listener(opts.port_in, request_yield)?;
         self.osc = Some(sender);
         Ok(())
+    }
+
+    /// [`OscSender::without_locality`] on this runtime's OSC server.
+    pub fn without_locality(&mut self) {
+        if let Some(osc) = self.osc.as_mut() {
+            osc.without_locality();
+        }
     }
 
     /// Hand the renderer and the OSC server over to a host that drives its

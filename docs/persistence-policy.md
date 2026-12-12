@@ -21,7 +21,7 @@ class decides the plumbing.
 | Class | What it is | Stored in | Written when | Save button |
 |---|---|---|---|---|
 | **View** | How Studio (or the mpv overlay) shows things: layout, camera, toggles, colours, plots, tabs, test-tool settings, monitoring cadences | Studio: `studio-egui-prefs.json`. Engine: `config.yaml` for the cadences, `overlay-prefs.conf` for the overlay | At once (Studio debounces 600 ms) | Never lights it |
-| **App** | How Studio reaches and launches the engine: host, ports, auto-start, keep-alive, last folders | `osc_config.json` | At once (200 ms debounce) | Never lights it |
+| **App** | How Studio reaches and launches the engine: host, ports, auto-start, keep-alive, last folders, which engines were paired (`paired_targets`) | `osc_config.json` | At once (200 ms debounce) | Never lights it |
 | **Render / engine** | Anything that changes what is heard or how the engine behaves: backend, layout, gains, delays, room correction filters, binaural, placement, input, output, latency, options, profiles | `config.yaml` | **Only** on `/control/save_config` | Lights it on a real change |
 | **Action** | A button that writes a file it names: layout export, backend script save, SOFA upload, installing the service | The file the action names | On the click | Never lights it |
 | **Transient** | Gestures and live-only state: mutes, the source bounds box, a manual head pose, test signals, subscriptions, resets, selections, open modals | Nowhere | Never | Never lights it |
@@ -51,6 +51,15 @@ stand:
   a profile operation) does not switch OSC off behind the user's back. It
   writes down what the engine already does, and never amends a file that
   exists.
+- **The authenticated listener's own files** (`docs/remote-control.md`):
+  `remote-identity.pem`, made once when the listener first starts, and
+  `remote-clients.json`, written by a pairing and by a revocation. They hold
+  credentials (the engine's key, hashes of the clients' tokens), not render
+  state: a pairing that waited for Save would leave a client with a token the
+  engine forgets at the next restart. Neither is `config.yaml`, and Save
+  never writes them. The listener itself (`render.remote_control_port`,
+  `render.remote_control_bind`) is set by hand in `config.yaml`: no control
+  writes those two keys.
 - **Transient state that is published but never saved** is still broadcast to
   every client (a mute shows on every Studio), it just never dirties the
   config.
