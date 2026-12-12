@@ -48,14 +48,17 @@ files belongs in a core job.
 ## Checking CJK text
 
 Glyphs that egui's bundled fonts lack (CJK and any other script) come from
-the system's own font fallback (`src/ui/fonts.rs`), asked in the Studio's
-language rather than the system's: Han characters are drawn differently in
-Simplified Chinese and Japanese, so a French desktop with the Studio in
-Chinese must still get a Chinese face. To check it, select Simplified Chinese
-on a system whose locale is not Chinese and compare the labels with the
-Japanese UI; `RUST_LOG=egui_system_font_provider=debug` names the face picked
-for each character. `--cjk-font path` adds an explicit face ahead of the
-system fallback, on every platform.
+the system's fonts (`src/ui/fonts.rs`). Han characters are drawn differently
+in Simplified Chinese and Japanese, so the face for the Studio's language is
+installed up front, ahead of anything egui's own discovery finds. The core
+finds it once, in the background, at startup (`core/src/fonts.rs`): the
+system's Han fallback for that language, never a generic family, moved to the
+language's regional variant when the system ranked another region's first
+(`Noto Sans CJK KR` → `Noto Sans CJK JP`). The startup log names each face
+(`[fonts] Han face for ja: …`). To check it, start the Studio in Japanese and
+in Simplified Chinese on a system with faces for both: they differ.
+`--cjk-font path` adds an explicit face ahead of it, on every platform (a
+file egui cannot load is ignored with a warning).
 
 ## Where a change belongs
 

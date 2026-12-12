@@ -26,7 +26,6 @@ use omniphony_studio_core::{host, i18n, model, osc, stats};
 use omniphony_studio_scene::{render, view};
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use clap::Parser;
 
@@ -149,8 +148,9 @@ fn main() -> eframe::Result {
             .with_title("Omniphony Studio"),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options,
-        // The Studio installs its own system font fallback, asked in the UI
-        // language rather than the system's (`ui::fonts`).
+        // The Studio installs the system font fallback itself, behind the UI
+        // language's Han face (`ui::fonts`): eframe's would be replaced by
+        // `set_font_providers` anyway.
         system_font_fallback: false,
         ..Default::default()
     };
@@ -159,38 +159,34 @@ fn main() -> eframe::Result {
         "omniphony-studio-egui",
         options,
         Box::new(move |cc| {
-            install_fonts(&cc.egui_ctx, args.cjk_font.as_deref());
             ui::theme::install(&cc.egui_ctx);
-            Ok(Box::new(app::StudioSpike::new(cc, args)?))
+            let fonts =
+                ui::fonts::Fonts::new(&cc.egui_ctx, read_explicit_font(args.cjk_font.as_deref()));
+            Ok(Box::new(app::StudioSpike::new(cc, args, fonts)?))
         }),
     )
 }
 
-/// Append the `--cjk-font` face, when one is given, to both font families,
-/// ahead of the system font fallback (`ui::fonts`).
-fn install_fonts(ctx: &egui::Context, explicit: Option<&Path>) {
-    let Some(path) = explicit else {
-        return;
-    };
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+/// The `--cjk-font` file, which `ui::fonts` installs ahead of the system's
+/// faces.
+fn read_explicit_font(path: Option<&Path>) -> Option<omniphony_studio_core::fonts::FontBytes> {
+    let path = path?;
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let bytes: omniphony_studio_core::fonts::FontBytes = std::sync::Arc::new(bytes);
+            if !omniphony_studio_core::fonts::parses(&bytes, 0) {
+                log::warn!(
+                    "[fonts] --cjk-font {}: not a font egui can load; ignored",
+                    path.display()
+                );
+                return None;
+            }
+            log::info!("[fonts] fallback face: {}", path.display());
+            Some(bytes)
+        }
         Err(err) => {
             log::warn!("[fonts] --cjk-font {}: {err}", path.display());
-            return;
+            None
         }
-    };
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "cjk-fallback".to_owned(),
-        Arc::new(egui::FontData::from_owned(bytes)),
-    );
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .push("cjk-fallback".to_owned());
     }
-    log::info!("[fonts] fallback face: {}", path.display());
-    ctx.set_fonts(fonts);
 }

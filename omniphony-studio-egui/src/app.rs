@@ -36,6 +36,8 @@ fn layout_eq(a: &OverlayLayout, b: &OverlayLayout) -> bool {
 
 pub struct StudioSpike {
     pub(crate) args: Args,
+    /// Rebuilt for each UI language (`ui::fonts`).
+    pub(crate) fonts: crate::ui::fonts::Fonts,
     pub(crate) osc_stats: Arc<OscStats>,
     pub(crate) camera: OrbitCamera,
     /// The camera is still gliding (or being dragged): its resting place is
@@ -251,6 +253,7 @@ impl StudioSpike {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         args: Args,
+        fonts: crate::ui::fonts::Fonts,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let rs = cc
             .wgpu_render_state
@@ -365,7 +368,7 @@ impl StudioSpike {
         // The language is applied before the first frame, so nothing is drawn
         // in English and then redrawn.
         crate::i18n::set_locale(prefs.locale.as_deref().unwrap_or("auto"));
-        crate::ui::fonts::follow_locale(&cc.egui_ctx, crate::i18n::active_locale());
+        fonts.apply(&cc.egui_ctx, crate::i18n::active_locale());
         let mut layout = prefs.side_panels;
         layout.clamp_all(cc.egui_ctx.content_rect().width().max(800.0));
         prefs.side_panels = layout;
@@ -536,6 +539,7 @@ impl StudioSpike {
             host_operations: Default::default(),
             config_dir,
             ctx: cc.egui_ctx.clone(),
+            fonts,
             sofa_browser: None,
             script_editor: None,
             unsaved_quit: Default::default(),
