@@ -1313,11 +1313,7 @@ impl Config {
             // listeners off, nor one saved with it on turn them on.
             // So is the port the control server listens on: local
             // controllers and pairing reach the machine there.
-            incoming.osc = outgoing.osc;
-            incoming.osc_rx_port = outgoing.osc_rx_port;
-            incoming.osc_bind = outgoing.osc_bind.clone();
-            incoming.remote_control_port = outgoing.remote_control_port;
-            incoming.remote_control_bind = outgoing.remote_control_bind.clone();
+            copy_listener_settings(outgoing, &mut incoming);
         }
         incoming.normalize_room_meters();
         self.render = Some(incoming);
@@ -1420,7 +1416,8 @@ impl Config {
             };
             // Consume-once: the file goes away whether applied, stale or corrupt.
             let _ = std::fs::remove_file(&sidecar);
-            if let Some(cfg) = parsed {
+            if let Some(mut cfg) = parsed {
+                cfg.take_listener_settings_from(&Self::load_or_default(path));
                 log::info!(
                     "restored live state from {} (unsaved until an explicit save)",
                     sidecar.display()
@@ -1432,11 +1429,39 @@ impl Config {
                 return (cfg, true);
             }
         }
+        let base = Self::load_or_default(path);
         if let Some(cfg) = LIVE_OVERLAY.lock().unwrap().get(path) {
-            return (cfg.clone(), true);
+            let mut cfg = cfg.clone();
+            cfg.take_listener_settings_from(&base);
+            return (cfg, true);
         }
-        (Self::load_or_default(path), false)
+        (base, false)
     }
+
+    /// The settings of how and where the engine listens and answers, from
+    /// `base` (the file): they are the machine's, read from the file at each
+    /// start, and never taken from a handed-over live state. A live state
+    /// written before the user edited them would otherwise open a listener
+    /// the file now closes (`remote_control_port: 0`), or keep it on the
+    /// port it moved from, until a second restart.
+    fn take_listener_settings_from(&mut self, base: &Self) {
+        let from = base.render.clone().unwrap_or_default();
+        if self.render.is_none() && base.render.is_none() {
+            return;
+        }
+        copy_listener_settings(&from, self.render.get_or_insert_with(Default::default));
+    }
+}
+
+/// The machine's listener settings, from `from` to `to`: whether the control
+/// server runs, the port and address it listens on, and the authenticated
+/// listener's. Neither a profile nor a handed-over live state brings its own.
+fn copy_listener_settings(from: &RenderConfig, to: &mut RenderConfig) {
+    to.osc = from.osc;
+    to.osc_rx_port = from.osc_rx_port;
+    to.osc_bind = from.osc_bind.clone();
+    to.remote_control_port = from.remote_control_port;
+    to.remote_control_bind = from.remote_control_bind.clone();
 }
 
 /// Backup path for `path`: `config.yaml` → `config.yaml.bak`.
@@ -2430,6 +2455,57 @@ render:
         // The persistent config was never touched.
         let base = Config::load(&config).unwrap();
         assert_eq!(bridge_of(&base).as_deref(), Some("/tmp/base.so"));
+    }
+
+    /// The listener settings come from the file, not from a handed-over
+    /// live state written before they were edited: enabling or disabling
+    /// remote control, or moving a port, takes effect at the first restart.
+    #[test]
+    fn a_handoff_keeps_the_files_listener_settings() {
+        for (live_port, file_port) in [(Some(9443), Some(0)), (None, Some(9443))] {
+            let dir = sidecar_test_dir(&format!("listener-{file_port:?}"));
+            let config = dir.join("config.yaml");
+            let sidecar = live_sidecar_path(&config);
+            let with = |bridge: &str, remote: Option<u16>, rx: u16| Config {
+                render: Some(RenderConfig {
+                    bridge_path: Some(PathBuf::from(bridge)),
+                    remote_control_port: remote,
+                    remote_control_bind: remote.map(|_| "0.0.0.0".to_string()),
+                    osc_rx_port: Some(rx),
+                    osc_bind: Some("127.0.0.1".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            with("/tmp/base.so", file_port, 9100).save(&config).unwrap();
+            with("/tmp/live.so", live_port, 9000)
+                .save_without_backup(&sidecar)
+                .unwrap();
+
+            let (cfg, restored) = Config::load_or_default_with_live(&config);
+            assert!(restored);
+            let render = cfg.render.as_ref().unwrap();
+            assert_eq!(
+                bridge_of(&cfg).as_deref(),
+                Some("/tmp/live.so"),
+                "the live state"
+            );
+            assert_eq!(render.remote_control_port, file_port, "the file's listener");
+            assert_eq!(
+                render.remote_control_bind.is_some(),
+                file_port.is_some(),
+                "the file's bind"
+            );
+            assert_eq!(render.osc_rx_port, Some(9100), "the file's port");
+            // From the cached overlay too, after the file changed again.
+            with("/tmp/base.so", None, 9200).save(&config).unwrap();
+            let (cfg, restored) = Config::load_or_default_with_live(&config);
+            assert!(restored);
+            let render = cfg.render.as_ref().unwrap();
+            assert_eq!(render.remote_control_port, None);
+            assert_eq!(render.osc_rx_port, Some(9200));
+            assert_eq!(bridge_of(&cfg).as_deref(), Some("/tmp/live.so"));
+        }
     }
 
     #[test]

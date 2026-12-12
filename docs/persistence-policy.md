@@ -42,7 +42,11 @@ stand:
   render state across an engine handoff (mpv track change, standby renderer
   resuming, a `/control/restart`) for up to ten minutes. It never touches
   `config.yaml`, and what it restores comes back unsaved. It is a relay, not a
-  save.
+  save. The listener settings (`osc`, `osc_rx_port`, `osc_bind`,
+  `remote_control_port`, `remote_control_bind`) are not relayed: they are the
+  machine's and always come from `config.yaml`, as across a profile switch, so
+  an edit to them (closing remote control, moving a port) takes effect at the
+  first restart.
 - **A config file created by a write records `render.osc: true`.** With no
   config file, the engine embedded in a player runs with OSC on, so Studio can
   find it; a file without the key means off. Every write starts from
