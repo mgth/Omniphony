@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use futures::FutureExt as _;
 use tracing::debug;
 
-use super::Discovery;
+use super::{DeviceLink, Discovery};
+use crate::nx::NxError;
 
 /// How long BlueZ has to answer one release.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -25,6 +26,28 @@ pub enum Release {
         discovery: Discovery,
         adapter: String,
     },
+    /// A link a request of this process brought up (its `generation`) and
+    /// whose disconnect failed. Released only while that link is still up
+    /// and this process's: a later one of the same tracker (the next
+    /// session's) is never touched.
+    Link {
+        link: DeviceLink,
+        generation: u64,
+        address: String,
+    },
+}
+
+/// Disconnect `link` if its link up now is still generation `generation`,
+/// brought up here; done otherwise (lost, or someone else's now).
+async fn release_link(link: &DeviceLink, generation: u64) -> Result<(), NxError> {
+    if link.state().gone {
+        return Ok(());
+    }
+    let state = link.sync().await?;
+    if state.ours != Some(generation) || !state.holds(generation) {
+        return Ok(());
+    }
+    link.disconnect().await
 }
 
 impl Release {
@@ -33,6 +56,9 @@ impl Release {
             Self::Discovery { discovery, adapter } => {
                 tokio::time::timeout(ATTEMPT_TIMEOUT, discovery.stop(adapter)).await
             }
+            Self::Link {
+                link, generation, ..
+            } => tokio::time::timeout(ATTEMPT_TIMEOUT, release_link(link, *generation)).await,
         };
         match released {
             Ok(Ok(())) => true,
@@ -50,6 +76,7 @@ impl Release {
     fn what(&self) -> String {
         match self {
             Self::Discovery { adapter, .. } => format!("discovery on {adapter}"),
+            Self::Link { address, .. } => format!("link to {address}"),
         }
     }
 }
@@ -78,13 +105,20 @@ impl Releases {
         });
     }
 
+    /// Whether a release `which` matches is kept.
+    pub fn holds(&self, which: impl Fn(&Release) -> bool) -> bool {
+        self.queued.iter().any(|q| which(&q.release))
+    }
+
     /// Forget the releases `adopted` matches: what is about to be used again
     /// (a discovery started afresh) is not
     /// released behind its new user. The attempts running are waited for
-    /// first, so none of them lands after.
-    pub async fn adopt(&mut self, adopted: impl Fn(&Release) -> bool) {
+    /// first, so none of them lands after. Whether any was still kept.
+    pub async fn adopt(&mut self, adopted: impl Fn(&Release) -> bool) -> bool {
         self.wait_running().await;
+        let before = self.queued.len();
         self.queued.retain(|q| !adopted(&q.release));
+        self.queued.len() != before
     }
 
     /// Cancel-safe: dropped while waiting, the attempts stay this queue's.

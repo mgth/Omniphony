@@ -1540,3 +1540,124 @@ fn a_silent_trackers_diagnosis_survives_the_battery_refresh() {
     let last = statuses.lines().last().unwrap_or_default();
     assert!(last.contains(HINT), "{last}");
 }
+
+/// A pose the OSC rate cap holds when its stream goes stale is not sent:
+/// at 0.475 Hz the second of two poses falls due 2.1 s after the first,
+/// past the stale delay (2 s), and goes with the stream. An undecodable
+/// notification after them moves the loop's wake-ups so that the first one
+/// past the stale delay is the held pose's.
+#[test]
+fn a_held_pose_is_not_sent_after_its_stream_went_stale() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.frames_limit = Some(2);
+        d.undecodable_after = Some(SECOND / 8);
+    });
+    let helper = OscHelper::start(&sim, "0.475");
+    let first = helper.next_after(helper.started, 8 * SECOND);
+    std::thread::sleep(4 * SECOND);
+    assert_eq!(
+        helper.between(first + SECOND / 2, first + 4 * SECOND),
+        0,
+        "{}",
+        sim.log()
+    );
+}
+
+/// What the tracker sends is what is output, component for component, and
+/// what the helper asks of it is the whole start command, on its
+/// characteristic: a non-default rate (20 Hz) streams at that rate.
+#[test]
+fn wire_values_go_through_in_both_directions() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let helper = Helper::start(&sim, &["--nx-rate", "20"]);
+    helper.first_pose(&sim, 10 * SECOND);
+    let log = sim.log();
+    // 20 as a little-endian u32, then enable.
+    assert!(log.contains("written hci0/01 char0011 1400000001"), "{log}");
+    let line = helper
+        .lines_since(helper.started)
+        .into_iter()
+        .find(|l| l.starts_with("P "))
+        .expect("a pose");
+    let got: Vec<f32> = line[2..].split(' ').map(|v| v.parse().unwrap()).collect();
+    assert_eq!(got.len(), 4, "{line}");
+    for (got, want) in got.iter().zip(bluez_sim::POSE) {
+        assert!(
+            (got - want).abs() < 1e-3,
+            "{line}: want {:?}",
+            bluez_sim::POSE
+        );
+    }
+    let from = Instant::now();
+    std::thread::sleep(2 * SECOND);
+    let poses = helper.poses_since(from);
+    assert!((30..=50).contains(&poses), "{poses} poses in 2 s at 20 Hz");
+}
+
+/// A link made here whose release is refused at the session's end and
+/// again before the next tracker is brought up keeps being asked for while
+/// that next tracker streams: it does not stay up beside it.
+#[test]
+fn a_link_left_up_is_released_while_the_next_tracker_streams() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.refuse_notify = u32::MAX;
+        d.refuse_disconnect = 2;
+    });
+    sim.device("hci0", 2, |d| d.found_after = Some(SECOND));
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 20 * SECOND);
+    let streaming = Instant::now();
+    wait(6 * SECOND, || !sim.connected("hci0", 1))
+        .unwrap_or_else(|| panic!("first link left up\n{}", sim.log()));
+    let log = sim.log();
+    assert_eq!(sim.calls("Disconnect hci0/01"), 3, "{log}");
+    assert!(sim.connected("hci0", 2), "{log}");
+    std::thread::sleep(SECOND / 2);
+    assert!(
+        helper.poses_since(streaming) > 10,
+        "the stream stopped\n{log}"
+    );
+    helper.stop();
+}
+
+/// Slow devices on the first adapter do not hold its scan past its window:
+/// eight unrelated ones each 500 ms to read, a one-second window, and the
+/// tracker on the next adapter streams soon after that window.
+#[test]
+fn slow_devices_do_not_hold_a_scan_past_its_window() {
+    let sim = Sim::new(&["hci0", "hci1"]);
+    for n in 1..=8 {
+        sim.device("hci0", n, |d| {
+            d.name = format!("Speaker {n}");
+            d.props_delay = SECOND / 2;
+        });
+    }
+    sim.device("hci1", 9, |_| {});
+    let helper = Helper::start(&sim, &["--nx-scan-secs", "1"]);
+    let took = helper.first_pose(&sim, 15 * SECOND);
+    assert!(
+        took < 5 * SECOND,
+        "first pose after {took:?}\n{}",
+        sim.log()
+    );
+}
+
+/// BlueZ answers a discovery start "in progress" on the first adapter though
+/// no discovery of this process's runs there: that window fails at once,
+/// and the tracker on the next adapter streams without waiting it out.
+#[test]
+fn a_discovery_in_progress_not_ours_moves_to_the_next_adapter() {
+    let sim = Sim::new(&["hci0", "hci1"]);
+    sim.discovery_in_progress("hci0", u32::MAX);
+    sim.device("hci1", 1, |_| {});
+    let helper = Helper::start(&sim, &["--nx-scan-secs", "10"]);
+    let took = helper.first_pose(&sim, 20 * SECOND);
+    assert!(
+        took < 5 * SECOND,
+        "first pose after {took:?}\n{}",
+        sim.log()
+    );
+}

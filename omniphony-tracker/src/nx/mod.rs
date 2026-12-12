@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 
 use crate::output::{Output, STALE_AFTER, State, resumes};
 use crate::shutdown::Shutdown;
-use ble::{BatteryStatus, ConnectOptions, Releases};
+use ble::{BatteryStatus, ConnectOptions, Release, Releases};
 use error::NxError;
 
 /// No-data window on a fresh connection before the "never started" hint.
@@ -120,7 +120,7 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
     } else {
         DISCONNECT_TIMEOUT
     };
-    release_leftovers(&mut opened, None, budget, true, None).await;
+    release_leftovers(&mut opened, None, None, budget, true, None).await;
     result
 }
 
@@ -213,7 +213,15 @@ async fn sessions(
         // A link made here and left up by a release that failed is not this
         // tracker's: released before another one is brought up. So is a
         // discovery whose stop failed.
-        release_leftovers(opened, Some(&id), DISCONNECT_TIMEOUT, false, Some(shutdown)).await;
+        release_leftovers(
+            opened,
+            Some(releases),
+            Some(&id),
+            DISCONNECT_TIMEOUT,
+            false,
+            Some(shutdown),
+        )
+        .await;
         if until_shutdown(shutdown, releases.flush()).await.is_none() {
             break;
         }
@@ -274,7 +282,7 @@ async fn sessions(
                             // client's. One whose cancel fails is kept, to be
                             // released with the links made here.
                             keep_opened(opened, &target, &link);
-                            release_now(opened, &id, shutdown).await;
+                            release_now(opened, releases, &id, shutdown).await;
                             Err(due)
                         }
                         _ = wait_shutdown(shutdown) => {
@@ -332,7 +340,7 @@ async fn sessions(
                 out.set_state(State::Connecting, Some(e.to_string()));
                 // A shutdown meanwhile leaves it to the exit's release.
                 if until_shutdown(shutdown, releases.flush()).await.is_none()
-                    || release_now(opened, &id, shutdown).await.is_none()
+                    || release_now(opened, releases, &id, shutdown).await.is_none()
                 {
                     break;
                 }
@@ -425,7 +433,7 @@ async fn sessions(
         // the next connect starts clean. A borrowed link is left up.
         drop(registration);
         if until_shutdown(shutdown, releases.flush()).await.is_none()
-            || release_now(opened, &id, shutdown).await.is_none()
+            || release_now(opened, releases, &id, shutdown).await.is_none()
         {
             break;
         }
@@ -475,6 +483,7 @@ fn keep_opened(
 /// once. `None` if a shutdown came first: the exit's release has it.
 async fn release_now(
     opened: &mut Vec<Opened>,
+    releases: &mut Releases,
     id: &btleplug::platform::PeripheralId,
     shutdown: &Shutdown,
 ) -> Option<()> {
@@ -485,8 +494,32 @@ async fn release_now(
     let deadline = tokio::time::Instant::now() + DISCONNECT_TIMEOUT;
     if until_shutdown(shutdown, release_one(&opened[i], deadline, false)).await? {
         opened.swap_remove(i);
+    } else {
+        retry_beside(releases, &opened[i]);
     }
     Some(())
+}
+
+/// A link made here whose release failed is asked again beside what runs
+/// meanwhile (the next session's stream): queued with the generation up
+/// now, if it is still this process's. It stays in `opened` for the exit.
+fn retry_beside(releases: &mut Releases, o: &Opened) {
+    let state = o.link.state();
+    if !state.ours_up() {
+        return;
+    }
+    let generation = state.generation;
+    let queued = releases.holds(|r| {
+        matches!(r, Release::Link { link, generation: g, .. }
+            if *g == generation && link.same(&o.link))
+    });
+    if !queued {
+        releases.push(Release::Link {
+            link: o.link.clone(),
+            generation,
+            address: ble::device_address(&o.peripheral),
+        });
+    }
 }
 
 /// Release the links made here, but the one of `keep` (the tracker about to
@@ -498,6 +531,7 @@ async fn release_now(
 /// ends the attempt and keeps them all, for the exit's release.
 async fn release_leftovers(
     opened: &mut Vec<Opened>,
+    mut retries: Option<&mut Releases>,
     keep: Option<&btleplug::platform::PeripheralId>,
     budget: Duration,
     again: bool,
@@ -528,6 +562,9 @@ async fn release_leftovers(
                 address = %ble::device_address(&o.peripheral),
                 "a link made here could not be released"
             );
+            if let Some(retries) = retries.as_deref_mut() {
+                retry_beside(retries, o);
+            }
         }
         !gone
     });
@@ -653,6 +690,14 @@ where
             info!("link dropped — reconnecting");
             return last_frame.is_some();
         }
+        // A stream silent for the stale delay is over before the tick: the
+        // pose the rate cap still holds is not sent after it (the Sony loop
+        // does the same).
+        if last_frame.is_some_and(|at| at.elapsed() >= STALE_AFTER)
+            && out.status().state != State::Stale
+        {
+            out.set_state(State::Stale, Some(DOZE_HINT.into()));
+        }
         out.tick(Instant::now());
         if start.as_ref().is_some_and(|t| t.is_finished()) {
             let result = match start.take().expect("checked above").await {
@@ -695,9 +740,6 @@ where
 
         let now = Instant::now();
         let silent_for = now.duration_since(last_frame.unwrap_or(connected_at));
-        if last_frame.is_some() && silent_for >= STALE_AFTER && out.status().state != State::Stale {
-            out.set_state(State::Stale, Some(DOZE_HINT.into()));
-        }
         let budget = if last_frame.is_some() {
             FRAME_GAP_TIMEOUT
         } else {

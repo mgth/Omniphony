@@ -462,10 +462,10 @@ pub async fn scan_for_match(
         .map(|p| p.id())
         .collect();
     // This window's discovery is the one a failed stop left, if any.
-    releases
+    let left_running = releases
         .adopt(|r| matches!(r, Release::Discovery { adapter, .. } if adapter == name))
         .await;
-    if let Err(e) = discovery.start(name).await {
+    if let Err(e) = discovery.start(name, left_running).await {
         // Its answer may have been lost with the discovery started all the
         // same: stopped, so the next window starts clean.
         stop_discovery(discovery, name, releases).await;
@@ -476,7 +476,7 @@ pub async fn scan_for_match(
         let window = Duration::from_secs(opts.scan_secs.max(1));
         let deadline = started + window;
         loop {
-            let matches = find_matches(adapter, opts, heard.as_ref(), &known).await?;
+            let matches = find_matches(adapter, opts, heard.as_ref(), &known, deadline).await?;
             let now = Instant::now();
             let expired = now >= deadline;
             let candidates: Vec<_> = matches.iter().map(|(p, live)| (p.id(), *live)).collect();
@@ -931,36 +931,62 @@ async fn properties(p: &Peripheral) -> Option<PeripheralProperties> {
     }
 }
 
+/// Whether a matching device shows it advertises in this window: heard by
+/// the advertisement watch, or newly listed with a signal strength. Without
+/// the watch (it could not be set up), only a device newly listed counts: a
+/// signal strength BlueZ kept from before (another client's discovery keeps
+/// it for a sleeping device) says nothing.
+fn advertises(heard: Option<bool>, known_before: bool, rssi: bool) -> bool {
+    match heard {
+        Some(heard) => heard || (!known_before && rssi),
+        None => !known_before,
+    }
+}
+
 /// The peripherals known to the adapter that match `opts`, and whether each
 /// is live: heard in this window ([`Heard`]; with no events, one with a
 /// signal strength), new in this window (not `known` before it: BlueZ only
 /// lists a device it has heard), or connected. The one asked for by address
 /// counts as live.
+///
+/// Within the scan's `deadline`: the listing and each read stop when it
+/// comes (slow devices cannot hold the window open), and what was found by
+/// then is returned.
 async fn find_matches(
     adapter: &Adapter,
     opts: &ConnectOptions,
     heard: Option<&Heard>,
     known: &HashSet<PeripheralId>,
+    deadline: Instant,
 ) -> Result<Vec<(Peripheral, bool)>, NxError> {
+    let deadline = tokio::time::Instant::from_std(deadline);
     let wanted_name = opts.name_contains.to_lowercase();
-    let listed = adapter.peripherals().await?;
+    let Ok(listed) = tokio::time::timeout_at(deadline, adapter.peripherals()).await else {
+        return Ok(Vec::new());
+    };
+    let listed = listed?;
     if let Some(addr) = &opts.address {
         let found = listed.into_iter().find(|p| addr.names(p));
         return Ok(found.map(|p| (p, true)).into_iter().collect());
     }
     let mut found = Vec::new();
     for p in listed {
-        if let Some(props) = properties(&p).await
+        let Ok(props) = tokio::time::timeout_at(deadline, properties(&p)).await else {
+            break;
+        };
+        if let Some(props) = props
             && name_matches(&props, &wanted_name)
         {
             let id = p.id();
-            let advertised = match heard {
-                Some(heard) => {
-                    heard.contains(&id) || (!known.contains(&id) && props.rssi.is_some())
-                }
-                None => props.rssi.is_some(),
-            };
-            let live = advertised || p.is_connected().await.unwrap_or(false);
+            let advertised = advertises(
+                heard.map(|h| h.contains(&id)),
+                known.contains(&id),
+                props.rssi.is_some(),
+            );
+            let live = advertised
+                || tokio::time::timeout_at(deadline, p.is_connected())
+                    .await
+                    .is_ok_and(|c| c.unwrap_or(false));
             found.push((p, live));
         }
     }
@@ -970,6 +996,19 @@ async fn find_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_signal_strength_is_not_an_advertisement() {
+        // The watch up: heard, or new with a signal strength.
+        assert!(advertises(Some(true), true, false));
+        assert!(advertises(Some(false), false, true));
+        assert!(!advertises(Some(false), true, true));
+        // No watch: a device known before with a kept signal strength is
+        // a cached one, a newly listed one is awake.
+        assert!(!advertises(None, true, true));
+        assert!(advertises(None, false, true));
+        assert!(advertises(None, false, false));
+    }
 
     #[test]
     fn battery_percentages_in_range_are_ok() {

@@ -136,10 +136,21 @@ BlueZ's `Disconnect` drops the link for every application, so the helper only
 releases a link its own request brought up, as BlueZ's answers and signals
 show it; a link found up, or brought up by another application (another
 helper streaming from the same tracker), is left up. Its notification
-subscription is released whenever it leaves a tracker. One limit: a link its
-request brought up is released when it leaves, even if another application
-that asked for the same link meanwhile (BlueZ answered it "in progress")
-streams over it; that application has to connect again.
+registration, made on a bus connection of its own, goes with that connection
+whenever it leaves a tracker; it never sends `StopNotify`, which would also
+close a socket another application acquired.
+
+Two things are the tracker's, not each helper's, when several helpers (or
+other applications) share one tracker:
+
+- **The rate.** The start command sets the tracker's one output rate: the last
+  helper to start sets it for all (`--nx-rate 20` on a second helper slows the
+  first one to 20 poses per second), and it stays so after that helper exits.
+- **The link.** When the helper whose request brought the link up leaves, it
+  releases the link, and every other client on it loses it too: one that
+  asked for the same link meanwhile (BlueZ answered it "in progress") as well
+  as one that joined the stream once it was running. They have to connect
+  again.
 
 The helper never powers a Bluetooth controller on: one switched off is skipped
 (its status says so) until it is switched on again. Link state, poses and

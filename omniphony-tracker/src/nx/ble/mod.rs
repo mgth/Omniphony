@@ -15,5 +15,5 @@ pub use device::{
 };
 pub use discovery::Discovery;
 pub use link::{DeviceLink, LinkState};
-pub use release::Releases;
+pub use release::{Release, Releases};
 pub use stream::{Frame, frames};

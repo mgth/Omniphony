@@ -52,6 +52,20 @@ const CHARS: [(&str, &str, &str, &str, &[&str]); 3] = [
 const CONNECT_TIME: Duration = Duration::from_millis(100);
 /// Pose period of a streaming device (50 Hz).
 const FRAME: Duration = Duration::from_millis(20);
+
+/// The orientation every frame carries, `(x, y, z, w)`: four distinct
+/// components, so that an axis swap or a sign shows.
+pub const POSE: [f32; 4] = [0.6, -0.48, 0.36, 0.529_150_3];
+
+/// [`POSE`] on the wire, as the tracker sends it: four little-endian
+/// Q1.14 `i16` in `(x, y, z, w)` order, then its constant `00 03` trailer.
+const POSE_FRAME: [u8; 10] = {
+    const fn q14(v: i16) -> [u8; 2] {
+        v.to_le_bytes()
+    }
+    let (x, y, z, w) = (q14(9830), q14(-7864), q14(5898), q14(8670));
+    [x[0], x[1], y[0], y[1], z[0], z[1], w[0], w[1], 0x00, 0x03]
+};
 /// The client name another discovering client is known by.
 pub const OTHER_CLIENT: &str = ":other";
 
@@ -159,6 +173,9 @@ pub struct Device {
     pub frames_sent: u64,
     /// Sends this many frames, then falls silent.
     pub frames_limit: Option<u64>,
+    /// Once silent after `frames_limit`, sends one notification that is not
+    /// an orientation (ten zero bytes) this long after its last frame.
+    pub undecodable_after: Option<Duration>,
     /// Its characteristic objects are listed (`GetManagedObjects`) only
     /// this long after its first registration: BlueZ still exporting them.
     pub chars_listed_late: Duration,
@@ -175,6 +192,8 @@ pub struct Device {
     last_frame: Option<Instant>,
     /// A command to apply: when, and whether it starts the stream.
     command: Option<(Instant, bool)>,
+    /// The frame period the last start command asked for (its rate).
+    asked_period: Option<Duration>,
 }
 
 impl Device {
@@ -224,6 +243,9 @@ struct Adapter {
     /// Answer this many `StartDiscovery` calls with a timeout, the discovery
     /// started all the same.
     ambiguous_start: u32,
+    /// Answer this many `StartDiscovery` calls "in progress", starting
+    /// nothing.
+    start_in_progress: u32,
     /// Powered off.
     off: bool,
     /// `StopDiscovery` is answered this late.
@@ -431,6 +453,14 @@ impl Sim {
         let adapter = state.adapters.get_mut(adapter).unwrap();
         adapter.refuse_stop = stops;
         adapter.ambiguous_start = starts;
+    }
+
+    /// Answer the next `starts` `StartDiscovery` calls on `adapter` "in
+    /// progress", though no discovery of the caller's runs.
+    pub fn discovery_in_progress(&self, adapter: &str, starts: u32) {
+        let mut state = self.lock();
+        let adapter = state.adapters.get_mut(adapter).unwrap();
+        adapter.start_in_progress = starts;
     }
 
     /// Power `adapter` on or off, as the user does: off, its links drop and
@@ -787,7 +817,7 @@ fn tick(conn: &Connection, state: &mut State) {
             }
             let period = match device.slow_after {
                 Some((n, slow)) if device.frames_sent >= n => slow,
-                _ => FRAME,
+                _ => device.asked_period.unwrap_or(FRAME),
             };
             let streams = device.connected
                 && device.streaming
@@ -796,10 +826,21 @@ fn tick(conn: &Connection, state: &mut State) {
             if streams && device.last_frame.is_none_or(|t| now >= t + period) {
                 device.last_frame = Some(now);
                 device.frames_sent += 1;
-                // Q1.14 identity (w = 0x4000): x, y, z, w or w first, both
-                // are unit quaternions.
                 let mut changed = PropMap::new();
-                put(&mut changed, "Value", vec![0x00_u8, 0x40, 0, 0, 0, 0, 0, 0]);
+                put(&mut changed, "Value", POSE_FRAME.to_vec());
+                let path = format!("{path}/service0010/char0015");
+                emit(conn, &path, "org.bluez.GattCharacteristic1", changed);
+            } else if device.connected
+                && device.streaming
+                && device.frames_limit.is_some_and(|n| device.frames_sent >= n)
+                && let Some(last) = device.last_frame
+                && device
+                    .undecodable_after
+                    .is_some_and(|after| now >= last + after)
+            {
+                device.undecodable_after = None;
+                let mut changed = PropMap::new();
+                put(&mut changed, "Value", vec![0_u8; 10]);
                 let path = format!("{path}/service0010/char0015");
                 emit(conn, &path, "org.bluez.GattCharacteristic1", changed);
             }
@@ -1023,6 +1064,11 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
                 Some(msg.method_return())
             }
             "StartDiscovery" | "StopDiscovery" if adapter.off => error(msg, NOT_READY),
+            "StartDiscovery" if adapter.start_in_progress > 0 => {
+                adapter.start_in_progress -= 1;
+                state.log.push(format!("StartDiscovery {a} in progress"));
+                error(msg, IN_PROGRESS)
+            }
             "StartDiscovery" if adapter.discovering.contains_key(&client) => {
                 state.log.push(format!("StartDiscovery {a} busy"));
                 error(msg, IN_PROGRESS)
@@ -1218,6 +1264,12 @@ fn handle(conn: &Connection, state: &mut State, msg: &Message) -> Option<Message
             }
             let value: Vec<u8> = msg.get1().unwrap_or_default();
             let start = value.get(4) == Some(&1);
+            let hex: String = value.iter().map(|b| format!("{b:02x}")).collect();
+            state.log.push(format!("written {id} {} {hex}", c.2));
+            if start && let Some(rate) = value.get(..4) {
+                let rate = u32::from_le_bytes(rate.try_into().unwrap_or_default());
+                device.asked_period = (rate > 0).then(|| Duration::from_secs(1) / rate);
+            }
             if start || !device.ignore_stop {
                 device.command = Some((Instant::now() + device.apply_delay, start));
             }

@@ -73,8 +73,10 @@ impl Discovery {
     }
 
     /// Start discovering on `adapter`, never powering it on. Already running
-    /// for this client (a stop that failed), it is kept.
-    pub async fn start(&self, adapter: &str) -> Result<(), NxError> {
+    /// for this client, it is kept only when `left_running` says a stop of
+    /// this process's failed there: BlueZ's "in progress" alone does not
+    /// show a discovery of ours runs, and the window would wait for nothing.
+    pub async fn start(&self, adapter: &str, left_running: bool) -> Result<(), NxError> {
         let started = self
             .call(adapter, |p| {
                 let mut filter = PropMap::new();
@@ -86,7 +88,7 @@ impl Discovery {
             .await;
         match started {
             Ok(()) => Ok(()),
-            Err(e) if e.name() == Some("org.bluez.Error.InProgress") => {
+            Err(e) if left_running && e.name() == Some("org.bluez.Error.InProgress") => {
                 tracing::debug!("discovery still running from an earlier window: kept");
                 Ok(())
             }
