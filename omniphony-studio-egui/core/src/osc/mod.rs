@@ -48,6 +48,19 @@ const READ_TIMEOUT: Duration = Duration::from_millis(100);
 /// which would change the socket's timeout (a syscall) on every pass; a
 /// quarter of a 60 Hz frame is as late as a release can be.
 const PLAYOUT_TICK: Duration = Duration::from_millis(4);
+/// How long one turn of the listener goes on sending control messages (one
+/// always goes): an upload keeps the control channel full, and a link
+/// slowed down by the engine would otherwise keep the listener sending,
+/// with no turn left for what it receives (the acknowledgements) or for its
+/// heartbeat.
+const CONTROL_TURN: Duration = Duration::from_millis(20);
+/// While control messages are still queued, what is received goes first:
+/// the channel is sent from only once nothing more is waiting, or after
+/// this many turns that each received something.
+const RECEIVE_FIRST: u32 = 64;
+/// How long the listener waits on the link when control messages are still
+/// queued: barely, so that they go on at the link's pace.
+const CONTROL_YIELD: Duration = Duration::from_millis(1);
 /// While `osc_snapshot_ready` is false, re-register this often (host value).
 const SNAPSHOT_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 const RECV_BUF: usize = 65_536;
@@ -757,6 +770,10 @@ fn listener_loop(
     // after Forget, before the listener saw it), and none of them is sent,
     // in the clear or otherwise.
     let mut drop_queued_sends = false;
+    // Control messages left in the channel by the last turn's burst, and
+    // the turns since one was sent from.
+    let mut control_backlog = false;
+    let mut turns_without_control = 0u32;
 
     if let Some(addr) = register {
         register_with(
@@ -808,6 +825,9 @@ fn listener_loop(
                 None
             }
         };
+        // Only the engine's packets go before the control channel: anyone
+        // else's (dropped below) must not hold it back.
+        let received = incoming.is_some_and(|(_, from)| accepts_sender(register, from));
         match incoming {
             // Replies use a separate ephemeral socket; reject other IPs
             // without starving control draining or shutdown below.
@@ -924,6 +944,9 @@ fn listener_loop(
         if playout.next_due_in(Instant::now()).is_some() {
             wanted = wanted.min(PLAYOUT_TICK);
         }
+        if control_backlog {
+            wanted = wanted.min(CONTROL_YIELD);
+        }
         if wanted != read_timeout {
             match socket.set_read_timeout(Some(wanted)) {
                 Ok(()) => read_timeout = wanted,
@@ -933,8 +956,24 @@ fn listener_loop(
 
         // Drain the control channel. `Reconnect` works without a target;
         // everything else needs one and is dropped otherwise (the host does
-        // the same: no socket target, no send).
-        while let Ok(msg) = control.try_recv() {
+        // the same: no socket target, no send). A burst at a time, so that
+        // what is received and the heartbeat get their turn; but all of it
+        // when it is dropped (a revoked stream's queue), which is quick and
+        // must not reach the next link.
+        let turn = Instant::now();
+        let send_now = !control_backlog
+            || drop_queued_sends
+            || !received
+            || turns_without_control + 1 >= RECEIVE_FIRST;
+        let mut next_control = if send_now {
+            turns_without_control = 0;
+            control_backlog = false;
+            control.try_recv().ok()
+        } else {
+            turns_without_control += 1;
+            None
+        };
+        while let Some(msg) = next_control.take() {
             match msg {
                 Control::Reconnect { target, request } => {
                     // What follows is for the engine now chosen.
@@ -1082,6 +1121,17 @@ fn listener_loop(
                         );
                     }
                 }
+            }
+            if turn.elapsed() >= CONTROL_TURN && !drop_queued_sends {
+                control_backlog = true;
+                break;
+            }
+            next_control = control.try_recv().ok();
+        }
+        if control_backlog && read_timeout > CONTROL_YIELD {
+            match socket.set_read_timeout(Some(CONTROL_YIELD)) {
+                Ok(()) => read_timeout = CONTROL_YIELD,
+                Err(e) => log::debug!("[osc] set_read_timeout({CONTROL_YIELD:?}): {e}"),
             }
         }
         // The queue as it was when the revoked stream closed is gone.
@@ -2921,6 +2971,78 @@ mod stream_link_tests {
             engine.datagram(Duration::from_millis(300)),
             None,
             "nothing by UDP"
+        );
+        worker.shutdown();
+    }
+
+    /// A link the engine reads slowly, with the control channel kept full
+    /// (an upload): the listener still takes its turns at what it receives,
+    /// rather than sending until the channel is empty (it never is), which
+    /// left the engine's acknowledgements unread until its heartbeat timed
+    /// out (review remark 60).
+    #[test]
+    fn a_slow_link_with_a_full_channel_still_hears_the_engine() {
+        let engine = FakeEngine::new(true);
+        let (stats, tx, mut worker) = start(&engine);
+        let mut stream = engine.accept(Duration::from_secs(5)).unwrap();
+        for _ in 0..3 {
+            read_message(&mut stream).expect("the session opens");
+        }
+        send_message(
+            &mut stream,
+            crate::osc_contract::HEARTBEAT_ACK,
+            vec![OscType::Int(7), OscType::Int(0)],
+        );
+        wait_for("registered", || stats.registered.load(Ordering::Relaxed));
+
+        // More than the socket buffers hold, all queued at once.
+        const MESSAGES: usize = 400;
+        const CHATTER: usize = 50;
+        let blob = vec![0u8; 128 * 1024];
+        for _ in 0..MESSAGES {
+            tx.send(Control::Send {
+                address: "/test/bulk".into(),
+                args: vec![OscType::Blob(blob.clone())],
+            })
+            .unwrap();
+        }
+        // The engine reads slowly, and says something early on.
+        let mut writer = stream.try_clone().unwrap();
+        let heard_before = stats.packets.load(Ordering::Relaxed);
+        let mut read = 0;
+        let mut heard_at = None;
+        while read < MESSAGES {
+            let Some(message) = read_message(&mut stream) else {
+                break;
+            };
+            if message.addr != "/test/bulk" {
+                continue;
+            }
+            read += 1;
+            // A burst of state, then the acknowledgement behind it: all of
+            // it is taken while the transfer goes on, not one per turn.
+            if read == 8 {
+                for _ in 0..CHATTER {
+                    send_message(&mut writer, "/test/chatter", vec![]);
+                }
+                send_message(
+                    &mut writer,
+                    crate::osc_contract::HEARTBEAT_ACK,
+                    vec![OscType::Int(8), OscType::Int(0)],
+                );
+            }
+            if heard_at.is_none()
+                && stats.packets.load(Ordering::Relaxed) > heard_before + CHATTER as u64
+            {
+                heard_at = Some(read);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(read, MESSAGES, "everything is sent");
+        let heard_at = heard_at.expect("the engine is heard during the transfer");
+        assert!(
+            heard_at < MESSAGES / 2,
+            "heard after {heard_at} of {MESSAGES} messages"
         );
         worker.shutdown();
     }
