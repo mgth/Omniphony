@@ -33,13 +33,16 @@ memory-stats = "1"
 # Tauri host's; `rustls` rather than a system TLS stack so the three CI
 # targets build the same way.
 ureq = { version = "2", default-features = false, features = ["tls", "json", "gzip"] }
-# TLS to an engine on another machine (`osc::secure`). `ureq` brings rustls
-# with `ring`; the engine connection needs the hybrid post-quantum key
-# exchange, which only `aws-lc-rs` has (../docs/crypto-inventory.md), so both
-# providers are built and each connection names its own. `prebuilt-nasm`
-# spares a Windows build NASM.
+# TLS, with the hybrid post-quantum key exchange, which only `aws-lc-rs` has
+# among rustls' providers (../docs/crypto-inventory.md): to an engine on
+# another machine (`osc::secure`) and for those requests (`host::https`).
+# `ureq` still builds rustls with `ring`; each client configuration names
+# `aws-lc-rs`, so `ring` is never used. `prebuilt-nasm` spares a Windows
+# build NASM.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+# The roots `ureq` used to load itself, now passed to that configuration.
+webpki-roots = "1"
 # SOFA global attributes for the HRTF browser's licence line. Same pin as the
 # renderer (fix/no-debug-panics: a corrupt download is an error, not a panic,
 # in debug builds too); pure Rust, and without the default features it brings
@@ -70,5 +73,6 @@ windows-sys = { version = "0.59", features = [
 libc = "0.2"
 
 [dev-dependencies]
-# The engine's side of `osc::secure`'s tests: a self-signed certificate.
+# A self-signed certificate for the engine's side of `osc::secure`'s tests,
+# and a throwaway CA and server certificate for host::https's.
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }

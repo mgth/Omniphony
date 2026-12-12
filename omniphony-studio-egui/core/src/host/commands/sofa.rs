@@ -70,11 +70,11 @@ pub fn sanitize(rel: &str) -> Result<String, String> {
     Ok(rel.to_string())
 }
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(10))
-        .timeout_read(std::time::Duration::from_secs(60))
-        .build()
+fn agent() -> Result<crate::host::https::Client, String> {
+    crate::host::https::agent(
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(60),
+    )
 }
 
 pub fn parse_index(html: &str) -> Vec<SofaEntry> {
@@ -126,7 +126,7 @@ pub fn parse_index(html: &str) -> Vec<SofaEntry> {
 pub fn browse(path: &str) -> Result<Vec<SofaEntry>, String> {
     let rel = sanitize(path)?;
     let url = format!("{ROOT}{rel}");
-    let body = agent()
+    let body = agent()?
         .get(&url)
         .call()
         .map_err(|e| format!("fetch {url}: {e}"))?
@@ -516,7 +516,7 @@ pub fn download(
     let flat = percent_decode(&rel).replace('/', "_");
     let dest = dir.join(flat);
     let url = format!("{ROOT}{rel}");
-    let resp = agent()
+    let resp = agent()?
         .get(&url)
         .call()
         .map_err(|e| format!("fetch {url}: {e}"))?;
