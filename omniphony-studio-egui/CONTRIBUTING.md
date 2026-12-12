@@ -47,14 +47,15 @@ files belongs in a core job.
 
 ## Checking CJK text
 
-On Windows, automatic font discovery prefers Microsoft YaHei, then SimSun,
-then MS Gothic. MS Gothic alone lacks many simplified Chinese glyphs: the
-translation can be correct in the accessibility tree while the rendered label
-shows missing-glyph boxes. To check the font independently of a build, start
-Studio with `--cjk-font C:\Windows\Fonts\msyh.ttc`, select Simplified Chinese,
-and compare the actual labels with the default launch. The startup log names
-the selected fallback face. `--cjk-font` remains an explicit override on every
-platform.
+Glyphs that egui's bundled fonts lack (CJK and any other script) come from
+the system's own font fallback (`src/ui/fonts.rs`), asked in the Studio's
+language rather than the system's: Han characters are drawn differently in
+Simplified Chinese and Japanese, so a French desktop with the Studio in
+Chinese must still get a Chinese face. To check it, select Simplified Chinese
+on a system whose locale is not Chinese and compare the labels with the
+Japanese UI; `RUST_LOG=egui_system_font_provider=debug` names the face picked
+for each character. `--cjk-font path` adds an explicit face ahead of the
+system fallback, on every platform.
 
 ## Where a change belongs
 

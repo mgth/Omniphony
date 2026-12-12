@@ -365,6 +365,7 @@ impl StudioSpike {
         // The language is applied before the first frame, so nothing is drawn
         // in English and then redrawn.
         crate::i18n::set_locale(prefs.locale.as_deref().unwrap_or("auto"));
+        crate::ui::fonts::follow_locale(&cc.egui_ctx, crate::i18n::active_locale());
         let mut layout = prefs.side_panels;
         layout.clamp_all(cc.egui_ctx.content_rect().width().max(800.0));
         prefs.side_panels = layout;
@@ -863,7 +864,7 @@ impl StudioSpike {
             }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     let height = ui.available_height();
                     crate::ui::overlay::panel_scroll(
                         ui,
@@ -893,7 +894,7 @@ impl StudioSpike {
             }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     let height = ui.available_height();
                     crate::ui::overlay::panel_scroll(
                         ui,
@@ -976,7 +977,7 @@ impl StudioSpike {
             if folded {
                 continue;
             }
-            if let Some(r) = ctx.memory(|m| m.area_rect(egui::Id::new(id))) {
+            if let Some(r) = ctx.memory(|m| m.area_rect(egui::Id::unique(id))) {
                 backdrop.rects[backdrop.count as usize] =
                     [r.min.x * ppp, r.min.y * ppp, r.max.x * ppp, r.max.y * ppp];
                 backdrop.count += 1;
@@ -1029,6 +1030,13 @@ impl StudioSpike {
 }
 
 impl eframe::App for StudioSpike {
+    /// Opaque, the page's own colour. eframe's default is 70 % opaque, and
+    /// KWin then shows stale frames or the wallpaper wherever only the clear
+    /// colour is drawn (egui#8761).
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        crate::ui::theme::PAGE_BG.to_normalized_gamma_f32()
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.guard_unsaved_quit(ctx);
         self.poll_file_picker(ctx);

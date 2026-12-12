@@ -75,8 +75,8 @@ pub struct Args {
     #[arg(long)]
     pub layout_key: Option<String>,
 
-    /// CJK-capable font file appended as a fallback face. Without it egui's
-    /// bundled fonts render CJK as boxes. Default: probe common system paths.
+    /// Font file appended as a fallback face, ahead of the system's own font
+    /// fallback. Default: none, the system picks a face for the UI language.
     #[arg(long)]
     pub cjk_font: Option<PathBuf>,
 
@@ -131,21 +131,6 @@ fn default_head_model() -> PathBuf {
         .join(HEAD_MODEL_FILE)
 }
 
-/// Probed in order when `--cjk-font` is not given.
-const CJK_FONT_CANDIDATES: &[&str] = &[
-    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/noto-cjk/NotoSansCJKjp-Regular.otf",
-    "/usr/share/fonts/droid/DroidSansFallbackFull.ttf",
-    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-    "/System/Library/Fonts/Hiragino Sans GB.ttc",
-    // MS Gothic lacks many simplified Chinese glyphs. Prefer Chinese faces
-    // when installed, retaining the Japanese face for Windows without them.
-    "C:\\Windows\\Fonts\\msyh.ttc",
-    "C:\\Windows\\Fonts\\simsun.ttc",
-    "C:\\Windows\\Fonts\\msgothic.ttc",
-];
-
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     log::info!(
@@ -164,6 +149,9 @@ fn main() -> eframe::Result {
             .with_title("Omniphony Studio"),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options,
+        // The Studio installs its own system font fallback, asked in the UI
+        // language rather than the system's (`ui::fonts`).
+        system_font_fallback: false,
         ..Default::default()
     };
 
@@ -178,36 +166,31 @@ fn main() -> eframe::Result {
     )
 }
 
-/// Append one CJK-capable face to both font families. egui has no system
-/// font fallback in 0.36 (it landed on `main` in September 2026), so the spike
-/// bundles nothing and borrows a system font instead.
+/// Append the `--cjk-font` face, when one is given, to both font families,
+/// ahead of the system font fallback (`ui::fonts`).
 fn install_fonts(ctx: &egui::Context, explicit: Option<&Path>) {
-    let mut fonts = egui::FontDefinitions::default();
-    let candidates: Vec<PathBuf> = match explicit {
-        Some(p) => vec![p.to_path_buf()],
-        None => CJK_FONT_CANDIDATES.iter().map(PathBuf::from).collect(),
+    let Some(path) = explicit else {
+        return;
     };
-    let mut installed = None;
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(&path) {
-            fonts.font_data.insert(
-                "cjk-fallback".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .push("cjk-fallback".to_owned());
-            }
-            installed = Some(path);
-            break;
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            log::warn!("[fonts] --cjk-font {}: {err}", path.display());
+            return;
         }
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "cjk-fallback".to_owned(),
+        Arc::new(egui::FontData::from_owned(bytes)),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("cjk-fallback".to_owned());
     }
-    match &installed {
-        Some(p) => log::info!("[fonts] CJK fallback face: {}", p.display()),
-        None => log::warn!("[fonts] no CJK font found; CJK labels will render as boxes"),
-    }
+    log::info!("[fonts] fallback face: {}", path.display());
     ctx.set_fonts(fonts);
 }
