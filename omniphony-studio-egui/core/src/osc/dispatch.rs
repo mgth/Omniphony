@@ -208,6 +208,13 @@ pub struct Live {
     /// Counts the outcomes received, so an uploader tells the ones after its
     /// `begin` from earlier ones.
     pub file_upload_seq: u64,
+    /// The engine's refusals of this Studio's upload messages (a `begin` its
+    /// role may not send, say), each with its place in
+    /// [`Self::upload_refusal_seq`]: they come as control errors, with no
+    /// outcome of the upload, and the uploader stops on them.
+    pub upload_refusals: std::collections::VecDeque<(u64, String)>,
+    /// Counts the refusals received, as [`Self::file_upload_seq`] does.
+    pub upload_refusal_seq: u64,
     /// Whether the engine proved it is on this file system (its `locality`
     /// capability): a path chosen here then means the same file to it. `None`
     /// until its capabilities arrive, or when it gives no proof.
@@ -625,6 +632,8 @@ impl Live {
             engine_files: HashMap::new(),
             file_uploads: std::collections::VecDeque::new(),
             file_upload_seq: 0,
+            upload_refusals: std::collections::VecDeque::new(),
+            upload_refusal_seq: 0,
             engine_shares_files: None,
             locality_probe: None,
             backend_file_content: None,
@@ -1134,6 +1143,22 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             code,
             message,
         } => {
+            // A refused upload message: its uploader stops on it, whether or
+            // not the log line below repeats.
+            if [
+                crate::osc_contract::CONTROL_FILE_UPLOAD_BEGIN,
+                crate::osc_contract::CONTROL_FILE_UPLOAD_CHUNK,
+                crate::osc_contract::CONTROL_FILE_UPLOAD_END,
+            ]
+            .contains(&address.as_str())
+            {
+                live.upload_refusal_seq += 1;
+                if live.upload_refusals.len() >= RECENT_FILE_UPLOADS {
+                    live.upload_refusals.pop_front();
+                }
+                live.upload_refusals
+                    .push_back((live.upload_refusal_seq, message.clone()));
+            }
             // In the log rather than a dialog: a control that does nothing is
             // what this replaces, and the log line says which and why.
             let now = Instant::now();

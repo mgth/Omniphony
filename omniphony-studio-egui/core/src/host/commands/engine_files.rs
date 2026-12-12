@@ -358,6 +358,15 @@ pub fn upload(
     ticket: UploadTicket,
 ) -> Result<(String, u32), String> {
     let name = store_name(path)?;
+    // Uploads are an admin's (the engine's remote policy): a Studio paired
+    // with another role is told so now, not after sending the file.
+    if let Some(role) = state.stats.remote.session().role
+        && role != "admin"
+    {
+        return Err(format!(
+            "this Studio is paired with the engine as {role}: only an admin can upload files"
+        ));
+    }
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let total = file
@@ -412,7 +421,11 @@ pub fn upload(
         // The engine's outcomes so far: its answer to this attempt comes
         // after, a refused `begin` included (it is answered before the
         // chunks are, and the `end` then gets no outcome of its own).
-        let outcomes_before = state.inner.lock().unwrap().file_upload_seq;
+        let (outcomes_before, refusals_before) = {
+            let inner = state.inner.lock().unwrap();
+            (inner.file_upload_seq, inner.upload_refusal_seq)
+        };
+        let answered = || answered_early(state, &id, outcomes_before, refusals_before);
         queue(
             true,
             osc_contract::CONTROL_FILE_UPLOAD_BEGIN,
@@ -432,6 +445,7 @@ pub fn upload(
             Err(_) => continue,
         };
         let mut stalled = false;
+        let mut stopped = false;
         let chunks = send_chunks(
             &mut file,
             || on_stream,
@@ -439,6 +453,12 @@ pub fn upload(
                 // The rest of a transfer the link was lost for is not sent,
                 // nor any of it once Studio is pointed at another engine.
                 if !link.steady(transfer) || *state.stats.target.lock().unwrap() != engine {
+                    return false;
+                }
+                // The engine already answered (refused the `begin`, or
+                // dropped the transfer): nothing more of it is sent.
+                if answered() {
+                    stopped = true;
                     return false;
                 }
                 // Wait for the listener to have sent enough of what is queued.
@@ -459,6 +479,23 @@ pub fn upload(
         if stalled {
             return Err(STALLED.to_string());
         }
+        if stopped {
+            // Its answer is the outcome: no `end`, nothing more to wait for
+            // on the link.
+            match wait_for_stored(
+                state,
+                store,
+                &name,
+                &id,
+                !on_stream,
+                (outcomes_before, refusals_before),
+                PATIENCE,
+            ) {
+                Stored::Yes => return Err("the engine answered before the upload ended".into()),
+                Stored::LinkLost => continue,
+                Stored::No(reason) => return Err(reason),
+            }
+        }
         if let Some(chunks) = chunks {
             queue(
                 false,
@@ -478,7 +515,7 @@ pub fn upload(
                     &name,
                     &id,
                     !on_stream,
-                    outcomes_before,
+                    (outcomes_before, refusals_before),
                     PATIENCE,
                 ) {
                     Stored::Yes => return Ok((name, chunks as u32)),
@@ -498,6 +535,22 @@ pub fn upload(
 /// long the engine keeps answering meanwhile: about 2 MB/s for the most
 /// Studio and the engine may hold of it after its end.
 const STORE_PATIENCE_MAX: Duration = Duration::from_secs(60);
+
+/// Whether the engine answered upload `id` before its end: refused one of
+/// its messages, or gave its outcome (a refused `begin`, a dropped
+/// transfer), received after `outcomes_before` and `refusals_before`.
+fn answered_early(
+    state: &SharedState,
+    id: &str,
+    outcomes_before: u64,
+    refusals_before: u64,
+) -> bool {
+    let inner = state.inner.lock().unwrap();
+    inner.upload_refusal_seq > refusals_before
+        || inner.file_uploads.iter().any(|(seq, outcome)| {
+            *seq > outcomes_before && !outcome.id.is_empty() && outcome.id == id
+        })
+}
 
 /// How many times an upload is begun before it is given up: once, and again
 /// for each change of link under it.
@@ -616,13 +669,22 @@ fn wait_for_stored(
     name: &str,
     id: &str,
     datagrams: bool,
-    after: u64,
+    (after, refusals_after): (u64, u64),
     patience: Duration,
 ) -> Stored {
     let start = std::time::Instant::now();
     loop {
         {
             let inner = state.inner.lock().unwrap();
+            // A message of it the engine refused (its role, a `begin` it
+            // would not take): that is the answer, and no outcome follows.
+            if let Some((_, refusal)) = inner
+                .upload_refusals
+                .iter()
+                .find(|(seq, _)| *seq > refusals_after)
+            {
+                return Stored::No(format!("the engine refused the upload: {refusal}"));
+            }
             // An engine that echoes ids answers this upload with its id: an
             // outcome without one is another client's, never ours by name.
             let echoes_ids = inner
@@ -805,8 +867,17 @@ mod tests {
         let state = crate::host::commands::tests::state();
         state.stats.registered.store(true, Ordering::Relaxed);
         let wait = Duration::from_millis(300);
-        let stored =
-            |before| wait_for_stored(&state, STORE_FILTERS, "a.wav", "mine", false, before, wait);
+        let stored = |before| {
+            wait_for_stored(
+                &state,
+                STORE_FILTERS,
+                "a.wav",
+                "mine",
+                false,
+                (before, 0),
+                wait,
+            )
+        };
         outcome(&state, "a.wav", true, "", "mine");
         let before = state.inner.lock().unwrap().file_upload_seq;
         assert!(matches!(stored(before), Stored::No(_)), "an earlier one");
@@ -886,7 +957,7 @@ mod tests {
                 "a.wav",
                 "mine",
                 datagrams,
-                before,
+                (before, 0),
                 wait,
             );
             assert_eq!(
@@ -907,7 +978,15 @@ mod tests {
             "mine",
         );
         assert_eq!(
-            wait_for_stored(&state, STORE_FILTERS, "a.wav", "mine", true, before, wait),
+            wait_for_stored(
+                &state,
+                STORE_FILTERS,
+                "a.wav",
+                "mine",
+                true,
+                (before, 0),
+                wait
+            ),
             Stored::LinkLost
         );
         for datagrams in [true, false] {
@@ -925,7 +1004,7 @@ mod tests {
                 "a.wav",
                 "mine",
                 datagrams,
-                before,
+                (before, 0),
                 wait,
             );
             let Stored::No(reason) = got else {
@@ -1005,6 +1084,84 @@ mod tests {
         let newer = link.ticket(Setting::ObjectClip);
         assert!(link.begin_as(older).is_none(), "the older one retrying");
         assert!(link.begin_as(newer).is_some());
+    }
+
+    /// A Studio paired with a role that may not upload is told so before
+    /// anything is sent (review remark 64).
+    #[test]
+    fn an_upload_is_an_admins() {
+        let state = crate::host::commands::tests::state();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("left.wav");
+        std::fs::write(&path, b"RIFF....WAVE").unwrap();
+        state.stats.remote.set_session(crate::osc::secure::Session {
+            role: Some("operator".into()),
+            error: None,
+        });
+        let ticket = upload_ticket(&state, Setting::CorrectionFilter(0));
+        let started = std::time::Instant::now();
+        let refused = upload(&state, STORE_FILTERS, &path, ticket).unwrap_err();
+        assert!(refused.contains("only an admin"), "{refused}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// The engine refusing a message of the upload, or answering it early
+    /// (a refused `begin`, a dropped transfer), ends the sending of it, and
+    /// the refusal is its answer: no outcome of it follows.
+    #[test]
+    fn an_upload_stops_on_the_engines_answer() {
+        let state = crate::host::commands::tests::state();
+        state
+            .stats
+            .registered
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let refuse = |message: &str| {
+            let mut inner = state.inner.lock().unwrap();
+            inner.upload_refusal_seq += 1;
+            let seq = inner.upload_refusal_seq;
+            inner.upload_refusals.push_back((seq, message.into()));
+        };
+        let seqs = || {
+            let inner = state.inner.lock().unwrap();
+            (inner.file_upload_seq, inner.upload_refusal_seq)
+        };
+        let before = seqs();
+        assert!(!answered_early(&state, "mine", before.0, before.1));
+        outcome(&state, "a.wav", false, "a.wav: not a .wav file", "theirs");
+        assert!(
+            !answered_early(&state, "mine", before.0, before.1),
+            "another's"
+        );
+        outcome(&state, "a.wav", false, "a.wav: not a .wav file", "mine");
+        assert!(
+            answered_early(&state, "mine", before.0, before.1),
+            "its own"
+        );
+
+        let before = seqs();
+        refuse("operator may not send this control");
+        assert!(
+            answered_early(&state, "mine", before.0, before.1),
+            "refused"
+        );
+        let started = std::time::Instant::now();
+        let got = wait_for_stored(
+            &state,
+            STORE_FILTERS,
+            "a.wav",
+            "mine",
+            false,
+            before,
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            got,
+            Stored::No("the engine refused the upload: operator may not send this control".into())
+        );
+        assert!(started.elapsed() < Duration::from_secs(1), "at once");
+        // An earlier refusal is not this upload's.
+        let before = seqs();
+        assert!(!answered_early(&state, "mine", before.0, before.1));
     }
 
     /// A retry waits for the same engine to be registered again, and gives
