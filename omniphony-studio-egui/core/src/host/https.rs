@@ -23,6 +23,12 @@
 //!
 //! Server certificates are checked against the Mozilla roots bundled at build
 //! time (`webpki-roots`), as `ureq` did before.
+//!
+//! The client speaks HTTPS and nothing else: a plain `http://` URL, including
+//! one a server redirects to, is refused before any connection is opened, so
+//! no answer reaches the Studio without passing through the policy. Every
+//! client of the Studio is built here, which `only_this_module_builds_clients`
+//! holds to.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -107,10 +113,17 @@ fn resolve(policy: &TlsPolicy) -> Result<Resolved, String> {
 }
 
 fn build_config(policy: &TlsPolicy) -> Result<ClientConfig, String> {
-    let Resolved { provider, versions } = resolve(policy)?;
     let roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
+    build_config_with_roots(policy, roots)
+}
+
+fn build_config_with_roots(
+    policy: &TlsPolicy,
+    roots: RootCertStore,
+) -> Result<ClientConfig, String> {
+    let Resolved { provider, versions } = resolve(policy)?;
     Ok(ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&versions)
         .map_err(|e| format!("TLS policy: {e}"))?
@@ -126,13 +139,20 @@ fn client_config() -> Result<Arc<ClientConfig>, String> {
         .clone()
 }
 
-/// An HTTP client that speaks [`POLICY`].
+/// An HTTPS client that speaks [`POLICY`].
 pub fn agent(connect: Duration, read: Duration) -> Result<ureq::Agent, String> {
-    Ok(ureq::AgentBuilder::new()
-        .tls_config(client_config()?)
+    Ok(agent_with(client_config()?, connect, read))
+}
+
+fn agent_with(config: Arc<ClientConfig>, connect: Duration, read: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .tls_config(config)
+        // ureq follows a redirect to `http://` unless told not to, which would
+        // hand the caller an answer no TLS ever protected.
+        .https_only(true)
         .timeout_connect(connect)
         .timeout_read(read)
-        .build())
+        .build()
 }
 
 #[cfg(test)]
@@ -203,6 +223,178 @@ mod tests {
                 ..POLICY
             })
             .contains("no key exchange group")
+        );
+    }
+
+    /// A TLS 1.3 server on loopback, with a certificate from a throwaway CA,
+    /// that answers every request with `response`. Returns its port and the
+    /// CA's root store.
+    fn tls_server(response: String) -> (u16, RootCertStore) {
+        use std::io::{Read, Write};
+
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .unwrap()
+            .signed_by(&key, &ca, &ca_key)
+            .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .unwrap();
+        let server = Arc::new(server);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { return };
+                let mut conn = rustls::ServerConnection::new(server.clone()).unwrap();
+                let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    match tls.read(&mut byte) {
+                        Ok(1) => request.push(byte[0]),
+                        _ => break,
+                    }
+                }
+                let _ = tls.write_all(response.as_bytes());
+                let _ = tls.flush();
+            }
+        });
+        (port, roots)
+    }
+
+    fn test_agent(roots: RootCertStore) -> ureq::Agent {
+        let config = build_config_with_roots(&POLICY, roots).unwrap();
+        let timeout = Duration::from_secs(5);
+        agent_with(Arc::new(config), timeout, timeout)
+    }
+
+    /// The control for the redirect test: the same server, answering instead
+    /// of redirecting, is reachable through the policy.
+    #[test]
+    fn agent_reaches_a_tls13_server() {
+        let body = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let (port, roots) = tls_server(body.to_string());
+        let answer = test_agent(roots)
+            .get(&format!("https://127.0.0.1:{port}/"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert_eq!(answer, "ok");
+    }
+
+    /// A redirect from HTTPS to plain HTTP is refused, and the plain address
+    /// never sees a connection.
+    #[test]
+    fn redirect_to_plain_http_is_refused() {
+        let plain = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let plain_port = plain.local_addr().unwrap().port();
+        plain.set_nonblocking(true).unwrap();
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{plain_port}/\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (port, roots) = tls_server(redirect);
+        let error = test_agent(roots)
+            .get(&format!("https://127.0.0.1:{port}/"))
+            .call()
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            ureq::ErrorKind::InsecureRequestHttpsOnly,
+            "{error}"
+        );
+        assert!(
+            plain.accept().is_err(),
+            "the plain HTTP address was contacted"
+        );
+    }
+
+    /// A plain `http://` URL is refused outright.
+    #[test]
+    fn plain_http_url_is_refused() {
+        let timeout = Duration::from_secs(1);
+        let error = agent(timeout, timeout)
+            .unwrap()
+            .get("http://127.0.0.1:9/")
+            .call()
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            ureq::ErrorKind::InsecureRequestHttpsOnly,
+            "{error}"
+        );
+    }
+
+    /// Nothing else in the Studio builds an HTTP client or uses ureq's default
+    /// one, which would leave the policy and `https_only` behind. Every
+    /// source of the workspace (the app, the core, the scene, the examples)
+    /// may name ureq only as the type `ureq::Agent` that [`agent`] returns:
+    /// any other path, an import, a rename or a glob is refused, so a new way
+    /// in cannot slip past a list of known constructors.
+    #[test]
+    fn only_this_module_builds_clients() {
+        let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = core.parent().unwrap();
+        let mut stack: Vec<_> = ["src", "core/src", "scene/src", "examples"]
+            .iter()
+            .map(|dir| workspace.join(dir))
+            .filter(|dir| dir.is_dir())
+            .collect();
+        assert!(stack.len() >= 3, "workspace layout moved: {stack:?}");
+        let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let mut offenders = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs")
+                    || path == core.join("src/host/https.rs")
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let bytes = text.as_bytes();
+                for (at, _) in text.match_indices("ureq") {
+                    let before = at.checked_sub(1).map(|i| bytes[i]);
+                    let after = bytes.get(at + 4).copied();
+                    if before.is_some_and(ident) || after.is_some_and(ident) {
+                        continue; // part of another identifier
+                    }
+                    let rest = &text[at..];
+                    let allowed = rest.strip_prefix("ureq::Agent").is_some_and(|tail| {
+                        !tail.starts_with("::") && !tail.bytes().next().is_some_and(ident)
+                    });
+                    if !allowed {
+                        let line = text[..at].lines().count().max(1);
+                        offenders.push(format!("{}:{line}", path.display()));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "build HTTP clients with host::https::agent, and name ureq only as \
+             `ureq::Agent`: {offenders:?}"
         );
     }
 
