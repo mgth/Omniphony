@@ -88,7 +88,7 @@ impl Recenter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 // `scanning` / `connecting` are only reached by the `nx` source.
-#[allow(dead_code)]
+#[cfg_attr(not(all(feature = "nx", target_os = "linux")), allow(dead_code))]
 pub enum State {
     Starting,
     Scanning,
@@ -242,7 +242,7 @@ impl Output {
     }
 
     // Only the `nx` source reads it back.
-    #[allow(dead_code)]
+    #[cfg_attr(not(all(feature = "nx", target_os = "linux")), allow(dead_code))]
     pub fn status(&self) -> &Status {
         &self.status
     }
