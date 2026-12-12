@@ -475,8 +475,18 @@ pub async fn scan_for_match(
         let started = Instant::now();
         let window = Duration::from_secs(opts.scan_secs.max(1));
         let deadline = started + window;
+        // The latest view of every match: a look the deadline cut short
+        // updates the ones it reached and keeps the others as last seen, so
+        // the window's end still chooses among all of them.
+        let mut matches: Vec<(Peripheral, bool)> = Vec::new();
         loop {
-            let matches = find_matches(adapter, opts, heard.as_ref(), &known, deadline).await?;
+            let (seen, complete) =
+                find_matches(adapter, opts, heard.as_ref(), &known, deadline).await?;
+            matches = if complete {
+                seen
+            } else {
+                merge_matches(std::mem::take(&mut matches), seen, |p| p.id())
+            };
             let now = Instant::now();
             let expired = now >= deadline;
             let candidates: Vec<_> = matches.iter().map(|(p, live)| (p.id(), *live)).collect();
@@ -491,7 +501,9 @@ pub async fn scan_for_match(
                 });
             }
             releases.poll();
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            // Never past the deadline: its look is the one that decides.
+            let pause = Duration::from_millis(300).min(deadline.saturating_duration_since(now));
+            tokio::time::sleep(pause).await;
         }
     }
     .await;
@@ -951,28 +963,28 @@ fn advertises(heard: Option<bool>, known_before: bool, rssi: bool) -> bool {
 ///
 /// Within the scan's `deadline`: the listing and each read stop when it
 /// comes (slow devices cannot hold the window open), and what was found by
-/// then is returned.
+/// then is returned, with whether every device listed was looked at.
 async fn find_matches(
     adapter: &Adapter,
     opts: &ConnectOptions,
     heard: Option<&Heard>,
     known: &HashSet<PeripheralId>,
     deadline: Instant,
-) -> Result<Vec<(Peripheral, bool)>, NxError> {
+) -> Result<(Vec<(Peripheral, bool)>, bool), NxError> {
     let deadline = tokio::time::Instant::from_std(deadline);
     let wanted_name = opts.name_contains.to_lowercase();
     let Ok(listed) = tokio::time::timeout_at(deadline, adapter.peripherals()).await else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
     let listed = listed?;
     if let Some(addr) = &opts.address {
         let found = listed.into_iter().find(|p| addr.names(p));
-        return Ok(found.map(|p| (p, true)).into_iter().collect());
+        return Ok((found.map(|p| (p, true)).into_iter().collect(), true));
     }
     let mut found = Vec::new();
     for p in listed {
         let Ok(props) = tokio::time::timeout_at(deadline, properties(&p)).await else {
-            break;
+            return Ok((found, false));
         };
         if let Some(props) = props
             && name_matches(&props, &wanted_name)
@@ -990,12 +1002,41 @@ async fn find_matches(
             found.push((p, live));
         }
     }
-    Ok(found)
+    Ok((found, true))
+}
+
+/// `kept` updated by a look the deadline cut short: the matches it reached
+/// as it saw them, then the others as last seen.
+fn merge_matches<P, I: PartialEq>(
+    kept: Vec<(P, bool)>,
+    seen: Vec<(P, bool)>,
+    id: impl Fn(&P) -> I,
+) -> Vec<(P, bool)> {
+    let mut merged = seen;
+    for (p, live) in kept {
+        if !merged.iter().any(|(q, _)| id(q) == id(&p)) {
+            merged.push((p, live));
+        }
+    }
+    merged
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_look_cut_short_keeps_the_matches_it_did_not_reach() {
+        let kept = vec![(1, false), (2, false), (3, true)];
+        // Reached 2 (now live) and a new 4, not 1 nor 3.
+        let seen = vec![(2, true), (4, false)];
+        let merged = merge_matches(kept, seen, |p| *p);
+        assert_eq!(merged, vec![(2, true), (4, false), (1, false), (3, true)]);
+        assert_eq!(
+            merge_matches(Vec::new(), vec![(5, true)], |p| *p),
+            vec![(5, true)]
+        );
+    }
 
     #[test]
     fn a_kept_signal_strength_is_not_an_advertisement() {

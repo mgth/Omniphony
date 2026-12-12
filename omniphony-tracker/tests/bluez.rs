@@ -1693,3 +1693,69 @@ fn a_link_taken_up_again_is_not_released_by_its_queued_retry() {
     assert!(helper.poses_since(streaming + 7 * SECOND) > 10, "{log}");
     helper.stop();
 }
+
+/// A one-second window while another client discovers: an awake tracker
+/// listed from before, its kept signal strength never signalled, is chosen
+/// when the window ends, even though the last look at the devices is cut
+/// short by the deadline.
+#[test]
+fn a_known_awake_tracker_is_chosen_when_a_short_window_ends() {
+    let sim = Sim::new(&["hci0"]);
+    sim.discover_for_another("hci0");
+    sim.device("hci0", 1, |d| {
+        d.rssi_retained = true;
+        d.props_delay = Duration::from_millis(5);
+    });
+    let helper = Helper::start(&sim, &["--nx-scan-secs", "1"]);
+    helper.first_pose(&sim, 8 * SECOND);
+}
+
+/// A sleeping tracker only known from BlueZ's cache, slow to read, still
+/// gets its connection asked for when a short window ends.
+#[test]
+fn a_cached_sleeping_tracker_gets_its_connection_when_a_short_window_ends() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.awake = false;
+        d.props_delay = Duration::from_millis(10);
+    });
+    let _helper = Helper::start(&sim, &["--nx-scan-secs", "1"]);
+    wait(8 * SECOND, || sim.calls("Connect hci0/01") > 0)
+        .unwrap_or_else(|| panic!("no connection asked for\n{}", sim.log()));
+}
+
+/// A connection asked for and given up on, whose cancel is refused at the
+/// session's end and before the next tracker, is cancelled while that next
+/// tracker streams; the tracker waking later does not leave its link up.
+#[test]
+fn a_pending_connection_whose_cancels_were_refused_does_not_stay_up() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.awake = false;
+        // Every cancel asked before the next tracker streams.
+        d.refuse_disconnect = 3;
+    });
+    let helper = Helper::start(&sim, &[]);
+    // Given up on after the pending limit (20 s); the next tracker appears.
+    wait(40 * SECOND, || sim.calls("Disconnect hci0/01") >= 1)
+        .unwrap_or_else(|| panic!("given up on\n{}", sim.log()));
+    sim.device("hci0", 2, |_| {});
+    helper.first_pose(&sim, 15 * SECOND);
+    assert!(
+        sim.connecting("hci0", 1),
+        "cancelled before streaming\n{}",
+        sim.log()
+    );
+    let streaming = Instant::now();
+    sim.edit("hci0", 1, |d| d.awake = true);
+    wait(15 * SECOND, || {
+        !sim.connected("hci0", 1) && !sim.connecting("hci0", 1)
+    })
+    .unwrap_or_else(|| panic!("first link left up\n{}", sim.log()));
+    std::thread::sleep(3 * SECOND);
+    let log = sim.log();
+    assert!(!sim.connected("hci0", 1), "{log}");
+    assert!(sim.connected("hci0", 2), "{log}");
+    assert!(helper.poses_since(streaming + 2 * SECOND) > 10, "{log}");
+    helper.stop();
+}

@@ -289,7 +289,7 @@ async fn sessions(
                             // client's. One whose cancel fails is kept, to be
                             // released with the links made here.
                             keep_opened(opened, &target, &link);
-                            release_now(opened, releases, &id, shutdown).await;
+                            release_now(opened, &id, shutdown).await;
                             Err(due)
                         }
                         _ = wait_shutdown(shutdown) => {
@@ -347,7 +347,7 @@ async fn sessions(
                 out.set_state(State::Connecting, Some(e.to_string()));
                 // A shutdown meanwhile leaves it to the exit's release.
                 if until_shutdown(shutdown, releases.flush()).await.is_none()
-                    || release_now(opened, releases, &id, shutdown).await.is_none()
+                    || release_now(opened, &id, shutdown).await.is_none()
                 {
                     break;
                 }
@@ -440,7 +440,7 @@ async fn sessions(
         // the next connect starts clean. A borrowed link is left up.
         drop(registration);
         if until_shutdown(shutdown, releases.flush()).await.is_none()
-            || release_now(opened, releases, &id, shutdown).await.is_none()
+            || release_now(opened, &id, shutdown).await.is_none()
         {
             break;
         }
@@ -490,7 +490,6 @@ fn keep_opened(
 /// once. `None` if a shutdown came first: the exit's release has it.
 async fn release_now(
     opened: &mut Vec<Opened>,
-    releases: &mut Releases,
     id: &btleplug::platform::PeripheralId,
     shutdown: &Shutdown,
 ) -> Option<()> {
@@ -501,21 +500,24 @@ async fn release_now(
     let deadline = tokio::time::Instant::now() + DISCONNECT_TIMEOUT;
     if until_shutdown(shutdown, release_one(&opened[i], deadline, false)).await? {
         opened.swap_remove(i);
-    } else {
-        retry_beside(releases, &opened[i]);
     }
     Some(())
 }
 
-/// A link made here whose release failed is asked again beside what runs
-/// meanwhile (the next session's stream): queued with the generation up
-/// now, if it is still this process's. It stays in `opened` for the exit.
+/// A link made here whose release failed before another tracker is brought
+/// up is asked again beside what runs meanwhile (that tracker's stream):
+/// queued with the generation up now if it is still this process's, or as
+/// a pending request if BlueZ is still making it. It stays in `opened` for
+/// the exit. Not queued when a session ends: the next scan may take the
+/// same tracker up again, and a cancel then would only churn its link.
 fn retry_beside(releases: &mut Releases, o: &Opened) {
     let state = o.link.state();
-    if !state.ours_up() {
-        return;
-    }
-    let generation = state.generation;
+    // A connection still pending is cancelled, or released once it is up.
+    let generation = match (state.pending, state.ours_up()) {
+        (true, _) => None,
+        (false, true) => Some(state.generation),
+        (false, false) => return,
+    };
     let address = ble::device_address(&o.peripheral);
     let queued = releases.holds(|r| {
         matches!(r, Release::Link { generation: g, address: a, .. }

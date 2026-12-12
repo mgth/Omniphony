@@ -26,25 +26,32 @@ pub enum Release {
         discovery: Discovery,
         adapter: String,
     },
-    /// A link a request of this process brought up (its `generation`) and
-    /// whose disconnect failed. Released only while that link is still up
-    /// and this process's: a later one of the same tracker (the next
-    /// session's) is never touched.
+    /// A link a request of this process brought up (its `generation`), or
+    /// that request still pending (`None`), whose disconnect or cancel
+    /// failed. Released only while that link is still up and this
+    /// process's, or that request still pending or come up since as this
+    /// process's: a link of the same tracker taken up by the next session
+    /// is never touched (the retry is dropped before it is reused).
     Link {
         link: DeviceLink,
-        generation: u64,
+        generation: Option<u64>,
         address: String,
     },
 }
 
-/// Disconnect `link` if its link up now is still generation `generation`,
-/// brought up here; done otherwise (lost, or someone else's now).
-async fn release_link(link: &DeviceLink, generation: u64) -> Result<(), NxError> {
+/// Disconnect `link` (or cancel its pending request) if what is there now is
+/// still what was queued, as above; done otherwise (lost, failed, or
+/// someone else's now).
+async fn release_link(link: &DeviceLink, generation: Option<u64>) -> Result<(), NxError> {
     if link.state().gone {
         return Ok(());
     }
     let state = link.sync().await?;
-    if state.ours != Some(generation) || !state.holds(generation) {
+    let ours = match generation {
+        Some(g) => state.ours == Some(g) && state.holds(g),
+        None => state.pending || state.ours_up(),
+    };
+    if !ours {
         return Ok(());
     }
     link.disconnect().await
