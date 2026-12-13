@@ -164,19 +164,6 @@ pub struct OutputFilters {
     pub sources: Arc<[Option<FilterSource>]>,
 }
 
-/// Whether two names (or paths) of a filter name the same file: as the
-/// file system compares them, so case-insensitively on Windows, where
-/// `Room.wav` uploaded as `room.wav` is the file a layout names `Room.wav`,
-/// and with either separator there.
-fn same_file_name(a: &str, b: &str) -> bool {
-    if cfg!(windows) {
-        let fold = |s: &str| s.replace('/', "\\").to_lowercase();
-        fold(a) == fold(b)
-    } else {
-        a == b
-    }
-}
-
 impl OutputFilters {
     /// The filters `sources` name, with a fresh generation; the empty set
     /// when none does.
@@ -233,17 +220,13 @@ impl OutputFilters {
     }
 
     /// This set again, under a new generation so every filter is read
-    /// anew, when one of its files is `file` (its content was replaced under
-    /// the same name): named by that path, or by its bare name, as a store's
-    /// file is. `None` when no output uses it.
-    pub fn reloaded(&self, file: &std::path::Path) -> Option<Self> {
-        let name = file.file_name().and_then(|n| n.to_str());
-        let file = file.to_str();
+    /// anew, when one of its files was replaced under its name: `opens` says
+    /// whether a filter's name reads that file (by its path, its store name,
+    /// or a link to it: `managed_files::opens`). `None` when no output uses
+    /// it.
+    pub fn reloaded(&self, opens: impl Fn(&str) -> bool) -> Option<Self> {
         let uses = self.sources.iter().flatten().any(|source| match source {
-            FilterSource::File(path) => {
-                file.is_some_and(|file| same_file_name(path, file))
-                    || name.is_some_and(|name| same_file_name(path, name))
-            }
+            FilterSource::File(path) => opens(path),
             FilterSource::Samples(_) => false,
         });
         uses.then(|| Self::new(self.sources.to_vec()))
@@ -1366,21 +1349,9 @@ pub(crate) fn test_wav(rate: u32, samples: &[f32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
 
-    /// Names are compared as the file system does: case-insensitively, and
-    /// with either separator, on Windows.
-    #[test]
-    fn a_filter_name_is_compared_as_the_file_system_does() {
-        assert!(same_file_name("Room.wav", "Room.wav"));
-        assert_eq!(same_file_name("Room.wav", "room.wav"), cfg!(windows));
-        assert_eq!(
-            same_file_name(r"C:\store\filters\Room.wav", "c:/store/filters/room.wav"),
-            cfg!(windows)
-        );
-    }
-
-    /// A filter file replaced under its name: the set that uses it, by path
-    /// or by bare name, comes back under a new generation; one that does not
-    /// is left alone.
+    /// A filter file replaced under its name: the set one of whose names
+    /// reads it comes back under a new generation; one that does not is
+    /// left alone.
     #[test]
     fn a_replaced_file_reloads_the_filters_that_use_it() {
         let filters = OutputFilters::new(vec![
@@ -1389,20 +1360,16 @@ mod tests {
             Some(FilterSource::File("/store/filters/right.wav".into())),
         ]);
         let by_name = filters
-            .reloaded(std::path::Path::new("/store/filters/left.wav"))
+            .reloaded(|name| name == "left.wav")
             .expect("left.wav is used");
         assert_ne!(by_name.generation, filters.generation);
         assert_eq!(*by_name.sources, *filters.sources);
         assert!(
             filters
-                .reloaded(std::path::Path::new("/store/filters/right.wav"))
+                .reloaded(|name| name == "/store/filters/right.wav")
                 .is_some()
         );
-        assert!(
-            filters
-                .reloaded(std::path::Path::new("/store/filters/other.wav"))
-                .is_none()
-        );
+        assert!(filters.reloaded(|name| name == "other.wav").is_none());
     }
 
     use super::*;

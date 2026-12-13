@@ -253,15 +253,26 @@ fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
     match d.hrtf_upload.end(d.src, chunks) {
         End::Complete { name, segments } => {
             // The active config's directory, as for the stores.
-            let dir = stores_config_dir(d.control)
+            let config_dir = stores_config_dir(d.control);
+            let dir = config_dir
+                .as_deref()
                 .map(|dir| {
-                    renderer::managed_files::store_dir(&dir, renderer::managed_files::Store::Hrtf)
+                    renderer::managed_files::store_dir(dir, renderer::managed_files::Store::Hrtf)
                 })
                 .unwrap_or_else(|| PathBuf::from("hrtf"));
             match write_hrtf_file(&dir, &name, &segments) {
                 Ok(file) => {
                     // The copy in memory goes before the engine loads the file.
                     drop(segments);
+                    // The source it selects may be the one live already (the
+                    // same name uploaded again): read anew, as from a store
+                    // upload.
+                    reload_replaced_file(
+                        d.control,
+                        config_dir.as_deref(),
+                        renderer::managed_files::Store::Hrtf,
+                        &file,
+                    );
                     let path = file.to_string_lossy().into_owned();
                     let source = renderer::binaural::HrirSource::Sofa(path.clone());
                     let mut live = d.control.live.write();
@@ -516,8 +527,11 @@ fn file_upload_chunk(d: &mut Dispatch) -> ControlOutcome {
 fn file_upload_end(d: &mut Dispatch) -> ControlOutcome {
     match d.store_upload.end(d.src, d.msg) {
         Ok(ended) => {
-            if let Some((store, file)) = &ended.stored {
-                reload_replaced_file(d.control, *store, file);
+            if let Some(stored) = &ended.stored {
+                // Names resolved as the stages resolve them now: against
+                // this engine's stores where they are now.
+                let dir = stores_config_dir(d.control);
+                reload_replaced_file(d.control, dir.as_deref(), stored.store, &stored.file);
             }
             d.apply(ended.effects)
         }
@@ -525,24 +539,84 @@ fn file_upload_end(d: &mut Dispatch) -> ControlOutcome {
     }
 }
 
-/// A file was stored under a name it may already have had: what uses that
-/// name reads it again. The correction filters are reloaded whole under a
-/// new generation (their stage keys on it, not on the unchanged names).
+/// A file was stored under a name it may already have had: what reads it,
+/// under that name, a path to it or a link of the store to it
+/// ([`managed_files::opens`]), reads it again. The correction filters are
+/// reloaded whole under a new generation; the binaural stage that reads it
+/// sees its file generation move (`RendererControl::hrir_file_generation`,
+/// `brir_file_generation`): each keys on that, not on the unchanged names.
+/// The names are resolved here, off the audio thread, with no lock held;
+/// the loads stay on the stages' workers.
+///
+/// [`managed_files::opens`]: renderer::managed_files::opens
 fn reload_replaced_file(
     control: &RendererControl,
+    config_dir: Option<&Path>,
     store: renderer::managed_files::Store,
     file: &Path,
 ) {
-    if store != renderer::managed_files::Store::Filters {
-        return;
-    }
-    let mut live = control.live.write();
-    if let Some(reloaded) = live.output_filters.reloaded(file) {
-        live.output_filters = reloaded;
-        log::info!(
-            "correction filters reloaded: {} was replaced",
-            file.display()
-        );
+    use renderer::managed_files::{Store, opens};
+    let reads = |name: &str| opens(config_dir, store, name, file);
+    match store {
+        Store::Filters => loop {
+            let filters = control.live.read().output_filters.clone();
+            let Some(reloaded) = filters.reloaded(reads) else {
+                return;
+            };
+            let mut live = control.live.write();
+            // Edited meanwhile: look again at what is live now.
+            if live.output_filters.generation != filters.generation {
+                continue;
+            }
+            live.output_filters = reloaded;
+            log::info!(
+                "correction filters reloaded: {} was replaced",
+                file.display()
+            );
+            return;
+        },
+        Store::Hrtf => {
+            // What reads the file, by stage, now or when it runs again: the
+            // HRIR stage a `Sofa` source's, and the one its grid was last
+            // built for (it keeps that until the source changes); the BRIR
+            // stage a `Brir` source's, the one it last loaded (its status),
+            // and the one a bare `brir` selector reopens (`last_brir_path`).
+            // A stage that is not running keeps its key too: what it would
+            // reload on coming back is checked as well.
+            use renderer::binaural::HrirSource;
+            let (sofa, brir) = {
+                let live = control.live.read();
+                let b = &live.binaural;
+                let built = control.binaural_hrir_status();
+                let mut sofa = Vec::new();
+                let mut brir = vec![
+                    b.last_brir_path.clone(),
+                    control.binaural_brir_status().path.clone(),
+                ];
+                for source in [&b.hrir_source, &built.requested] {
+                    match source {
+                        HrirSource::Sofa(path) => sofa.push(path.clone()),
+                        HrirSource::Brir(path) => brir.push(path.clone()),
+                        _ => {}
+                    }
+                }
+                (sofa, brir)
+            };
+            let bump = |names: &[String], generation: &std::sync::atomic::AtomicU64| {
+                let read = names.iter().any(|name| reads(name));
+                if read {
+                    // Release: the stage that sees the move sees the new file.
+                    generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+                read
+            };
+            let hrir = bump(&sofa, &control.hrir_file_generation);
+            let brir = bump(&brir, &control.brir_file_generation);
+            if hrir || brir {
+                log::info!("binaural set reloaded: {} was replaced", file.display());
+            }
+        }
+        Store::Clips => {}
     }
 }
 

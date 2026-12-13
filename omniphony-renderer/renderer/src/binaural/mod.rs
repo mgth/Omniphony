@@ -501,6 +501,7 @@ struct HrirRequest {
     source: HrirSource,
     head_radius_m: f32,
     diffuse_field_eq: bool,
+    file_generation: u64,
     /// Where a bare SOFA name is looked up: this engine's HRTF store.
     stores: crate::managed_files::StoreRoot,
 }
@@ -525,6 +526,9 @@ struct Grid {
     /// Whether the grid was diffuse-field equalised (see
     /// [`diffuse_field`]).
     diffuse_field_eq: bool,
+    /// The file generation it was asked with (`ensure_source`): what
+    /// `rebuild_pending` compares for a SOFA source.
+    file_generation: u64,
     /// The source the set really came from (KEMAR after a failed SOFA load).
     effective: HrirSource,
     /// Why `effective` differs from `requested`, when it does.
@@ -554,6 +558,11 @@ pub struct BinauralRenderer {
     head_radius_mm: u16,
     /// Diffuse-field equalisation last requested.
     diffuse_field_eq: bool,
+    /// [`RendererControl::hrir_file_generation`] last seen: a move
+    /// rebuilds a SOFA source whose file was replaced under its name.
+    ///
+    /// [`RendererControl::hrir_file_generation`]: crate::live_params::RendererControl::hrir_file_generation
+    file_generation: u64,
     /// Finished grids from the rebuild worker, awaiting the audio-thread swap.
     incoming: std::sync::Arc<arc_swap::ArcSwapOption<Grid>>,
     /// Requests to the long-lived rebuild worker. Dropping the renderer drops
@@ -630,13 +639,14 @@ impl BinauralRenderer {
                         // Free whatever the audio thread has retired, here
                         // rather than there.
                         while retire_rx.try_recv().is_ok() {}
-                        let grid = Self::build_grid(
+                        let mut grid = Self::build_grid(
                             req.source,
                             req.head_radius_m,
                             req.diffuse_field_eq,
                             sample_rate,
                             &req.stores,
                         );
+                        grid.file_generation = req.file_generation;
                         // Reported before the grid is handed over, so the
                         // status is never behind what is being convolved.
                         sink(grid.status());
@@ -663,6 +673,7 @@ impl BinauralRenderer {
             source,
             head_radius_mm: head_radius_key(head_radius_m),
             diffuse_field_eq: false,
+            file_generation: 0,
             incoming,
             rebuild_tx,
             stores: crate::managed_files::StoreRoot::default(),
@@ -737,6 +748,8 @@ impl BinauralRenderer {
         self.source != self.hrir.requested
             || (self.source.uses_head_radius() && self.head_radius_mm != self.hrir.head_radius_mm)
             || self.diffuse_field_eq != self.hrir.diffuse_field_eq
+            || (matches!(self.source, HrirSource::Sofa(_))
+                && self.file_generation != self.hrir.file_generation)
     }
 
     /// Build the grid for `requested`. A SOFA source that cannot be loaded
@@ -791,6 +804,7 @@ impl BinauralRenderer {
         };
         Grid {
             requested,
+            file_generation: 0,
             head_radius_mm: head_radius_key(head_radius_m),
             diffuse_field_eq,
             effective,
@@ -885,6 +899,7 @@ impl BinauralRenderer {
         source: &HrirSource,
         head_radius_m: f32,
         diffuse_field_eq: bool,
+        file_generation: u64,
     ) {
         if let Some(grid) = self.incoming.swap(None) {
             self.install_grid(grid);
@@ -895,18 +910,24 @@ impl BinauralRenderer {
         let radius_mm = head_radius_key(head_radius_m);
         let radius_moved = source.uses_head_radius() && radius_mm != self.head_radius_mm;
         let eq_moved = diffuse_field_eq != self.diffuse_field_eq;
-        if &self.source != source || radius_moved || eq_moved {
+        // Only a SOFA source reads a file here (a BRIR set is the cascade's,
+        // its direct path is the embedded set).
+        let file_replaced =
+            file_generation != self.file_generation && matches!(source, HrirSource::Sofa(_));
+        self.file_generation = file_generation;
+        if &self.source != source || radius_moved || eq_moved || file_replaced {
             self.source = source.clone();
             self.head_radius_mm = radius_mm;
             self.diffuse_field_eq = diffuse_field_eq;
             if self.synchronous_builds {
-                let grid = Self::build_grid(
+                let mut grid = Self::build_grid(
                     source.clone(),
                     head_radius_m,
                     diffuse_field_eq,
                     self.sample_rate,
                     &self.stores,
                 );
+                grid.file_generation = file_generation;
                 (self.status_sink)(grid.status());
                 self.install_grid(std::sync::Arc::new(grid));
                 return;
@@ -918,6 +939,7 @@ impl BinauralRenderer {
                 source: source.clone(),
                 head_radius_m,
                 diffuse_field_eq,
+                file_generation,
                 stores: self.stores.clone(),
             });
         } else if radius_mm != self.head_radius_mm {
@@ -1756,12 +1778,12 @@ mod tests {
             "the initial build must report the default set"
         );
         let missing = HrirSource::Sofa("/nonexistent/listener.sofa".to_string());
-        r.ensure_source(&missing, itd::DEFAULT_HEAD_RADIUS_M, false);
+        r.ensure_source(&missing, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while r.rebuild_pending() {
             assert!(std::time::Instant::now() < deadline, "rebuild never landed");
             std::thread::sleep(std::time::Duration::from_millis(5));
-            r.ensure_source(&missing, itd::DEFAULT_HEAD_RADIUS_M, false);
+            r.ensure_source(&missing, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
         }
         let last = seen.lock().unwrap().last().cloned().expect("a status");
         assert_eq!(last.requested, missing);
@@ -1784,7 +1806,7 @@ mod tests {
         r.set_synchronous_builds(true);
         let g0 = r.hrir_grid_id();
         let generation = r.hrir_generation;
-        r.ensure_source(&HrirSource::Synthetic, itd::DEFAULT_HEAD_RADIUS_M, false);
+        r.ensure_source(&HrirSource::Synthetic, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
         assert!(!r.rebuild_pending());
         assert_ne!(r.hrir_grid_id(), g0, "the new grid is the live one");
         assert_eq!(r.hrir_generation, generation.wrapping_add(1));
@@ -1794,12 +1816,48 @@ mod tests {
         );
         // Steady state: no rebuild, no swap.
         let g1 = r.hrir_grid_id();
-        r.ensure_source(&HrirSource::Synthetic, itd::DEFAULT_HEAD_RADIUS_M, false);
+        r.ensure_source(&HrirSource::Synthetic, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
         assert_eq!(r.hrir_grid_id(), g1);
         // Every build input is covered: head radius and equalisation too.
-        r.ensure_source(&HrirSource::Synthetic, 0.1, true);
+        r.ensure_source(&HrirSource::Synthetic, 0.1, true, 0);
         assert!(!r.rebuild_pending());
         assert_ne!(r.hrir_grid_id(), g1);
+    }
+
+    /// A move of the sources' file generation (the file was replaced under
+    /// its name) rebuilds a SOFA grid, which reads that file, and leaves
+    /// any other source alone.
+    #[test]
+    fn a_replaced_file_rebuilds_a_sofa_grid_only() {
+        let mut r = BinauralRenderer::new(48_000);
+        r.set_synchronous_builds(true);
+        let sofa = HrirSource::Sofa("/nonexistent/room.sofa".into());
+        r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
+        let g0 = r.hrir_grid_id();
+        r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
+        assert_eq!(r.hrir_grid_id(), g0, "steady state");
+        r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, false, 1);
+        assert_ne!(r.hrir_grid_id(), g0, "the file is read again");
+        r.ensure_source(&HrirSource::SafKemar, itd::DEFAULT_HEAD_RADIUS_M, false, 1);
+        let g1 = r.hrir_grid_id();
+        r.ensure_source(&HrirSource::SafKemar, itd::DEFAULT_HEAD_RADIUS_M, false, 2);
+        assert_eq!(r.hrir_grid_id(), g1, "no file to read");
+
+        // On the worker: pending until the grid read anew is the live one.
+        let mut r = BinauralRenderer::new(48_000);
+        r.set_synchronous_builds(true);
+        r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
+        r.set_synchronous_builds(false);
+        let g0 = r.hrir_grid_id();
+        r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, false, 1);
+        assert!(r.rebuild_pending(), "the old grid is still live");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while r.rebuild_pending() {
+            assert!(std::time::Instant::now() < deadline, "rebuild never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, false, 1);
+        }
+        assert_ne!(r.hrir_grid_id(), g0, "the grid read anew is live");
     }
 
     /// A head-radius change rebuilds a parametric grid (its shelf corner
@@ -1810,7 +1868,7 @@ mod tests {
         let mut r = BinauralRenderer::new(48_000);
         let g0 = r.hrir_grid_id();
         // Measured (default KEMAR): a radius change is not a rebuild.
-        r.ensure_source(&HrirSource::SafKemar, 0.10, false);
+        r.ensure_source(&HrirSource::SafKemar, 0.10, false, 0);
         assert!(
             !r.rebuild_pending(),
             "KEMAR must not rebuild on a radius change"
@@ -1819,11 +1877,11 @@ mod tests {
         // Parametric: it is.
         let settle = |r: &mut BinauralRenderer, radius: f32| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            r.ensure_source(&HrirSource::Synthetic, radius, false);
+            r.ensure_source(&HrirSource::Synthetic, radius, false, 0);
             while r.rebuild_pending() {
                 assert!(std::time::Instant::now() < deadline, "rebuild never landed");
                 std::thread::sleep(std::time::Duration::from_millis(5));
-                r.ensure_source(&HrirSource::Synthetic, radius, false);
+                r.ensure_source(&HrirSource::Synthetic, radius, false, 0);
             }
             r.hrir_grid_id()
         };
@@ -1862,7 +1920,7 @@ mod tests {
         };
 
         let initial_grid = r.hrir_grid_id();
-        r.ensure_source(&HrirSource::Synthetic, itd::DEFAULT_HEAD_RADIUS_M, false);
+        r.ensure_source(&HrirSource::Synthetic, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
         // Immediately after the request the old grid must still be active and
         // rendering must work (the build happens on the worker).
         assert_eq!(r.hrir_grid_id(), initial_grid, "swap must be asynchronous");
@@ -1876,7 +1934,7 @@ mod tests {
                 "rebuilt grid never arrived"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
-            r.ensure_source(&HrirSource::Synthetic, itd::DEFAULT_HEAD_RADIUS_M, false);
+            r.ensure_source(&HrirSource::Synthetic, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
         }
         assert!(render(&mut r) > 1e-9, "render broken after grid swap");
     }
@@ -3049,7 +3107,7 @@ mod tests {
         for source in [HrirSource::SafKemar, HrirSource::Synthetic] {
             let mut r = BinauralRenderer::new(48_000);
             r.set_synchronous_builds(true);
-            r.ensure_source(&source, itd::DEFAULT_HEAD_RADIUS_M, false);
+            r.ensure_source(&source, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
             let n = 512;
             for &(az, el) in &dirs {
                 let (x, y, z) = omniphony_geometry::f32::from_spherical(az, el, 1.0);

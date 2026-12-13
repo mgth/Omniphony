@@ -133,12 +133,17 @@ impl BrirSummary {
 /// Where the stage reports each load's [`BrirStatus`].
 pub type BrirStatusSink = Arc<dyn Fn(BrirStatus) + Send + Sync>;
 
-/// What a load is identified by: the file and the load options. A change
-/// reloads.
+/// What a load is identified by: the file, the load options, and the
+/// generation of the room-response file
+/// ([`RendererControl::brir_file_generation`], moved when the file was
+/// replaced under its name). A change reloads.
+///
+/// [`RendererControl::brir_file_generation`]: crate::live_params::RendererControl::brir_file_generation
 #[derive(Debug, Clone, PartialEq)]
 struct LoadKey {
     path: String,
     opts: BrirLoadOptions,
+    file_generation: u64,
 }
 
 /// The partitioned pairs of every emitter at one head orientation.
@@ -520,15 +525,22 @@ impl BrirStage {
     /// with it).
     /// With [`Self::set_synchronous_builds`] on, the load runs here instead
     /// and the new set is live on this frame.
-    pub fn ensure_loaded(&mut self, path: &str, opts: &BrirLoadOptions, buses: usize) {
+    pub fn ensure_loaded(
+        &mut self,
+        path: &str,
+        opts: &BrirLoadOptions,
+        file_generation: u64,
+        buses: usize,
+    ) {
         let changed = match &self.key {
-            Some(k) => k.path != path || k.opts != *opts,
+            Some(k) => k.path != path || k.opts != *opts || k.file_generation != file_generation,
             None => true,
         };
         if changed {
             let key = LoadKey {
                 path: path.to_string(),
                 opts: *opts,
+                file_generation,
             };
             self.key = Some(key.clone());
             if self.synchronous_builds {
@@ -599,6 +611,7 @@ impl BrirStage {
             key: LoadKey {
                 path: String::new(),
                 opts: BrirLoadOptions::default(),
+                file_generation: 0,
             },
             set,
             bank,
@@ -620,6 +633,7 @@ impl BrirStage {
         let key = LoadKey {
             path: path.to_string(),
             opts,
+            file_generation: 0,
         };
         let front = set.nearest_orientation(0.0, 0.0);
         let bank = Arc::new(build_bank(&self.plan, &set, front));
@@ -1747,13 +1761,32 @@ mod tests {
             Arc::new(move |s| sink_seen.lock().unwrap().push(s)),
         );
         stage.set_synchronous_builds(true);
-        stage.ensure_loaded("/nonexistent.sofa", &BrirLoadOptions::default(), 3);
+        stage.ensure_loaded("/nonexistent.sofa", &BrirLoadOptions::default(), 0, 3);
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert_eq!(seen[0].path, "/nonexistent.sofa");
         assert!(seen[0].loaded.is_none());
         assert!(seen[0].error.is_some());
         assert!(!stage.is_ready());
+    }
+
+    /// A move of the file generation loads the same name again: a file
+    /// replaced under its name is read anew; steady state asks nothing.
+    #[test]
+    fn a_replaced_file_is_loaded_again() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<BrirStatus>::new()));
+        let sink_seen = Arc::clone(&seen);
+        let mut stage = BrirStage::with_status_sink(
+            48000,
+            Arc::new(move |s| sink_seen.lock().unwrap().push(s)),
+        );
+        stage.set_synchronous_builds(true);
+        let opts = BrirLoadOptions::default();
+        stage.ensure_loaded("/nonexistent.sofa", &opts, 0, 3);
+        stage.ensure_loaded("/nonexistent.sofa", &opts, 0, 3);
+        assert_eq!(seen.lock().unwrap().len(), 1, "steady state");
+        stage.ensure_loaded("/nonexistent.sofa", &opts, 1, 3);
+        assert_eq!(seen.lock().unwrap().len(), 2, "read again");
     }
 
     #[test]
@@ -1917,7 +1950,7 @@ mod tests {
             48000,
             Arc::new(move |s| sink_seen.lock().unwrap().push(s)),
         );
-        stage.ensure_loaded("/nonexistent.sofa", &BrirLoadOptions::default(), 3);
+        stage.ensure_loaded("/nonexistent.sofa", &BrirLoadOptions::default(), 0, 3);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while seen.lock().unwrap().is_empty() {
             assert!(std::time::Instant::now() < deadline);

@@ -1126,10 +1126,14 @@ impl Drop for TestStores {
 }
 
 fn store_begin(name: &str, total: usize) -> (&'static str, Vec<OscType>) {
+    store_begin_in("filters", name, total)
+}
+
+fn store_begin_in(store: &str, name: &str, total: usize) -> (&'static str, Vec<OscType>) {
     (
         osc_contract::CONTROL_FILE_UPLOAD_BEGIN,
         vec![
-            OscType::String("filters".into()),
+            OscType::String(store.into()),
             OscType::String(name.into()),
             OscType::Int(total as i32),
         ],
@@ -1326,5 +1330,181 @@ fn a_filter_replaced_in_its_store_is_reloaded() {
         []
     );
     assert_eq!(control.live.read().output_filters.generation, after);
+    drop(sender);
+}
+
+/// A filter in use under a link of the store, whose target is replaced, is
+/// read again: the link reads the new content.
+#[cfg(unix)]
+#[test]
+fn a_filter_whose_link_target_is_replaced_is_reloaded() {
+    use renderer::output_correction::{FilterSource, OutputFilters};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let stores = TestStores::new("reload-link");
+    let folder = stores.0.join("filters");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("v1.wav"), WAV).unwrap();
+    std::os::unix::fs::symlink("v1.wav", folder.join("current.wav")).unwrap();
+    let control = fixture_control();
+    control.live.write().output_filters =
+        OutputFilters::new(vec![Some(FilterSource::File("current.wav".into()))]);
+    let before = control.live.read().output_filters.generation;
+    let (sender, port) = listening_sender(&control);
+    let mut owner = Client::connect(port);
+    assert_eq!(
+        stream_refusals(
+            &mut owner,
+            vec![
+                store_begin("v1.wav", WAV.len()),
+                store_chunk(0, WAV),
+                store_end(1)
+            ]
+        ),
+        []
+    );
+    assert_ne!(control.live.read().output_filters.generation, before);
+    drop(sender);
+}
+
+const SOFA: &[u8] = b"\x89HDF\r\n\x1a\n....";
+
+/// A SOFA or BRIR set in use, replaced in the HRTF store under its name
+/// (or the file a link of the store leads to), moves the file generation of
+/// the stage that reads it, and only that one; another file's upload moves
+/// neither.
+#[test]
+fn a_binaural_set_replaced_in_its_store_is_reloaded() {
+    use renderer::binaural::HrirSource;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let stores = TestStores::new("reload-sofa");
+    let control = fixture_control();
+    let (sender, port) = listening_sender(&control);
+    let mut owner = Client::connect(port);
+    let mut upload = |name: &str| {
+        assert_eq!(
+            stream_refusals(
+                &mut owner,
+                vec![
+                    store_begin_in("hrtf", name, SOFA.len()),
+                    store_chunk(0, SOFA),
+                    store_end(1)
+                ]
+            ),
+            []
+        );
+    };
+    let generations = || {
+        use std::sync::atomic::Ordering::Acquire;
+        (
+            control.hrir_file_generation.load(Acquire),
+            control.brir_file_generation.load(Acquire),
+        )
+    };
+    let set = |source: HrirSource, last_brir: &str| {
+        let mut live = control.live.write();
+        live.binaural.hrir_source = source;
+        live.binaural.last_brir_path = last_brir.into();
+    };
+
+    set(HrirSource::Sofa("room.sofa".into()), "");
+    let (hrir, brir) = generations();
+    upload("room.sofa");
+    assert_eq!(generations(), (hrir + 1, brir), "the SOFA source's");
+    upload("other.sofa");
+    assert_eq!(generations(), (hrir + 1, brir), "another file");
+
+    set(HrirSource::Brir("room.sofa".into()), "room.sofa");
+    let (hrir, brir) = generations();
+    upload("room.sofa");
+    assert_eq!(generations(), (hrir, brir + 1), "the BRIR source's");
+    upload("other.sofa");
+    assert_eq!(generations(), (hrir, brir + 1), "another file");
+
+    // A set the BRIR stage last loaded, switched away from: reopened anew
+    // when it comes back.
+    set(HrirSource::SafKemar, "room.sofa");
+    let (hrir, brir) = generations();
+    upload("room.sofa");
+    assert_eq!(generations(), (hrir, brir + 1));
+    assert!(stores.0.join("hrtf").join("room.sofa").is_file());
+
+    // Stages that are not running keep what they last loaded, and would not
+    // load it again on coming back: what they report is checked too.
+    set(HrirSource::SafKemar, "other.sofa");
+    control.set_binaural_brir_status(renderer::binaural::BrirStatus {
+        path: "room.sofa".into(),
+        ..Default::default()
+    });
+    let (hrir, brir) = generations();
+    upload("room.sofa");
+    assert_eq!(
+        generations(),
+        (hrir, brir + 1),
+        "the BRIR stage's last load"
+    );
+    control.set_binaural_brir_status(Default::default());
+    control
+        .binaural_hrir_status
+        .store(std::sync::Arc::new(renderer::binaural::HrirStatus {
+            requested: HrirSource::Sofa("room.sofa".into()),
+            ..Default::default()
+        }));
+    let (hrir, brir) = generations();
+    upload("room.sofa");
+    assert_eq!(
+        generations(),
+        (hrir + 1, brir),
+        "the HRIR stage's last grid"
+    );
+
+    #[cfg(unix)]
+    {
+        let folder = stores.0.join("hrtf");
+        std::os::unix::fs::symlink("other.sofa", folder.join("current.sofa")).unwrap();
+        set(HrirSource::Brir("current.sofa".into()), "current.sofa");
+        let (hrir, brir) = generations();
+        upload("other.sofa");
+        assert_eq!(generations(), (hrir, brir + 1), "through the link");
+    }
+    drop(sender);
+}
+
+/// The SOFA upload Studio's browser sends (`binaural/hrtf_upload`), of the
+/// file already live under that name: selected again, and read anew.
+#[test]
+fn a_sofa_uploaded_again_over_the_live_one_is_reloaded() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _stores = TestStores::new("reload-legacy-sofa");
+    let control = fixture_control();
+    let (sender, port) = listening_sender(&control);
+    let mut owner = Client::connect(port);
+    let mut upload = || {
+        assert_eq!(
+            stream_refusals(
+                &mut owner,
+                vec![
+                    upload_begin("room.sofa", SOFA.len() as i32),
+                    upload_chunk(0, SOFA),
+                    upload_end(1)
+                ]
+            ),
+            []
+        );
+    };
+    upload();
+    let source = control.live.read().binaural.hrir_source.clone();
+    assert!(
+        matches!(&source, renderer::binaural::HrirSource::Sofa(p) if p.ends_with("room.sofa")),
+        "{source:?}"
+    );
+    let generation = || {
+        control
+            .hrir_file_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    };
+    let before = generation();
+    upload();
+    assert_eq!(control.live.read().binaural.hrir_source, source);
+    assert_eq!(generation(), before + 1);
     drop(sender);
 }

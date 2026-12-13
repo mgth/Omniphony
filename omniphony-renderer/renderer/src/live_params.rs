@@ -2019,6 +2019,17 @@ pub struct RendererControl {
     /// set a BRIR layout was derived from (never 0, which names the user's
     /// layout in [`Self::render_layout_key`]).
     brir_status_generation: std::sync::atomic::AtomicU64,
+    /// Bumped when the file the HRIR stage reads, or would read again for a
+    /// `Sofa` source, is replaced in the HRTF store (an upload over its
+    /// name, or over the file an alias in the store leads to): the stage
+    /// compares it with the name, so the next frame asks its worker for the
+    /// new content. Here rather than in the live params, which a profile
+    /// switch replaces: it only ever grows, so a stage that saw a value
+    /// never sees it again. Never saved.
+    pub hrir_file_generation: std::sync::atomic::AtomicU64,
+    /// The same for the room response the BRIR stage reads. Apart from the
+    /// HRIR one, so a replaced file reloads only the stage that reads it.
+    pub brir_file_generation: std::sync::atomic::AtomicU64,
     /// Which layout the last prepared topology rebuild was for: 0 for the
     /// editable layout, else the BRIR status generation whose emitters it
     /// was built on. Compared by [`Self::render_layout_outdated`].
@@ -2288,6 +2299,8 @@ impl RendererControl {
             ),
             output_correction_settled: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             brir_status_generation: std::sync::atomic::AtomicU64::new(0),
+            hrir_file_generation: std::sync::atomic::AtomicU64::new(0),
+            brir_file_generation: std::sync::atomic::AtomicU64::new(0),
             render_layout_key: std::sync::atomic::AtomicU64::new(0),
             speaker_stage_width: std::sync::atomic::AtomicUsize::new(0),
             relayout_by_host: AtomicBool::new(false),

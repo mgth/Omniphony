@@ -260,34 +260,69 @@ pub fn holds(config_dir: Option<&Path>, store: Store, handle: &str) -> bool {
         return false;
     };
     let folder = store_dir(dir, store);
-    let entry = folder.join(name);
-    let Ok(meta) = std::fs::symlink_metadata(&entry) else {
-        return false;
-    };
+    held_size(&folder, &folder.join(name)).is_some()
+}
+
+/// The size of the file `entry` in the store `folder` is, when the store
+/// holds it: a regular file, or a link to a regular file in that same
+/// folder (its target's size). `None` for anything else: a folder, a broken
+/// link, a link out of the store.
+fn held_size(folder: &Path, entry: &Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(entry).ok()?;
     if meta.file_type().is_symlink() {
-        let (Ok(target), Ok(folder)) = (
-            std::fs::canonicalize(&entry),
-            std::fs::canonicalize(&folder),
-        ) else {
-            return false;
-        };
-        return target.parent() == Some(folder.as_path()) && target.is_file();
+        let target = std::fs::canonicalize(entry).ok()?;
+        let folder = std::fs::canonicalize(folder).ok()?;
+        if target.parent() != Some(folder.as_path()) {
+            return None;
+        }
+        let meta = std::fs::metadata(&target).ok()?;
+        return meta.is_file().then_some(meta.len());
     }
-    meta.is_file()
+    meta.is_file().then_some(meta.len())
+}
+
+/// Whether `handle`, opened from `store` by an engine whose stores are under
+/// `config_dir` ([`locate_in`]), reads the file now at `file`: that path, or
+/// the same file reached another way (a link in the store to it, another
+/// spelling of its path). What must be read again when `file` was replaced
+/// under its name.
+pub fn opens(config_dir: Option<&Path>, store: Store, handle: &str, file: &Path) -> bool {
+    if handle.trim().is_empty() {
+        return false;
+    }
+    let opened = locate_in(config_dir, store, handle);
+    if opened == file {
+        return true;
+    }
+    match (std::fs::canonicalize(&opened), std::fs::canonicalize(file)) {
+        (Ok(opened), Ok(file)) => opened == file,
+        // A drive that cannot say (some network or substituted ones): as
+        // Windows compares names, regardless of case and separator.
+        _ if cfg!(windows) => {
+            let fold = |path: &Path| path.to_string_lossy().replace('/', "\\").to_lowercase();
+            fold(&opened) == fold(file)
+        }
+        _ => false,
+    }
 }
 
 /// The files of `store`, by name, with their sizes: what a client on another
-/// machine may select. Sorted; unreadable entries and sub-folders are left
-/// out, and so are uploads in progress.
+/// machine may select ([`holds`]), links to a file of the store included,
+/// with their target's size. Sorted; unreadable entries, sub-folders,
+/// broken links and links out of the store are left out, and so are uploads
+/// in progress.
 pub fn list(config_dir: &Path, store: Store) -> Vec<(String, u64)> {
-    let mut files: Vec<(String, u64)> = std::fs::read_dir(store_dir(config_dir, store))
+    let folder = store_dir(config_dir, store);
+    let mut files: Vec<(String, u64)> = std::fs::read_dir(&folder)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|entry| {
-            let meta = entry.metadata().ok()?;
             let name = entry.file_name().into_string().ok()?;
-            (meta.is_file() && is_store_name(store, &name)).then_some((name, meta.len()))
+            if !is_store_name(store, &name) {
+                return None;
+            }
+            Some((name, held_size(&folder, &entry.path())?))
         })
         .collect();
     files.sort();
@@ -503,6 +538,73 @@ mod tests {
             vec![("a.sofa".to_string(), 1), ("b.sofa".to_string(), 2)]
         );
         assert!(list(dir.path(), Store::Clips).is_empty());
+    }
+
+    /// A link to a file of the store is listed under its own name, with
+    /// its target's size, as it may be selected ([`holds`]); a broken link,
+    /// a link out of the store and a link to a folder are not.
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_holds_the_links_a_client_may_select() {
+        let dir = TestDir::new("list-links");
+        for store in [Store::Hrtf, Store::Filters, Store::Clips] {
+            let folder = store_dir(dir.path(), store);
+            std::fs::create_dir_all(folder.join("sub")).unwrap();
+            let ext = store.extensions()[0];
+            let name = |stem: &str| format!("{stem}.{ext}");
+            std::fs::write(folder.join(name("v1")), b"123").unwrap();
+            let outside = dir.path().join(name("outside"));
+            std::fs::write(&outside, b"12345").unwrap();
+            let link = |target: &Path, stem: &str| {
+                std::os::unix::fs::symlink(target, folder.join(name(stem))).unwrap()
+            };
+            link(&folder.join(name("v1")), "current");
+            link(Path::new(&name("v1")), "relative");
+            link(&folder.join(name("gone")), "broken");
+            link(&outside, "out");
+            link(&folder.join("sub"), "folder");
+            let listed = list(dir.path(), store);
+            assert_eq!(
+                listed,
+                vec![(name("current"), 3), (name("relative"), 3), (name("v1"), 3)],
+                "{store:?}"
+            );
+            for (listed, _) in &listed {
+                assert!(holds(Some(dir.path()), store, listed), "{listed}");
+            }
+            for refused in ["broken", "out", "folder"] {
+                assert!(!holds(Some(dir.path()), store, &name(refused)), "{refused}");
+            }
+        }
+    }
+
+    /// What reads a replaced file: its path, its store name, a link to it;
+    /// not another file, nor a link that led to it before.
+    #[test]
+    fn a_replaced_file_is_found_under_every_name_that_reads_it() {
+        let dir = TestDir::new("opens");
+        let folder = store_dir(dir.path(), Store::Hrtf);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("v1.sofa");
+        std::fs::write(&file, b"1").unwrap();
+        std::fs::write(folder.join("v2.sofa"), b"2").unwrap();
+        let root = Some(dir.path());
+        assert!(opens(root, Store::Hrtf, "v1.sofa", &file));
+        assert!(opens(root, Store::Hrtf, file.to_str().unwrap(), &file));
+        assert!(!opens(root, Store::Hrtf, "v2.sofa", &file));
+        assert!(!opens(root, Store::Hrtf, "", &file));
+        assert!(!opens(None, Store::Hrtf, "v1.sofa", &file));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&file, folder.join("current.sofa")).unwrap();
+            assert!(opens(root, Store::Hrtf, "current.sofa", &file));
+            assert!(!opens(
+                root,
+                Store::Hrtf,
+                "current.sofa",
+                &folder.join("v2.sofa")
+            ));
+        }
     }
 
     #[test]

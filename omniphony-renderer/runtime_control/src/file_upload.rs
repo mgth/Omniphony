@@ -106,10 +106,17 @@ pub enum Refusal {
 }
 
 /// What an owner's `end` did: its outcome, and the file it stored, if it
-/// did (its store and its path), for the engine to reload what uses it.
+/// did, for the engine to reload what uses it.
 pub struct Ended {
     pub effects: ControlEffects,
-    pub stored: Option<(Store, PathBuf)>,
+    pub stored: Option<Stored>,
+}
+
+/// A file an upload stored.
+pub struct Stored {
+    pub store: Store,
+    /// Its path.
+    pub file: PathBuf,
 }
 
 /// The upload slot. `O` identifies a sender (the engine's `Peer`).
@@ -491,7 +498,10 @@ impl<O: PartialEq> FileUpload<O> {
             Ok(target) => {
                 outcome(&mut effects, store.name(), &name, "stored", "", &id);
                 listing(&mut effects, &upload.dir, store);
-                Some((store, target))
+                Some(Stored {
+                    store,
+                    file: target,
+                })
             }
             Err(message) => {
                 outcome(&mut effects, store.name(), &name, "error", &message, &id);
