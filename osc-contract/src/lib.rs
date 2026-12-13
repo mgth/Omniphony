@@ -167,9 +167,16 @@ pub const CONTROL_DIAG_RATE_HZ: &str = "/omniphony/control/diag/rate_hz";
 pub const CONTROL_DISTANCE_MODEL: &str = "/omniphony/control/distance_model";
 pub const CONTROL_DISTANCE_MODEL_METRIC: &str = "/omniphony/control/distance_model_metric";
 /// Upload of a file into one of the engine's stores (`hrtf`, `filters`,
-/// `clips`): `begin [store s, name s, total_bytes int|long]`, then
-/// `chunk [index int, blob]` in order, then `end [chunk_count int]`. One
-/// upload at a time; answered on [`STATE_FILE_UPLOAD`].
+/// `clips`): `begin [store s, name s, total_bytes int|long, upload_id s?]`,
+/// then `chunk [index int, blob]` in order, then `end [chunk_count int]`.
+/// One upload at a time; answered on [`STATE_FILE_UPLOAD`]. The optional
+/// `upload_id` (1 to 64 visible ASCII characters; anything else is no id)
+/// is echoed as the fifth argument of every outcome of that upload, which
+/// every client receives: the uploader tells its own outcome from another
+/// client's upload of the same name. An engine that echoes ids says so in
+/// its capabilities (`uploadIds: true`); there, an outcome without an id is
+/// another client's. A `begin` refused before it starts (by the sender's
+/// role) is answered with a control error, not an outcome.
 pub const CONTROL_FILE_UPLOAD_BEGIN: &str = "/omniphony/control/file/upload/begin";
 pub const CONTROL_FILE_UPLOAD_CHUNK: &str = "/omniphony/control/file/upload/chunk";
 pub const CONTROL_FILE_UPLOAD_END: &str = "/omniphony/control/file/upload/end";
@@ -546,8 +553,9 @@ pub const STATE_DIAG_SCHEMA: &str = "/omniphony/state/diag_schema";
 pub const STATE_DIAG_VALUES: &str = "/omniphony/state/diag_values";
 /// `[store s, json s]`: the files of a store, `[{"name":…,"bytes":…}]`.
 pub const STATE_FILE_LIST: &str = "/omniphony/state/file/list";
-/// `[store s, name s, status s, message s]`: an upload's outcome, `status`
-/// `"stored"` or `"error"`.
+/// `[store s, name s, status s, message s, upload_id s?]`: an upload's
+/// outcome, `status` `"stored"` or `"error"`; `upload_id` is the one its
+/// `begin` gave, when it gave one (see [`CONTROL_FILE_UPLOAD_BEGIN`]).
 pub const STATE_FILE_UPLOAD: &str = "/omniphony/state/file/upload";
 pub const STATE_FRAME_DURATION_MS: &str = "/omniphony/state/frame_duration_ms";
 /// Where the control-plane state a client holds stands: args
@@ -664,9 +672,11 @@ pub const STATE_WRITE_TIME_MS: &str = "/omniphony/state/write_time_ms";
 pub const BED_CONFIG: &str = "/omniphony/bed/config";
 /// The authenticated listener (`docs/remote-control.md`): the first packet
 /// of a connection, `[token s]`, answered with [`AUTH_OK`] `[role s, name s]`
-/// or [`AUTH_REFUSED`] `[reason s]` and a close; `reason` is `not_recognised`
-/// or `locked_out` (too many failed attempts from that address). Nothing else
-/// is read before.
+/// or [`AUTH_REFUSED`] `[reason s]` and a close; `reason` is `not_recognised`,
+/// `locked_out` (too many failed attempts from that address) or, after a
+/// [`PAIR`], `not_saved` (a right code whose pairing could not be written
+/// down: the client is not paired, and the code still works, so it may try
+/// again). Nothing else is read before.
 pub const AUTH: &str = "/omniphony/auth";
 pub const AUTH_OK: &str = "/omniphony/auth/ok";
 pub const AUTH_REFUSED: &str = "/omniphony/auth/refused";
