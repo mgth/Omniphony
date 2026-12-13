@@ -217,6 +217,35 @@ if ($code -eq 0) { Fail 'the upgrade reported success with its service left stop
 if ((Get-Service omniphony-renderer).Status -eq 'Running') { Fail 'the stand-in that fails to start is running' }
 & sc.exe config omniphony-renderer binPath= $expected | Out-Null
 
+Write-Host '== a config folder whose permissions cannot be changed fails the install'
+# Owned by SYSTEM and granted to SYSTEM alone: the installer, elevated,
+# cannot grant it to the users. It must not report success, nor replace the
+# release in place, nor set the service to start on its own (review remark
+# 70). The service account's own grant cannot be refused apart from this
+# one here: both need the same right over the folder.
+& sc.exe config omniphony-renderer start= demand | Out-Null
+$acl = Join-Path $env:TEMP 'omniphony-config-acl.txt'
+& icacls.exe $config /save $acl /T /C | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "could not save the config folder's permissions ($LASTEXITCODE)" }
+try {
+  & icacls.exe $config /setowner '*S-1-5-18' /C | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "could not give the config folder to SYSTEM ($LASTEXITCODE)" }
+  & icacls.exe $config /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' /C | Out-Null
+  if ($LASTEXITCODE -ne 0) { Fail "could not lock the config folder ($LASTEXITCODE)" }
+  $before = (Get-Item "$machine\uninstall.exe").LastWriteTimeUtc
+  $code = Setup $v2 @('/S', '/ALLUSERS', '/SERVICE=auto')
+} finally {
+  # Back as it was, whatever the outcome: taken back, then its saved ACL.
+  & takeown.exe /F $config /A /R /D Y | Out-Null
+  & icacls.exe $config /grant '*S-1-5-32-544:(OI)(CI)F' /T /C | Out-Null
+  & icacls.exe (Split-Path $config) /restore $acl /C | Out-Null
+  Remove-Item -Force $acl
+}
+if ($code -eq 0) { Fail 'the install reported success with a config folder it could not grant' }
+if ((Get-Item "$machine\uninstall.exe").LastWriteTimeUtc -ne $before) { Fail 'the failed install replaced the release in place' }
+$service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
+if ($service.StartMode -ne 'Manual') { Fail "the failed install set the service to start on its own: $($service.StartMode)" }
+
 Write-Host '== per machine: uninstall'
 Uninstall $machine
 HasNot $machine

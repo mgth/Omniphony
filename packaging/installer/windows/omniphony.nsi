@@ -392,6 +392,27 @@ Section "Player, Studio and engine" SecCore
   !insertmacro RefuseIfLocked "$INSTDIR\studio\orender.exe"
   !insertmacro RefuseIfLocked "$EngineDir\orender.dll"
 
+  ; The engine's config directory, for every account and for a service. Made
+  ; ahead with the grant Studio's service install applies, so a second account
+  ; can write the file the first one created. No config.yaml is written.
+  ; Before any file is replaced: a folder that cannot be granted fails the
+  ; install while the release in place is still whole.
+  !insertmacro RefuseReparseConfigDir
+  CreateDirectory "$ConfigDir"
+  !insertmacro RefuseReparseConfigDir
+  nsExec::ExecToLog 'icacls.exe "$ConfigDir" /grant *S-1-5-32-545:(OI)(CI)M'
+  Pop $0
+  ${If} $0 != 0
+    ; A per-machine install has the rights to grant it: a refusal there is
+    ; a folder the accounts and the service would not write to. A per-user
+    ; one may find the folder a per-machine install made, granted already,
+    ; and not its own to change: said, not fatal.
+    ${If} $Machine == "1"
+      !insertmacro Fail "Every user could not be granted write access to $ConfigDir (icacls returned $0): the renderer could not keep its config, its credentials or its uploads there. Fix the folder's permissions, then run this again."
+    ${EndIf}
+    DetailPrint "Every user could not be granted write access to $ConfigDir (icacls returned $0); left as it is."
+  ${EndIf}
+
   ; What the release this one replaces installed and this one no longer has.
   ; Only this product's own uninstaller, the one the registry names for this
   ; folder: any other uninstall.exe found there is someone else's.
@@ -415,15 +436,6 @@ Section "Player, Studio and engine" SecCore
     ; A service has no per-user folder: the engine next to the player as well.
     CopyFiles /SILENT "$INSTDIR\studio\engine\*.*" "$INSTDIR\player"
   ${EndIf}
-
-  ; The engine's config directory, for every account and for a service. Made
-  ; ahead with the grant Studio's service install applies, so a second account
-  ; can write the file the first one created. No config.yaml is written.
-  !insertmacro RefuseReparseConfigDir
-  CreateDirectory "$ConfigDir"
-  !insertmacro RefuseReparseConfigDir
-  nsExec::ExecToLog 'icacls.exe "$ConfigDir" /grant *S-1-5-32-545:(OI)(CI)M'
-  Pop $0
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
   ${If} $Machine == "1"
@@ -606,6 +618,13 @@ Section "-Renderer service"
       !insertmacro RefuseReparseConfigDir
       nsExec::ExecToLog 'icacls.exe "$ConfigDir" /grant "${SERVICE_ACCOUNT}:(OI)(CI)M"'
       Pop $0
+      ; Without it the service cannot write its config, its credentials or
+      ; its uploads: the install does not succeed, the start type is not
+      ; set (one held for the upgrade stays held), and a service stopped
+      ; for it is not started again.
+      ${If} $0 != 0
+        !insertmacro Fail "The renderer service's account (${SERVICE_ACCOUNT}) could not be granted write access to $ConfigDir (icacls returned $0): the service cannot keep its config, its credentials or its uploads there. Fix the folder's permissions, then run this again."
+      ${EndIf}
       ${If} $Service != ""
         ; Its account and privileges checked: now it may start on its own.
         nsExec::ExecToLog 'sc.exe config ${SERVICE_NAME} start= $Service'

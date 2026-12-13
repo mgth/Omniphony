@@ -594,9 +594,12 @@ fn windows_service_install_script(bin_path: &str) -> String {
          if ($LASTEXITCODE -ne 0) {{ throw \"sc.exe privs returned $LASTEXITCODE\" }}\r\n\
          Assert-NotLink $cfgDir\r\n\
          icacls $cfgDir /grant '*S-1-5-32-545:(OI)(CI)M' {grant} /L | Out-Null\r\n\
-         if ($LASTEXITCODE -ne 0) {{ throw \"icacls returned $LASTEXITCODE\" }}\r\n\
+         if ($LASTEXITCODE -ne 0) {{ throw \"$cfgDir could not be granted to the service (icacls returned $LASTEXITCODE)\" }}\r\n\
          Assert-NotLink $cfgFile\r\n\
-         if (Test-Path -LiteralPath $cfgFile -PathType Leaf) {{ icacls $cfgFile /grant '*S-1-5-32-545:M' {file_grant} /L | Out-Null }}\r\n\
+         if (Test-Path -LiteralPath $cfgFile -PathType Leaf) {{\r\n\
+         icacls $cfgFile /grant '*S-1-5-32-545:M' {file_grant} /L | Out-Null\r\n\
+         if ($LASTEXITCODE -ne 0) {{ throw \"$cfgFile could not be granted to the service (icacls returned $LASTEXITCODE)\" }}\r\n\
+         }}\r\n\
          exit 0\r\n\
          }} catch {{\r\n\
          Write-Error $_\r\n\
@@ -1389,6 +1392,23 @@ mod tests {
             "one grant each: {script}"
         );
         assert!(script.contains("LinkType -eq 'HardLink'"), "{script}");
+        // A grant refused is the install's failure, the service deleted,
+        // and says which object (review remark 70).
+        assert_eq!(
+            script
+                .matches("could not be granted to the service (icacls returned $LASTEXITCODE)")
+                .count(),
+            2,
+            "{script}"
+        );
+        assert!(
+            script.contains("throw \"$cfgFile could not be granted"),
+            "{script}"
+        );
+        assert!(
+            script.contains("throw \"$cfgDir could not be granted"),
+            "{script}"
+        );
     }
 
     /// A Windows argument quoted for the C runtime splits back to itself.
