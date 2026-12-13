@@ -20,7 +20,7 @@ pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
         response.mark_changed();
     }
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, label)
+        egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), *on, label)
     });
     if ui.is_rect_visible(rect) {
         let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
@@ -1290,12 +1290,7 @@ pub fn choice_cards<T: PartialEq + Clone>(
             let active = option.value == *current;
             let (rect, response) = ui.allocate_exact_size(plan.size, Sense::click());
             response.widget_info(|| {
-                egui::WidgetInfo::selected(
-                    egui::WidgetType::RadioButton,
-                    enabled,
-                    active,
-                    option.name,
-                )
+                egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, active, option.name)
             });
             if response.clicked() && !active {
                 picked = Some(option.value.clone());
@@ -1489,7 +1484,7 @@ mod accessibility_tests {
                 .unwrap()
                 .1
         };
-        assert_eq!(node("Mesures audio").role(), Role::CheckBox);
+        assert_eq!(node("Mesures audio").role(), Role::Switch);
         assert_eq!(node("Mesures audio").toggled(), Some(Toggled::True));
         assert!(node("Mesures audio").supports_action(Action::Click));
         for label in ["Gain", "Rayon"] {

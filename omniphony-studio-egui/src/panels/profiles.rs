@@ -130,7 +130,7 @@ impl ProfilePanel {
             return;
         }
         let from = active.unwrap_or_default();
-        let modal = egui::Modal::new(egui::Id::new("profile-switch-confirm"))
+        let modal = egui::Modal::new(egui::Id::unique("profile-switch-confirm"))
             .frame(widgets::modal_frame())
             .show(ui.ctx(), |ui| {
                 ui.set_max_width(360.0);
@@ -225,7 +225,7 @@ impl ProfilePanel {
             self.delete_confirm = None;
             return;
         };
-        let modal = egui::Modal::new(egui::Id::new("profile-delete-confirm"))
+        let modal = egui::Modal::new(egui::Id::unique("profile-delete-confirm"))
             .frame(widgets::modal_frame())
             .show(ui.ctx(), |ui| {
                 ui.set_max_width(320.0);

@@ -33,7 +33,7 @@ pub fn show(ctx: &Context, side: Side, layout: &mut OverlayLayout, body: impl Fn
         Side::Right => "overlay-right",
     };
 
-    let area = egui::Area::new(Id::new(id))
+    let area = egui::Area::new(Id::unique(id))
         .anchor(anchor, offset)
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
@@ -180,7 +180,7 @@ fn drag_handle(
         Side::Left => "overlay-handle-left",
         Side::Right => "overlay-handle-right",
     };
-    egui::Area::new(Id::new(id))
+    egui::Area::new(Id::unique(id))
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(x - HANDLE_WIDTH * 0.5, panel.top()))
         .show(ctx, |ui| {
@@ -240,13 +240,13 @@ fn drag_handle(
 /// opens at the full half and settles on the content from the next.
 pub fn pinned_slot(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
     let max = ui.ctx().content_rect().height() * 0.5;
-    let key = Id::new((id, "content-height"));
+    let key = Id::unique((id, "content-height"));
     let wanted: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(max);
-    egui::Panel::bottom(Id::new(id))
+    egui::Panel::bottom(Id::unique(id))
         .frame(egui::Frame::NONE)
         .show_separator_line(false)
         .exact_size(wanted.clamp(0.0, max))
-        .show_inside(ui, |ui| {
+        .show(ui, |ui| {
             let measured = panel_scroll(ui, (id, "scroll"), None, add).y;
             if (measured - wanted).abs() > 0.5 {
                 ui.data_mut(|d| d.insert_temp(key, measured));
