@@ -46,9 +46,16 @@ pub struct PairingAnswer {
 const REPLY_MAX: usize = 256 * 1024;
 const PATIENCE: Duration = Duration::from_secs(5);
 
-/// Ask the engine listening on `control_port` of this machine. `Err` carries
-/// what to tell the user: no engine there, or the engine's own refusal.
-pub fn ask(control_port: u16, request: &PairingRequest) -> Result<PairingAnswer, String> {
+/// Ask the engine listening on `control_port` of this machine, at the
+/// loopback address `host` it takes its control at (`127.0.0.1`, or the
+/// `127.0.0.2` its `osc_bind` names: two engines may share a port number on
+/// two such addresses). `Err` carries what to tell the user: no engine
+/// there, or the engine's own refusal.
+pub fn ask(
+    host: Ipv4Addr,
+    control_port: u16,
+    request: &PairingRequest,
+) -> Result<PairingAnswer, String> {
     let text = |text: &str| OscType::String(text.to_string());
     let (addr, args) = match request {
         PairingRequest::Begin { name, role } => {
@@ -57,8 +64,8 @@ pub fn ask(control_port: u16, request: &PairingRequest) -> Result<PairingAnswer,
         PairingRequest::List => (osc_contract::PAIR_LIST, Vec::new()),
         PairingRequest::Revoke { name } => (osc_contract::PAIR_REVOKE, vec![text(name)]),
     };
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, control_port)).map_err(|e| {
-        format!("no engine answers on 127.0.0.1:{control_port} ({e}); is orender running?")
+    let mut stream = TcpStream::connect((host, control_port)).map_err(|e| {
+        format!("no engine answers on {host}:{control_port} ({e}); is orender running?")
     })?;
     let io = |e: std::io::Error| format!("the engine did not answer: {e}");
     stream.set_read_timeout(Some(PATIENCE)).map_err(io)?;
@@ -148,7 +155,7 @@ mod tests {
             assert!(deep.len() < REPLY_MAX);
             stream.write_all(&frame(&deep).unwrap()).unwrap();
         });
-        let refused = ask(port, &PairingRequest::List).unwrap_err();
+        let refused = ask(Ipv4Addr::LOCALHOST, port, &PairingRequest::List).unwrap_err();
         assert!(refused.contains("without answering"), "{refused}");
         fake.join().unwrap();
     }

@@ -172,7 +172,10 @@ certificate: sha384:3f9a…c2
 link: omniphony://192.168.1.20:9001/?fp=sha384:3f9a…c2&code=7Q4K-M2PX-9TRD
 ```
 
-`orender pair` talks to the running engine over loopback. On a headless
+`orender pair` talks to the running engine over loopback, at the address
+and port its config gives (`render.osc_bind`, `render.osc_rx_port`: an
+engine on `127.0.0.2` is asked there), or the ones `--bind` and `--port`
+name for an engine started with other flags. On a headless
 machine it is run over SSH, once per client; a local Studio can offer the
 same thing and show the string as a QR code for a phone. The client
 connects, checks the fingerprint, presents the code and receives a

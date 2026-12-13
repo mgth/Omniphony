@@ -9,23 +9,33 @@
 
 use anyhow::{Result, anyhow};
 use orender_engine::pairing_client::{PairingRequest, ask, pairing_link};
+use orender_engine::{OscOverrides, OscSettings};
 use renderer::config_fields;
 
 use super::command::{Cli, PairArgs};
 
 pub fn cmd_pair(args: &PairArgs, cli: &Cli) -> Result<()> {
+    let render = cli
+        .config
+        .clone()
+        .or_else(renderer::config::default_config_path)
+        .as_deref()
+        .map(renderer::config::Config::load_or_default)
+        .and_then(|config| config.render);
     let port = args.port.unwrap_or_else(|| {
-        cli.config
-            .clone()
-            .or_else(renderer::config::default_config_path)
-            .as_deref()
-            .map(renderer::config::Config::load_or_default)
-            .and_then(|config| config.render)
-            .and_then(|render| config_fields::osc_rx_port::get(&render))
+        render
+            .as_ref()
+            .and_then(config_fields::osc_rx_port::get)
             // As the renderer resolves it (`OscSettings::resolve`): the
             // environment's port before the built-in one.
             .unwrap_or_else(renderer::runtime_env::default_osc_rx_port)
     });
+    // The address the engine of that config takes its control at: two
+    // engines may listen on one port number at 127.0.0.2 and 127.0.0.3.
+    let bind = args.bind.unwrap_or_else(|| {
+        OscSettings::resolve(render.as_ref(), &OscOverrides::default(), true).bind
+    });
+    let host = orender_engine::osc::local_address(bind);
     let request = if args.list {
         PairingRequest::List
     } else if let Some(name) = &args.revoke {
@@ -36,7 +46,7 @@ pub fn cmd_pair(args: &PairArgs, cli: &Cli) -> Result<()> {
             role: args.role.clone(),
         }
     };
-    let answer = ask(port, &request).map_err(|reason| anyhow!(reason))?;
+    let answer = ask(host, port, &request).map_err(|reason| anyhow!(reason))?;
 
     match request {
         PairingRequest::Begin { name, role } => {

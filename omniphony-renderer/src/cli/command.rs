@@ -179,6 +179,12 @@ pub struct PairArgs {
     /// `render.osc_rx_port`
     #[arg(long, value_name = "PORT")]
     pub port: Option<u16>,
+
+    /// Loopback address the running engine takes its control at, when not
+    /// the configured `render.osc_bind` (an engine started with
+    /// `--osc-bind 127.0.0.2`)
+    #[arg(long, value_name = "ADDR")]
+    pub bind: Option<std::net::Ipv4Addr>,
 }
 
 #[derive(Debug, Clone, Args)]

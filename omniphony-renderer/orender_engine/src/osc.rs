@@ -73,11 +73,11 @@ static RESUME_TARGET: Mutex<Option<u16>> = Mutex::new(None);
 /// [`RESUME_TARGET`]. A holder that just shuts down (older, or non-standby)
 /// sends no reply — harmless.
 ///
-/// The request goes to the address this instance listens on ([`yield_target`]):
+/// The request goes to the address this instance listens on ([`local_address`]):
 /// two engines sharing a config share `render.osc_bind`, and a holder bound to
 /// `127.0.0.2` never sees a datagram sent to `127.0.0.1`.
 fn send_yield_request(bind: Ipv4Addr, rx_port: u16) {
-    let target = yield_target(bind);
+    let target = local_address(bind);
     let Ok(socket) = UdpSocket::bind("127.0.0.1:0") else {
         return;
     };
@@ -105,16 +105,49 @@ fn send_yield_request(bind: Ipv4Addr, rx_port: u16) {
     }
 }
 
-/// Where the holder of the RX port is asked to yield: the loopback address the
-/// port is bound to, or `127.0.0.1` when it listens on every interface (a
-/// holder on `0.0.0.0` or on `127.0.0.1` both receive it there). Never an
-/// outside address: the holder only takes `yield_port` from loopback.
-fn yield_target(bind: Ipv4Addr) -> Ipv4Addr {
+/// The loopback address a program on this machine reaches the engine at,
+/// for a control port bound to `bind`: that address when it is a loopback
+/// one (`127.0.0.2`), `127.0.0.1` when the port listens on every interface.
+/// Where the holder of the RX port is asked to yield, where the stream
+/// transport listens, and where the engine's replies come from. Never an
+/// outside address: the holder only takes `yield_port` from loopback, and
+/// the stream transport is loopback only.
+pub fn local_address(bind: Ipv4Addr) -> Ipv4Addr {
     if bind.is_loopback() {
         bind
     } else {
         Ipv4Addr::LOCALHOST
     }
+}
+
+/// The socket every reply and state bundle leaves through. On a control
+/// port bound to a loopback address other than `127.0.0.1`, it is bound to
+/// that address: a client that asked `127.0.0.2` only takes the engine's
+/// answers from `127.0.0.2`, and a datagram from a wildcard socket to a
+/// loopback client would come from `127.0.0.1`. Otherwise any address, so
+/// a client on the network (`0.0.0.0`) is reached from the interface that
+/// leads to it. Also any address when the monitoring target (`osc_host`) is
+/// off this machine, which a loopback source cannot reach, or when the
+/// address cannot be bound (only `127.0.0.1` exists on macOS): the engine
+/// still runs, its control port then failing to bind there too.
+fn reply_socket(bind: Ipv4Addr, default_target: SocketAddrV4) -> std::io::Result<UdpSocket> {
+    if bind.is_loopback() && bind != Ipv4Addr::LOCALHOST {
+        if !default_target.ip().is_loopback() {
+            log::warn!(
+                "OSC: osc_bind {bind} with a monitoring target off this machine \
+                 ({default_target}): replies leave from any address, and a client \
+                 pointed at {bind} may not take them"
+            );
+        } else {
+            match UdpSocket::bind((bind, 0)) {
+                Ok(socket) => return Ok(socket),
+                Err(e) => {
+                    log::warn!("OSC: cannot send from {bind} ({e}); replies leave from any address")
+                }
+            }
+        }
+    }
+    UdpSocket::bind("0.0.0.0:0")
 }
 
 /// Send `/omniphony/control/resume` to the standby port we recorded when we took
@@ -428,7 +461,7 @@ pub struct OscSender {
     /// RX port the listener last bound, so `resume` re-acquires the same one.
     rx_port: u16,
     /// Address the RX port is bound to (`render.osc_bind`): loopback unless
-    /// the host opened it with [`OscSender::set_rx_bind`].
+    /// the host opened it with [`OscSender::listening_on`].
     rx_bind: Ipv4Addr,
     /// Where the authenticated listener for clients on other machines binds
     /// (`render.remote_control_port`), when the config asks for one.
@@ -571,7 +604,15 @@ fn report_control_outcome(
 
 impl OscSender {
     pub fn new(default_target: SocketAddrV4) -> Result<Self> {
-        let socket = UdpSocket::bind("0.0.0.0:0")?;
+        Self::listening_on(default_target, Ipv4Addr::LOCALHOST)
+    }
+
+    /// A sender whose control port will be bound to `bind`
+    /// (`render.osc_bind`): `0.0.0.0` opens it to the network, a loopback
+    /// address other than `127.0.0.1` keeps it to this machine at that
+    /// address.
+    pub fn listening_on(default_target: SocketAddrV4, bind: Ipv4Addr) -> Result<Self> {
+        let socket = reply_socket(bind, default_target)?;
         // Every state bundle and every reply leaves through this socket.
         ensure_send_buffer(&socket);
         let clients = Arc::new(OscClientRegistry::new(CLIENT_TIMEOUT));
@@ -606,7 +647,7 @@ impl OscSender {
             listener_stop: Arc::new(AtomicBool::new(false)),
             listener_thread: Mutex::new(None),
             rx_port: 0,
-            rx_bind: Ipv4Addr::LOCALHOST,
+            rx_bind: bind,
             remote_control: None,
             remote_control_dir: None,
             standby_stop: Arc::new(AtomicBool::new(false)),
@@ -639,13 +680,6 @@ impl OscSender {
     /// embedded liborender host registers nothing so the core stays audio-free.
     pub fn attach_host_handler(&mut self, handler: Arc<dyn HostControlHandler>) {
         self.host_handler = Some(handler);
-    }
-
-    /// The address the next [`Self::start_listener`] binds (and a resume
-    /// re-binds): `0.0.0.0` opens the control port to the network, which the
-    /// user asks for with `render.osc_bind`. Loopback until called.
-    pub fn set_rx_bind(&mut self, bind: Ipv4Addr) {
-        self.rx_bind = bind;
     }
 
     /// Where the next [`Self::start_listener`] opens the authenticated
@@ -740,11 +774,14 @@ impl OscSender {
         // The stream transport on the same port number, loopback only (#680).
         // Without it the engine runs on datagrams, as before revision 2.
         let bound_port = rx_socket.local_addr().map(|a| a.port()).unwrap_or(rx_port);
-        let tcp_listener = match std::net::TcpListener::bind(("127.0.0.1", bound_port)) {
+        // On the loopback address the datagrams are taken at: two engines on
+        // 127.0.0.2 and 127.0.0.3 share a port number, each its own.
+        let stream_ip = local_address(self.rx_bind);
+        let tcp_listener = match std::net::TcpListener::bind((stream_ip, bound_port)) {
             Ok(listener) => Some(listener),
             Err(e) => {
                 log::warn!(
-                    "OSC: stream transport unavailable on 127.0.0.1:{bound_port} ({e}); \
+                    "OSC: stream transport unavailable on {stream_ip}:{bound_port} ({e}); \
                      datagrams only"
                 );
                 None
@@ -2427,12 +2464,41 @@ mod yield_tests {
         h.join().unwrap();
     }
 
+    /// Replies leave from the loopback address the control port is bound
+    /// to, and from any address when it is 127.0.0.1 or 0.0.0.0, when the
+    /// monitoring target is off this machine, or when the address cannot be
+    /// bound: never a reason for the engine not to start (review remark 69).
+    #[test]
+    fn replies_leave_from_the_control_ports_address() {
+        let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+        let ip = |bind, target| {
+            reply_socket(bind, target)
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .ip()
+        };
+        let any = std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        assert_eq!(ip(Ipv4Addr::LOCALHOST, local), any);
+        assert_eq!(ip(Ipv4Addr::UNSPECIFIED, local), any);
+        let elsewhere = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9);
+        assert_eq!(ip(Ipv4Addr::new(127, 0, 0, 2), elsewhere), any);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            ip(Ipv4Addr::new(127, 0, 0, 2), local),
+            std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))
+        );
+        // macOS has no 127.0.0.2: the engine starts all the same.
+        #[cfg(target_os = "macos")]
+        assert_eq!(ip(Ipv4Addr::new(127, 0, 0, 2), local), any);
+    }
+
     #[test]
     fn yield_request_never_leaves_the_machine() {
-        assert_eq!(yield_target(Ipv4Addr::UNSPECIFIED), Ipv4Addr::LOCALHOST);
-        assert_eq!(yield_target(Ipv4Addr::LOCALHOST), Ipv4Addr::LOCALHOST);
+        assert_eq!(local_address(Ipv4Addr::UNSPECIFIED), Ipv4Addr::LOCALHOST);
+        assert_eq!(local_address(Ipv4Addr::LOCALHOST), Ipv4Addr::LOCALHOST);
         assert_eq!(
-            yield_target(Ipv4Addr::new(127, 0, 0, 2)),
+            local_address(Ipv4Addr::new(127, 0, 0, 2)),
             Ipv4Addr::new(127, 0, 0, 2)
         );
     }

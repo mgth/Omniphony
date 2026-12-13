@@ -526,3 +526,99 @@ fn a_large_upload_crosses_the_authenticated_connection() {
     assert_eq!(refusals(&mut admin), Vec::<(String, String)>::new());
     assert_eq!(std::fs::read(stores.join("filters/big.wav")).unwrap(), wav);
 }
+
+/// Two engines whose `osc_bind` names two loopback addresses, on one port
+/// number (review remark 69): each takes its datagrams, its stream
+/// connections and its pairing requests at its own address, and answers a
+/// registered client from that address, the only one the client takes the
+/// engine's datagrams from. Before, the stream transport and `orender pair`
+/// went to 127.0.0.1 (the first engine's, for both), and replies came from
+/// 127.0.0.1, which a Studio pointed at 127.0.0.2 dropped.
+#[cfg(not(target_os = "macos"))] // only 127.0.0.1 is configured there
+#[test]
+fn engines_on_two_loopback_addresses_each_answer_at_their_own() {
+    use crate::pairing_client::{PairingRequest, ask};
+    use std::net::UdpSocket;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let addresses = [Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3)];
+    let dirs: Vec<PathBuf> = (0..2)
+        .map(|i| {
+            let dir = std::env::temp_dir().join(format!(
+                "remote-tests-two-loopbacks-{i}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        })
+        .collect();
+    let start = |bind: Ipv4Addr, dir: &PathBuf, port: u16| {
+        let mut sender =
+            OscSender::listening_on(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1), bind).unwrap();
+        sender.attach_renderer_control(fixture_control());
+        sender.set_remote_control(Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
+        sender.set_remote_control_dir(dir.clone());
+        sender.start_listener(port, false).unwrap();
+        (sender.is_listening() && sender.stream_bound_at_start()).then_some(sender)
+    };
+    // One port number free on both addresses and both transports.
+    let (port, engines) = std::iter::repeat_with(free_port_on_both)
+        .take(16)
+        .find_map(|port| {
+            let first = start(addresses[0], &dirs[0], port)?;
+            let second = start(addresses[1], &dirs[1], port)?;
+            Some((port, [first, second]))
+        })
+        .expect("no port free on both loopback addresses");
+
+    let mut remote_ports = Vec::new();
+    for address in addresses {
+        // Datagrams: a client registered at the address hears the engine
+        // from it.
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let register = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+            addr: osc_contract::REGISTER.to_string(),
+            args: vec![],
+        }))
+        .unwrap();
+        client.send_to(&register, (address, port)).unwrap();
+        let mut buf = vec![0u8; 65_536];
+        let (_, from) = client.recv_from(&mut buf).expect("the engine answers");
+        assert_eq!(
+            from.ip(),
+            address,
+            "answered from the address it was asked at"
+        );
+
+        // Stream and pairing: each engine's own listener, and its own
+        // authenticated port.
+        let answer = ask(
+            address,
+            port,
+            &PairingRequest::Begin {
+                name: "desk".into(),
+                role: "viewer".into(),
+            },
+        )
+        .expect("the engine at this address answers");
+        remote_ports.push((
+            answer.port.expect("the authenticated port"),
+            answer.fingerprint.expect("the certificate"),
+        ));
+    }
+    assert_ne!(
+        remote_ports[0].0, remote_ports[1].0,
+        "each address is its own engine's"
+    );
+    assert_ne!(
+        remote_ports[0].1, remote_ports[1].1,
+        "each its own identity"
+    );
+    drop(engines);
+    for dir in dirs {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

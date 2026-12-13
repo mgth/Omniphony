@@ -459,7 +459,7 @@ impl Engine {
 
         let target = SocketAddrV4::from_str(&format!("{}:{}", opts.host, opts.port_out))
             .map_err(|e| anyhow!("invalid OSC target {}:{}: {e}", opts.host, opts.port_out))?;
-        let mut sender = OscSender::new(target)?;
+        let mut sender = OscSender::listening_on(target, opts.bind)?;
         if opts.metering {
             sender.set_default_metering(true);
         }
@@ -467,7 +467,6 @@ impl Engine {
         if let Some(host) = host {
             sender.attach_host_handler(host);
         }
-        sender.set_rx_bind(opts.bind);
         sender.set_remote_control(opts.remote_control);
         sender.start_listener(opts.port_in, true)?;
         // Helper poses never cross the OSC listener: they reach the clients'
