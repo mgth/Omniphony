@@ -1043,7 +1043,11 @@ mod tests {
 fn is_active_sofa(active: &Path, file: &Path) -> bool {
     let bare = active.parent().is_none_or(|dir| dir.as_os_str().is_empty());
     if bare {
+        // The name the upload gave it, or its own (an upload from before
+        // store names were tagged).
         file.file_name() == Some(active.as_os_str())
+            || crate::host::commands::engine_files::store_name(file)
+                .is_ok_and(|name| active.as_os_str() == name.as_str())
     } else {
         active == file
     }
@@ -1060,6 +1064,8 @@ mod active_sofa_tests {
     fn the_active_row_is_found_by_store_name_or_by_path() {
         let cached = Path::new("/home/u/.cache/omniphony/sofa/KEMAR.sofa");
         assert!(is_active_sofa(Path::new("KEMAR.sofa"), cached));
+        let stored = crate::host::commands::engine_files::store_name(cached).unwrap();
+        assert!(is_active_sofa(Path::new(&stored), cached));
         assert!(!is_active_sofa(Path::new("Other.sofa"), cached));
         assert!(is_active_sofa(cached, cached));
         assert!(!is_active_sofa(Path::new("/elsewhere/KEMAR.sofa"), cached));

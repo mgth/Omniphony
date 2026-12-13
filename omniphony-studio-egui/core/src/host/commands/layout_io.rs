@@ -123,11 +123,13 @@ impl SessionToken {
         Some(work())
     }
 
+    /// `work`, which sends a path picked here, if the session is still the
+    /// one the picker was opened for and the engine shares this machine's
+    /// file system, as the pickers decide it
+    /// ([`super::engine_files::engine_shares_files_now`]).
     pub fn with_local_target<R>(&self, state: &SharedState, work: impl FnOnce() -> R) -> Option<R> {
         self.with_current(state, || {
-            let local = state.stats.target.lock().unwrap().is_some_and(|target| {
-                crate::host::commands::remote::target_on_this_machine(state, target)
-            });
+            let local = super::engine_files::engine_shares_files_now(state);
             if local { Some(work()) } else { None }
         })
         .flatten()
@@ -198,13 +200,139 @@ pub fn read_import(
 ) -> std::sync::mpsc::Receiver<Result<Layout, String>> {
     let host = state.clone();
     crate::host::services::jobs::run(state, move || {
-        let layout = layouts::load_layout_file(&path)
+        let mut layout = layouts::load_layout_file(&path)
             .ok_or_else(|| "failed to parse layout file".to_string())?;
         if remember && let Some(parent) = path.parent() {
             remember_import_dir(&host, parent);
         }
+        resolve_imported_filters(&host, &path, &mut layout)?;
         Ok(layout)
     })
+}
+
+/// Whether `name` is a bare file name, as a store names a file (no folder,
+/// no drive): what the engine looks up in its store rather than on its disk.
+fn is_bare_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
+}
+
+/// Whether `path` is written for another system than this one: a drive or a
+/// backslash on Unix, a Unix root on Windows. A layout exported there.
+fn foreign_path(path: &str) -> bool {
+    let path = path.trim();
+    if cfg!(windows) {
+        path.starts_with('/') && !path.starts_with("//")
+    } else {
+        path.contains('\\') || path.as_bytes().get(1) == Some(&b':')
+    }
+}
+
+/// Make the correction filters an imported layout names ones the engine can
+/// read, before anything is submitted or selected: on a worker, as it may
+/// upload.
+///
+/// - Sharing this machine's file system, the engine reads them where they
+///   are: a relative path is made absolute against the layout file's folder
+///   (the engine would take it against its own working directory); a path
+///   written for another system is left as it is.
+/// - An engine with no stores (before contract revision 13), or none
+///   connected, gets the layout as it is, as before.
+/// - Otherwise it takes only names in its `filters` store from here. A path
+///   to a file on this machine (relative ones against the layout's folder),
+///   or, for a path written for another system (a layout exported there),
+///   a file of the same name next to the layout, is uploaded and named by
+///   what it was stored as; a bare name with no such file goes as it is, a name of the
+///   engine's store (which the engine checks). A path to nothing here is
+///   refused, with the layout, rather than have the engine refuse the whole
+///   replacement after Studio selected it.
+///
+/// Each file is sent once however many speakers name it. The uploads go
+/// under the speakers' own choices (a later choice for one wins), and like
+/// every upload end any other still under way.
+fn resolve_imported_filters(
+    state: &std::sync::Arc<SharedState>,
+    layout_file: &Path,
+    layout: &mut Layout,
+) -> Result<(), String> {
+    use super::engine_files::{self, STORE_FILTERS};
+    let folder = layout_file.parent().unwrap_or(Path::new("."));
+    let filters = || {
+        layout
+            .speakers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, speaker)| {
+                speaker
+                    .correction_filter
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|filter| !filter.is_empty())
+                    .map(|filter| (index, filter.to_owned()))
+            })
+    };
+    if engine_files::engine_shares_files(state) {
+        let absolute: Vec<(usize, String)> = filters()
+            .filter(|(_, filter)| {
+                Path::new(filter).is_relative() && !is_bare_name(filter) && !foreign_path(filter)
+            })
+            .map(|(index, filter)| (index, folder.join(&filter).to_string_lossy().into_owned()))
+            .collect();
+        for (index, path) in absolute {
+            layout.speakers[index].correction_filter = Some(path);
+        }
+        return Ok(());
+    }
+    if !engine_files::can_use_picked_files(state) {
+        return Ok(());
+    }
+    let mut sent: std::collections::HashMap<std::path::PathBuf, String> = Default::default();
+    for (index, filter) in filters().collect::<Vec<_>>() {
+        let bare = is_bare_name(&filter);
+        let named = folder.join(&filter);
+        // Its own name, next to the layout: for a layout exported on another
+        // system only, never in place of a file of this machine's that is
+        // gone.
+        let beside = filter
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| foreign_path(&filter) && is_bare_name(name))
+            .map(|name| folder.join(name));
+        let local = if named.is_file() {
+            named
+        } else if let Some(beside) = beside.filter(|beside| beside.is_file()) {
+            beside
+        } else if bare {
+            continue;
+        } else {
+            return Err(format!(
+                "Layout import refused: speaker {}: correction filter {filter} is not on this \
+                 machine, and the engine takes no path from here",
+                layout.speakers[index].id
+            ));
+        };
+        let name = match sent.get(&local) {
+            Some(name) => name.clone(),
+            None => {
+                let ticket = engine_files::upload_ticket(
+                    state,
+                    crate::osc::Setting::CorrectionFilter(index as i32),
+                );
+                let (name, _) = engine_files::upload(state, STORE_FILTERS, &local, ticket)
+                    .map_err(|error| {
+                        format!(
+                            "Layout import refused: speaker {}: correction filter {filter} not \
+                             sent to the engine: {error}",
+                            layout.speakers[index].id
+                        )
+                    })?;
+                sent.insert(local, name.clone());
+                name
+            }
+        };
+        layout.speakers[index].correction_filter = Some(name);
+    }
+    Ok(())
 }
 
 pub fn write_export(
@@ -587,6 +715,99 @@ mod tests {
         // A remembered directory that vanished falls back to the presets.
         remember_import_dir(&state, &dir.path().join("gone"));
         assert_eq!(import_start_dir(&paths, &state), Some(presets));
+    }
+
+    /// An imported layout whose correction filters the engine could not
+    /// read from here is refused before it is selected or sent: a path to
+    /// nothing on this machine, for an engine with stores. A bare name with
+    /// no file beside the layout goes as it is (a name of the engine's
+    /// store); an engine with no stores gets the layout as it is; one that
+    /// shares this file system gets relative paths made absolute against the
+    /// layout's folder.
+    #[test]
+    fn an_imported_layout_names_only_filters_the_engine_can_read() {
+        let state = std::sync::Arc::new(super::super::tests::state());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.json");
+        let wait = std::time::Duration::from_secs(10);
+        let import = |filter: &str| {
+            let mut layout = fixture_layout();
+            layout.speakers[0].correction_filter = Some(filter.to_owned());
+            write_export(&state, path.clone(), layout)
+                .recv_timeout(wait)
+                .unwrap()
+                .unwrap();
+            read_import(&state, path.clone(), false)
+                .recv_timeout(wait)
+                .unwrap()
+        };
+        let missing = dir.path().join("gone").join("room.wav");
+        let missing = missing.to_str().unwrap();
+        // No engine, or one without stores: as before.
+        assert_eq!(
+            import(missing).unwrap().speakers[0]
+                .correction_filter
+                .as_deref(),
+            Some(missing)
+        );
+        // An engine with stores, on another machine.
+        state.inner.lock().unwrap().app.producer_capabilities =
+            Some(serde_json::json!({ "contractRevision": 13 }));
+        let refused = import(missing).unwrap_err();
+        assert!(refused.starts_with("Layout import refused"), "{refused}");
+        assert!(state.read().app.layouts.is_empty());
+        let kept = import("room.wav").unwrap();
+        assert_eq!(
+            kept.speakers[0].correction_filter.as_deref(),
+            Some("room.wav")
+        );
+        // A file of this machine's that is gone is not replaced by one of
+        // the same name next to the layout (only a path written for another
+        // system is: `foreign_path`).
+        std::fs::write(dir.path().join("room.wav"), b"RIFF").unwrap();
+        let refused = import(missing).unwrap_err();
+        assert!(refused.contains("is not on this machine"), "{refused}");
+        std::fs::remove_file(dir.path().join("room.wav")).unwrap();
+
+        // On this machine: a relative path is the layout folder's.
+        *state.stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
+        let shared = import("filters/room.wav").unwrap();
+        assert_eq!(
+            shared.speakers[0].correction_filter.as_deref(),
+            Some(dir.path().join("filters/room.wav").to_str().unwrap())
+        );
+        assert_eq!(
+            import("room.wav").unwrap().speakers[0]
+                .correction_filter
+                .as_deref(),
+            Some("room.wav"),
+            "a bare name is the engine's store's"
+        );
+        if !cfg!(windows) {
+            assert_eq!(
+                import(r"C:\x\room.wav").unwrap().speakers[0]
+                    .correction_filter
+                    .as_deref(),
+                Some(r"C:\x\room.wav"),
+                "another system's path is left alone"
+            );
+        }
+    }
+
+    /// A path written for the other system is told apart from this one's.
+    #[test]
+    fn a_path_from_another_system_is_recognised() {
+        assert!(!foreign_path("room.wav"));
+        assert!(!foreign_path("filters/room.wav"));
+        if cfg!(windows) {
+            assert!(foreign_path("/home/u/room.wav"));
+            assert!(!foreign_path(r"C:\x\room.wav"));
+            assert!(!foreign_path(r"\\server\share\room.wav"));
+        } else {
+            assert!(foreign_path(r"C:\x\room.wav"));
+            assert!(foreign_path(r"\\server\share\room.wav"));
+            assert!(!foreign_path("/home/u/room.wav"));
+        }
     }
 
     #[test]

@@ -255,7 +255,20 @@ reason.
   file system the chosen file is uploaded to the matching store and
   referenced by name (`core/src/host/commands/engine_files.rs`: HRTF and
   BRIR sets, correction filters, test clips); otherwise the path is sent,
-  as today. The scriptable backend's files keep their own editor and store.
+  as today. The name is the file's own, tagged with where it is on this
+  machine (`correction-1a2b3c4d.wav`), so two local files of the same name
+  stay two files in the store, and choosing the same file again replaces
+  it. The tag follows the path, not the content: the same file picked from
+  another folder (a moved cache, a dated copy) is a new entry, and the
+  stores are not pruned yet; files uploaded before the tag keep their plain
+  names. Whether the engine shares the file system is one decision for every
+  picker (`engine_shares_files_now`): its local role, and its locality
+  proof when it gives one, never a loopback address alone. The renderer
+  panel's file parameters, the script editor and the bridge picker follow
+  it too. An imported layout's correction filters are uploaded the same
+  way before the layout is submitted, or the import is refused before
+  Studio selects it. The scriptable backend's files keep their own editor
+  and store.
 - Studio shows the role it was paired with (the connection panel), but
   in 0.8.0 it does not yet disable the controls that role cannot send: they
   stay enabled, the engine refuses them with `not_allowed`, and Studio

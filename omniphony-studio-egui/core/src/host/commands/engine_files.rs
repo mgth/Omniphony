@@ -5,7 +5,9 @@
 //! The engine keeps `hrtf/`, `filters/` and `clips/` under its config
 //! directory and takes a bare file name wherever it takes a path. So a file
 //! picked here for an engine on another machine is sent whole
-//! (`/control/file/upload/*`), then named.
+//! (`/control/file/upload/*`), then named: by its own name tagged with where
+//! it is on this machine ([`store_name`]), so files of the same name from
+//! different folders never replace one another in a store.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -144,23 +146,26 @@ pub fn probe_reads_back(path: &str, token: &str) -> bool {
     read.is_ok() && found == token.as_bytes()
 }
 
+/// Whether the engine takes a path from this Studio at all: only from its
+/// local role, an unauthenticated connection from its own machine. Never
+/// over an authenticated link (paired, or still open after Forget), nor to
+/// an address that is not loopback, whose raw datagrams the engine gives
+/// the operator role even when it is this machine.
+fn local_role(state: &SharedState) -> bool {
+    let target = *state.stats.target.lock().unwrap();
+    target.is_some_and(|target| super::remote::target_on_this_machine(state, target))
+        && state.stats.remote.session().role.is_none()
+}
+
 /// Whether a path chosen here can be handed to the engine as it is: never
 /// to a paired engine (its authenticated link takes no path from any
 /// role but the engine's own machine's local connection: Studio uploads);
 /// otherwise the engine's own proof when it gives one, read here once per
 /// capabilities, never under the model's lock; failing that its address,
-/// as before.
+/// as before. May read the probe: off the UI thread, or see
+/// [`engine_shares_files_now`].
 pub fn engine_shares_files(state: &SharedState) -> bool {
-    // The engine takes a path only from its local role: an unauthenticated
-    // connection from its own machine. Never over an authenticated link
-    // (paired, or still open after Forget), nor to an address that is not
-    // loopback, whose raw datagrams the engine gives the operator role
-    // even when it is this machine.
-    let target = *state.stats.target.lock().unwrap();
-    let local_role = target
-        .is_some_and(|target| super::remote::target_on_this_machine(state, target))
-        && state.stats.remote.session().role.is_none();
-    if !local_role {
+    if !local_role(state) {
         return false;
     }
     let (known, probe) = {
@@ -182,10 +187,51 @@ pub fn engine_shares_files(state: &SharedState) -> bool {
     true
 }
 
+/// [`engine_shares_files`], reading nothing on the calling thread: what
+/// draw code asks before offering a file picker, and what a picked path is
+/// checked against before it is sent. While the engine's probe has not
+/// been read yet, no (an upload, or no picker); the read is started on a
+/// worker then, and the UI woken when its answer is in.
+pub fn engine_shares_files_now(state: &SharedState) -> bool {
+    if !local_role(state) {
+        return false;
+    }
+    let mut inner = state.inner.lock().unwrap();
+    if let Some(shares) = inner.engine_shares_files {
+        return shares;
+    }
+    let Some(probe) = inner.locality_probe.clone() else {
+        return true;
+    };
+    if inner.locality_check.as_ref() != Some(&probe) {
+        inner.locality_check = Some(probe.clone());
+        drop(inner);
+        let live = Arc::clone(&state.inner);
+        let wake = state.waker.clone();
+        let started = state.jobs_start(move || {
+            let shares = probe_reads_back(&probe.0, &probe.1);
+            let mut inner = live.lock().unwrap();
+            if inner.locality_probe.as_ref() == Some(&probe) {
+                inner.engine_shares_files = Some(shares);
+            }
+            if inner.locality_check.as_ref() == Some(&probe) {
+                inner.locality_check = None;
+            }
+            drop(inner);
+            wake();
+        });
+        if started.is_err() {
+            // Shutting down: asked again next time, if there is one.
+            state.inner.lock().unwrap().locality_check = None;
+        }
+    }
+    false
+}
+
 /// Whether a file picked here can reach the engine at all: by its path, or
 /// uploaded into a store, which an engine from contract revision 13 has.
 pub fn can_use_picked_files(state: &SharedState) -> bool {
-    engine_shares_files(state)
+    engine_shares_files_now(state)
         || state
             .inner
             .lock()
@@ -244,7 +290,8 @@ impl FileUse {
 /// engine's store on a worker, then selected by name; a failure is logged,
 /// and the engine's own refusal arrives on `/state/file/upload`.
 pub fn use_file(state: &Arc<SharedState>, purpose: FileUse, path: String) {
-    if engine_shares_files(state) {
+    // Asked on the UI thread, which reads nothing.
+    if engine_shares_files_now(state) {
         // A choice too: an upload still under way loses to it.
         choose(state, purpose.setting(), |_| purpose.select(state, path));
         return;
@@ -254,6 +301,15 @@ pub fn use_file(state: &Arc<SharedState>, purpose: FileUse, path: String) {
     let ticket = upload_ticket(state, purpose.setting());
     let worker = Arc::clone(state);
     let started = state.jobs_start(move || {
+        // Chosen while the engine's locality proof was still being read:
+        // read now, here, and an engine that shares this file system gets
+        // the path after all (one with no stores could take nothing else).
+        if engine_shares_files(&worker) {
+            if !ticket.enact(&worker, || purpose.select(&worker, path.clone())) {
+                super::app::push_log(&worker, "info", "upload", format!("{path}: {SUPERSEDED}"));
+            }
+            return;
+        }
         match upload(&worker, purpose.store(), Path::new(&path), ticket) {
             // Stored, but chosen over since: the newer choice stands.
             Ok((name, _)) => {
@@ -362,13 +418,52 @@ fn open_source(path: &Path) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
-/// The name a file takes in a store: its own file name.
-fn store_name(path: &Path) -> Result<String, String> {
-    path.file_name()
+/// The longest name a store takes (the engine's `MAX_NAME_BYTES`).
+const MAX_STORE_NAME_BYTES: usize = 255;
+
+/// The name the file at `path` on this machine takes in a store: its own
+/// file name, tagged with where it is (`correction-1a2b3c4d.wav`). Two files
+/// of the same name in different folders (`left/correction.wav`,
+/// `right/correction.wav`) are then two files in the store, not one
+/// replacing the other under every speaker that uses it; choosing the same
+/// file again gives the same name, so it replaces itself there, and what
+/// reads it is reloaded. Taken from the path alone, reading nothing: the
+/// SOFA browser finds its active row with it. The tag is the first 32 bits
+/// of the SHA-384 of the absolute path (compared as Windows compares names
+/// there): a name, not a check of the content.
+pub fn store_name(path: &Path) -> Result<String, String> {
+    let file = path
+        .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| format!("{}: no file name", path.display()))
+        .ok_or_else(|| format!("{}: no file name", path.display()))?;
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut key = absolute.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        key = key.replace('/', "\\").to_lowercase();
+    }
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA384, key.as_bytes());
+    let tag: String = digest.as_ref()[..4]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let (stem, extension) = match file.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
+        _ => (file, None),
+    };
+    // Within what a store name may be: the stem gives way, and is never left
+    // ending as Windows would not keep it.
+    let room =
+        MAX_STORE_NAME_BYTES.saturating_sub(tag.len() + 1 + extension.map_or(0, |e| e.len() + 1));
+    let mut end = stem.len().min(room);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let stem = stem[..end].trim_end_matches(['.', ' ']);
+    Ok(match extension {
+        Some(extension) => format!("{stem}-{tag}.{extension}"),
+        None => format!("{stem}-{tag}"),
+    })
 }
 
 /// Send the file at `path` into the engine's `store`, in chunks read from
@@ -858,6 +953,27 @@ pub fn request_list(state: &SharedState, store: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two files of one name in two folders take two names in a store; the
+    /// same file always takes the same one; a name stays one a store takes.
+    #[test]
+    fn a_store_name_tells_files_of_the_same_name_apart() {
+        let root = std::env::temp_dir();
+        let left = root.join("left").join("correction.wav");
+        let right = root.join("right").join("correction.wav");
+        let name = |path: &Path| store_name(path).unwrap();
+        assert_ne!(name(&left), name(&right));
+        assert_eq!(name(&left), name(&left.clone()));
+        assert!(name(&left).starts_with("correction-"), "{}", name(&left));
+        assert!(name(&left).ends_with(".wav"));
+        assert_eq!(name(&left).len(), "correction-".len() + 8 + ".wav".len());
+        assert!(name(&root.join("noext")).starts_with("noext-"));
+        let long = root.join(format!("{}.sofa", "é".repeat(200)));
+        let long = name(&long);
+        assert!(long.len() <= MAX_STORE_NAME_BYTES, "{}", long.len());
+        assert!(long.ends_with(".sofa"));
+        assert!(store_name(Path::new("/")).is_err());
+    }
 
     #[test]
     fn a_file_goes_out_in_numbered_chunks_sized_for_the_link() {

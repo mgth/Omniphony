@@ -224,16 +224,20 @@ pub fn host_is_local(host: &str) -> bool {
         || host.starts_with("127.")
 }
 
-/// Whether the active transport target is loopback, so the renderer shares this
-/// machine's filesystem. The native Browse dialog returns a path in this machine's
-/// namespace, so the UI only offers it for editable file params when this is true;
-/// editing a remote renderer's files still works through the OSC content channel.
+/// Whether the renderer shares this machine's file system, as every path
+/// picker decides it ([`engine_files::engine_shares_files_now`]): its local
+/// role, and its locality proof when it gives one. A loopback address alone
+/// is not enough: through an SSH tunnel it is another machine. The native
+/// Browse dialog returns a path in this machine's namespace, so the UI only
+/// offers it for editable file params when this is true; editing a remote
+/// renderer's files still works through the OSC content channel.
 ///
 /// Never for a paired renderer: its authenticated link takes no path, even
 /// through a tunnel to loopback.
+///
+/// [`engine_files::engine_shares_files_now`]: super::engine_files::engine_shares_files_now
 pub fn renderer_is_local(state: &SharedState) -> bool {
-    let target = *state.stats.target.lock().unwrap();
-    target.is_some_and(|target| super::remote::target_on_this_machine(state, target))
+    super::engine_files::engine_shares_files_now(state)
 }
 
 pub fn set_host_switches(
@@ -875,6 +879,38 @@ mod reconnect_tests {
             error: None,
         });
         assert!(!engine_shares_files(&state), "an authenticated stream");
+    }
+
+    /// On loopback, an engine whose locality probe cannot be read back here
+    /// (a tunnel to another machine) is not handed a path by any picker:
+    /// the renderer panel's, the bridge picker's, the script editor's and
+    /// their final check all decide as the media pickers do. Nothing is read
+    /// on the asking thread; the answer comes from a worker.
+    #[test]
+    fn every_path_picker_follows_the_engines_locality_proof() {
+        use crate::host::commands::engine_files::{engine_shares_files, engine_shares_files_now};
+        let state = crate::host::commands::tests::state();
+        *state.stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
+        assert!(renderer_is_local(&state), "no probe: the address decides");
+        state.inner.lock().unwrap().locality_probe = Some((
+            std::env::temp_dir()
+                .join("omniphony-no-such-probe")
+                .to_string_lossy()
+                .into_owned(),
+            "token".into(),
+        ));
+        assert!(!renderer_is_local(&state), "not known yet: no picker");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state.inner.lock().unwrap().engine_shares_files.is_none() {
+            assert!(std::time::Instant::now() < deadline, "probe never read");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!engine_shares_files_now(&state));
+        assert!(!engine_shares_files(&state));
+        assert!(!renderer_is_local(&state));
+        assert!(!crate::host::commands::bridges::Snapshot::read(&state).local);
+        let token = super::super::layout_io::SessionToken::new(&state);
+        assert_eq!(token.with_local_target(&state, || 1), None);
     }
 
     #[test]

@@ -223,6 +223,9 @@ pub struct Live {
     /// read off the event loop by `engine_files::engine_shares_files`,
     /// which then fills `engine_shares_files`.
     pub locality_probe: Option<(String, String)>,
+    /// The probe being read off the UI thread for
+    /// `engine_files::engine_shares_files_now`, while it is.
+    pub locality_check: Option<(String, String)>,
     pub backend_file_content: Option<BackendFile>,
     pub backend_file_error: Option<BackendFileError>,
 }
@@ -635,6 +638,7 @@ impl Live {
             upload_refusals: std::collections::VecDeque::new(),
             upload_refusal_seq: 0,
             engine_shares_files: None,
+            locality_check: None,
             locality_probe: None,
             backend_file_content: None,
             backend_file_pending: None,

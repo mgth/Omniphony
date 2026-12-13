@@ -261,11 +261,12 @@ pub fn import_local(dir: &Path, src: &Path) -> Result<PathBuf, String> {
 }
 
 /// Select the SOFA file at `path` by its path when the renderer shares this
-/// file system (`engine_files::engine_shares_files`). `false` when it does
+/// file system (`engine_files::engine_shares_files_now`: the browser asks on
+/// the UI thread, which reads nothing). `false` when it does
 /// not: the file must be sent to it ([`upload_to_renderer`]), a path on this
 /// machine meaning nothing there, and refused over a paired link.
 pub fn activate_if_shared(state: &SharedState, path: &Path) -> bool {
-    if !super::engine_files::engine_shares_files(state) {
+    if !super::engine_files::engine_shares_files_now(state) {
         return false;
     }
     // A choice too: an upload still under way loses to it.
@@ -288,7 +289,7 @@ pub fn activate_if_shared_as(
     path: &Path,
     ticket: super::engine_files::UploadTicket,
 ) -> Option<bool> {
-    if !super::engine_files::engine_shares_files(state) {
+    if !super::engine_files::engine_shares_files_now(state) {
         return None;
     }
     // A choice made effective now: an older HRIR transfer still under way
@@ -318,6 +319,17 @@ pub fn upload_to_renderer(
 ) -> Result<u32, String> {
     if path.parent() != Some(dir) {
         return Err("upload source must be a cached file".into());
+    }
+    // Chosen while the engine's locality proof was still being read
+    // (`activate_if_shared` reads nothing): read now, on this worker, and an
+    // engine that shares this file system gets the path after all, as an
+    // engine with no stores needs.
+    if super::engine_files::engine_shares_files(state) {
+        return if ticket.enact(state, || select_path(state, path)) {
+            Ok(0)
+        } else {
+            Err(super::engine_files::SUPERSEDED.to_string())
+        };
     }
     // An engine with stores (contract revision 13): the file goes into its
     // `hrtf` store, read from disk as it is sent, then is selected by name.
@@ -843,6 +855,9 @@ mod tests {
                 stats.clone(),
                 Arc::new(|| {}),
             ));
+            // An engine on another machine, reached on loopback (a tunnel):
+            // the file is sent, not named by its path here.
+            state.inner.lock().unwrap().engine_shares_files = Some(false);
             Self {
                 stats,
                 state,
