@@ -265,9 +265,14 @@ reason.
   picker (`engine_shares_files_now`): its local role, and its locality
   proof when it gives one, never a loopback address alone. The renderer
   panel's file parameters, the script editor and the bridge picker follow
-  it too. An imported layout's correction filters are uploaded the same
-  way before the layout is submitted, or the import is refused before
-  Studio selects it. The scriptable backend's files keep their own editor
+  it too. Studio uploads only a file the user picks, never one a document
+  names: an imported layout (which someone else may have written) is
+  checked, before anything is submitted or selected, against the engine's
+  filter store as it lists it then, and refused, naming every speaker and
+  file, when any of its correction filters is a path or a name the store
+  lacks (also for an engine on this machine that cannot read Studio's
+  files, in a container say, though it would take a path from here), or
+  when Studio is not an admin there. The scriptable backend's files keep their own editor
   and store.
 - Studio shows the role it was paired with (the connection panel), but
   in 0.8.0 it does not yet disable the controls that role cannot send: they

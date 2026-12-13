@@ -228,9 +228,44 @@ fn foreign_path(path: &str) -> bool {
     }
 }
 
-/// Make the correction filters an imported layout names ones the engine can
-/// read, before anything is submitted or selected: on a worker, as it may
-/// upload.
+/// How long an import waits for the engine to list its filter store.
+const STORE_LISTING_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The files of the engine's `store` as it lists them now: asked for, then
+/// awaited on this worker for up to `patience`. `None` when no list came.
+fn fresh_store_listing(
+    state: &SharedState,
+    store: &str,
+    patience: std::time::Duration,
+) -> Option<std::collections::HashSet<String>> {
+    // What an earlier list said may be another engine's, or out of date:
+    // not taken for an answer, but put back if none comes (what the panels
+    // show of the store).
+    let earlier = state.inner.lock().unwrap().engine_files.remove(store);
+    super::engine_files::request_list(state, store);
+    let deadline = std::time::Instant::now() + patience;
+    loop {
+        {
+            let mut inner = state.inner.lock().unwrap();
+            if let Some(files) = inner.engine_files.get(store) {
+                return Some(files.iter().map(|file| file.name.clone()).collect());
+            }
+            if std::time::Instant::now() >= deadline {
+                if let Some(earlier) = earlier {
+                    inner.engine_files.insert(store.to_owned(), earlier);
+                }
+                return None;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Check the correction filters an imported layout names against what the
+/// engine can read, before anything is submitted or selected: on a worker,
+/// as it waits for the engine. Nothing is read or sent from this machine on
+/// the layout's say: a layout is a document someone else may have written,
+/// and only a file the user picks is ever uploaded.
 ///
 /// - Sharing this machine's file system, the engine reads them where they
 ///   are: a relative path is made absolute against the layout file's folder
@@ -238,101 +273,106 @@ fn foreign_path(path: &str) -> bool {
 ///   written for another system is left as it is.
 /// - An engine with no stores (before contract revision 13), or none
 ///   connected, gets the layout as it is, as before.
-/// - Otherwise it takes only names in its `filters` store from here. A path
-///   to a file on this machine (relative ones against the layout's folder),
-///   or, for a path written for another system (a layout exported there),
-///   a file of the same name next to the layout, is uploaded and named by
-///   what it was stored as; a bare name with no such file goes as it is, a name of the
-///   engine's store (which the engine checks). A path to nothing here is
-///   refused, with the layout, rather than have the engine refuse the whole
-///   replacement after Studio selected it.
-///
-/// Each file is sent once however many speakers name it. The uploads go
-/// under the speakers' own choices (a later choice for one wins), and like
-/// every upload end any other still under way.
+/// - Otherwise it takes only names its `filters` store holds (also an
+///   engine on this machine that cannot read this Studio's files, in a
+///   container say, though it would take a path from here). Every
+///   reference is checked against the store as the engine lists it now, all
+///   at once, and the import is refused before anything changes, naming each
+///   speaker and file, when any is a path or a name the store lacks: the
+///   engine would refuse the whole layout after Studio selected it. Names
+///   are compared exactly: a name differing only in case, which an engine
+///   on Windows would find, is refused too (the safe side). Only an admin
+///   sets filters from another machine; anyone else is refused at once.
 fn resolve_imported_filters(
     state: &std::sync::Arc<SharedState>,
     layout_file: &Path,
     layout: &mut Layout,
 ) -> Result<(), String> {
+    resolve_imported_filters_within(state, layout_file, layout, STORE_LISTING_PATIENCE)
+}
+
+fn resolve_imported_filters_within(
+    state: &SharedState,
+    layout_file: &Path,
+    layout: &mut Layout,
+    patience: std::time::Duration,
+) -> Result<(), String> {
     use super::engine_files::{self, STORE_FILTERS};
     let folder = layout_file.parent().unwrap_or(Path::new("."));
-    let filters = || {
-        layout
-            .speakers
-            .iter()
-            .enumerate()
-            .filter_map(|(index, speaker)| {
-                speaker
-                    .correction_filter
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|filter| !filter.is_empty())
-                    .map(|filter| (index, filter.to_owned()))
-            })
-    };
+    let filters: Vec<(usize, String)> = layout
+        .speakers
+        .iter()
+        .enumerate()
+        .filter_map(|(index, speaker)| {
+            speaker
+                .correction_filter
+                .as_deref()
+                .map(str::trim)
+                .filter(|filter| !filter.is_empty())
+                .map(|filter| (index, filter.to_owned()))
+        })
+        .collect();
+    if filters.is_empty() {
+        return Ok(());
+    }
     if engine_files::engine_shares_files(state) {
-        let absolute: Vec<(usize, String)> = filters()
-            .filter(|(_, filter)| {
-                Path::new(filter).is_relative() && !is_bare_name(filter) && !foreign_path(filter)
-            })
-            .map(|(index, filter)| (index, folder.join(&filter).to_string_lossy().into_owned()))
-            .collect();
-        for (index, path) in absolute {
-            layout.speakers[index].correction_filter = Some(path);
+        for (index, filter) in filters {
+            if Path::new(&filter).is_relative() && !is_bare_name(&filter) && !foreign_path(&filter)
+            {
+                layout.speakers[index].correction_filter =
+                    Some(folder.join(&filter).to_string_lossy().into_owned());
+            }
         }
         return Ok(());
     }
     if !engine_files::can_use_picked_files(state) {
         return Ok(());
     }
-    let mut sent: std::collections::HashMap<std::path::PathBuf, String> = Default::default();
-    for (index, filter) in filters().collect::<Vec<_>>() {
-        let bare = is_bare_name(&filter);
-        let named = folder.join(&filter);
-        // Its own name, next to the layout: for a layout exported on another
-        // system only, never in place of a file of this machine's that is
-        // gone.
-        let beside = filter
-            .rsplit(['/', '\\'])
-            .next()
-            .filter(|name| foreign_path(&filter) && is_bare_name(name))
-            .map(|name| folder.join(name));
-        let local = if named.is_file() {
-            named
-        } else if let Some(beside) = beside.filter(|beside| beside.is_file()) {
-            beside
-        } else if bare {
-            continue;
-        } else {
+    // Only an admin sets correction filters from another machine (the
+    // engine's remote policy), and only an admin is given the store's list:
+    // anyone else is told so now, not after waiting for a list.
+    let role = state.stats.remote.session().role;
+    let on_this_machine = state
+        .stats
+        .target
+        .lock()
+        .unwrap()
+        .is_some_and(|target| super::remote::target_on_this_machine(state, target));
+    match role.as_deref() {
+        Some("admin") => {}
+        None if on_this_machine => {}
+        other => {
             return Err(format!(
-                "Layout import refused: speaker {}: correction filter {filter} is not on this \
-                 machine, and the engine takes no path from here",
-                layout.speakers[index].id
+                "Layout import refused: it names correction filters, which only an admin can \
+                 set from another machine; this Studio is {}",
+                match other {
+                    Some(role) => format!("paired with the engine as {role}"),
+                    None => "not paired with the engine".to_owned(),
+                }
             ));
-        };
-        let name = match sent.get(&local) {
-            Some(name) => name.clone(),
-            None => {
-                let ticket = engine_files::upload_ticket(
-                    state,
-                    crate::osc::Setting::CorrectionFilter(index as i32),
-                );
-                let (name, _) = engine_files::upload(state, STORE_FILTERS, &local, ticket)
-                    .map_err(|error| {
-                        format!(
-                            "Layout import refused: speaker {}: correction filter {filter} not \
-                             sent to the engine: {error}",
-                            layout.speakers[index].id
-                        )
-                    })?;
-                sent.insert(local, name.clone());
-                name
-            }
-        };
-        layout.speakers[index].correction_filter = Some(name);
+        }
     }
-    Ok(())
+    let Some(stored) = fresh_store_listing(state, STORE_FILTERS, patience) else {
+        return Err(
+            "Layout import refused: the engine did not list its correction filters, so the \
+             layout's could not be checked"
+                .into(),
+        );
+    };
+    let missing: Vec<String> = filters
+        .iter()
+        .filter(|(_, filter)| !(is_bare_name(filter) && stored.contains(filter.as_str())))
+        .map(|(index, filter)| format!("speaker {}: {filter}", layout.speakers[*index].id))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Layout import refused: the engine does not have these correction filters, and Studio \
+         sends a file only when you pick it. Remove them from the layout file (or name filters \
+         the engine has), import it, then choose those speakers' files with the file picker. {}",
+        missing.join("; ")
+    ))
 }
 
 pub fn write_export(
@@ -750,24 +790,10 @@ mod tests {
                 .as_deref(),
             Some(missing)
         );
-        // An engine with stores, on another machine.
+        // An engine with stores on another machine: every reference is
+        // checked against its store as listed now (see the test below).
         state.inner.lock().unwrap().app.producer_capabilities =
             Some(serde_json::json!({ "contractRevision": 13 }));
-        let refused = import(missing).unwrap_err();
-        assert!(refused.starts_with("Layout import refused"), "{refused}");
-        assert!(state.read().app.layouts.is_empty());
-        let kept = import("room.wav").unwrap();
-        assert_eq!(
-            kept.speakers[0].correction_filter.as_deref(),
-            Some("room.wav")
-        );
-        // A file of this machine's that is gone is not replaced by one of
-        // the same name next to the layout (only a path written for another
-        // system is: `foreign_path`).
-        std::fs::write(dir.path().join("room.wav"), b"RIFF").unwrap();
-        let refused = import(missing).unwrap_err();
-        assert!(refused.contains("is not on this machine"), "{refused}");
-        std::fs::remove_file(dir.path().join("room.wav")).unwrap();
 
         // On this machine: a relative path is the layout folder's.
         *state.stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
@@ -792,6 +818,128 @@ mod tests {
                 "another system's path is left alone"
             );
         }
+    }
+
+    /// For an engine with stores that does not share this file system, an
+    /// imported layout goes through only when every filter it names is in
+    /// the engine's store as listed now; otherwise it is refused before
+    /// anything changes, naming every speaker and file at once, and nothing
+    /// is read or sent from this machine on the layout's say (a file the
+    /// layout names that exists here stays unread). No list, no import.
+    #[test]
+    fn an_imported_layout_is_checked_whole_against_the_engines_store() {
+        use crate::osc::dispatch::EngineFile;
+        let state = std::sync::Arc::new(super::super::tests::state());
+        state.inner.lock().unwrap().app.producer_capabilities =
+            Some(serde_json::json!({ "contractRevision": 13 }));
+        let dir = tempfile::tempdir().unwrap();
+        let layout_file = dir.path().join("layout.json");
+        let here = dir.path().join("secret.wav");
+        std::fs::write(&here, b"RIFF").unwrap();
+        let layout_with = |filters: &[Option<&str>]| {
+            let mut layout = fixture_layout();
+            let template = layout.speakers[0].clone();
+            layout.speakers = filters
+                .iter()
+                .enumerate()
+                .map(|(index, filter)| {
+                    let mut speaker = template.clone();
+                    speaker.id = format!("S{index}");
+                    speaker.correction_filter = filter.map(str::to_owned);
+                    speaker
+                })
+                .collect();
+            layout
+        };
+        let short = std::time::Duration::from_millis(50);
+
+        // A pairing other than an admin's: refused at once.
+        state.stats.remote.set_session(crate::osc::secure::Session {
+            role: Some("operator".into()),
+            error: None,
+        });
+        let mut layout = layout_with(&[Some("room.wav")]);
+        let refused =
+            resolve_imported_filters_within(&state, &layout_file, &mut layout, short).unwrap_err();
+        assert!(refused.contains("only an admin"), "{refused}");
+        state.stats.remote.set_session(crate::osc::secure::Session {
+            role: Some("admin".into()),
+            error: None,
+        });
+
+        // No list from the engine: refused, even with an earlier list that
+        // had the file (another engine's, or out of date), which is kept for
+        // the panels.
+        state.inner.lock().unwrap().engine_files.insert(
+            crate::host::commands::engine_files::STORE_FILTERS.to_owned(),
+            vec![EngineFile {
+                name: "room.wav".into(),
+                bytes: 4,
+            }],
+        );
+        let mut layout = layout_with(&[Some("room.wav")]);
+        let refused =
+            resolve_imported_filters_within(&state, &layout_file, &mut layout, short).unwrap_err();
+        assert!(refused.contains("did not list"), "{refused}");
+        assert!(
+            state
+                .read()
+                .engine_files
+                .contains_key(crate::host::commands::engine_files::STORE_FILTERS)
+        );
+
+        // The engine lists `room.wav` while the import waits.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lister = {
+            let state = state.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    state.inner.lock().unwrap().engine_files.insert(
+                        crate::host::commands::engine_files::STORE_FILTERS.to_owned(),
+                        vec![EngineFile {
+                            name: "room.wav".into(),
+                            bytes: 4,
+                        }],
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            })
+        };
+        let patience = std::time::Duration::from_secs(5);
+        let mut layout = layout_with(&[Some("room.wav"), None, Some("room.wav")]);
+        let before = layout.clone();
+        resolve_imported_filters_within(&state, &layout_file, &mut layout, patience).unwrap();
+        let filters = |layout: &Layout| {
+            layout
+                .speakers
+                .iter()
+                .map(|speaker| speaker.correction_filter.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            filters(&layout),
+            filters(&before),
+            "held names go as they are"
+        );
+
+        let mut layout = layout_with(&[
+            Some("room.wav"),
+            Some(here.to_str().unwrap()),
+            Some("secret.wav"),
+            Some("other.wav"),
+        ]);
+        let before = layout.clone();
+        let refused = resolve_imported_filters_within(&state, &layout_file, &mut layout, patience)
+            .unwrap_err();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        lister.join().unwrap();
+        assert!(refused.starts_with("Layout import refused"), "{refused}");
+        for named in ["S1", "S2: secret.wav", "S3: other.wav"] {
+            assert!(refused.contains(named), "{named}: {refused}");
+        }
+        assert!(!refused.contains("S0"), "{refused}");
+        assert_eq!(filters(&layout), filters(&before), "nothing rewritten");
     }
 
     /// A path written for the other system is told apart from this one's.
