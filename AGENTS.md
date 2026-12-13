@@ -115,6 +115,15 @@ not follow it does not count, and the pull request waits.
   reply in the finding's thread (rule 6), which needs no commit; for a
   lasting risk, by adding it to "Accepted risks" in a reviewed change. An
   author never does either to settle their own finding.
+- CI skips a draft pull request (its jobs show as "<job> (draft, not run)",
+  which no branch rule accepts): it runs when the pull request is marked
+  ready for review. A draft from a branch of this repository with the
+  `local-review` label is reviewed by the local review queue, which marks it
+  ready once its review is clean; without the label, a draft is not reviewed.
+  To test such a draft on every platform anyway, run CI on its branch
+  (`gh workflow run ci.yml --ref <branch>`). A draft from a fork is never
+  reviewed or marked ready by the queue: its author marks it ready (CI then
+  runs here), or runs CI in their fork if it has Actions enabled.
 - A change that needs no review (CI configuration only, for instance) can
   carry the `review-waived` label, set by a maintainer. It covers the commit
   it was added on; after a push that changes the change, add it again.

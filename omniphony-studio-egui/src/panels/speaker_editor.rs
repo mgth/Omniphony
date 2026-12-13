@@ -829,7 +829,7 @@ impl StudioSpike {
         };
         let mut run = false;
         let mut cancel = false;
-        let modal = egui::Modal::new(egui::Id::new("delay-tool-confirm"))
+        let modal = egui::Modal::new(egui::Id::unique("delay-tool-confirm"))
             .frame(widgets::modal_frame())
             .show(ctx, |ui| {
                 ui.set_max_width(340.0);

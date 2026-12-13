@@ -33,11 +33,30 @@ memory-stats = "1"
 # Tauri host's; `rustls` rather than a system TLS stack so the three CI
 # targets build the same way.
 ureq = { version = "2", default-features = false, features = ["tls", "json", "gzip"] }
+# The TLS of those requests (host::https): TLS 1.3 with the hybrid
+# post-quantum key exchange, which only `aws-lc-rs` has among rustls'
+# providers. `ureq` still builds rustls with `ring`; the client configuration
+# names `aws-lc-rs`, so `ring` is never used. `prebuilt-nasm` spares a Windows
+# build NASM.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+# The roots `ureq` used to load itself, now passed to that configuration.
+webpki-roots = "1"
 # SOFA global attributes for the HRTF browser's licence line. Same pin as the
 # renderer (fix/no-debug-panics: a corrupt download is an error, not a panic,
 # in debug builds too); pure Rust, and without the default features it brings
 # no DSP (we read three strings, never convolve).
 sofar = { git = "https://github.com/mgth/sofar", rev = "26ca8670b09bd55febc19fbdd73be5af06825ddb", default-features = false }
+
+# The installed fonts, for the face that draws Han text in the UI language
+# (`fonts`). The version and features egui_system_font_provider uses, so the
+# frontend's build has one copy.
+fontique = { version = "0.13.0", default-features = false, features = ["system", "fontconfig-dlopen"] }
+# The parsers epaint loads a font with, to check a face before the frontend
+# installs it (egui panics on a configured font it cannot parse). Same
+# versions as epaint's.
+harfrust = "0.15.0"
+skrifa = "0.49.0"
 
 # The system's preferred UI languages, for the `auto` language on Windows
 # and macOS, where the POSIX locale variables are not set.
@@ -55,3 +74,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+# host::https's tests: a throwaway CA and server certificate.
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }

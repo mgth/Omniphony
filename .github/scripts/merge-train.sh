@@ -16,7 +16,8 @@
 # one that is red, still running or still under review has no chance yet and
 # keeps its place. The pull request on board carries the `merge-train` label.
 # Each tick, run on every push to main, every finished CI run, every
-# auto-merge enablement and on a schedule as a backstop, does at most one of:
+# auto-merge enablement, every review-gate run on a head the train waits for
+# (the gate starts it) and on a schedule as a backstop, does at most one of:
 #
 #   - on board and behind main: update it again (main moved under it);
 #   - on board, CI held for approval: approve it;
@@ -109,12 +110,12 @@ gate_state() { # <sha>
 
 # Starts a review-gate run for a head the train pushed: a push with the
 # workflow's token starts no pull_request_target event. Only review-gate.yml
-# writes the status, one run per commit at a time; its completion triggers a
-# tick.
+# writes the status, one run per commit at a time; once it has, it starts a
+# tick (the head is on board).
 #
 # At most one dispatch per head every gate_cooldown_minutes: a gate that keeps
-# exiting before it publishes would otherwise wake the train (workflow_run)
-# and be dispatched again, forever. Runs carry their head in their name.
+# exiting without a verdict would otherwise wake the train and be dispatched
+# again, forever. Runs carry their head in their name.
 gate_cooldown_minutes=30
 dispatch_gate() { # <number> <sha>
   local found since count last

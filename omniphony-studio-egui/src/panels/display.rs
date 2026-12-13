@@ -60,6 +60,7 @@ impl StudioSpike {
             // The renderer is not told: the language is this host's own, and
             // nothing on the wire carries a string the user reads.
             crate::i18n::set_locale(&choice);
+            self.fonts.apply(ui.ctx(), crate::i18n::active_locale());
             self.prefs.locale = Some(choice);
             self.mark_prefs_dirty();
         }

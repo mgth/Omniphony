@@ -12,7 +12,7 @@ version = "0.7.0"
 name = "omniphony-studio-egui"
 version.workspace = true
 edition = "2024"
-# egui 0.36 requires 1.95; the repo's default toolchain may be older, see
+# egui 0.38 requires 1.95; the repo's default toolchain may be older, see
 # rust-toolchain.toml next to this file.
 rust-version = "1.95"
 license = "GPL-3.0-or-later"
@@ -126,15 +126,22 @@ omniphony_geometry = { path = "../omniphony-renderer/omniphony_geometry" }
 
 # UI + windowing. wgpu is the only backend the spike supports: the whole point
 # is the wgpu paint callback that hosts the 3D viewport.
-eframe = { version = "0.36.2", default-features = false, features = [
+eframe = { version = "0.38.0", default-features = false, features = [
     "wgpu",
     "default_fonts",
     "x11",
     "wayland",
     "accesskit",
+    # Copy and paste. eframe enabled it itself up to 0.36; since 0.37 it is a
+    # feature, off with `default-features = false`.
+    "clipboard",
 ] }
-egui = "0.36.2"
-egui-wgpu = "0.36.2"
+egui = "0.38.0"
+egui-wgpu = "0.38.0"
+# The system's own font fallback (CJK and any script egui does not bundle),
+# installed by `ui::fonts` in the UI language. Not eframe's `system_fonts`
+# feature, which asks in the system locale.
+egui_system_font_provider = "0.38.0"
 # Must match egui-wgpu's wgpu major.
 wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
@@ -150,11 +157,6 @@ log = "0.4"
 env_logger = "0.11"
 # Native file dialogs (layout import/export), same crate as the Tauri host.
 rfd = "0.16"
-# The UI's HTTP client, for the GitHub release check (the core has its own
-# for the SOFA catalogue). Same crate and major as
-# the Tauri host's; `rustls` rather than a system TLS stack so the three CI
-# targets build the same way.
-ureq = { version = "2", default-features = false, features = ["tls", "json", "gzip"] }
 gltf = { version = "1.4.1", default-features = false, features = ["utils"] }
 
 [dev-dependencies]

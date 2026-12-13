@@ -7,11 +7,18 @@ name: Merge train
 # workflow_run, pull_request_target and schedule run this file as it is on
 # main, never a pull request's copy, and the tick checks out no pull request
 # code: it only reads state and calls the API.
+#
+# The review gate is not a trigger: it ran on every push, label and review of
+# every pull request, and the tick after it found nothing to do almost every
+# time (19 sampled ticks out of 19, 2026-12-08 to 12-11). Instead, the gate
+# starts the train (workflow_dispatch) when the head it judged is one the
+# train waits for. A CI run whose jobs all skipped (a draft's) has nothing to
+# report either: its tick is skipped.
 on:
   push:
     branches: [main]
   workflow_run:
-    workflows: [CI, Review gate]
+    workflows: [CI]
     types: [completed]
   pull_request_target:
     types: [auto_merge_enabled, auto_merge_disabled, closed]
@@ -20,10 +27,6 @@ on:
     - cron: '*/15 * * * *'
   workflow_dispatch:
 
-# Ticks run one after another: two at once could board two pull requests.
-concurrency:
-  group: merge-train
-  cancel-in-progress: false
 
 permissions:
   contents: write       # merge main into the pull request on board
@@ -34,6 +37,13 @@ permissions:
 
 jobs:
   tick:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'skipped'
+    # Ticks run one after another: two at once could board two pull requests.
+    # On the job, not the workflow: GitHub keeps one waiting run per group, and
+    # a skipped tick (a draft's CI) must not take the place of a waiting one.
+    concurrency:
+      group: merge-train
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
