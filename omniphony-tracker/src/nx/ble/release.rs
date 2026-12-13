@@ -3,7 +3,7 @@
 //! beside whatever runs meanwhile (a stream, a scan on another adapter) until
 //! BlueZ takes it. The process's exit ends them all anyway, with its bus
 //! connections. (A notification registration needs none: it goes with its
-//! own connection, [`super::Registration`].)
+//! own connection, [`super::link::Registration`].)
 
 use std::time::{Duration, Instant};
 

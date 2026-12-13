@@ -679,7 +679,7 @@ where
                     // if it came before the silence was noticed below.
                     let now = Instant::now();
                     if resumes(last_frame, now) && out.status().state != State::Stale {
-                        out.set_state(State::Stale, Some(DOZE_HINT.into()));
+                        out.set_state(State::Stale, Some(doze_message(battery.warning())));
                     }
                     last_frame = Some(now);
                     battery.begin();
@@ -706,7 +706,7 @@ where
         if last_frame.is_some_and(|at| at.elapsed() >= STALE_AFTER)
             && out.status().state != State::Stale
         {
-            out.set_state(State::Stale, Some(DOZE_HINT.into()));
+            out.set_state(State::Stale, Some(doze_message(battery.warning())));
         }
         out.tick(Instant::now());
         if start.as_ref().is_some_and(|t| t.is_finished()) {
@@ -724,10 +724,15 @@ where
             }
             battery.begin();
         }
-        // While a tracker that never streamed is said to be silent, each
-        // reading keeps that diagnosis, brought up to date with it.
-        let silent = last_frame.is_none() && idle_logged.is_some();
-        battery.collect(out, silent).await;
+        // While the session says why its tracker is not streaming (it never
+        // did, or it dozed), each reading keeps that diagnosis, brought up
+        // to date with it.
+        let silence = if last_frame.is_none() {
+            idle_logged.map(|_| Silence::NeverStarted)
+        } else {
+            (out.status().state == State::Stale).then_some(Silence::Dozing)
+        };
+        battery.collect(out, silence).await;
         // What an earlier session left registered, asked again beside the
         // stream.
         releases.poll();
@@ -838,15 +843,15 @@ impl Battery {
     }
 
     /// Publish a finished read, or start the next one when it is due. Costs
-    /// a flag check (or a clock read) otherwise. `silent`: see
+    /// a flag check (or a clock read) otherwise. `silence`: see
     /// [`publish_battery`].
-    async fn collect(&mut self, out: &mut Output, silent: bool) {
+    async fn collect(&mut self, out: &mut Output, silence: Option<Silence>) {
         match &self.task {
             Some(task) if task.is_finished() => {
                 let task = self.task.take().expect("matched Some");
                 let status = task.await.unwrap_or(BatteryStatus::Unreadable);
                 self.last_read = Instant::now();
-                publish_battery(&mut self.known, status, out, silent);
+                publish_battery(&mut self.known, status, out, silence);
             }
             Some(_) => {}
             None if self.begun && self.last_read.elapsed() >= BATTERY_REFRESH => self.spawn_read(),
@@ -881,14 +886,16 @@ const BATTERY_REFRESH: Duration = Duration::from_secs(60);
 /// reading keeps that reading: one failed GATT read on a live link is not a
 /// flat battery.
 ///
-/// `silent`: the session has said its tracker never streamed. The message
-/// stays that diagnosis, with the hint the reading known now calls for,
-/// whatever the reading (unchanged, invalid or unreadable included).
+/// `silence`: what the session has said about a tracker that is not
+/// streaming. The message stays that diagnosis, brought up to date with the
+/// reading known now, whatever the reading (unchanged, invalid or unreadable
+/// included): a tracker that never streamed gets the hint the battery calls
+/// for, a dozing one keeps the wake instruction, with the battery's warning.
 fn publish_battery(
     known: &mut Option<BatteryStatus>,
     status: BatteryStatus,
     out: &mut Output,
-    silent: bool,
+    silence: Option<Silence>,
 ) {
     if matches!(*known, Some(BatteryStatus::Ok(_))) && status == BatteryStatus::Unreadable {
         debug!("battery refresh failed — keeping the last reading");
@@ -901,7 +908,7 @@ fn publish_battery(
     }
     *known = Some(status);
     let warning = battery_warning(status);
-    let hint = silent.then(|| never_started_hint(Some(status)));
+    let hint = (silence == Some(Silence::NeverStarted)).then(|| never_started_hint(Some(status)));
     if let Some(hint) = hint.filter(|_| changed) {
         warn!(battery = %status, "still no orientation frame since connect. {hint}");
     }
@@ -914,12 +921,35 @@ fn publish_battery(
             s.message = Some(format!("connected but not streaming. {hint}"));
             return;
         }
+        if silence == Some(Silence::Dozing) {
+            s.message = Some(doze_message(warning));
+            return;
+        }
         match warning {
             Some(warning) => s.message = Some(warning.to_string()),
             None if before.is_some() && s.message.as_deref() == before => s.message = None,
             None => {}
         }
     });
+}
+
+/// Why a connected tracker is not streaming, as the session has said it:
+/// a battery reading brings that message up to date and never replaces it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Silence {
+    /// No pose since connect, and the session has said so.
+    NeverStarted,
+    /// The stream ran and went stale.
+    Dozing,
+}
+
+/// The status message of a stream gone stale: the wake instruction, with
+/// the battery's warning when it has one.
+fn doze_message(battery_warning: Option<&str>) -> String {
+    match battery_warning {
+        Some(warning) => format!("{DOZE_HINT}; {warning}"),
+        None => DOZE_HINT.into(),
+    }
 }
 
 /// A pose arrived. Entering `receiving` drops a doze or connect message but
@@ -1011,17 +1041,22 @@ mod tests {
             BatteryStatus::Ok(8),
             BatteryStatus::Unreadable,
         ] {
-            publish_battery(&mut known, status, &mut out, true);
+            publish_battery(&mut known, status, &mut out, Some(Silence::NeverStarted));
             assert_eq!(out.status().message.as_deref(), Some(&*low));
         }
         let mut known = None;
         for status in [BatteryStatus::Unreadable, BatteryStatus::Unreadable] {
-            publish_battery(&mut known, status, &mut out, true);
+            publish_battery(&mut known, status, &mut out, Some(Silence::NeverStarted));
             let hint = never_started_hint(Some(status));
             let said = format!("connected but not streaming. {hint}");
             assert_eq!(out.status().message.as_deref(), Some(&*said));
         }
-        publish_battery(&mut known, BatteryStatus::Ok(80), &mut out, true);
+        publish_battery(
+            &mut known,
+            BatteryStatus::Ok(80),
+            &mut out,
+            Some(Silence::NeverStarted),
+        );
         let good = format!(
             "connected but not streaming. {}",
             never_started_hint(Some(BatteryStatus::Ok(80)))
@@ -1035,29 +1070,74 @@ mod tests {
         let mut known = None;
         receiving(&mut out, None);
 
-        publish_battery(&mut known, BatteryStatus::Ok(21), &mut out, false);
+        publish_battery(&mut known, BatteryStatus::Ok(21), &mut out, None);
         assert_eq!(out.status().battery, Some(21));
         assert_eq!(out.status().message, None);
 
         // The gauge drops below the threshold while the link stays up.
-        publish_battery(&mut known, BatteryStatus::Ok(20), &mut out, false);
+        publish_battery(&mut known, BatteryStatus::Ok(20), &mut out, None);
         let low = battery_warning(BatteryStatus::Ok(20));
         assert_eq!(out.status().battery, Some(20));
         assert_eq!(out.status().message.as_deref(), low);
 
         // One failed refresh keeps the last good reading and its warning.
-        publish_battery(&mut known, BatteryStatus::Unreadable, &mut out, false);
+        publish_battery(&mut known, BatteryStatus::Unreadable, &mut out, None);
         assert_eq!(known, Some(BatteryStatus::Ok(20)));
         assert_eq!(out.status().battery, Some(20));
         assert_eq!(out.status().message.as_deref(), low);
 
         // Fresh batteries clear the warning it published, not another message.
-        publish_battery(&mut known, BatteryStatus::Ok(90), &mut out, false);
+        publish_battery(&mut known, BatteryStatus::Ok(90), &mut out, None);
         assert_eq!(out.status().battery, Some(90));
         assert_eq!(out.status().message, None);
         out.update(|s| s.message = Some("something else".into()));
-        publish_battery(&mut known, BatteryStatus::Ok(89), &mut out, false);
+        publish_battery(&mut known, BatteryStatus::Ok(89), &mut out, None);
         assert_eq!(out.status().message.as_deref(), Some("something else"));
+    }
+
+    #[test]
+    fn a_dozing_trackers_wake_hint_outlives_every_reading() {
+        let (mut out, _sink) = test_output();
+        let mut known = None;
+        let dozing = Some(Silence::Dozing);
+        receiving(&mut out, None);
+        out.set_state(State::Stale, Some(doze_message(None)));
+        // A first reading that lands late, then refreshes: unchanged,
+        // invalid, a failed read after a good one, and fresh batteries.
+        for status in [
+            BatteryStatus::Ok(12),
+            BatteryStatus::Ok(12),
+            BatteryStatus::Invalid(255),
+            BatteryStatus::Ok(12),
+            BatteryStatus::Unreadable,
+            BatteryStatus::Ok(90),
+        ] {
+            publish_battery(&mut known, status, &mut out, dozing);
+            let warning = known.and_then(battery_warning);
+            assert_eq!(
+                out.status().message,
+                Some(doze_message(warning)),
+                "{status}"
+            );
+            assert!(
+                out.status()
+                    .message
+                    .as_deref()
+                    .unwrap()
+                    .starts_with(DOZE_HINT)
+            );
+        }
+        // Low again, then poses resume: the ordinary warning is back alone.
+        publish_battery(&mut known, BatteryStatus::Ok(12), &mut out, dozing);
+        assert_eq!(
+            out.status().message,
+            Some(doze_message(battery_warning(BatteryStatus::Ok(12))))
+        );
+        receiving(&mut out, known.and_then(battery_warning));
+        assert_eq!(
+            out.status().message.as_deref(),
+            battery_warning(BatteryStatus::Ok(12))
+        );
     }
 
     #[test]

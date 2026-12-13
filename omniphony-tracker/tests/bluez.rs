@@ -1597,6 +1597,84 @@ fn a_silent_trackers_diagnosis_survives_the_battery_refresh() {
     assert!(last.contains(HINT), "{last}");
 }
 
+const DOZING: &str = "stream stopped — tracker dozing";
+const LOW: &str = "battery low — replace the batteries soon";
+const NOT_ANSWERING: &str = "battery gauge not answering";
+
+/// The message of the last status line.
+fn last_status(helper: &Helper) -> String {
+    let statuses = helper.statuses();
+    statuses.lines().last().unwrap_or_default().to_string()
+}
+
+/// A tracker that streamed and then dozed, whose first battery reading
+/// lands only once the stream is stale: the reading's warning joins the
+/// wake instruction rather than replacing it.
+fn a_late_reading_keeps_the_doze_hint(battery: u8, warning: &str) {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.battery = battery;
+        d.battery_delay = 6 * SECOND;
+    });
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    sim.edit("hci0", 1, |d| d.streaming = false);
+    wait(5 * SECOND, || helper.statuses().contains(DOZING)).expect("stale");
+    wait(10 * SECOND, || helper.statuses().contains(warning))
+        .unwrap_or_else(|| panic!("no battery warning\n{}\n{}", sim.log(), helper.statuses()));
+    std::thread::sleep(SECOND / 2);
+    let statuses = helper.statuses();
+    // The reading came after the stream went stale: the doze message was
+    // first said without it.
+    let stale = statuses
+        .lines()
+        .find(|l| l.contains(DOZING))
+        .unwrap_or_default();
+    assert!(
+        !stale.contains(warning),
+        "read before the stream went stale\n{statuses}"
+    );
+    let last = last_status(&helper);
+    assert!(last.contains(DOZING) && last.contains(warning), "{last}");
+}
+
+#[test]
+fn a_low_battery_read_late_keeps_the_doze_hint() {
+    a_late_reading_keeps_the_doze_hint(12, LOW);
+}
+
+#[test]
+fn an_invalid_battery_read_late_keeps_the_doze_hint() {
+    a_late_reading_keeps_the_doze_hint(255, NOT_ANSWERING);
+}
+
+/// The battery's next reading (a minute later) while the tracker dozes
+/// keeps the wake instruction; once poses resume, the ordinary warning is
+/// back alone.
+#[test]
+fn a_dozing_trackers_hint_survives_the_battery_refresh() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| d.battery = 12);
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    wait(5 * SECOND, || helper.statuses().contains(LOW)).expect("battery warning");
+    sim.edit("hci0", 1, |d| d.streaming = false);
+    wait(5 * SECOND, || helper.statuses().contains(DOZING)).expect("stale");
+    wait(75 * SECOND, || sim.calls("ReadValue hci0/01") >= 2).expect("battery read again");
+    std::thread::sleep(SECOND);
+    let last = last_status(&helper);
+    assert!(last.contains(DOZING) && last.contains(LOW), "{last}");
+    sim.edit("hci0", 1, |d| d.streaming = true);
+    let awake = Instant::now();
+    wait(2 * SECOND, || helper.poses_since(awake) > 0).expect("poses resume");
+    std::thread::sleep(SECOND / 2);
+    let last = last_status(&helper);
+    assert!(
+        last.contains("receiving") && last.contains(LOW) && !last.contains(DOZING),
+        "{last}"
+    );
+}
+
 /// A pose the OSC rate cap holds when its stream goes stale is not sent:
 /// at 0.475 Hz the second of two poses falls due 2.1 s after the first,
 /// past the stale delay (2 s), and goes with the stream. An undecodable

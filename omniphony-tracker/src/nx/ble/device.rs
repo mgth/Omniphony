@@ -98,8 +98,8 @@ pub struct ConnectOptions {
     pub name_contains: String,
     /// How long to look for the device before failing.
     pub scan_secs: u64,
-    /// Notification rate (Hz) requested in the start command. Ignored by
-    /// [`connect_raw`] (which sends no command). 50 default; ~100 max.
+    /// Notification rate (Hz) requested in the start command. 50 default;
+    /// ~100 max.
     pub rate_hz: u32,
 }
 
