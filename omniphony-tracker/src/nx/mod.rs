@@ -1,4 +1,5 @@
-//! `nx` source: the Waves Nx Head Tracker over Bluetooth LE (BlueZ on Linux).
+//! `nx` source: the Waves Nx Head Tracker over Bluetooth LE (BlueZ on Linux,
+//! WinRT on Windows).
 //!
 //! Ported from mgth/nx-tracker-osc (`nxosc`): scan, connect (waiting for a
 //! sleeping tracker), start the `a015` notification stream, decode the Q1.14
@@ -26,7 +27,7 @@ use error::NxError;
 /// *why*: see [`never_started_hint`].
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the start command waits for the stream to take notifications
-/// (BlueZ to list the characteristic). Never sent before: past it, the
+/// (under BlueZ, to list the characteristic). Never sent before: past it, the
 /// session ends (registration and link released) and is set up again.
 const TAKEN_WAIT: Duration = Duration::from_secs(5);
 /// Mid-stream silence after which the link is checked and the doze hint
@@ -397,7 +398,7 @@ async fn sessions(
                     // A start now would make the tracker stream into a watch
                     // that cannot take its notifications: set up again.
                     Some(Err(_)) => {
-                        warn!("BlueZ does not list the orientation characteristic — setting up again");
+                        warn!("the orientation characteristic's notifications cannot be taken yet — setting up again");
                         out.set_state(
                             State::Connecting,
                             Some("the orientation characteristic is not listed yet".into()),

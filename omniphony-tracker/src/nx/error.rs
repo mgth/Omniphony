@@ -3,13 +3,20 @@
 
 use thiserror::Error;
 
+/// Where the user finds the MAC address `--nx-address` takes.
+#[cfg(target_os = "linux")]
+const ADDRESS_SOURCE: &str = "as `bluetoothctl devices` shows it";
+#[cfg(not(target_os = "linux"))]
+const ADDRESS_SOURCE: &str = "as the helper logs it once it finds the tracker by name (or Windows shows it in Device Manager)";
+
 #[derive(Debug, Error)]
 pub enum NxError {
     #[error("no Bluetooth adapter found (is the adapter powered on?)")]
     NoAdapter,
 
     #[error(
-        "no tracker found with a name containing {0:?} — pass --nx-address with the MAC address `bluetoothctl devices` shows"
+        "no tracker found with a name containing {0:?} — pass --nx-address with its MAC address, {hint}",
+        hint = ADDRESS_SOURCE
     )]
     NotFound(String),
 
@@ -29,9 +36,12 @@ pub enum NxError {
     ServicesTimeout(u64),
 
     #[error("reading the device's state from BlueZ failed: {0}")]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Bus(String),
 
+    /// Only BlueZ lists adapters that come and go.
     #[error("the Bluetooth adapter was removed")]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     AdapterGone,
 
     #[error("the Bluetooth adapter {0} is powered off — not scanned")]

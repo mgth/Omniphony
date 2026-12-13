@@ -9,9 +9,9 @@ use, as an OSC sender (`--output osc`), built from this directory.
 
 Sources:
 
-- `nx`: the **Waves Nx Head Tracker** over Bluetooth LE, on Linux (BlueZ).
-  Not on Windows and macOS yet: there `--source nx` ends with an `error`
-  status.
+- `nx`: the **Waves Nx Head Tracker** over Bluetooth LE, on Linux (BlueZ)
+  and Windows (WinRT). Not on macOS yet: there `--source nx` ends with an
+  `error` status.
 - `sony`: the JSON feed of the third-party **Sony Head Tracker** app, one
   UTF-8 JSON datagram per sample on UDP `127.0.0.1:4243`.
 
@@ -23,7 +23,8 @@ cargo build --release --no-default-features  # sony only: no btleplug, tokio or 
 ```
 
 On Linux the `nx` feature (on by default) needs the D-Bus development files
-(`libdbus-1-dev` + `pkg-config` on Debian/Ubuntu, `dbus` on Arch).
+(`libdbus-1-dev` + `pkg-config` on Debian/Ubuntu, `dbus` on Arch). On
+Windows it needs nothing beyond the Rust toolchain.
 
 ## Usage
 
@@ -158,6 +159,21 @@ advertisements are taken only from BlueZ itself (the current owner of
 `org.bluez`, on the device's own objects): other applications cannot make the
 helper drop or release a link, output a pose, or take a sleeping tracker for
 an awake one.
+
+On Windows, pair the tracker once in Settings (Bluetooth & devices, Add
+device). Windows shares a tracker's link between the applications that use
+it: the helper's connection is its own, and closing it never takes the link
+from another application. It always releases what it holds when it leaves a
+tracker, and on exit: while held, with its notifications subscribed, Windows
+would bring the link back whenever the tracker advertises. A tracker that
+sleeps is not waited on as a pending connection (Windows keeps none): the
+helper asks again every two seconds until it wakes. A tracker another
+application holds connected has stopped advertising; the helper finds it
+among the devices Windows holds connected, by its Nx service, and by the
+name Windows has for it when `--nx-name` is not the default. The tracker's
+one output rate is still shared, as above. The helper never unsubscribes
+explicitly, which would write the tracker's notification configuration off
+for every application: its subscription goes with its hold on the device.
 
 The `a015` notification carries a unit quaternion as four little-endian
 `int16` in Q1.14 (`x, y, z, w`) followed by a constant `00 03`. The start

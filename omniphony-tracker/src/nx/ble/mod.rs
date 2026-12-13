@@ -34,6 +34,11 @@ pub mod uuids;
 #[cfg(target_os = "linux")]
 #[path = "bluez/mod.rs"]
 mod backend;
+#[cfg(windows)]
+#[path = "winrt/mod.rs"]
+mod backend;
+
+mod address;
 
 mod release;
 mod select;

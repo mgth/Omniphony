@@ -18,9 +18,10 @@ path = "src/main.rs"
 
 [features]
 default = ["nx"]
-# Waves Nx Head Tracker over Bluetooth LE, on Linux (BlueZ over D-Bus).
-# Pulls btleplug and tokio there; elsewhere it adds nothing, and `--source
-# nx` ends with an error. Without it the helper only has the `sony` source.
+# Waves Nx Head Tracker over Bluetooth LE, on Linux (BlueZ over D-Bus) and
+# Windows (WinRT). Pulls btleplug and tokio there; elsewhere it adds
+# nothing, and `--source nx` ends with an error. Without it the helper only
+# has the `sony` source.
 nx = [
     "dep:btleplug",
     "dep:tokio",
@@ -29,6 +30,7 @@ nx = [
     "dep:thiserror",
     "dep:bluez-async",
     "dep:dbus",
+    "dep:windows",
 ]
 
 [dependencies]
@@ -59,16 +61,22 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Wdk_Storage_FileSystem",
 ] }
+# The Nx source (WinRT): the system's name for a tracker it holds
+# connected, which btleplug only reads once this process connects. The same
+# `windows` btleplug uses.
+windows = { version = "0.62", features = ["Devices_Bluetooth", "Foundation"], optional = true }
 
-# The Nx source's Bluetooth stack: Linux only for now (the Windows and macOS
-# backends come later). Optional so a Sony-only build (no `nx`) needs no
+# The Nx source's Bluetooth stack: Linux and Windows for now (the macOS
+# backend comes later). Optional so a Sony-only build (no `nx`) needs no
 # D-Bus development files.
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 btleplug = { version = "0.13.5", optional = true }
 futures = { version = "0.3", optional = true }
 thiserror = { version = "2", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"], optional = true }
 uuid = { version = "1", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 # Errors built as btleplug's BlueZ backend reports them (tests), and the
 # device's own D-Bus object (ownership of its link, its services).
 bluez-async = { version = "0.9", optional = true }
