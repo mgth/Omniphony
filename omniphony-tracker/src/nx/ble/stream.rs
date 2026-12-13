@@ -2,8 +2,8 @@
 
 use futures::Stream;
 
-use super::device::Tracker;
-use super::link::DeviceLink;
+use super::backend::DeviceLink;
+use super::tracker::Tracker;
 
 /// One raw notification payload from `a015`.
 #[derive(Clone, Debug)]
@@ -11,9 +11,10 @@ pub struct Frame {
     pub bytes: Vec<u8>,
 }
 
-/// The `a015` notifications of a subscribed [`Tracker`], received by the
-/// watch of its device, from BlueZ alone ([`DeviceLink::frames`]), and the
-/// answer that they are taken: the start command goes after it.
+/// The `a015` notifications of a subscribed [`Tracker`], as its backend's
+/// link receives them ([`DeviceLink::frames`]; under BlueZ, from BlueZ
+/// alone), and the answer that they are taken: the start command goes after
+/// it.
 pub fn frames(
     tracker: &Tracker,
     link: &DeviceLink,

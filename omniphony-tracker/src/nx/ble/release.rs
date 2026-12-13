@@ -1,9 +1,10 @@
-//! What this process left registered with BlueZ and could not release yet: a
-//! discovery whose stop failed. Each is asked again, with a growing pause,
-//! beside whatever runs meanwhile (a stream, a scan on another adapter) until
-//! BlueZ takes it. The process's exit ends them all anyway, with its bus
-//! connections. (A notification registration needs none: it goes with its
-//! own connection, [`super::link::Registration`].)
+//! What this process left with the system's Bluetooth stack and could not
+//! release yet: a discovery whose stop failed, or a link made here whose
+//! disconnect failed. Each is asked again, with a growing pause, beside
+//! whatever runs meanwhile (a stream, a scan on another adapter) until the
+//! stack takes it. The process's exit ends the discoveries anyway (under
+//! BlueZ, with its bus connections). A notification registration needs none:
+//! it goes when its handle is dropped ([`super::subscribe`]).
 
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,7 @@ use tracing::debug;
 use super::{DeviceLink, Discovery};
 use crate::nx::NxError;
 
-/// How long BlueZ has to answer one release.
+/// How long the stack has to answer one release.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 /// The pause after a first failure, doubled after each next one up to
 /// [`MAX_BACKOFF`].
@@ -102,7 +103,7 @@ pub struct Releases {
 }
 
 impl Releases {
-    /// Keep `release` until BlueZ takes it; first asked at the next
+    /// Keep `release` until the stack takes it; first asked at the next
     /// [`Releases::poll`] or [`Releases::flush`].
     pub fn push(&mut self, release: Release) {
         self.queued.push(Queued {

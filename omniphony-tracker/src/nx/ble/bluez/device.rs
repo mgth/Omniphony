@@ -1,4 +1,5 @@
-//! Discovery, connection and the start handshake.
+//! BlueZ: the adapters, discovery, the connection to a possibly-asleep
+//! tracker and its notification registration.
 
 use std::time::{Duration, Instant};
 
@@ -8,28 +9,20 @@ use std::sync::{Arc, Mutex};
 
 use dbus::arg::PropMap;
 
-use btleplug::api::{
-    Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, PeripheralProperties,
-    WriteType,
-};
+use btleplug::api::{Central, Manager as _, Peripheral as _, PeripheralProperties};
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use tracing::{debug, info, warn};
 
 use super::discovery::Discovery;
 use super::link::{BluezBus, DeviceLink, Registration, Started};
-use super::release::{Release, Releases};
-use super::uuids;
+use crate::nx::ble::release::{Release, Releases};
+use crate::nx::ble::select::{CutShort, LIVE_FIRST, Look, choose, merge_matches, name_matches};
+use crate::nx::ble::tracker::{ConnectOptions, Held, Tracker};
 use crate::nx::error::NxError;
-use crate::shutdown::Shutdown;
 
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const OBJECT_MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
 const DEVICE: &str = "org.bluez.Device1";
-
-/// Default advertised-name substring used to recognise the tracker (the
-/// command line's default).
-#[cfg(test)]
-const DEFAULT_NAME: &str = "nx tracker";
 
 /// The device's MAC address, as `--nx-address` takes it.
 pub fn device_address(p: &Peripheral) -> String {
@@ -86,89 +79,6 @@ impl DeviceAddress {
     /// Whether `p` is the device this names.
     pub fn names(&self, p: &Peripheral) -> bool {
         p.address() == self.0
-    }
-}
-
-/// How to locate the tracker.
-#[derive(Clone, Debug)]
-pub struct ConnectOptions {
-    /// Exact device; takes precedence over `name_contains` when set.
-    pub address: Option<DeviceAddress>,
-    /// Case-insensitive substring the advertised name must contain.
-    pub name_contains: String,
-    /// How long to look for the device before failing.
-    pub scan_secs: u64,
-    /// Notification rate (Hz) requested in the start command. 50 default;
-    /// ~100 max.
-    pub rate_hz: u32,
-}
-
-/// A connected, started tracker ready to stream notifications.
-pub struct Tracker {
-    pub peripheral: Peripheral,
-    pub notify_char: Characteristic,
-    /// `a011`, where the start command goes ([`send_start`]).
-    pub write_char: Characteristic,
-    pub name: Option<String>,
-    pub address: String,
-}
-
-/// At or below this percentage, warn that the batteries are about to take the
-/// stream down with them.
-pub const LOW_BATTERY_PCT: u8 = 20;
-
-/// Outcome of reading the SIG *Battery Level* characteristic (0x2A19).
-///
-/// Observed 2026-08-21 with flat batteries: the link came up (`Connected: yes`)
-/// but a plain read of 0x2A19 returned `org.bluez.Error.Failed`, and BlueZ
-/// logged `btd_battery_update() error updating battery: percentage is not
-/// valid` as the device pushed out-of-range values. So both `Unreadable` and
-/// `Invalid` on a live link mean "replace the batteries", not "it is asleep":
-/// a merely dozing tracker still answers a 0x2A19 read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BatteryStatus {
-    /// A sane percentage (0..=100).
-    Ok(u8),
-    /// The device reported a percentage above 100 — the gauge is out of range.
-    Invalid(u8),
-    /// The characteristic exists but the read failed on a live link.
-    Unreadable,
-    /// The device exposes no battery characteristic.
-    Absent,
-}
-
-impl std::fmt::Display for BatteryStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            BatteryStatus::Ok(pct) => write!(f, "{pct}%"),
-            BatteryStatus::Invalid(raw) => write!(f, "invalid ({raw}% reported)"),
-            BatteryStatus::Unreadable => write!(f, "unreadable"),
-            BatteryStatus::Absent => write!(f, "absent"),
-        }
-    }
-}
-
-/// Classify a raw 0x2A19 value. Split from the I/O so it can be unit-tested.
-fn classify_battery(value: &[u8]) -> BatteryStatus {
-    match value.first() {
-        Some(&pct) if pct <= 100 => BatteryStatus::Ok(pct),
-        Some(&pct) => BatteryStatus::Invalid(pct),
-        None => BatteryStatus::Unreadable,
-    }
-}
-
-/// Read the battery level over an established link. Never fails the caller: a
-/// failed read is itself a diagnosis ([`BatteryStatus::Unreadable`]).
-pub async fn read_battery(peripheral: &Peripheral) -> BatteryStatus {
-    let Some(c) = find_char(peripheral, uuids::CHAR_BATTERY_LEVEL) else {
-        return BatteryStatus::Absent;
-    };
-    match peripheral.read(&c).await {
-        Ok(value) => classify_battery(&value),
-        Err(e) => {
-            debug!(%e, "battery level read failed");
-            BatteryStatus::Unreadable
-        }
     }
 }
 
@@ -305,18 +215,6 @@ impl Adapters {
     }
 }
 
-/// Run `work`, abandoning it with [`NxError::Interrupted`] once `stop` is
-/// requested (Ctrl-C).
-pub async fn interruptible<T>(
-    stop: &Shutdown,
-    work: impl std::future::Future<Output = Result<T, NxError>>,
-) -> Result<T, NxError> {
-    tokio::select! {
-        r = work => r,
-        _ = crate::nx::wait_shutdown(stop) => Err(NxError::Interrupted),
-    }
-}
-
 /// How long a connected device has to have its services resolved, and how
 /// often that is asked meanwhile.
 const SERVICES_TIMEOUT: Duration = Duration::from_secs(10);
@@ -328,7 +226,7 @@ const SERVICES_POLL: Duration = Duration::from_millis(200);
 /// one. Only its `ServicesResolved` says the list is complete: an error if
 /// it does not come within [`SERVICES_TIMEOUT`], or the link is lost first.
 /// The callers make the wait interruptible.
-async fn discover(target: &Peripheral) -> Result<(), NxError> {
+pub async fn discover(target: &Peripheral) -> Result<(), NxError> {
     resolved::wait(target).await?;
     match tokio::time::timeout(SERVICES_TIMEOUT, target.discover_services()).await {
         Ok(listed) => Ok(listed?),
@@ -639,147 +537,12 @@ fn advertised(bus: &BluezBus, message: &dbus::Message, root: &str) -> Option<Str
     None
 }
 
-/// How long a window leaves live trackers to show up before one that is only
-/// cached, or was already tried, is taken.
-const LIVE_FIRST: Duration = Duration::from_secs(3);
-
-/// Which of the `candidates` (id, heard now or connected) to connect to (see
-/// [`scan_for_match`]).
-fn choose<Id: PartialEq>(
-    candidates: &[(Id, bool)],
-    tried: &[Id],
-    settled: bool,
-    expired: bool,
-) -> Option<usize> {
-    let rank = |id: &Id| tried.iter().position(|t| t == id);
-    let new = candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, (id, live))| rank(id).is_none() && (*live || settled || expired))
-        .min_by_key(|(_, (_, live))| !*live);
-    if let Some((i, _)) = new {
-        return Some(i);
-    }
-    candidates
-        .iter()
-        .enumerate()
-        // All tried, or new ones still given time to be heard.
-        .filter(|(_, (id, live))| rank(id).is_some() && (expired || (settled && *live)))
-        .min_by_key(|(_, (id, live))| (!*live, rank(id)))
-        .map(|(i, _)| i)
-}
-
-/// Write type a characteristic supports (`WithResponse` when it advertises
-/// `WRITE`, else `WithoutResponse`).
-pub(super) fn write_type_for(c: &Characteristic) -> WriteType {
-    if c.properties.contains(CharPropFlags::WRITE) {
-        WriteType::WithResponse
-    } else {
-        WriteType::WithoutResponse
-    }
-}
-
-/// Find a characteristic by UUID on a connected peripheral.
-pub(super) fn find_char(peripheral: &Peripheral, uuid: uuid::Uuid) -> Option<Characteristic> {
-    peripheral
-        .characteristics()
-        .into_iter()
-        .find(|c| c.uuid == uuid)
-}
-
-/// On a peripheral found by [`scan_for_match`] whose link is up (see
-/// [`wait_for_connection`]): discover services and find `a015` and `a011`,
-/// so that the subscription ([`subscribe`]) is known before it is asked for.
-/// The start command is the caller's ([`send_start`]), written once it has opened
-/// the notification stream ([`super::frames`]), so frames the tracker sends
-/// before acknowledging the write are not lost.
-///
-/// The caller drives the steps (scan, connect, subscribe, start) itself so it can
-/// report each phase and abandon a pending connect on shutdown. A reconnect
-/// loop reuses one caller-owned [`Adapter`] (one D-Bus session for the whole
-/// loop; avoids the socket leak that ends in `EMFILE`), and waits for a
-/// sleeping tracker through [`wait_for_connection`], which issues `connect()`
-/// once and then waits, so BlueZ is never spammed with repeated Connect calls
-/// (`In Progress` / `Timeout waiting for reply`).
-pub async fn prepare(target: Peripheral, name: Option<String>) -> Result<Tracker, NxError> {
-    let address = device_address(&target);
-    discover(&target).await?;
-
-    let notify_char = find_char(&target, uuids::CHAR_NOTIFY)
-        .ok_or(NxError::MissingCharacteristic("a015 (notify)"))?;
-    let write_char = find_char(&target, uuids::CHAR_WRITE)
-        .ok_or(NxError::MissingCharacteristic("a011 (write/start)"))?;
-
-    if notify_char.service_uuid != uuids::SERVICE {
-        warn!(
-            expected = %uuids::SERVICE,
-            found = %notify_char.service_uuid,
-            "notify characteristic is not under the expected orientation service"
-        );
-    }
-
-    Ok(Tracker {
-        peripheral: target,
-        notify_char,
-        write_char,
-        name,
-        address,
-    })
-}
-
 /// Register for the tracker's `a015` notifications, on a connection of this
 /// registration's own: held for the session, dropped at its end, which
 /// releases it ([`Registration`]). A failed start leaves nothing to release.
 pub async fn subscribe(tracker: &Tracker, link: &DeviceLink) -> Result<Registration, NxError> {
     link.register(tracker.notify_char.service_uuid, tracker.notify_char.uuid)
         .await
-}
-
-/// The start-command write to `a011`, owned so it can run beside the
-/// notification stream: the tracker may stream before it acknowledges it.
-pub fn send_start(
-    tracker: &Tracker,
-    rate_hz: u32,
-) -> impl std::future::Future<Output = Result<(), NxError>> + Send + 'static {
-    let peripheral = tracker.peripheral.clone();
-    let write_char = tracker.write_char.clone();
-    async move {
-        debug!(rate_hz, "writing start command to a011");
-        peripheral
-            .write(
-                &write_char,
-                &uuids::start_cmd(rate_hz),
-                write_type_for(&write_char),
-            )
-            .await?;
-        Ok(())
-    }
-}
-
-/// Log a battery reading taken on a live link (see [`read_battery`]). The
-/// read is the caller's, made once the notification stream is open, so a
-/// slow or failing gauge never delays the first poses.
-pub fn log_battery(battery: BatteryStatus) {
-    match battery {
-        BatteryStatus::Ok(pct) if pct <= LOW_BATTERY_PCT => {
-            warn!(battery = %battery, "battery low — expect the stream to stop before long")
-        }
-        BatteryStatus::Ok(pct) => info!(battery = pct, "battery level"),
-        BatteryStatus::Invalid(_) | BatteryStatus::Unreadable => warn!(
-            battery = %battery,
-            "battery gauge is not answering sanely on a live link — flat batteries are the \
-             usual cause, and they stop the tracker streaming while the BLE link stays up"
-        ),
-        BatteryStatus::Absent => debug!("device exposes no battery characteristic"),
-    }
-}
-
-/// A link up, and whose: brought up by a request of this process (`ours`),
-/// or found up. Known by the generation it came up in (see [`DeviceLink`]).
-#[derive(Clone, Copy, Debug)]
-pub struct Held {
-    pub generation: u64,
-    pub ours: bool,
 }
 
 /// Bring up the link to a possibly-asleep tracker without spamming BlueZ.
@@ -938,16 +701,6 @@ pub fn is_definitive(error: &btleplug::Error) -> bool {
     }
 }
 
-/// Whether either of the device's names contains `wanted` (lower case): the
-/// one shown (`local_name`, under BlueZ the alias the user may have given it)
-/// or the one it advertises, which a rename leaves alone.
-fn name_matches(props: &PeripheralProperties, wanted: &str) -> bool {
-    [&props.local_name, &props.advertisement_name]
-        .into_iter()
-        .flatten()
-        .any(|name| name.to_lowercase().contains(wanted))
-}
-
 /// The device's properties, if they can be read: one that cannot (it went
 /// away since it was listed) says nothing about the others.
 async fn properties(p: &Peripheral) -> Option<PeripheralProperties> {
@@ -1043,86 +796,9 @@ async fn find_matches(
     })
 }
 
-/// What one look at an adapter's devices found.
-struct Look {
-    /// The matches, and whether each is live.
-    found: Vec<(Peripheral, bool)>,
-    /// Whether the deadline cut the look short, and where. `None`: every
-    /// device listed was read (or its read failed).
-    cut_short: Option<CutShort>,
-}
-
-/// Where the deadline cut a look short.
-enum CutShort {
-    /// Before the listing came: nothing is known of any device.
-    Unlisted,
-    /// Among the reads: the devices listed and not read.
-    Unread(Vec<PeripheralId>),
-}
-
-impl CutShort {
-    /// Whether the look left `id` unread, so a match made on it before is
-    /// kept as last seen.
-    fn unread(&self, id: &PeripheralId) -> bool {
-        match self {
-            CutShort::Unlisted => true,
-            CutShort::Unread(unread) => unread.contains(id),
-        }
-    }
-}
-
-/// `kept` updated by a look the deadline cut short: the matches it found as
-/// it saw them, then the kept ones on devices it left `unread` (one it read
-/// and found no longer matching, or no longer listed, is dropped).
-fn merge_matches<P, I: PartialEq>(
-    kept: Vec<(P, bool)>,
-    seen: Vec<(P, bool)>,
-    unread: impl Fn(&I) -> bool,
-    id: impl Fn(&P) -> I,
-) -> Vec<(P, bool)> {
-    let mut merged = seen;
-    for (p, live) in kept {
-        let i = id(&p);
-        if unread(&i) && !merged.iter().any(|(q, _)| id(q) == i) {
-            merged.push((p, live));
-        }
-    }
-    merged
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_look_cut_short_keeps_the_matches_it_did_not_reach() {
-        let kept = vec![(1, false), (2, false), (3, true)];
-        // Reached 2 (now live) and a new 4, not 1 nor 3.
-        let seen = vec![(2, true), (4, false)];
-        let merged = merge_matches(kept, seen, |i| [1, 3].contains(i), |p| *p);
-        assert_eq!(merged, vec![(2, true), (4, false), (1, false), (3, true)]);
-        assert_eq!(
-            merge_matches(Vec::new(), vec![(5, true)], |_| true, |p| *p),
-            vec![(5, true)]
-        );
-    }
-
-    #[test]
-    fn a_look_cut_short_drops_the_matches_it_read_as_no_longer_matching() {
-        let kept = vec![(1, true), (2, false), (3, false)];
-        // Read 1 (renamed: no match) and 2 (still a match), not 3.
-        let seen = vec![(2, true)];
-        let merged = merge_matches(kept, seen, |i| *i == 3, |p| *p);
-        assert_eq!(merged, vec![(2, true), (3, false)]);
-    }
-
-    #[test]
-    fn a_look_cut_short_drops_the_matches_no_longer_listed() {
-        let kept = vec![(1, false), (2, false)];
-        // 1 is gone from the listing; 2 listed, not read.
-        let merged = merge_matches(kept, Vec::new(), |i| *i == 2, |p| *p);
-        assert_eq!(merged, vec![(2, false)]);
-    }
 
     #[test]
     fn a_kept_signal_strength_is_not_an_advertisement() {
@@ -1135,43 +811,6 @@ mod tests {
         assert!(!advertises(None, true, true));
         assert!(advertises(None, false, true));
         assert!(advertises(None, false, false));
-    }
-
-    #[test]
-    fn battery_percentages_in_range_are_ok() {
-        assert_eq!(classify_battery(&[0]), BatteryStatus::Ok(0));
-        assert_eq!(classify_battery(&[100]), BatteryStatus::Ok(100));
-        // Extra bytes are ignored: 0x2A19 is one byte of percent.
-        assert_eq!(classify_battery(&[42, 0xff]), BatteryStatus::Ok(42));
-    }
-
-    #[test]
-    fn out_of_range_percentages_are_invalid() {
-        // What BlueZ rejects with "percentage is not valid".
-        assert_eq!(classify_battery(&[101]), BatteryStatus::Invalid(101));
-        assert_eq!(classify_battery(&[0xff]), BatteryStatus::Invalid(255));
-    }
-
-    #[test]
-    fn a_renamed_tracker_matches_by_its_advertised_name() {
-        let named = |local: Option<&str>, advertised: Option<&str>| PeripheralProperties {
-            local_name: local.map(Into::into),
-            advertisement_name: advertised.map(Into::into),
-            ..Default::default()
-        };
-        for (local, advertised, matches) in [
-            (Some("Studio headphones"), Some("Nx Tracker 2"), true),
-            (Some("Nx Tracker"), None, true),
-            (None, Some("NX TRACKER"), true),
-            (Some("Studio headphones"), Some("Other"), false),
-            (None, None, false),
-        ] {
-            assert_eq!(
-                name_matches(&named(local, advertised), DEFAULT_NAME),
-                matches,
-                "{local:?} {advertised:?}"
-            );
-        }
     }
 
     /// Every way of writing one device names the same one; anything else is
@@ -1212,56 +851,6 @@ mod tests {
                 "{wrong:?}"
             );
         }
-    }
-
-    #[test]
-    fn another_tracker_comes_before_those_already_tried() {
-        // (candidates (id, live), tried, settled, expired) -> index
-        type Case = (
-            &'static [(u8, bool)],
-            &'static [u8],
-            bool,
-            bool,
-            Option<usize>,
-        );
-        let cases: [Case; 10] = [
-            // Only cached: after the live ones had time to show up.
-            (&[(1, false)], &[], true, false, Some(0)),
-            (&[(1, false), (2, true)], &[2], false, false, None),
-            // Of two new ones, the one heard now.
-            (&[(1, false), (2, true)], &[], false, false, Some(1)),
-            (&[(1, false)], &[], false, false, None),
-            (&[(1, true), (2, false)], &[1], true, false, Some(1)),
-            // Only the tried one: not at once, not while unheard.
-            (&[(1, true)], &[1], false, false, None),
-            (&[(1, false)], &[1], true, false, None),
-            (&[(1, true)], &[1], true, false, Some(0)),
-            // At the end of the window, the least recently tried.
-            (&[(1, false), (2, false)], &[2, 1], true, true, Some(1)),
-            (&[], &[1], true, true, None),
-        ];
-        for (candidates, tried, settled, expired, expected) in cases {
-            assert_eq!(
-                choose(candidates, tried, settled, expired),
-                expected,
-                "{candidates:?} {tried:?} {settled} {expired}"
-            );
-        }
-    }
-
-    #[test]
-    fn empty_read_is_unreadable() {
-        assert_eq!(classify_battery(&[]), BatteryStatus::Unreadable);
-    }
-
-    #[test]
-    fn status_renders_the_distinction_that_matters() {
-        assert_eq!(BatteryStatus::Ok(42).to_string(), "42%");
-        assert_eq!(
-            BatteryStatus::Invalid(255).to_string(),
-            "invalid (255% reported)"
-        );
-        assert_eq!(BatteryStatus::Unreadable.to_string(), "unreadable");
     }
 }
 
