@@ -189,8 +189,9 @@ revoking one also ends the connections it has open, and withdraws a code
 still waiting for that name. The engine keeps up to 64 clients and 4 codes
 waiting at once (a waiting code for a new name holds a client's place): past
 either, a new code is refused when asked for, with the reason, rather than
-issued and refused when used; a name already paired or waiting can always be
-given a new code. Failed codes and failed
+issued and refused when used. A name whose code is waiting can always be given
+a new one (it replaces the old); a name already paired needs no new place
+among the 64, but still one of the 4 waiting codes. Failed codes and failed
 tokens are rate limited per source address: five within any one minute,
 then that address is refused for a minute. Failures further apart than that
 never add up to a lockout.
