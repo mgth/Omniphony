@@ -47,6 +47,12 @@ What the project protects, so a report can say which promise it breaks:
   bytecode, with memory and instruction limits.
 - **The Windows service** runs under its own virtual account
   (`NT SERVICE\omniphony-renderer`), never LocalSystem.
-- **Input files** (SOFA, WAV, layouts, filters, scripts) are read as bounded
-  regular files and parsed defensively. A malformed file should never crash
-  the engine or Studio. If one does, report it.
+- **Input files** (SOFA, WAV, layouts, filters, scripts) are read by the
+  engine as bounded regular files and parsed defensively. Studio parses them
+  defensively too, but some of its readers do not bound their size or refuse
+  what is not a regular file yet: layout files (`load_layout_file`, and
+  `load_layouts` at startup), SOFA metadata (`sofa::file_meta`) and the SOFA
+  upload to engines before contract revision 13 (`upload_to_renderer`). On
+  the user's own machine these read only what the user points Studio at. A
+  malformed file should never crash the engine or Studio. If one does, report
+  it.
