@@ -375,6 +375,27 @@ fn occupied_port_is_a_fatal_error_status() {
     assert!(!status.success(), "{status:?}");
 }
 
+/// Where this build has no Bluetooth source (another platform, or no `nx`
+/// feature), asking for it is a fatal error status with its reason, not a
+/// panic and not a helper that waits for nothing.
+#[cfg(not(all(target_os = "linux", feature = "nx")))]
+#[test]
+fn the_bluetooth_source_where_there_is_none_is_a_fatal_error_status() {
+    let mut helper = Helper::spawn_with(&["--source", "nx"]);
+    assert_eq!(helper.next_status()["state"], "starting");
+    let error = helper.next_status();
+    assert_eq!(error["state"], "error");
+    let message = error["message"].as_str().unwrap();
+    let expected = if cfg!(target_os = "linux") {
+        "built without the `nx` feature"
+    } else {
+        "Bluetooth source not available on this platform in this build"
+    };
+    assert!(message.contains(expected), "{error}");
+    let status = helper.wait_exit();
+    assert!(!status.success(), "{status:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn exits_cleanly_on_sigterm() {
