@@ -540,6 +540,9 @@ fn refusal(reason: &str, unknown: &str) -> String {
         "not_saved" => {
             "the engine could not save the pairing: the code still works, try again".into()
         }
+        "full" => {
+            "the engine keeps no more clients: revoke one there, then use the code again".into()
+        }
         other => format!("the engine refused the connection ({other})"),
     }
 }

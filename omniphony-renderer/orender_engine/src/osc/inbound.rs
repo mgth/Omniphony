@@ -426,7 +426,7 @@ fn sweep(sessions: &std::sync::Mutex<Vec<(Credential, Weak<StreamPeer>)>>, auth:
 
 impl PairingDesk {
     /// Forget `name` and its pending code, and end its connections.
-    /// `Ok(false)`: no such client. An error (the registry could not be
+    /// `Ok(false)`: no such client and no code for it. An error (the registry could not be
     /// written) changes nothing and can be tried again.
     pub(crate) fn revoke(&self, name: &str) -> Result<bool, String> {
         let known = self.auth.revoke(name)?;

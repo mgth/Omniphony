@@ -675,8 +675,9 @@ pub const BED_CONFIG: &str = "/omniphony/bed/config";
 /// or [`AUTH_REFUSED`] `[reason s]` and a close; `reason` is `not_recognised`,
 /// `locked_out` (too many failed attempts from that address) or, after a
 /// [`PAIR`], `not_saved` (a right code whose pairing could not be written
-/// down: the client is not paired, and the code still works, so it may try
-/// again). Nothing else is read before.
+/// down) or `full` (a right code, but the engine keeps no more clients):
+/// the client is not paired, and the code still works, so it may try again.
+/// Nothing else is read before.
 pub const AUTH: &str = "/omniphony/auth";
 pub const AUTH_OK: &str = "/omniphony/auth/ok";
 pub const AUTH_REFUSED: &str = "/omniphony/auth/refused";

@@ -1022,8 +1022,9 @@ the first packet of a connection is `/omniphony/auth [token s]`, or
 `/omniphony/pair/token [token s]` (after a pairing only), then
 `/omniphony/auth/ok [role s, name s]`; or `/omniphony/auth/refused [reason s]`
 (`not_recognised`; `locked_out` after too many failed attempts from that
-address; `not_saved` when a right pairing code could not be written down: the
-client is not paired and the code still works) and closes. After `auth/ok` the
+address; `not_saved` when a right pairing code could not be written down, `full` when
+the engine keeps no more clients: either way the client is not paired and the
+code still works) and closes. After `auth/ok` the
 connection is a stream client like any other, held to its role (`viewer`,
 `operator` or `admin`), for as long as its client holds the token it came in
 with: pairing its name again or revoking it ends the connection, and what it

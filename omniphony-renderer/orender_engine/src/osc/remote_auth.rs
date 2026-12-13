@@ -39,7 +39,8 @@ const CLIENTS_UNREAD_FILE: &str = "remote-clients.unread.json";
 
 /// How long a pairing code is good for.
 pub(crate) const CODE_LIFETIME: Duration = Duration::from_secs(600);
-/// Codes waiting to be used at once: a pairing is a deliberate act.
+/// Codes waiting to be used at once: a pairing is a deliberate act. One
+/// more is refused, not made to push out a code already handed out.
 const MAX_PENDING_CODES: usize = 4;
 /// Clients the engine keeps.
 const MAX_CLIENTS: usize = 64;
@@ -315,7 +316,8 @@ struct PendingCode {
 }
 
 /// Why a client was not let in. What it is told says no more than this:
-/// `locked_out` or `not_recognised` (`osc_contract::AUTH_REFUSED`).
+/// `locked_out`, `not_recognised`, `not_saved` or `full`
+/// (`osc_contract::AUTH_REFUSED`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
     /// Too many wrong attempts from this address: not even examined.
@@ -325,6 +327,9 @@ pub(crate) enum Refusal {
     /// The code was right, but the client could not be written down: it is
     /// not paired, and the code still works once the engine can save.
     NotSaved,
+    /// The code was right, but the engine keeps no more clients: it is not
+    /// paired, and the code still works once one is revoked.
+    Full,
 }
 
 /// What an admitted connection was let in with: the client's name and the
@@ -342,6 +347,7 @@ impl Refusal {
             Refusal::Locked => "locked_out",
             Refusal::Unknown => "not_recognised",
             Refusal::NotSaved => "not_saved",
+            Refusal::Full => "full",
         }
     }
 }
@@ -545,8 +551,27 @@ impl RemoteAuth {
         state
             .pending
             .retain(|pending| pending.expires > now && pending.name != name);
+        // Refused now, while the admin is there to read why, rather than at
+        // the client, whose code would only be "not recognised": a code is
+        // never issued that cannot be used. Every waiting code for a new
+        // name holds a client's place, so none of them is refused when used.
         if state.pending.len() >= MAX_PENDING_CODES {
-            state.pending.remove(0);
+            return Err(format!(
+                "{MAX_PENDING_CODES} pairing codes are already waiting to be used: use them, \
+                 withdraw one (orender pair --revoke <name>), or wait for them to expire ({} \
+                 minutes after they were made)",
+                CODE_LIFETIME.as_secs() / 60
+            ));
+        }
+        // The places the others take: a name already paired keeps its own
+        // (and a file read with more clients than kept is still refused).
+        let others = Self::places_taken(&state)
+            - usize::from(state.clients.iter().any(|client| client.name == name));
+        if others >= MAX_CLIENTS {
+            return Err(format!(
+                "{MAX_CLIENTS} clients are paired or waiting to be: revoke one, or pair again a \
+                 name already paired"
+            ));
         }
         state.pending.push(PendingCode {
             code: code.clone(),
@@ -555,6 +580,21 @@ impl RemoteAuth {
             expires: now + CODE_LIFETIME,
         });
         Ok(format!("{}-{}-{}", &code[..4], &code[4..8], &code[8..]))
+    }
+
+    /// Clients kept, and waiting codes for names not among them.
+    fn places_taken(state: &State) -> usize {
+        state.clients.len()
+            + state
+                .pending
+                .iter()
+                .filter(|pending| {
+                    !state
+                        .clients
+                        .iter()
+                        .any(|client| client.name == pending.name)
+                })
+                .count()
     }
 
     /// Whether `from` has failed too often to be heard.
@@ -635,10 +675,12 @@ impl RemoteAuth {
             .filter(|client| client.name != pending.name)
             .cloned()
             .collect();
+        // A waiting code holds its place (`begin_pairing`), so this is not
+        // expected; should it happen, the client is told why, and the code,
+        // which was right, still works once a client is revoked.
         if candidate.len() >= MAX_CLIENTS {
             log::warn!("remote control: {MAX_CLIENTS} clients are paired; revoke one first");
-            state.pending.remove(index);
-            return Err(Refusal::Unknown);
+            return Err(Refusal::Full);
         }
         let credential = Credential {
             name: pending.name.clone(),
@@ -726,15 +768,16 @@ impl RemoteAuth {
     }
 
     /// Forget the client `name`, and any pairing code still out for it: its
-    /// token stops working. False when there is no such client. Kept until
+    /// token stops working. False when there was neither. Kept until
     /// the registry without it is written: a save error is returned and
     /// nothing changes, so the revocation can be tried again.
     pub(crate) fn revoke(&self, name: &str) -> Result<bool, String> {
         let name = name.trim();
         let mut state = self.state.lock().unwrap();
+        let waiting = state.pending.len();
         state.pending.retain(|pending| pending.name != name);
         if !state.clients.iter().any(|client| client.name == name) {
-            return Ok(false);
+            return Ok(state.pending.len() != waiting);
         }
         let candidate: Vec<Client> = state
             .clients
@@ -837,6 +880,7 @@ mod tests {
         let stale = auth.begin_pairing("phone", Role::Admin).unwrap();
         let fresh = auth.begin_pairing("phone", Role::Viewer).unwrap();
         assert_eq!(auth.pair(&stale, ip(2)), Err(Refusal::Unknown), "replaced");
+        assert_eq!(auth.revoke("phone"), Ok(true), "its code withdrawn");
         assert_eq!(auth.revoke("phone"), Ok(false));
         assert_eq!(
             auth.pair(&fresh, ip(3)),
@@ -979,6 +1023,60 @@ mod tests {
         // Nothing left to remember is not kept.
         assert!(!RemoteAuth::locked(&mut state, ip(12), fifth + LOCKOUT * 3));
         assert!(state.failures.is_empty());
+    }
+
+    /// A code is only issued when it can be used: past the waiting codes'
+    /// limit, or once every client's place is taken, the admin asking is
+    /// told why and the codes already handed out keep working. A name
+    /// waiting or paired can always be given a new code.
+    #[test]
+    fn a_code_is_refused_rather_than_issued_unusable() {
+        let auth = RemoteAuth::open(&dir("capacity"));
+        let codes: Vec<String> = (0..MAX_PENDING_CODES)
+            .map(|n| auth.begin_pairing(&format!("w{n}"), Role::Viewer).unwrap())
+            .collect();
+        let refused = auth.begin_pairing("one-more", Role::Viewer).unwrap_err();
+        assert!(refused.contains("already waiting"), "{refused}");
+        let again = auth.begin_pairing("w1", Role::Operator).unwrap();
+        for code in [&codes[0], &again, &codes[2], &codes[3]] {
+            auth.pair(code, ip(2)).unwrap();
+        }
+
+        // Fill the remaining places but one, by pairing.
+        for n in MAX_PENDING_CODES..MAX_CLIENTS - 1 {
+            let code = auth.begin_pairing(&format!("c{n}"), Role::Viewer).unwrap();
+            auth.pair(&code, ip(2)).unwrap();
+        }
+        auth.begin_pairing("last", Role::Viewer).unwrap();
+        let last = auth.begin_pairing("last", Role::Viewer).unwrap();
+        let refused = auth.begin_pairing("no-room", Role::Viewer).unwrap_err();
+        assert!(refused.contains("clients are paired"), "{refused}");
+        let renewed = auth.begin_pairing("w0", Role::Admin).unwrap();
+        auth.pair(&last, ip(2)).unwrap();
+        auth.pair(&renewed, ip(2)).unwrap();
+        assert_eq!(auth.state.lock().unwrap().clients.len(), MAX_CLIENTS);
+
+        // Should a waiting code ever find no place: told so, and kept.
+        auth.state.lock().unwrap().clients.pop();
+        let code = auth.begin_pairing("late", Role::Viewer).unwrap();
+        {
+            let mut state = auth.state.lock().unwrap();
+            let mut extra = state.clients[0].clone();
+            extra.name = "squatter".into();
+            state.clients.push(extra);
+        }
+        assert_eq!(auth.pair(&code, ip(2)), Err(Refusal::Full));
+        auth.state.lock().unwrap().clients.pop();
+        auth.pair(&code, ip(2)).unwrap();
+
+        // A file read with more clients than kept: no code for anyone.
+        {
+            let mut state = auth.state.lock().unwrap();
+            let mut extra = state.clients[0].clone();
+            extra.name = "over".into();
+            state.clients.push(extra);
+        }
+        assert!(auth.begin_pairing("w0", Role::Viewer).is_err());
     }
 
     #[test]
