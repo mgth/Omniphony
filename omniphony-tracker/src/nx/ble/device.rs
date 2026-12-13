@@ -811,6 +811,11 @@ pub async fn wait_for_connection(target: &Peripheral, link: &DeviceLink) -> Resu
 
     let mut changes = link.changes();
     let mut ask_at = Some(Instant::now());
+    // A request of this process answered up, or a link of its own up since
+    // this generation: down again, it was reached and lost, and is asked
+    // again soon (not left to the re-arm meant for another client's).
+    let mut answered_up = false;
+    let mut lost_after = link.state().generation;
     let mut next_hint = Instant::now() + HINT_EVERY;
     let mut reconcile_at = Instant::now() + RECONCILE_EVERY;
     loop {
@@ -820,7 +825,7 @@ pub async fn wait_for_connection(target: &Peripheral, link: &DeviceLink) -> Resu
         if ask_at.is_some_and(|at| Instant::now() >= at) {
             match link.request().await {
                 Started::Pending => debug!("connect pending — waiting for the tracker to wake"),
-                Started::Up => {}
+                Started::Up => answered_up = true,
                 Started::Elsewhere => {
                     debug!("another client's connection is being made — waiting for it")
                 }
@@ -858,10 +863,18 @@ pub async fn wait_for_connection(target: &Peripheral, link: &DeviceLink) -> Resu
             debug!(%e, "the connect ended without a link — asking again");
             ask_at = Some(Instant::now() + RETRY_AFTER);
         }
-        // Another client's, or not taken: asked again now and then, in case
-        // it was dropped.
         if ask_at.is_none() && !state.pending {
-            ask_at = Some(Instant::now() + REARM_EVERY);
+            let lost = answered_up || state.ours.is_some_and(|g| g > lost_after);
+            ask_at = Some(if lost {
+                debug!("the link was reached and lost — asking again");
+                answered_up = false;
+                lost_after = state.generation;
+                Instant::now() + RETRY_AFTER
+            } else {
+                // Another client's, or not taken: asked again now and then,
+                // in case it was dropped.
+                Instant::now() + REARM_EVERY
+            });
         }
         let mut wake = ask_at.map_or(next_hint, |at| at.min(next_hint));
         if !state.pending {

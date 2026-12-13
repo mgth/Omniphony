@@ -132,6 +132,13 @@ pub struct Device {
     /// Its link comes up without `Connected` being signalled (BlueZ 5.66 to
     /// 5.72, when ATT completes before the kernel's connected event).
     pub quiet_connect: bool,
+    /// The next `Connect` to complete is answered, then its link (quiet or
+    /// not) is signalled down and another client's signalled up, before any
+    /// read of `Connected` is answered.
+    pub handed_over_on_connect: bool,
+    /// The links of this many `Connect` calls to complete fall at once,
+    /// after the answer (reached, then lost).
+    pub drop_on_connect: u32,
     /// A `Connect` while another is pending is answered `Failed` with
     /// `EALREADY`'s message, as BlueZ 5.66 to 5.72 do for an LE link.
     pub busy_as_failed: bool,
@@ -791,6 +798,16 @@ fn tick(conn: &Connection, state: &mut State) {
                     }
                     if let Some(done) = pending.done {
                         let _ = conn.send(done);
+                    }
+                    if std::mem::take(&mut device.handed_over_on_connect) {
+                        emit_dropped(conn, &path);
+                        let mut changed = PropMap::new();
+                        put(&mut changed, "Connected", true);
+                        emit(conn, &path, "org.bluez.Device1", changed);
+                    } else if device.drop_on_connect > 0 {
+                        device.drop_on_connect -= 1;
+                        device.drop_link();
+                        emit_dropped(conn, &path);
                     }
                 }
             }

@@ -876,6 +876,18 @@ impl Watcher {
                 _ => {}
             }
         }
+        // A link down while a success is being confirmed: the link that
+        // request brought up, seen or not, is gone, and one up after it is
+        // another client's (the confirming read, answered later, no longer
+        // claims it). The request ended without a link, as a failed one:
+        // its waiter asks again soon.
+        if !connected && matches!(self.request, Request::Confirming) {
+            self.request = Request::Idle;
+            self.state.pending = false;
+            self.state.failures += 1;
+            *self.failure.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(btleplug::Error::NotConnected);
+        }
         self.state.connected = connected;
     }
 

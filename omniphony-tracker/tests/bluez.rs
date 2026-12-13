@@ -1145,6 +1145,61 @@ fn a_link_up_without_its_signal_is_still_the_helpers() {
     assert!(!sim.connected("hci0", 1), "{}", sim.log());
 }
 
+/// BlueZ answered the helper's `Connect` with success without signalling the
+/// link up, then signalled it down and another client's up before the read
+/// confirming it was answered: the link up is that client's, streamed from
+/// but left up on exit.
+#[test]
+fn a_link_lost_before_its_confirmation_does_not_make_the_next_one_ours() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| {
+        d.quiet_connect = true;
+        d.handed_over_on_connect = true;
+    });
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    helper.stop();
+    let log = sim.log();
+    assert_eq!(sim.calls("Disconnect hci0/01"), 0, "{log}");
+    assert!(sim.connected("hci0", 1), "{log}");
+}
+
+/// The helper's own link to an awake tracker falls as soon as it is up,
+/// before the session takes it: the connection is asked again within the
+/// short retry, not left to the rare re-arm meant for another client's.
+#[test]
+fn a_link_lost_as_it_comes_up_is_asked_again_soon() {
+    let sim = Sim::new(&["hci0"]);
+    let address = sim.device("hci0", 1, |d| d.drop_on_connect = 1);
+    let helper = Helper::start(&sim, &["--nx-address", &address]);
+    let took = helper.first_pose(&sim, 20 * SECOND);
+    assert!(
+        took < 10 * SECOND,
+        "first pose after {took:?}\n{}",
+        sim.log()
+    );
+    assert_eq!(sim.calls("Connect hci0/01"), 2, "{}", sim.log());
+}
+
+/// The same with BlueZ 5.66 to 5.72: the link comes up unsignalled for the
+/// helper's request, then falls while its success is being confirmed.
+#[test]
+fn a_quiet_link_lost_as_it_comes_up_is_asked_again_soon() {
+    let sim = Sim::new(&["hci0"]);
+    let address = sim.device("hci0", 1, |d| {
+        d.quiet_connect = true;
+        d.drop_on_connect = 1;
+    });
+    let helper = Helper::start(&sim, &["--nx-address", &address]);
+    let took = helper.first_pose(&sim, 20 * SECOND);
+    assert!(
+        took < 10 * SECOND,
+        "first pose after {took:?}\n{}",
+        sim.log()
+    );
+    assert_eq!(sim.calls("Connect hci0/01"), 2, "{}", sim.log());
+}
+
 /// BlueZ restarted during a stream: the helper follows the device anew, and
 /// the link it makes with the new BlueZ is its own, released on exit.
 #[test]
