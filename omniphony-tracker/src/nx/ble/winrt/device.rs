@@ -74,9 +74,9 @@ impl Adapters {
         NxError::ConnectTimeout(limit.as_secs())
     }
 
-    /// The one adapter there is stays the current one.
-    /// There is nothing to move to, but a radio that is not on (a scan
-    /// found it off, or missed the tracker) may have been replaced.
+    /// There is no other adapter to move to, but a radio that is not on (a
+    /// scan found it off, or missed the tracker) may have been replaced
+    /// ([`Adapters::replace_if_gone`]).
     pub async fn advance(&mut self) -> Result<(), NxError> {
         self.replace_if_gone().await.map(drop)
     }
@@ -198,14 +198,16 @@ const CONNECT_ATTEMPT: Duration = Duration::from_secs(15);
 ///
 /// Waits for as long as it takes; the caller bounds it when looking by name
 /// ([`Adapters::handoff_due`]). Abandoned, it leaves nothing behind: a
-/// connection still being made is dropped with its future, and a link that
-/// fell as it came up is released before it is asked for again.
+/// connection still being made is dropped with its future, and whatever an
+/// attempt that did not succeed left (a link that fell as it came up,
+/// btleplug's flag left up) is released before the next one, or before a
+/// refusal is returned.
 pub async fn wait_for_connection(target: &Peripheral, link: &DeviceLink) -> Result<Held, NxError> {
     const RETRY_AFTER: Duration = Duration::from_secs(2);
     const HINT_EVERY: Duration = Duration::from_secs(120);
     let mut next_hint = Instant::now() + HINT_EVERY;
     loop {
-        match tokio::time::timeout(CONNECT_ATTEMPT, link.connect()).await {
+        let failed = match tokio::time::timeout(CONNECT_ATTEMPT, link.connect()).await {
             Ok(Ok(state)) if state.connected => {
                 return Ok(Held {
                     generation: state.generation,
@@ -214,24 +216,29 @@ pub async fn wait_for_connection(target: &Peripheral, link: &DeviceLink) -> Resu
             }
             Ok(Ok(_)) => {
                 debug!("the link fell as it came up — asking again");
-                // Not held meanwhile: the caller only knows of a link it
-                // was handed.
-                if let Err(e) = link.disconnect().await {
-                    debug!(%e, "releasing the fallen link failed");
-                }
+                None
             }
-            Ok(Err(e)) if is_definitive(&e) => return Err(e.into()),
-            Ok(Err(e)) => debug!(%e, "the tracker did not answer — asking again"),
+            Ok(Err(e)) => {
+                debug!(%e, "the connection attempt failed");
+                Some(e)
+            }
             Err(_) => {
                 debug!("the connection attempt took too long — asking again");
-                // The link may have come up while the services were read,
-                // and btleplug's flag with it: dropped, the attempt leaves
-                // the flag up. Released, so that the next look sees the
-                // truth.
-                if let Err(e) = link.disconnect().await {
-                    debug!(%e, "releasing the abandoned attempt failed");
-                }
+                None
             }
+        };
+        // Whatever the attempt left: a link that fell as it came up, or
+        // btleplug's flag, which an attempt that failed (refused, cut short)
+        // after the link came up leaves up once its device object is
+        // dropped. Released here, since the caller only knows of a link it
+        // was handed, so that the next look sees the truth.
+        if let Err(e) = link.disconnect().await {
+            debug!(%e, "releasing what the attempt left failed");
+        }
+        if let Some(e) = failed
+            && is_definitive(&e)
+        {
+            return Err(e.into());
         }
         if Instant::now() >= next_hint {
             info!(address = %device_address(target), "waiting for the tracker — short-press its button to wake it");
@@ -399,7 +406,8 @@ impl Drop for Heard {
 /// the others; the listing, and each device, within `deadline`. A failure is
 /// logged and the search goes on with what the discovery hears. The devices
 /// this process holds connected itself are left out: btleplug lists them,
-/// and they are not opened a second time.
+/// and their services are not read a second time. (Each is still opened, to
+/// read its address, and closed again: an instance of this process's own.)
 ///
 /// btleplug only learns a device's name once this process connects to it:
 /// the name is the system's own for it, and one whose name cannot be had is
