@@ -32,6 +32,15 @@ pub fn cmd_pair(args: &PairArgs, cli: &Cli) -> Result<()> {
     });
     // The address the engine of that config takes its control at: two
     // engines may listen on one port number at 127.0.0.2 and 127.0.0.3.
+    // An address the control port cannot listen on is refused, never
+    // taken for 127.0.0.1: that would ask another engine.
+    if let Some(bind) = args.bind
+        && orender_engine::osc_settings::parse_osc_bind(&bind.to_string()).is_none()
+    {
+        return Err(anyhow!(
+            "--bind {bind}: an engine's control port listens on a loopback address or 0.0.0.0"
+        ));
+    }
     let bind = args.bind.unwrap_or_else(|| {
         OscSettings::resolve(render.as_ref(), &OscOverrides::default(), true).bind
     });

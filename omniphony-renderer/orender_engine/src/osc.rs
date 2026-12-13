@@ -124,26 +124,21 @@ pub fn local_address(bind: Ipv4Addr) -> Ipv4Addr {
 /// port bound to a loopback address other than `127.0.0.1`, it is bound to
 /// that address: a client that asked `127.0.0.2` only takes the engine's
 /// answers from `127.0.0.2`, and a datagram from a wildcard socket to a
-/// loopback client would come from `127.0.0.1`. Otherwise any address, so
-/// a client on the network (`0.0.0.0`) is reached from the interface that
-/// leads to it. Also any address when the monitoring target (`osc_host`) is
-/// off this machine, which a loopback source cannot reach, or when the
-/// address cannot be bound (only `127.0.0.1` exists on macOS): the engine
-/// still runs, its control port then failing to bind there too.
-fn reply_socket(bind: Ipv4Addr, default_target: SocketAddrV4) -> std::io::Result<UdpSocket> {
+/// loopback client would come from `127.0.0.1` (a monitoring target on
+/// another machine is then sent to apart, `Peer::send_with`). Otherwise any
+/// address, so a client on the network (`0.0.0.0`) is reached from the
+/// interface that leads to it. Also any address when the address cannot be
+/// bound (only `127.0.0.1` exists on macOS): the engine still runs, its
+/// control port then failing to bind there too.
+fn reply_socket(bind: Ipv4Addr) -> std::io::Result<UdpSocket> {
     if bind.is_loopback() && bind != Ipv4Addr::LOCALHOST {
-        if !default_target.ip().is_loopback() {
-            log::warn!(
-                "OSC: osc_bind {bind} with a monitoring target off this machine \
-                 ({default_target}): replies leave from any address, and a client \
-                 pointed at {bind} may not take them"
-            );
-        } else {
-            match UdpSocket::bind((bind, 0)) {
-                Ok(socket) => return Ok(socket),
-                Err(e) => {
-                    log::warn!("OSC: cannot send from {bind} ({e}); replies leave from any address")
-                }
+        match UdpSocket::bind((bind, 0)) {
+            Ok(socket) => {
+                self::peer::LOOPBACK_BOUND_SENDERS.store(true, Ordering::Relaxed);
+                return Ok(socket);
+            }
+            Err(e) => {
+                log::warn!("OSC: cannot send from {bind} ({e}); replies leave from any address")
             }
         }
     }
@@ -610,9 +605,10 @@ impl OscSender {
     /// A sender whose control port will be bound to `bind`
     /// (`render.osc_bind`): `0.0.0.0` opens it to the network, a loopback
     /// address other than `127.0.0.1` keeps it to this machine at that
-    /// address.
+    /// address (its local clients hear it from there; a monitoring target
+    /// on another machine is still sent to).
     pub fn listening_on(default_target: SocketAddrV4, bind: Ipv4Addr) -> Result<Self> {
-        let socket = reply_socket(bind, default_target)?;
+        let socket = reply_socket(bind)?;
         // Every state bundle and every reply leaves through this socket.
         ensure_send_buffer(&socket);
         let clients = Arc::new(OscClientRegistry::new(CLIENT_TIMEOUT));
@@ -2465,32 +2461,57 @@ mod yield_tests {
     }
 
     /// Replies leave from the loopback address the control port is bound
-    /// to, and from any address when it is 127.0.0.1 or 0.0.0.0, when the
-    /// monitoring target is off this machine, or when the address cannot be
-    /// bound: never a reason for the engine not to start (review remark 69).
+    /// to, and from any address when it is 127.0.0.1 or 0.0.0.0 or when
+    /// the address cannot be bound: never a reason for the engine not to
+    /// start. A monitoring target on another machine is still reached from
+    /// a socket bound to 127.0.0.2, while a local client keeps hearing the
+    /// engine from 127.0.0.2 (review remark 69).
     #[test]
     fn replies_leave_from_the_control_ports_address() {
-        let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
-        let ip = |bind, target| {
-            reply_socket(bind, target)
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .ip()
-        };
+        let ip = |bind| reply_socket(bind).unwrap().local_addr().unwrap().ip();
         let any = std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-        assert_eq!(ip(Ipv4Addr::LOCALHOST, local), any);
-        assert_eq!(ip(Ipv4Addr::UNSPECIFIED, local), any);
-        let elsewhere = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9);
-        assert_eq!(ip(Ipv4Addr::new(127, 0, 0, 2), elsewhere), any);
-        #[cfg(not(target_os = "macos"))]
-        assert_eq!(
-            ip(Ipv4Addr::new(127, 0, 0, 2), local),
-            std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))
-        );
+        assert_eq!(ip(Ipv4Addr::LOCALHOST), any);
+        assert_eq!(ip(Ipv4Addr::UNSPECIFIED), any);
         // macOS has no 127.0.0.2: the engine starts all the same.
         #[cfg(target_os = "macos")]
-        assert_eq!(ip(Ipv4Addr::new(127, 0, 0, 2), local), any);
+        assert_eq!(ip(Ipv4Addr::new(127, 0, 0, 2)), any);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let bound = Ipv4Addr::new(127, 0, 0, 2);
+            let socket = reply_socket(bound).unwrap();
+            assert_eq!(
+                socket.local_addr().unwrap().ip(),
+                std::net::IpAddr::V4(bound)
+            );
+            // A local client hears it from 127.0.0.2.
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            Peer::Udp(client.local_addr().unwrap())
+                .send(&socket, b"local")
+                .unwrap();
+            let mut buf = [0u8; 16];
+            let (_, from) = client.recv_from(&mut buf).unwrap();
+            assert_eq!(from.ip(), std::net::IpAddr::V4(bound));
+            // Another machine (a documentation address, never answered) is
+            // reached wherever this machine has a route to it: the socket
+            // bound to 127.0.0.2 cannot send there itself.
+            let outside: SocketAddr = "192.0.2.1:9".parse().unwrap();
+            let routed = UdpSocket::bind("0.0.0.0:0")
+                .unwrap()
+                .send_to(b"probe", outside)
+                .is_ok();
+            if routed {
+                assert!(
+                    socket.send_to(b"direct", outside).is_err(),
+                    "loopback reached out"
+                );
+                Peer::Udp(outside)
+                    .send(&socket, b"monitor")
+                    .expect("sent from any address");
+            }
+        }
     }
 
     #[test]

@@ -41,6 +41,36 @@ pub(crate) enum Delivery {
     Droppable,
 }
 
+/// Set once a sender of this process binds its reply socket to a loopback
+/// address (`super::reply_socket`): until then no send asks where its
+/// socket is bound.
+pub(crate) static LOOPBACK_BOUND_SENDERS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `socket` sends from a loopback address only.
+fn bound_to_loopback(socket: &UdpSocket) -> bool {
+    socket
+        .local_addr()
+        .is_ok_and(|local| local.ip().is_loopback())
+}
+
+/// The socket datagrams to another machine leave through when the engine's
+/// own is bound to a loopback address: bound to any address, with the send
+/// buffer the engine's has, made the first time one is needed, shared by
+/// every engine of the process.
+fn off_machine_socket() -> Option<&'static UdpSocket> {
+    static SOCKET: std::sync::OnceLock<Option<UdpSocket>> = std::sync::OnceLock::new();
+    SOCKET
+        .get_or_init(|| {
+            let socket = UdpSocket::bind("0.0.0.0:0")
+                .inspect_err(|e| log::warn!("OSC: no socket to reach another machine from ({e})"))
+                .ok()?;
+            super::transport::ensure_send_buffer(&socket);
+            Some(socket)
+        })
+        .as_ref()
+}
+
 /// A client: the address of a datagram client, or a stream connection.
 #[derive(Clone)]
 pub(crate) enum Peer {
@@ -61,6 +91,23 @@ impl Peer {
         delivery: Delivery,
     ) -> io::Result<()> {
         match self {
+            // A socket bound to a loopback address (`osc_bind: 127.0.0.2`,
+            // so its local clients hear the engine from there) cannot reach
+            // another machine: a monitoring target there (`osc_host`) is
+            // sent to from any address instead. Decided by the destination,
+            // not by a failed send (a stack may drop such a datagram without
+            // an error), and only looked at at all once a sender of this
+            // process is bound so: the common path pays nothing.
+            Self::Udp(addr)
+                if !addr.ip().is_loopback()
+                    && LOOPBACK_BOUND_SENDERS.load(Ordering::Relaxed)
+                    && bound_to_loopback(socket) =>
+            {
+                off_machine_socket()
+                    .ok_or_else(|| io::Error::other("no socket to reach another machine from"))?
+                    .send_to(bytes, addr)
+                    .map(|_| ())
+            }
             Self::Udp(addr) => socket.send_to(bytes, addr).map(|_| ()),
             Self::Tcp(peer) => peer.push(bytes, delivery),
         }
