@@ -1028,7 +1028,8 @@ mod tests {
     /// A code is only issued when it can be used: past the waiting codes'
     /// limit, or once every client's place is taken, the admin asking is
     /// told why and the codes already handed out keep working. A name
-    /// waiting or paired can always be given a new code.
+    /// waiting can always be given a new code, and a name paired needs no new
+    /// client's place (still a waiting code's).
     #[test]
     fn a_code_is_refused_rather_than_issued_unusable() {
         let auth = RemoteAuth::open(&dir("capacity"));
