@@ -297,9 +297,9 @@ payload shape.
 
 | Address | Args | Meaning |
 |---|---|---|
-| `/control/realtime/master_gain` | f `≥0` (linear), seq int | Master gain; echoed on `/state/realtime/master_gain`. Studio sends `[0,2]`. |
+| `/control/realtime/master_gain` | f `[0,4]` (linear, inclusive; above 4 refused), seq int | Master gain; echoed on `/state/realtime/master_gain`. Studio sends `[0,2]`. |
 | `/control/realtime/speaker_gain` | id int, f `[0,4]` (linear; the layout's `gainDb` is clamped to the same +12 dB), seq int | Per-speaker output gain; echoed on `/state/realtime/speaker_gain`. Saved as the layout speaker's `gain_db` (0.1 dB), which seeds it at the next start. |
-| `/control/gain` | f `≥0` (linear) | Master gain without a sequence number (scripts). Same field as the realtime address. Registry option `master_gain` (the file stores dB). |
+| `/control/gain` | f `[0,4]` (linear, inclusive; above 4 refused) | Master gain without a sequence number (scripts). Same field as the realtime address. Registry option `master_gain` (the file stores dB). |
 | `/control/object/{id}/mute` | int bool | Per-object mute. Transient: never saved. |
 | `/control/source_bounds` | enabled int bool, x_min f, x_max f, y_min f, y_max f, z_min f, z_max f `[-1,1]` | The box a source must sit in to be heard (`x` left → right, `y` back → front, `z` floor → ceiling). While enabled, every input channel outside it is muted: an object at its position, a bed channel at its speaker's, through the same gain slew as a mute. A side at the end of the cube bounds nothing. A min above its max is swapped. Transient, like a mute: never saved, off at start. Echoed on `/state/source_bounds`. |
 | `/control/config/speakers` | json | Speaker edits: delay and room correction filter (`correctionFilter`, a file path or `null`; both saved) and mute (transient, never saved). |

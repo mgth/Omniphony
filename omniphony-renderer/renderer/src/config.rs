@@ -1305,16 +1305,20 @@ impl Config {
             incoming.live_input = outgoing.live_input.clone();
             incoming.bridge_path = outgoing.bridge_path.clone();
             incoming.bridge_paths = outgoing.bridge_paths.clone();
-            // Who may reach the engine is the machine's too: a profile
-            // saved before these were set must not close the authenticated
-            // listener, nor one saved with them reopen a port.
-            // Whether the control server runs at all is part of it: a
-            // profile saved with `osc: false` must not turn this machine's
-            // listeners off, nor one saved with it on turn them on.
-            // So is the port the control server listens on: local
-            // controllers and pairing reach the machine there.
-            copy_listener_settings(outgoing, &mut incoming);
         }
+        // Who may reach the engine is the machine's too: a profile saved
+        // before these were set must not close the authenticated listener,
+        // nor one saved with them reopen a port. Whether the control server
+        // runs at all is part of it (a profile saved with `osc: false` must
+        // not turn this machine's listeners off, nor one saved with it on
+        // turn them on), and so is the port local controllers and pairing
+        // reach it on. A file with no `render:` section has the default
+        // listener settings, which a profile does not replace either (the
+        // input plumbing above is only carried over from a section there).
+        copy_listener_settings(
+            self.render.as_ref().unwrap_or(&RenderConfig::default()),
+            &mut incoming,
+        );
         incoming.normalize_room_meters();
         self.render = Some(incoming);
         self.active_profile = Some(name.to_string());
@@ -2690,6 +2694,50 @@ mod profile_tests {
 
         cfg.switch_profile(DEFAULT_PROFILE).unwrap();
         assert_eq!(cfg.render.as_ref().unwrap().remote_control_port, Some(9443));
+    }
+
+    /// A file with profiles but no `render:` section has the default
+    /// listener settings, and switching to a profile saved with others
+    /// keeps them, as `render: {}` does (review remark 67).
+    #[test]
+    fn switching_from_a_file_without_render_keeps_the_default_listeners() {
+        let listening = RenderConfig {
+            osc: Some(true),
+            osc_rx_port: Some(9099),
+            osc_bind: Some("0.0.0.0".into()),
+            remote_control_port: Some(9443),
+            remote_control_bind: Some("0.0.0.0".into()),
+            ..Default::default()
+        };
+        for render in [None, Some(RenderConfig::default())] {
+            let form = if render.is_some() {
+                "render: {}"
+            } else {
+                "no render"
+            };
+            let mut cfg = Config {
+                render,
+                ..Default::default()
+            };
+            cfg.profiles.insert("desk".into(), listening.clone());
+            cfg.switch_profile("desk").unwrap();
+            let render = cfg.render.as_ref().unwrap();
+            assert_eq!(render.osc, None, "{form}");
+            assert_eq!(render.osc_rx_port, None, "{form}");
+            assert_eq!(render.osc_bind, None, "{form}");
+            assert_eq!(render.remote_control_port, None, "{form}");
+            assert_eq!(render.remote_control_bind, None, "{form}");
+        }
+        // As the file reads them.
+        let parsed: Config = serde_yaml_ng::from_str("profiles:\n  desk:\n    osc: true\n    osc_rx_port: 9099\n    remote_control_port: 9443\n").unwrap();
+        let mut cfg = parsed;
+        assert!(cfg.render.is_none());
+        cfg.switch_profile("desk").unwrap();
+        let render = cfg.render.as_ref().unwrap();
+        assert_eq!(
+            (render.osc, render.osc_rx_port, render.remote_control_port),
+            (None, None, None)
+        );
     }
 
     #[test]
