@@ -285,6 +285,7 @@ pub async fn scan_for_match(
         return Err(NxError::AdapterOff(name.to_string()));
     }
     let tried = if opts.address.is_some() { &[] } else { tried };
+    forget_unheld(adapter, opts).await;
     // Followed from before discovery starts: no advertisement is missed.
     let heard = Heard::start(adapter).await;
     adapter.start_scan(ScanFilter::default()).await?;
@@ -345,6 +346,46 @@ pub async fn scan_for_match(
     }
     result
 }
+
+/// btleplug keeps every device it ever heard, and nothing heard once and
+/// gone (a phone's rotating address) is ever let go: the list each look
+/// reads would grow as long as the helper searches. Past [`FORGET_ABOVE`]
+/// devices it is cleared before a scan, while this process holds none (a
+/// link held is never one to lose track of). The device asked for by
+/// address, if it was heard before, is kept: it may be asleep and still be
+/// waited for. (A tracker looked for by name is not: btleplug would keep it
+/// without its name. It is heard again when it wakes.)
+async fn forget_unheld(adapter: &Adapter, opts: &ConnectOptions) {
+    let listed = adapter.peripherals().await.unwrap_or_default();
+    if listed.len() <= FORGET_ABOVE {
+        return;
+    }
+    for p in &listed {
+        if p.is_connected().await.unwrap_or(false) {
+            return;
+        }
+    }
+    let keep = opts
+        .address
+        .as_ref()
+        .and_then(|a| listed.iter().find(|p| a.names(p)).map(|p| p.id()));
+    debug!(
+        devices = listed.len(),
+        "forgetting the devices heard before"
+    );
+    if let Err(e) = adapter.clear_peripherals().await {
+        debug!(%e, "forgetting the devices heard before failed");
+        return;
+    }
+    if let Some(id) = keep
+        && let Err(e) = adapter.add_peripheral(&id).await
+    {
+        debug!(%e, "keeping the tracker asked for failed");
+    }
+}
+
+/// How many devices heard before are kept track of, at most, between scans.
+const FORGET_ABOVE: usize = 256;
 
 /// How long before the scan window's end the system's list of connected
 /// trackers has to be in (at most a quarter of the window).
