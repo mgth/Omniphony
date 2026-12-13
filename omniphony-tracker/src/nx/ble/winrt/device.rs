@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use btleplug::api::{
     Central, CentralEvent, CentralState, Manager as _, Peripheral as _, PeripheralProperties,
-    RetrievePeripheralsOptions, ScanFilter,
+    ScanFilter,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use futures::StreamExt as _;
@@ -27,7 +27,7 @@ const DEFAULT_NAME: &str = "nx tracker";
 /// The radio. Windows names every adapter "WinRT" and drives them as one, so
 /// there is nothing to rotate through: the one listed at start is kept.
 pub struct Adapters {
-    _manager: Manager,
+    manager: Manager,
     current: Adapter,
     /// What the adapter calls itself, for the messages.
     name: String,
@@ -47,7 +47,7 @@ impl Adapters {
             .await
             .unwrap_or_else(|_| "WinRT".into());
         Ok(Self {
-            _manager: manager,
+            manager,
             current,
             name,
         })
@@ -77,9 +77,25 @@ impl Adapters {
         Ok(())
     }
 
-    /// Never replaced: btleplug's WinRT adapter follows the system's radio.
+    /// If the radio this adapter was made on is not on (a dongle unplugged,
+    /// and maybe plugged in again, or the radio switched off), take the first
+    /// one there is now if that one is on. Whether it was replaced.
     pub async fn replace_if_gone(&mut self) -> Result<bool, NxError> {
-        Ok(false)
+        if matches!(
+            self.current.adapter_state().await,
+            Ok(CentralState::PoweredOn)
+        ) {
+            return Ok(false);
+        }
+        let Some(fresh) = self.manager.adapters().await?.into_iter().next() else {
+            return Err(NxError::NoAdapter);
+        };
+        if !matches!(fresh.adapter_state().await, Ok(CentralState::PoweredOn)) {
+            return Ok(false);
+        }
+        info!("the Bluetooth radio was replaced: using the one there is now");
+        self.current = fresh;
+        Ok(true)
     }
 }
 
@@ -151,33 +167,49 @@ pub async fn discover(target: &Peripheral) -> Result<(), NxError> {
     }
 }
 
+/// How long one connection attempt may take. btleplug's is the device's
+/// services, read uncached, which it gives no limit, and some drivers never
+/// answer an uncached read: past this, the attempt is dropped (its device
+/// object with it) and made again.
+const CONNECT_ATTEMPT: Duration = Duration::from_secs(15);
+
 /// Bring up the link to a possibly-asleep tracker.
 ///
-/// Windows keeps no connection pending: asked for a tracker that sleeps, it
-/// answers that it is unreachable after a few seconds. So the link is asked
-/// for again after a pause until the tracker wakes, and the user is reminded
-/// now and then. An error that asking again cannot cure ([`is_definitive`]:
-/// access denied, the device unknown) is returned, so the caller reports it
-/// instead of showing a sleeping tracker.
+/// Windows keeps no connection pending here: an attempt ends, the link up
+/// or the tracker unreachable (asleep, out of range), or is cut short at
+/// [`CONNECT_ATTEMPT`]. So the link is asked for again after a pause until
+/// the tracker wakes, and the user is reminded now and then. An error that
+/// asking again cannot cure ([`is_definitive`]: access denied, a protocol
+/// error) is returned, so the caller reports it instead of showing a
+/// sleeping tracker.
 ///
 /// Waits for as long as it takes; the caller bounds it when looking by name
 /// ([`Adapters::handoff_due`]). Abandoned, it leaves nothing behind: a
-/// connection still being made is dropped with its future.
+/// connection still being made is dropped with its future, and a link that
+/// fell as it came up is released before it is asked for again.
 pub async fn wait_for_connection(target: &Peripheral, link: &DeviceLink) -> Result<Held, NxError> {
     const RETRY_AFTER: Duration = Duration::from_secs(2);
     const HINT_EVERY: Duration = Duration::from_secs(120);
     let mut next_hint = Instant::now() + HINT_EVERY;
     loop {
-        match link.connect().await {
-            Ok(state) if state.connected => {
+        match tokio::time::timeout(CONNECT_ATTEMPT, link.connect()).await {
+            Ok(Ok(state)) if state.connected => {
                 return Ok(Held {
                     generation: state.generation,
                     ours: true,
                 });
             }
-            Ok(_) => debug!("the link fell as it came up — asking again"),
-            Err(e) if is_definitive(&e) => return Err(e.into()),
-            Err(e) => debug!(%e, "the tracker did not answer — asking again"),
+            Ok(Ok(_)) => {
+                debug!("the link fell as it came up — asking again");
+                // Not held meanwhile: the caller only knows of a link it
+                // was handed.
+                if let Err(e) = link.disconnect().await {
+                    debug!(%e, "releasing the fallen link failed");
+                }
+            }
+            Ok(Err(e)) if is_definitive(&e) => return Err(e.into()),
+            Ok(Err(e)) => debug!(%e, "the tracker did not answer — asking again"),
+            Err(_) => debug!("the connection attempt took too long — asking again"),
         }
         if Instant::now() >= next_hint {
             info!(address = %device_address(target), "waiting for the tracker — short-press its button to wake it");
@@ -187,16 +219,15 @@ pub async fn wait_for_connection(target: &Peripheral, link: &DeviceLink) -> Resu
     }
 }
 
-/// Whether a connect error is one asking again will not cure. Windows
-/// reports a tracker that sleeps or is out of range as unreachable
-/// (btleplug's `NotConnected`), and a failed exchange as a communication
-/// error: both are asked again.
+/// Whether a connect error is one asking again will not cure: access
+/// denied, or a protocol error. Windows reports a tracker that sleeps or is
+/// out of range as unreachable (btleplug's `NotConnected`), and a failed
+/// exchange as a communication error: both are asked again. So is
+/// btleplug's `DeviceNotFound`, which it reports for any failure to open
+/// the device or its session, not only for an unknown one.
 pub fn is_definitive(error: &btleplug::Error) -> bool {
     use btleplug::Error as E;
-    matches!(
-        error,
-        E::PermissionDenied | E::DeviceNotFound | E::NotSupported(_)
-    )
+    matches!(error, E::PermissionDenied | E::NotSupported(_))
 }
 
 /// Scan until the tracker matching `opts` is seen (or the scan window
@@ -326,59 +357,118 @@ impl Drop for Heard {
 }
 
 /// The trackers the system holds connected (for another application, or
-/// for the engine's helper of another run) that are the one looked for,
-/// listed by the Nx service, or by the address asked for. A tracker in use
-/// has stopped advertising: without this, it is never found. A failure, or
-/// no answer by the window's `deadline`, is logged and the search goes on
-/// with what the discovery hears.
+/// for the engine's helper of another run) that are the one looked for: by
+/// the address asked for, else by the Nx service and the name. A tracker in
+/// use has stopped advertising: without this, it is never found. Listed by
+/// this process, one device at a time ([`connected_device`]), so that one
+/// device that cannot be read (a keyboard whose session fails) does not hide
+/// the others; the listing, and each device, within the window's
+/// `deadline`. A failure is logged and the search goes on with what the
+/// discovery hears.
 ///
 /// btleplug only learns a device's name once this process connects to it:
-/// when looking for a name other than the default, the system's own name
-/// for each one is asked for ([`system_name`]), and one whose name cannot
-/// be had is not taken for the one looked for.
+/// the name is the system's own for it, and one whose name cannot be had is
+/// not taken for a name other than the default.
 async fn held_by_system(
     adapter: &Adapter,
     opts: &ConnectOptions,
     deadline: Instant,
 ) -> Vec<Peripheral> {
     let deadline = tokio::time::Instant::from_std(deadline);
-    let options = RetrievePeripheralsOptions {
-        identifiers: opts.address.map(|a| vec![a.peripheral_id()]),
-        services: Some(vec![uuids::SERVICE]),
-    };
-    let held = match tokio::time::timeout_at(deadline, adapter.retrieve_peripherals(options)).await
-    {
-        Ok(Ok(held)) => held,
+    let ids = match tokio::time::timeout_at(deadline, connected_devices()).await {
+        Ok(Ok(ids)) => ids,
         Ok(Err(e)) => {
-            info!(%e, "the system did not list its connected trackers: one in use elsewhere may be missed");
+            info!(%e, "the system did not list its connected devices: a tracker in use elsewhere may be missed");
             return Vec::new();
         }
         Err(_) => {
             info!(
-                "the system took too long to list its connected trackers: one in use elsewhere may be missed"
+                "the system took too long to list its connected devices: a tracker in use elsewhere may be missed"
             );
             return Vec::new();
         }
     };
-    if let Some(address) = &opts.address {
-        return held.into_iter().filter(|p| address.names(p)).collect();
-    }
+    let looks = ids.into_iter().map(|id| async move {
+        tokio::time::timeout_at(deadline, connected_device(id))
+            .await
+            .ok()
+            .flatten()
+    });
     let wanted = opts.name_contains.to_lowercase();
-    let mut matching = Vec::new();
-    for p in held {
-        let name = if wanted == DEFAULT_NAME {
-            None
-        } else {
-            tokio::time::timeout_at(deadline, system_name(p.address()))
-                .await
-                .ok()
-                .flatten()
+    let mut held = Vec::new();
+    for device in futures::future::join_all(looks).await.into_iter().flatten() {
+        let id = PeripheralId::from(device.address);
+        let wanted = match &opts.address {
+            Some(address) => address.peripheral_id() == id,
+            None => device.nx && held_matches(device.name, &wanted),
         };
-        if held_matches(name, &wanted) {
-            matching.push(p);
+        if !wanted {
+            continue;
+        }
+        match adapter.add_peripheral(&id).await {
+            Ok(p) => held.push(p),
+            Err(e) => debug!(%e, "a connected tracker cannot be taken up"),
         }
     }
-    matching
+    held
+}
+
+/// One device the system holds connected, as far as it could be read.
+struct Connected {
+    address: btleplug::api::BDAddr,
+    /// The system's name for it, if it has one.
+    name: Option<String>,
+    /// It has the Nx service (from the system's cache: no exchange).
+    nx: bool,
+}
+
+/// The ids of the Bluetooth LE devices the system holds connected.
+async fn connected_devices() -> windows::core::Result<Vec<windows::core::HSTRING>> {
+    use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothLEDevice};
+    use windows::Devices::Enumeration::DeviceInformation;
+    let selector = BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(
+        BluetoothConnectionStatus::Connected,
+    )?;
+    let found = DeviceInformation::FindAllAsyncAqsFilter(&selector)?.await?;
+    found.into_iter().map(|d| d.Id()).collect()
+}
+
+/// What can be read of the connected device `id`; `None` if it cannot be
+/// opened or has no address. Everything opened is closed again.
+async fn connected_device(id: windows::core::HSTRING) -> Option<Connected> {
+    use windows::Devices::Bluetooth::GenericAttributeProfile::GattCommunicationStatus;
+    use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothLEDevice};
+    let device = BluetoothLEDevice::FromIdAsync(&id).ok()?.await.ok()?;
+    let read = async {
+        let address = btleplug::api::BDAddr::try_from(device.BluetoothAddress().ok()?).ok()?;
+        let name = device
+            .Name()
+            .ok()
+            .map(|n| n.to_string_lossy())
+            .filter(|n| !n.is_empty());
+        let service = windows::core::GUID::from_u128(uuids::SERVICE.as_u128());
+        let nx = match device
+            .GetGattServicesForUuidWithCacheModeAsync(service, BluetoothCacheMode::Cached)
+        {
+            Ok(asked) => match asked.await {
+                Ok(result) => {
+                    let services = result.Services().ok();
+                    let found = result.Status().ok() == Some(GattCommunicationStatus::Success)
+                        && services.as_ref().and_then(|s| s.Size().ok()).unwrap_or(0) > 0;
+                    for service in services.into_iter().flatten() {
+                        let _ = service.Close();
+                    }
+                    found
+                }
+                Err(_) => false,
+            },
+            Err(_) => false,
+        };
+        Some(Connected { address, name, nx })
+    }
+    .await;
+    let _ = device.Close();
+    read
 }
 
 /// Whether a tracker the system holds connected (it has the Nx service) is
@@ -393,19 +483,6 @@ fn held_matches(name: Option<String>, wanted: &str) -> bool {
         ..Default::default()
     };
     name_matches(&props, wanted)
-}
-
-/// The name Windows has for the device at `address` (the one it was paired
-/// under, or the user gave it).
-async fn system_name(address: btleplug::api::BDAddr) -> Option<String> {
-    use windows::Devices::Bluetooth::BluetoothLEDevice;
-    let device = BluetoothLEDevice::FromBluetoothAddressAsync(u64::from(address))
-        .ok()?
-        .await
-        .ok()?;
-    let name = device.Name().ok().map(|n| n.to_string_lossy());
-    let _ = device.Close();
-    name.filter(|n| !n.is_empty())
 }
 
 /// The matches among the devices btleplug lists and those the system holds
@@ -458,7 +535,6 @@ mod tests {
     fn only_a_refusal_ends_the_wait_for_the_tracker() {
         use btleplug::Error as E;
         assert!(is_definitive(&E::PermissionDenied));
-        assert!(is_definitive(&E::DeviceNotFound));
         assert!(is_definitive(&E::NotSupported("ProtocolError".into())));
         // Unreachable (asleep, out of range), a failed exchange, a timeout.
         assert!(!is_definitive(&E::NotConnected));

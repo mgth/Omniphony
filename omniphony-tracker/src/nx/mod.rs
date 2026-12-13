@@ -162,7 +162,7 @@ async fn sessions(
             // the exit's release of the links made here would never come.
             _ = wait_shutdown(shutdown) => return Ok(()),
         };
-        let target = match found {
+        let mut target = match found {
             Ok(t) => t,
             Err(e @ NxError::AdapterOff(_)) => {
                 info!("{e}");
@@ -238,12 +238,22 @@ async fn sessions(
         opened.retain(|o| !o.link.state().gone);
         // From before the link is looked at: a link lost later, even for a
         // moment, is no longer the one found or made here.
+        // A device whose link was made here is taken up again as it was
+        // then: the backend may list a new object for it since (btleplug's
+        // WinRT one does once its link dropped), which that link is not on.
         let watched = match opened.iter().find(|o| o.peripheral.id() == id) {
-            Some(o) => Ok(o.link.clone()),
-            None => match until_shutdown(shutdown, ble::DeviceLink::open(&target)).await {
-                Some(opened) => opened,
-                None => break,
-            },
+            Some(o) => {
+                target = o.peripheral.clone();
+                Ok(o.link.clone())
+            }
+            None => {
+                match until_shutdown(shutdown, ble::DeviceLink::open(adapters.current(), &target))
+                    .await
+                {
+                    Some(opened) => opened,
+                    None => break,
+                }
+            }
         };
         let link = match watched {
             Ok(link) => link,

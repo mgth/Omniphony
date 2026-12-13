@@ -399,7 +399,8 @@ fn the_bluetooth_source_where_there_is_none_is_a_fatal_error_status() {
 /// Windows' Bluetooth source: where there is no radio (a CI runner, Wine) it
 /// ends with a fatal error status, not a panic nor a helper that waits for
 /// nothing; where there is one it scans, and the end of stdin ends it
-/// within the shutdown bound, its discovery stopped on the way out.
+/// within the shutdown bound. (CI runners have no radio: only the first
+/// half runs there.)
 #[cfg(all(windows, feature = "nx"))]
 #[test]
 fn the_windows_bluetooth_source_fails_cleanly_or_scans_until_stdin_ends() {

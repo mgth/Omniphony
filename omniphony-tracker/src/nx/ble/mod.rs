@@ -19,7 +19,7 @@
 //!   `discover` (the services, once all are there) and `subscribe` (a
 //!   registration held until it is dropped).
 //! - `DeviceLink`, one device's link followed from before it is looked at:
-//!   `open`, `state`, `changes` (a watch of its [`LinkState`]), `sync` (the
+//!   `open` (on the adapter it was found on), `state`, `changes` (a watch of its [`LinkState`]), `sync` (the
 //!   state once every earlier change is seen), `disconnect`, and `frames`
 //!   (the notification stream and the answer that it is taken).
 //! - `LinkState`: `connected`, `pending` (a request of this process still
