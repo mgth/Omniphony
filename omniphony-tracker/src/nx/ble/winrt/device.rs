@@ -350,11 +350,13 @@ pub async fn scan_for_match(
 /// btleplug keeps every device it ever heard, and nothing heard once and
 /// gone (a phone's rotating address) is ever let go: the list each look
 /// reads would grow as long as the helper searches. Past [`FORGET_ABOVE`]
-/// devices it is cleared before a scan, while this process holds none (a
+/// devices it is cleared before a scan, while none of its links is up (a
 /// link held is never one to lose track of). The device asked for by
-/// address, if it was heard before, is kept: it may be asleep and still be
-/// waited for. (A tracker looked for by name is not: btleplug would keep it
-/// without its name. It is heard again when it wakes.)
+/// address, if it was heard before, is re-added (without what it
+/// advertised: shown by its address until it is heard again): it may be
+/// asleep and still be waited for. A tracker looked for by name is not
+/// (btleplug would re-add it without its name): it is heard again when it
+/// wakes.
 async fn forget_unheld(adapter: &Adapter, opts: &ConnectOptions) {
     let listed = adapter.peripherals().await.unwrap_or_default();
     if listed.len() <= FORGET_ABOVE {
