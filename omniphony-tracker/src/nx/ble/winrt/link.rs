@@ -113,13 +113,18 @@ impl DeviceLink {
             let weak = weak.clone();
             let task = tokio::spawn(async move {
                 let mut looks = tokio::time::interval(LOOK_EVERY);
+                // Until the adapter's events end (the adapter replaced):
+                // looks alone then.
+                let mut following = true;
                 loop {
                     let dropped = tokio::select! {
-                        event = events.next() => match event {
+                        event = events.next(), if following => match event {
                             Some(CentralEvent::DeviceDisconnected(gone)) => gone == id,
                             Some(_) => continue,
-                            // The adapter's events ended: looks alone.
-                            None => std::future::pending().await,
+                            None => {
+                                following = false;
+                                continue;
+                            }
                         },
                         _ = looks.tick() => false,
                     };

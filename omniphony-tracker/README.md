@@ -163,21 +163,21 @@ an awake one.
 On Windows the helper connects to the tracker it hears, or to the one the
 system holds connected. Whether the tracker has to be paired first is not
 settled yet (it is on Linux): if the connection is refused (access denied),
-pair it once in Settings (Bluetooth & devices, Add device). Windows shares a tracker's link between the applications
-that use it: the helper's connection is its own, and closing it never takes
-the link from another application. It always releases what it holds when it
-leaves a tracker, and on exit: while held, with its notifications
-subscribed, Windows may bring the link back whenever the tracker
-advertises. A tracker that sleeps is not waited on as a pending connection:
-each attempt ends (the tracker unreachable, or cut short at 15 s on drivers
-that never answer), and the helper asks again two seconds later until it
-wakes. A tracker another application holds connected has stopped
-advertising; the helper finds it among the devices Windows holds connected,
-by its Nx service, and by the name Windows has for it when `--nx-name` is
-not the default. The tracker's one output rate is still shared, as above.
-The helper never unsubscribes explicitly, which would write the tracker's
-notification configuration off for every application: its subscription
-goes with its hold on the device.
+pair it once in Settings (Bluetooth & devices, Add device). Windows shares a
+tracker's link between the applications that use it: the helper's connection
+is its own, and closing it never takes the link from another application. It
+always releases what it holds when it leaves a tracker, and on exit: while
+held, with its notifications subscribed, Windows may bring the link back
+whenever the tracker advertises. A tracker that sleeps is not waited on as a
+pending connection: each attempt ends (the tracker unreachable, or cut short
+at 15 s on drivers that never answer), and the helper asks again two seconds
+later until it wakes. A tracker another application holds connected has
+stopped advertising; the helper finds it among the devices Windows holds
+connected, by its Nx service, and by the name Windows has for it when
+`--nx-name` is not the default. The tracker's one output rate is still
+shared, as above. The helper never unsubscribes explicitly, which would
+write the tracker's notification configuration off for every application:
+its subscription goes with its hold on the device.
 
 The `a015` notification carries a unit quaternion as four little-endian
 `int16` in Q1.14 (`x, y, z, w`) followed by a constant `00 03`. The start
