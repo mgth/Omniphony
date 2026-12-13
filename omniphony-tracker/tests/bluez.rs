@@ -16,6 +16,24 @@ use bluez_sim::{ABORTED, Sim};
 const BIN: &str = env!("CARGO_BIN_EXE_omniphony-tracker");
 const SECOND: Duration = Duration::from_secs(1);
 
+/// How long the engine's supervisor lets a helper whose stdin it closed run
+/// before killing it (`STOP_GRACE` in its `head_tracker/supervisor.rs`).
+fn engine_stop_grace() -> Duration {
+    const SOURCE: &str =
+        include_str!("../../omniphony-renderer/orender_engine/src/head_tracker/supervisor.rs");
+    const DECLARATION: &str = "const STOP_GRACE: Duration = Duration::from_millis(";
+    let at = SOURCE
+        .find(DECLARATION)
+        .expect("the engine declares STOP_GRACE")
+        + DECLARATION.len();
+    let millis = SOURCE[at..]
+        .split(')')
+        .next()
+        .and_then(|n| n.trim().parse().ok())
+        .expect("STOP_GRACE in milliseconds");
+    Duration::from_millis(millis)
+}
+
 /// A running `run --source nx --output stdio`.
 struct Helper {
     child: Child,
@@ -98,6 +116,20 @@ impl Helper {
             self.statuses()
         );
         assert!(!self.statuses().contains("stale"), "{}", self.statuses());
+    }
+
+    /// Stop it as the engine's supervisor does: close its stdin, and kill it
+    /// if it is still running [`engine_stop_grace`] later.
+    fn stop_as_the_engine(mut self) {
+        drop(self.stdin.take());
+        if wait(engine_stop_grace(), || {
+            self.child.try_wait().unwrap().is_some()
+        })
+        .is_none()
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 
     /// Close its stdin, as the engine does, and wait for its exit.
@@ -1595,6 +1627,56 @@ fn a_silent_trackers_diagnosis_survives_the_battery_refresh() {
     );
     let last = statuses.lines().last().unwrap_or_default();
     assert!(last.contains(HINT), "{last}");
+}
+
+/// BlueZ slow to answer the reads the exit makes: the engine stopping the
+/// helper (stdin closed, killed after its grace) still lets it release the
+/// link it made.
+#[test]
+fn the_engine_stopping_the_helper_lets_it_release_a_slow_link() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    sim.edit("hci0", 1, |d| d.props_delay = 600 * SECOND / 1000);
+    helper.stop_as_the_engine();
+    std::thread::sleep(SECOND);
+    assert!(!sim.connected("hci0", 1), "{}", sim.log());
+}
+
+/// The same for a connection still pending: it is cancelled, and the
+/// tracker waking after the helper is gone is not connected.
+#[test]
+fn the_engine_stopping_the_helper_lets_it_cancel_a_slow_pending_connection() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |d| d.awake = false);
+    let helper = Helper::start(&sim, &[]);
+    wait(10 * SECOND, || sim.connecting("hci0", 1)).expect("connection pending");
+    sim.edit("hci0", 1, |d| d.props_delay = 600 * SECOND / 1000);
+    helper.stop_as_the_engine();
+    sim.edit("hci0", 1, |d| d.awake = true);
+    std::thread::sleep(2 * SECOND);
+    assert!(
+        !sim.connecting("hci0", 1) && !sim.connected("hci0", 1),
+        "{}",
+        sim.log()
+    );
+}
+
+/// Another client's link, borrowed, stays up when the engine stops the
+/// helper with BlueZ slow.
+#[test]
+fn the_engine_stopping_the_helper_leaves_a_borrowed_link_up() {
+    let sim = Sim::new(&["hci0"]);
+    sim.device("hci0", 1, |_| {});
+    sim.connect_for_another("hci0", 1);
+    let helper = Helper::start(&sim, &[]);
+    helper.first_pose(&sim, 5 * SECOND);
+    sim.edit("hci0", 1, |d| d.props_delay = 600 * SECOND / 1000);
+    helper.stop_as_the_engine();
+    std::thread::sleep(SECOND);
+    assert!(sim.connected("hci0", 1), "{}", sim.log());
+    assert_eq!(sim.calls("Disconnect hci0/01"), 0, "{}", sim.log());
 }
 
 const DOZING: &str = "stream stopped — tracker dozing";

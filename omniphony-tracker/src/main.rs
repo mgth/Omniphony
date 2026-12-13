@@ -42,6 +42,8 @@ fn main() -> ExitCode {
 /// (see `shutdown.rs`): time for an orderly BLE disconnect, while bounding a
 /// backend call that never returns. Matters most in stdio mode, where the
 /// engine is the only supervisor and may already be gone.
+/// Below the engine supervisor's stop grace (`STOP_GRACE`), after which it
+/// kills the helper: checked by the test below.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(1000);
 
 fn run(args: RunArgs) -> ExitCode {
@@ -206,5 +208,41 @@ fn background_terminal_read(error: &std::io::Error) -> bool {
     {
         let _ = error;
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The engine's supervisor kills a helper still running this long after
+    /// closing its stdin (`STOP_GRACE` in its `head_tracker/supervisor.rs`).
+    fn engine_stop_grace() -> Duration {
+        const SOURCE: &str =
+            include_str!("../../omniphony-renderer/orender_engine/src/head_tracker/supervisor.rs");
+        const DECLARATION: &str = "const STOP_GRACE: Duration = Duration::from_millis(";
+        let at = SOURCE
+            .find(DECLARATION)
+            .expect("the engine declares STOP_GRACE")
+            + DECLARATION.len();
+        let millis = SOURCE[at..]
+            .split(')')
+            .next()
+            .and_then(|n| n.trim().parse().ok())
+            .expect("STOP_GRACE in milliseconds");
+        Duration::from_millis(millis)
+    }
+
+    /// The helper's bound on its own shutdown leaves it time to exit before
+    /// the engine kills it, a scheduling hiccup's worth to spare: killed, it
+    /// would leave a link it made up.
+    #[test]
+    fn the_shutdown_ends_before_the_engine_kills_the_helper() {
+        let margin = Duration::from_millis(150);
+        assert!(
+            SHUTDOWN_GRACE + margin <= engine_stop_grace(),
+            "{SHUTDOWN_GRACE:?} + {margin:?} > {:?}",
+            engine_stop_grace()
+        );
     }
 }
