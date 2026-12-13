@@ -202,9 +202,13 @@ ids, exactly as on the loopback stream.
 |---|---|
 | `viewer` | registration, telemetry subscriptions, state refresh |
 | `operator` | viewer + what a remote sender gets in 0.8.0: gains, positions, live options, head tracking |
-| `admin` | operator + save, reload, profiles, uploads to the stores, store-named files, output file name, restart, quit |
+| `admin` | operator + save, reload, profiles, uploads to the stores, store-named files, restart, quit |
 
-No role may send `render/bridge_path(s)` or `render/input_pipe`.
+No role may send `render/bridge_path(s)` or `render/input_pipe`. In 0.8.0
+none may send `output_file` or `output_backend` either: they stay with a
+client on the engine's machine (`local`). A file name inside a configured
+`render.output_dir` for `admin` is the later extension Part A describes, not
+something a pairing enables today.
 
 `remote_policy` becomes a function of the role instead of a yes/no on the
 source address: `refusal(msg, role)`, with loopback mapped to a `local`
@@ -252,8 +256,11 @@ reason.
   referenced by name (`core/src/host/commands/engine_files.rs`: HRTF and
   BRIR sets, correction filters, test clips); otherwise the path is sent,
   as today. The scriptable backend's files keep their own editor and store.
-- Controls the current role cannot send are disabled with the reason,
-  rather than failing with `not_allowed`.
+- Studio shows the role it was paired with (the connection panel), but
+  in 0.8.0 it does not yet disable the controls that role cannot send: they
+  stay enabled, the engine refuses them with `not_allowed`, and Studio
+  writes the refusal to its log, naming the control. Disabling them with
+  the reason, from the role the engine reports, is planned.
 - All of it lives in the core (`osc/`, `host/`), per
   `omniphony-studio-egui/ARCHITECTURE.md`; the TLS client adds no UI crate.
 
