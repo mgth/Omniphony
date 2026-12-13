@@ -299,15 +299,17 @@ pub async fn scan_for_match(
         let margin = (window / 4).min(RETRIEVAL_MARGIN);
         let retrieval = held_by_system(adapter, opts, deadline - margin);
         tokio::pin!(retrieval);
-        let mut held: Option<Vec<Peripheral>> = None;
+        // What the system's list has given so far, each as soon as it is in.
+        let mut held: Vec<Peripheral> = Vec::new();
+        let mut listing = true;
         loop {
-            if held.is_none()
-                && let Some(found) = (&mut retrieval).now_or_never()
-            {
-                held = Some(found);
+            while listing && let Some(next) = retrieval.next().now_or_never() {
+                match next {
+                    Some(p) => held.push(p),
+                    None => listing = false,
+                }
             }
-            let matches =
-                find_matches(adapter, opts, &heard, held.as_deref().unwrap_or_default()).await?;
+            let matches = find_matches(adapter, opts, &heard, &held).await?;
             let now = Instant::now();
             let expired = now >= deadline;
             let candidates: Vec<_> = matches.iter().map(|(p, live)| (p.id(), *live)).collect();
@@ -327,7 +329,10 @@ pub async fn scan_for_match(
                 Duration::from_millis(300).min(deadline.saturating_duration_since(now)),
             );
             tokio::select! {
-                found = &mut retrieval, if held.is_none() => held = Some(found),
+                next = retrieval.next(), if listing => match next {
+                    Some(p) => held.push(p),
+                    None => listing = false,
+                },
                 _ = pause => {}
             }
         }
@@ -403,7 +408,8 @@ impl Drop for Heard {
 /// use has stopped advertising: without this, it is never found. Listed by
 /// this process, each device read on its own ([`connected_device`]), so that
 /// one that cannot be read (a keyboard whose session fails) does not hide
-/// the others; the listing, and each device, within `deadline`. A failure is
+/// the others, and each one given as soon as it is read, not after the
+/// slowest; the listing, and each device, within `deadline`. A failure is
 /// logged and the search goes on with what the discovery hears. The devices
 /// this process holds connected itself are left out: btleplug lists them,
 /// and their services are not read a second time. (Each is still opened, to
@@ -412,55 +418,84 @@ impl Drop for Heard {
 /// btleplug only learns a device's name once this process connects to it:
 /// the name is the system's own for it, and one whose name cannot be had is
 /// not taken for a name other than the default.
-async fn held_by_system(
-    adapter: &Adapter,
-    opts: &ConnectOptions,
+fn held_by_system<'a>(
+    adapter: &'a Adapter,
+    opts: &'a ConnectOptions,
     deadline: Instant,
-) -> Vec<Peripheral> {
+) -> impl futures::Stream<Item = Peripheral> + 'a {
     let deadline = tokio::time::Instant::from_std(deadline);
-    let mut ours = HashSet::new();
-    for p in adapter.peripherals().await.unwrap_or_default() {
-        if p.is_connected().await.unwrap_or(false) {
-            ours.insert(p.address());
-        }
-    }
-    let ours = &ours;
-    let ids = match tokio::time::timeout_at(deadline, connected_devices()).await {
-        Ok(Ok(ids)) => ids,
-        Ok(Err(e)) => {
-            info!(%e, "the system did not list its connected devices: a tracker in use elsewhere may be missed");
-            return Vec::new();
-        }
-        Err(_) => {
-            info!(
-                "the system took too long to list its connected devices: a tracker in use elsewhere may be missed"
-            );
-            return Vec::new();
-        }
-    };
-    let looks = ids.into_iter().map(|id| async move {
-        tokio::time::timeout_at(deadline, connected_device(id, ours))
-            .await
-            .ok()
-            .flatten()
-    });
+    let by_address = opts.address.as_ref().map(|a| a.peripheral_id());
     let wanted = opts.name_contains.to_lowercase();
-    let mut held = Vec::new();
-    for device in futures::future::join_all(looks).await.into_iter().flatten() {
-        let id = PeripheralId::from(device.address);
-        let wanted = match &opts.address {
-            Some(address) => address.peripheral_id() == id,
-            None => device.nx && held_matches(device.name, &wanted),
+    let listing = async move {
+        let mut ours = HashSet::new();
+        for p in adapter.peripherals().await.unwrap_or_default() {
+            if p.is_connected().await.unwrap_or(false) {
+                ours.insert(p.address());
+            }
+        }
+        let ids = match tokio::time::timeout_at(deadline, connected_devices()).await {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(e)) => {
+                info!(%e, "the system did not list its connected devices: a tracker in use elsewhere may be missed");
+                Vec::new()
+            }
+            Err(_) => {
+                info!(
+                    "the system took too long to list its connected devices: a tracker in use elsewhere may be missed"
+                );
+                Vec::new()
+            }
         };
-        if !wanted {
-            continue;
-        }
-        match adapter.add_peripheral(&id).await {
-            Ok(p) => held.push(p),
-            Err(e) => debug!(%e, "a connected tracker cannot be taken up"),
-        }
-    }
-    held
+        let ours = std::rc::Rc::new(ours);
+        ids.into_iter().map(move |id| {
+            let ours = ours.clone();
+            let by_address = by_address.clone();
+            let wanted = wanted.clone();
+            async move {
+                let device = tokio::time::timeout_at(
+                    deadline,
+                    connected_device(id, &ours, by_address.is_some()),
+                )
+                .await
+                .ok()
+                .flatten()?;
+                let id = PeripheralId::from(device.address);
+                let wanted = match &by_address {
+                    Some(address) => *address == id,
+                    None => device.nx && held_matches(device.name, &wanted),
+                };
+                if !wanted {
+                    return None;
+                }
+                match adapter.add_peripheral(&id).await {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        debug!(%e, "a connected tracker cannot be taken up");
+                        None
+                    }
+                }
+            }
+        })
+    };
+    as_read(listing)
+}
+
+/// Each look's answer as soon as it is in, not once the slowest is: a look
+/// that stalls (an unrelated device slow to answer) holds back none of the
+/// others. The looks come from `listing`, once it is done.
+fn as_read<T, L, I, F>(listing: L) -> impl futures::Stream<Item = T>
+where
+    L: std::future::Future<Output = I>,
+    I: IntoIterator<Item = F>,
+    F: std::future::Future<Output = Option<T>>,
+{
+    futures::stream::once(listing)
+        .flat_map(|looks| {
+            looks
+                .into_iter()
+                .collect::<futures::stream::FuturesUnordered<_>>()
+        })
+        .filter_map(std::future::ready)
 }
 
 /// One device the system holds connected, as far as it could be read.
@@ -472,24 +507,35 @@ struct Connected {
     nx: bool,
 }
 
-/// The ids of the Bluetooth LE devices the system holds connected.
+/// The ids of the Bluetooth LE devices the system holds connected. Cancelled
+/// if the caller gives up first (drops this): WinRT's would run on.
 async fn connected_devices() -> windows::core::Result<Vec<windows::core::HSTRING>> {
     use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothLEDevice};
     use windows::Devices::Enumeration::DeviceInformation;
     let selector = BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(
         BluetoothConnectionStatus::Connected,
     )?;
-    let found = DeviceInformation::FindAllAsyncAqsFilter(&selector)?.await?;
-    found.into_iter().map(|d| d.Id()).collect()
+    let finding = DeviceInformation::FindAllAsyncAqsFilter(&selector)?;
+    let cancel = finding.clone();
+    let cancel = OnDrop::new(move || {
+        let _ = cancel.Cancel();
+    });
+    let found = finding.await;
+    cancel.disarm();
+    // A device whose id cannot be had is left out, not the whole list.
+    Ok(found?.into_iter().filter_map(|d| d.Id().ok()).collect())
 }
 
 /// What can be read of the connected device `id`; `None` if it cannot be
-/// opened, has no address, or is one this process holds (`ours`).
+/// opened, has no address, or is one this process holds (`ours`). Looking
+/// `by_address`, the address is all that is read: a service lookup that
+/// stalls would lose a tracker already found.
 /// Everything opened is closed again, and an operation still running when
 /// the caller gives up (drops this) is cancelled: WinRT's would run on.
 async fn connected_device(
     id: windows::core::HSTRING,
     ours: &HashSet<btleplug::api::BDAddr>,
+    by_address: bool,
 ) -> Option<Connected> {
     use windows::Devices::Bluetooth::GenericAttributeProfile::GattCommunicationStatus;
     use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothLEDevice};
@@ -510,6 +556,13 @@ async fn connected_device(
     let address = btleplug::api::BDAddr::try_from(device.BluetoothAddress().ok()?).ok()?;
     if ours.contains(&address) {
         return None;
+    }
+    if by_address {
+        return Some(Connected {
+            address,
+            name: None,
+            nx: false,
+        });
     }
     let name = device
         .Name()
@@ -628,6 +681,21 @@ async fn find_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_match_read_is_given_before_a_slower_look_ends() {
+        use futures::future::{BoxFuture, pending, ready};
+        let looks: Vec<BoxFuture<'static, Option<u32>>> = vec![
+            Box::pin(pending()),
+            Box::pin(ready(None)),
+            Box::pin(ready(Some(7))),
+        ];
+        let found = as_read(ready(looks));
+        futures::pin_mut!(found);
+        assert_eq!(found.next().now_or_never(), Some(Some(7)));
+        // The stalled look still holds the end back.
+        assert_eq!(found.next().now_or_never(), None);
+    }
 
     #[test]
     fn only_a_refusal_ends_the_wait_for_the_tracker() {

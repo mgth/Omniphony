@@ -2,8 +2,8 @@
 //! many times it came up, and whether this process still holds the device
 //! (see the backend's notes, [`super`]).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use btleplug::api::{Central as _, CentralEvent, Peripheral as _};
@@ -89,12 +89,15 @@ struct Inner {
     held: AtomicBool,
     /// The adapter said the link dropped since the last look.
     dropped: AtomicBool,
-    task: tokio::task::JoinHandle<()>,
+    /// The watch, set once it is started.
+    task: OnceLock<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = self.task.get() {
+            task.abort();
+        }
     }
 }
 
@@ -109,42 +112,43 @@ impl DeviceLink {
         let mut events = adapter.events().await?;
         let id = target.id();
         let (state, _) = watch::channel(LinkState::default());
-        let inner = Arc::new_cyclic(|weak: &std::sync::Weak<Inner>| {
-            let weak = weak.clone();
-            let task = tokio::spawn(async move {
-                let mut looks = tokio::time::interval(LOOK_EVERY);
-                // Until the adapter's events end (the adapter replaced):
-                // looks alone then.
-                let mut following = true;
-                loop {
-                    let dropped = tokio::select! {
-                        event = events.next(), if following => match event {
-                            Some(CentralEvent::DeviceDisconnected(gone)) => gone == id,
-                            Some(_) => continue,
-                            None => {
-                                following = false;
-                                continue;
-                            }
-                        },
-                        _ = looks.tick() => false,
-                    };
-                    let Some(inner) = weak.upgrade() else {
-                        return;
-                    };
-                    if dropped {
-                        inner.dropped.store(true, Ordering::Relaxed);
-                    }
-                    inner.look().await;
+        // Built whole before its watch starts: a watch that ran first would
+        // find nothing to look at and end.
+        let inner = Arc::new(Inner {
+            peripheral: target.clone(),
+            state,
+            held: AtomicBool::new(false),
+            dropped: AtomicBool::new(false),
+            task: OnceLock::new(),
+        });
+        let weak = Arc::downgrade(&inner);
+        let task = tokio::spawn(async move {
+            let mut looks = tokio::time::interval(LOOK_EVERY);
+            // Until the adapter's events end (the adapter replaced): looks
+            // alone then.
+            let mut following = true;
+            loop {
+                let dropped = tokio::select! {
+                    event = events.next(), if following => match event {
+                        Some(CentralEvent::DeviceDisconnected(gone)) => gone == id,
+                        Some(_) => continue,
+                        None => {
+                            following = false;
+                            continue;
+                        }
+                    },
+                    _ = looks.tick() => false,
+                };
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                if dropped {
+                    inner.dropped.store(true, Ordering::Relaxed);
                 }
-            });
-            Inner {
-                peripheral: target.clone(),
-                state,
-                held: AtomicBool::new(false),
-                dropped: AtomicBool::new(false),
-                task,
+                inner.look().await;
             }
         });
+        let _ = inner.task.set(task);
         Ok(Self { inner })
     }
 

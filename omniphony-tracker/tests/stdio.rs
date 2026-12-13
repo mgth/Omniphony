@@ -409,8 +409,13 @@ fn the_windows_bluetooth_source_fails_cleanly_or_scans_until_stdin_ends() {
     let next = helper.next_status();
     match next["state"].as_str() {
         Some("error") => {
+            // The Bluetooth source's own error (no radio, no adapter), not
+            // a build without it.
+            let message = next["message"].as_str().unwrap_or_default();
+            assert!(!message.is_empty(), "{next}");
             assert!(
-                next["message"].as_str().is_some_and(|m| !m.is_empty()),
+                !message.contains("without the `nx` feature")
+                    && !message.contains("not available on this platform"),
                 "{next}"
             );
             let status = helper.wait_exit();
