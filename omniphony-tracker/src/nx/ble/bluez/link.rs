@@ -49,7 +49,7 @@ use dbus::arg::{PropMap, Variant, prop_cast};
 use dbus::channel::{BusType, Channel};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::stream::Frame;
+use crate::nx::ble::stream::Frame;
 use crate::nx::error::NxError;
 
 const BLUEZ: &str = "org.bluez";
