@@ -4,10 +4,18 @@ Every place Omniphony uses cryptography, what it uses, how long the keys
 live, and what it depends on. Update it with any change that touches one of
 these, and add a row for anything new.
 
-One thing uses cryptography today: the engine's **authenticated control
-listener** and Studio's connection to it ([remote-control.md](remote-control.md),
-part B). Everything else on the control surface is loopback-only or
-unauthenticated UDP by design.
+Two things use cryptography today:
+
+- the engine's **authenticated control listener** and Studio's connection
+  to it ([remote-control.md](remote-control.md), part B);
+- **Studio's outgoing HTTPS** to the public web: the release check
+  (`api.github.com` and GitHub's release-asset hosts) and the SOFA
+  catalogue (`sofacoustics.org`), both built by
+  `omniphony-studio-egui/core/src/host/https.rs` under a policy of their own
+  (below).
+
+Everything else on the control surface is loopback-only or unauthenticated
+UDP by design.
 
 ## The authenticated listener
 
@@ -103,8 +111,31 @@ part to revisit first.
 | `rustls` 0.23 | TLS 1.3, both ends | `aws_lc_rs` provider named explicitly on every configuration; no process-wide default is installed |
 | `aws-lc-rs` 1 (`aws-lc-sys`) | key exchange, AEAD, signatures, digests, random | AWS-LC built from C at compile time: `cc` on the common targets, cmake otherwise; `prebuilt-nasm` so a Windows build needs no NASM |
 | `rcgen` 0.13 | the self-signed certificate | engine only (and Studio's tests) |
-| `ring` 0.17 | none of ours | still built into Studio through `ureq` (the SOFA catalogue download over public HTTPS), which names its own provider |
+| `ureq` 2 | Studio's outgoing HTTPS client | takes the `rustls` configuration `host/https.rs` builds, never its own |
+| `webpki-roots` | the Mozilla roots Studio's HTTPS client checks servers against | bundled at build time |
+| `ring` 0.17 | none of ours | compiled into Studio only because `ureq`'s `tls` feature enables `rustls`' `ring` provider; no configuration of ours selects it |
 
-Studio's HTTPS client (`ureq`, for the SOFA catalogue) uses `rustls` with
-`ring` and the public web PKI. It carries no secret of ours and is not part
-of this inventory's policy.
+### Studio's outgoing HTTPS
+
+Both callers, the release check (`host/services/updates.rs`) and the SOFA
+catalogue browser and download (`host/commands/sofa.rs`), get their client
+from `host/https.rs`, which builds a `rustls` configuration on the
+`aws-lc-rs` provider from a table of algorithm names (`POLICY`): TLS 1.3
+only; key exchange `X25519MLKEM768`, then P-384, X25519, P-256; AES-256-GCM
+and ChaCha20-Poly1305 only. A name the provider does not know fails the
+first request (and a test), rather than being skipped. Servers are checked
+against the public web PKI (`webpki-roots`); a plain `http://` URL, a
+redirect to one included, is refused before any connection. This client
+carries no secret of ours: what it protects is the integrity of what is
+downloaded (a release notice, a SOFA file) and the privacy of what is asked.
+On 2026-12-12 the GitHub API and `sofacoustics.org` negotiated X25519 (no
+hybrid group offered yet), GitHub's release-asset hosts `X25519MLKEM768`.
+
+### Not cryptography: store names
+
+Studio names a file it uploads to an engine's store after where it is on
+this machine (`engine_files::store_name`): its own name tagged with the
+first 32 bits of the SHA-384 of its absolute path. That digest only tells
+two local files of the same name apart; nothing is checked or protected
+with it, and a collision only makes two files share a name, as every
+upload did before.
