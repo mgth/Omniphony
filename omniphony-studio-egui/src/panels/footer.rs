@@ -43,7 +43,7 @@ impl StudioSpike {
                 live.save_requested,
             )
         };
-        egui::Area::new(egui::Id::new("save-footer"))
+        egui::Area::new(egui::Id::unique("save-footer"))
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -theme::PANEL_EDGE_MARGIN))
             .show(ctx, |ui| {
                 egui::Frame::new()
@@ -125,14 +125,14 @@ impl StudioSpike {
         // has no rect yet, so the configured width is the fallback.
         let screen_right = ctx.content_rect().right();
         let right = ctx
-            .memory(|m| m.area_rect(egui::Id::new("overlay-right")))
+            .memory(|m| m.area_rect(egui::Id::unique("overlay-right")))
             .map(|panel| screen_right - panel.left())
             .unwrap_or_else(|| {
                 layout.effective_width(Side::Right) + crate::ui::theme::PANEL_EDGE_MARGIN
             });
         let selected = self.settings.heatmap_band_index;
         let all = self.volume_settings.all_bands;
-        egui::Area::new(egui::Id::new("band-cursor"))
+        egui::Area::new(egui::Id::unique("band-cursor"))
             .anchor(Align2::RIGHT_CENTER, vec2(-(right + CURSOR_GAP), 0.0))
             .show(ctx, |ui| {
                 egui::Frame::new()

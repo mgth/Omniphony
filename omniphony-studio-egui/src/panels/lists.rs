@@ -1007,7 +1007,7 @@ fn row_keys(rows: &[Row]) -> Vec<egui::Id> {
         .enumerate()
         .map(|(i, row)| {
             let nth = rows[..i].iter().filter(|r| r.label == row.label).count();
-            egui::Id::new(("speaker-row-slide", row.label.as_str(), nth))
+            egui::Id::unique(("speaker-row-slide", row.label.as_str(), nth))
         })
         .collect()
 }
@@ -1193,7 +1193,7 @@ fn row_body(
     // otherwise ask egui for the same widget twice in one frame.
     let strip = ui.interact(
         strip_rect,
-        egui::Id::new(("row-strip", list, row.id.as_str())),
+        egui::Id::unique(("row-strip", list, row.id.as_str())),
         if row.speaker && !row.fixed {
             Sense::click_and_drag()
         } else {

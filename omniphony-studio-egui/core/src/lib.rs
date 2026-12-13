@@ -11,6 +11,7 @@
 /// sides and fails on any address written out by hand.
 pub use omniphony_osc_contract as osc_contract;
 
+pub mod fonts;
 pub mod host;
 pub mod i18n;
 pub mod model;

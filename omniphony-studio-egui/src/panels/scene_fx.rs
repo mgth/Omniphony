@@ -85,7 +85,7 @@ enum Press {
 impl StudioSpike {
     pub(crate) fn scene_fx_bar(&mut self, ctx: &egui::Context) {
         let mut anchors = (Rect::NOTHING, Rect::NOTHING);
-        let bar = egui::Area::new(egui::Id::new("scene-fx-bar"))
+        let bar = egui::Area::new(egui::Id::unique("scene-fx-bar"))
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, BOTTOM_OFFSET))
             .show(ctx, |ui| {
                 egui::Frame::new()
@@ -122,7 +122,7 @@ impl StudioSpike {
         let margin = crate::ui::theme::PANEL_EDGE_MARGIN;
         // Between the side panels when it can be: narrowed to the room
         // either side of the bar, but never below a usable width.
-        let side_edge = |id: &str| ctx.memory(|m| m.area_rect(egui::Id::new(id)));
+        let side_edge = |id: &str| ctx.memory(|m| m.area_rect(egui::Id::unique(id)));
         let left = side_edge("overlay-left").map_or(screen.left(), |r| r.right());
         let right = side_edge("overlay-right").map_or(screen.right(), |r| r.left());
         let room = 2.0 * (bar.center().x - left).min(right - bar.center().x) - 2.0 * margin;
@@ -131,7 +131,7 @@ impl StudioSpike {
             .min(DISPLAY_PANEL_MAX_HEIGHT)
             .max(120.0);
         let mut close = false;
-        egui::Area::new(egui::Id::new(DISPLAY_PANEL_ID))
+        egui::Area::new(egui::Id::unique(DISPLAY_PANEL_ID))
             .order(egui::Order::Middle)
             .pivot(Align2::CENTER_BOTTOM)
             .fixed_pos(pos2(bar.center().x, bar.top() - FLYOUT_GAP))
@@ -278,7 +278,7 @@ impl StudioSpike {
             return;
         }
         let mut close = false;
-        let area = egui::Area::new(egui::Id::new("scene-fx-flyout"))
+        let area = egui::Area::new(egui::Id::unique("scene-fx-flyout"))
             .order(egui::Order::Foreground)
             .pivot(Align2::CENTER_BOTTOM)
             .fixed_pos(pos2(owner.center().x, owner.top() - FLYOUT_GAP))

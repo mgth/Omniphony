@@ -180,7 +180,7 @@ impl StudioSpike {
         if self.sofa_browser.is_none() {
             return;
         }
-        let modal = egui::Modal::new(egui::Id::new("sofa-browser"))
+        let modal = egui::Modal::new(egui::Id::unique("sofa-browser"))
             .frame(widgets::modal_frame())
             .show(ctx, |ui| {
                 ui.set_max_width(560.0);
