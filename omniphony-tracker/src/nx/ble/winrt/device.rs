@@ -487,7 +487,7 @@ fn held_by_system<'a>(
                 Vec::new()
             }
         };
-        let ours = std::rc::Rc::new(ours);
+        let ours = Arc::new(ours);
         ids.into_iter().map(move |id| {
             let ours = ours.clone();
             let by_address = by_address.clone();
