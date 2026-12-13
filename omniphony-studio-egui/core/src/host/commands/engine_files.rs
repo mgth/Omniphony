@@ -528,12 +528,25 @@ pub fn upload(
             }
         }
         if let Some(chunks) = chunks {
+            // A file that grew past what the `begin` announced (still being
+            // copied or exported) is not stored as its first `total` bytes:
+            // the `end` then names no count the engine can accept, so it
+            // drops the transfer rather than keep it open, and the user is
+            // told the file changed.
+            // One that can no longer be read is given up the same way.
+            let grew = grew_past(&mut file, total);
+            let whole = matches!(grew, Ok(false));
             queue(
                 false,
                 osc_contract::CONTROL_FILE_UPLOAD_END,
-                vec![OscType::Int(chunks)],
+                vec![OscType::Int(if whole { chunks } else { -1 })],
                 0,
             );
+            match grew {
+                Ok(false) => {}
+                Ok(true) => return Err(FILE_CHANGED.to_string()),
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
         }
         // Not done until the listener has sent the `end` too, on that link.
         match (link.settled(transfer, queued.get(), PATIENCE), chunks) {
@@ -618,6 +631,21 @@ fn wait_for_engine(
             return Err("the engine did not come back in time".to_string());
         }
     }
+}
+
+/// Whether `file`, read up to `total` bytes, has more after them, or no
+/// longer has that size: it grew while it was sent. One that shrank is the
+/// engine's to see (its bytes fall short of the `begin`'s).
+fn grew_past(file: &mut std::fs::File, total: u64) -> std::io::Result<bool> {
+    let mut probe = [0u8; 1];
+    let more = loop {
+        match file.read(&mut probe) {
+            Ok(read) => break read > 0,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    };
+    Ok(more || file.metadata()?.len() > total)
 }
 
 /// An id for attempt `attempt` of upload `ticket`, unique among the
@@ -1161,6 +1189,46 @@ mod tests {
         let file = dir.path().join("ok.wav");
         std::fs::write(&file, b"RIFF").unwrap();
         assert!(open_source(&file).is_ok());
+    }
+
+    /// A file that grows after its size was announced (still being copied
+    /// or exported) is sent no further than that size, and is then seen to
+    /// have grown, so the prefix is not stored (review remark 66). One left
+    /// as it was is not.
+    #[test]
+    fn a_source_that_grows_while_it_is_sent_is_caught() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.wav");
+        let send = |append: usize| {
+            std::fs::write(&path, vec![1u8; 65_536]).unwrap();
+            let mut file = open_source(&path).unwrap();
+            let total = file.metadata().unwrap().len();
+            let mut sent = 0;
+            let chunks = send_chunks(
+                &mut (&mut file).take(total),
+                || false,
+                |index, chunk| {
+                    if index == 0 && append > 0 {
+                        let mut writer = std::fs::OpenOptions::new()
+                            .append(true)
+                            .open(&path)
+                            .unwrap();
+                        writer.write_all(&vec![2u8; append]).unwrap();
+                    }
+                    sent += chunk.len();
+                    true
+                },
+                |_| {},
+            )
+            .unwrap();
+            assert!(chunks.is_some());
+            assert_eq!(sent as u64, total, "no more than announced");
+            grew_past(&mut file, total).unwrap()
+        };
+        assert!(send(30_508), "grew");
+        assert!(send(1), "grew by a byte");
+        assert!(!send(0), "unchanged");
     }
 
     /// The engine refusing a message of the upload, or answering it early
