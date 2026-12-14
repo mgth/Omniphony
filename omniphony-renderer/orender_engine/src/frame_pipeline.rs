@@ -904,6 +904,115 @@ mod tests {
         );
     }
 
+    /// "Mute static objects" as shown for fixed channels and synthesized
+    /// objects: every bed slot of a channel stream, and the objects the
+    /// stages synthesize from it (which never move), are shown muted while
+    /// the switch is on, each synthesized one by its own channel; the fixed
+    /// prefix of an object stream likewise, its objects by their channels.
+    #[test]
+    fn fixed_channels_and_synthesized_objects_are_shown_still_while_on() {
+        let _overlay = overlay_lock();
+        use RChannelLabel::{C, L, LFE, Ls, Object, R, Rs};
+        let mut renderer = renderer();
+        let control = renderer.renderer_control();
+        {
+            let mut live = control.live.write();
+            live.options.synthetic_objects_enabled = true;
+            live.options.object_generator_id = "copy_up".to_string();
+            live.static_objects = renderer::live_params::StaticObjectMute::new(true, 0.04);
+        }
+        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+        let labels = [L, R, C, LFE, Ls, Rs];
+        let bed = frame(&labels, &[1 << 20; 6]);
+        let step = |pipeline: &mut FramePipeline, renderer: &mut SpatialRenderer| {
+            pipeline
+                .prepare(&bed, 0, Some(renderer), None)
+                .expect("prepare");
+            render(pipeline, renderer, &bed, false);
+        };
+        for _ in 0..3 {
+            step(&mut pipeline, &mut renderer);
+        }
+        let topology = control.active_topology();
+        let shown = pipeline
+            .stream
+            .bed_frame_metas(&renderer, &control, &labels, &topology);
+        let synthesized: Vec<&ObjectMeta> = shown.iter().filter(|o| !o.fixed).collect();
+        assert!(!synthesized.is_empty(), "the generator synthesized objects");
+        assert!(
+            shown.iter().filter(|o| o.fixed).count() >= 5,
+            "the bed is shown"
+        );
+        assert!(shown.iter().all(|o| o.still), "all at rest");
+        for index in 0..synthesized.len() {
+            assert!(
+                renderer.channel_muted_as_static(labels.len() + index),
+                "synthesized object {index} by its own channel"
+            );
+        }
+
+        control.live.write().static_objects =
+            renderer::live_params::StaticObjectMute::new(false, 0.04);
+        step(&mut pipeline, &mut renderer);
+        let shown = pipeline
+            .stream
+            .bed_frame_metas(&renderer, &control, &labels, &topology);
+        assert!(
+            shown.iter().all(|o| !o.still),
+            "off: nothing is shown muted"
+        );
+
+        // An object stream with a fixed prefix: the prefix is still, the
+        // objects follow their channels.
+        control.live.write().static_objects =
+            renderer::live_params::StaticObjectMute::new(true, 1.0);
+        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+        let prefixed = |x: f64| {
+            let mut f = frame(&[L, R, Object, Object], &[1 << 20; 4]);
+            f.metadata = RVec::from(vec![RMetadataFrame {
+                events: RVec::from(
+                    [(20, x), (21, 0.5)]
+                        .map(|(id, x)| REvent {
+                            id,
+                            sample_pos: 0,
+                            has_pos: true,
+                            pos: [x, 1.0, 0.0],
+                            gain_db: 0,
+                            size: [0.0; 3],
+                            ramp_duration: 0,
+                        })
+                        .to_vec(),
+                ),
+                object_channels: RVec::from(vec![
+                    RObjectChannel { id: 20, channel: 2 },
+                    RObjectChannel { id: 21, channel: 3 },
+                ]),
+                channel_gains: RVec::new(),
+                name_updates: RVec::new(),
+                sample_pos: 0,
+                ramp_duration: 0,
+            }]);
+            f
+        };
+        for x in [-0.5, 0.0] {
+            let f = prefixed(x);
+            pipeline
+                .prepare(&f, 0, Some(&mut renderer), None)
+                .expect("prepare");
+            render(&mut pipeline, &mut renderer, &f, true);
+        }
+        let last = prefixed(0.0);
+        let shown = pipeline
+            .stream
+            .object_frame_metas(Some(&renderer), &Configuration::from(&last.metadata[0]));
+        let fixed: Vec<&ObjectMeta> = shown.iter().filter(|o| o.fixed).collect();
+        assert_eq!(fixed.len(), 2, "the L/R prefix");
+        assert!(fixed.iter().all(|o| o.still), "the prefix is still");
+        let still = |name: &str| shown.iter().find(|o| o.name == name).expect(name).still;
+        assert!(!still("Obj_20"), "20 moves on channel 2");
+        assert!(still("Obj_21"), "21 rests on channel 3");
+    }
+
     /// The `host` channel render mode renders nothing: the decoded channels
     /// are the host's, and its buffer comes back untouched.
     #[test]
