@@ -191,6 +191,11 @@ pub struct SpatialChannelEvent {
     /// `schedule.rs`). An offset of a second or more is taken for a broken
     /// clock and applied at once.
     pub sample_pos: Option<u64>,
+    /// The stream object this event places, for an object of the stream
+    /// (`None` for a bed channel or an object the engine synthesizes). What
+    /// a channel's motion history belongs to: a declaration may hand a
+    /// channel to another object ("mute static objects").
+    pub object_id: Option<u32>,
 }
 
 /// Per-channel state for movement detection and gain ramping
@@ -244,29 +249,62 @@ pub(super) const MOTION_EPSILON: f64 = 1e-3;
 /// A reset (a stream start, a seek) clears it with the rest of the state.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Motion {
-    /// The position the last move stated; `None` until an event places the
-    /// channel (a bed channel routed to its speaker never is). A restatement
-    /// within [`MOTION_EPSILON`] of it is no move, and neither is the first
-    /// placement: being put somewhere is not moving.
+    /// The stream object whose motion this is: a channel a declaration hands
+    /// to another object starts over, so the new occupant's first placement
+    /// is no move and it inherits no hold. `None` for a channel no stream
+    /// object names (a synthesized object).
+    owner: Option<u32>,
+    /// The position the last event stated, in stream order; `None` until an
+    /// event places the channel (a bed channel routed to its speaker never
+    /// is). A restatement within [`MOTION_EPSILON`] of it is no move, and
+    /// neither is the first placement: being put somewhere is not moving.
     position: Option<[f64; 3]>,
-    /// The sample, on the renderer's clock, the last move ends on: its event's
-    /// own sample plus its ramp. `None` until the channel moves.
+    /// The sample, on the renderer's clock, the last move that has become due
+    /// ends on: its event's own sample plus its ramp. `None` until the
+    /// channel moves.
     moved_until: Option<u64>,
 }
 
 impl Motion {
-    /// Take in a position an object event states, with the sample the
-    /// object reaches it on.
+    /// Take in the object an event names: another one than the channel's
+    /// owner takes the channel over with no history. Whether it did: the
+    /// moves the previous owner still has scheduled are then no longer the
+    /// channel's ([`EventSchedule::forget_moves`]).
+    ///
+    /// [`EventSchedule::forget_moves`]: super::schedule::EventSchedule::forget_moves
     #[inline]
-    pub(super) fn note(&mut self, position: [f64; 3], reached_at: u64) {
-        let Some(last) = self.position else {
-            self.position = Some(position);
-            return;
-        };
-        if (0..3).any(|axis| (position[axis] - last[axis]).abs() > MOTION_EPSILON) {
-            self.position = Some(position);
-            self.moved_until = Some(reached_at);
+    pub(super) fn claim(&mut self, owner: Option<u32>) -> bool {
+        let taken_over = owner.is_some() && owner != self.owner;
+        if taken_over {
+            *self = Self {
+                owner,
+                ..Self::default()
+            };
         }
+        taken_over
+    }
+
+    /// Take in a position an event states, in stream order: whether it moves
+    /// the channel. The move counts only once it is due ([`Self::moved`]).
+    #[inline]
+    pub(super) fn restate(&mut self, position: [f64; 3]) -> bool {
+        let Some(last) = self.position.replace(position) else {
+            return false;
+        };
+        let moves = (0..3).any(|axis| (position[axis] - last[axis]).abs() > MOTION_EPSILON);
+        if !moves {
+            // A restatement keeps the reference, so a drift below the
+            // threshold on every step never adds up to a move unseen.
+            self.position = Some(last);
+        }
+        moves
+    }
+
+    /// A move has become due: the channel moves until `until` (the sample its
+    /// ramp ends on).
+    #[inline]
+    pub(super) fn moved(&mut self, until: u64) {
+        self.moved_until = Some(self.moved_until.map_or(until, |held| held.max(until)));
     }
 
     /// Moving on sample `now`: along a move's ramp, or less than `hold`

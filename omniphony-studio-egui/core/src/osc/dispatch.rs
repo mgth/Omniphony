@@ -974,6 +974,7 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             if let Some(hold_ms) = hold_ms {
                 live.app.static_objects_hold_ms = hold_ms;
             }
+            live.app.static_objects_confirmed = (on, live.app.static_objects_hold_ms);
             Change::Scene
         }
         OscEvent::StateSourceBounds { enabled, min, max } => {
@@ -1125,9 +1126,22 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             let repeated = live.last_control_error.as_ref().is_some_and(|(a, c, at)| {
                 *a == address && *c == code && now.duration_since(*at) < CONTROL_ERROR_REPEAT
             });
+            // A refused "mute static objects" changed nothing: the switch and
+            // the hold go back to what the renderer last said.
+            let rolled_back = address == crate::osc_contract::CONTROL_MUTE_STATIC_OBJECTS;
+            if rolled_back {
+                (
+                    live.app.mute_static_objects,
+                    live.app.static_objects_hold_ms,
+                ) = live.app.static_objects_confirmed;
+            }
             live.last_control_error = Some((address.clone(), code.clone(), now));
             if repeated {
-                return Change::None;
+                return if rolled_back {
+                    Change::Scene
+                } else {
+                    Change::None
+                };
             }
             let address = if address.is_empty() {
                 "(undecodable)"
@@ -1528,6 +1542,36 @@ mod panel_event_tests {
         live.app.mute_static_objects = true;
         assert!(live.muted_as_static(&still));
         assert!(!live.muted_as_static(&moving));
+    }
+
+    /// The switch and the hold the renderer echoes are what a refused
+    /// command falls back to: an older engine's `unknown_address`, or a
+    /// `not_allowed`, leaves the switch as the renderer has it.
+    #[test]
+    fn a_refused_mute_static_objects_falls_back_to_the_renderers_word() {
+        let mut live = live();
+        apply_event(
+            &mut live,
+            OscEvent::StateMuteStaticObjects {
+                on: true,
+                hold_ms: Some(1200.0),
+            },
+        );
+        for code in ["unknown_address", "not_allowed", "not_allowed"] {
+            // What a command takes at once.
+            live.app.mute_static_objects = false;
+            live.app.static_objects_hold_ms = 250.0;
+            apply_event(
+                &mut live,
+                OscEvent::StateControlError {
+                    address: crate::osc_contract::CONTROL_MUTE_STATIC_OBJECTS.to_string(),
+                    code: code.to_string(),
+                    message: String::new(),
+                },
+            );
+            assert!(live.app.mute_static_objects, "{code}");
+            assert_eq!(live.app.static_objects_hold_ms, 1200.0, "{code}");
+        }
     }
 
     /// A renderer that does not declare an option refuses a write to it, so

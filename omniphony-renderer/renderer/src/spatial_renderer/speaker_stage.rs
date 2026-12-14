@@ -908,7 +908,7 @@ impl SpeakerRenderStage {
             // objects", which mutes anything not moving, the bed included: a
             // 0/1 factor.
             let muted = matches!(object_params.get(input_channel_idx), Some(o) if o.muted);
-            let still = static_mute.is_some_and(|mute| mute.mutes(state));
+            let still = static_mute.is_some_and(|mute| mute.mutes(input_channel_idx, Some(state)));
             let outside = source_bounds.is_some_and(|bounds| {
                 !bounds.admits(SpatialRenderer::source_position(
                     input_channel_idx,

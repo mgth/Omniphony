@@ -347,6 +347,7 @@ impl ChannelObjectStages {
                 size: Some(spec.size),
                 position: Some(spec.position),
                 sample_pos: Some(0),
+                object_id: None,
             })
     }
 

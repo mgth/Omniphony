@@ -35,6 +35,13 @@ impl Default for StaticObjectsPrefs {
     }
 }
 
+/// The hold the slider shows: while the switch is on, the renderer's, which
+/// is what is heard (another client may have set it); while off, the one
+/// this Studio turns it on with.
+fn shown_hold(on: bool, live_ms: f32, pref_ms: f32) -> f32 {
+    if on { live_ms } else { pref_ms }
+}
+
 /// The hold as read on its slider: whole milliseconds below a second.
 fn format_hold(ms: f32) -> String {
     if ms < 999.5 {
@@ -161,37 +168,51 @@ impl StudioSpike {
     /// "Mute static objects": the renderer silences everything that is not
     /// moving, the bed included, so only moving objects are heard. The switch
     /// is the renderer's (echoed on `/state/mute_static_objects`), transient
-    /// like a mute; the hold is a test-tool setting, kept in the prefs. Both
-    /// rows are always there, so nothing above the list moves.
+    /// like a mute. While it is on, the slider shows the hold the renderer
+    /// holds, whoever set it; while off, the hold this Studio turns it on
+    /// with, a test-tool setting kept in the prefs. Both rows are always
+    /// there, so nothing above the list moves; an engine that predates the
+    /// control greys them out.
     fn mute_static_objects_rows(&mut self, ui: &mut Ui) {
-        let mut on = self.host.read().app.mute_static_objects;
-        let hold_ms = self.prefs.static_objects.hold_ms;
-        widgets::label_row_help(
-            ui,
-            t("objects.muteStatic"),
-            "help.muteStaticObjects",
-            |ui| {
-                if widgets::switch(ui, &mut on, t("objects.muteStatic")).changed() {
-                    gain::control_mute_static_objects(&self.host, on, hold_ms);
+        let (mut on, live_hold, supported) = {
+            let host = self.host.read();
+            (
+                host.app.mute_static_objects,
+                host.app.static_objects_hold_ms,
+                host.app.supports_mute_static_objects(),
+            )
+        };
+        let pref_hold = self.prefs.static_objects.hold_ms;
+        ui.add_enabled_ui(supported, |ui| {
+            widgets::label_row_help(
+                ui,
+                t("objects.muteStatic"),
+                "help.muteStaticObjects",
+                |ui| {
+                    if widgets::switch(ui, &mut on, t("objects.muteStatic")).changed() {
+                        // Turned on with this Studio's hold; turned off, the
+                        // renderer's is left as it is.
+                        gain::control_mute_static_objects(&self.host, on, on.then_some(pref_hold));
+                    }
+                },
+            );
+            let mut hold = shown_hold(on, live_hold, pref_hold);
+            if widgets::log_slider_help(
+                ui,
+                &t("objects.staticHold"),
+                "help.staticObjectsHold",
+                &mut hold,
+                gain::STATIC_HOLD_MS_MIN..=gain::STATIC_HOLD_MS_MAX,
+                1.0,
+                format_hold,
+            ) {
+                self.prefs.static_objects.hold_ms = hold;
+                self.mark_prefs_dirty();
+                if on {
+                    gain::control_mute_static_objects(&self.host, true, Some(hold));
                 }
-            },
-        );
-        let mut hold = hold_ms;
-        if widgets::log_slider_help(
-            ui,
-            &t("objects.staticHold"),
-            "help.staticObjectsHold",
-            &mut hold,
-            gain::STATIC_HOLD_MS_MIN..=gain::STATIC_HOLD_MS_MAX,
-            1.0,
-            format_hold,
-        ) {
-            self.prefs.static_objects.hold_ms = hold;
-            self.mark_prefs_dirty();
-            if on {
-                gain::control_mute_static_objects(&self.host, true, hold);
             }
-        }
+        });
     }
 
     /// The two ear rows (`#hpChannelsList`). They are the output in binaural
@@ -1489,6 +1510,14 @@ mod tests {
         band_contributions, contribution_fraction, coordinates, direct_speaker, dominant_speaker,
         object_badge,
     };
+
+    /// While "mute static objects" is on the slider shows the renderer's
+    /// hold, set by whichever client; off, the Studio's own.
+    #[test]
+    fn the_hold_shown_is_the_renderers_while_on() {
+        assert_eq!(super::shown_hold(true, 1200.0, 250.0), 1200.0);
+        assert_eq!(super::shown_hold(false, 1200.0, 250.0), 250.0);
+    }
     use crate::panels::row_glyphs::BadgeIcon;
 
     /// `getSoloTarget`: the one row left unmuted among several is the solo

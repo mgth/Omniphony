@@ -575,7 +575,7 @@ impl SpatialRenderer {
             reset_requested: std::sync::atomic::AtomicBool::new(false),
             rendered_samples: 0,
             schedule_active: false,
-            static_mute_hold: None,
+            static_mute: None,
             far_event_warned: false,
             sample_rate,
             distance_model,

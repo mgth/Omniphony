@@ -291,6 +291,50 @@ mod tests {
         assert_eq!(live.app.speaker_mutes["127"], 1);
     }
 
+    /// "Mute static objects" goes only to an engine that knows it; turned
+    /// off, it leaves the renderer's hold as it is.
+    #[test]
+    fn mute_static_objects_is_sent_only_to_an_engine_that_knows_it() {
+        let (state, rx) = state_with_outbox(Arc::new(|| {}));
+        control_mute_static_objects(&state, true, Some(500.0));
+        assert_eq!(rx.try_iter().count(), 0, "no capabilities yet");
+        state.inner.lock().unwrap().app.producer_capabilities = Some(serde_json::json!({
+            "contractRevision": osc_contract::MUTE_STATIC_OBJECTS_SINCE_REVISION - 1
+        }));
+        control_mute_static_objects(&state, true, Some(500.0));
+        assert_eq!(rx.try_iter().count(), 0, "an older engine");
+        assert!(!state.inner.lock().unwrap().app.mute_static_objects);
+
+        state.inner.lock().unwrap().app.producer_capabilities = Some(serde_json::json!({
+            "contractRevision": osc_contract::MUTE_STATIC_OBJECTS_SINCE_REVISION
+        }));
+        control_mute_static_objects(&state, true, Some(10.0));
+        control_mute_static_objects(&state, false, None);
+        let args: Vec<Vec<rosc::OscType>> = rx
+            .try_iter()
+            .map(|control| match control {
+                crate::osc::Control::Send { address, args } => {
+                    assert_eq!(address, osc_contract::CONTROL_MUTE_STATIC_OBJECTS);
+                    args
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            args,
+            [
+                vec![
+                    rosc::OscType::Int(1),
+                    rosc::OscType::Float(STATIC_HOLD_MS_MIN)
+                ],
+                vec![rosc::OscType::Int(0)],
+            ]
+        );
+        let live = state.inner.lock().unwrap();
+        assert!(!live.app.mute_static_objects);
+        assert_eq!(live.app.static_objects_hold_ms, STATIC_HOLD_MS_MIN);
+    }
+
     #[test]
     fn no_mute_to_change_sends_nothing() {
         let (state, rx) = state_with_outbox(Arc::new(|| {}));
@@ -334,31 +378,39 @@ pub fn control_source_bounds(state: &SharedState, bounds: crate::model::app_stat
 /// "Mute static objects" (`/control/mute_static_objects`): while `on`, only
 /// what moves is heard — the bed and every object at rest are muted. An object
 /// still moves for `hold_ms` after its last move ends (clamped to 40 ms – 5 s,
-/// as the renderer clamps it).
+/// as the renderer clamps it); `None` leaves the renderer's hold as it is.
 ///
 /// The model takes the values at once — the switch, the object list and the
-/// scene draw from them — and the renderer's echo confirms them. Transient,
-/// like a mute: no Save is for it and the renderer forgets it at restart; the
-/// hold is the Studio's to remember (a test-tool setting).
-pub fn control_mute_static_objects(state: &SharedState, on: bool, hold_ms: f32) {
-    let hold_ms = if hold_ms.is_finite() {
-        hold_ms.clamp(STATIC_HOLD_MS_MIN, STATIC_HOLD_MS_MAX)
-    } else {
-        STATIC_HOLD_MS_DEFAULT
-    };
+/// scene draw from them — and the renderer's echo confirms them; a refusal
+/// puts back what it last echoed (`static_objects_confirmed`). Nothing is
+/// sent to an engine that predates the control. Transient, like a mute: no
+/// Save is for it and the renderer forgets it at restart; the hold the
+/// Studio turns it on with is its own to remember (a test-tool setting).
+pub fn control_mute_static_objects(state: &SharedState, on: bool, hold_ms: Option<f32>) {
+    let hold_ms = hold_ms.map(|ms| {
+        if ms.is_finite() {
+            ms.clamp(STATIC_HOLD_MS_MIN, STATIC_HOLD_MS_MAX)
+        } else {
+            STATIC_HOLD_MS_DEFAULT
+        }
+    });
     {
         let mut inner = state.inner.lock().unwrap();
+        if !inner.app.supports_mute_static_objects() {
+            return;
+        }
         inner.app.mute_static_objects = on;
-        inner.app.static_objects_hold_ms = hold_ms;
+        if let Some(hold_ms) = hold_ms {
+            inner.app.static_objects_hold_ms = hold_ms;
+        }
     }
+    let mut args = vec![rosc::OscType::Int(i32::from(on))];
+    args.extend(hold_ms.map(rosc::OscType::Float));
     send_control(
         &state.osc_tx,
         OscControlMsg::SendArgs {
             address: osc_contract::CONTROL_MUTE_STATIC_OBJECTS.to_string(),
-            args: vec![
-                rosc::OscType::Int(i32::from(on)),
-                rosc::OscType::Float(hold_ms),
-            ],
+            args,
         },
     );
 }

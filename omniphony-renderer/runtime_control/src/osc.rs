@@ -901,13 +901,22 @@ fn mute_static_objects(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<
             "mute_static_objects takes on (0|1), then hold_ms",
         ));
     };
+    // A hold left out keeps its value; one given must be a finite number,
+    // or nothing changes (the switch included).
+    let hold_ms = match msg.args.get(1) {
+        None => None,
+        Some(arg) => match parse_f32_arg(Some(arg)).filter(|ms| ms.is_finite()) {
+            Some(ms) => Some(ms),
+            None => {
+                return Some(ControlEffects::rejected(
+                    "mute_static_objects: hold_ms must be a finite number",
+                ));
+            }
+        },
+    };
     let mute = {
         let mut live = ctx.renderer.live.write();
-        let hold_secs = msg
-            .args
-            .get(1)
-            .and_then(|arg| parse_f32_arg(Some(arg)))
-            .map_or(live.static_objects.hold_secs, |ms| ms / 1000.0);
+        let hold_secs = hold_ms.map_or(live.static_objects.hold_secs, |ms| ms / 1000.0);
         live.static_objects = renderer::live_params::StaticObjectMute::new(on, hold_secs);
         live.static_objects
     };
@@ -1267,6 +1276,32 @@ mod persistence_class_tests {
         let (effects, ctx) = apply(osc_contract::CONTROL_MUTE_STATIC_OBJECTS, vec![]);
         assert!(effects.rejected.is_some(), "it takes a value");
         assert!(!ctx.renderer.live.read().static_objects.enabled);
+    }
+
+    /// A hold that is given but is no finite number is refused whole: the
+    /// switch and the hold keep their values.
+    #[test]
+    fn mute_static_objects_refuses_a_malformed_hold() {
+        for hold in [
+            OscType::String("junk".into()),
+            OscType::Float(f32::NAN),
+            OscType::Double(f64::INFINITY),
+        ] {
+            let (_, ctx) = apply(
+                osc_contract::CONTROL_MUTE_STATIC_OBJECTS,
+                vec![OscType::Int(1), OscType::Float(1200.0)],
+            );
+            let msg = OscMessage {
+                addr: osc_contract::CONTROL_MUTE_STATIC_OBJECTS.to_string(),
+                args: vec![OscType::Int(0), hold.clone()],
+            };
+            let effects = apply_simple_osc_control(&msg, &ctx).expect("handled");
+            assert!(effects.rejected.is_some(), "{hold:?} is refused");
+            assert!(effects.broadcasts.is_empty(), "{hold:?}: nothing echoed");
+            let mute = ctx.renderer.live.read().static_objects;
+            assert!(mute.enabled, "{hold:?}: the switch is unchanged");
+            assert_eq!(mute.hold_secs, 1.2, "{hold:?}: the hold is unchanged");
+        }
     }
 
     /// Source bounds missing a side are refused whole: nothing changes.

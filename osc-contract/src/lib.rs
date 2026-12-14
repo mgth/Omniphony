@@ -470,6 +470,11 @@ pub const CONTROL_SOURCE_BOUNDS: &str = "/omniphony/control/source_bounds";
 /// mute: never saved, off at start. Echoed on [`STATE_MUTE_STATIC_OBJECTS`].
 pub const CONTROL_MUTE_STATIC_OBJECTS: &str = "/omniphony/control/mute_static_objects";
 
+/// The first [`CONTRACT_REVISION`] that knows
+/// [`CONTROL_MUTE_STATIC_OBJECTS`]: an older engine answers it
+/// `unknown_address`, so a client offers it only from this one.
+pub const MUTE_STATIC_OBJECTS_SINCE_REVISION: u32 = 13;
+
 // Families the engine matches by prefix and then by tail, rather than as whole
 // addresses. Naming the prefix is what both sides can share: the engine strips
 // it, a client appends to it, and neither spells the half the other relies on.

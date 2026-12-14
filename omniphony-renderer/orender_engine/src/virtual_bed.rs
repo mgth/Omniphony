@@ -608,6 +608,7 @@ pub fn build_virtual_bed_events(
             size: None,
             position: Some([x as f64, y as f64, z as f64]),
             sample_pos: Some(0),
+            object_id: None,
         });
     }
 
@@ -828,6 +829,7 @@ fn build_virtual_bed_plan(
                         size: None,
                         position: Some([x as f64, y as f64, z as f64]),
                         sample_pos: Some(0),
+                        object_id: None,
                     });
                 }
                 // No resolvable pose: keep index alignment, route nowhere.
@@ -855,6 +857,7 @@ fn build_virtual_bed_plan(
                         size: None,
                         position: None,
                         sample_pos: Some(0),
+                        object_id: None,
                     });
                 }
                 // No direct slot for a channel asked to route direct: silent.
