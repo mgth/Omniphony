@@ -1367,13 +1367,15 @@ impl BinauralRenderer {
                     }
                     // Authored object/bed level is respected: no 1/d
                     // attenuation.
-                    ear_l[i] = dsp.delay_l.process(raw);
-                    ear_r[i] = dsp.delay_r.process(raw);
+                    ear_l[i] = raw;
+                    ear_r[i] = raw;
                     if reverb_active {
                         self.reverb_bus_l[s] += raw * send_l;
                         self.reverb_bus_r[s] += raw * send_r;
                     }
                 }
+                dsp.delay_l.process_block(&mut ear_l[..n]);
+                dsp.delay_r.process_block(&mut ear_r[..n]);
                 dsp.conv_l.process_block(&mut ear_l[..n]);
                 dsp.conv_r.process_block(&mut ear_r[..n]);
                 for i in 0..n {
