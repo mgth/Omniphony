@@ -445,6 +445,7 @@ fn assert_mix_matches_reference(
             layout: &topology.speaker_layout,
             object_params: &object_params,
             source_bounds: None,
+            static_mute: None,
             ramp_mode,
             // The reference looks a moving object's gains up every sample.
             sample_ramp_stride: 1,

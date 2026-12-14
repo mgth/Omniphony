@@ -742,6 +742,10 @@ pub static SIMPLE_CONTROL_COMMANDS: &[Command<SimpleHandler>] = &[
     ),
     Command::prefix(osc_contract::CONTROL_HYBRID_PREFIX, hybrid),
     Command::exact(osc_contract::CONTROL_SOURCE_BOUNDS, source_bounds),
+    Command::exact(
+        osc_contract::CONTROL_MUTE_STATIC_OBJECTS,
+        mute_static_objects,
+    ),
     Command::prefix(osc_contract::CONTROL_OBJECT_PREFIX, object),
 ];
 
@@ -884,6 +888,48 @@ fn source_bounds(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
         bounds.max[2],
     ));
     Some(effects)
+}
+
+/// `[on, hold_ms]`: "mute static objects" — only what moves is heard: the
+/// bed and every object at rest are muted. `hold_ms`, how long an object still
+/// moves after the end of its last move, is clamped to 40 ms – 5 s; left out,
+/// it keeps its value. Transient, like a mute: its own state address publishes
+/// it and no Save is for it.
+fn mute_static_objects(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffects> {
+    let Some(on) = parse_bool_arg(msg.args.first()) else {
+        return Some(ControlEffects::rejected(
+            "mute_static_objects takes on (0|1), then hold_ms",
+        ));
+    };
+    let mute = {
+        let mut live = ctx.renderer.live.write();
+        let hold_secs = msg
+            .args
+            .get(1)
+            .and_then(|arg| parse_f32_arg(Some(arg)))
+            .map_or(live.static_objects.hold_secs, |ms| ms / 1000.0);
+        live.static_objects = renderer::live_params::StaticObjectMute::new(on, hold_secs);
+        live.static_objects
+    };
+    let mut effects = ControlEffects::transient(Notify::DirtyOnly);
+    effects.broadcasts.push(BroadcastUpdate {
+        addr: osc_contract::STATE_MUTE_STATIC_OBJECTS.to_string(),
+        value: BroadcastValue::Args(mute_static_objects_args(&mute)),
+    });
+    effects.log_message = Some(format!(
+        "OSC: mute_static_objects -> {}, hold {} ms",
+        if mute.enabled { "on" } else { "off" },
+        mute.hold_secs * 1000.0
+    ));
+    Some(effects)
+}
+
+/// The arguments of `/state/mute_static_objects`: the control's, as clamped.
+pub fn mute_static_objects_args(mute: &renderer::live_params::StaticObjectMute) -> Vec<OscType> {
+    vec![
+        OscType::Int(i32::from(mute.enabled)),
+        OscType::Float(mute.hold_secs * 1000.0),
+    ]
 }
 
 /// The arguments of `/state/source_bounds`: the control's, as clamped.
@@ -1184,6 +1230,43 @@ mod persistence_class_tests {
             BroadcastValue::Args(args) => assert_eq!(*args, source_bounds_args(&bounds)),
             other => panic!("source bounds echoed as {other:?}"),
         }
+    }
+
+    /// "Mute static objects" is transient: published, echoed with its hold as
+    /// clamped, never dirtying; a hold left out keeps its value.
+    #[test]
+    fn mute_static_objects_is_transient_and_echoed() {
+        let (effects, ctx) = apply(
+            osc_contract::CONTROL_MUTE_STATIC_OBJECTS,
+            vec![OscType::Int(1), OscType::Float(10.0)],
+        );
+        assert!(!effects.mark_dirty);
+        assert!(effects.publish_only, "it is still published");
+        let mute = ctx.renderer.live.read().static_objects;
+        assert!(mute.enabled);
+        assert_eq!(mute.hold_secs, 0.04, "clamped to its shortest");
+        let echoed = &effects.broadcasts[0];
+        assert_eq!(echoed.addr, osc_contract::STATE_MUTE_STATIC_OBJECTS);
+        match &echoed.value {
+            BroadcastValue::Args(args) => assert_eq!(*args, mute_static_objects_args(&mute)),
+            other => panic!("echoed as {other:?}"),
+        }
+
+        let (_, ctx) = apply(
+            osc_contract::CONTROL_MUTE_STATIC_OBJECTS,
+            vec![OscType::Int(0)],
+        );
+        let mute = ctx.renderer.live.read().static_objects;
+        assert!(!mute.enabled);
+        assert_eq!(
+            mute.hold_secs,
+            renderer::live_params::StaticObjectMute::DEFAULT_HOLD_SECS,
+            "a hold left out keeps its value"
+        );
+
+        let (effects, ctx) = apply(osc_contract::CONTROL_MUTE_STATIC_OBJECTS, vec![]);
+        assert!(effects.rejected.is_some(), "it takes a value");
+        assert!(!ctx.renderer.live.read().static_objects.enabled);
     }
 
     /// Source bounds missing a side are refused whole: nothing changes.

@@ -125,6 +125,7 @@ pub const STATE: &[(&str, &[Arg])] = &[
         STATE_SOURCE_BOUNDS,
         &[Int, Float, Float, Float, Float, Float, Float],
     ),
+    (STATE_MUTE_STATIC_OBJECTS, &[Int, Float]),
 ];
 
 /// The arguments `address` carries, when it is a state address.

@@ -330,3 +330,41 @@ pub fn control_source_bounds(state: &SharedState, bounds: crate::model::app_stat
         },
     );
 }
+
+/// "Mute static objects" (`/control/mute_static_objects`): while `on`, only
+/// what moves is heard — the bed and every object at rest are muted. An object
+/// still moves for `hold_ms` after its last move ends (clamped to 40 ms – 5 s,
+/// as the renderer clamps it).
+///
+/// The model takes the values at once — the switch, the object list and the
+/// scene draw from them — and the renderer's echo confirms them. Transient,
+/// like a mute: no Save is for it and the renderer forgets it at restart; the
+/// hold is the Studio's to remember (a test-tool setting).
+pub fn control_mute_static_objects(state: &SharedState, on: bool, hold_ms: f32) {
+    let hold_ms = if hold_ms.is_finite() {
+        hold_ms.clamp(STATIC_HOLD_MS_MIN, STATIC_HOLD_MS_MAX)
+    } else {
+        STATIC_HOLD_MS_DEFAULT
+    };
+    {
+        let mut inner = state.inner.lock().unwrap();
+        inner.app.mute_static_objects = on;
+        inner.app.static_objects_hold_ms = hold_ms;
+    }
+    send_control(
+        &state.osc_tx,
+        OscControlMsg::SendArgs {
+            address: osc_contract::CONTROL_MUTE_STATIC_OBJECTS.to_string(),
+            args: vec![
+                rosc::OscType::Int(i32::from(on)),
+                rosc::OscType::Float(hold_ms),
+            ],
+        },
+    );
+}
+
+/// The range of the static-object hold, in ms: the renderer's
+/// (`StaticObjectMute`).
+pub const STATIC_HOLD_MS_MIN: f32 = 40.0;
+pub const STATIC_HOLD_MS_MAX: f32 = 5000.0;
+pub const STATIC_HOLD_MS_DEFAULT: f32 = 250.0;

@@ -228,6 +228,55 @@ pub(super) struct ChannelState {
     /// another mode steps the gains. Empty until the first block for this
     /// channel.
     pub(super) last_block_gains: BandGains,
+
+    /// Where the channel's object events last placed it, and when it last
+    /// moved: what "mute static objects" reads.
+    pub(super) motion: Motion,
+}
+
+/// How far an object event must move a channel, on one axis of the
+/// normalised cube, to count as motion: well below the finest step a stream
+/// codes a position in (1/127, IAMF's 8-bit cartesian coding), well above a
+/// restatement's float noise.
+pub(super) const MOTION_EPSILON: f64 = 1e-3;
+
+/// What the positions a channel's object events state say about its motion.
+/// A reset (a stream start, a seek) clears it with the rest of the state.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Motion {
+    /// The position the last move stated; `None` until an event places the
+    /// channel (a bed channel routed to its speaker never is). A restatement
+    /// within [`MOTION_EPSILON`] of it is no move, and neither is the first
+    /// placement: being put somewhere is not moving.
+    position: Option<[f64; 3]>,
+    /// The sample, on the renderer's clock, the last move ends on: its event's
+    /// own sample plus its ramp. `None` until the channel moves.
+    moved_until: Option<u64>,
+}
+
+impl Motion {
+    /// Take in a position an object event states, with the sample the
+    /// object reaches it on.
+    #[inline]
+    pub(super) fn note(&mut self, position: [f64; 3], reached_at: u64) {
+        let Some(last) = self.position else {
+            self.position = Some(position);
+            return;
+        };
+        if (0..3).any(|axis| (position[axis] - last[axis]).abs() > MOTION_EPSILON) {
+            self.position = Some(position);
+            self.moved_until = Some(reached_at);
+        }
+    }
+
+    /// Moving on sample `now`: along a move's ramp, or less than `hold`
+    /// samples after the end of its last move — a movement coded in steps
+    /// rests between two of them.
+    #[inline]
+    pub(super) fn is_moving(self, now: u64, hold: u64) -> bool {
+        self.moved_until
+            .is_some_and(|until| now < until.saturating_add(hold))
+    }
 }
 
 impl ChannelState {
@@ -266,6 +315,7 @@ impl Default for ChannelState {
             ramp: ChannelRampState::default(),
             schedule: EventSchedule::default(),
             last_block_gains: BandGains::new(),
+            motion: Motion::default(),
         }
     }
 }

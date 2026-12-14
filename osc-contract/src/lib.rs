@@ -61,7 +61,7 @@ pub mod stream;
 /// a change to arguments only is for the author to remember.
 ///
 /// An engine that predates this advertises none, which a client reads as 0.
-pub const CONTRACT_REVISION: u32 = 12;
+pub const CONTRACT_REVISION: u32 = 13;
 
 /// Versioned local TCP measurement requests; one JSON string. See docs/measurement-protocol.md.
 pub const CONTROL_MEASUREMENT: &str = "/omniphony/control/measurement";
@@ -460,6 +460,16 @@ pub const CONTROL_OBJECT_PREFIX: &str = "/omniphony/control/object/";
 /// Echoed on [`STATE_SOURCE_BOUNDS`].
 pub const CONTROL_SOURCE_BOUNDS: &str = "/omniphony/control/source_bounds";
 
+/// "Mute static objects", so that only what moves is heard: args `[on (int
+/// 0|1), hold_ms (float, optional)]`. While on, every input channel that is
+/// not moving is muted: the bed, direct or virtualized, and every object at
+/// rest. An object moves along a move's ramp and for `hold_ms` after its end
+/// (clamped to 40 – 5000 ms; left out, it keeps its value), since a movement
+/// arrives in steps; being placed is not moving. Which slots it mutes rides
+/// the fifth argument of `/omniphony/object/{id}/meta`. Transient, like a
+/// mute: never saved, off at start. Echoed on [`STATE_MUTE_STATIC_OBJECTS`].
+pub const CONTROL_MUTE_STATIC_OBJECTS: &str = "/omniphony/control/mute_static_objects";
+
 // Families the engine matches by prefix and then by tail, rather than as whole
 // addresses. Naming the prefix is what both sides can share: the engine strips
 // it, a client appends to it, and neither spells the half the other relies on.
@@ -568,6 +578,11 @@ pub const STATE_OBJECT_TEST_POSITION: &str = "/omniphony/state/object_test/posit
 /// The source box in force: the arguments of [`CONTROL_SOURCE_BOUNDS`], as the
 /// engine clamped them. Sent on every change and in the snapshot.
 pub const STATE_SOURCE_BOUNDS: &str = "/omniphony/state/source_bounds";
+
+/// "Mute static objects" in force: the arguments of
+/// [`CONTROL_MUTE_STATIC_OBJECTS`], `[on, hold_ms]`, as the engine clamped
+/// them. Sent on every change and in the snapshot.
+pub const STATE_MUTE_STATIC_OBJECTS: &str = "/omniphony/state/mute_static_objects";
 /// Schema of the declared live options (`renderer::options` registry rows),
 /// as a JSON string. Same pattern as `/state/object_generators` / `/state/phantom`.
 pub const STATE_OPTIONS_SCHEMA: &str = "/omniphony/state/options_schema";
@@ -803,6 +818,7 @@ pub const ALL_CONTROL: &[&str] = &[
     CONTROL_RENDER_BRIDGE_PATHS,
     CONTROL_OBJECT_TEST,
     CONTROL_SOURCE_BOUNDS,
+    CONTROL_MUTE_STATIC_OBJECTS,
     CONTROL_OBJECT_TEST_CLIP,
     CONTROL_OBJECT_TEST_ROTATION,
     CONTROL_RENDER_EVALUATION_MODE,
@@ -941,6 +957,7 @@ pub const ALL_STATE: &[&str] = &[
     STATE_PHANTOM,
     STATE_RENDER_EVALUATION_OBJECT_SIZE_INTERVALS,
     STATE_SOURCE_BOUNDS,
+    STATE_MUTE_STATIC_OBJECTS,
 ];
 
 /// Session handshake and high-rate stream addresses: everything under
@@ -1229,7 +1246,7 @@ mod tests {
     /// `(revision, fingerprint)`. Change both together, and only together with
     /// a bump: a new fingerprint under the old revision tells clients nothing
     /// changed when it did.
-    const PINNED_ADDRESS_SET: (u32, u64) = (12, 0x74d8cb323f62e07c);
+    const PINNED_ADDRESS_SET: (u32, u64) = (13, 0xef97db2522f99622);
 
     /// FNV-1a over the sorted catalogue, so the fingerprint follows the set
     /// and not the order the lists happen to be written in.

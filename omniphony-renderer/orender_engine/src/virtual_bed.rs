@@ -680,6 +680,7 @@ pub fn build_virtual_bed_objects(
             // A bed channel at its canonical pose: `fixed` already says what
             // it is, so it is not one of the synthesized kinds.
             kind: crate::object_gen::ObjectKind::Dynamic,
+            still: false,
         });
     }
     if objects.is_empty() {

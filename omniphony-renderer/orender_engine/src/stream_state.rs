@@ -480,6 +480,14 @@ impl StreamState {
             self.coordinate_format,
             &self.object_names,
         ));
+        // A slot is its input channel, as a client's object mute takes it.
+        // The renderer's word is a block late here (the frame is shown before
+        // it renders), which a display does not see.
+        if let Some(renderer) = renderer {
+            for (channel, object) in objects.iter_mut().enumerate() {
+                object.still = renderer.channel_muted_as_static(channel);
+            }
+        }
         objects
     }
 

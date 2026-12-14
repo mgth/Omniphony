@@ -371,6 +371,7 @@ impl ChannelObjectStages {
             fixed: false,
             label: String::new(),
             kind: spec.kind,
+            still: false,
         })
     }
 

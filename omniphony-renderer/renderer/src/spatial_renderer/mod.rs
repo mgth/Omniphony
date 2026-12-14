@@ -71,6 +71,8 @@ struct LiveSnapshot<'a> {
     object_params: &'a [crate::live_params::ObjectLiveParams],
     /// The source box, `None` while it mutes nothing.
     source_bounds: Option<crate::live_params::SourceBounds>,
+    /// "Mute static objects" in this block; `None` while it is off.
+    static_mute: Option<StaticMute>,
     ramp_mode: RampMode,
     sample_ramp_stride: usize,
     use_loudness: bool,
@@ -96,6 +98,24 @@ struct LiveSnapshot<'a> {
     distance_diffuse_threshold: f32,
     distance_diffuse_curve: f32,
     diffuse_mirror_axes: crate::spatial_vbap::MirrorAxes,
+}
+
+/// "Mute static objects" in a block: every input channel that is not moving
+/// on its first sample is muted.
+#[derive(Clone, Copy, Debug)]
+struct StaticMute {
+    /// The block's first sample, on the renderer's clock.
+    now: u64,
+    /// How long, in samples, a channel still moves after its last move ends.
+    hold: u64,
+}
+
+impl StaticMute {
+    /// Whether it mutes a channel whose state is `state`.
+    #[inline]
+    fn mutes(self, state: &ChannelState) -> bool {
+        !state.motion.is_moving(self.now, self.hold)
+    }
 }
 
 /// What [`SpatialRenderer::update_metadata`] found in a block's events.
@@ -210,6 +230,11 @@ pub struct SpatialRenderer {
     /// schedules runs only then, so a stream whose events all land on their
     /// block's first sample (DTS, PCM, the virtual bed) never pays for it.
     schedule_active: bool,
+
+    /// While "mute static objects" is on, its hold in samples, as the last
+    /// block took it; `None` while it is off. Read by
+    /// [`Self::channel_muted_as_static`].
+    static_mute_hold: Option<u64>,
 
     /// An event dated a second or more past its block was taken for a broken
     /// clock and applied at once: said once.
@@ -592,6 +617,21 @@ impl SpatialRenderer {
         &mut states[channel_idx]
     }
 
+    /// Whether "mute static objects" mutes input channel `channel_idx` as of
+    /// the next block: it is on, and the channel is not moving — a bed
+    /// channel never does. What a client greys out.
+    pub fn channel_muted_as_static(&self, channel_idx: usize) -> bool {
+        self.static_mute_hold.is_some_and(|hold| {
+            let mute = StaticMute {
+                now: self.rendered_samples,
+                hold,
+            };
+            self.channel_states
+                .get(channel_idx)
+                .is_none_or(|state| mute.mutes(state))
+        })
+    }
+
     /// Where input channel `channel_idx` sits, for the source box: a directly
     /// routed channel at the speaker its label maps to, any other at the
     /// position its metadata last set — what a client shows, and known before
@@ -679,6 +719,17 @@ impl SpatialRenderer {
             if offset >= max_lead {
                 update.far = true;
                 offset = 0;
+            }
+            // Motion is judged on what the stream states, when it states it:
+            // a move counts from the block it comes with, a little before its
+            // own sample, so the mute lifts under the first of it rather than
+            // after; the object rests from the end of its ramp.
+            if let Some(position) = event.position {
+                let ramp = event.ramp_length.map_or(state.ramp.ramp_length, u64::from);
+                state.motion.note(
+                    position,
+                    block_start.saturating_add(offset).saturating_add(ramp),
+                );
             }
             if log_object_positions
                 && let Some(target_position) = event.position
@@ -1061,6 +1112,10 @@ impl SpatialRenderer {
                 master_gain: g.master_gain,
                 object_params: &self.object_params_buf[..input_channel_count],
                 source_bounds: g.source_bounds.is_active().then_some(g.source_bounds),
+                static_mute: g.static_objects.enabled.then(|| StaticMute {
+                    now: self.rendered_samples,
+                    hold: (self.sample_rate as f32 * g.static_objects.hold_secs) as u64,
+                }),
                 ramp_mode: g.options.ramp_mode,
                 sample_ramp_stride: g.options.sample_ramp_stride,
                 use_loudness: g.options.use_loudness,
@@ -1082,6 +1137,7 @@ impl SpatialRenderer {
         };
         self.speaker_stage
             .sync_position_interpolation(live_position_interpolation);
+        self.static_mute_hold = live.static_mute.map(|mute| mute.hold);
 
         // The clip is kept out of `LiveSnapshot` — that struct is copied around
         // the render path and an `Arc` in it would be cloned on every hop. Taken
@@ -1288,6 +1344,7 @@ impl SpatialRenderer {
                         layout: active_layout,
                         object_params: live.object_params,
                         source_bounds: live.source_bounds,
+                        static_mute: live.static_mute,
                         ramp_mode: live.ramp_mode,
                         sample_ramp_stride: live.sample_ramp_stride,
                         ramp_strategy,
@@ -1321,9 +1378,13 @@ impl SpatialRenderer {
                     let states = &mut self.channel_states;
                     for c in 0..input_channel_count {
                         // Object-level mute as a 0/1 factor (per-object output gain was
-                        // removed; only mute remains live-tunable), and the
-                        // source box, which mutes a channel outside it alike.
+                        // removed; only mute remains live-tunable), the
+                        // source box, which mutes a channel outside it alike,
+                        // and "mute static objects", anything not moving.
                         let muted = matches!(self.object_params_buf.get(c), Some(o) if o.muted);
+                        let still = live.static_mute.is_some_and(|mute| {
+                            states.get(c).is_none_or(|state| mute.mutes(state))
+                        });
                         let outside = live.source_bounds.is_some_and(|bounds| {
                             states.get(c).is_some_and(|state| {
                                 !bounds.admits(Self::source_position(
@@ -1335,7 +1396,7 @@ impl SpatialRenderer {
                                 ))
                             })
                         });
-                        let obj_gain = if muted || outside { 0.0 } else { 1.0 };
+                        let obj_gain = if muted || outside || still { 0.0 } else { 1.0 };
                         // Stream metadata gain, same semantics as the VBAP path:
                         // silent (−inf floor) until the first metadata arrives.
                         let gain_db = states
@@ -1583,6 +1644,7 @@ impl SpatialRenderer {
             layout: active_layout,
             object_params: live.object_params,
             source_bounds: live.source_bounds,
+            static_mute: live.static_mute,
             ramp_mode: live.ramp_mode,
             sample_ramp_stride: live.sample_ramp_stride,
             ramp_strategy,

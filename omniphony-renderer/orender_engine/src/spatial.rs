@@ -116,6 +116,8 @@ pub fn build_object_metas(
             label: String::new(),
             // Carried by the stream, not synthesized here.
             kind: crate::object_gen::ObjectKind::Dynamic,
+            // The renderer's to say (`StreamState::object_frame_metas`).
+            still: false,
         });
     }
     objects

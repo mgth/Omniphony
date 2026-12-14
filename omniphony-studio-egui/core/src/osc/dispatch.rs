@@ -651,6 +651,12 @@ impl Live {
             .map_or([src.x, src.y, src.z], |s| [s.x, s.y, s.z])
     }
 
+    /// Whether "mute static objects" leaves `src` out of the render: it is
+    /// on, and `src` is not moving, as the renderer says.
+    pub fn muted_as_static(&self, src: &crate::model::app_state::SourcePosition) -> bool {
+        self.app.mute_static_objects && src.still
+    }
+
     /// Whether the source box leaves `src` out of the render: it is on,
     /// and `src` sits outside it.
     pub fn outside_source_bounds(&self, src: &crate::model::app_state::SourcePosition) -> bool {
@@ -817,6 +823,7 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             label,
             generation,
             kind,
+            still,
         } => {
             let s = &mut live.app;
             let current_generation = s.current_content_generation;
@@ -824,6 +831,7 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             entry.fixed = Some(fixed);
             entry.label = label;
             entry.kind = kind;
+            entry.still = still;
             if entry.generation.is_none() {
                 entry.generation = generation.or(current_generation);
             }
@@ -958,6 +966,13 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
                 live.app.object_mutes.insert(id, 1);
             } else {
                 live.app.object_mutes.remove(&id);
+            }
+            Change::Scene
+        }
+        OscEvent::StateMuteStaticObjects { on, hold_ms } => {
+            live.app.mute_static_objects = on;
+            if let Some(hold_ms) = hold_ms {
+                live.app.static_objects_hold_ms = hold_ms;
             }
             Change::Scene
         }
@@ -1496,6 +1511,23 @@ mod panel_event_tests {
             !live.outside_source_bounds(&object),
             "off leaves nothing out"
         );
+    }
+
+    /// "Mute static objects" leaves out what the renderer holds as static,
+    /// only while it is on.
+    #[test]
+    fn mute_static_objects_leaves_out_the_still_objects_while_on() {
+        use crate::model::app_state::SourcePosition;
+        let mut live = live();
+        let still = SourcePosition {
+            still: true,
+            ..SourcePosition::default()
+        };
+        let moving = SourcePosition::default();
+        assert!(!live.muted_as_static(&still), "off");
+        live.app.mute_static_objects = true;
+        assert!(live.muted_as_static(&still));
+        assert!(!live.muted_as_static(&moving));
     }
 
     /// A renderer that does not declare an option refuses a write to it, so

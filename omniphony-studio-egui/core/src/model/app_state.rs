@@ -36,6 +36,10 @@ pub struct SourcePosition {
     /// that predate the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// "Mute static objects" mutes it: it is on, and this source is not
+    /// moving (a bed channel never does).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub still: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(rename = "sourceTag", skip_serializing_if = "Option::is_none")]
@@ -771,6 +775,15 @@ pub struct AppState {
     pub object_mutes: HashMap<String, u8>,
     #[serde(rename = "sourceBounds")]
     pub source_bounds: SourceBounds,
+    /// Whether the renderer mutes everything that is not moving
+    /// (`/state/mute_static_objects`). Transient, like a mute: the renderer
+    /// starts with it off and never saves it.
+    #[serde(rename = "muteStaticObjects")]
+    pub mute_static_objects: bool,
+    /// How long an object still moves after its last move, in ms, as the
+    /// renderer holds it.
+    #[serde(rename = "staticObjectsHoldMs")]
+    pub static_objects_hold_ms: f32,
     #[serde(rename = "speakerMutes")]
     pub speaker_mutes: HashMap<String, u8>,
     /// How the renderer loaded each speaker's room correction filter, keyed
@@ -1374,6 +1387,8 @@ impl Default for AppState {
             speaker_gains: HashMap::new(),
             object_mutes: HashMap::new(),
             source_bounds: SourceBounds::default(),
+            mute_static_objects: false,
+            static_objects_hold_ms: 250.0,
             speaker_mutes: HashMap::new(),
             speaker_corrections: HashMap::new(),
             speaker_live_corrections: Default::default(),

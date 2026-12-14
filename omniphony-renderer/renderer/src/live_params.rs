@@ -756,6 +756,48 @@ impl Default for ObjectLiveParams {
     }
 }
 
+/// "Mute static objects": while enabled, every input channel that is not
+/// moving is muted — the bed, direct or virtualized, and every object at rest
+/// — so only moving objects are heard. An object moves along a move's ramp
+/// and for `hold_secs` after its end: a movement coded in steps rests between
+/// two of them (30 to 130 ms apart in most streams). Being placed is not
+/// moving. Transient, like a mute (`docs/persistence-policy.md`): never saved,
+/// off at start; the hold is the client's to remember.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StaticObjectMute {
+    pub enabled: bool,
+    pub hold_secs: f32,
+}
+
+impl StaticObjectMute {
+    /// The shortest hold: two blocks of the gain slew, below which a step
+    /// would fade an object out and straight back in.
+    pub const MIN_HOLD_SECS: f32 = 0.04;
+    pub const MAX_HOLD_SECS: f32 = 5.0;
+    /// Bridges most of the gaps between the steps of a movement.
+    pub const DEFAULT_HOLD_SECS: f32 = 0.25;
+
+    /// `hold_secs` clamped to its range (a non-finite one reads as the
+    /// default).
+    pub fn new(enabled: bool, hold_secs: f32) -> Self {
+        let hold_secs = if hold_secs.is_finite() {
+            hold_secs.clamp(Self::MIN_HOLD_SECS, Self::MAX_HOLD_SECS)
+        } else {
+            Self::DEFAULT_HOLD_SECS
+        };
+        Self { enabled, hold_secs }
+    }
+}
+
+impl Default for StaticObjectMute {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hold_secs: Self::DEFAULT_HOLD_SECS,
+        }
+    }
+}
+
 /// The box a source must sit in to be heard, in the normalised cube
 /// (`x` left → right, `y` back → front, `z` floor → ceiling, each in
 /// `[-1, 1]`). An input channel outside it is muted: an object at its
@@ -1376,6 +1418,10 @@ pub struct LiveParams {
 
     /// The box sources must sit in to be heard (transient, like the mutes).
     pub source_bounds: SourceBounds,
+
+    /// "Mute static objects": only what moves is heard (transient, like the
+    /// mutes).
+    pub static_objects: StaticObjectMute,
 
     /// Minimum spread applied when the object spread value is 0.0.
     pub spread_min: f32,

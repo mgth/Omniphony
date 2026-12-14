@@ -5169,3 +5169,189 @@ fn restating_a_running_ramps_target_keeps_its_trajectory() {
         }
     }
 }
+
+/// An object event placing `channel_idx` at `position`, at its block's start.
+fn placed(channel_idx: usize, position: [f64; 3]) -> SpatialChannelEvent {
+    SpatialChannelEvent {
+        channel_idx,
+        is_bed: false,
+        gain_db: Some(0.0),
+        ramp_length: Some(0),
+        size: Some([0.0; 3]),
+        position: Some(position),
+        sample_pos: Some(0),
+    }
+}
+
+/// "Mute static objects" leaves only what moves: everything else is muted
+/// exactly as its mute would, on the speaker path and on the headphone one —
+/// the bed routed to its speaker, a bed channel placed as an object, an
+/// object that stays put, and a moving object until its first move (being
+/// placed is not moving).
+#[test]
+fn mute_static_objects_leaves_only_what_moves_like_mutes_on_the_rest() {
+    use crate::live_params::{OutputMode, StaticObjectMute};
+    const CHANNELS: usize = 4;
+    const BLOCK: usize = 480;
+    const BLOCKS: usize = 12;
+    let pcm: Vec<f32> = (0..CHANNELS * BLOCK)
+        .map(|i| ((i * 7919) % 211) as f32 / 211.0 - 0.5)
+        .collect();
+    let events = |block: usize| {
+        let mut events = vec![
+            // Channel 1: a bed channel placed as an object, never moving.
+            placed(1, [1.0, 1.0, 0.0]),
+            // Channel 2: an object that stays where it is.
+            placed(2, [0.0, 1.0, 1.0]),
+            // Channel 3: an object placed on block 0, moving on every block
+            // after.
+            placed(3, [-1.0 + 0.1 * block as f64, 0.0, 0.0]),
+        ];
+        if block == 0 {
+            // Channel 0: the bed's L, routed to FL.
+            events.push(SpatialChannelEvent {
+                channel_idx: 0,
+                is_bed: true,
+                gain_db: Some(0.0),
+                ramp_length: Some(0),
+                size: None,
+                position: None,
+                sample_pos: Some(0),
+            });
+        }
+        events
+    };
+    // `mutes`: on each block, the channels muted by their M.
+    let render = |mode: OutputMode, mute_static: bool, mutes: &dyn Fn(usize) -> Vec<usize>| {
+        let mut r = renderer_for_layout(SpeakerLayout::preset("7.1.4").unwrap());
+        r.configure_channel_routing(&[ChannelRoute::Direct(bridge_api::RChannelLabel::L)]);
+        {
+            let mut live = r.control.live.write();
+            live.binaural.output_mode = mode;
+            live.static_objects = StaticObjectMute::new(mute_static, 0.04);
+        }
+        let mut out = Vec::new();
+        for block in 0..BLOCKS {
+            {
+                let mut live = r.control.live.write();
+                live.objects.clear();
+                for channel in mutes(block) {
+                    live.objects.entry(channel).or_default().muted = true;
+                }
+            }
+            r.control.mark_object_params_dirty();
+            out.extend(
+                r.render_frame(&pcm, CHANNELS, &events(block), Vec::new(), false)
+                    .unwrap()
+                    .samples,
+            );
+        }
+        for channel in 0..3 {
+            assert_eq!(r.channel_muted_as_static(channel), mute_static, "{channel}");
+        }
+        assert!(!r.channel_muted_as_static(3), "it keeps moving");
+        out
+    };
+    for mode in [OutputMode::SpeakerArray, OutputMode::Binaural] {
+        let plain = render(mode, false, &|_| Vec::new());
+        let muted = render(mode, false, &|block| {
+            if block == 0 {
+                vec![0, 1, 2, 3]
+            } else {
+                vec![0, 1, 2]
+            }
+        });
+        let only_moving = render(mode, true, &|_| Vec::new());
+        assert!(
+            energy(&muted) > 1e-3 && energy(&muted) < energy(&plain),
+            "{mode:?}: the mutes cut something, not everything"
+        );
+        assert_eq!(
+            only_moving, muted,
+            "{mode:?}: all but the moving object is muted, as their mutes do"
+        );
+    }
+}
+
+/// An object is heard while it moves — along a move's ramp, then for the
+/// hold — and muted once it rests longer; a restatement of where it is, or
+/// float noise, is no move. A reset forgets its moves. Off, nothing is muted.
+#[test]
+fn an_object_is_heard_while_it_moves_and_for_the_hold() {
+    use crate::live_params::StaticObjectMute;
+    const BLOCK: usize = 480;
+    let pcm: Vec<f32> = (0..BLOCK)
+        .map(|i| ((i * 7919) % 211) as f32 / 211.0 - 0.5)
+        .collect();
+    let mut r = renderer_for_layout(SpeakerLayout::preset("7.1.4").unwrap());
+    // 40 ms: four blocks.
+    r.control.live.write().static_objects = StaticObjectMute::new(true, 0.04);
+    let block = |r: &mut SpatialRenderer, ev: &[SpatialChannelEvent]| {
+        energy(
+            &r.render_frame(&pcm, 1, ev, Vec::new(), false)
+                .unwrap()
+                .samples,
+        )
+    };
+    let here = || placed(0, [0.0, 1.0, 0.0]);
+    // The hold, then the gain slew down.
+    let rest = |r: &mut SpatialRenderer| {
+        for _ in 0..6 {
+            block(r, &[]);
+        }
+    };
+
+    assert_eq!(block(&mut r, &[here()]), 0.0, "placed is not moving");
+    assert_eq!(block(&mut r, &[here()]), 0.0);
+    assert_eq!(
+        block(&mut r, &[placed(0, [1e-5, 1.0, 0.0])]),
+        0.0,
+        "float noise"
+    );
+    assert!(r.channel_muted_as_static(0));
+
+    assert!(
+        block(&mut r, &[placed(0, [0.5, 1.0, 0.0])]) > 0.0,
+        "it moves"
+    );
+    assert!(!r.channel_muted_as_static(0));
+    for _ in 0..3 {
+        assert!(
+            block(&mut r, &[here_at(0.5)]) > 0.0,
+            "restated, within the hold"
+        );
+    }
+    assert!(r.channel_muted_as_static(0), "past the hold");
+    rest(&mut r);
+    assert_eq!(block(&mut r, &[]), 0.0, "faded out");
+
+    let ramp = SpatialChannelEvent {
+        ramp_length: Some(10 * BLOCK as u32),
+        ..placed(0, [-0.5, 1.0, 0.0])
+    };
+    assert!(block(&mut r, &[ramp]) > 0.0);
+    for _ in 0..13 {
+        assert!(block(&mut r, &[]) > 0.0, "along its ramp, then the hold");
+    }
+    assert!(r.channel_muted_as_static(0));
+    rest(&mut r);
+
+    assert!(block(&mut r, &[placed(0, [0.0, 0.0, 0.0])]) > 0.0);
+    r.reset_runtime_state();
+    assert_eq!(
+        block(&mut r, &[here()]),
+        0.0,
+        "a reset forgets the move: placed anew, not moving"
+    );
+    assert!(r.channel_muted_as_static(0));
+
+    r.control.live.write().static_objects = StaticObjectMute::new(false, 0.04);
+    let _ = block(&mut r, &[]);
+    assert!(!r.channel_muted_as_static(0), "off");
+    assert!(block(&mut r, &[]) > 0.0, "nothing is muted");
+
+    /// An object event restating `[x, 1, 0]`.
+    fn here_at(x: f64) -> SpatialChannelEvent {
+        placed(0, [x, 1.0, 0.0])
+    }
+}
