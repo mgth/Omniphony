@@ -515,13 +515,14 @@ pub fn load_layouts(layouts_dir: &Path) -> Vec<Layout> {
         .filter_map(|path| {
             let ext = path.extension().and_then(|e| e.to_str())?.to_lowercase();
             let stem = path.file_stem().and_then(|s| s.to_str())?.to_string();
-            let text = std::fs::read_to_string(path).ok()?;
-
-            let raw: RawLayout = if ext == "json" {
-                serde_json::from_str(&text).unwrap_or_default()
-            } else {
-                parse_yaml_layout(&text)
+            let text = match read_layout_text(path) {
+                Ok(text) => text,
+                Err(e) => {
+                    log::warn!("skipping layout: {e}");
+                    return None;
+                }
             };
+            let raw = parse_layout_text(&ext, &text);
 
             let has_dup = *stem_counts.get(&stem).unwrap_or(&0) > 1;
             let key = if has_dup {
@@ -552,22 +553,47 @@ pub fn load_layouts(layouts_dir: &Path) -> Vec<Layout> {
     layouts
 }
 
-pub fn load_layout_file(path: &Path) -> Option<Layout> {
-    let ext = path.extension().and_then(|e| e.to_str())?.to_lowercase();
-    if ext != "json" && ext != "yaml" && ext != "yml" {
-        return None;
-    }
-    let stem = path.file_stem().and_then(|s| s.to_str())?.to_string();
-    let text = std::fs::read_to_string(path).ok()?;
-    let raw: RawLayout = if ext == "json" {
-        serde_json::from_str(&text).unwrap_or_default()
+/// Read a layout file: a regular file of at most
+/// [`FileKind::Layout`](crate::bounded_file::FileKind::Layout)'s size, so a
+/// FIFO, a device or a huge file named like a layout is refused rather than
+/// read (see [`crate::bounded_file`]).
+fn read_layout_text(path: &Path) -> Result<String, String> {
+    crate::bounded_file::read_to_string(path, crate::bounded_file::FileKind::Layout)
+}
+
+fn parse_layout_text(ext: &str, text: &str) -> RawLayout {
+    if ext == "json" {
+        serde_json::from_str(text).unwrap_or_default()
     } else {
-        parse_yaml_layout(&text)
-    };
+        parse_yaml_layout(text)
+    }
+}
+
+/// Load the layout file at `path` (`.json`, `.yaml` or `.yml`). The error
+/// says why it was not loaded.
+pub fn load_layout_file(path: &Path) -> Result<Layout, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    if ext != "json" && ext != "yaml" && ext != "yml" {
+        return Err(format!(
+            "{}: not a layout file (.json, .yaml or .yml)",
+            path.display()
+        ));
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("{}: no file name", path.display()))?
+        .to_string();
+    let text = read_layout_text(path)?;
+    let raw = parse_layout_text(&ext, &text);
     let name = raw.name.clone().unwrap_or_else(|| stem.clone());
     let speakers = raw.speakers.into_iter().map(normalize_speaker).collect();
     let radius_m = raw.radius_m.unwrap_or(1.0).max(0.01);
-    Some(Layout {
+    Ok(Layout {
         key: stem,
         name,
         speakers,
@@ -1161,5 +1187,52 @@ speakers:
         let speaker = normalize_speaker(raw.speakers.into_iter().next().unwrap());
         assert_eq!(speaker.freq_low, Some(80.0));
         assert_eq!(speaker.freq_high, Some(12000.0));
+    }
+
+    /// Layout files are read as bounded regular files (`bounded_file`): one
+    /// the user picks is refused with the reason, and a folder at startup
+    /// loads the rest when one of its entries is refused.
+    #[test]
+    fn layout_reads_refuse_oversize_and_non_regular_files() {
+        use crate::bounded_file::FileKind;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("good.yaml"), "name: Good\n").unwrap();
+        let big = dir.path().join("big.json");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(FileKind::Layout.max_bytes() + 1)
+            .unwrap();
+        let err = load_layout_file(&big).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        assert!(load_layout_file(&dir.path().join("notes.txt")).is_err());
+
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("layout.json");
+            let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a valid NUL-terminated path; mkfifo only creates the node.
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            std::os::unix::fs::symlink(dir.path().join("good.yaml"), dir.path().join("linked.yml"))
+                .unwrap();
+        }
+
+        // On a thread: a reader that waits on the FIFO fails the test rather
+        // than hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let folder = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            let fifo = load_layout_file(&folder.join("layout.json"));
+            let _ = tx.send((fifo, super::load_layouts(&folder)));
+        });
+        let (fifo, loaded) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a FIFO named like a layout must not block the reader");
+        assert!(fifo.is_err());
+        let mut keys: Vec<_> = loaded.iter().map(|l| l.key.as_str()).collect();
+        keys.sort();
+        #[cfg(unix)]
+        assert_eq!(keys, ["good", "linked"]);
+        #[cfg(not(unix))]
+        assert_eq!(keys, ["good"]);
     }
 }

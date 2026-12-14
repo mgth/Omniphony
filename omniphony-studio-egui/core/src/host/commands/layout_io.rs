@@ -30,8 +30,7 @@ pub fn import_layout_from_path(
     if trimmed.is_empty() {
         return Err("empty layout path".to_string());
     }
-    let mut layout = layouts::load_layout_file(Path::new(trimmed))
-        .ok_or_else(|| "failed to parse layout file".to_string())?;
+    let mut layout = layouts::load_layout_file(Path::new(trimmed))?;
 
     let mut s = state.inner.lock().unwrap();
     let base_key = layout.key.clone();
@@ -201,8 +200,7 @@ pub fn read_import(
 ) -> std::sync::mpsc::Receiver<Result<Layout, String>> {
     let host = state.clone();
     crate::host::services::jobs::run(state, move || {
-        let layout = layouts::load_layout_file(&path)
-            .ok_or_else(|| "failed to parse layout file".to_string())?;
+        let layout = layouts::load_layout_file(&path)?;
         if remember && let Some(parent) = path.parent() {
             remember_import_dir(&host, parent);
         }

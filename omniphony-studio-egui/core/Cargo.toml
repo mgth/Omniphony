@@ -76,6 +76,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
 ] }
 
+# A user-named file is opened without waiting on a pipe (`O_NONBLOCK`,
+# `bounded_file`), whose value differs by platform.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # host::https's tests: a throwaway CA and server certificate.
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }

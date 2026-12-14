@@ -2691,6 +2691,7 @@ dependencies = [
  "flate2",
  "fontique",
  "harfrust",
+ "libc",
  "log",
  "memory-stats",
  "mgth-i18n",
