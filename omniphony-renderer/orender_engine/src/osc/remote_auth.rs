@@ -774,9 +774,10 @@ impl RemoteAuth {
     pub(crate) fn revoke(&self, name: &str) -> Result<bool, String> {
         let name = name.trim();
         let mut state = self.state.lock().unwrap();
-        let waiting = state.pending.len();
-        state.pending.retain(|pending| pending.name != name);
         if !state.clients.iter().any(|client| client.name == name) {
+            // Only a code waiting: nothing to write, withdrawn at once.
+            let waiting = state.pending.len();
+            state.pending.retain(|pending| pending.name != name);
             return Ok(state.pending.len() != waiting);
         }
         let candidate: Vec<Client> = state
@@ -785,7 +786,10 @@ impl RemoteAuth {
             .filter(|client| client.name != name)
             .cloned()
             .collect();
+        // A code waiting for the name goes with the client, once the
+        // registry without it is written: until then nothing changes.
         self.save(&candidate)?;
+        state.pending.retain(|pending| pending.name != name);
         state.clients = candidate;
         Ok(true)
     }
@@ -905,13 +909,28 @@ mod tests {
         std::fs::remove_dir(dir.join(CLIENTS_FILE)).unwrap();
         let (token, ..) = auth.pair(&code, ip(1)).expect("the code still works");
 
+        // A revocation that cannot be written changes nothing: the client
+        // stays paired and a code waiting for its name still works; a name
+        // with only a code waiting has nothing to write, and loses it.
+        let renewal = auth.begin_pairing("tablet", Role::Viewer).unwrap();
+        let other = auth.begin_pairing("phone", Role::Viewer).unwrap();
         std::fs::remove_file(dir.join(CLIENTS_FILE)).unwrap();
         std::fs::create_dir(dir.join(CLIENTS_FILE)).unwrap();
         assert!(auth.revoke("tablet").is_err());
         assert!(auth.authenticate(&token, ip(1)).is_ok(), "still paired");
+        assert_eq!(auth.revoke("phone"), Ok(true), "a waiting code withdrawn");
         std::fs::remove_dir(dir.join(CLIENTS_FILE)).unwrap();
+        assert_eq!(auth.pair(&other, ip(1)), Err(Refusal::Unknown));
+        let (renewed, role, _) = auth.pair(&renewal, ip(1)).expect("the code survived");
+        assert_eq!(role, Role::Viewer);
+        let renewal = auth.begin_pairing("tablet", Role::Admin).unwrap();
         assert_eq!(auth.revoke("tablet"), Ok(true), "tried again");
-        assert_eq!(auth.authenticate(&token, ip(1)), Err(Refusal::Unknown));
+        assert_eq!(auth.authenticate(&renewed, ip(1)), Err(Refusal::Unknown));
+        assert_eq!(
+            auth.pair(&renewal, ip(1)),
+            Err(Refusal::Unknown),
+            "its code went with it"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
