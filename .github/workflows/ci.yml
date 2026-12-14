@@ -685,7 +685,15 @@ jobs:
         run: cargo test --workspace --locked --no-fail-fast
 
       # The head-tracker helper ships beside orender here too. No tracker is
-      # needed by the tests.
+      # needed by the tests: the runner has no Bluetooth radio it can use, so
+      # the Nx source (CoreBluetooth) is only seen to fail cleanly or to scan
+      # for nothing and leave on time. Without it, the helper's other source
+      # and its errors.
+      - name: Test the head-tracker helper without the Bluetooth source (macOS arm64)
+        if: ${{ !cancelled() }}
+        working-directory: omniphony-tracker
+        run: cargo test --locked --no-fail-fast --no-default-features
+
       - name: Test the head-tracker helper (macOS arm64)
         if: ${{ !cancelled() }}
         working-directory: omniphony-tracker

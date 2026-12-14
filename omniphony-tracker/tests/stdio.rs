@@ -378,7 +378,7 @@ fn occupied_port_is_a_fatal_error_status() {
 /// Where this build has no Bluetooth source (another platform, or no `nx`
 /// feature), asking for it is a fatal error status with its reason, not a
 /// panic and not a helper that waits for nothing.
-#[cfg(not(all(any(target_os = "linux", windows), feature = "nx")))]
+#[cfg(not(all(any(target_os = "linux", windows, target_os = "macos"), feature = "nx")))]
 #[test]
 fn the_bluetooth_source_where_there_is_none_is_a_fatal_error_status() {
     let mut helper = Helper::spawn_with(&["--source", "nx"]);
@@ -386,7 +386,7 @@ fn the_bluetooth_source_where_there_is_none_is_a_fatal_error_status() {
     let error = helper.next_status();
     assert_eq!(error["state"], "error");
     let message = error["message"].as_str().unwrap();
-    let expected = if cfg!(any(target_os = "linux", windows)) {
+    let expected = if cfg!(any(target_os = "linux", windows, target_os = "macos")) {
         "built without the `nx` feature"
     } else {
         "Bluetooth source not available on this platform in this build"
@@ -396,14 +396,15 @@ fn the_bluetooth_source_where_there_is_none_is_a_fatal_error_status() {
     assert!(!status.success(), "{status:?}");
 }
 
-/// Windows' Bluetooth source: where there is no radio (a CI runner, Wine) it
-/// ends with a fatal error status, not a panic nor a helper that waits for
-/// nothing; where there is one it scans, and the end of stdin ends it
-/// within the shutdown bound. (CI runners have no radio: only the first
-/// half runs there.)
-#[cfg(all(windows, feature = "nx"))]
+/// The Bluetooth source of Windows and macOS: where there is no radio (a CI
+/// runner, Wine) it ends with a fatal error status, not a panic nor a helper
+/// that waits for nothing; where it can scan, it does, and the end of stdin
+/// ends it within the shutdown bound. (Windows runners have no radio: only
+/// the first half runs there. A macOS runner may report one it cannot use,
+/// and scan for nothing.)
+#[cfg(all(any(windows, target_os = "macos"), feature = "nx"))]
 #[test]
-fn the_windows_bluetooth_source_fails_cleanly_or_scans_until_stdin_ends() {
+fn the_bluetooth_source_fails_cleanly_or_scans_until_stdin_ends() {
     let mut helper = Helper::spawn_with(&["--source", "nx"]);
     assert_eq!(helper.next_status()["state"], "starting");
     let next = helper.next_status();

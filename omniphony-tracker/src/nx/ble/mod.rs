@@ -9,7 +9,8 @@
 //! against those alone. What a backend offers:
 //!
 //! - `DeviceAddress` (`FromStr`, `Display`, `names(&Peripheral)`): what
-//!   `--nx-address` takes, and `device_address(&Peripheral)`, as it is shown.
+//!   `--nx-address` takes, and `device_address(&Peripheral)`, as it is shown
+//!   (the MAC address, or on macOS the identifier the system gives it).
 //! - `Adapters`: `open`, `current` (the btleplug `Adapter` scanned now),
 //!   `current_name`, `advance`, `replace_if_gone`, and `handoff_due`, which
 //!   resolves once a pending connection should be given up for a new scan.
@@ -38,7 +39,12 @@ mod backend;
 #[cfg(windows)]
 #[path = "winrt/mod.rs"]
 mod backend;
+#[cfg(target_os = "macos")]
+#[path = "corebluetooth/mod.rs"]
+mod backend;
 
+/// The MAC address, where the platform shows it (not CoreBluetooth).
+#[cfg(not(target_os = "macos"))]
 mod address;
 
 mod release;
