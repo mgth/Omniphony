@@ -31,6 +31,7 @@ nx = [
     "dep:bluez-async",
     "dep:dbus",
     "dep:windows",
+    "dep:objc2-core-bluetooth",
 ]
 
 [dependencies]
@@ -80,6 +81,15 @@ futures = { version = "0.3", optional = true }
 thiserror = { version = "2", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"], optional = true }
 uuid = { version = "1", optional = true }
+
+# The Nx source (CoreBluetooth): whether this process may use Bluetooth,
+# which btleplug reads only when it starts (a refusal at the system's first
+# prompt comes later). The same objc2-core-bluetooth btleplug uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-bluetooth = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CBManager",
+], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Errors built as btleplug's BlueZ backend reports them (tests), and the

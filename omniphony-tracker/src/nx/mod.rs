@@ -62,7 +62,7 @@ const SESSION_ENDED_HINT: &str = "connection to the tracker lost — reconnectin
 const PENDING_CONNECT_LIMIT: Duration = Duration::from_secs(20);
 
 /// Run the source until shutdown. `Err` only for fatal errors (no adapter, no
-/// Bluetooth service).
+/// Bluetooth service, Bluetooth not allowed on macOS).
 pub fn run(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdown) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -169,6 +169,8 @@ async fn sessions(
         };
         let mut target = match found {
             Ok(t) => t,
+            // Asking again changes nothing until the user allows it.
+            Err(e @ NxError::NotAllowed) => return Err(e.into()),
             Err(e @ (NxError::AdapterOff(_) | NxError::AdapterUnavailable(_))) => {
                 info!("{e}");
                 out.set_state(State::Scanning, Some(e.to_string()));

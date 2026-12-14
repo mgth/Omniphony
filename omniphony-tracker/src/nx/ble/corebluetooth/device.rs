@@ -7,6 +7,7 @@ use btleplug::api::{
     Central, CentralState, Manager as _, Peripheral as _, RetrievePeripheralsOptions, ScanFilter,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
+use objc2_core_bluetooth::{CBManager, CBManagerAuthorization};
 use tracing::{debug, info, warn};
 
 use super::link::DeviceLink;
@@ -30,7 +31,8 @@ impl Adapters {
     /// Fails with [`NxError::NotAllowed`] if this process may not use
     /// Bluetooth: the user said no (or a policy does), and asking again
     /// changes nothing until it is allowed. While the system asks the user
-    /// (the first time), this waits for the answer.
+    /// (the first time), this waits for the answer; a refusal there is found
+    /// by the first scan, which fails the same way ([`scan_for_match`]).
     pub async fn open() -> Result<Self, NxError> {
         let not_allowed = |e| match e {
             btleplug::Error::PermissionDenied => NxError::NotAllowed,
@@ -189,7 +191,9 @@ pub async fn wait_for_connection(target: &Peripheral, link: &DeviceLink) -> Resu
 /// Scan until the tracker matching `opts` is seen (or the scan window
 /// elapses), then stop scanning and return its handle (not connected).
 ///
-/// A radio that is off is not scanned ([`NxError::AdapterOff`]). Each window
+/// A radio that is off is not scanned ([`NxError::AdapterOff`]), nor one
+/// that cannot be used ([`NxError::AdapterUnavailable`]); one this process
+/// may not use ends the search ([`NxError::NotAllowed`]). Each window
 /// starts without the devices the previous ones heard ([`forget_heard`]):
 /// what is listed was heard in this window. CoreBluetooth lists only what
 /// this process's discovery heard, and a tracker another application holds
@@ -237,6 +241,41 @@ pub async fn scan_for_match(
     })
 }
 
+/// Why a radio in `state` is not scanned, if it is not: switched off, or
+/// it cannot be used. In the second case (btleplug's `Unknown`: not
+/// allowed, no radio, being reset) `authorization` is read, and a refusal
+/// ends the search.
+fn unusable(
+    state: CentralState,
+    name: &str,
+    authorization: impl FnOnce() -> CBManagerAuthorization,
+) -> Option<NxError> {
+    match state {
+        CentralState::PoweredOff => Some(NxError::AdapterOff(name.to_string())),
+        CentralState::Unknown if refused(authorization()) => Some(NxError::NotAllowed),
+        CentralState::Unknown => Some(NxError::AdapterUnavailable(name.to_string())),
+        CentralState::PoweredOn => None,
+    }
+}
+
+/// Whether `authorization` says this process may not use Bluetooth: the user
+/// said no (at the system's prompt, or in System Settings since), or a
+/// policy does. Not yet answered is not a refusal.
+fn refused(authorization: CBManagerAuthorization) -> bool {
+    authorization == CBManagerAuthorization::Denied
+        || authorization == CBManagerAuthorization::Restricted
+}
+
+/// Whether this process may use Bluetooth, as the system says now. btleplug
+/// asks only when it starts, which may be before the user answered the
+/// system's first prompt.
+fn authorization() -> CBManagerAuthorization {
+    // SAFETY: a class method that takes nothing and returns a plain integer
+    // value; CoreBluetooth lets it be called from any thread, before or
+    // after a manager is made (btleplug calls it the same way at start).
+    unsafe { CBManager::authorization_class() }
+}
+
 /// How long after the window's end its last look may take.
 const LAST_LOOK: Duration = Duration::from_millis(250);
 
@@ -258,12 +297,10 @@ async fn search(
     started: Instant,
     deadline: Instant,
 ) -> Result<Peripheral, NxError> {
-    match adapter.adapter_state().await {
-        Ok(CentralState::PoweredOff) => return Err(NxError::AdapterOff(name.to_string())),
-        // Not allowed any more, no radio, or being reset: btleplug tells
-        // them apart from nothing else. A scan would hear nothing.
-        Ok(CentralState::Unknown) => return Err(NxError::AdapterUnavailable(name.to_string())),
-        _ => {}
+    if let Ok(state) = adapter.adapter_state().await
+        && let Some(e) = unusable(state, name, authorization)
+    {
+        return Err(e);
     }
     let tried = if opts.address.is_some() { &[] } else { tried };
     let fresh = forget_heard(adapter).await;
@@ -422,4 +459,42 @@ async fn find_matches(
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a refusal ends the search; a radio that is off or cannot be used
+    /// otherwise is skipped, and the authorization is read only when the
+    /// state cannot tell.
+    #[test]
+    fn a_refused_permission_ends_the_search_and_nothing_else_does() {
+        let unread = || -> CBManagerAuthorization { panic!("read for nothing") };
+        assert!(unusable(CentralState::PoweredOn, "r", unread).is_none());
+        assert!(matches!(
+            unusable(CentralState::PoweredOff, "r", unread),
+            Some(NxError::AdapterOff(_))
+        ));
+        for (authorization, fatal) in [
+            (CBManagerAuthorization::Denied, true),
+            (CBManagerAuthorization::Restricted, true),
+            // The prompt still up, or no radio while allowed.
+            (CBManagerAuthorization::NotDetermined, false),
+            (CBManagerAuthorization::AllowedAlways, false),
+        ] {
+            let outcome = unusable(CentralState::Unknown, "r", || authorization);
+            if fatal {
+                assert!(
+                    matches!(outcome, Some(NxError::NotAllowed)),
+                    "{authorization:?}"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, Some(NxError::AdapterUnavailable(_))),
+                    "{authorization:?}"
+                );
+            }
+        }
+    }
 }

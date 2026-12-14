@@ -62,9 +62,10 @@ pub enum NxError {
     AdapterOff(String),
 
     /// Only CoreBluetooth says it cannot be used otherwise than switched off
-    /// (Bluetooth not allowed, no radio, being reset).
+    /// (no radio, being reset, the system's prompt still unanswered). A
+    /// refusal is [`NxError::NotAllowed`].
     #[error(
-        "the Bluetooth radio {0} cannot be used — not scanned (no radio, or Bluetooth is not allowed: see System Settings → Privacy & Security → Bluetooth)"
+        "the Bluetooth radio {0} cannot be used — not scanned (no radio, being reset, or the system still waits for an answer to whether the helper may use Bluetooth)"
     )]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     AdapterUnavailable(String),

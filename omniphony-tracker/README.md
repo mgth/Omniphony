@@ -185,10 +185,11 @@ when `--nx-name` is not the default). macOS shows no device's MAC address:
 the helper logs once it finds the tracker by name, and that is this Mac's
 own. The system asks once whether the application that starts the helper
 (the terminal, or the engine's host) may use Bluetooth, and the helper waits
-for the answer. Refused, the helper ends with an `error` status that says
-where to allow it (System Settings, Privacy & Security, Bluetooth); allowed
-later, it has to be started again. A radio the helper cannot use (switched
-off, permission taken back, none) is not scanned, and its status says so.
+for the answer. Refused, there or later in System Settings, the helper ends
+with an `error` status that says where to allow it (System Settings, Privacy
+& Security, Bluetooth); allowed later, it has to be started again. A radio
+the helper cannot use (switched off, none) is not scanned, and its status
+says so.
 Like Windows, macOS shares a tracker's link between the
 applications that use it, and the helper's connection is its own: it
 cancels it whenever it leaves a tracker, and on exit, and never
