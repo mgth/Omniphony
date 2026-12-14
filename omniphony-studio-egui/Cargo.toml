@@ -46,7 +46,7 @@ path = "src/main.rs"
 product-name = "Omniphony Studio (native)"
 identifier = "fr.omniphony.studio.native"
 description = "Control and 3D visualization UI for the orender spatial audio engine"
-long-description = "Omniphony Studio drives the orender spatial audio renderer: speaker layout, binaural output, placement and live object positions in a 3D view. This package ships the renderer (orender) and its engine library, which the Studio installs for the Omniphony mpv player on first start."
+long-description = "Omniphony Studio drives the orender spatial audio renderer: speaker layout, binaural output, placement and live object positions in a 3D view. This package ships the renderer (orender), the head-tracker helper it starts (omniphony-tracker) and its engine library, which the Studio installs for the Omniphony mpv player on first start."
 homepage = "https://github.com/mgth/Omniphony"
 authors = ["Mathieu Grenet <mathieu@mgth.fr>"]
 publisher = "Omniphony"
@@ -113,6 +113,8 @@ excluded-libraries = [
     "libasound*",
     "libstdc++*",
     "libgcc_s*",
+    # The head-tracker helper's D-Bus client, which every desktop has.
+    "libdbus-1*",
 ]
 
 [package.metadata.packager.nsis]

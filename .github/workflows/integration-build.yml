@@ -112,7 +112,8 @@ jobs:
             sleep 10
           done
           # What the renderer links (PipeWire, ALSA through cpal) and the
-          # head-tracker helper's Bluetooth source (D-Bus), as in release.yml. The Studio links nothing that needs a -dev package.
+          # head-tracker helper's Bluetooth source (D-Bus), as in release.yml.
+          # The Studio links nothing that needs a -dev package.
           sudo apt-get install -y \
             libpipewire-0.3-dev \
             libasound2-dev \
@@ -139,7 +140,8 @@ jobs:
       # The head-tracker helper (omniphony-tracker) the engine starts for a
       # head tracker. The engine looks for it next to orender, where
       # package.sh and stage-archive.sh put it. Into the renderer's target, so
-      # it lands beside orender and the dependencies both use are built once.
+      # it lands beside orender and reuses the dependencies built there with
+      # the same features.
       - name: Build the head-tracker helper
         working-directory: omniphony-tracker
         shell: bash

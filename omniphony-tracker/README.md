@@ -26,7 +26,9 @@ On Linux the `nx` feature (on by default) needs the D-Bus development files
 Windows and macOS it needs nothing beyond the Rust toolchain.
 
 The Studio's release packages and archives ship the helper next to `orender`,
-where the engine looks for it: nothing to build for a release install.
+and the mpv-omniphony player next to `mpv`: where the engine looks for it, so
+there is nothing to build for a release install. An `orender` running as a
+Windows service starts no helper.
 
 ## Usage
 
