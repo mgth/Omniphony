@@ -140,6 +140,13 @@ are complete: add or remove keys in every catalogue together, and preserve
 the English placeholders when translating (their order may change). The test
 reads the raw JSON before the runtime English fallback can hide a gap. Run it with
 `cargo test -p omniphony-studio-core --locked i18n::tests` from this directory.
+
+The core uses `mgth-i18n` for JSON parsing, English fallback, validation and
+substitution. Keep language preferences and regional matching in Studio.
+Use `tf` for named arguments. Names must be nonempty and contain no whitespace
+or braces. Each value is inserted literally, so a device called `USB {rate}`
+keeps its name. If an argument is supplied twice, the last value wins.
+
 The second script is a hard gate: every option the engine
 declares must resolve its label and help keys in `i18n/en.json`. CI runs it
 on the engine's schema and on the standalone host's (`host_audio`'s
