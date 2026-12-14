@@ -617,6 +617,30 @@ impl LaneScratch {
     }
 }
 
+/// Can we skip checking for a repeated position inside the ramp? One
+/// coordinate must change on *every* sample. For normalized times in
+/// [0, 1], rounding the division, complement, products and sum costs
+/// at most a few epsilons times the larger endpoint per sample. Leave
+/// a wide margin for both samples and the comparison itself. Tiny
+/// displacements and long ramps keep the per-sample walk.
+#[inline]
+fn distinct_positions(ramp: &crate::ramp_strategy::ChannelRampState, samples: usize) -> bool {
+    let Some(left) = ramp.remaining_ramp_units else {
+        return false;
+    };
+    if left < samples as u64 || left > ramp.ramp_length {
+        return false;
+    }
+    let margin = 64.0 * f64::EPSILON * ramp.ramp_length as f64;
+    ramp.start_position
+        .iter()
+        .zip(ramp.target_position)
+        .any(|(&a, b)| {
+            let span = (b - a).abs();
+            span.is_finite() && span > margin * a.abs().max(b.abs()).max(1.0)
+        })
+}
+
 /// `RampMode::Sample`: advance the position ramp sample by sample and mix the
 /// block with gains that follow the ramped position.
 ///
@@ -706,6 +730,47 @@ fn mix_sample_ramp<S: RampStrategy + ?Sized>(
         };
 
     let block_end = block_start + sample_length as u64;
+
+    // For the built-in strategy, a block without an event can sometimes
+    // be mixed directly. With no movement and no gains carried into this
+    // block, a single evaluation is enough. Otherwise we may jump between
+    // segment ends only if the position changes at every sample.
+    if sample_length > 1
+        && stride > 1
+        && schedule.next_at() >= block_end
+        && let Some(position) = ramp_strategy.as_position()
+    {
+        if !have_gains && ramp.remaining_ramp_units.is_none() {
+            schedule::evaluate(ramp, position, ramp_context);
+            lookup(ramp.output_position, ramp.current_size, band_gains);
+            bus.add_constant(bands, band_gains, 0..sample_length);
+            ramp.commit_output_position();
+            return;
+        }
+        if distinct_positions(ramp, sample_length) {
+            if !have_gains {
+                schedule::evaluate(ramp, position, ramp_context);
+                lookup(ramp.output_position, ramp.current_size, band_gains);
+                bus.add_constant(bands, band_gains, 0..1);
+                ramp.advance_ramp(1);
+                run_start = 1;
+            }
+            while run_start < sample_length {
+                let len = stride.min(sample_length - run_start);
+                ramp.advance_ramp((len - 1) as u64);
+                schedule::evaluate(ramp, position, ramp_context);
+                lookup(ramp.output_position, ramp.current_size, segment_end);
+                mix_segment(bus, band_gains, segment_end, run_start..run_start + len);
+                std::mem::swap(band_gains, segment_end);
+                ramp.commit_output_position();
+                ramp.advance_ramp(1);
+                run_start += len;
+            }
+            carry.gains.copy_from(band_gains);
+            carry.pass = pass;
+            return;
+        }
+    }
     let mut pass_start = 0;
     loop {
         // This pass runs up to the next move scheduled in the block.
