@@ -133,7 +133,9 @@ other non-`receiving` status) that separates two streams of poses.
 
 ### `nx` (Waves Nx Head Tracker)
 
-Pair and trust the tracker once with `bluetoothctl` (`power on`, `scan on`,
+On Linux the source needs BlueZ installed and running (`bluetoothd`, the
+`bluez` package; release packages do not install it). Pair and trust the
+tracker once with `bluetoothctl` (`power on`, `scan on`,
 `pair <MAC>`, `trust <MAC>`); `trust` lets it reconnect after sleep. The
 helper talks to BlueZ over D-Bus and needs no extra privileges.
 
