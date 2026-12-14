@@ -19,9 +19,10 @@
 //!   `discover` (the services, once all are there) and `subscribe` (a
 //!   registration held until it is dropped).
 //! - `DeviceLink`, one device's link followed from before it is looked at:
-//!   `open`, `state`, `changes` (a watch of its [`LinkState`]), `sync` (the
-//!   state once every earlier change is seen), `disconnect`, and `frames`
-//!   (the notification stream and the answer that it is taken).
+//!   `open` (on the adapter it was found on), `state`, `changes` (a watch
+//!   of its [`LinkState`]), `sync` (the state once every earlier change is
+//!   seen), `disconnect`, and `frames` (the notification stream and the
+//!   answer that it is taken).
 //! - `LinkState`: `connected`, `pending` (a request of this process still
 //!   being carried out), `gone` (the watch is over), `generation` (how many
 //!   times the link came up), `ours` (the generation a request of this
@@ -34,6 +35,11 @@ pub mod uuids;
 #[cfg(target_os = "linux")]
 #[path = "bluez/mod.rs"]
 mod backend;
+#[cfg(windows)]
+#[path = "winrt/mod.rs"]
+mod backend;
+
+mod address;
 
 mod release;
 mod select;

@@ -7,7 +7,7 @@
 
 mod cli;
 mod lines;
-#[cfg(all(feature = "nx", target_os = "linux"))]
+#[cfg(all(feature = "nx", any(target_os = "linux", windows)))]
 mod nx;
 mod output;
 mod pipe;
@@ -114,7 +114,7 @@ fn run_source(args: &RunArgs, out: &mut Output, shutdown: &Shutdown) -> Result<(
             std::thread::park();
         },
         Source::Sony => sony::run(args.sony_port, out, shutdown),
-        #[cfg(all(feature = "nx", target_os = "linux"))]
+        #[cfg(all(feature = "nx", any(target_os = "linux", windows)))]
         Source::Nx => {
             // Parsed once, before any search: a malformed address is an
             // error now, not a tracker that is never found.
@@ -127,7 +127,7 @@ fn run_source(args: &RunArgs, out: &mut Output, shutdown: &Shutdown) -> Result<(
             };
             nx::run(&opts, out, shutdown)
         }
-        #[cfg(not(all(feature = "nx", target_os = "linux")))]
+        #[cfg(not(all(feature = "nx", any(target_os = "linux", windows))))]
         Source::Nx => {
             let _ = (
                 &args.nx.address,
@@ -142,8 +142,8 @@ fn run_source(args: &RunArgs, out: &mut Output, shutdown: &Shutdown) -> Result<(
 
 /// Why `--source nx` ends at once in this build: reported as the `error`
 /// status, like any other fatal error.
-#[cfg(not(all(feature = "nx", target_os = "linux")))]
-const NX_UNAVAILABLE: &str = if cfg!(target_os = "linux") {
+#[cfg(not(all(feature = "nx", any(target_os = "linux", windows))))]
+const NX_UNAVAILABLE: &str = if cfg!(any(target_os = "linux", windows)) {
     "this build has no Bluetooth support (built without the `nx` feature)"
 } else {
     "Bluetooth source not available on this platform in this build"

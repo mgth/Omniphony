@@ -778,8 +778,17 @@ jobs:
         working-directory: omniphony-studio-egui
         run: cargo test --workspace --locked --no-fail-fast
 
-      # The head-tracker helper ships beside orender here too. No tracker is
-      # needed by the tests.
+      # The head-tracker helper ships beside orender here too; its default
+      # build takes btleplug's WinRT backend, which only this job compiles
+      # natively. No tracker is needed by the tests (the runner has no
+      # Bluetooth: the `nx` source must end with an error status there).
+      # One step per build: two cargo commands in one PowerShell script would
+      # only report the last one's exit code.
+      - name: Test the head-tracker helper without the Bluetooth source (Windows x64)
+        if: ${{ !cancelled() }}
+        working-directory: omniphony-tracker
+        run: cargo test --locked --no-fail-fast --no-default-features
+
       - name: Test the head-tracker helper (Windows x64)
         if: ${{ !cancelled() }}
         working-directory: omniphony-tracker

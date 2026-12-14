@@ -46,6 +46,8 @@ pub(crate) fn name_matches(props: &PeripheralProperties, wanted: &str) -> bool {
 }
 
 /// What one look at an adapter's devices found.
+// Only BlueZ's look can be cut short: its reads wait on the bus.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct Look {
     /// The matches, and whether each is live.
     pub(crate) found: Vec<(Peripheral, bool)>,
@@ -55,6 +57,8 @@ pub(crate) struct Look {
 }
 
 /// Where the deadline cut a look short.
+// Only BlueZ's look can be cut short: its reads wait on the bus.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) enum CutShort {
     /// Before the listing came: nothing is known of any device.
     Unlisted,
@@ -62,6 +66,7 @@ pub(crate) enum CutShort {
     Unread(Vec<PeripheralId>),
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl CutShort {
     /// Whether the look left `id` unread, so a match made on it before is
     /// kept as last seen.
@@ -76,6 +81,8 @@ impl CutShort {
 /// `kept` updated by a look the deadline cut short: the matches it found as
 /// it saw them, then the kept ones on devices it left `unread` (one it read
 /// and found no longer matching, or no longer listed, is dropped).
+// Only BlueZ's look can be cut short: its reads wait on the bus.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn merge_matches<P, I: PartialEq>(
     kept: Vec<(P, bool)>,
     seen: Vec<(P, bool)>,
