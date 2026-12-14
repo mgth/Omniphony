@@ -284,6 +284,13 @@ impl Motion {
         taken_over
     }
 
+    /// The channel is no object's any more (a declaration dropped it): it
+    /// keeps no history, so an object placed on it later starts at rest.
+    #[inline]
+    pub(super) fn release(&mut self) {
+        *self = Self::default();
+    }
+
     /// Take in a position an event states, in stream order: whether it moves
     /// the channel. The move counts only once it is due ([`Self::moved`]).
     #[inline]

@@ -739,11 +739,17 @@ impl SpatialRenderer {
             // over): the new occupant has no motion, so "mute static
             // objects" mutes it until it moves; the rest of the channel's
             // state is left as it is, as a declaration change always did.
+            // One naming no object releases the channel (a declaration
+            // dropped it).
             if event.position.is_none()
                 && event.gain_db.is_none()
                 && event.size.is_none()
                 && event.ramp_length.is_none()
             {
+                if event.object_id.is_none() {
+                    state.motion.release();
+                    state.schedule.forget_moves();
+                }
                 continue;
             }
             let moves = event.channel_idx >= fixed_channels

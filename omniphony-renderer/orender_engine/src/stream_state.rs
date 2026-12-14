@@ -276,6 +276,13 @@ pub struct StreamState {
     /// declared channel is claimed by its object before the payload's events
     /// ("mute static objects" keeps motion per object).
     declaration_changed: bool,
+    /// The channels the last declaration change left undeclared: released
+    /// before the claims, so an object that comes back on one starts with no
+    /// motion.
+    released_channels: Vec<usize>,
+    /// A name update arrived since the objects were last shown: the kept
+    /// ones take it too.
+    names_changed: bool,
     /// Phantom extraction + bed→height lift, synthesizing objects from
     /// channel content.
     pub channel_objects: ChannelObjectStages,
@@ -331,6 +338,8 @@ impl StreamState {
             payload_ids: Vec::new(),
             shown_timing: (0, 0),
             declaration_changed: false,
+            released_channels: Vec::new(),
+            names_changed: false,
             channel_objects: ChannelObjectStages::new(),
             fixed_processing: FixedProcessingState::default(),
             dialnorm: None,
@@ -424,6 +433,7 @@ impl StreamState {
         self.shown_fixed = 0;
         self.shown_ids.clear();
         self.declaration_changed = false;
+        self.released_channels.clear();
         self.dialnorm = None;
         if let Some(control) = control {
             self.fixed_processing.reset(control);
@@ -461,11 +471,21 @@ impl StreamState {
             if self.object_channels != *declared {
                 std::mem::swap(&mut self.object_channels, declared);
                 self.declaration_changed = true;
+                // `declared` now holds the previous declaration.
+                // Each at most once until planned: bounded by the channels.
+                for &(_, channel) in declared.iter() {
+                    if self.object_channels.iter().all(|&(_, c)| c != channel)
+                        && !self.released_channels.contains(&channel)
+                    {
+                        self.released_channels.push(channel);
+                    }
+                }
             }
         }
         for update in meta.name_updates.iter() {
             if self.object_names.get(&update.id).map(String::as_str) != Some(update.name.as_str()) {
                 self.object_names.insert(update.id, update.name.to_string());
+                self.names_changed = true;
             }
         }
     }
@@ -493,6 +513,22 @@ impl StreamState {
         // payload places them: each declared channel is claimed by its
         // object first, so no object inherits another's motion.
         if std::mem::take(&mut self.declaration_changed) {
+            // A released channel: a claim by no object.
+            self.frame_events
+                .extend(
+                    self.released_channels
+                        .drain(..)
+                        .map(|channel_idx| SpatialChannelEvent {
+                            channel_idx,
+                            is_bed: false,
+                            gain_db: None,
+                            ramp_length: None,
+                            size: None,
+                            position: None,
+                            sample_pos: Some(0),
+                            object_id: None,
+                        }),
+                );
             self.frame_events
                 .extend(self.object_channels.iter().map(|&(id, channel_idx)| {
                     SpatialChannelEvent {
@@ -551,6 +587,20 @@ impl StreamState {
                 }
             }
         }
+        // A name update reaches the objects the payload leaves out too.
+        let names_changed = std::mem::take(&mut self.names_changed);
+        for (object, id) in self
+            .shown
+            .iter_mut()
+            .zip(&self.shown_ids)
+            .filter(|_| names_changed)
+        {
+            if let Some(name) = self.object_names.get(id)
+                && object.name != *name
+            {
+                object.name.clone_from(name);
+            }
+        }
         if !self.object_channels.is_empty() {
             let mut slot = 0;
             while slot < self.shown_ids.len() {
@@ -606,6 +656,15 @@ impl StreamState {
             changed |= std::mem::replace(&mut object.still, still) != still;
         }
         changed
+    }
+
+    /// Nobody is shown the objects: forget them, so a client that attaches
+    /// before the next payload is shown is sent nothing stale.
+    pub fn forget_shown(&mut self) {
+        self.shown.clear();
+        self.shown_channels.clear();
+        self.shown_ids.clear();
+        self.shown_fixed = 0;
     }
 
     /// The objects an object frame last showed.

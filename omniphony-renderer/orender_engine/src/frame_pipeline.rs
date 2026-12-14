@@ -157,11 +157,14 @@ impl FramePipeline {
                 self.stream
                     .plan_object_frame(&frame.channel_labels, meta, &conf, renderer);
             }
+            self.stream.shown_timing = (meta.sample_pos, meta.ramp_duration);
             if !(want_osc || overlay_active) {
+                // What was shown is stale from here: a client attaching
+                // before the next payload is sent nothing of it.
+                self.stream.forget_shown();
                 continue;
             }
             let coordinate_format = self.stream.osc_coordinate_format();
-            self.stream.shown_timing = (meta.sample_pos, meta.ramp_duration);
             let objects = self.stream.object_frame_metas(renderer, &conf);
             if want_osc && let Some(osc) = osc.as_deref_mut() {
                 // Object frames and timestamps carry the bridge's own sample
@@ -823,10 +826,28 @@ mod tests {
         );
         assert!(renderer.channel_muted_as_static(0), "21 is at rest");
 
+        // Shown in full once (whether `prepare` showed them depends on the
+        // overlay, which other tests drive), then a sparse payload.
+        let full = declared(&[(20, 1), (21, 0)], &[(20, 0.0), (21, 0.5)]);
+        let _ = pipeline
+            .stream
+            .object_frame_metas(Some(&renderer), &Configuration::from(&full.metadata[0]));
         let conf = Configuration::from(&declared(&[(20, 1), (21, 0)], &[(21, 0.5)]).metadata[0]);
         let shown = pipeline.stream.object_frame_metas(Some(&renderer), &conf);
         let names: Vec<&str> = shown.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names, ["Obj_20", "Obj_21"], "20 kept, in its place");
+
+        // A name update for 21 in a payload that places only 20.
+        let mut renamed = declared(&[(20, 1), (21, 0)], &[(20, 0.0)]);
+        renamed.metadata[0].name_updates = RVec::from(vec![bridge_api::RNameUpdate {
+            id: 21,
+            name: "Dialogue".into(),
+        }]);
+        pipeline.stream.note_object_metadata(&renamed.metadata[0]);
+        let conf = Configuration::from(&renamed.metadata[0]);
+        let shown = pipeline.stream.object_frame_metas(Some(&renderer), &conf);
+        let names: Vec<&str> = shown.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["Obj_20", "Dialogue"], "renamed though not placed");
 
         let conf = Configuration::from(&declared(&[(21, 0)], &[(21, 0.5)]).metadata[0]);
         pipeline
@@ -834,7 +855,53 @@ mod tests {
             .note_object_metadata(&declared(&[(21, 0)], &[]).metadata[0]);
         let shown = pipeline.stream.object_frame_metas(Some(&renderer), &conf);
         let names: Vec<&str> = shown.iter().map(|o| o.name.as_str()).collect();
-        assert_eq!(names, ["Obj_21"], "20 no longer declared");
+        assert_eq!(names, ["Dialogue"], "20 no longer declared");
+    }
+
+    /// A channel a declaration drops keeps nothing of its object: one that
+    /// comes back on it, somewhere else, is placed, not moving.
+    #[test]
+    fn a_dropped_channel_keeps_no_motion() {
+        let _overlay = overlay_lock();
+        let mut renderer = renderer();
+        renderer.renderer_control().live.write().static_objects =
+            renderer::live_params::StaticObjectMute::new(true, 1.0);
+        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+        let step =
+            |pipeline: &mut FramePipeline, renderer: &mut SpatialRenderer, f: &RDecodedFrame| {
+                pipeline
+                    .prepare(f, 0, Some(renderer), None)
+                    .expect("prepare");
+                render(pipeline, renderer, f, true);
+            };
+        let both = [(20, 0), (21, 1)];
+        step(
+            &mut pipeline,
+            &mut renderer,
+            &declared(&both, &[(20, 0.0), (21, -0.5)]),
+        );
+        step(
+            &mut pipeline,
+            &mut renderer,
+            &declared(&both, &[(20, 0.0), (21, 0.5)]),
+        );
+        assert!(!renderer.channel_muted_as_static(1), "21 moves, a 1 s hold");
+
+        // 21 leaves, then comes back on channel 1 somewhere else.
+        step(
+            &mut pipeline,
+            &mut renderer,
+            &declared(&[(20, 0)], &[(20, 0.0)]),
+        );
+        step(
+            &mut pipeline,
+            &mut renderer,
+            &declared(&both, &[(20, 0.0), (21, -0.9)]),
+        );
+        assert!(
+            renderer.channel_muted_as_static(1),
+            "placed anew: no hold, no move from where it was"
+        );
     }
 
     /// The `host` channel render mode renders nothing: the decoded channels
