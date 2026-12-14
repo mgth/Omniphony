@@ -633,6 +633,7 @@ dependencies = [
  "dbus",
  "futures",
  "libc",
+ "objc2-core-bluetooth",
  "rosc",
  "serde",
  "serde_json",

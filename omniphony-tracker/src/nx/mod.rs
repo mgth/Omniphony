@@ -1,5 +1,5 @@
 //! `nx` source: the Waves Nx Head Tracker over Bluetooth LE (BlueZ on Linux,
-//! WinRT on Windows).
+//! WinRT on Windows, CoreBluetooth on macOS).
 //!
 //! Ported from mgth/nx-tracker-osc (`nxosc`): scan, connect (waiting for a
 //! sleeping tracker), start the `a015` notification stream, decode the Q1.14
@@ -62,7 +62,7 @@ const SESSION_ENDED_HINT: &str = "connection to the tracker lost — reconnectin
 const PENDING_CONNECT_LIMIT: Duration = Duration::from_secs(20);
 
 /// Run the source until shutdown. `Err` only for fatal errors (no adapter, no
-/// Bluetooth service).
+/// Bluetooth service, Bluetooth not allowed on macOS).
 pub fn run(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdown) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -91,7 +91,12 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
     // One D-Bus session (and its adapters) reused for every reconnect: creating
     // a new Manager per attempt leaks a socket each time until the process hits
     // EMFILE.
-    let mut adapters = ble::Adapters::open().await?;
+    // Not past a shutdown: the first time, macOS waits here for the user to
+    // say whether the helper may use Bluetooth.
+    let Some(adapters) = until_shutdown(shutdown, ble::Adapters::open()).await else {
+        return Ok(());
+    };
+    let mut adapters = adapters?;
     let discovery = ble::Discovery::open().await?;
     // The devices whose link a request of this process may have brought up
     // and that were not seen released yet, each with the watch that follows
@@ -164,7 +169,9 @@ async fn sessions(
         };
         let mut target = match found {
             Ok(t) => t,
-            Err(e @ NxError::AdapterOff(_)) => {
+            // Asking again changes nothing until the user allows it.
+            Err(e @ NxError::NotAllowed) => return Err(e.into()),
+            Err(e @ (NxError::AdapterOff(_) | NxError::AdapterUnavailable(_))) => {
                 info!("{e}");
                 out.set_state(State::Scanning, Some(e.to_string()));
                 adapters.advance().await?;

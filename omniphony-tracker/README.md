@@ -9,9 +9,8 @@ use, as an OSC sender (`--output osc`), built from this directory.
 
 Sources:
 
-- `nx`: the **Waves Nx Head Tracker** over Bluetooth LE, on Linux (BlueZ)
-  and Windows (WinRT). Not on macOS yet: there `--source nx` ends with an
-  `error` status.
+- `nx`: the **Waves Nx Head Tracker** over Bluetooth LE, on Linux (BlueZ),
+  Windows (WinRT) and macOS (CoreBluetooth).
 - `sony`: the JSON feed of the third-party **Sony Head Tracker** app, one
   UTF-8 JSON datagram per sample on UDP `127.0.0.1:4243`.
 
@@ -24,7 +23,7 @@ cargo build --release --no-default-features  # sony only: no btleplug, tokio or 
 
 On Linux the `nx` feature (on by default) needs the D-Bus development files
 (`libdbus-1-dev` + `pkg-config` on Debian/Ubuntu, `dbus` on Arch). On
-Windows it needs nothing beyond the Rust toolchain.
+Windows and macOS it needs nothing beyond the Rust toolchain.
 
 ## Usage
 
@@ -36,7 +35,7 @@ omniphony-tracker run --source nx|sony --output stdio|osc [options]
 |--------|---------|---------|
 | `--source nx\|sony` | (required) | which tracker to read |
 | `--output stdio\|osc` | `stdio` | line protocol on stdout, or OSC over UDP |
-| `--nx-address ADDR` | discover by name | nx: force the device by MAC address |
+| `--nx-address ADDR` | discover by name | nx: force the device by its MAC address (on macOS, the identifier the Mac gives it), as a run by name logs it |
 | `--nx-name TEXT` | `nx tracker` | nx: substring of the advertised name (case-insensitive) |
 | `--nx-scan-secs N` | `10` | nx: length of each scan before retrying |
 | `--nx-rate HZ` | `50` | nx: notification rate requested from the tracker (useful 20–100) |
@@ -178,6 +177,28 @@ connected, by its Nx service, and by the name Windows has for it when
 shared, as above. The helper never unsubscribes explicitly, which would
 write the tracker's notification configuration off for every application:
 its subscription goes with its hold on the device.
+
+On macOS the helper connects to the tracker it hears, or to one the system
+holds connected (found by its Nx service, and by the name macOS has for it
+when `--nx-name` is not the default). macOS shows no device's MAC address:
+`--nx-address` takes the identifier the Mac gives the tracker, a UUID that
+the helper logs once it finds the tracker by name, and that is this Mac's
+own. The system asks once whether the application that starts the helper
+(the terminal, or the engine's host) may use Bluetooth, and the helper waits
+for the answer. Refused, there or later in System Settings, the helper ends
+with an `error` status that says where to allow it (System Settings, Privacy
+& Security, Bluetooth); allowed later, it has to be started again. A radio
+the helper cannot use (switched off, none) is not scanned, and its status
+says so.
+Like Windows, macOS shares a tracker's link between the
+applications that use it, and the helper's connection is its own: it
+cancels it whenever it leaves a tracker, and on exit, and never
+unsubscribes explicitly. A tracker that sleeps is waited on as a pending
+connection, with no time limit when it is asked for by address (by name,
+the helper scans again after 20 s, for another tracker too). When the
+system ends an attempt itself (a refusal, a failed pairing), the status
+gives its reason and the helper looks for the tracker again. The
+tracker's one output rate is still shared, as above.
 
 The `a015` notification carries a unit quaternion as four little-endian
 `int16` in Q1.14 (`x, y, z, w`) followed by a constant `00 03`. The start

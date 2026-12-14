@@ -45,6 +45,26 @@ pub(crate) fn name_matches(props: &PeripheralProperties, wanted: &str) -> bool {
         .any(|name| name.to_lowercase().contains(wanted))
 }
 
+/// The command line's default name (`--nx-name`): any tracker with the Nx
+/// service is one, whatever the system calls it.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) const DEFAULT_NAME: &str = "nx tracker";
+
+/// Whether a tracker the system holds connected (it has the Nx service) is
+/// the one looked for by `wanted` (lower case), given the system's `name`
+/// for it, if it could be had. Any is one for the default name.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn held_matches(name: Option<String>, wanted: &str) -> bool {
+    if wanted == DEFAULT_NAME {
+        return true;
+    }
+    let props = PeripheralProperties {
+        local_name: name,
+        ..Default::default()
+    };
+    name_matches(&props, wanted)
+}
+
 /// What one look at an adapter's devices found.
 // Only BlueZ's look can be cut short: its reads wait on the bus.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -103,9 +123,16 @@ pub(crate) fn merge_matches<P, I: PartialEq>(
 mod tests {
     use super::*;
 
-    /// Default advertised-name substring used to recognise the tracker (the
-    /// command line's default).
-    const DEFAULT_NAME: &str = "nx tracker";
+    #[test]
+    fn a_tracker_held_elsewhere_matches_a_custom_name_only_by_its_system_name() {
+        // The default name: any tracker with the Nx service.
+        assert!(held_matches(None, DEFAULT_NAME));
+        // Another name: the system's name has to show it.
+        assert!(held_matches(Some("Nx Tracker (desk)".into()), "desk"));
+        assert!(held_matches(Some("NX TRACKER".into()), "tracker"));
+        assert!(!held_matches(Some("Nx Tracker".into()), "desk"));
+        assert!(!held_matches(None, "tracker"));
+    }
 
     #[test]
     fn a_look_cut_short_keeps_the_matches_it_did_not_reach() {

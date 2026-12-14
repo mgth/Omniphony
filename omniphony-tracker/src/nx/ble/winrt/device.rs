@@ -6,8 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use btleplug::api::{
-    Central, CentralEvent, CentralState, Manager as _, Peripheral as _, PeripheralProperties,
-    ScanFilter,
+    Central, CentralEvent, CentralState, Manager as _, Peripheral as _, ScanFilter,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use futures::{FutureExt as _, StreamExt as _};
@@ -15,14 +14,10 @@ use tracing::{debug, info};
 
 use super::link::DeviceLink;
 use crate::nx::ble::release::Releases;
-use crate::nx::ble::select::{LIVE_FIRST, choose, name_matches};
+use crate::nx::ble::select::{LIVE_FIRST, choose, held_matches, name_matches};
 use crate::nx::ble::tracker::{ConnectOptions, Held, Tracker};
 use crate::nx::ble::{device_address, uuids};
 use crate::nx::error::NxError;
-
-/// The command line's default name (`--nx-name`): any tracker with the Nx
-/// service is one, whatever the system calls it.
-const DEFAULT_NAME: &str = "nx tracker";
 
 /// The radio. Windows names every adapter "WinRT" and drives them as one, so
 /// there is nothing to rotate through: the one listed at start is kept, and
@@ -665,20 +660,6 @@ impl<F: FnOnce()> Drop for OnDrop<F> {
     }
 }
 
-/// Whether a tracker the system holds connected (it has the Nx service) is
-/// the one looked for by `wanted` (lower case), given the system's `name`
-/// for it, if it could be had. Any is one for the default name.
-fn held_matches(name: Option<String>, wanted: &str) -> bool {
-    if wanted == DEFAULT_NAME {
-        return true;
-    }
-    let props = PeripheralProperties {
-        local_name: name,
-        ..Default::default()
-    };
-    name_matches(&props, wanted)
-}
-
 /// The matches among the devices btleplug lists and those the system holds
 /// connected (`held`), and whether each is live: heard in this window,
 /// connected, or held by the system. The one asked for by address counts as
@@ -749,16 +730,5 @@ mod tests {
         assert!(!is_definitive(&E::NotConnected));
         assert!(!is_definitive(&E::Other("Communication Error:".into())));
         assert!(!is_definitive(&E::TimedOut(Duration::from_secs(5))));
-    }
-
-    #[test]
-    fn a_tracker_held_elsewhere_matches_a_custom_name_only_by_its_system_name() {
-        // The default name: any tracker with the Nx service.
-        assert!(held_matches(None, DEFAULT_NAME));
-        // Another name: the system's name has to show it.
-        assert!(held_matches(Some("Nx Tracker (desk)".into()), "desk"));
-        assert!(held_matches(Some("NX TRACKER".into()), "tracker"));
-        assert!(!held_matches(Some("Nx Tracker".into()), "desk"));
-        assert!(!held_matches(None, "tracker"));
     }
 }
