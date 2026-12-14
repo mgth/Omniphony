@@ -24,11 +24,30 @@ What the project protects, so a report can say which promise it breaks:
 
 - **The control port** (OSC, port 9000 by default) has no authentication.
   It listens on loopback only unless the user opens it to the network
-  (`render.osc_bind: 0.0.0.0`). A client on another machine never reaches the
-  controls that touch files, native code or the process: decoder bridges,
-  paths, uploads, saving, restarting (`omniphony-renderer/OSC_PROTOCOL.md`,
-  *Listening address*). A process on the same machine is trusted to drive
-  the engine.
+  (`render.osc_bind: 0.0.0.0`). A datagram client on another machine, being
+  unauthenticated, never reaches the controls that touch files, native code
+  or the process: decoder bridges, paths, uploads, saving, restarting
+  (`omniphony-renderer/OSC_PROTOCOL.md`, *Listening address*). A process on
+  the same machine is trusted to drive the engine.
+- **The authenticated listener** (`render.remote_control_port`, 0 by
+  default: off) is how another machine gets more than that. Once a port is
+  set it listens on every interface unless `render.remote_control_bind`
+  narrows it. It speaks TLS 1.3, and clients pin the engine's self-signed
+  certificate when they pair. A client is paired with a one-time code issued
+  on the engine's machine (`orender pair`), then authenticates each
+  connection with its own token, which the engine keeps only as a hash. Each
+  client has a role: `viewer`, `operator` or `admin`. An admin may, among
+  other things, upload into the engine's file stores and use what is in
+  them, save, reload, switch profiles, restart and quit. Its uploads include
+  Lua render scripts, which the engine runs in the sandbox below: an admin
+  is trusted with what the render plays, not with the machine. No role names
+  a path, loads a decoder bridge, or sets the input pipe, the output file or
+  the output backend. Failed codes and tokens are rate limited per address,
+  and `orender pair --revoke <name>` withdraws a client and ends its
+  connections. The design, roles and threat model are in
+  `docs/remote-control.md`. A paired client getting past its role or out of
+  the Lua sandbox, or anyone getting in without a pairing, is a
+  vulnerability.
 - **Decoder bridges are native code**, loaded with the engine's own rights.
   The engine refuses a bridge on the network, one another user could have
   written, and a relative name resolved in the working directory
