@@ -25,6 +25,9 @@ On Linux the `nx` feature (on by default) needs the D-Bus development files
 (`libdbus-1-dev` + `pkg-config` on Debian/Ubuntu, `dbus` on Arch). On
 Windows and macOS it needs nothing beyond the Rust toolchain.
 
+The Studio's release packages and archives ship the helper next to `orender`,
+where the engine looks for it: nothing to build for a release install.
+
 ## Usage
 
 ```sh

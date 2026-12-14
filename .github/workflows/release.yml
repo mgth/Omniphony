@@ -150,14 +150,16 @@ jobs:
             fi
             sleep 20
           done
-          # What the renderer links (PipeWire, ALSA through cpal), the same
-          # list as ci.yml's build-and-test. The Studio links nothing that
+          # What the renderer links (PipeWire, ALSA through cpal) and the
+          # head-tracker helper's Bluetooth source (D-Bus), as in ci.yml's
+          # build-and-test. The Studio links nothing that
           # needs a -dev package (it dlopens Wayland and xkbcommon).
           sudo apt-get install -y \
             libpipewire-0.3-dev \
             libasound2-dev \
             libxkbcommon-dev \
             libwayland-dev \
+            libdbus-1-dev \
             pkg-config
           installed="$(dpkg-query -W -f='${Version}' libpipewire-0.3-dev)"
           if ! dpkg --compare-versions "$installed" ge 0.3.65; then
@@ -203,6 +205,17 @@ jobs:
         run: |
           cargo build --release --locked -p omniphony-renderer -p orender_ffi
 
+      # The head-tracker helper (omniphony-tracker) the engine starts for a
+      # head tracker. The engine looks for it next to orender, where
+      # package.sh and stage-archive.sh put it. Into the renderer's target, so
+      # it lands beside orender and the dependencies both use are built once.
+      - name: Build the head-tracker helper
+        working-directory: omniphony-tracker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/omniphony-renderer/target
+        run: cargo build --release --locked
+
       # What the archives and installers below ship must start on a Windows
       # without the Visual C++ Redistributable (static C runtime, each
       # workspace's .cargo/config.toml); the runner has it installed, so only
@@ -214,6 +227,7 @@ jobs:
           python scripts/check_windows_crt_imports.py \
             omniphony-renderer/target/release/orender.exe \
             omniphony-renderer/target/release/orender.dll \
+            omniphony-renderer/target/release/omniphony-tracker.exe \
             omniphony-studio-egui/target/release/omniphony-studio-egui.exe
 
       # Installers of the native Studio (#677): deb + AppImage, NSIS + MSI,

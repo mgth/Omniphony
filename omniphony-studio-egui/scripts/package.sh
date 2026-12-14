@@ -7,6 +7,9 @@
 #   omniphony-studio-egui/target/release/omniphony-studio-egui[.exe]
 #   omniphony-renderer/target/release/orender[.exe] and the engine library
 #   (cargo build --release --locked, then -p orender_ffi, in omniphony-renderer)
+#   omniphony-renderer/target/release/omniphony-tracker[.exe], the head-tracker
+#   helper (cargo build --release --locked in omniphony-tracker, with
+#   CARGO_TARGET_DIR set to the renderer's target)
 # and cargo-packager on PATH. The packager configuration is
 # [package.metadata.packager] in omniphony-studio-egui/Cargo.toml.
 #
@@ -42,6 +45,9 @@ case "$os" in
   windows) lib_src=orender.dll;      lib_name=orender.dll; exe=.exe ;;
 esac
 cp "$renderer/orender$exe" "$release/orender$exe"
+# The head-tracker helper beside orender, where the engine looks for it
+# (orender_engine/src/head_tracker/resolve.rs).
+cp "$renderer/omniphony-tracker$exe" "$release/omniphony-tracker$exe"
 rm -rf "$release/engine"
 mkdir -p "$release/engine"
 cp "$renderer/$lib_src" "$release/engine/$lib_name"
@@ -85,11 +91,13 @@ check() {
 case "$os" in
   linux)
     tree="$(find "$out/.cargo-packager" -type d -path '*/data/usr' -print -quit)"
-    check "$tree/bin/orender" "$tree/lib/omniphony-studio-egui/engine/$lib_name" \
+    check "$tree/bin/orender" "$tree/bin/omniphony-tracker" \
+      "$tree/lib/omniphony-studio-egui/engine/$lib_name" \
       "$tree/lib/omniphony-studio-egui/layouts/7.1.4.yaml" \
       "$tree/lib/systemd/user/omniphony-renderer.service" ;;
   macos)
-    check "$app/Contents/MacOS/orender" "$app/Contents/Resources/engine/$lib_name" \
+    check "$app/Contents/MacOS/orender" "$app/Contents/MacOS/omniphony-tracker" \
+      "$app/Contents/Resources/engine/$lib_name" \
       "$app/Contents/Resources/layouts/7.1.4.yaml" ;;
 esac
 
