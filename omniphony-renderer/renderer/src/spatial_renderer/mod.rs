@@ -622,17 +622,13 @@ impl SpatialRenderer {
         &mut states[channel_idx]
     }
 
-    /// Whether "mute static objects" mutes input channel `channel_idx` as of
-    /// the next block: it is on, and the channel is not moving — a fixed
-    /// channel never does. What a client greys out.
+    /// Whether "mute static objects" muted input channel `channel_idx` in
+    /// the last rendered block: it is on, and the channel was not moving on
+    /// the block's first sample — a fixed channel never does. The decision
+    /// the block's audio took, which is what a client greys out.
     pub fn channel_muted_as_static(&self, channel_idx: usize) -> bool {
-        self.static_mute.is_some_and(|mute| {
-            StaticMute {
-                now: self.rendered_samples,
-                ..mute
-            }
-            .mutes(channel_idx, self.channel_states.get(channel_idx))
-        })
+        self.static_mute
+            .is_some_and(|mute| mute.mutes(channel_idx, self.channel_states.get(channel_idx)))
     }
 
     /// Whether "mute static objects" was on in the last block: it then mutes
@@ -738,6 +734,17 @@ impl SpatialRenderer {
             // object handed a channel takes it over with no history.
             if state.motion.claim(event.object_id) {
                 state.schedule.forget_moves();
+            }
+            // A claim and nothing else (a declaration handing the channel
+            // over): the new occupant has no motion, so "mute static
+            // objects" mutes it until it moves; the rest of the channel's
+            // state is left as it is, as a declaration change always did.
+            if event.position.is_none()
+                && event.gain_db.is_none()
+                && event.size.is_none()
+                && event.ramp_length.is_none()
+            {
+                continue;
             }
             let moves = event.channel_idx >= fixed_channels
                 && event.position.is_some_and(|p| state.motion.restate(p));

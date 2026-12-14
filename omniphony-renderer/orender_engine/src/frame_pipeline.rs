@@ -161,6 +161,7 @@ impl FramePipeline {
                 continue;
             }
             let coordinate_format = self.stream.osc_coordinate_format();
+            self.stream.shown_timing = (meta.sample_pos, meta.ramp_duration);
             let objects = self.stream.object_frame_metas(renderer, &conf);
             if want_osc && let Some(osc) = osc.as_deref_mut() {
                 // Object frames and timestamps carry the bridge's own sample
@@ -361,15 +362,18 @@ impl FramePipeline {
         // "Mute static objects" changes with the render, not with the
         // payloads: a hold running out, or the switch turned, between two of
         // them is shown from the block it takes effect in. Only the slots
-        // that changed are sent (the sender's deltas).
+        // that changed are sent (the sender's deltas); the frame carries the
+        // last payload's timing and ramp, so if it supersedes that payload's
+        // frame before it is sent, the move keeps its ramp.
         if objects
             && let Some(osc) = osc.as_deref_mut()
             && osc.has_osc_clients()
             && self.stream.refresh_still(renderer)
         {
+            let (shown_at, ramp_duration) = self.stream.shown_timing;
             osc.send_object_frame(
-                sample_pos,
-                0,
+                shown_at,
+                ramp_duration,
                 self.stream.osc_coordinate_format(),
                 self.stream.shown_objects(),
             );
@@ -716,7 +720,10 @@ mod tests {
                 .map(|o| o.still)
                 .expect(name)
         };
-        assert_eq!(shown[0].name, "Obj_21", "the payload's order");
+        assert_eq!(
+            shown[0].name, "Obj_20",
+            "each object keeps its place, whatever the payload's order"
+        );
         assert!(still(shown, "Obj_21"), "at rest on channel 1");
         assert!(!still(shown, "Obj_20"), "moving on channel 0");
 
@@ -738,6 +745,96 @@ mod tests {
         frame_at(&mut pipeline, &mut renderer, &empty);
         assert!(pipeline.stream.refresh_still(&renderer), "turned off");
         assert!(pipeline.stream.shown_objects().iter().all(|o| !o.still));
+    }
+
+    /// An object frame with the declaration `channels` (id, channel) and an
+    /// event for each of `placed` (id, x).
+    fn declared(channels: &[(u32, u32)], placed: &[(u32, f64)]) -> RDecodedFrame {
+        let mut object_frame = frame(
+            &[RChannelLabel::Object, RChannelLabel::Object],
+            &[1 << 22, 1 << 22],
+        );
+        object_frame.metadata = RVec::from(vec![RMetadataFrame {
+            events: RVec::from(
+                placed
+                    .iter()
+                    .map(|&(id, x)| REvent {
+                        id,
+                        sample_pos: 0,
+                        has_pos: true,
+                        pos: [x, 1.0, 0.0],
+                        gain_db: 0,
+                        size: [0.0; 3],
+                        ramp_duration: 0,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            object_channels: RVec::from(
+                channels
+                    .iter()
+                    .map(|&(id, channel)| RObjectChannel { id, channel })
+                    .collect::<Vec<_>>(),
+            ),
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: 4096,
+            ramp_duration: 960,
+        }]);
+        object_frame
+    }
+
+    /// A declaration that hands channels to other objects hands them over
+    /// with no motion, even to an object the payload does not place; a
+    /// sparse payload keeps the declared objects it leaves out in view; a
+    /// payload's timing is what its flags are refreshed with.
+    #[test]
+    fn a_declaration_hands_channels_over_and_sparse_payloads_keep_objects() {
+        let _overlay = overlay_lock();
+        let mut renderer = renderer();
+        renderer.renderer_control().live.write().static_objects =
+            renderer::live_params::StaticObjectMute::new(true, 1.0);
+        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+        let step =
+            |pipeline: &mut FramePipeline, renderer: &mut SpatialRenderer, f: &RDecodedFrame| {
+                pipeline
+                    .prepare(f, 0, Some(renderer), None)
+                    .expect("prepare");
+                render(pipeline, renderer, f, true);
+            };
+        let at_rest = [(20, 0), (21, 1)];
+        step(
+            &mut pipeline,
+            &mut renderer,
+            &declared(&at_rest, &[(20, -0.5), (21, 0.5)]),
+        );
+        step(
+            &mut pipeline,
+            &mut renderer,
+            &declared(&at_rest, &[(20, 0.0), (21, 0.5)]),
+        );
+        assert!(!renderer.channel_muted_as_static(0), "20 moves, a 1 s hold");
+        assert_eq!(pipeline.stream.shown_timing, (4096, 960));
+
+        // 21 takes channel 0 and is not placed: it inherits nothing.
+        step(
+            &mut pipeline,
+            &mut renderer,
+            &declared(&[(20, 1), (21, 0)], &[(20, 0.0)]),
+        );
+        assert!(renderer.channel_muted_as_static(0), "21 is at rest");
+
+        let conf = Configuration::from(&declared(&[(20, 1), (21, 0)], &[(21, 0.5)]).metadata[0]);
+        let shown = pipeline.stream.object_frame_metas(Some(&renderer), &conf);
+        let names: Vec<&str> = shown.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["Obj_20", "Obj_21"], "20 kept, in its place");
+
+        let conf = Configuration::from(&declared(&[(21, 0)], &[(21, 0.5)]).metadata[0]);
+        pipeline
+            .stream
+            .note_object_metadata(&declared(&[(21, 0)], &[]).metadata[0]);
+        let shown = pipeline.stream.object_frame_metas(Some(&renderer), &conf);
+        let names: Vec<&str> = shown.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["Obj_21"], "20 no longer declared");
     }
 
     /// The `host` channel render mode renders nothing: the decoded channels

@@ -5366,6 +5366,8 @@ fn an_object_is_heard_while_it_moves_and_for_the_hold() {
             "restated, within the hold"
         );
     }
+    assert!(!r.channel_muted_as_static(0), "the last block in the hold");
+    let _ = block(&mut r, &[]);
     assert!(r.channel_muted_as_static(0), "past the hold");
     rest(&mut r);
     assert_eq!(block(&mut r, &[]), 0.0, "faded out");
@@ -5378,6 +5380,7 @@ fn an_object_is_heard_while_it_moves_and_for_the_hold() {
     for _ in 0..13 {
         assert!(block(&mut r, &[]) > 0.0, "along its ramp, then the hold");
     }
+    let _ = block(&mut r, &[]);
     assert!(r.channel_muted_as_static(0));
     rest(&mut r);
 
@@ -5571,4 +5574,64 @@ fn motion_follows_the_object_across_channel_remaps() {
             "the previous owner's scheduled move is not the new one's"
         );
     }
+}
+
+/// What a client is told is the decision the rendered block took: with a
+/// block longer than the hold, a move heard in it is reported as moving.
+#[test]
+fn the_static_flag_is_the_rendered_blocks_decision() {
+    use crate::live_params::StaticObjectMute;
+    const BLOCK: usize = 2048;
+    let pcm = noise_on(0, 1, BLOCK);
+    let mut r = renderer_for_layout(SpeakerLayout::preset("7.1.4").unwrap());
+    r.control.live.write().static_objects = StaticObjectMute::new(true, 0.04);
+    let block = |r: &mut SpatialRenderer, ev: &[SpatialChannelEvent]| {
+        energy(
+            &r.render_frame(&pcm, 1, ev, Vec::new(), false)
+                .unwrap()
+                .samples,
+        )
+    };
+    let _ = block(&mut r, &[placed(0, [0.0, 1.0, 0.0])]);
+    assert!(r.channel_muted_as_static(0));
+    assert!(block(&mut r, &[placed(0, [0.5, 1.0, 0.0])]) > 0.0, "heard");
+    assert!(!r.channel_muted_as_static(0), "and reported as moving");
+    let _ = block(&mut r, &[]);
+    assert!(r.channel_muted_as_static(0), "the next block rests");
+}
+
+/// A move that interrupts a longer ramp ends the object's motion: the
+/// cancelled ramp's end does not keep it heard.
+#[test]
+fn an_interrupting_move_ends_the_motion() {
+    use crate::live_params::StaticObjectMute;
+    const BLOCK: usize = 480;
+    let pcm = noise_on(0, 1, BLOCK);
+    let mut r = renderer_for_layout(SpeakerLayout::preset("7.1.4").unwrap());
+    // 40 ms: four blocks.
+    r.control.live.write().static_objects = StaticObjectMute::new(true, 0.04);
+    let block = |r: &mut SpatialRenderer, ev: &[SpatialChannelEvent]| {
+        energy(
+            &r.render_frame(&pcm, 1, ev, Vec::new(), false)
+                .unwrap()
+                .samples,
+        )
+    };
+    let _ = block(&mut r, &[placed(0, [0.0, 1.0, 0.0])]);
+    let long = SpatialChannelEvent {
+        ramp_length: Some(24_000),
+        ..placed(0, [-1.0, 1.0, 0.0])
+    };
+    assert!(block(&mut r, &[long]) > 0.0);
+    assert!(
+        block(&mut r, &[placed(0, [1.0, 1.0, 0.0])]) > 0.0,
+        "interrupted"
+    );
+    for _ in 0..4 {
+        let _ = block(&mut r, &[]);
+    }
+    assert!(
+        r.channel_muted_as_static(0),
+        "at rest once the hold after the interrupting move is over"
+    );
 }

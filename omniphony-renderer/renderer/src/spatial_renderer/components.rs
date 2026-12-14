@@ -301,10 +301,11 @@ impl Motion {
     }
 
     /// A move has become due: the channel moves until `until` (the sample its
-    /// ramp ends on).
+    /// ramp ends on). Moves come due in schedule order, and the latest one is
+    /// the object's motion: one that interrupts a longer ramp ends it.
     #[inline]
     pub(super) fn moved(&mut self, until: u64) {
-        self.moved_until = Some(self.moved_until.map_or(until, |held| held.max(until)));
+        self.moved_until = Some(until);
     }
 
     /// Moving on sample `now`: along a move's ramp, or less than `hold`
