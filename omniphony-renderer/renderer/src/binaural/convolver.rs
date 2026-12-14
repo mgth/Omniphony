@@ -48,14 +48,12 @@
 //!   to hold a 128-tap kernel at the cost of a 256-tap one. With the stores
 //!   hoisted, the windows of a block overlap freely in the out-of-order core.
 //!
-//! The block is also where the instruction set is chosen. On x86-64 the same
-//! source is compiled a second time with AVX2 enabled — one 8-lane
-//! multiply-add per chunk instead of two 4-lane ones — and picked per block
-//! when the CPU has it; a `#[target_feature]` function cannot inline into the
-//! caller, so a per-sample choice would pay a call on every sample. FMA stays
-//! off: fusing the multiply-add rounds once where the baseline build rounds
-//! twice, whereas plain AVX2 only widens the same operations. Both builds of
-//! the loop therefore return the same bits, on every machine.
+//! On x86-64, a CPU with AVX2 processes eight adjacent windows at a time.
+//! Each load of eight taps feeds all eight outputs. Each output keeps its
+//! own eight partial sums, reduced in the same order as the portable loop.
+//! The remainder of a run and a batch that would straddle a fade boundary
+//! use the single-window dot product. Neither path fuses the multiply-add:
+//! rounding the product before the sum is part of the bitwise contract.
 //!
 //! None of this is a micro-optimisation: together they take the loop from
 //! latency-bound scalar to throughput-bound. Splitting the accumulation is a
@@ -106,6 +104,35 @@ fn dot(coeffs: &[f32], win: &[f32]) -> f32 {
     acc.iter().sum()
 }
 
+/// Eight adjacent FIR windows. A batch never straddles the end of a fade.
+type DotBatch = fn(&[f32], &[f32]) -> [f32; ACC_LANES];
+
+/// Reuse each coefficient vector across eight consecutive output samples.
+/// Each accumulator sees exactly the products and additions of one `dot`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn dot_batch_avx2(coeffs: &[f32], history: &[f32]) -> [f32; ACC_LANES] {
+    use std::arch::x86_64::*;
+    const _: () = assert!(ACC_LANES == 8);
+    let mut acc = [_mm256_setzero_ps(); ACC_LANES];
+    let windows = history.windows(2 * ACC_LANES - 1).step_by(ACC_LANES);
+    for (chunk, window) in coeffs.as_chunks::<ACC_LANES>().0.iter().zip(windows) {
+        // SAFETY: chunk holds eight floats and the load may be unaligned.
+        let c = unsafe { _mm256_loadu_ps(chunk.as_ptr()) };
+        for (i, sum) in acc.iter_mut().enumerate() {
+            // SAFETY: i <= 7 and the window contains 15 floats.
+            let h = unsafe { _mm256_loadu_ps(window.as_ptr().add(i)) };
+            *sum = _mm256_add_ps(*sum, _mm256_mul_ps(c, h));
+        }
+    }
+    acc.map(|v| {
+        let mut lanes = [0.0; ACC_LANES];
+        // SAFETY: lanes has room for all eight floats. Reduce in dot's order.
+        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), v) };
+        lanes.iter().sum()
+    })
+}
+
 pub struct EarConvolver {
     /// Past inputs, each written twice (`pos` and `pos + len`) so the
     /// live window is always a contiguous ascending slice. `pos` marks the
@@ -138,7 +165,9 @@ impl EarConvolver {
     pub fn new() -> Self {
         Self {
             hist: [0.0; 2 * HRIR_LEN],
-            pos: 0,
+            // Start writing at slot zero so an eight-sample batch
+            // never splits at a wrap on aligned blocks.
+            pos: HRIR_LEN - 1,
             len: HRIR_LEN,
             started: false,
             rcoeffs: [0.0; HRIR_LEN],
@@ -181,7 +210,7 @@ impl EarConvolver {
             self.len
         );
         self.len = len;
-        self.pos = 0;
+        self.pos = len - 1;
         self.hist.fill(0.0);
         self.fade_pos = 0;
         self.fade_len = 0;
@@ -266,33 +295,33 @@ impl EarConvolver {
 
     /// [`run_block`](Self::run_block) built for the crate's baseline target.
     fn process_block_portable(&mut self, buf: &mut [f32]) {
-        self.run_block(buf);
+        self.run_block(buf, None);
     }
 
-    /// [`run_block`](Self::run_block) built with AVX2: the same operations in
-    /// the same order, eight lanes to a vector (see the module docs).
+    /// The batch callback inherits AVX2 from this entry point. The
+    /// portable entry never supplies it, even on a CPU that has AVX2.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     fn process_block_avx2(&mut self, buf: &mut [f32]) {
-        self.run_block(buf);
+        self.run_block(buf, Some(|c, h| dot_batch_avx2(c, h)));
     }
 
     /// The block loop, inlined into each of its builds.
     #[inline(always)]
-    fn run_block(&mut self, buf: &mut [f32]) {
+    fn run_block(&mut self, buf: &mut [f32], batch: Option<DotBatch>) {
         // The two common rates (44.1/48 and 96 kHz) get a constant
         // trip count. LLVM can unroll the dot products and hoist the
         // length checks out of the sample loop. Keep the same tap order
         // and one generic fallback for every other kernel length.
         match self.len {
-            128 => self.run_len(buf, 128),
-            256 => self.run_len(buf, 256),
-            len => self.run_len(buf, len),
+            128 => self.run_len(buf, 128, batch),
+            256 => self.run_len(buf, 256, batch),
+            len => self.run_len(buf, len, batch),
         }
     }
 
     #[inline(always)]
-    fn run_len(&mut self, mut buf: &mut [f32], len: usize) {
+    fn run_len(&mut self, mut buf: &mut [f32], len: usize, batch: Option<DotBatch>) {
         self.started |= !buf.is_empty();
         while !buf.is_empty() {
             // One run of samples per pass, cut where the history wraps.
@@ -302,11 +331,36 @@ impl EarConvolver {
             // Upper copies of the whole run first: the window of sample `i`
             // ends on its own copy and reads none of the later ones.
             self.hist[start + len..start + len + run].copy_from_slice(samples);
-            // `windows` hands out `hist[start + i + 1..][..len]` for each
-            // sample `i` of the run: its last `len` inputs, oldest→newest.
-            let windows = self.hist[start + 1..start + run + len].windows(len);
+
+            let history = &self.hist[start + 1..start + run + len];
             let coeffs = &self.rcoeffs[..len];
             let prev_coeffs = &self.prev_rcoeffs[..len];
+            let mut used = 0;
+            if let Some(dots) = batch {
+                for out in samples.as_chunks_mut::<ACC_LANES>().0 {
+                    let fade = (self.fade_len - self.fade_pos) as usize;
+                    if fade != 0 && fade < ACC_LANES {
+                        // A partial fade and any following samples take the
+                        // single-window path below.
+                        break;
+                    }
+                    let h = &history[used..used + len + ACC_LANES - 1];
+                    let new = dots(coeffs, h);
+                    if fade > 0 {
+                        let old = dots(prev_coeffs, h);
+                        for i in 0..ACC_LANES {
+                            self.fade_pos += 1;
+                            let w = self.fade_pos as f32 / self.fade_len as f32;
+                            out[i] = old[i] + (new[i] - old[i]) * w;
+                        }
+                    } else {
+                        out.copy_from_slice(&new);
+                    }
+                    used += ACC_LANES;
+                }
+            }
+            let windows = history[used..].windows(len);
+            let samples = &mut samples[used..];
             for (y, win) in samples.iter_mut().zip(windows) {
                 *y = if self.fade_pos < self.fade_len {
                     // Crossfade: both kernels over the shared history, linear
@@ -593,7 +647,23 @@ mod tests {
                 .map(|i| noise(n * 10_000 + i) * 0.25)
                 .collect()
         };
-        let sizes = [1, 2, 40, 7, len - 1, len, len + 1, 64, 2 * len + 3, 13];
+        let sizes = [
+            1,
+            2,
+            40,
+            7,
+            len - 1,
+            len,
+            len + 1,
+            64,
+            2 * len + 3,
+            13,
+            8,
+            9,
+            15,
+            16,
+            17,
+        ];
         let mut c = EarConvolver::new();
         c.set_coeffs(&kernel(0));
         let mut out = Vec::new();
@@ -718,7 +788,7 @@ mod tests {
         let mut c = EarConvolver::new();
         c.process_block(&mut []);
         assert!(!c.started);
-        assert_eq!(c.pos, 0);
+        assert_eq!(c.pos, HRIR_LEN - 1);
         c.set_coeffs(&[1.0; 256]);
         assert_eq!(c.len(), 256);
     }
