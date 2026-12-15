@@ -100,7 +100,7 @@ the Windows config.
 | Path | Content |
 |---|---|
 | `%LOCALAPPDATA%\Programs\Omniphony\player\` | the player folder as the `mpv-v*` zip has it (`mpv.exe`, `mpv.com`, its DLLs) |
-| `%LOCALAPPDATA%\Programs\Omniphony\studio\` | the Studio archive's tree: `omniphony-studio-egui.exe`, `orender.exe`, `engine\`, `layouts\`, `assets\` (`core/src/host/bundle.rs` finds them next to the executable) |
+| `%LOCALAPPDATA%\Programs\Omniphony\studio\` | the Studio archive's tree: `omniphony-studio-egui.exe`, `orender.exe`, `omniphony-tracker.exe`, `engine\`, `layouts\`, `assets\` (`core/src/host/bundle.rs` finds them next to the executable) |
 | `%LOCALAPPDATA%\omniphony\lib\` | `orender.dll` from the release's `liborender-v*` archive, and the bridge libraries (see *Decoder bridge*) |
 | `%ProgramData%\omniphony\` | created empty, Users granted Modify; no `config.yaml` |
 | Start menu | Studio, and the player started with `--ad=orender` |
@@ -130,7 +130,7 @@ listed in *Open questions*.
 | Path | Content |
 |---|---|
 | `~/.local/lib/omniphony/mpv-omniphony.AppImage` | the player (the AppImage, not the zip: the zip links Ubuntu 24.04's FFmpeg sonames, `docs/install/linux.md`) |
-| `~/.local/lib/omniphony/studio/` | the Studio archive's tree: `omniphony-studio-egui`, `orender`, `engine/`, `layouts/`, `assets/` |
+| `~/.local/lib/omniphony/studio/` | the Studio archive's tree: `omniphony-studio-egui`, `orender`, `omniphony-tracker`, `engine/`, `layouts/`, `assets/` |
 | `~/.local/bin/` | links `mpv-omniphony`, `orender`, `omniphony-studio-egui` (not `mpv`: a distribution's mpv stays what `mpv` runs) |
 | `$XDG_DATA_HOME/omniphony/lib/` (default `~/.local/share`) | `liborender.so.0` from the release, and the bridge libraries |
 | `~/.local/share/applications/` | desktop entries for Studio and for the player with `--ad=orender` |
