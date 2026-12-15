@@ -684,6 +684,17 @@ jobs:
         working-directory: omniphony-studio-egui
         run: cargo test --workspace --locked --no-fail-fast
 
+      # tests/macos_bundle.rs reads the template as text; macOS's own parser
+      # says whether cargo-packager will read it and what the key holds.
+      - name: Check the .app's Info.plist template (macOS arm64)
+        if: ${{ !cancelled() }}
+        working-directory: omniphony-studio-egui
+        run: |
+          plutil -lint macos/Info.plist
+          usage="$(plutil -extract NSBluetoothAlwaysUsageDescription raw macos/Info.plist)"
+          [ -n "$usage" ]
+          echo "NSBluetoothAlwaysUsageDescription: $usage"
+
       # The head-tracker helper ships beside orender here too. No tracker is
       # needed by the tests: the runner has no Bluetooth radio it can use, so
       # the Nx source (CoreBluetooth) is only seen to fail cleanly or to scan

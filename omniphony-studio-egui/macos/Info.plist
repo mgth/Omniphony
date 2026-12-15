@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Keys cargo-packager merges into the .app's generated Info.plist
+  (`info-plist-path` in ../Cargo.toml), over the ones it writes itself.
+
+  NSBluetoothAlwaysUsageDescription: the Studio starts `orender`, which starts
+  the `omniphony-tracker` helper for a Bluetooth head tracker. macOS holds the
+  Studio responsible for the helper's Bluetooth use, and stops (kills) a
+  process that uses Bluetooth for an app that does not say why. The text is
+  what the system's prompt shows. tests/macos_bundle.rs keeps it here.
+-->
+<plist version="1.0">
+<dict>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Omniphony uses Bluetooth to follow your head tracker, so the binaural sound stays in place as you turn your head.</string>
+</dict>
+</plist>
