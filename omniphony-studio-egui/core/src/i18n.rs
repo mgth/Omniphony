@@ -180,6 +180,18 @@ mod tests {
         assert_eq!(lookup("no.such.key.anywhere"), None);
     }
 
+    /// `lookup` relies on `Catalogs::get` to tell these two cases apart: its
+    /// callers show their own text when a key is missing.
+    #[test]
+    fn a_translation_equal_to_its_key_is_not_a_missing_key() {
+        let text = Catalogs::from_json("en", &[("en", r#"{"same":"same"}"#), ("fr", "{}")])
+            .expect("valid catalogues");
+        for locale in ["en", "fr"] {
+            assert_eq!(text.get(locale, "same"), Some("same"));
+            assert_eq!(text.get(locale, "absent"), None);
+        }
+    }
+
     #[test]
     fn catalogue_loads_and_substitutes() {
         assert_eq!(t("app.title"), "Omniphony Studio");
