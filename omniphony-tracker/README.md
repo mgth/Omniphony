@@ -197,6 +197,20 @@ with an `error` status that says where to allow it (System Settings, Privacy
 & Security, Bluetooth); allowed later, it has to be started again. A radio
 the helper cannot use (switched off, none) is not scanned, and its status
 says so.
+
+The application asked is the one macOS holds responsible for the helper: the
+Studio's app when the Studio started the renderer, the player's app when the
+engine runs in a player opened from the Finder, and the terminal application
+when the helper, `orender` or a player's executable is started from a shell.
+It must say why it uses Bluetooth (`NSBluetoothAlwaysUsageDescription` in its
+`Info.plist`): for one that does not, macOS ends the helper at its first
+Bluetooth use instead of asking, and the engine sees the helper exit. The
+Studio's app and the mpv-omniphony app say it (the Studio's app does not ship
+the helper yet; mpv-omniphony's does). From a shell, the terminal application
+is the one asked, and the one to allow in System Settings → Privacy &
+Security → Bluetooth; a terminal that declares no use of Bluetooth (an
+editor's built-in one, for instance) may not be able to run it at all.
+
 Like Windows, macOS shares a tracker's link between the
 applications that use it, and the helper's connection is its own: it
 cancels it whenever it leaves a tracker, and on exit, and never

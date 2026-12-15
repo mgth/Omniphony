@@ -70,6 +70,14 @@ if [ "$os" = macos ]; then
   # showing the "damaged" dialog (#201). Same choice as the Tauri bundle.
   codesign --force --deep --sign - "$app"
   codesign --verify --deep --strict "$app"
+  # Without it macOS kills the head-tracker helper at its first Bluetooth
+  # use; the packager itself never checks for it. Before the .dmg is made.
+  usage="$(plutil -extract NSBluetoothAlwaysUsageDescription raw \
+    "$app/Contents/Info.plist" 2>/dev/null)" || usage=
+  [ -n "$usage" ] || {
+    echo "package.sh: $app/Contents/Info.plist has no NSBluetoothAlwaysUsageDescription" >&2
+    exit 1
+  }
   version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
   dmg="$out/omniphony-studio-egui_${version}_aarch64.dmg"
   stage="$out/dmg-root"

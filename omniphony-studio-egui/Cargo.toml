@@ -123,6 +123,10 @@ installer-mode = "both"
 
 [package.metadata.packager.macos]
 minimum-system-version = "11.0"
+# Keys merged into the generated Info.plist: the Bluetooth usage text, without
+# which macOS kills the head-tracker helper the Studio's renderer starts. The
+# path is relative to this directory, where package.sh runs the packager.
+info-plist-path = "macos/Info.plist"
 
 [dependencies]
 # Protocol, state and behaviour. Everything below it is for drawing.
