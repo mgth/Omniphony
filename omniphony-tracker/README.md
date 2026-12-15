@@ -3,9 +3,9 @@
 A small helper that reads a head tracker and outputs head orientation. It is
 made to run as a child process of the Omniphony engine, which reads its
 stdout (the protocol below), so the Bluetooth stack is never linked into the
-engine. That integration is not in this release: the engine does not start
-the helper yet, and no package ships it. What works today is the standalone
-use, as an OSC sender (`--output osc`), built from this directory.
+engine. The engine starts it when head tracking uses one of its sources, and
+the release packages ship it next to the engine (see Build). It also runs on
+its own, as an OSC sender (`--output osc`).
 
 Sources:
 
@@ -24,6 +24,11 @@ cargo build --release --no-default-features  # sony only: no btleplug, tokio or 
 On Linux the `nx` feature (on by default) needs the D-Bus development files
 (`libdbus-1-dev` + `pkg-config` on Debian/Ubuntu, `dbus` on Arch). On
 Windows and macOS it needs nothing beyond the Rust toolchain.
+
+The Studio's release packages and archives ship the helper next to `orender`,
+and the mpv-omniphony player next to `mpv`: where the engine looks for it, so
+there is nothing to build for a release install. An `orender` running as a
+Windows service starts no helper.
 
 ## Usage
 
@@ -128,7 +133,9 @@ other non-`receiving` status) that separates two streams of poses.
 
 ### `nx` (Waves Nx Head Tracker)
 
-Pair and trust the tracker once with `bluetoothctl` (`power on`, `scan on`,
+On Linux the source needs BlueZ installed and running (`bluetoothd`, the
+`bluez` package; release packages do not install it). Pair and trust the
+tracker once with `bluetoothctl` (`power on`, `scan on`,
 `pair <MAC>`, `trust <MAC>`); `trust` lets it reconnect after sleep. The
 helper talks to BlueZ over D-Bus and needs no extra privileges.
 
@@ -198,8 +205,8 @@ when the helper, `orender` or a player's executable is started from a shell.
 It must say why it uses Bluetooth (`NSBluetoothAlwaysUsageDescription` in its
 `Info.plist`): for one that does not, macOS ends the helper at its first
 Bluetooth use instead of asking, and the engine sees the helper exit. The
-Studio's app and the mpv-omniphony app say it (the Studio's app does not ship
-the helper yet; mpv-omniphony's does). From a shell, the terminal application
+Studio's app and the mpv-omniphony app say it, and both ship the helper
+inside. From a shell, the terminal application
 is the one asked, and the one to allow in System Settings → Privacy &
 Security → Bluetooth; a terminal that declares no use of Bluetooth (an
 editor's built-in one, for instance) may not be able to run it at all.
