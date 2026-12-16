@@ -2297,7 +2297,7 @@ dependencies = [
 [[package]]
 name = "sofar"
 version = "0.3.0"
-source = "git+https://github.com/mgth/sofar?rev=a374cb4df91b074d009c5b6593e7cbf8f2241b74#a374cb4df91b074d009c5b6593e7cbf8f2241b74"
+source = "git+https://github.com/mgth/sofar?rev=7fb73f04dc87eaa0b418b17307886bd70d3cbaf3#7fb73f04dc87eaa0b418b17307886bd70d3cbaf3"
 dependencies = [
  "arrayvec",
  "audioadapter-buffers",

@@ -214,11 +214,12 @@ pipewire = []
 # feat/lazy-measurements (from v-lix's fork), on top, reads only the
 # measurements a caller picks (reader::LazySofa) instead of inflating the whole
 # Data.IR, and reads string attributes written as UTF-8 or padded, which it
-# refused (every IRCAM LISTEN set). Its fix/chunk-index-cycles, on top, reads
-# each node of a chunk index once, one level below its parent, and unfilters no
-# more chunks than the rows read hold: an index listing itself kept the reader
-# busy for good (the node walk follows upstream's #70). Drop once upstream
-# carries all of them.
+# refused (every IRCAM LISTEN set). Its fix/chunk-index-cycles, on top, bounds
+# what reading a chunked dataset costs, whatever its index claims: each node
+# read once, one level below its parent (as upstream's #70), and no more
+# entries, chunks or unfiltered bytes than the rows read hold. An index listing
+# itself, or chunks declared far larger than their dataset, kept the reader
+# busy for hours. Drop once upstream carries all of them.
 #
 # asio-sys (cpal's ASIO host on Windows): 0.2.6 never clears the two output
 # buffer halves after ASIOCreateBuffers. JackRouter allocates them
@@ -229,4 +230,4 @@ pipewire = []
 # CI (build-windows). Drop once an upstream release carries it.
 [patch.crates-io]
 asio-sys = { git = "https://github.com/mgth/cpal", rev = "75ee82ee903d79bce93c72aec8bf914cc87ae9ca" }
-sofar = { git = "https://github.com/mgth/sofar", rev = "a374cb4df91b074d009c5b6593e7cbf8f2241b74" }
+sofar = { git = "https://github.com/mgth/sofar", rev = "7fb73f04dc87eaa0b418b17307886bd70d3cbaf3" }
