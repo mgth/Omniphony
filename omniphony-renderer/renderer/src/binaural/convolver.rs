@@ -31,12 +31,10 @@
 //!   in the way of the load/store units.
 //! * **The accumulation is split across `ACC_LANES` independent partial
 //!   sums** (see that constant).
-//! * **A crossfade is two plain dot products over the same window**, not one
-//!   loop feeding both kernels' partial sums. The single-kernel loop is the
-//!   shape the vectoriser turns into one multiply-add per vector; the
-//!   two-kernel loop stays scalar and costs five dot products instead of two.
-//!   Each lane of each kernel sees the same additions in the same order either
-//!   way, so the split changes no bit.
+//! * **A crossfade evaluates two kernels over the same window**. The
+//!   portable and AVX2 loops use separate dot products for vectorisation.
+//!   With AVX-512F and DQ, each half of a vector runs one of those dot
+//!   products so both kernels can share the same history loads.
 //! * **Samples go through a block at a time**
 //!   ([`process_block`](EarConvolver::process_block)) and the history stores
 //!   stay out of the tap loop: the `pos + len` copies of a whole run are
@@ -107,6 +105,9 @@ fn dot(coeffs: &[f32], win: &[f32]) -> f32 {
 /// Eight adjacent FIR windows. A batch never straddles the end of a fade.
 type DotBatch = fn(&[f32], &[f32]) -> [f32; ACC_LANES];
 
+/// Paired output of the two kernels during an uninterrupted fade.
+type FadeBatch = fn(&[f32], &[f32], &[f32]) -> ([f32; ACC_LANES], [f32; ACC_LANES]);
+
 /// Reuse each coefficient vector across eight consecutive output samples.
 /// Each accumulator sees exactly the products and additions of one `dot`.
 #[cfg(target_arch = "x86_64")]
@@ -131,6 +132,84 @@ fn dot_batch_avx2(coeffs: &[f32], history: &[f32]) -> [f32; ACC_LANES] {
         unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), v) };
         lanes.iter().sum()
     })
+}
+
+/// Eight successive windows, with the old kernel in the low half
+/// of each vector and the new kernel in the high half.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq")]
+fn fade_batch_avx512(prev: &[f32], coeffs: &[f32], history: &[f32]) -> ([f32; 8], [f32; 8]) {
+    use std::arch::x86_64::*;
+    let mut acc = [_mm512_setzero_ps(); 8];
+    let windows = history.windows(15).step_by(8);
+    for ((old, new), window) in prev
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(coeffs.as_chunks::<8>().0)
+        .zip(windows)
+    {
+        // SAFETY: both chunks hold eight floats. Unaligned loads are valid.
+        let c = unsafe {
+            _mm512_insertf32x8::<1>(
+                _mm512_castps256_ps512(_mm256_loadu_ps(old.as_ptr())),
+                _mm256_loadu_ps(new.as_ptr()),
+            )
+        };
+        for (i, sum) in acc.iter_mut().enumerate() {
+            // SAFETY: i <= 7, so this load fits in the 15-sample window.
+            let h = _mm512_broadcast_f32x8(unsafe { _mm256_loadu_ps(window.as_ptr().add(i)) });
+            *sum = _mm512_add_ps(*sum, _mm512_mul_ps(c, h));
+        }
+    }
+    // Transpose each 4x4 tile. Each quarter now holds four outputs
+    // at a common tap lane, with the two filters still independent.
+    let mut cols = [_mm512_setzero_ps(); 8];
+    for i in [0, 4] {
+        let a = _mm512_unpacklo_ps(acc[i], acc[i + 1]);
+        let b = _mm512_unpackhi_ps(acc[i], acc[i + 1]);
+        let c = _mm512_unpacklo_ps(acc[i + 2], acc[i + 3]);
+        let d = _mm512_unpackhi_ps(acc[i + 2], acc[i + 3]);
+        cols[i] = _mm512_shuffle_ps::<0x44>(a, c);
+        cols[i + 1] = _mm512_shuffle_ps::<0xee>(a, c);
+        cols[i + 2] = _mm512_shuffle_ps::<0x44>(b, d);
+        cols[i + 3] = _mm512_shuffle_ps::<0xee>(b, d);
+    }
+    // Gather the low quarters, then the high ones, to add lanes in
+    // exactly the same order as dot (0..4 followed by 4..8).
+    let mut sum = _mm512_setzero_ps();
+    for i in 0..4 {
+        sum = _mm512_add_ps(sum, _mm512_shuffle_f32x4::<0x88>(cols[i], cols[i + 4]));
+    }
+    for i in 0..4 {
+        sum = _mm512_add_ps(sum, _mm512_shuffle_f32x4::<0xdd>(cols[i], cols[i + 4]));
+    }
+
+    // [old 0..4, new 0..4, old 4..8, new 4..8] -> [old, new].
+    let sum = _mm512_shuffle_f32x4::<0xd8>(sum, sum);
+    let mut old = [0.0; 8];
+    let mut new = [0.0; 8];
+    // SAFETY: each output has room for eight floats.
+    unsafe {
+        _mm256_storeu_ps(old.as_mut_ptr(), _mm512_castps512_ps256(sum));
+        _mm256_storeu_ps(new.as_mut_ptr(), _mm512_extractf32x8_ps::<1>(sum));
+    }
+    (old, new)
+}
+
+#[inline(always)]
+fn blend_batch(
+    out: &mut [f32; ACC_LANES],
+    old: [f32; ACC_LANES],
+    new: [f32; ACC_LANES],
+    pos: &mut u32,
+    len: u32,
+) {
+    for i in 0..ACC_LANES {
+        *pos += 1;
+        let w = *pos as f32 / len as f32;
+        out[i] = old[i] + (new[i] - old[i]) * w;
+    }
 }
 
 pub struct EarConvolver {
@@ -285,9 +364,17 @@ impl EarConvolver {
     pub fn process_block(&mut self, buf: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2, the only feature `process_block_avx2` is compiled
-            // with beyond the baseline, was detected on this CPU just above.
-            unsafe { self.process_block_avx2(buf) };
+            if self.fade_len - self.fade_pos >= ACC_LANES as u32
+                && buf.len() >= ACC_LANES
+                && is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512dq")
+            {
+                // SAFETY: AVX2 and both required AVX-512 features were detected.
+                unsafe { self.process_fade_avx512(buf) };
+            } else {
+                // SAFETY: AVX2 was detected above.
+                unsafe { self.process_block_avx2(buf) };
+            }
             return;
         }
         self.process_block_portable(buf);
@@ -295,7 +382,7 @@ impl EarConvolver {
 
     /// [`run_block`](Self::run_block) built for the crate's baseline target.
     fn process_block_portable(&mut self, buf: &mut [f32]) {
-        self.run_block(buf, None);
+        self.run_block(buf, None, None);
     }
 
     /// The batch callback inherits AVX2 from this entry point. The
@@ -303,25 +390,43 @@ impl EarConvolver {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     fn process_block_avx2(&mut self, buf: &mut [f32]) {
-        self.run_block(buf, Some(|c, h| dot_batch_avx2(c, h)));
+        self.run_block(buf, Some(|c, h| dot_batch_avx2(c, h)), None);
+    }
+
+    /// Keep a distinct build for paired fades so the AVX2-only loop
+    /// does not carry a runtime branch in its inner batch loop.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,avx512f,avx512dq")]
+    fn process_fade_avx512(&mut self, buf: &mut [f32]) {
+        self.run_block(
+            buf,
+            Some(|c, h| dot_batch_avx2(c, h)),
+            Some(|a, b, h| fade_batch_avx512(a, b, h)),
+        );
     }
 
     /// The block loop, inlined into each of its builds.
     #[inline(always)]
-    fn run_block(&mut self, buf: &mut [f32], batch: Option<DotBatch>) {
+    fn run_block(&mut self, buf: &mut [f32], batch: Option<DotBatch>, paired: Option<FadeBatch>) {
         // The two common rates (44.1/48 and 96 kHz) get a constant
         // trip count. LLVM can unroll the dot products and hoist the
         // length checks out of the sample loop. Keep the same tap order
         // and one generic fallback for every other kernel length.
         match self.len {
-            128 => self.run_len(buf, 128, batch),
-            256 => self.run_len(buf, 256, batch),
-            len => self.run_len(buf, len, batch),
+            128 => self.run_len(buf, 128, batch, paired),
+            256 => self.run_len(buf, 256, batch, paired),
+            len => self.run_len(buf, len, batch, paired),
         }
     }
 
     #[inline(always)]
-    fn run_len(&mut self, mut buf: &mut [f32], len: usize, batch: Option<DotBatch>) {
+    fn run_len(
+        &mut self,
+        mut buf: &mut [f32],
+        len: usize,
+        batch: Option<DotBatch>,
+        paired: Option<FadeBatch>,
+    ) {
         self.started |= !buf.is_empty();
         while !buf.is_empty() {
             // One run of samples per pass, cut where the history wraps.
@@ -337,7 +442,24 @@ impl EarConvolver {
             let prev_coeffs = &self.prev_rcoeffs[..len];
             let mut used = 0;
             if let Some(dots) = batch {
-                for out in samples.as_chunks_mut::<ACC_LANES>().0 {
+                // Consume only whole batches that lie inside the fade.
+                // A short fade tail and the steady part of the run keep
+                // the same path as an AVX2-only CPU.
+                if let Some(both) = paired {
+                    let batches = (self.fade_len - self.fade_pos) as usize / ACC_LANES;
+                    for out in samples
+                        .as_chunks_mut::<ACC_LANES>()
+                        .0
+                        .iter_mut()
+                        .take(batches)
+                    {
+                        let h = &history[used..used + len + ACC_LANES - 1];
+                        let (old, new) = both(prev_coeffs, coeffs, h);
+                        blend_batch(out, old, new, &mut self.fade_pos, self.fade_len);
+                        used += ACC_LANES;
+                    }
+                }
+                for out in samples[used..].as_chunks_mut::<ACC_LANES>().0 {
                     let fade = (self.fade_len - self.fade_pos) as usize;
                     if fade != 0 && fade < ACC_LANES {
                         // A partial fade and any following samples take the
@@ -348,11 +470,7 @@ impl EarConvolver {
                     let new = dots(coeffs, h);
                     if fade > 0 {
                         let old = dots(prev_coeffs, h);
-                        for i in 0..ACC_LANES {
-                            self.fade_pos += 1;
-                            let w = self.fade_pos as f32 / self.fade_len as f32;
-                            out[i] = old[i] + (new[i] - old[i]) * w;
-                        }
+                        blend_batch(out, old, new, &mut self.fade_pos, self.fade_len);
                     } else {
                         out.copy_from_slice(&new);
                     }
@@ -778,6 +896,32 @@ mod tests {
             let portable = exercise(len, |c, block| c.process_block_portable(block));
             assert_same_run("AVX2 build against the portable one", len, &got, &portable);
             assert_same_run("AVX2 build", len, &got, &reference_run(len));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn paired_fade_keeps_each_kernel_and_each_window_in_order() {
+        if !(is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512dq")) {
+            return;
+        }
+        for len in (ACC_LANES..=HRIR_LEN).step_by(ACC_LANES) {
+            let samples =
+                |base: u64, n: usize| (0..n).map(|i| noise(base + i as u64)).collect::<Vec<_>>();
+            let old = samples(1000, len);
+            let new = samples(2000, len);
+            let h = samples(3000, len + ACC_LANES - 1);
+            // SAFETY: both required features were detected above.
+            let (a, b) = unsafe { fade_batch_avx512(&old, &new, &h) };
+            for (kernel, outputs) in [(&old, a), (&new, b)] {
+                for (sample, window) in outputs.iter().zip(h.windows(len)) {
+                    assert_eq!(
+                        sample.to_bits(),
+                        dot(kernel, window).to_bits(),
+                        "{len} taps"
+                    );
+                }
+            }
         }
     }
 
