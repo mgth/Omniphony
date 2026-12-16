@@ -1690,7 +1690,27 @@ impl SpeakerRenderStage {
         // published, or this one is taken as its answer.
         let current = control.topology_grid_is_current(topology);
         let mut installed = false;
-        match self.worker.take_finished() {
+        let synchronous = self.built.is_none() || self.synchronous_builds;
+        let needed = current && self.built != Some(wanted);
+        let mut publish = None;
+        let finished = if let Some(mut slot) = self.worker.try_finished() {
+            if let Some(Finished::Set(set)) = slot.as_ref()
+                && set.key == wanted
+                && needed
+                && !synchronous
+            {
+                let Some(ready) = control.try_band_publication(set.topology.grid) else {
+                    // Render on the installed set for another block. Recheck
+                    // the key on retry, as the request can be overtaken.
+                    return Ok(false);
+                };
+                publish = Some(ready);
+            }
+            slot.take()
+        } else {
+            None
+        };
+        match finished {
             Some(Finished::Set(set)) => {
                 // A set the topology or the options moved on from is dropped;
                 // so is a duplicate of the installed one, and the set of a
@@ -1700,8 +1720,11 @@ impl SpeakerRenderStage {
                     // wanted or not.
                     self.requested = None;
                 }
-                if set.key == wanted && self.built != Some(wanted) && current {
-                    self.install(control, set);
+                if let Some(publish) = publish {
+                    self.install(set, publish);
+                    installed = true;
+                } else if synchronous && needed && set.key == wanted {
+                    self.install_synchronously(control, set);
                     installed = true;
                 } else {
                     self.worker.retire(Box::new(set));
@@ -1732,7 +1755,7 @@ impl SpeakerRenderStage {
             self.requested = None;
             return Ok(installed);
         }
-        if self.built.is_none() || self.synchronous_builds {
+        if synchronous {
             let set = Self::build_band_set(
                 control,
                 Arc::clone(topology),
@@ -1747,7 +1770,7 @@ impl SpeakerRenderStage {
             )?;
             self.worker
                 .seed(Arc::clone(topology), set.render_bands.clone());
-            self.install(control, set);
+            self.install_synchronously(control, set);
             self.requested = None;
             return Ok(true);
         }
@@ -1821,10 +1844,18 @@ impl SpeakerRenderStage {
         }
     }
 
+    fn install_synchronously(&mut self, control: &RendererControl, set: BandSet) {
+        let grid = set.topology.grid;
+        self.install(set, |info| {
+            control.set_crossover_info(info);
+            control.note_installed_grid(grid);
+        });
+    }
+
     /// Swap `set` in, publish its crossover facts, reset the state tied to
     /// the bands it replaces, and hand the replaced bands to the worker to
     /// free.
-    fn install(&mut self, control: &RendererControl, set: BandSet) {
+    fn install(&mut self, set: BandSet, publish: impl FnOnce(CrossoverInfo)) {
         let BandSet {
             key,
             topology,
@@ -1836,12 +1867,8 @@ impl SpeakerRenderStage {
             unified_table,
             speaker_freq_ranges,
         } = set;
-        // Here, not where the set is built: the control must name the bank
-        // that renders, and a set built for a key since left is never that.
-        control.set_crossover_info(crossover_info);
-        // Likewise the grid its tables were sampled on: what a switch to a
-        // forced grid starts from.
-        control.note_installed_grid(topology.grid);
+        // A superseded build must never advertise its grid or bank.
+        publish(crossover_info);
         self.forget_failure();
         // The filter memory goes with the bank it was made for: the replaced
         // one is freed by the worker with the rest, the new one came built.

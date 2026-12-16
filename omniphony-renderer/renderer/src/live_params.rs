@@ -2704,7 +2704,35 @@ impl RendererControl {
     /// install can call this unconditionally without re-broadcast churn (a
     /// bank swap is rare: topology or engine flip).
     pub fn set_crossover_info(&self, info: CrossoverInfo) {
-        let mut guard = self.crossover_info.lock();
+        self.publish_crossover(self.crossover_info.lock(), info);
+    }
+
+    /// Reserve both publications before taking a finished band set. A
+    /// control reader can be descheduled while it holds either lock.
+    /// On contention leave both facts and the active bank unchanged.
+    pub(crate) fn try_band_publication(
+        &self,
+        grid: Option<crate::evaluation_grid::EvaluationGrid>,
+    ) -> Option<impl FnOnce(CrossoverInfo) + '_> {
+        let crossover = self.crossover_info.try_lock()?;
+        let installed = if grid.is_some() {
+            Some(self.grid.installed.try_lock()?)
+        } else {
+            None
+        };
+        Some(move |info| {
+            if let Some(mut slot) = installed {
+                *slot = grid;
+            }
+            self.publish_crossover(crossover, info);
+        })
+    }
+
+    fn publish_crossover(
+        &self,
+        mut guard: parking_lot::MutexGuard<'_, Option<CrossoverInfo>>,
+        info: CrossoverInfo,
+    ) {
         if guard.as_ref() != Some(&info) {
             *guard = Some(info);
             drop(guard);

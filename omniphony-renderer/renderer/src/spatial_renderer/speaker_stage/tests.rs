@@ -1539,6 +1539,107 @@ fn speaker_delay_capacity_matches_advertised_limit_without_clamping_projector_al
     }
 }
 
+/// A busy control reader must leave the ready set in the slot. The next
+/// block either installs it or discards it if the options have moved on.
+#[test]
+fn a_busy_crossover_reader_defers_the_swap_without_rebuilding() {
+    for cancel in [false, true] {
+        let mut r = build_table_renderer(true, true);
+        let topology = r.control.active_topology();
+        let original = r.speaker_stage.built;
+        let first = r.control.crossover_info().unwrap();
+        assert_eq!(first.engine, CrossoverType::Lr4);
+        let mut reference = build_table_renderer(true, true);
+        let event = SpatialChannelEvent {
+            channel_idx: 0,
+            is_bed: false,
+            gain_db: Some(0.0),
+            ramp_length: Some(0),
+            size: Some([0.0; 3]),
+            position: Some([0.3, 0.5, 0.2]),
+            sample_pos: Some(0),
+        };
+        for renderer in [&mut r, &mut reference] {
+            renderer
+                .render_frame(
+                    &noise_block(1, 40, 0),
+                    1,
+                    std::slice::from_ref(&event),
+                    Vec::new(),
+                    false,
+                )
+                .unwrap();
+        }
+        let stage = &mut r.speaker_stage;
+        let answered = stage.worker.answered();
+        r.control.live.write().options.crossover_type = CrossoverType::Fir;
+        assert!(!stage.refresh_for_topology(&r.control, &topology).unwrap());
+        wait_for_answer(stage, answered + 1);
+
+        // A bounded wait on a separate thread keeps a regression from
+        // deadlocking the test. The render loop must never wait for it.
+        let control = Arc::clone(&r.control);
+        std::thread::scope(|scope| {
+            let (ready, start) = std::sync::mpsc::channel();
+            let (release, done) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let busy = control.try_band_publication(None).unwrap();
+                ready.send(()).unwrap();
+                done.recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                drop(busy);
+            });
+            start.recv().unwrap();
+            for block in 1..=3 {
+                let input = noise_block(1, 40, block);
+                let actual = r.render_frame(&input, 1, &[], Vec::new(), false).unwrap();
+                let expected = reference
+                    .render_frame(&input, 1, &[], Vec::new(), false)
+                    .unwrap();
+                assert_eq!(bits(&actual.samples), bits(&expected.samples));
+                assert!(r.speaker_stage.worker.has_finished());
+                assert_eq!(r.speaker_stage.built, original);
+            }
+            release.send(()).unwrap();
+        });
+        let stage = &mut r.speaker_stage;
+        assert_eq!(r.control.crossover_info().unwrap(), first);
+        if cancel {
+            r.control.live.write().options.crossover_type = first.engine;
+        }
+        assert_eq!(
+            stage.refresh_for_topology(&r.control, &topology).unwrap(),
+            !cancel
+        );
+        assert!(!stage.worker.has_finished());
+        assert!(!stage.rebuild_pending());
+        assert_eq!(stage.worker.answered(), answered + 1);
+        let engine = if cancel {
+            first.engine
+        } else {
+            CrossoverType::Fir
+        };
+        assert_eq!(r.control.crossover_info().unwrap().engine, engine);
+        assert_eq!(stage.built.unwrap().crossover_type, engine);
+    }
+}
+
+#[test]
+fn a_busy_grid_leaves_both_publications_untouched() {
+    let r = build_table_renderer(true, true);
+    let grid = r.control.live_grid();
+    let before = r.control.crossover_info();
+    let locked = r.control.grid.installed.lock();
+    assert!(r.control.try_band_publication(Some(grid)).is_none());
+    // The failed attempt released the crossover lock. A set without a
+    // grid can still be published independently.
+    assert!(r.control.try_band_publication(None).is_some());
+    drop(locked);
+    assert_eq!(r.control.crossover_info(), before);
+    r.control.try_band_publication(Some(grid)).unwrap()(before.unwrap());
+    assert_eq!(r.control.installed_grid(), Some(grid));
+}
+
 #[test]
 fn eight_sample_ramps_preserve_sparse_sums_at_unaligned_offsets() {
     const BLOCK: usize = 19;

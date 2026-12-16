@@ -381,7 +381,7 @@ pub struct GridRequests {
     /// [`Self::hints_offered`] as of the last hint taken.
     hints_taken: AtomicU64,
     /// The grid of the band set the speaker stage installed last.
-    installed: Mutex<Option<EvaluationGrid>>,
+    pub(crate) installed: Mutex<Option<EvaluationGrid>>,
     /// No bridge hint settled the grid ([`RendererControl::keep_grid_as_loaded`]).
     unsettled: std::sync::atomic::AtomicBool,
 }

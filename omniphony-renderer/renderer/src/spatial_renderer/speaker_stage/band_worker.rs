@@ -137,10 +137,10 @@ impl BandWorker {
         let _ = self.requests.send(Request::Retire(retired));
     }
 
-    /// The outcome of the last build, if one is waiting and the slot is free
-    /// right now. Never blocks.
-    pub(super) fn take_finished(&self) -> Option<Finished> {
-        self.finished.try_lock().and_then(|mut slot| slot.take())
+    /// Inspect a ready result before taking it. Leave it in the slot
+    /// when installation would wait on the control thread.
+    pub(super) fn try_finished(&self) -> Option<parking_lot::MutexGuard<'_, Option<Finished>>> {
+        self.finished.try_lock()
     }
 
     /// Whether a build outcome is waiting to be taken.
