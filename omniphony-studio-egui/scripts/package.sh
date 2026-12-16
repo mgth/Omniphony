@@ -52,10 +52,42 @@ rm -rf "$release/engine"
 mkdir -p "$release/engine"
 cp "$renderer/$lib_src" "$release/engine/$lib_name"
 
+# cargo-packager 0.11.8 writes the tools it downloads with mode 0764, and its
+# build script copies AppRun into the AppDir as it is. appimagetool refuses an
+# AppRun that group and others cannot execute, as such an AppImage fails with
+# "Permission denied" for anyone but its packager. The packager keeps a tool
+# that is already in its cache, so AppRun is put there first (from the URL the
+# packager itself uses) and made executable by all.
+seed_apprun() {
+  local arch tools apprun
+  arch="$(uname -m)"
+  tools="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
+  apprun="$tools/AppRun-$arch"
+  mkdir -p "$tools"
+  if [ ! -s "$apprun" ]; then
+    curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+      --retry 5 --retry-connrefused --output "$apprun.part" \
+      "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-$arch"
+    mv "$apprun.part" "$apprun"
+  fi
+  chmod 755 "$apprun"
+}
+
 rm -rf "$out"
 cd "$studio"
 case "$os" in
-  linux)   cargo packager --release -f deb -f appimage ;;
+  linux)
+    seed_apprun
+    cargo packager --release -f deb -f appimage
+    # What the seeding is for, checked on the tree the AppImage was made
+    # from: a packager that stops reading its cache would bring 0764 back.
+    apprun="$(find "$out/.cargo-packager/appimage" -maxdepth 2 -name AppRun -print -quit)"
+    [ -n "$apprun" ] || { echo "package.sh: no AppRun in the AppDir" >&2; exit 1; }
+    mode="$(stat -c %a "$apprun")"
+    [ "$mode" = 755 ] || {
+      echo "package.sh: AppRun has mode $mode, others could not run the AppImage" >&2
+      exit 1
+    } ;;
   windows) cargo packager --release -f nsis -f wix ;;
   macos)   cargo packager --release -f app ;;
 esac
