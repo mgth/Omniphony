@@ -265,6 +265,26 @@ Supported transports:
 
 The bridge validates whether it supports the provided payload.
 
+### Bursts no bridge claims
+
+`data_type` is not always a type the bridge decodes. A host with one bridge
+hands it every burst. A host with several hands a burst type none of them
+claims (`probe`) to the bridge the bursts before it went to, once that bridge
+has taken a burst, and no raw input after it, since it was opened or reset;
+null (`0x00`) and pause (`0x03`) bursts, which are gaps in the stream being
+played, are not handed to a bridge of a set. So a bridge that takes bursts
+must expect types it never claimed:
+
+- such a burst means another stream holds the link. The bridge decodes
+  nothing from it, and must not finish a frame of its own stream with the
+  bytes of a later burst: what it held back whole may go out in this push's
+  result, what was cut across bursts is dropped;
+- in non-strict mode it returns no error and no `did_reset`: the host keeps
+  the bridge active, and its own burst type may resume without a reset.
+
+The host keeps its routes: the bridge stays the active one, and the next
+burst of a claimed type goes where its type says.
+
 ## Result Contract
 
 `push_packet(...)` returns:

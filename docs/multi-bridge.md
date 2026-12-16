@@ -268,7 +268,15 @@ pub struct BridgeSet {
   cached in `iec_route`. When the type moves to a different bridge mid-stream
   (a live input switching from E-AC-3 to DTS), the old bridge is reset, the
   new one becomes active and the push result carries `did_reset`, so the host
-  starts a new segment as it does for a bridge-internal reset.
+  starts a new segment as it does for a bridge-internal reset. A burst type
+  no bridge claims (AAC on a link that carried E-AC-3) moves no route and
+  resets nothing: it is logged, rate-limited, and handed to the active bridge
+  when that bridge has taken a burst since the set was opened or reset, so
+  that it leaves its stream instead of finishing an old frame with the next
+  stream's bytes (`BRIDGE_API.md`, "Bursts no bridge claims"); the push
+  returns that bridge's answer. Null (0x00) and pause (0x03) bursts, gaps in
+  the stream being played, are handed to no bridge, and neither is an
+  unclaimed type that arrives before any routed burst or after raw input.
 - **A single bridge is not probed**: with one bridge loaded, every packet
   goes to it, as today, whatever `probe` answers. Routing, buffering and
   probation only exist between several bridges, so a host with one bridge
