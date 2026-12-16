@@ -271,12 +271,13 @@ pub struct BridgeSet {
   starts a new segment as it does for a bridge-internal reset. A burst type
   no bridge claims (AAC on a link that carried E-AC-3) moves no route and
   resets nothing: it is logged, rate-limited, and handed to the active bridge
-  when that bridge has taken a burst since the set was opened or reset, so
+  when the last packet it took since the set was opened or reset was a burst, so
   that it leaves its stream instead of finishing an old frame with the next
   stream's bytes (`BRIDGE_API.md`, "Bursts no bridge claims"); the push
   returns that bridge's answer. Null (0x00) and pause (0x03) bursts, gaps in
   the stream being played, are handed to no bridge, and neither is an
-  unclaimed type that arrives before any routed burst or after raw input.
+  unclaimed type when the active bridge took no packet yet, took raw bytes
+  last, or was only named by `input_codec`.
 - **A single bridge is not probed**: with one bridge loaded, every packet
   goes to it, as today, whatever `probe` answers. Routing, buffering and
   probation only exist between several bridges, so a host with one bridge

@@ -269,8 +269,8 @@ The bridge validates whether it supports the provided payload.
 
 `data_type` is not always a type the bridge decodes. A host with one bridge
 hands it every burst. A host with several hands a burst type none of them
-claims (`probe`) to the bridge the bursts before it went to, once that bridge
-has taken a burst, and no raw input after it, since it was opened or reset;
+claims (`probe`) to the active bridge, when the last packet that bridge took
+since it was opened or reset was a burst;
 null (`0x00`) and pause (`0x03`) bursts, which are gaps in the stream being
 played, are not handed to a bridge of a set. So a bridge that takes bursts
 must expect types it never claimed:

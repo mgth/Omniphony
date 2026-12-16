@@ -470,6 +470,8 @@ impl BridgeSet {
         self.forced = Some(index);
         self.raw = RawRoute::Locked(index);
         self.active = index;
+        // The named bridge took no burst: it is handed none unclaimed.
+        self.fed_iec = false;
         true
     }
 
@@ -1312,7 +1314,7 @@ mod tests {
     }
 
     /// What the bridge answers to a burst it was handed unclaimed is the
-    /// push's answer: the frames it held back, a reset it made.
+    /// push's answer, here a reset it made and its error.
     #[test]
     fn the_answer_to_an_unclaimed_burst_is_the_active_bridges() {
         let log = Arc::default();
@@ -1363,6 +1365,18 @@ mod tests {
         assert!(!set.fed);
         set.push_packet(b"", RInputTransport::Iec61937, 0x0B);
         set.reset();
+        set.push_packet(b"aac", RInputTransport::Iec61937, 0x07);
+        assert!(a.lock().unwrap().bursts.is_empty());
+        assert_eq!(b.lock().unwrap().bursts, [0x0B]);
+    }
+
+    /// `input_codec` names a bridge for raw input: it took no burst, and is
+    /// handed none unclaimed.
+    #[test]
+    fn an_unclaimed_burst_type_is_not_handed_to_a_bridge_named_by_input_codec() {
+        let (mut set, a, b) = set_ab();
+        set.push_packet(b"", RInputTransport::Iec61937, 0x0B);
+        assert!(set.configure("input_codec", "acodec"));
         set.push_packet(b"aac", RInputTransport::Iec61937, 0x07);
         assert!(a.lock().unwrap().bursts.is_empty());
         assert_eq!(b.lock().unwrap().bursts, [0x0B]);
