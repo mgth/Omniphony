@@ -1647,35 +1647,22 @@ pub(crate) struct MultiBandTable {
 /// Source of [`MultiBandTable::id`]. Starts at 1: zero marks an empty cache.
 static NEXT_MULTI_BAND_TABLE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// One object's copy of the eight corner rows of the [`MultiBandTable`] cell it
-/// sits in, for [`MultiBandTable::sample_cached`].
-///
-/// A moving object is read once per sample and stays in a cell for many
-/// samples, while the table is megabytes wide and the eight rows of a cell lie
-/// in four separate regions of it. Copying them here on a cell change turns
-/// every other read into a blend over a few hundred contiguous bytes that stay
-/// in the first-level cache.
-///
-/// Owned by the render thread, one per input channel. Its storage is sized on
-/// the first read of a table and reused afterwards, so a steady-state read
-/// allocates nothing.
+/// One object's eight corner rows and one final gain row. A new
+/// position or cell is read directly first. Save the result only when
+/// it repeats, so a fast sweep never copies rows it won't reuse.
 #[derive(Default)]
 pub(crate) struct CornerCache {
-    /// [`MultiBandTable::id`] of the table the rows were copied from; zero
-    /// when the cache holds nothing.
     table_id: u64,
-    /// Flat cell indices of the lowest and highest corner. Together they name
-    /// all eight, including the degenerate brackets where an axis has
-    /// `lower == upper`.
-    low_cell: usize,
-    high_cell: usize,
-    /// The eight corner rows back to back, each `[band][speaker]`, in
-    /// [`corner_weights`] order.
+    position: [u32; 3],
+    gains_valid: bool,
+    // Lowest and highest corners identify the whole cell, including
+    // degenerate brackets where an axis has lower == upper.
+    cell: Option<(usize, usize)>,
+    corners_valid: bool,
     rows: Vec<f32>,
 }
 
 impl CornerCache {
-    /// Forget the cached cell, keeping the storage.
     pub(crate) fn invalidate(&mut self) {
         self.table_id = 0;
     }
@@ -1835,13 +1822,8 @@ impl MultiBandTable {
         }
     }
 
-    /// [`Self::sample_into`] for an object that owns a [`CornerCache`]: the
-    /// eight corner rows are copied out of the table only when the object
-    /// enters another cell, and every read blends the cached copy. Same
-    /// arithmetic in the same order, so the same gains bit for bit.
-    ///
-    /// Nearest-cell lookups read a single row and bypass the cache; it stays
-    /// valid for the cell it holds, since its key names all eight corners.
+    /// Reuse interpolated gains only when the table and all position
+    /// bits agree, including the sign of zero. Nearest reads bypass the cache.
     pub(crate) fn sample_cached(
         &self,
         cache: &mut CornerCache,
@@ -1859,12 +1841,7 @@ impl MultiBandTable {
         self.sample_cached_body(cache, position, out);
     }
 
-    /// [`Self::sample_cached_body`] compiled for AVX2: the blend over the
-    /// cached rows (`[band][speaker]`, 56 floats for four bands of fourteen
-    /// speakers) runs on eight lanes instead of the baseline's four. Same
-    /// operations in the same order per element, no FMA, so the same bits.
-    /// Measured alone, the blend goes 24 → 15 ns per read; AVX-512 would
-    /// take it to 14.7 ns, not worth a third build.
+    /// Compute eight gain entries at a time, in the portable summation order.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     fn sample_cached_avx2(&self, cache: &mut CornerCache, position: [f32; 3], out: &mut BandGains) {
@@ -1875,42 +1852,68 @@ impl MultiBandTable {
     #[inline(always)]
     fn sample_cached_body(&self, cache: &mut CornerCache, position: [f32; 3], out: &mut BandGains) {
         let interp = self.position_interpolation.load(Ordering::Relaxed);
-        let [x, y, z] = self.locate(position, interp);
+        out.shape(self.n_bands, self.num_speakers);
+        let stride = out.as_slice().len();
+        if stride == 0 {
+            return;
+        }
         let x_len = self.axes[0].len();
         let y_len = self.axes[1].len();
-        out.shape(self.n_bands, self.num_speakers);
-        let low_cell = ((z.lower * y_len) + y.lower) * x_len + x.lower;
         if !interp {
-            self.copy_nearest(low_cell, out);
+            let [x, y, z] = self.locate(position, false);
+            self.copy_nearest(((z.lower * y_len) + y.lower) * x_len + x.lower, out);
             return;
         }
-        let cell_stride = self.n_bands * self.num_speakers;
-        if cell_stride == 0 {
-            return;
-        }
-        let high_cell = ((z.upper * y_len) + y.upper) * x_len + x.upper;
-        if cache.table_id != self.id || cache.low_cell != low_cell || cache.high_cell != high_cell {
-            // Sized per table: a no-op from the second cell of a table on.
-            cache.rows.resize(8 * cell_stride, 0.0);
-            let cells = corner_cells(&x, &y, &z, x_len, y_len);
-            for (row, cell) in cache.rows.chunks_exact_mut(cell_stride).zip(cells) {
-                let base = cell * cell_stride;
-                match self.gains.get(base..base + cell_stride) {
-                    Some(src) => row.copy_from_slice(src),
-                    None => row.fill(0.0),
-                }
-            }
+        let bits = position.map(f32::to_bits);
+        let repeat = cache.table_id == self.id && cache.position == bits;
+        if cache.table_id != self.id {
+            cache.cell = None;
+            cache.rows.resize(9 * stride, 0.0);
             cache.table_id = self.id;
-            cache.low_cell = low_cell;
-            cache.high_cell = high_cell;
         }
-
-        // One flat pass over every band, straight into the caller's gains
-        // (`[band][speaker]`, as a cached row is): a single loop leaves one
-        // scalar tail where a loop per band would leave one per band.
-        let mut corner_rows = cache.rows.chunks_exact(cell_stride);
-        let rows: [&[f32]; 8] = std::array::from_fn(|_| corner_rows.next().unwrap_or(&[]));
-        blend_corner_rows(rows, corner_weights(&x, &y, &z), out.as_mut_slice());
+        let (gains, corners) = cache.rows.split_at_mut(stride);
+        if repeat && cache.gains_valid {
+            out.as_mut_slice().copy_from_slice(gains);
+            return;
+        }
+        let [x, y, z] = self.locate(position, true);
+        let low = ((z.lower * y_len) + y.lower) * x_len + x.lower;
+        let high = ((z.upper * y_len) + y.upper) * x_len + x.upper;
+        let key = (low, high);
+        if cache.cell != Some(key) {
+            cache.cell = Some(key);
+            cache.corners_valid = false;
+            blend_flat_sample(
+                &self.gains,
+                stride,
+                x_len,
+                y_len,
+                &x,
+                &y,
+                &z,
+                out.as_mut_slice(),
+            );
+        } else {
+            if !cache.corners_valid {
+                let cells = corner_cells(&x, &y, &z, x_len, y_len);
+                for (row, cell) in corners.chunks_exact_mut(stride).zip(cells) {
+                    let base = cell * stride;
+                    match self.gains.get(base..base + stride) {
+                        Some(src) => row.copy_from_slice(src),
+                        None => row.fill(0.0),
+                    }
+                }
+                cache.corners_valid = true;
+            }
+            let mut corner_rows = corners.chunks_exact(stride);
+            let rows = std::array::from_fn(|_| corner_rows.next().unwrap_or(&[]));
+            blend_corner_rows(rows, corner_weights(&x, &y, &z), out.as_mut_slice());
+        }
+        cache.gains_valid = repeat;
+        if repeat {
+            gains.copy_from_slice(out.as_slice());
+        }
+        cache.position = bits;
     }
 }
 
@@ -2703,6 +2706,41 @@ mod one_pass_blend_tests {
     #[test]
     fn multi_band_polar_lookup_is_bit_identical_to_per_corner_accumulation() {
         assert_lookups_match_reference(&polar_table(3), "polar");
+    }
+
+    #[test]
+    fn repeated_gains_track_the_exact_position_table_and_interpolation_mode() {
+        let mut cache = CornerCache::default();
+        let mut out = BandGains::new();
+        let mut reference = Vec::new();
+        for table in [
+            cartesian_table(1, false),
+            cartesian_table(2, false),
+            polar_table(3),
+        ] {
+            let pos = [0.31, -0.2, 0.4];
+            for p in [
+                pos,
+                [0.310001, -0.2, 0.4],
+                [0.0, -0.2, 0.4],
+                [-0.0, -0.2, 0.4],
+                pos,
+            ] {
+                for interpolate in [true, true, true, false, true] {
+                    table.set_position_interpolation(interpolate);
+                    reference_sample_into(&table, p, &mut reference);
+                    out.as_mut_slice().fill(f32::NAN);
+                    table.sample_cached(&mut cache, p, &mut out);
+                    assert_eq!(band_bits(&out), bits(&reference));
+                }
+            }
+            cache.invalidate();
+            table.sample_cached(&mut cache, pos, &mut out);
+            assert_eq!(band_bits(&out), bits(&reference));
+            for _ in 0..2 {
+                table.sample_cached(&mut cache, pos, &mut out);
+            }
+        }
     }
 
     /// One cache read against several tables in turn — same grid and other

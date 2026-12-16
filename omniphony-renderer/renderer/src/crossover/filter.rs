@@ -290,15 +290,59 @@ impl LR4CrossoverBank {
                 }
             }
         }
+        // Expose the splitter and output counts to the optimizer once per
+        // block, so both the recursive filter and its stores can unroll.
+        match (self.splitters.len(), num_bands) {
+            (1, 2) => self.filter_lanes(inputs, states, active, bands_out, 2),
+            (2, 3) => self.filter_lanes(inputs, states, active, bands_out, 3),
+            (3, 4) => self.filter_lanes(inputs, states, active, bands_out, 4),
+            (4, 5) => self.filter_lanes(inputs, states, active, bands_out, 5),
+            (5, 6) => self.filter_lanes(inputs, states, active, bands_out, 6),
+            (6, 7) => self.filter_lanes(inputs, states, active, bands_out, 7),
+            (7, 8) => self.filter_lanes(inputs, states, active, bands_out, 8),
+            _ => self.filter_lanes(inputs, states, active, bands_out, num_bands),
+        }
+    }
+
+    #[inline(always)]
+    fn filter_lanes(
+        &self,
+        inputs: &[[f32; LANES]],
+        states: &mut LaneStates,
+        active: [bool; LANES],
+        bands_out: &mut [[Vec<f32>; 8]],
+        num_bands: usize,
+    ) {
+        // Advance the filter in sample order, then write four adjacent
+        // samples per destination instead of scattering individual stores.
+        const TILE: usize = 4;
+        let mut tile = [[[0.0f32; LANES]; 8]; TILE];
+        let (groups, tail) = inputs.as_chunks::<TILE>();
+        for (i, group) in groups.iter().enumerate() {
+            for (row, &input) in tile.iter_mut().zip(group) {
+                self.process_sample_lanes(input, states, row);
+            }
+            for (lane, out) in bands_out.iter_mut().enumerate().take(LANES) {
+                if active[lane] {
+                    for (band, dst) in out.iter_mut().enumerate().take(num_bands) {
+                        let dst = &mut dst[i * TILE..(i + 1) * TILE];
+                        for (v, row) in dst.iter_mut().zip(&tile) {
+                            *v = row[band][lane];
+                        }
+                    }
+                }
+            }
+        }
+        let offset = groups.len() * TILE;
         let mut bands = [[0.0f32; LANES]; 8];
-        for (sample_idx, &input) in inputs.iter().enumerate() {
+        for (sample_idx, &input) in tail.iter().enumerate() {
             self.process_sample_lanes(input, states, &mut bands);
             for (lane, out) in bands_out.iter_mut().enumerate().take(LANES) {
                 if !active[lane] {
                     continue;
                 }
                 for (band, values) in bands.iter().enumerate().take(num_bands) {
-                    out[band][sample_idx] = values[lane];
+                    out[band][offset + sample_idx] = values[lane];
                 }
             }
         }
@@ -410,7 +454,7 @@ mod tests {
             .map(|_| std::array::from_fn(|_| Vec::new()))
             .collect();
         let mut seed = 0x5eed_u32;
-        for len in [40usize, 1, 333] {
+        for len in [40usize, 1, 333, 0, 2, 3, 4, 5, 7, 8, 9, 37] {
             let inputs: Vec<[f32; LANES]> = (0..len)
                 .map(|_| {
                     std::array::from_fn(|lane| {
@@ -460,7 +504,11 @@ mod tests {
         for cutoffs in [
             &[120.0f32][..],
             &[80.0, 500.0],
+            &[60.0, 250.0, 2000.0],
             &[60.0, 250.0, 2000.0, 8000.0],
+            &[60.0, 120.0, 300.0, 600.0, 1200.0],
+            &[60.0, 120.0, 300.0, 600.0, 1200.0, 5000.0],
+            &[60.0, 120.0, 300.0, 600.0, 1200.0, 5000.0, 9000.0],
         ] {
             let bank = LR4CrossoverBank::new(cutoffs, 48_000);
             for objects in 1..=LANES {

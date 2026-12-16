@@ -137,7 +137,7 @@ pub(super) struct SpeakerRenderStage {
     /// evaluators (`None` → per-band path). `pub(super)`: tests force the
     /// per-band path by clearing it.
     pub(super) unified_table: Option<MultiBandTable>,
-    /// Per-channel copy of the unified-table cell each object sits in, keyed
+    /// Cached unified-table corners and gains for each object, keyed
     /// by channel index like `crossover_filter_states`. A cache names the table
     /// it was filled from, so one filled before a rebuild can never be read
     /// against the table that replaced it.
@@ -469,7 +469,8 @@ impl<'a> MixBus<'a> {
                 continue;
             };
             for ((row, &g0), &g1) in self.rows().zip(start.iter()).zip(end.iter()) {
-                if g0 == 0.0 && g1 == 0.0 {
+                // Test both endpoints without a branch on the first gain.
+                if (g0 == 0.0) & (g1 == 0.0) {
                     continue;
                 }
                 let Some(row) = row.get_mut(range.clone()) else {
@@ -594,18 +595,34 @@ impl LaneScratch {
             }
         }
         self.inputs.clear();
-        self.inputs.extend((0..sample_length).map(|sample_idx| {
-            std::array::from_fn(|lane| {
-                let channel = first + lane;
-                if active[lane] {
-                    let (gain_start, gain_step) = slew[channel];
-                    input_pcm[sample_idx * input_channel_count + channel]
-                        * (gain_start + gain_step * sample_idx as f32)
-                } else {
-                    0.0
-                }
-            })
-        }));
+        if active.iter().all(|&x| x) {
+            let gains = &slew[first..first + LANES];
+            self.inputs.extend(
+                input_pcm
+                    .chunks_exact(input_channel_count)
+                    .take(sample_length)
+                    .enumerate()
+                    .map(|(i, frame)| {
+                        let src = &frame[first..first + LANES];
+                        std::array::from_fn(|lane| {
+                            src[lane] * (gains[lane].0 + gains[lane].1 * i as f32)
+                        })
+                    }),
+            );
+        } else {
+            self.inputs.extend((0..sample_length).map(|sample_idx| {
+                std::array::from_fn(|lane| {
+                    let channel = first + lane;
+                    if active[lane] {
+                        let (gain_start, gain_step) = slew[channel];
+                        input_pcm[sample_idx * input_channel_count + channel]
+                            * (gain_start + gain_step * sample_idx as f32)
+                    } else {
+                        0.0
+                    }
+                })
+            }));
+        }
         lr4.process_block_lanes(&self.inputs, &mut self.states, active, &mut self.bands);
         for (lane, &on) in active.iter().enumerate() {
             if let (true, Some(Some(CrossoverStates::Lr4(states)))) =
