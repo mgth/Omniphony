@@ -47,7 +47,6 @@ skip = [
     { crate = "serde_spanned@0.6.9", reason = "follows toml 0.8" },
     { crate = "winnow@0.7.15", reason = "toml 0.8 and the sofar fork" },
     { crate = "miniz_oxide@0.8.9", reason = "the sofar fork; flate2 is on 0.9" },
-    { crate = "rubato@0.14.1", reason = "audio_output's resampler; the sofar fork is on 1.0" },
     { crate = "vergen-lib@0.1.6", reason = "vergen-gitcl 1.x and vergen 9.x depend on different vergen-lib generations" },
 ]
 
