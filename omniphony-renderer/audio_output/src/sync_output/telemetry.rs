@@ -27,6 +27,7 @@ pub struct SyncTelemetry {
     /// planning bug or a ring the producer rewound; zero in normal running.
     short_reads: AtomicU64,
     paced_demand_frames: AtomicU64,
+    next_cycle: AtomicU64,
     /// See [`SyncTelemetry::heard_frame`].
     heard_origin: AtomicU64,
     heard_rate: AtomicU64,
@@ -129,6 +130,18 @@ impl SyncTelemetry {
         self.clock_mismatch
             .store(t.clock_mismatch as u8, Ordering::Relaxed);
         put(&self.paced_demand_frames, t.paced_demand_frames);
+    }
+
+    /// Publish after the ring read and the updated demand, including
+    /// cycles too short of data to play.
+    pub(crate) fn publish_next_cycle(&self, next_s: f64) {
+        self.next_cycle.store(next_s.to_bits(), Ordering::Release);
+    }
+
+    /// Estimated start of the next device-paced callback on the reference
+    /// clock, or zero before the first cycle. Read before rechecking room.
+    pub fn next_cycle_s(&self) -> f64 {
+        f64::from_bits(self.next_cycle.load(Ordering::Acquire))
     }
 
     pub(crate) fn note_short_read(&self) {

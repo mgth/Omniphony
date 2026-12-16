@@ -95,6 +95,8 @@ impl CarrierGaps {
 struct CycleStamp {
     /// Graph time of the cycle's first frame (`spa_io_clock.nsec`).
     t_ns: u64,
+    /// Expected next graph cycle. Only a hint for the pump's wait.
+    next_ns: u64,
     /// The carrier's position in this epoch at the end of this cycle
     /// (bytes): what was captured, and what the time without data stood
     /// for ([`CarrierGaps`]).
@@ -425,6 +427,7 @@ fn run_sink(
             bytes_total += idle_frames * frame_bytes;
             let _ = stamps_tx.push(&[CycleStamp {
                 t_ns,
+                next_ns: t_ns.saturating_add(cycle_ns),
                 bytes_end: bytes_total,
                 data_end: data_total,
                 rate: process_shared.rate.load(Ordering::Relaxed),
@@ -637,6 +640,7 @@ fn pump(
     // The capture's count where the open stream started: what the stream's
     // own count (`Transport::bytes_end`) starts from.
     let mut stream_base = 0u64;
+    let mut next_s = 0.0;
     let mut last_data_at = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if !stamps.read_exact(&mut stamp) {
@@ -646,10 +650,15 @@ fn pump(
                     return;
                 }
             }
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(super::cycle_wait::delay(
+                next_s,
+                super::reference_now_s(),
+                Duration::from_millis(5),
+            ));
             continue;
         }
         let s = stamp[0];
+        next_s = s.next_ns as f64 * 1e-9;
         if epoch != Some(s.epoch) {
             // A new capture epoch counts its bytes from zero again.
             if in_stream.take().is_some() && tx.send(ReaderMsg::End).is_err() {
@@ -741,6 +750,7 @@ mod tests {
     fn stamp(t_ns: u64, bytes_end: u64, epoch: u32) -> CycleStamp {
         CycleStamp {
             t_ns,
+            next_ns: 0,
             bytes_end,
             data_end: bytes_end,
             rate: RATE,
@@ -931,6 +941,7 @@ mod tests {
             bytes_tx.push(samples);
             stamps_tx.push(&[CycleStamp {
                 t_ns: 1_000_000_000 + cycles * 21_333_333,
+                next_ns: 0,
                 bytes_end: cycles * FLOATS,
                 data_end: cycles * FLOATS,
                 rate: RATE,

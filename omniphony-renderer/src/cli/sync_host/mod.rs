@@ -34,6 +34,7 @@
 #[cfg(target_os = "linux")]
 mod carrier;
 mod controls;
+mod cycle_wait;
 #[cfg(target_os = "linux")]
 mod own_sink;
 mod pcm;
@@ -984,9 +985,8 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
         }
         // A paced source is held back here: while rendered audio waits for
         // room in the ring, nothing more is taken from it.
-        let backlog = epoch.as_ref().is_some_and(|ep| !ep.pending.is_empty());
-        let msg = if backlog {
-            std::thread::sleep(Duration::from_millis(2));
+        let msg = if let Some(ep) = epoch.as_ref().filter(|ep| !ep.pending.is_empty()) {
+            ep.wait_for_room();
             None
         } else if capture_gone {
             std::thread::sleep(Duration::from_millis(20));
@@ -1469,6 +1469,25 @@ impl Epoch {
         if self.device.as_ref().is_some_and(|d| d.mapping != mapping) {
             log::info!("sync host: output channel mapping changed, output reopened");
             self.close_device();
+        }
+    }
+
+    fn wait_for_room(&self) {
+        let ceiling = Duration::from_millis(2);
+        let Some(device) = &self.device else {
+            std::thread::sleep(ceiling);
+            return;
+        };
+        // A callback could have run since pump_pending. Read its hint
+        // before checking whether it freed space or raised the limit.
+        let next = self.telemetry.next_cycle_s();
+        let limit = paced_level(
+            self.pace_limit_frames,
+            self.telemetry.snapshot().paced_demand_frames,
+        );
+        let cap = device.producer.capacity();
+        if cap - device.producer.free() >= limit.min(cap) {
+            std::thread::sleep(cycle_wait::delay(next, reference_now_s(), ceiling));
         }
     }
 
