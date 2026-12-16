@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The plain archive of the native Studio for the platform this runs on: the
-# Studio, orender next to it, the engine library it deploys for the player,
-# the layouts and the 3D asset. No installation: unpack and run. Used by
+# Studio, orender and the head-tracker helper next to it, the engine library
+# it deploys for the player, the layouts and the 3D asset. No installation: unpack and run. Used by
 # release.yml and integration-build.yml, after scripts/package.sh (which
 # stages the engine library under its loader name), and what the combined
 # installer is composed from (packaging/installer/).
@@ -33,6 +33,8 @@ mkdir -p "$dir/layouts/legacy" "$dir/assets" "$dir/engine"
 cp "omniphony-studio-egui/target/release/omniphony-studio-egui$exe" "$dir/"
 # The Studio looks for a plain `orender` next to itself.
 cp "omniphony-renderer/target/release/orender$exe" "$dir/"
+# The engine (in orender) looks for the head-tracker helper next to itself.
+cp "omniphony-renderer/target/release/omniphony-tracker$exe" "$dir/"
 # The engine library the Studio deploys for the player on startup, staged
 # under its loader name by package.sh.
 cp omniphony-studio-egui/target/release/engine/* "$dir/engine/"

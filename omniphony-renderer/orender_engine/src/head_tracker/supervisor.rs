@@ -95,13 +95,20 @@ pub struct SupervisorConfig {
     pub refuse_launches: bool,
 }
 
+/// The default [`SupervisorConfig::stop_grace`]: above the helper's own
+/// bound on its shutdown (`SHUTDOWN_GRACE` in `omniphony-tracker/src/main.rs`,
+/// 1 s), so a helper releasing a Bluetooth link it made, which BlueZ may be
+/// slow to confirm, is not killed halfway and the link left up. The helper's
+/// tests read this value and check that bound against it.
+pub const STOP_GRACE: Duration = Duration::from_millis(1200);
+
 impl Default for SupervisorConfig {
     fn default() -> Self {
         Self {
             linger: Duration::ZERO,
             backoff_min: Duration::from_secs(2),
             backoff_max: Duration::from_secs(15),
-            stop_grace: Duration::from_millis(500),
+            stop_grace: STOP_GRACE,
             healthy_run: Duration::from_secs(30),
             refuse_launches: false,
         }

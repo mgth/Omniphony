@@ -972,8 +972,9 @@ reads its poses (`P x y z w`, a quaternion in the order of the OSC `quat`
 format) and status lines (`S {json}`) on its stdout, and keeps its stdin
 open without writing to it: the helper exits when that pipe closes, so it
 ends with the engine's process. A change of source, of Sony port or to the
-speakers stops it (stdin closed, killed after half a second, always
-reaped) and starts the one the options call for, if any. A helper that
+speakers stops it (stdin closed, killed after 1.2 s — above the helper's
+own 1 s bound on its shutdown, so it can release a Bluetooth link it made —
+always reaped) and starts the one the options call for, if any. A helper that
 exits or cannot be started is retried, after 2 s doubling up to 15 s. With
 the `osc` source the engine starts no thread and no process for it.
 
