@@ -317,6 +317,50 @@ fn fixed_frame<const C: usize>(kern: &[f32], win: &[f32], out: &mut [f32]) {
     }
 }
 
+/// At a unit step, adjacent output frames use the same taps on
+/// overlapping windows. Accumulate N interleaved samples together, keeping
+/// exactly the even/odd accumulation order of fixed_frame.
+fn unit_stride<const C: usize, const N: usize>(
+    kern: &[f32],
+    hist: &[f32],
+    out: &mut [f32],
+) -> usize {
+    const { assert!(N.is_multiple_of(C)) };
+    let groups = out.as_chunks_mut::<N>().0;
+    for (i, dst) in groups.iter_mut().enumerate() {
+        let mut even = [0.0; N];
+        let mut odd = [0.0; N];
+        let rows = hist[i * N..].windows(N + C).step_by(2 * C);
+        for (h, pair) in kern.as_chunks::<2>().0.iter().zip(rows) {
+            for j in 0..N {
+                even[j] = fmadd(h[0], pair[j], even[j]);
+                odd[j] = fmadd(h[1], pair[C + j], odd[j]);
+            }
+        }
+        for j in 0..N {
+            dst[j] = even[j] + odd[j];
+        }
+    }
+    groups.len() * N
+}
+
+/// Keep the grouped kernels out of the per-frame loop for variable
+/// ratios. Return the number of interleaved samples already written.
+#[inline(never)]
+fn unit_stride_groups(kern: &[f32], hist: &[f32], c: usize, out: &mut [f32]) -> usize {
+    match c {
+        1 => unit_stride::<1, 8>(kern, hist, out),
+        2 => unit_stride::<2, 16>(kern, hist, out),
+        3 => unit_stride::<3, 12>(kern, hist, out),
+        4 => unit_stride::<4, 16>(kern, hist, out),
+        5 => unit_stride::<5, 15>(kern, hist, out),
+        6 => unit_stride::<6, 12>(kern, hist, out),
+        7 => unit_stride::<7, 14>(kern, hist, out),
+        8 => unit_stride::<8, 16>(kern, hist, out),
+        _ => 0,
+    }
+}
+
 /// Specialise common widths that would otherwise need several passes.
 /// Other layouts use groups of 16/8/4 lanes and a scalar tail.
 #[inline(always)]
@@ -324,8 +368,17 @@ fn dot_frame(kern: &[f32], win: &[f32], c: usize, out: &mut [f32]) {
     match c {
         1 => return fixed_frame::<1>(kern, win, out),
         2 => return fixed_frame::<2>(kern, win, out),
+        3 => return fixed_frame::<3>(kern, win, out),
+        5 => return fixed_frame::<5>(kern, win, out),
         6 => return fixed_frame::<6>(kern, win, out),
+        7 => return fixed_frame::<7>(kern, win, out),
+        9 => return fixed_frame::<9>(kern, win, out),
+        10 => return fixed_frame::<10>(kern, win, out),
+        11 => return fixed_frame::<11>(kern, win, out),
         12 => return fixed_frame::<12>(kern, win, out),
+        13 => return fixed_frame::<13>(kern, win, out),
+        14 => return fixed_frame::<14>(kern, win, out),
+        15 => return fixed_frame::<15>(kern, win, out),
         _ => {}
     }
     let mut cb = 0;
@@ -548,7 +601,15 @@ impl DriftResampler {
         if fixed_phase && n_out != 0 {
             self.table.kernel(q as u32, &mut self.kern);
         }
-        for frame in out.chunks_exact_mut(c).take(n_out) {
+        let out = &mut out[..n_out * c];
+        let mut done = 0;
+        if fixed_phase && step == 1 << 32 && n_out != 0 {
+            let start = (self.pos.frame - half + 1 - self.hist_start) as usize * c;
+            let hist = &self.hist[start..];
+            done = unit_stride_groups(&self.kern, hist, c, out);
+            q += ((done / c) as i128) << 32;
+        }
+        for frame in out[done..].chunks_exact_mut(c) {
             let i = (q >> 32) as i64;
             let frac = (q & 0xffff_ffff) as u32;
             let h0 = (i - half + 1 - self.hist_start) as usize * c;
@@ -590,7 +651,7 @@ mod tests {
 
     #[test]
     fn interleaved_blocks_match_per_frame_scalar_convolution() {
-        for c in [1, 2, 3, 4, 6, 8, 11, 12, 16, 23] {
+        for c in (1..=16).chain([23]) {
             for design in [Design::DRIFT_48K, Design::for_rates(96000, 48000)] {
                 let mut rs = DriftResampler::new(c, &design, 37, 2.1);
                 let mut kern = vec![0.0; rs.taps];
@@ -624,6 +685,38 @@ mod tests {
                     for (a, b) in out.iter().zip(&expected) {
                         assert_eq!(a.to_bits(), b.to_bits(), "c={c} ratio={ratio}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unit_stride_groups_preserve_tail_phase_and_partial_output() {
+        for c in 1..=8 {
+            let mut rs = DriftResampler::new(c, &Design::DRIFT_48K, 40, 1.01);
+            rs.skip(0.375);
+            let mut seed = 42u32;
+            for n in [1, 7, 8, 15, 16, 17, 39, 40] {
+                rs.prepare(40, 1.0);
+                for x in rs.input_slot() {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *x = seed as i32 as f32 / i32::MAX as f32;
+                }
+                let pos = rs.pos.q();
+                let mut kern = vec![0.0; rs.taps];
+                rs.table.kernel(pos as u32, &mut kern);
+                let mut expected = vec![9.0; n * c + c - 1];
+                for (i, frame) in expected.chunks_exact_mut(c).enumerate() {
+                    let start = (rs.pos.frame - rs.half as i64 + 1 - rs.hist_start) as usize + i;
+                    for ch in 0..c {
+                        block_scalar(&kern, &rs.hist[start * c..], c, ch, frame);
+                    }
+                }
+                let mut out = vec![9.0; expected.len()];
+                assert_eq!(rs.render(&mut out), n);
+                assert_eq!(rs.pos.q(), pos + ((n as i128) << 32));
+                for (actual, want) in out.iter().zip(expected) {
+                    assert_eq!(actual.to_bits(), want.to_bits(), "c={c}, n={n}");
                 }
             }
         }
