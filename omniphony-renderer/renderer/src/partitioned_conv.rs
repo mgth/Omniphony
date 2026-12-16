@@ -484,6 +484,14 @@ impl InputHistory {
         self.pending.len() == self.prev_block.len()
     }
 
+    /// Append a run that stays within this hop, leaving its last
+    /// sample to `push` so it signals when to analyze the block.
+    #[inline]
+    pub(crate) fn extend_pending(&mut self, samples: impl ExactSizeIterator<Item = f32>) {
+        debug_assert!(samples.len() < self.prev_block.len() - self.pending.len());
+        self.pending.extend(samples);
+    }
+
     /// Samples pushed since the last [`ConvolutionPlan::analyze`].
     #[inline]
     pub fn pending_len(&self) -> usize {

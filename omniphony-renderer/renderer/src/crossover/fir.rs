@@ -321,10 +321,32 @@ impl FirCrossoverBank {
         for band in bands_out.iter_mut().take(self.num_bands) {
             band.resize(input_len, 0.0);
         }
-        for sample_idx in 0..input_len {
-            let split = self.process_sample(sample_at(sample_idx), state);
-            for band_idx in 0..self.num_bands {
-                bands_out[band_idx][sample_idx] = split.get(band_idx);
+        // A completed hop makes the new output available on the very
+        // sample that filled it. Copy the preceding run from the old
+        // buffers before processing that last sample.
+        let mut offset = 0;
+        while offset < input_len {
+            let before_hop = BLOCK - state.input.pending_len() - 1;
+            let len = before_hop.min(input_len - offset);
+            let end = offset + len;
+            state
+                .input
+                .extend_pending((offset..end).map(&mut sample_at));
+            let read = state.read_idx;
+            for (dst, src) in bands_out.iter_mut().zip(&state.out) {
+                dst[offset..end].copy_from_slice(&src[read..read + len]);
+            }
+            state.read_idx += len;
+            offset = end;
+            if offset < input_len {
+                let ready = state.input.push(sample_at(offset));
+                debug_assert!(ready);
+                self.process_pending(state);
+                for (dst, src) in bands_out.iter_mut().zip(&state.out) {
+                    dst[offset] = src[0];
+                }
+                state.read_idx = 1;
+                offset += 1;
             }
         }
     }
@@ -426,6 +448,63 @@ mod tests {
                 (s >> 8) as f32 / (1 << 24) as f32 * 2.0 - 1.0
             })
             .collect()
+    }
+
+    #[test]
+    fn block_runs_match_sample_processing_at_hop_boundaries() {
+        let input = noise(12 * BLOCK);
+        for cutoffs in [
+            &[120.0][..],
+            &[80.0, 200.0, 500.0],
+            &[50.0, 100.0, 200.0, 400.0, 800.0, 1600.0, 3200.0],
+        ] {
+            let bank = FirCrossoverBank::with_taps(cutoffs, 48_000, 3073, 90.0);
+            let last_phase = (0..BLOCK).find(|&c| hop_phase(c) == BLOCK - 1).unwrap();
+            for channel in [0, 1, 7, 31, last_phase] {
+                let mut reference = bank.make_state_for_channel(channel);
+                let mut batched = bank.make_state_for_channel(channel);
+                let mut bands: [Vec<f32>; 8] = std::array::from_fn(|_| Vec::new());
+                for _ in 0..2 {
+                    let mut offset = 0;
+                    for len in [
+                        0,
+                        1,
+                        39,
+                        40,
+                        BLOCK - 1,
+                        BLOCK,
+                        BLOCK + 1,
+                        3 * BLOCK + 37,
+                        1,
+                        0,
+                        257,
+                    ] {
+                        let mut calls = 0;
+                        bank.process_block(len, &mut batched, &mut bands, |i| {
+                            assert_eq!(i, calls);
+                            calls += 1;
+                            input[offset + i]
+                        });
+                        assert_eq!(calls, len);
+                        for (i, &sample) in input[offset..offset + len].iter().enumerate() {
+                            let expected = bank.process_sample(sample, &mut reference);
+                            for (b, band) in bands.iter().enumerate().take(bank.num_bands) {
+                                assert_eq!(
+                                    band[i].to_bits(),
+                                    expected.get(b).to_bits(),
+                                    "channel {channel}, band {b}, sample {i} of {len}"
+                                );
+                            }
+                        }
+                        assert_eq!(batched.read_idx, reference.read_idx);
+                        assert_eq!(batched.input.pending_len(), reference.input.pending_len());
+                        offset += len;
+                    }
+                    batched.reset();
+                    reference.reset();
+                }
+            }
+        }
     }
 
     /// The defining property: bands sum to a pure delay of the input, exact

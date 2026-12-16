@@ -7,7 +7,7 @@
 # and commit this file with the change.
 #
 # toolchain: 1.99.0
-# total: 203
+# total: 201
 #
 # crate lint count
 audio_input clippy::too_many_arguments 1
@@ -48,7 +48,7 @@ renderer clippy::manual_range_contains 1
 renderer clippy::manual_range_patterns 2
 renderer clippy::manual_slice_fill 4
 renderer clippy::needless_question_mark 1
-renderer clippy::needless_range_loop 17
+renderer clippy::needless_range_loop 15
 renderer clippy::redundant_closure 2
 renderer clippy::should_implement_trait 19
 renderer clippy::too_many_arguments 6
