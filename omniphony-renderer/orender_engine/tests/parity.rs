@@ -34,6 +34,8 @@ fn osc_client() -> (UdpSocket, OscOptions) {
         port_out: client.local_addr().unwrap().port(),
         port_in: 0,
         metering: false,
+        bind: std::net::Ipv4Addr::LOCALHOST,
+        remote_control: None,
     };
     (client, options)
 }

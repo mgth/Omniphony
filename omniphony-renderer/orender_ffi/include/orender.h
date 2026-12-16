@@ -128,7 +128,10 @@ typedef struct OrenderConfig {
     // Outgoing/monitoring OSC port (0 → config `render.osc_port`, else
     // `OMNIPHONY_OSC_PORT`, else 9000).
     uint16_t osc_port_out;
-    // OSC bind address (default "127.0.0.1").
+    // Address the OSC control port listens on (NULL → config
+    // `render.osc_bind`, else "127.0.0.1"). Only a loopback address or
+    // "0.0.0.0" (every interface) is taken; anything else listens on
+    // loopback.
     const char *osc_bind;
     // OSC monitoring target host.
     const char *osc_host;

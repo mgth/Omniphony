@@ -358,6 +358,29 @@ impl HostControlHandler for HostAudio {
         runtime_control::HostCapabilities { input: true }
     }
 
+    /// The output file and the backend that writes it are for a client on
+    /// this machine only (`runtime_control::remote_policy`): through the
+    /// audio JSON patch and through their own addresses alike.
+    fn remote_refusal(&self, addr: &str, msg: &OscMessage) -> Option<String> {
+        use runtime_control::remote_policy::{
+            LOCAL_ONLY_OPTIONS, option_write_is_local_only, refused,
+        };
+        if addr == osc_contract::CONTROL_CONFIG_AUDIO {
+            let patch = parse_json_string_arg::<AudioConfigPatch>(msg.args.first())?;
+            return (patch.output_file.is_some() || patch.output_backend.is_some())
+                .then(|| refused(&format!("{addr} with {}", LOCAL_ONLY_OPTIONS.join(" or "))));
+        }
+        let key = renderer::options::find_host_by_legacy_addr(self.rows(), addr)
+            .map(|spec| spec.key)
+            .or_else(|| {
+                options::EXTRA_ALIASES
+                    .iter()
+                    .find(|(alias, _)| *alias == addr)
+                    .map(|(_, key)| *key)
+            })?;
+        option_write_is_local_only(key, msg.args.first()).then(|| refused(&format!("option {key}")))
+    }
+
     fn handle(&self, addr: &str, msg: &OscMessage) -> Option<ControlEffects> {
         if let Some(run) = command_table::find(HOST_COMMANDS, addr) {
             return run(self, msg);
@@ -650,6 +673,46 @@ mod tests {
 
     fn s(v: &str) -> OscType {
         OscType::String(v.into())
+    }
+
+    /// The output file, and the backend that writes it, never from another
+    /// machine: through the JSON patch or their own addresses. The other
+    /// output settings stay open.
+    #[test]
+    fn the_output_file_is_refused_from_another_machine() {
+        let host = host();
+        let refusal = |addr: &str, args: Vec<OscType>| host.remote_refusal(addr, &msg(addr, args));
+        assert!(
+            refusal(
+                osc_contract::CONTROL_AUDIO_OUTPUT_FILE,
+                vec![s("/home/u/.bashrc")]
+            )
+            .is_some()
+        );
+        assert!(refusal(osc_contract::CONTROL_AUDIO_OUTPUT_BACKEND, vec![s("file")]).is_some());
+        assert!(
+            refusal(
+                osc_contract::CONTROL_CONFIG_AUDIO,
+                vec![s(r#"{"outputFile":"/x"}"#)]
+            )
+            .is_some()
+        );
+        assert!(
+            refusal(
+                osc_contract::CONTROL_CONFIG_AUDIO,
+                vec![s(r#"{"outputBackend":"file"}"#)]
+            )
+            .is_some()
+        );
+        assert!(
+            refusal(
+                osc_contract::CONTROL_CONFIG_AUDIO,
+                vec![s(r#"{"outputDevice":"hw:0"}"#)]
+            )
+            .is_none()
+        );
+        assert!(refusal(osc_contract::CONTROL_AUDIO_OUTPUT_DEVICE, vec![s("hw:0")]).is_none());
+        assert!(refusal(osc_contract::CONTROL_LATENCY_TARGET, vec![OscType::Int(40)]).is_none());
     }
 
     #[test]

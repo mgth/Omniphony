@@ -512,7 +512,14 @@ impl SpatialRenderer {
             {
                 let opts = cascade::brir_load_options(&g.binaural);
                 let buses = self.control.active_topology().speaker_layout.num_speakers();
-                self.brir.ensure_loaded(path, &opts, buses);
+                self.brir.ensure_loaded(
+                    path,
+                    &opts,
+                    self.control
+                        .brir_file_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    buses,
+                );
             }
         }
         // A new stream's grid, settled here too (`crate::evaluation_grid`).
@@ -1038,8 +1045,14 @@ impl SpatialRenderer {
             let g = self.control.live.read();
             if let crate::binaural::HrirSource::Brir(path) = &g.binaural.hrir_source {
                 let opts = cascade::brir_load_options(&g.binaural);
-                self.brir
-                    .ensure_loaded(path, &opts, topology.speaker_layout.num_speakers());
+                self.brir.ensure_loaded(
+                    path,
+                    &opts,
+                    self.control
+                        .brir_file_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    topology.speaker_layout.num_speakers(),
+                );
             }
             self.brir.is_ready()
         } else {
@@ -1272,6 +1285,9 @@ impl SpatialRenderer {
                     &g.binaural.hrir_source,
                     g.binaural.head_radius_m,
                     g.binaural.diffuse_field_eq,
+                    self.control
+                        .hrir_file_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
                 );
                 (
                     crate::binaural::BinauralFrameParams {
@@ -1563,7 +1579,7 @@ impl SpatialRenderer {
             let loudness = if live.use_loudness {
                 f32::from_bits(
                     self.loudness_gain
-                        .load(std::sync::atomic::Ordering::Relaxed),
+                        .load(std::sync::atomic::Ordering::Acquire),
                 )
             } else {
                 1.0
@@ -1718,7 +1734,7 @@ impl SpatialRenderer {
         let loudness = if live.use_loudness {
             f32::from_bits(
                 self.loudness_gain
-                    .load(std::sync::atomic::Ordering::Relaxed),
+                    .load(std::sync::atomic::Ordering::Acquire),
             )
         } else {
             1.0

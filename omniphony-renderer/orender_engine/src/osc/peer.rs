@@ -21,6 +21,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 
 use runtime_control::osc_contract;
+use runtime_control::remote_policy::Role;
 use std::net::{Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -38,6 +39,36 @@ pub(crate) enum Delivery {
     /// Telemetry (frames, meters, diag, timing, head pose, logs): dropped
     /// for a client too slow to take it, as a datagram is.
     Droppable,
+}
+
+/// Set once a sender of this process binds its reply socket to a loopback
+/// address (`super::reply_socket`): until then no send asks where its
+/// socket is bound.
+pub(crate) static LOOPBACK_BOUND_SENDERS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `socket` sends from a loopback address only.
+fn bound_to_loopback(socket: &UdpSocket) -> bool {
+    socket
+        .local_addr()
+        .is_ok_and(|local| local.ip().is_loopback())
+}
+
+/// The socket datagrams to another machine leave through when the engine's
+/// own is bound to a loopback address: bound to any address, with the send
+/// buffer the engine's has, made the first time one is needed, shared by
+/// every engine of the process.
+fn off_machine_socket() -> Option<&'static UdpSocket> {
+    static SOCKET: std::sync::OnceLock<Option<UdpSocket>> = std::sync::OnceLock::new();
+    SOCKET
+        .get_or_init(|| {
+            let socket = UdpSocket::bind("0.0.0.0:0")
+                .inspect_err(|e| log::warn!("OSC: no socket to reach another machine from ({e})"))
+                .ok()?;
+            super::transport::ensure_send_buffer(&socket);
+            Some(socket)
+        })
+        .as_ref()
 }
 
 /// A client: the address of a datagram client, or a stream connection.
@@ -60,18 +91,39 @@ impl Peer {
         delivery: Delivery,
     ) -> io::Result<()> {
         match self {
+            // A socket bound to a loopback address (`osc_bind: 127.0.0.2`,
+            // so its local clients hear the engine from there) cannot reach
+            // another machine: a monitoring target there (`osc_host`) is
+            // sent to from any address instead. Decided by the destination,
+            // not by a failed send (a stack may drop such a datagram without
+            // an error), and only looked at at all once a sender of this
+            // process is bound so: the common path pays nothing.
+            Self::Udp(addr)
+                if !addr.ip().is_loopback()
+                    && LOOPBACK_BOUND_SENDERS.load(Ordering::Relaxed)
+                    && bound_to_loopback(socket) =>
+            {
+                off_machine_socket()
+                    .ok_or_else(|| io::Error::other("no socket to reach another machine from"))?
+                    .send_to(bytes, addr)
+                    .map(|_| ())
+            }
             Self::Udp(addr) => socket.send_to(bytes, addr).map(|_| ()),
             Self::Tcp(peer) => peer.push(bytes, delivery),
         }
     }
 
-    /// Whether the client is on this machine: what gates absolute paths in
-    /// the backend-file controls. A stream client always is (the listener
-    /// binds loopback only).
-    pub(crate) fn is_loopback(&self) -> bool {
+    /// Who the client is to `runtime_control::remote_policy`: what gates
+    /// its controls, and absolute paths in the backend-file controls. A
+    /// datagram from this machine and a client of the loopback stream
+    /// listener are local; a datagram from another machine has no identity,
+    /// and is an operator; a client of the authenticated listener is what it
+    /// was paired as.
+    pub(crate) fn role(&self) -> Role {
         match self {
-            Self::Udp(addr) => addr.ip().is_loopback(),
-            Self::Tcp(_) => true,
+            Self::Udp(addr) if addr.ip().is_loopback() => Role::Local,
+            Self::Udp(_) => Role::Operator,
+            Self::Tcp(peer) => peer.role,
         }
     }
 
@@ -80,6 +132,15 @@ impl Peer {
         match self {
             Self::Udp(_) => false,
             Self::Tcp(peer) => peer.is_closed(),
+        }
+    }
+
+    /// A stream client whose credential was revoked or replaced: nothing it
+    /// sent is acted on any more, queued or not.
+    pub(crate) fn is_revoked(&self) -> bool {
+        match self {
+            Self::Udp(_) => false,
+            Self::Tcp(peer) => peer.revoked.load(Ordering::SeqCst),
         }
     }
 
@@ -157,6 +218,13 @@ pub(crate) struct StreamPeer {
     /// A handle on the connection, to shut it down from any thread (which
     /// also wakes the reader blocked on it).
     stream: TcpStream,
+    /// Who the client is: local on the loopback listener, the role it was
+    /// paired with on the authenticated one.
+    role: Role,
+    /// Its credential was revoked or replaced: what it sent and is still
+    /// queued is not to be acted on. A connection that merely ended keeps
+    /// its last packets.
+    revoked: std::sync::atomic::AtomicBool,
     queue: Mutex<Outbox>,
     ready: Condvar,
 }
@@ -174,10 +242,17 @@ impl StreamPeer {
     /// Wrap an accepted connection. `stream` is a clone kept for shutdown;
     /// the reader and the writer own their own.
     pub(crate) fn new(stream: TcpStream, addr: SocketAddr) -> Arc<Self> {
+        Self::with_role(stream, addr, Role::Local)
+    }
+
+    /// [`Self::new`] for a client of the authenticated listener, as `role`.
+    pub(crate) fn with_role(stream: TcpStream, addr: SocketAddr, role: Role) -> Arc<Self> {
         Arc::new(Self {
             id: NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed),
             addr,
             stream,
+            role,
+            revoked: std::sync::atomic::AtomicBool::new(false),
             queue: Mutex::new(Outbox::default()),
             ready: Condvar::new(),
         })
@@ -189,6 +264,13 @@ impl StreamPeer {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.queue.lock().unwrap().closed
+    }
+
+    /// End the connection because its client no longer holds the credential
+    /// it was let in with: [`Peer::is_revoked`] from here on.
+    pub(crate) fn revoke(&self) {
+        self.revoked.store(true, Ordering::SeqCst);
+        self.close();
     }
 
     /// Queue one packet, framed. Never blocks on the connection.
@@ -233,7 +315,7 @@ impl StreamPeer {
 
     /// The writer thread's loop: write queued frames in order until the
     /// connection closes or a write fails.
-    pub(crate) fn run_writer(&self, mut out: TcpStream) {
+    pub(crate) fn run_writer(&self, mut out: impl Write) {
         loop {
             let (frame, dropped) = {
                 let mut queue = self.queue.lock().unwrap();

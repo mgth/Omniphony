@@ -197,6 +197,35 @@ pub struct Live {
     pub object_test_clip: Option<serde_json::Value>,
     /// Script files declared by each backend, and the last one fetched.
     pub backend_files: HashMap<String, Vec<String>>,
+    /// The files of the engine's own stores (`hrtf`, `filters`, `clips`), by
+    /// store: what a Studio on another machine selects in place of a path.
+    pub engine_files: HashMap<String, Vec<EngineFile>>,
+    /// How the last uploads into a store ended (every client's: the engine
+    /// tells them all), each with its place in [`Self::file_upload_seq`].
+    /// Several, so that an uploader polling for its own does not miss it
+    /// behind another one received meanwhile.
+    pub file_uploads: std::collections::VecDeque<(u64, FileUploadOutcome)>,
+    /// Counts the outcomes received, so an uploader tells the ones after its
+    /// `begin` from earlier ones.
+    pub file_upload_seq: u64,
+    /// The engine's refusals of this Studio's upload `begin` (its role may
+    /// not send one, say), each with its place in
+    /// [`Self::upload_refusal_seq`]: they come as control errors, with no
+    /// outcome of the upload, and the uploader stops on them.
+    pub upload_refusals: std::collections::VecDeque<(u64, String)>,
+    /// Counts the refusals received, as [`Self::file_upload_seq`] does.
+    pub upload_refusal_seq: u64,
+    /// Whether the engine proved it is on this file system (its `locality`
+    /// capability): a path chosen here then means the same file to it. `None`
+    /// until its capabilities arrive, or when it gives no proof.
+    pub engine_shares_files: Option<bool>,
+    /// The probe the engine advertises (`locality`: its path and token),
+    /// read off the event loop by `engine_files::engine_shares_files`,
+    /// which then fills `engine_shares_files`.
+    pub locality_probe: Option<(String, String)>,
+    /// The probe being read off the UI thread for
+    /// `engine_files::engine_shares_files_now`, while it is.
+    pub locality_check: Option<(String, String)>,
     pub backend_file_content: Option<BackendFile>,
     pub backend_file_error: Option<BackendFileError>,
 }
@@ -603,6 +632,14 @@ impl Live {
             recompute_timed_out: false,
             object_test_clip: None,
             backend_files: HashMap::new(),
+            engine_files: HashMap::new(),
+            file_uploads: std::collections::VecDeque::new(),
+            file_upload_seq: 0,
+            upload_refusals: std::collections::VecDeque::new(),
+            upload_refusal_seq: 0,
+            engine_shares_files: None,
+            locality_check: None,
+            locality_probe: None,
             backend_file_content: None,
             backend_file_pending: None,
             backend_file_error: None,
@@ -1005,6 +1042,12 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
                 return Change::None;
             };
             let changed = live.app.producer_capabilities.as_ref() != Some(&caps);
+            if changed {
+                // Only parsed here: the file is read when a choice needs it,
+                // never under this lock.
+                live.engine_shares_files = None;
+                live.locality_probe = crate::host::commands::engine_files::locality_probe(&caps);
+            }
             live.app.producer_capabilities = Some(caps);
             snapshot_if(changed)
         }
@@ -1120,6 +1163,18 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             code,
             message,
         } => {
+            // A refused upload `begin`: its uploader stops on it, whether or
+            // not the log line below repeats. A refused chunk or end says
+            // nothing more (a `begin` refused is refused first), and may be
+            // an earlier attempt's, late: it must not end a newer one.
+            if address == crate::osc_contract::CONTROL_FILE_UPLOAD_BEGIN {
+                live.upload_refusal_seq += 1;
+                if live.upload_refusals.len() >= RECENT_FILE_UPLOADS {
+                    live.upload_refusals.pop_front();
+                }
+                live.upload_refusals
+                    .push_back((live.upload_refusal_seq, message.clone()));
+            }
             // In the log rather than a dialog: a control that does nothing is
             // what this replaces, and the log line says which and why.
             let now = Instant::now();
@@ -1400,6 +1455,34 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
         }
 
         // ── panels: backend script files (editor phase) ──────────────────
+        OscEvent::StateFileList { store, json } => {
+            let files: Vec<EngineFile> = serde_json::from_str(&json).unwrap_or_default();
+            live.engine_files.insert(store, files);
+            Change::Snapshot
+        }
+        OscEvent::StateFileUpload {
+            store,
+            name,
+            status,
+            message,
+            id,
+        } => {
+            live.file_upload_seq += 1;
+            if live.file_uploads.len() >= RECENT_FILE_UPLOADS {
+                live.file_uploads.pop_front();
+            }
+            live.file_uploads.push_back((
+                live.file_upload_seq,
+                FileUploadOutcome {
+                    store,
+                    name,
+                    stored: status == "stored",
+                    message,
+                    id,
+                },
+            ));
+            Change::Snapshot
+        }
         OscEvent::StateBackendFileList { backend, json } => {
             let names: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
             live.backend_files.insert(backend, names);
@@ -1467,6 +1550,28 @@ fn snapshot_if(changed: bool) -> Change {
     } else {
         Change::None
     }
+}
+
+/// A file of one of the engine's stores (`/state/file/list`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct EngineFile {
+    pub name: String,
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+/// How many upload outcomes are kept ([`Live::file_uploads`]).
+pub const RECENT_FILE_UPLOADS: usize = 16;
+
+/// How an upload into one of the engine's stores ended (`/state/file/upload`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileUploadOutcome {
+    pub store: String,
+    pub name: String,
+    pub stored: bool,
+    pub message: String,
+    /// The uploader's id for it, empty from an engine that echoes none.
+    pub id: String,
 }
 
 #[cfg(test)]

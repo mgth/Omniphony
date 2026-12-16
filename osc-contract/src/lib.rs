@@ -61,7 +61,7 @@ pub mod stream;
 /// a change to arguments only is for the author to remember.
 ///
 /// An engine that predates this advertises none, which a client reads as 0.
-pub const CONTRACT_REVISION: u32 = 13;
+pub const CONTRACT_REVISION: u32 = 14;
 
 /// Versioned local TCP measurement requests; one JSON string. See docs/measurement-protocol.md.
 pub const CONTROL_MEASUREMENT: &str = "/omniphony/control/measurement";
@@ -166,6 +166,22 @@ pub const CONTROL_DIAG_ENABLED: &str = "/omniphony/control/diag/enabled";
 pub const CONTROL_DIAG_RATE_HZ: &str = "/omniphony/control/diag/rate_hz";
 pub const CONTROL_DISTANCE_MODEL: &str = "/omniphony/control/distance_model";
 pub const CONTROL_DISTANCE_MODEL_METRIC: &str = "/omniphony/control/distance_model_metric";
+/// Upload of a file into one of the engine's stores (`hrtf`, `filters`,
+/// `clips`): `begin [store s, name s, total_bytes int|long, upload_id s?]`,
+/// then `chunk [index int, blob]` in order, then `end [chunk_count int]`.
+/// One upload at a time; answered on [`STATE_FILE_UPLOAD`]. The optional
+/// `upload_id` (1 to 64 visible ASCII characters; anything else is no id)
+/// is echoed as the fifth argument of every outcome of that upload, which
+/// every client receives: the uploader tells its own outcome from another
+/// client's upload of the same name. An engine that echoes ids says so in
+/// its capabilities (`uploadIds: true`); there, an outcome without an id is
+/// another client's. A `begin` refused before it starts (by the sender's
+/// role) is answered with a control error, not an outcome.
+pub const CONTROL_FILE_UPLOAD_BEGIN: &str = "/omniphony/control/file/upload/begin";
+pub const CONTROL_FILE_UPLOAD_CHUNK: &str = "/omniphony/control/file/upload/chunk";
+pub const CONTROL_FILE_UPLOAD_END: &str = "/omniphony/control/file/upload/end";
+/// `[store s]`: ask for the store's files, answered on [`STATE_FILE_LIST`].
+pub const CONTROL_FILE_LIST: &str = "/omniphony/control/file/list";
 pub const CONTROL_GAIN: &str = "/omniphony/control/gain";
 pub const CONTROL_HEAD_ORIENTATION: &str = "/omniphony/control/head/orientation";
 pub const CONTROL_HEAD_QUAT: &str = "/omniphony/control/head/quat";
@@ -473,7 +489,7 @@ pub const CONTROL_MUTE_STATIC_OBJECTS: &str = "/omniphony/control/mute_static_ob
 /// The first [`CONTRACT_REVISION`] that knows
 /// [`CONTROL_MUTE_STATIC_OBJECTS`]: an older engine answers it
 /// `unknown_address`, so a client offers it only from this one.
-pub const MUTE_STATIC_OBJECTS_SINCE_REVISION: u32 = 13;
+pub const MUTE_STATIC_OBJECTS_SINCE_REVISION: u32 = 14;
 
 // Families the engine matches by prefix and then by tail, rather than as whole
 // addresses. Naming the prefix is what both sides can share: the engine strips
@@ -550,6 +566,12 @@ pub const STATE_DEBUG_SPEAKER_GAINTABLE_UPTODATE: &str =
 pub const STATE_DECODE_TIME_MS: &str = "/omniphony/state/decode_time_ms";
 pub const STATE_DIAG_SCHEMA: &str = "/omniphony/state/diag_schema";
 pub const STATE_DIAG_VALUES: &str = "/omniphony/state/diag_values";
+/// `[store s, json s]`: the files of a store, `[{"name":…,"bytes":…}]`.
+pub const STATE_FILE_LIST: &str = "/omniphony/state/file/list";
+/// `[store s, name s, status s, message s, upload_id s?]`: an upload's
+/// outcome, `status` `"stored"` or `"error"`; `upload_id` is the one its
+/// `begin` gave, when it gave one (see [`CONTROL_FILE_UPLOAD_BEGIN`]).
+pub const STATE_FILE_UPLOAD: &str = "/omniphony/state/file/upload";
 pub const STATE_FRAME_DURATION_MS: &str = "/omniphony/state/frame_duration_ms";
 /// Where the control-plane state a client holds stands: args
 /// `[generation (int), full (int), part (int), parts (int)]`.
@@ -668,6 +690,31 @@ pub const STATE_WRITE_TIME_MS: &str = "/omniphony/state/write_time_ms";
 // rate makes them their own family (objects, meters, timestamps).
 
 pub const BED_CONFIG: &str = "/omniphony/bed/config";
+/// The authenticated listener (`docs/remote-control.md`): the first packet
+/// of a connection, `[token s]`, answered with [`AUTH_OK`] `[role s, name s]`
+/// or [`AUTH_REFUSED`] `[reason s]` and a close; `reason` is `not_recognised`,
+/// `locked_out` (too many failed attempts from that address) or, after a
+/// [`PAIR`], `not_saved` (a right code whose pairing could not be written
+/// down) or `full` (a right code, but the engine keeps no more clients):
+/// the client is not paired, and the code still works, so it may try again.
+/// Nothing else is read before.
+pub const AUTH: &str = "/omniphony/auth";
+pub const AUTH_OK: &str = "/omniphony/auth/ok";
+pub const AUTH_REFUSED: &str = "/omniphony/auth/refused";
+/// In place of [`AUTH`], by a client not paired yet: `[code s]`, the one-time
+/// code. Answered with [`PAIR_TOKEN`] `[token s]`, the client's long-term
+/// token, then [`AUTH_OK`]; or with [`AUTH_REFUSED`].
+pub const PAIR: &str = "/omniphony/pair";
+pub const PAIR_TOKEN: &str = "/omniphony/pair/token";
+/// From a client on the engine's machine only. `begin [name s, role s]` asks
+/// for a one-time code; `list` for the paired clients; `revoke [name s]`
+/// forgets one. Each is answered to its sender alone on [`PAIR_REPLY`]
+/// `[json s]`: `{ok, error?, code?, expiresSeconds?, fingerprint?, port?,
+/// clients?: [{name, role}]}`.
+pub const PAIR_BEGIN: &str = "/omniphony/pair/begin";
+pub const PAIR_LIST: &str = "/omniphony/pair/list";
+pub const PAIR_REVOKE: &str = "/omniphony/pair/revoke";
+pub const PAIR_REPLY: &str = "/omniphony/pair/reply";
 pub const HEARTBEAT: &str = "/omniphony/heartbeat";
 /// Reply to a registered client's [`HEARTBEAT`]: args `[instance_epoch (int),
 /// state_generation (int)]`. The epoch is random per engine instance, so a
@@ -785,6 +832,10 @@ pub const ALL_CONTROL: &[&str] = &[
     CONTROL_DIAG_ENABLED,
     CONTROL_DIAG_RATE_HZ,
     CONTROL_DISTANCE_MODEL,
+    CONTROL_FILE_LIST,
+    CONTROL_FILE_UPLOAD_BEGIN,
+    CONTROL_FILE_UPLOAD_CHUNK,
+    CONTROL_FILE_UPLOAD_END,
     CONTROL_DISTANCE_MODEL_METRIC,
     CONTROL_GAIN,
     CONTROL_INPUT_APPLY,
@@ -910,6 +961,8 @@ pub const ALL_STATE: &[&str] = &[
     STATE_DECODE_TIME_MS,
     STATE_DIAG_SCHEMA,
     STATE_DIAG_VALUES,
+    STATE_FILE_LIST,
+    STATE_FILE_UPLOAD,
     STATE_FRAME_DURATION_MS,
     STATE_GENERATION,
     STATE_INPUT,
@@ -972,6 +1025,9 @@ pub const ALL_STATE: &[&str] = &[
 /// see the whole wire surface, not just the part that happens to be named after
 /// a direction.
 pub const ALL_SESSION: &[&str] = &[
+    AUTH,
+    AUTH_OK,
+    AUTH_REFUSED,
     BED_CONFIG,
     HEARTBEAT,
     HEARTBEAT_ACK,
@@ -979,6 +1035,12 @@ pub const ALL_SESSION: &[&str] = &[
     LOG,
     METER_DRC_GAIN,
     METER_MASTER,
+    PAIR,
+    PAIR_BEGIN,
+    PAIR_LIST,
+    PAIR_REPLY,
+    PAIR_REVOKE,
+    PAIR_TOKEN,
     PLAYOUT_BLOCK,
     PLAYOUT_HEARD,
     REGISTER,
@@ -1251,7 +1313,7 @@ mod tests {
     /// `(revision, fingerprint)`. Change both together, and only together with
     /// a bump: a new fingerprint under the old revision tells clients nothing
     /// changed when it did.
-    const PINNED_ADDRESS_SET: (u32, u64) = (13, 0xef97db2522f99622);
+    const PINNED_ADDRESS_SET: (u32, u64) = (14, 0x3d876384f4cf9fb2);
 
     /// FNV-1a over the sorted catalogue, so the fingerprint follows the set
     /// and not the order the lists happen to be written in.

@@ -1,4 +1,5 @@
-//! `nx` source: the Waves Nx Head Tracker over Bluetooth LE (BlueZ on Linux).
+//! `nx` source: the Waves Nx Head Tracker over Bluetooth LE (BlueZ on Linux,
+//! WinRT on Windows, CoreBluetooth on macOS).
 //!
 //! Ported from mgth/nx-tracker-osc (`nxosc`): scan, connect (waiting for a
 //! sleeping tracker), start the `a015` notification stream, decode the Q1.14
@@ -26,7 +27,7 @@ use error::NxError;
 /// *why*: see [`never_started_hint`].
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the start command waits for the stream to take notifications
-/// (BlueZ to list the characteristic). Never sent before: past it, the
+/// (under BlueZ, to list the characteristic). Never sent before: past it, the
 /// session ends (registration and link released) and is set up again.
 const TAKEN_WAIT: Duration = Duration::from_secs(5);
 /// Mid-stream silence after which the link is checked and the doze hint
@@ -61,7 +62,7 @@ const SESSION_ENDED_HINT: &str = "connection to the tracker lost — reconnectin
 const PENDING_CONNECT_LIMIT: Duration = Duration::from_secs(20);
 
 /// Run the source until shutdown. `Err` only for fatal errors (no adapter, no
-/// Bluetooth service).
+/// Bluetooth service, Bluetooth not allowed on macOS).
 pub fn run(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdown) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -90,7 +91,12 @@ async fn stream_loop(opts: &ConnectOptions, out: &mut Output, shutdown: &Shutdow
     // One D-Bus session (and its adapters) reused for every reconnect: creating
     // a new Manager per attempt leaks a socket each time until the process hits
     // EMFILE.
-    let mut adapters = ble::Adapters::open().await?;
+    // Not past a shutdown: the first time, macOS waits here for the user to
+    // say whether the helper may use Bluetooth.
+    let Some(adapters) = until_shutdown(shutdown, ble::Adapters::open()).await else {
+        return Ok(());
+    };
+    let mut adapters = adapters?;
     let discovery = ble::Discovery::open().await?;
     // The devices whose link a request of this process may have brought up
     // and that were not seen released yet, each with the watch that follows
@@ -161,9 +167,11 @@ async fn sessions(
             // the exit's release of the links made here would never come.
             _ = wait_shutdown(shutdown) => return Ok(()),
         };
-        let target = match found {
+        let mut target = match found {
             Ok(t) => t,
-            Err(e @ NxError::AdapterOff(_)) => {
+            // Asking again changes nothing until the user allows it.
+            Err(e @ NxError::NotAllowed) => return Err(e.into()),
+            Err(e @ (NxError::AdapterOff(_) | NxError::AdapterUnavailable(_))) => {
                 info!("{e}");
                 out.set_state(State::Scanning, Some(e.to_string()));
                 adapters.advance().await?;
@@ -237,12 +245,22 @@ async fn sessions(
         opened.retain(|o| !o.link.state().gone);
         // From before the link is looked at: a link lost later, even for a
         // moment, is no longer the one found or made here.
+        // A device whose link was made here is taken up again as it was
+        // then: the backend may list a new object for it since (btleplug's
+        // WinRT one does once its link dropped), which that link is not on.
         let watched = match opened.iter().find(|o| o.peripheral.id() == id) {
-            Some(o) => Ok(o.link.clone()),
-            None => match until_shutdown(shutdown, ble::DeviceLink::open(&target)).await {
-                Some(opened) => opened,
-                None => break,
-            },
+            Some(o) => {
+                target = o.peripheral.clone();
+                Ok(o.link.clone())
+            }
+            None => {
+                match until_shutdown(shutdown, ble::DeviceLink::open(adapters.current(), &target))
+                    .await
+                {
+                    Some(opened) => opened,
+                    None => break,
+                }
+            }
         };
         let link = match watched {
             Ok(link) => link,
@@ -397,7 +415,7 @@ async fn sessions(
                     // A start now would make the tracker stream into a watch
                     // that cannot take its notifications: set up again.
                     Some(Err(_)) => {
-                        warn!("BlueZ does not list the orientation characteristic — setting up again");
+                        warn!("the orientation characteristic's notifications cannot be taken yet — setting up again");
                         out.set_state(
                             State::Connecting,
                             Some("the orientation characteristic is not listed yet".into()),
