@@ -1538,3 +1538,32 @@ fn speaker_delay_capacity_matches_advertised_limit_without_clamping_projector_al
         );
     }
 }
+
+#[test]
+fn eight_sample_ramps_preserve_sparse_sums_at_unaligned_offsets() {
+    const BLOCK: usize = 19;
+    const N: usize = 5;
+    let start = vec![vec![0.0, -0.0, 0.73, 0.0, -0.6]; 4];
+    let end = vec![vec![-0.0, 0.0, 0.0, -0.91, 0.32]; 4];
+    let bands: Vec<_> = (0..4).map(|i| noise_block(1, BLOCK, i)).collect();
+    let f = &SEGMENT_FRACTIONS[7][..8];
+    let mut got = vec![-0.0; BLOCK * N];
+    let mut expected = got.clone();
+    let mut planar = vec![0.0; BLOCK * N];
+    let mut bus = MixBus::over(&mut planar, &mut got, BLOCK, N);
+    for offset in [1, 9, 3, 11] {
+        bus.add_lerp(&bands, &flat(&start), &flat(&end), f, offset..offset + 8);
+        for (i, &fraction) in f.iter().enumerate() {
+            for (b, band) in bands.iter().enumerate() {
+                for (k, (&a, &z)) in start[b].iter().zip(&end[b]).enumerate() {
+                    if a != 0.0 || z != 0.0 {
+                        expected[(offset + i) * N + k] +=
+                            band[offset + i] * (a * (1.0 - fraction) + z * fraction);
+                    }
+                }
+            }
+        }
+    }
+    bus.finish();
+    assert_eq!(bits(&got), bits(&expected));
+}

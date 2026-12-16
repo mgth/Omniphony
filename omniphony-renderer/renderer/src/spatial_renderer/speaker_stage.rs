@@ -464,6 +464,16 @@ impl<'a> MixBus<'a> {
         fractions: &[f32],
         range: Range<usize>,
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if range.len() == 8
+            && let Ok(f) = <&[f32; 8]>::try_from(fractions)
+            && std::is_x86_feature_detected!("avx")
+        {
+            // SAFETY: the CPU supports AVX. All loads and stores are
+            // bounded by the eight-element arrays in the helper.
+            unsafe { self.add_lerp_avx(bands, start, end, f, range.start) };
+            return;
+        }
         for ((band, start), end) in bands.iter().zip(start.bands()).zip(end.bands()) {
             let Some(band) = band.get(range.clone()) else {
                 continue;
@@ -478,6 +488,56 @@ impl<'a> MixBus<'a> {
                 };
                 for ((sum, &sample), &f) in row.iter_mut().zip(band).zip(fractions) {
                     *sum += sample * (g0 * (1.0 - f) + g1 * f);
+                }
+            }
+        }
+    }
+
+    /// The default ramp segment fits in one AVX register. Mix eight
+    /// adjacent samples per speaker, keeping band order and rounding.
+    /// Both endpoints change unpredictably during motion. Selecting the
+    /// old sum for silent speakers also preserves its exact zero sign.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx")]
+    fn add_lerp_avx(
+        &mut self,
+        bands: &[Vec<f32>],
+        start: &BandGains,
+        end: &BandGains,
+        fractions: &[f32; 8],
+        offset: usize,
+    ) {
+        use std::arch::x86_64::*;
+
+        // SAFETY: each loadu reads an array of eight contiguous f32s.
+        let right = unsafe { _mm256_loadu_ps(fractions.as_ptr()) };
+        let left = _mm256_sub_ps(_mm256_set1_ps(1.0), right);
+        let zero = _mm256_setzero_ps();
+        for ((band, start), end) in bands.iter().zip(start.bands()).zip(end.bands()) {
+            let Some(samples) = band.get(offset..).and_then(|b| b.first_chunk::<8>()) else {
+                continue;
+            };
+            // SAFETY: first_chunk checked all eight samples.
+            let signal = unsafe { _mm256_loadu_ps(samples.as_ptr()) };
+            for ((row, &g0), &g1) in self.rows().zip(start).zip(end) {
+                let Some(dst) = row.get_mut(offset..).and_then(|r| r.first_chunk_mut::<8>()) else {
+                    continue;
+                };
+                let from = _mm256_set1_ps(g0);
+                let to = _mm256_set1_ps(g1);
+                let silent = _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_EQ_OQ>(from, zero),
+                    _mm256_cmp_ps::<_CMP_EQ_OQ>(to, zero),
+                );
+                let gain = _mm256_add_ps(_mm256_mul_ps(from, left), _mm256_mul_ps(to, right));
+                // SAFETY: dst is an exclusive eight-element array. The
+                // unaligned operations allow any segment starting offset.
+                unsafe {
+                    let old = _mm256_loadu_ps(dst.as_ptr());
+                    let sum = _mm256_add_ps(old, _mm256_mul_ps(signal, gain));
+                    let keep = _mm256_and_ps(silent, old);
+                    let write = _mm256_andnot_ps(silent, sum);
+                    _mm256_storeu_ps(dst.as_mut_ptr(), _mm256_or_ps(keep, write));
                 }
             }
         }
