@@ -1896,7 +1896,7 @@ impl SpeakerRenderStage {
             key.crossover_type,
             key.fir_ratio,
         )?;
-        let crossover_filter_states = match &crossover_filter_bank {
+        let mut crossover_filter_states = match &crossover_filter_bank {
             Some(bank) => (0..filtered_channels.end)
                 .map(|channel| {
                     filtered_channels
@@ -1913,6 +1913,17 @@ impl SpeakerRenderStage {
             .iter()
             .map(|s| (s.freq_low, s.freq_high))
             .collect();
+        // Touch the channel buffers after the large table builds, just
+        // before handoff. Synchronous builds skip this extra work.
+        if let Some(CrossoverBank::Fir(bank)) = &crossover_filter_bank
+            && crate::background_pool::is_background()
+        {
+            for state in crossover_filter_states.iter_mut().flatten() {
+                if let CrossoverStates::Fir(state) = state {
+                    bank.warm_up(state);
+                }
+            }
+        }
         Ok(BandSet {
             key,
             topology,

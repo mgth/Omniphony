@@ -57,13 +57,18 @@ pub fn enter_background() {
     BACKGROUND.with(|b| b.set(true));
 }
 
+/// True for dedicated background workers, including the band builder.
+pub(crate) fn is_background() -> bool {
+    BACKGROUND.with(Cell::get)
+}
+
 /// Give a ready render thread another chance to run during a long
 /// table build. Linux can put an idle-class worker on the same core
 /// for a full time slice even while the renderer is runnable.
 #[inline]
 pub(crate) fn yield_if_background() {
     #[cfg(target_os = "linux")]
-    if BACKGROUND.with(Cell::get) {
+    if is_background() {
         std::thread::yield_now();
     }
 }
@@ -79,7 +84,7 @@ pub(crate) fn yield_if_background() {
 /// idle priority for good. The short-lived thread is lowered instead, and
 /// ends with the work.
 pub fn run_in_background<T: Send>(work: impl FnOnce() -> T + Send) -> T {
-    if BACKGROUND.with(Cell::get) {
+    if is_background() {
         return work();
     }
     std::thread::scope(|scope| {
@@ -103,7 +108,7 @@ pub fn run_in_background<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 /// A caller already on a rayon thread keeps its own pool: whoever installed
 /// it chose it (the thread-count invariance tests of the table sampler do).
 pub fn install<T: Send>(build: impl FnOnce() -> T + Send) -> T {
-    if rayon::current_thread_index().is_some() || !BACKGROUND.with(Cell::get) {
+    if rayon::current_thread_index().is_some() || !is_background() {
         return build();
     }
     pool().install(build)

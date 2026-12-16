@@ -327,9 +327,17 @@ impl ConvolutionPlan {
             "kernel has {partitions} partitions but the input history holds {}",
             input.capacity
         );
+        self.accumulate_spectra(input, &kernel.spectra, scratch);
+    }
+
+    fn accumulate_spectra(
+        &self,
+        input: &InputHistory,
+        spectra: &[Complex<f32>],
+        scratch: &mut OutputScratch,
+    ) {
         let acc = scratch.spec_acc.as_mut_slice();
         let (fdl, cap, newest) = (input.fdl.as_slice(), input.capacity, input.fdl_pos);
-        let spectra = kernel.spectra.as_slice();
         match self.mac {
             MacPath::Portable => multiply_accumulate(acc, fdl, cap, newest, spectra, self.bins),
             #[cfg(target_arch = "x86_64")]
@@ -423,6 +431,24 @@ impl ConvolutionPlan {
         self.finish(scratch, out);
     }
 
+    /// Single-kernel synthesis during FIR startup. Only the newest
+    /// `filled` spectra have been written since the input was created or
+    /// reset. With a finite kernel the remaining products are all zero.
+    pub(crate) fn synthesize_prefix(
+        &self,
+        input: &InputHistory,
+        kernel: &PartitionedKernel,
+        filled: usize,
+        scratch: &mut OutputScratch,
+        out: &mut [f32],
+    ) {
+        debug_assert_eq!(kernel.block, self.block);
+        debug_assert!(filled <= input.capacity);
+        scratch.clear();
+        self.accumulate_spectra(input, &kernel.spectra[..filled * self.bins], scratch);
+        self.finish(scratch, out);
+    }
+
     /// Like [`Self::synthesize`], but blending linearly from the output of
     /// `from` to the output of `to` across the block (see
     /// [`Self::finish_blend`]). Use it for the single block in which a kernel
@@ -451,6 +477,12 @@ impl OutputScratch {
 }
 
 impl PartitionedKernel {
+    pub(crate) fn is_finite(&self) -> bool {
+        self.spectra
+            .iter()
+            .all(|bin| bin.re.is_finite() && bin.im.is_finite())
+    }
+
     /// Kernel length in samples (before partitioning).
     #[inline]
     pub fn taps(&self) -> usize {
