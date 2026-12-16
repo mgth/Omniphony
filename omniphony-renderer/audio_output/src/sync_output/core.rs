@@ -236,6 +236,10 @@ impl OutputCore {
 
 /// Copy whole frames from a `src_ch`-wide buffer to a `dst_ch`-wide one.
 fn map_channels(src: &[f32], src_ch: usize, dst: &mut [f32], dst_ch: usize) {
+    if src_ch == dst_ch && src.len() == dst.len() {
+        dst.copy_from_slice(src);
+        return;
+    }
     let shared = src_ch.min(dst_ch);
     for (s, d) in src.chunks_exact(src_ch).zip(dst.chunks_exact_mut(dst_ch)) {
         d[..shared].copy_from_slice(&s[..shared]);
@@ -246,6 +250,14 @@ fn map_channels(src: &[f32], src_ch: usize, dst: &mut [f32], dst_ch: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matching_channels_copy_all_sample_bits() {
+        let src = [-0.0f32, 1.0, -0.5, 0.125];
+        let mut dst = [0.0; 4];
+        map_channels(&src, 2, &mut dst, 2);
+        assert_eq!(dst.map(f32::to_bits), src.map(f32::to_bits));
+    }
 
     #[test]
     fn channels_map_onto_wider_and_narrower_devices() {
