@@ -12,10 +12,9 @@
 //!   speaker stage's band worker, the HRIR and BRIR workers) call
 //!   [`enter_background`], and the pool their parallel loops run on is made
 //!   of such threads. On Linux they are in the scheduler's idle class
-//!   (`SCHED_IDLE`): they only get a CPU no other thread wants, and give it
-//!   up the moment one does, without finishing their time slice. A build then
-//!   costs the render thread nothing; on a machine kept busy by something
-//!   else, the build waits instead, and the previous set keeps rendering.
+//!   (`SCHED_IDLE`). Even so, a ready renderer can still lose a time
+//!   slice. Background gain-table builds periodically yield on Linux,
+//!   leaving the synchronous path and the render thread alone.
 //! - **One CPU spare.** The pool is one thread short of the CPUs (one thread
 //!   on a single CPU), which is the only protection where the idle class is
 //!   not applied (Windows, macOS).
@@ -56,6 +55,17 @@ fn pool() -> &'static rayon::ThreadPool {
 pub fn enter_background() {
     set_idle_priority();
     BACKGROUND.with(|b| b.set(true));
+}
+
+/// Give a ready render thread another chance to run during a long
+/// table build. Linux can put an idle-class worker on the same core
+/// for a full time slice even while the renderer is runnable.
+#[inline]
+pub(crate) fn yield_if_background() {
+    #[cfg(target_os = "linux")]
+    if BACKGROUND.with(Cell::get) {
+        std::thread::yield_now();
+    }
 }
 
 /// Run `work` at background priority on a thread of its own, and wait for
