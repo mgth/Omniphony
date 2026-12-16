@@ -623,7 +623,7 @@ impl StudioSpike {
             ),
             other => other.to_owned(),
         };
-        cmd::control_hrir_source(&self.host, value);
+        cmd::choose_hrir_source(&self.host, value);
     }
 
     fn distance_block(&mut self, ui: &mut Ui, doc: Option<&serde_json::Value>, path: BinauralPath) {

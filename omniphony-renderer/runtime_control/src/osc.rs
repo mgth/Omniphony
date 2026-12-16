@@ -150,6 +150,12 @@ impl ControlEffects {
     }
 }
 
+/// The highest linear gain a client may set on the master or a speaker:
+/// +12 dB, the bound the headphone ears already had (Studio's sliders stop at
+/// 2, +6 dB). Without it a client could drive every output as hard as a
+/// float carries, into the speakers and the listener's ears.
+pub const MAX_LINEAR_GAIN: f32 = renderer::live_params::MAX_LINEAR_GAIN;
+
 /// Validate and apply a master gain (linear) from any control address.
 ///
 /// `/control/gain` and `/control/realtime/master_gain` used to write the field
@@ -157,9 +163,10 @@ impl ControlEffects {
 /// negative gain went straight to the audio thread (and on to the config as a
 /// NaN dB value). Both now land here. Returns the applied gain, or `None` when
 /// the value is rejected (non-finite or negative: a negative linear gain is a
-/// polarity flip, never what a gain control means).
+/// polarity flip, never what a gain control means; or above
+/// [`MAX_LINEAR_GAIN`]).
 pub fn set_master_gain(control: &renderer::live_params::RendererControl, gain: f32) -> Option<f32> {
-    if !gain.is_finite() || gain < 0.0 {
+    if !renderer::live_params::is_settable_gain(gain) {
         log::warn!("OSC master gain: rejected value {gain}");
         return None;
     }
@@ -647,7 +654,12 @@ fn build_layout_speaker_from_patch(
         speaker.freq_high = freq_high.filter(|value| *value > 0.0);
     }
     if let Some(gain_db) = patch.gain_db.filter(|value| value.is_finite()) {
-        speaker.gain_db = gain_db.max(renderer::live_params::SPEAKER_GAIN_FLOOR_DB);
+        // Under the ceiling every gain path shares; the layout's dB is
+        // clamped into it, as the rest of a layout patch is.
+        speaker.gain_db = gain_db.clamp(
+            renderer::live_params::SPEAKER_GAIN_FLOOR_DB,
+            renderer::live_params::MAX_GAIN_DB,
+        );
     }
     speaker.correction_filter = patch
         .correction_filter
@@ -817,21 +829,38 @@ fn hybrid(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffect
     Some(effects)
 }
 
+/// The highest object index a control may name, plus one: above every
+/// stream's object count, so a mute set before its object appears is kept,
+/// while a sender cannot make the live map grow without bound.
+pub const MAX_OBJECT_INDEX: usize = 4096;
+
 /// `object/<index>/mute`; any other tail passes on.
 fn object(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffects> {
     let mut effects = ControlEffects::default();
     let rest = msg.addr.strip_prefix(osc_contract::CONTROL_OBJECT_PREFIX)?;
     if let Some(idx_str) = rest.strip_suffix("/mute") {
-        if let Ok(idx) = idx_str.parse::<usize>() {
+        if let Ok(idx) = idx_str.parse::<usize>().map_err(|_| ()).and_then(|idx| {
+            if idx < MAX_OBJECT_INDEX {
+                Ok(idx)
+            } else {
+                Err(())
+            }
+        }) {
             if let Some(muted) = parse_bool_arg(msg.args.first()) {
-                ctx.renderer
-                    .live
-                    .write()
-                    .objects
-                    .entry(idx)
-                    .or_default()
-                    .muted = muted;
-                ctx.renderer.mark_object_params_dirty();
+                // Unmuting an object nothing was set for changes nothing: no
+                // entry and no render update (the state is still published,
+                // for a client that thought otherwise).
+                let stored = {
+                    let mut live = ctx.renderer.live.write();
+                    let stored = muted || live.objects.contains_key(&idx);
+                    if stored {
+                        live.objects.entry(idx).or_default().muted = muted;
+                    }
+                    stored
+                };
+                if stored {
+                    ctx.renderer.mark_object_params_dirty();
+                }
                 // Transient, like a speaker mute: its own state address
                 // publishes it, and no Save is for it.
                 effects.broadcasts.push(BroadcastUpdate {
@@ -900,6 +929,33 @@ pub fn source_bounds_args(bounds: &renderer::live_params::SourceBounds) -> Vec<O
 }
 
 /// Gain-table chunking at both sizes (#680, step 3).
+#[cfg(test)]
+mod master_gain_tests {
+    use super::*;
+
+    /// A master gain is taken up to +12 dB, and refused past it, negative or
+    /// not a number; a refused value leaves the gain as it was.
+    #[test]
+    fn the_master_gain_is_bounded() {
+        let control = crate::test_support::fixture_control();
+        assert_eq!(set_master_gain(&control, 0.5), Some(0.5));
+        assert_eq!(
+            set_master_gain(&control, MAX_LINEAR_GAIN),
+            Some(MAX_LINEAR_GAIN)
+        );
+        for refused in [
+            MAX_LINEAR_GAIN + 0.01,
+            1000.0,
+            -0.1,
+            f32::NAN,
+            f32::INFINITY,
+        ] {
+            assert_eq!(set_master_gain(&control, refused), None, "{refused}");
+        }
+        assert_eq!(control.live.read().master_gain, MAX_LINEAR_GAIN);
+    }
+}
+
 #[cfg(test)]
 mod gaintable_chunk_tests {
     use super::*;
@@ -1184,6 +1240,45 @@ mod persistence_class_tests {
             BroadcastValue::Args(args) => assert_eq!(*args, source_bounds_args(&bounds)),
             other => panic!("source bounds echoed as {other:?}"),
         }
+    }
+
+    /// A speaker past the layout, an object index past any stream, or an
+    /// unmute of an object nothing was set for: nothing is stored, so a
+    /// sender cannot grow the live maps.
+    #[test]
+    fn controls_naming_nothing_store_nothing() {
+        let ctx = RuntimeControlContext::new(crate::test_support::fixture_control());
+        let send = |addr: &str, args: Vec<OscType>| {
+            let msg = OscMessage {
+                addr: addr.to_string(),
+                args,
+            };
+            apply_simple_osc_control(&msg, &ctx).expect("handled")
+        };
+        let past = ctx.renderer.editable_layout().speakers.len();
+        let effects = send(
+            osc_contract::CONTROL_CONFIG_SPEAKERS,
+            vec![OscType::String(format!(
+                r#"{{"speakerEdits":[{{"id":{past},"muted":true,"delayMs":2.5}},{{"id":1000000,"delayMs":1.0}}]}}"#
+            ))],
+        );
+        assert!(!effects.mark_dirty);
+        assert!(ctx.renderer.live.read().speakers.is_empty());
+
+        let mute = |idx: usize, on: i32| {
+            send(
+                &format!("{}{idx}/mute", osc_contract::CONTROL_OBJECT_PREFIX),
+                vec![OscType::Int(on)],
+            )
+        };
+        mute(MAX_OBJECT_INDEX, 1);
+        mute(usize::MAX, 1);
+        mute(7, 0);
+        assert!(ctx.renderer.live.read().objects.is_empty());
+        // One that may still appear is kept, and its unmute applies.
+        mute(MAX_OBJECT_INDEX - 1, 1);
+        mute(MAX_OBJECT_INDEX - 1, 0);
+        assert!(!ctx.renderer.live.read().objects[&(MAX_OBJECT_INDEX - 1)].muted);
     }
 
     /// Source bounds missing a side are refused whole: nothing changes.
@@ -1540,7 +1635,13 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
     if let Some(patch) = patch {
         let mut changed = false;
         if let Some(speaker_edits) = patch.speaker_edits {
+            let speakers = ctx.renderer.editable_layout().speakers.len();
             for speaker_patch in speaker_edits {
+                // A speaker of the layout only: an index past it would make
+                // a live entry, and a render update, for nothing.
+                if speaker_patch.id >= speakers {
+                    continue;
+                }
                 if let Some(delay_ms) = speaker_patch.delay_ms.map(|value| value.max(0.0)) {
                     ctx.renderer
                         .live
@@ -1807,7 +1908,7 @@ fn object_test_clip(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Con
             .sample_rate
             .load(std::sync::atomic::Ordering::Relaxed)
             .max(1);
-        match renderer::object_test::clip::load(&path, rate) {
+        match renderer::object_test::clip::load(&path, &ctx.renderer.stores(), rate) {
             Ok(clip) => {
                 let name = std::path::Path::new(&clip.path)
                     .file_name()

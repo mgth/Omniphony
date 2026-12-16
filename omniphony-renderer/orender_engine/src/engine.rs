@@ -50,6 +50,13 @@ pub struct OscOptions {
     /// Pre-subscribe the monitoring target to meter bundles (`render.osc_metering`),
     /// so it receives them without registering first.
     pub metering: bool,
+    /// Address the control port listens on: loopback unless the host or the
+    /// config opens it (`render.osc_bind`, see
+    /// [`crate::osc_settings::parse_osc_bind`]).
+    pub bind: std::net::Ipv4Addr,
+    /// Where the authenticated listener for clients on other machines
+    /// binds (`render.remote_control_port`); `None`, there is none.
+    pub remote_control: Option<std::net::SocketAddrV4>,
 }
 
 /// One block of rendered, interleaved multichannel `f32` PCM.
@@ -452,7 +459,7 @@ impl Engine {
 
         let target = SocketAddrV4::from_str(&format!("{}:{}", opts.host, opts.port_out))
             .map_err(|e| anyhow!("invalid OSC target {}:{}: {e}", opts.host, opts.port_out))?;
-        let mut sender = OscSender::new(target)?;
+        let mut sender = OscSender::listening_on(target, opts.bind)?;
         if opts.metering {
             sender.set_default_metering(true);
         }
@@ -460,6 +467,7 @@ impl Engine {
         if let Some(host) = host {
             sender.attach_host_handler(host);
         }
+        sender.set_remote_control(opts.remote_control);
         sender.start_listener(opts.port_in, true)?;
         // Helper poses never cross the OSC listener: they reach the clients'
         // `/state/head_pose` channel through this.
