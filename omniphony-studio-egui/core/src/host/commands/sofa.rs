@@ -156,13 +156,18 @@ pub struct LocalSofa {
 /// Parsing a big file is not free, so the result is cached in a JSON sidecar
 /// (`<file>.meta.json`) written next to the .sofa.
 pub fn file_meta(path: &Path) -> SofaMeta {
+    use crate::bounded_file::{self, FileKind};
     let sidecar = path.with_extension("sofa.meta.json");
-    if let Ok(bytes) = std::fs::read(&sidecar)
+    if let Ok(bytes) = bounded_file::read(&sidecar, FileKind::SofaMeta)
         && let Ok(meta) = serde_json::from_slice::<SofaMeta>(&bytes)
     {
         return meta;
     }
-    let meta = match sofar::reader::Sofar::open(path) {
+    // Bounded like any file the user names: a FIFO or a device in the cache
+    // folder is refused (no metadata) rather than read until it ends.
+    let parsed = bounded_file::read(path, FileKind::Sofa)
+        .and_then(|bytes| sofar::reader::Sofar::open_data(bytes).map_err(|e| e.to_string()));
+    let meta = match parsed {
         Ok(sofa) => {
             let attrs = &sofa.hrtf().attributes;
             let get = |k: &str| attrs.get(k).cloned().unwrap_or_default();
@@ -175,7 +180,7 @@ pub fn file_meta(path: &Path) -> SofaMeta {
         Err(_) => SofaMeta::default(),
     };
     if let Ok(bytes) = serde_json::to_vec(&meta) {
-        let _ = std::fs::write(&sidecar, bytes);
+        let _ = bounded_file::write_replacing(&sidecar, &bytes);
     }
     meta
 }
@@ -255,7 +260,9 @@ pub fn import_local(dir: &Path, src: &Path) -> Result<PathBuf, String> {
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let dest = dir.join(&name);
-    std::fs::copy(src, &dest).map_err(|e| format!("copy {}: {e}", src.display()))?;
+    // A regular file of at most the SOFA limit, as every file the user names
+    // (`bounded_file`): a FIFO is refused rather than waited on.
+    crate::bounded_file::copy(src, crate::bounded_file::FileKind::Sofa, &dest)?;
     let _ = std::fs::remove_file(dest.with_extension("sofa.meta.json"));
     Ok(dest)
 }
@@ -359,10 +366,13 @@ pub fn upload_to_renderer(
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let data = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    // A regular file of at most the engine's upload limit, read no further
+    // than that (`bounded_file`): a FIFO or device in the cache is refused,
+    // not read until it ends.
+    let data = crate::bounded_file::read(path, crate::bounded_file::FileKind::Sofa)?;
     let total = data.len();
-    if total == 0 || total > (1 << 30) {
-        return Err(format!("bad file size: {total}"));
+    if total == 0 {
+        return Err(format!("{}: empty file", path.display()));
     }
     const STALLED: &str = "upload stalled: the renderer link stopped taking data";
     const SUPERSEDED: &str = "not uploaded: another upload was started meanwhile";
@@ -1238,5 +1248,45 @@ mod tests {
     fn sizes_switch_unit_at_a_megabyte() {
         assert_eq!(human_size(1024 * 1024), "1.0 MB");
         assert_eq!(human_size(512 * 1024), "512 kB");
+    }
+
+    /// The SOFA readers take bounded regular files (`bounded_file`): a FIFO
+    /// in the cache, or picked for import, is refused without waiting for a
+    /// writer, and a link to a real set still reads.
+    #[cfg(unix)]
+    #[test]
+    fn sofa_readers_refuse_a_fifo_and_follow_a_link() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../omniphony-renderer/renderer/tests/sofa");
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let fifo = dir.path().join("pipe.sofa");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path; mkfifo only creates the node.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let link = dir.path().join("linked.sofa");
+        std::os::unix::fs::symlink(fixtures.join("Pulse.sofa"), &link).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (fifo2, cache2) = (fifo.clone(), cache.clone());
+        std::thread::spawn(move || {
+            let meta = file_meta(&fifo2);
+            let import = import_local(&cache2, &fifo2);
+            let _ = tx.send((meta, import));
+        });
+        let (meta, import) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a FIFO named like a SOFA set must not block its readers");
+        assert!(meta.license.is_empty());
+        let err = import.unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(!cache.join("pipe.sofa").exists());
+
+        assert!(!file_meta(&link).license.is_empty());
+        let imported = import_local(&cache, &link).unwrap();
+        assert_eq!(
+            std::fs::read(&imported).unwrap(),
+            std::fs::read(fixtures.join("Pulse.sofa")).unwrap()
+        );
     }
 }
