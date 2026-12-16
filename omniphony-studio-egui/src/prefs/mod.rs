@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::host::json_store;
 use crate::panels::diag_plot::DiagPlotPrefs;
+use crate::panels::lists::StaticObjectsPrefs;
 use crate::panels::object_test::ObjectTestPrefs;
 use crate::panels::updates::UpdatePrefs;
 use crate::ui::layout::OverlayLayout;
@@ -32,6 +33,8 @@ pub struct Prefs {
     pub locale: Option<String>,
     /// The `objectTest.*` keys of the injection editor.
     pub object_test: ObjectTestPrefs,
+    /// The "mute static objects" tool's hold.
+    pub static_objects: StaticObjectsPrefs,
     /// The `diagPlot.*` keys of the diagnostics plot.
     pub diag_plot: DiagPlotPrefs,
     /// The `omniphony.updateCheck.*` keys of the release check.

@@ -189,6 +189,7 @@ pub fn move_events(n_objects: usize, seed_round: u64) -> Vec<SpatialChannelEvent
                     (pseudo(p ^ 0x2222).abs()) as f64,
                 ]),
                 sample_pos: Some(0),
+                object_id: None,
             }
         })
         .collect()
@@ -219,6 +220,7 @@ pub fn drift_events(n_objects: usize, seed_round: u64) -> Vec<SpatialChannelEven
                 size: Some([0.0, 0.0, 0.0]),
                 position: Some([az.sin(), az.cos(), (ch % 5) as f64 * 0.25]),
                 sample_pos: Some(0),
+                object_id: None,
             }
         })
         .collect()
@@ -477,6 +479,7 @@ pub fn render_single_object_binaural_at(
         size: Some([0.0, 0.0, 0.0]),
         position: Some(position),
         sample_pos: Some(0),
+        object_id: None,
     }];
 
     let mut buf = Vec::new();
