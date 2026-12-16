@@ -66,8 +66,9 @@ pub(super) fn sleep(next_s: f64, now_s: f64, cap: Duration) {
     std::thread::sleep(wait);
 }
 
-/// Give the callback time to publish. If it is late, back off between
-/// checks and fall back to the idle interval when the clock stops.
+/// Give the callback time to publish. During a short scheduler stall
+/// the graph can catch up with back-to-back reads. Keep checking
+/// promptly for 3 ms, then back off if the clock has stopped.
 pub(super) fn delay(next_s: f64, now_s: f64, ceiling: Duration) -> Duration {
     const MARGIN: f64 = 50e-6;
     let ahead = next_s - now_s;
@@ -77,7 +78,7 @@ pub(super) fn delay(next_s: f64, now_s: f64, ceiling: Duration) -> Duration {
     let wait = if ahead > 0.0 {
         ahead + MARGIN
     } else {
-        (-ahead * 0.5).max(MARGIN)
+        ((-ahead - 0.003) * 0.5).max(MARGIN)
     };
     Duration::from_secs_f64(wait.min(ceiling.as_secs_f64()))
 }
@@ -105,6 +106,8 @@ mod tests {
         }
         assert_eq!(delay(1.0005, 1.0, cap), Duration::from_micros(550));
         assert_eq!(delay(1.0, 1.0, cap), Duration::from_micros(50));
-        assert_eq!(delay(0.999, 1.0, cap), Duration::from_micros(500));
+        assert_eq!(delay(0.998, 1.0, cap), Duration::from_micros(50));
+        assert_eq!(delay(0.996, 1.0, cap), Duration::from_micros(500));
+        assert_eq!(delay(0.992, 1.0, cap), cap);
     }
 }
