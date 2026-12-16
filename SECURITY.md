@@ -67,11 +67,13 @@ What the project protects, so a report can say which promise it breaks:
 - **The Windows service** runs under its own virtual account
   (`NT SERVICE\omniphony-renderer`), never LocalSystem.
 - **Input files** (SOFA, WAV, layouts, filters, scripts) are read by the
-  engine as bounded regular files and parsed defensively. Studio parses them
-  defensively too, but some of its readers do not bound their size or refuse
-  what is not a regular file yet: layout files (`load_layout_file`, and
-  `load_layouts` at startup), SOFA metadata (`sofa::file_meta`) and the SOFA
-  upload to engines before contract revision 13 (`upload_to_renderer`). On
-  the user's own machine these read only what the user points Studio at. A
-  malformed file should never crash the engine or Studio. If one does, report
-  it.
+  engine as bounded regular files and parsed defensively. Studio reads the
+  files the user points it at the same way: a regular file only, opened
+  without waiting on a pipe, and parsed defensively. What it reads whole
+  (layouts, SOFA sets and their metadata, the `--cjk-font` file) is refused
+  past a size limit per kind (`bounded_file`). What it uploads into the
+  engine's file stores is read from disk as it is sent, never held whole,
+  and the engine refuses what is larger than the store takes. A malformed
+  file should never crash the engine or Studio, and a pipe, a device or an
+  oversized file named as an input should never hang Studio or exhaust its
+  memory. If one does, report it.
