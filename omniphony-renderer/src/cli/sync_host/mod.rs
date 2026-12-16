@@ -239,6 +239,8 @@ struct Device {
     mapping: OutputChannelMapping,
     /// The rate the device runs at: the stream's, or the one asked for.
     device_rate: u32,
+    /// Included in the device's reported demand, in source frames.
+    lookahead: f64,
 }
 
 /// The file the run writes. One for the run, shared by its epochs: a capture
@@ -1481,13 +1483,22 @@ impl Epoch {
         // A callback could have run since pump_pending. Read its hint
         // before checking whether it freed space or raised the limit.
         let next = self.telemetry.next_cycle_s();
-        let limit = paced_level(
-            self.pace_limit_frames,
-            self.telemetry.snapshot().paced_demand_frames,
-        );
-        let cap = device.producer.capacity();
-        if cap - device.producer.free() >= limit.min(cap) {
-            std::thread::sleep(cycle_wait::delay(next, reference_now_s(), ceiling));
+        let demand = self.telemetry.paced_demand_frames();
+        let limit = paced_level(self.pace_limit_frames, demand);
+        let capacity = device.producer.capacity();
+        let level = capacity - device.producer.free();
+        if level >= limit.min(capacity) {
+            let cap = cycle_wait::initial_cap(next, self.started, ceiling);
+            let now = reference_now_s();
+            let hint = cycle_wait::refill_hint(
+                next,
+                now,
+                level,
+                demand,
+                device.lookahead,
+                device.format.rate,
+            );
+            cycle_wait::sleep(hint, now, cap);
         }
     }
 
@@ -1501,10 +1512,7 @@ impl Epoch {
         if !self.paced {
             return;
         }
-        let limit = paced_level(
-            self.pace_limit_frames,
-            self.telemetry.snapshot().paced_demand_frames,
-        );
+        let limit = paced_level(self.pace_limit_frames, self.telemetry.paced_demand_frames());
         if limit > self.pace_limit_frames && !std::mem::replace(&mut self.pace_raised, true) {
             log::info!(
                 "sync host: the latency target ({:.0} ms) is shorter than two cycles of the \
@@ -1662,6 +1670,7 @@ fn start_device(
     }
     core_config.servo.realign_threshold_s = settings.realign_threshold_ms / 1e3;
     core_config.servo.target_latency_s = ctx.target_ms / 1e3;
+    let lookahead = core_config.servo.resampler_lookahead_frames;
     let core = OutputCore::new(
         core_config,
         consumer,
@@ -1686,6 +1695,7 @@ fn start_device(
             format,
             mapping,
             device_rate,
+            lookahead,
         },
         pace_limit,
     ))

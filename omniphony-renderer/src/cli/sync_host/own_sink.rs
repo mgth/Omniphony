@@ -650,11 +650,9 @@ fn pump(
                     return;
                 }
             }
-            thread::sleep(super::cycle_wait::delay(
-                next_s,
-                super::reference_now_s(),
-                Duration::from_millis(5),
-            ));
+            let cap =
+                super::cycle_wait::initial_cap(next_s, last_data_at, Duration::from_millis(5));
+            super::cycle_wait::sleep(next_s, super::reference_now_s(), cap);
             continue;
         }
         let s = stamp[0];

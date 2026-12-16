@@ -3,7 +3,68 @@
 //! The ceiling is also the old polling interval, so a stopped clock or
 //! a change of quantum cannot leave the host waiting a whole long cycle.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Before the first timestamp, briefly cover short periods too.
+/// An idle graph goes back to its normal polling interval.
+pub(super) fn initial_cap(next_s: f64, started: Instant, cap: Duration) -> Duration {
+    if next_s == 0.0 && started.elapsed() < Duration::from_millis(32) {
+        cap.min(Duration::from_micros(500))
+    } else {
+        cap
+    }
+}
+
+/// A full ring with four demands in reserve can cover two reads and
+/// still have the normal two-cycle minimum left. Only group short cycles
+/// that fit inside the existing wait budget. Demand is a high-water mark
+/// in source frames, including the resampler's lookahead.
+pub(super) fn refill_hint(
+    next_s: f64,
+    now_s: f64,
+    level: usize,
+    demand: f64,
+    lookahead: f64,
+    rate: u32,
+) -> f64 {
+    let period = (demand - lookahead) / f64::from(rate);
+    if next_s > now_s && level as f64 > 4.0 * demand && period > 0.0 && period <= 0.00095 {
+        next_s + period
+    } else {
+        next_s
+    }
+}
+
+/// On Linux the reference clock is CLOCK_MONOTONIC. If the thread is
+/// descheduled between reading the clock and entering the kernel, that
+/// time already counts towards the wait.
+pub(super) fn sleep(next_s: f64, now_s: f64, cap: Duration) {
+    let wait = delay(next_s, now_s, cap);
+    #[cfg(target_os = "linux")]
+    if let Ok(until) = Duration::try_from_secs_f64(now_s + wait.as_secs_f64())
+        && let Ok(seconds) = libc::time_t::try_from(until.as_secs())
+    {
+        let ts = libc::timespec {
+            tv_sec: seconds,
+            tv_nsec: until.subsec_nanos() as _,
+        };
+        // SAFETY: ts is initialized and lives throughout the call. Absolute
+        // sleeps do not need a remaining-time buffer.
+        let result = unsafe {
+            libc::clock_nanosleep(
+                libc::CLOCK_MONOTONIC,
+                libc::TIMER_ABSTIME,
+                &ts,
+                std::ptr::null_mut(),
+            )
+        };
+        if result == 0 || result == libc::EINTR {
+            // A signal also returns control to the caller to recheck work.
+            return;
+        }
+    }
+    std::thread::sleep(wait);
+}
 
 /// Give the callback time to publish. If it is late, back off between
 /// checks and fall back to the idle interval when the clock stops.
@@ -24,6 +85,17 @@ pub(super) fn delay(next_s: f64, now_s: f64, ceiling: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_full_reserve_can_cover_an_extra_short_cycle() {
+        let hint = |now, level, demand| refill_hint(1.0, now, level, demand, 32.0, 48_000);
+        assert_eq!(hint(0.999, 480, 72.0), 1.0 + 40.0 / 48_000.0);
+        assert_eq!(hint(0.999, 288, 72.0), 1.0);
+        assert_eq!(hint(0.999, 145, 72.0), 1.0);
+        assert_eq!(hint(1.001, 480, 72.0), 1.0);
+        assert_eq!(hint(0.999, 480, 0.0), 1.0);
+        assert_eq!(hint(0.999, 2048, 160.0), 1.0);
+    }
 
     #[test]
     fn wait_is_bounded_even_across_a_stopped_or_invalid_clock() {

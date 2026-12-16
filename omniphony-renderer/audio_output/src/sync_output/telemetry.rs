@@ -148,6 +148,12 @@ impl SyncTelemetry {
         self.short_reads.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Largest device-paced read including lookahead, in source frames.
+    /// The refill loop needs only this counter from the snapshot.
+    pub fn paced_demand_frames(&self) -> f64 {
+        get(&self.paced_demand_frames)
+    }
+
     pub fn snapshot(&self) -> SyncSnapshot {
         let latency = get(&self.latency_ms);
         let target = get(&self.target_ms);
@@ -166,7 +172,7 @@ impl SyncTelemetry {
             source_rephases: self.source_rephases.load(Ordering::Relaxed),
             clock_mismatch: self.clock_mismatch.load(Ordering::Relaxed) != 0,
             short_reads: self.short_reads.load(Ordering::Relaxed),
-            paced_demand_frames: get(&self.paced_demand_frames),
+            paced_demand_frames: self.paced_demand_frames(),
         }
     }
 }
