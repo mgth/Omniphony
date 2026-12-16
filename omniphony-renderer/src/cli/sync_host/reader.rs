@@ -109,6 +109,8 @@ pub struct Capture {
     pub stats: Arc<ReaderStats>,
     stop: Arc<AtomicBool>,
     threads: Vec<thread::JoinHandle<()>>,
+    /// The dedicated reader, including an unjoined stdin reader.
+    reader: Option<thread::Thread>,
     /// The latency the capture tells its player (ns), for one that does
     /// (the `own` sink): written by the host, read by the capture.
     advertised_latency_ns: Arc<AtomicI64>,
@@ -126,6 +128,7 @@ impl Capture {
             stats,
             stop,
             threads: Vec::new(),
+            reader: None,
             advertised_latency_ns: Arc::new(AtomicI64::new(0)),
             paced: Arc::new(AtomicBool::new(false)),
             queued: Arc::new(AtomicUsize::new(0)),
@@ -138,7 +141,18 @@ impl Capture {
     /// is held back by the pipe; a followed one never waits, and drops what
     /// the host is too slow for.
     pub fn set_paced(&self, paced: bool) {
-        self.paced.store(paced, Ordering::Relaxed);
+        if self.paced.load(Ordering::Relaxed) != paced {
+            self.paced.store(paced, Ordering::Relaxed);
+            if !paced {
+                self.wake_reader();
+            }
+        }
+    }
+
+    fn wake_reader(&self) {
+        if let Some(reader) = &self.reader {
+            reader.unpark();
+        }
     }
 
     /// The cell the capture reads the latency to advertise from.
@@ -164,31 +178,37 @@ impl Capture {
             None => return Err(RecvTimeoutError::Disconnected),
         };
         if matches!(msg, ReaderMsg::Chunk { .. }) {
-            // One less waiting, never below none (a discard may have zeroed
-            // the count under a chunk already on its way).
-            let mut queued = self.queued.load(Ordering::Relaxed);
-            while queued > 0 {
-                match self.queued.compare_exchange_weak(
-                    queued,
-                    queued - 1,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(now) => queued = now,
-                }
-            }
+            self.taken(1);
         }
         Ok(msg)
+    }
+
+    /// Hand space back only for chunks actually removed. A reader can
+    /// already have reserved a slot for its next send during a discard.
+    /// The own sink sends uncounted chunks, so zero stays zero.
+    fn taken(&self, count: usize) {
+        if count == 0 || self.reader.is_none() {
+            return;
+        }
+        let before = self.queued.fetch_sub(count, Ordering::Relaxed);
+        if before >= PACED_QUEUE_CHUNKS
+            && before - count < PACED_QUEUE_CHUNKS
+            && self.paced.load(Ordering::Relaxed)
+        {
+            self.wake_reader();
+        }
     }
 
     /// Discard what is queued (standby: nothing is played, and the capture
     /// must not fill its queue).
     pub fn discard_pending(&self) {
         if let Some(rx) = &self.rx {
-            while rx.try_recv().is_ok() {}
+            let mut chunks = 0;
+            while let Ok(msg) = rx.try_recv() {
+                chunks += usize::from(matches!(msg, ReaderMsg::Chunk { .. }));
+            }
+            self.taken(chunks);
         }
-        self.queued.store(0, Ordering::Relaxed);
     }
 }
 
@@ -196,6 +216,7 @@ impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.rx = None;
+        self.wake_reader();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
@@ -276,6 +297,7 @@ fn spawn_read_loop(
             },
         )
     })?;
+    capture.reader = Some(thread.thread().clone());
     if join {
         capture.own(thread);
     }
@@ -485,8 +507,10 @@ fn read_loop(
         if paced_now && queued.load(Ordering::Relaxed) >= PACED_QUEUE_CHUNKS {
             // The host has not taken what was read: read no further. The
             // silence that ends a FIFO's stream is not counted meanwhile.
+            // The token also covers space returned between the test
+            // above and park. Recheck on every wake, including shutdown.
+            thread::park_timeout(Duration::from_millis(u64::from(POLL_MS)));
             last_data = reference_now_s();
-            thread::sleep(Duration::from_millis(2));
             continue;
         }
         let n = match source.read(&mut buf, POLL_MS) {
@@ -682,6 +706,46 @@ mod tests {
             }
         }
         assert_eq!(total, CHUNK_BYTES * 20);
+        assert_eq!(capture.stats.chunks_dropped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn discard_preserves_a_chunk_reserved_but_not_yet_sent() {
+        let (tx, rx) = sync_channel(4);
+        let mut capture = Capture::new(rx, Arc::default(), Arc::default());
+        capture.reader = Some(thread::current());
+        let chunk = || ReaderMsg::Chunk {
+            t: 1.0,
+            bytes: vec![1],
+            transport: None,
+            skipped: 0,
+        };
+        capture.queued.store(2, Ordering::Relaxed);
+        tx.send(ReaderMsg::Start).unwrap();
+        tx.send(chunk()).unwrap();
+        capture.discard_pending();
+        assert_eq!(capture.queued.load(Ordering::Relaxed), 1);
+        tx.send(chunk()).unwrap();
+        assert!(matches!(next(&capture), Some(ReaderMsg::Chunk { .. })));
+        assert_eq!(capture.queued.load(Ordering::Relaxed), 0);
+        capture.reader = None;
+    }
+
+    #[test]
+    fn ending_pacing_resumes_a_reader_without_taking_a_chunk() {
+        let bytes = CHUNK_BYTES * 8;
+        let file = scratch_file("unpace.bin", &vec![7u8; bytes]);
+        let capture = spawn_file_reader(&file.0).unwrap();
+        let start = std::time::Instant::now();
+        while capture.queued.load(Ordering::Relaxed) < PACED_QUEUE_CHUNKS {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
+        capture.set_paced(false);
+        while capture.stats.bytes_read.load(Ordering::Relaxed) < bytes as u64 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(capture.stats.chunks_dropped.load(Ordering::Relaxed), 0);
     }
 
