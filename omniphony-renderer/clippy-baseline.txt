@@ -7,7 +7,7 @@
 # and commit this file with the change.
 #
 # toolchain: 1.99.0
-# total: 201
+# total: 200
 #
 # crate lint count
 audio_input clippy::too_many_arguments 1
@@ -39,7 +39,6 @@ renderer clippy::doc_lazy_continuation 1
 renderer clippy::get_first 1
 renderer clippy::identity_op 1
 renderer clippy::int_plus_one 1
-renderer clippy::large_enum_variant 1
 renderer clippy::len_without_is_empty 1
 renderer clippy::let_and_return 1
 renderer clippy::manual_checked_ops 2

@@ -83,7 +83,10 @@ pub(super) struct BandSet {
     crossover_filter_bank: Option<CrossoverBank>,
     /// The facts about that bank, published on the control when the set is
     /// installed: a set that is dropped instead must not be advertised.
-    crossover_info: CrossoverInfo,
+    crossover_info: Option<CrossoverInfo>,
+    /// Fresh alignment delays for the direct channels preceding the
+    /// filtered range. New routes still get their delay on first use.
+    bed_delays: Vec<Option<IntegerDelay>>,
     /// Fresh filter memory for that bank, for the channels that were being
     /// filtered when the set was asked for: allocated with the set, so the
     /// first block mixed on it does not (the FIR engine's is large).
@@ -1727,7 +1730,7 @@ impl SpeakerRenderStage {
                     self.install_synchronously(control, set);
                     installed = true;
                 } else {
-                    self.worker.retire(Box::new(set));
+                    self.worker.retire(set);
                 }
             }
             Some(Finished::Failed(failed)) => {
@@ -1770,7 +1773,7 @@ impl SpeakerRenderStage {
             )?;
             self.worker
                 .seed(Arc::clone(topology), set.render_bands.clone());
-            self.install_synchronously(control, set);
+            self.install_synchronously(control, Box::new(set));
             self.requested = None;
             return Ok(true);
         }
@@ -1833,56 +1836,54 @@ impl SpeakerRenderStage {
             .position(Option::is_some)
         {
             Some(first) => first..self.crossover_filter_states.len(),
-            None => 0..0,
+            // With only direct routes there may still be alignment
+            // delays to prepare, even though no channel is filtered.
+            None => self.bed_delays.len()..self.bed_delays.len(),
         }
     }
 
     /// Drop the remembered failure, its topology freed by the worker.
     fn forget_failure(&mut self) {
         if let Some(failed) = self.failed.take() {
-            self.worker.retire(Box::new(failed));
+            self.worker.retire_failure(failed);
         }
     }
 
-    fn install_synchronously(&mut self, control: &RendererControl, set: BandSet) {
+    fn install_synchronously(&mut self, control: &RendererControl, set: Box<BandSet>) {
         let grid = set.topology.grid;
         self.install(set, |info| {
-            control.set_crossover_info(info);
+            control.exchange_crossover_info(info);
             control.note_installed_grid(grid);
         });
     }
 
-    /// Swap `set` in, publish its crossover facts, reset the state tied to
-    /// the bands it replaces, and hand the replaced bands to the worker to
-    /// free.
-    fn install(&mut self, set: BandSet, publish: impl FnOnce(CrossoverInfo)) {
-        let BandSet {
-            key,
-            topology,
-            render_bands,
-            band_scratches,
-            crossover_filter_bank,
-            crossover_info,
-            crossover_filter_states,
-            unified_table,
-            speaker_freq_ranges,
-        } = set;
-        // A superseded build must never advertise its grid or bank.
-        publish(crossover_info);
+    /// The worker's box makes the return trip carrying the replaced buffers.
+    /// This also keeps frees of the old or duplicate crossover facts off the
+    /// render thread.
+    fn install(&mut self, mut set: Box<BandSet>, publish: impl FnOnce(&mut Option<CrossoverInfo>)) {
+        use std::mem::swap;
+        publish(&mut set.crossover_info);
         self.forget_failure();
-        // The filter memory goes with the bank it was made for: the replaced
-        // one is freed by the worker with the rest, the new one came built.
-        let replaced = (
-            self.built_topology.replace(topology),
-            std::mem::replace(&mut self.render_bands, render_bands),
-            std::mem::replace(&mut self.band_scratches, band_scratches),
-            std::mem::replace(&mut self.crossover_filter_bank, crossover_filter_bank),
-            std::mem::replace(&mut self.crossover_filter_states, crossover_filter_states),
-            std::mem::replace(&mut self.unified_table, unified_table),
-            std::mem::replace(&mut self.speaker_freq_ranges, speaker_freq_ranges),
+        // Only the synchronous first install lacks a previous topology.
+        let topology = self
+            .built_topology
+            .get_or_insert_with(|| Arc::clone(&set.topology));
+        swap(topology, &mut set.topology);
+        swap(&mut self.render_bands, &mut set.render_bands);
+        swap(&mut self.band_scratches, &mut set.band_scratches);
+        swap(
+            &mut self.crossover_filter_bank,
+            &mut set.crossover_filter_bank,
         );
-        self.worker.retire(Box::new(replaced));
-        self.built = Some(key);
+        swap(
+            &mut self.crossover_filter_states,
+            &mut set.crossover_filter_states,
+        );
+        swap(&mut self.unified_table, &mut set.unified_table);
+        swap(&mut self.speaker_freq_ranges, &mut set.speaker_freq_ranges);
+        swap(&mut self.bed_delays, &mut set.bed_delays);
+        self.built = Some(set.key);
+        self.worker.retire(set);
         // Gains kept for the next block are those of the bands being replaced.
         self.drop_gain_carries();
         // The table identity already rules a stale cell out; emptying the
@@ -1890,7 +1891,6 @@ impl SpeakerRenderStage {
         self.table_caches
             .iter_mut()
             .for_each(CornerCache::invalidate);
-        self.bed_delays.clear();
         self.test_filter_states = None;
         self.test_direct_bank = None;
         self.object_test_filter_states = None;
@@ -1983,6 +1983,14 @@ impl SpeakerRenderStage {
             key.crossover_type,
             key.fir_ratio,
         )?;
+        // The previous bank's delay lines must not leak samples into
+        // this one. Prepare silent rings alongside the new filter states.
+        let bed_delays = match &crossover_filter_bank {
+            Some(bank) if bank.latency_samples() > 0 => (0..filtered_channels.start)
+                .map(|_| Some(IntegerDelay::new(bank.latency_samples())))
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut crossover_filter_states = match &crossover_filter_bank {
             Some(bank) => (0..filtered_channels.end)
                 .map(|channel| {
@@ -2017,7 +2025,8 @@ impl SpeakerRenderStage {
             render_bands,
             band_scratches,
             crossover_filter_bank,
-            crossover_info,
+            crossover_info: Some(crossover_info),
+            bed_delays,
             crossover_filter_states,
             unified_table,
             speaker_freq_ranges,

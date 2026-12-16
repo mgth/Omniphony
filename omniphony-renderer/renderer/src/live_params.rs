@@ -2704,6 +2704,11 @@ impl RendererControl {
     /// install can call this unconditionally without re-broadcast churn (a
     /// bank swap is rare: topology or engine flip).
     pub fn set_crossover_info(&self, info: CrossoverInfo) {
+        self.exchange_crossover_info(&mut Some(info));
+    }
+
+    /// Return displaced or duplicate facts to the caller for reclamation.
+    pub(crate) fn exchange_crossover_info(&self, info: &mut Option<CrossoverInfo>) {
         self.publish_crossover(self.crossover_info.lock(), info);
     }
 
@@ -2713,14 +2718,14 @@ impl RendererControl {
     pub(crate) fn try_band_publication(
         &self,
         grid: Option<crate::evaluation_grid::EvaluationGrid>,
-    ) -> Option<impl FnOnce(CrossoverInfo) + '_> {
+    ) -> Option<impl FnOnce(&mut Option<CrossoverInfo>) + '_> {
         let crossover = self.crossover_info.try_lock()?;
         let installed = if grid.is_some() {
             Some(self.grid.installed.try_lock()?)
         } else {
             None
         };
-        Some(move |info| {
+        Some(move |info: &mut Option<CrossoverInfo>| {
             if let Some(mut slot) = installed {
                 *slot = grid;
             }
@@ -2731,10 +2736,10 @@ impl RendererControl {
     fn publish_crossover(
         &self,
         mut guard: parking_lot::MutexGuard<'_, Option<CrossoverInfo>>,
-        info: CrossoverInfo,
+        info: &mut Option<CrossoverInfo>,
     ) {
-        if guard.as_ref() != Some(&info) {
-            *guard = Some(info);
+        if info.is_some() && *guard != *info {
+            std::mem::swap(&mut *guard, info);
             drop(guard);
             self.bump_live_state();
         }

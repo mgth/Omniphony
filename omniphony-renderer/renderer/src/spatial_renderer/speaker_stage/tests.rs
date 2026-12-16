@@ -1636,8 +1636,28 @@ fn a_busy_grid_leaves_both_publications_untouched() {
     assert!(r.control.try_band_publication(None).is_some());
     drop(locked);
     assert_eq!(r.control.crossover_info(), before);
-    r.control.try_band_publication(Some(grid)).unwrap()(before.unwrap());
+    let mut duplicate = before.clone();
+    r.control.try_band_publication(Some(grid)).unwrap()(&mut duplicate);
+    assert_eq!(duplicate, before);
     assert_eq!(r.control.installed_grid(), Some(grid));
+}
+
+#[test]
+fn band_publication_returns_displaced_and_duplicate_buffers() {
+    let r = build_table_renderer(true, true);
+    let mut next = r.control.crossover_info().unwrap();
+    next.cutoffs_hz = vec![400.0, 1800.0];
+    next.bands = 3;
+    r.control.set_crossover_info(next.clone());
+    let mut duplicate = Some(next.clone());
+    let ptr = duplicate.as_ref().unwrap().cutoffs_hz.as_ptr();
+    r.control.try_band_publication(None).unwrap()(&mut duplicate);
+    assert_eq!(duplicate.unwrap().cutoffs_hz.as_ptr(), ptr);
+    let mut replacement = Some(next.clone());
+    replacement.as_mut().unwrap().cutoffs_hz[1] = 1900.0;
+    r.control.try_band_publication(None).unwrap()(&mut replacement);
+    assert_eq!(replacement, Some(next));
+    assert_eq!(r.control.crossover_info().unwrap().cutoffs_hz[1], 1900.0);
 }
 
 #[test]
