@@ -288,10 +288,28 @@ enabled, which the installer does not do.
   no elevation. Studio does not recognise it as a service (`orender.rs:483-500`
   queries the SCM only), but its watchdog still finds the port held and does
   not start a second renderer (`watchdog.rs:93-95`, `:166-168`).
-- A Windows service starts before logon, under LocalSystem in session 0:
-  `%LOCALAPPDATA%` is the system profile's, so the bridge must sit next to
-  `orender.exe`; the config is shared through `%ProgramData%`, which was made
-  machine-wide for this case. Audio output from session 0 is untested in this
+- A Windows service starts before logon, in session 0, under its own
+  virtual account `NT SERVICE\omniphony-renderer` — never LocalSystem —
+  whose token keeps only `SeChangeNotifyPrivilege` and
+  `SeCreateGlobalPrivilege` (`sc privs`). The config it reads is shared
+  through `%ProgramData%`, which every account may write, and names the
+  native libraries it loads; it also takes controls from any local process.
+  As LocalSystem that was SYSTEM for any local user. On its own account,
+  without `SeImpersonatePrivilege`, it is no more than that account. The
+  installer and Studio's "Install service" both set it, and give the account
+  write access to the config directory; a service that cannot be moved off
+  LocalSystem is removed. A per-machine upgrade moves a service it finds
+  there whether or not `/SERVICE` is repeated, keeps its start type and its
+  arguments, points it at the `orender.exe` it installs (the one Studio
+  registered may be an earlier release's, in a folder the installer does
+  not update, which would otherwise go on running with that release's
+  listeners), and reads the binary and the account back before starting it
+  again; it
+  waits for a service it stopped to be running again, for as long as the
+  service's own start hint allows (120 s for the renderer), and fails
+  when it is not. `%LOCALAPPDATA%` is the service profile's, so the
+  bridge must sit next to `orender.exe`. Whether every ASIO driver works
+  from that account (some keep settings per user) has not been tried. Audio output from session 0 is untested in this
   repository (`scripts/install-jackd-service.bat` exists because session 0
   is isolated from a user session's JACK server). Offered in per-machine mode
   only, with the command Studio uses (`orender.rs:572-600`), start type

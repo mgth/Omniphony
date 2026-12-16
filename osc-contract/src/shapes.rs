@@ -43,6 +43,8 @@ pub const STATE: &[(&str, &[Arg])] = &[
     // backend, key, message; then the request id when one was sent.
     (STATE_BACKEND_FILE_ERROR, &[String, String, String]),
     (STATE_BACKEND_FILE_LIST, &[String, Json]),
+    (STATE_FILE_LIST, &[String, Json]),
+    (STATE_FILE_UPLOAD, &[String, String, String, String]),
     (STATE_CAPABILITIES, &[Json]),
     (STATE_CLIP, &[Int]),
     (STATE_CONTROL_ERROR, &[String, String, String]),

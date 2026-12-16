@@ -198,7 +198,11 @@ fn parse_value(value: &str) -> Option<String> {
 /// Studio does not know.
 fn resolve(value: &str, paths: &MpvPaths, dirs: &[PathBuf]) -> Option<PathBuf> {
     if let Some(rest) = value.strip_prefix("~~/") {
-        let found = dirs.iter().map(|d| d.join(rest)).find(|p| p.exists());
+        // A config dir on another machine is not asked: see `is_network_path`.
+        let found = dirs
+            .iter()
+            .map(|d| d.join(rest))
+            .find(|p| !is_network_path(p) && p.exists());
         return found.or_else(|| dirs.first().map(|d| d.join(rest)));
     }
     if let Some(rest) = value.strip_prefix("~/") {
@@ -220,16 +224,69 @@ fn is_combined_library(path: &Path) -> bool {
     )
 }
 
+/// Whether `path` names a file on another machine: a UNC path
+/// (`\\server\share\…`, `\\?\UNC\…`), a device namespace path, or a drive
+/// letter mapped to a share. Always `false` off Windows.
+///
+/// The engine never loads a bridge from the network
+/// (`sys::trust::is_network_path`, which this mirrors: Studio's core does
+/// not link the engine's crates). Studio must not even look at such a path
+/// on the engine's behalf: asking whether the file exists connects to its
+/// server, waits on it, and offers it the user's credentials. So this
+/// answers from the spelling of the path and the system's own record of the
+/// drive, and is asked before anything touches the path.
+fn is_network_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            return match prefix.kind() {
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..) => true,
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                    const DRIVE_REMOTE: u32 = 4;
+                    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+                    // SAFETY: `root` is a NUL-terminated UTF-16 string that
+                    // outlives the call, which does not contact the share.
+                    unsafe {
+                        windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr())
+                            == DRIVE_REMOTE
+                    }
+                }
+                Prefix::Verbatim(..) => false,
+            };
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// The bridges a value names, in order: each entry of the path list
 /// resolved, kept when it is a file or the combined library, and listed
-/// once.
+/// once. An entry on another machine is dropped unread, as written and
+/// again once expanded ([`is_network_path`]).
 fn bridges_in(value: &str, paths: &MpvPaths, dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut bridges = Vec::new();
     for entry in std::env::split_paths(value) {
         let Some(entry) = entry.to_str().filter(|entry| !entry.is_empty()) else {
             continue;
         };
+        if is_network_path(Path::new(entry)) {
+            log::warn!(
+                "{OPTION} names {entry}, on another machine: the engine never loads a \
+                 bridge from the network, and Studio does not look at it"
+            );
+            continue;
+        }
         match resolve(entry, paths, dirs) {
+            Some(path) if is_network_path(&path) => log::warn!(
+                "{OPTION} names {entry}, which is {} on another machine: the engine \
+                 never loads a bridge from the network, and Studio does not look at it",
+                path.display()
+            ),
             Some(path) if path.is_file() || is_combined_library(&path) => {
                 if !bridges.contains(&path) {
                     bridges.push(path);
@@ -456,6 +513,32 @@ ad-orender-bridge-path=/profile_bridge.so
         } else {
             root.join("home").join(".config").join("mpv")
         }
+    }
+
+    /// A bridge on a share is dropped on its spelling: for a server that does
+    /// not exist the answer comes at once, where `is_file` would have waited
+    /// on the lookup and the connection. The home folder may be on a share
+    /// too (`~/` expands to it).
+    #[cfg(windows)]
+    #[test]
+    fn a_bridge_on_another_machine_is_dropped_unread() {
+        let started = std::time::Instant::now();
+        let paths = MpvPaths {
+            userprofile: Some(r"\\omniphony-no-such-host.invalid\home\me".into()),
+            ..MpvPaths::default()
+        };
+        for value in [
+            r"\\omniphony-no-such-host.invalid\share\x_bridge.dll",
+            r"\\?\UNC\omniphony-no-such-host.invalid\share\x_bridge.dll",
+            "~/x_bridge.dll",
+        ] {
+            assert!(bridges_in(value, &paths, &[]).is_empty(), "{value}");
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "a share was asked: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

@@ -83,14 +83,17 @@ Bridge lookup order:
 3. else auto-discovery:
    1. `$ORENDER_BRIDGE_FILE`, a path list: the files it names that exist
       (Studio sets it, see below). Names of no file are logged and skipped;
-      when none exists, the folders are searched;
+      when none exists, the folders are searched. A relative entry names a
+      file next to the host executable, as a relative `bridge_path` does,
+      never one in the working directory;
    2. else every `*_bridge.so`, `*_bridge.dll` or `*_bridge.dylib`
       (in name order) of the first of these folders that holds a usable one
       (one whose header passes the version and layout check; the others are
       reported and do not stop the search). Folders are not merged:
       1. the folder of the host executable (`orender`, or the player that loads
          liborender, e.g. mpv-omniphony);
-      2. `$ORENDER_BRIDGE_DIR`;
+      2. `$ORENDER_BRIDGE_DIR` (a relative folder is taken from the host
+         executable's folder too);
       3. the per-user engine folder, where Studio deploys liborender and
          mpv-omniphony's loader looks for it: `$XDG_DATA_HOME/omniphony/lib`
          (default `~/.local/share/omniphony/lib`) on Linux,
@@ -108,6 +111,21 @@ when none does. One exception, for one release: a named
 the combined library of `bridge_api` 0.5, stands for the `harletty_*_bridge`
 family libraries in the same folder (auto-discovery when there are none), and
 the next Save writes them instead.
+
+A relative path in 1 or 2 is resolved against the host executable's folder,
+never the working directory: a player opened by double-clicking a film starts
+in the film's folder, where whoever supplied the film could have put a library
+of the requested name.
+
+Opening a library runs its code (constructors, `DllMain`) before any check of
+what it is, so some are refused before they are opened, wherever they come
+from (named or discovered), and reported like a bridge that does not load:
+- on Windows, one reached over the network (`\\server\share\…`, a mapped
+  network drive): it would run another machine's code, and hand that machine
+  the user's NTLM credentials;
+- on Unix, one another user could have written: owned by neither root nor the
+  user running the engine, writable by every user, or in a folder every user
+  may write without the sticky bit.
 
 When nothing is named and nothing is found, `orender` still starts, without a
 decoder: PCM and channel input work, and the published
