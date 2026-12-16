@@ -32,14 +32,43 @@ use crate::dsp::iir::{BiquadCoeffs, biquad};
 
 /// Pre-computed coefficients for one LR4 splitter at a given cutoff.
 struct Splitter {
-    /// Cascaded low-pass stages (LR4 LP = lp1 → lp2).
-    lp1: BiquadCoeffs,
-    lp2: BiquadCoeffs,
-    /// Cascaded high-pass stages (LR4 HP = hp1 → hp2).
-    hp1: BiquadCoeffs,
-    hp2: BiquadCoeffs,
-    /// Compensation allpass applied to every band emitted before this splitter.
-    ap: BiquadCoeffs,
+    // Each cascade reuses its symmetric numerator. All three filters
+    // share a denominator, while every section keeps its own state.
+    low: [f32; 2],
+    high: [f32; 2],
+    a1: f32,
+    a2: f32,
+}
+
+impl Splitter {
+    fn new(fc: f32, sample_rate: u32) -> Self {
+        let [l0, l1, ..] = BiquadCoeffs::butterworth2_lp(fc, sample_rate).0;
+        let [h0, h1, ..] = BiquadCoeffs::butterworth2_hp(fc, sample_rate).0;
+        let [_, _, _, a1, a2] = BiquadCoeffs::butterworth2_allpass(fc, sample_rate).0;
+        Self {
+            low: [l0, l1],
+            high: [h0, h1],
+            a1,
+            a2,
+        }
+    }
+
+    #[inline]
+    fn lp(&self) -> BiquadCoeffs {
+        let [b0, b1] = self.low;
+        BiquadCoeffs([b0, b1, b0, self.a1, self.a2])
+    }
+
+    #[inline]
+    fn hp(&self) -> BiquadCoeffs {
+        let [b0, b1] = self.high;
+        BiquadCoeffs([b0, b1, b0, self.a1, self.a2])
+    }
+
+    #[inline]
+    fn ap(&self) -> BiquadCoeffs {
+        BiquadCoeffs([self.a2, self.a1, 1.0, self.a1, self.a2])
+    }
 }
 
 /// A bank of crossover filters for B = `cutoffs.len() + 1` bands.
@@ -65,13 +94,7 @@ impl LR4CrossoverBank {
             .iter()
             .map(|&fc| {
                 let fc = fc.clamp(1.0, nyquist - 1.0);
-                Splitter {
-                    lp1: BiquadCoeffs::butterworth2_lp(fc, sample_rate),
-                    lp2: BiquadCoeffs::butterworth2_lp(fc, sample_rate),
-                    hp1: BiquadCoeffs::butterworth2_hp(fc, sample_rate),
-                    hp2: BiquadCoeffs::butterworth2_hp(fc, sample_rate),
-                    ap: BiquadCoeffs::butterworth2_allpass(fc, sample_rate),
-                }
+                Splitter::new(fc, sample_rate)
             })
             .collect::<Vec<_>>();
         let num_bands = splitters.len() + 1;
@@ -105,13 +128,13 @@ impl LR4CrossoverBank {
         for (si, splitter) in self.splitters.iter().enumerate() {
             let base = si * 4;
             let lp = biquad(
-                biquad(signal, splitter.lp1, &mut states[base]),
-                splitter.lp2,
+                biquad(signal, splitter.lp(), &mut states[base]),
+                splitter.lp(),
                 &mut states[base + 1],
             );
             let hp = biquad(
-                biquad(signal, splitter.hp1, &mut states[base + 2]),
-                splitter.hp2,
+                biquad(signal, splitter.hp(), &mut states[base + 2]),
+                splitter.hp(),
                 &mut states[base + 3],
             );
 
@@ -120,7 +143,7 @@ impl LR4CrossoverBank {
             // for the total to stay magnitude-flat around this cutoff.
             let ap_row = ap_base + si * si.saturating_sub(1) / 2;
             for b in 0..si {
-                let aligned = biquad(bands.get(b), splitter.ap, &mut states[ap_row + b]);
+                let aligned = biquad(bands.get(b), splitter.ap(), &mut states[ap_row + b]);
                 bands.set(b, aligned);
             }
 
@@ -255,15 +278,15 @@ impl LR4CrossoverBank {
         let (z1, z2) = (&mut states.z1, &mut states.z2);
         for (si, splitter) in self.splitters.iter().enumerate() {
             let base = si * 4;
-            let lp1 = biquad_lanes(signal, splitter.lp1, &mut z1[base], &mut z2[base]);
-            let lp = biquad_lanes(lp1, splitter.lp2, &mut z1[base + 1], &mut z2[base + 1]);
-            let hp1 = biquad_lanes(signal, splitter.hp1, &mut z1[base + 2], &mut z2[base + 2]);
-            let hp = biquad_lanes(hp1, splitter.hp2, &mut z1[base + 3], &mut z2[base + 3]);
+            let lp1 = biquad_lanes(signal, splitter.lp(), &mut z1[base], &mut z2[base]);
+            let lp = biquad_lanes(lp1, splitter.lp(), &mut z1[base + 1], &mut z2[base + 1]);
+            let hp1 = biquad_lanes(signal, splitter.hp(), &mut z1[base + 2], &mut z2[base + 2]);
+            let hp = biquad_lanes(hp1, splitter.hp(), &mut z1[base + 3], &mut z2[base + 3]);
             let ap_row = ap_base + si * si.saturating_sub(1) / 2;
             for b in 0..si {
                 bands[b] = biquad_lanes(
                     bands[b],
-                    splitter.ap,
+                    splitter.ap(),
                     &mut z1[ap_row + b],
                     &mut z2[ap_row + b],
                 );
@@ -429,6 +452,24 @@ impl SmallBands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_coefficients_match_each_independent_design() {
+        for rate in [44_100, 48_000, 96_000] {
+            for cutoff in [0.0_f32, 30.0, 149.7, 2_500.0, 11_000.0, 50_000.0] {
+                let bank = LR4CrossoverBank::new(&[cutoff], rate);
+                let split = &bank.splitters[0];
+                let fc = cutoff.clamp(1.0, rate as f32 * 0.5 - 1.0);
+                for (shared, original) in [
+                    (split.lp(), BiquadCoeffs::butterworth2_lp(fc, rate)),
+                    (split.hp(), BiquadCoeffs::butterworth2_hp(fc, rate)),
+                    (split.ap(), BiquadCoeffs::butterworth2_allpass(fc, rate)),
+                ] {
+                    assert_eq!(shared.0.map(f32::to_bits), original.0.map(f32::to_bits));
+                }
+            }
+        }
+    }
 
     /// A deterministic pseudo-random input in [-1, 1).
     fn noise(seed: &mut u32) -> f32 {
