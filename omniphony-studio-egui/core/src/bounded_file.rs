@@ -110,6 +110,14 @@ pub fn read_to_string(path: &Path, kind: FileKind) -> Result<String, String> {
 /// written through, and a refused or failed copy leaves `dest` as it was.
 pub fn copy(src: &Path, kind: FileKind, dest: &Path) -> Result<u64, String> {
     let (file, _) = open(src, kind)?;
+    // The copy keeps the source's mode, as `fs::copy` does: a temporary file
+    // is created 0600, which an engine running under another account on this
+    // machine could not read once the set is handed to it by path.
+    #[cfg(unix)]
+    let permissions = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", src.display()))?
+        .permissions();
     let dir = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -119,6 +127,10 @@ pub fn copy(src: &Path, kind: FileKind, dest: &Path) -> Result<u64, String> {
     let copied = std::io::copy(&mut file.take(kind.max_bytes() + 1), &mut tmp)
         .map_err(|e| format!("copy {}: {e}", src.display()))?;
     check_size(src, kind, copied)?;
+    #[cfg(unix)]
+    tmp.as_file()
+        .set_permissions(permissions)
+        .map_err(|e| format!("write {}: {e}", dest.display()))?;
     tmp.persist(dest)
         .map_err(|e| format!("write {}: {}", dest.display(), e.error))?;
     Ok(copied)
@@ -230,6 +242,24 @@ mod tests {
         std::fs::write(&src, b"small").unwrap();
         assert_eq!(copy(&src, FileKind::Layout, &dest).unwrap(), 5);
         assert_eq!(std::fs::read(&dest).unwrap(), b"small");
+    }
+
+    /// A copy keeps the source's mode, so an engine under another account
+    /// can read a set imported into the cache as it could read the source.
+    #[cfg(unix)]
+    #[test]
+    fn copy_keeps_the_sources_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("set.sofa");
+        std::fs::write(&src, b"data").unwrap();
+        for mode in [0o644, 0o600] {
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(mode)).unwrap();
+            let dest = dir.path().join(format!("copy-{mode:o}.sofa"));
+            copy(&src, FileKind::Sofa, &dest).unwrap();
+            let copied = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+            assert_eq!(copied, mode, "{mode:o}");
+        }
     }
 
     #[cfg(unix)]
