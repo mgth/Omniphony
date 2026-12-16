@@ -29,6 +29,9 @@ pub enum FileKind {
     /// The JSON metadata sidecar Studio writes next to a cached SOFA set:
     /// three short strings.
     SofaMeta,
+    /// A font the user names (`--cjk-font`). Large CJK collections are
+    /// around 20 to 30 MB.
+    Font,
 }
 
 impl FileKind {
@@ -38,6 +41,7 @@ impl FileKind {
             Self::Layout => 4 << 20,
             Self::Sofa => 1 << 30,
             Self::SofaMeta => 64 << 10,
+            Self::Font => 64 << 20,
         }
     }
 
@@ -46,6 +50,7 @@ impl FileKind {
             Self::Layout => "layout",
             Self::Sofa => "SOFA",
             Self::SofaMeta => "SOFA metadata",
+            Self::Font => "font",
         }
     }
 }
