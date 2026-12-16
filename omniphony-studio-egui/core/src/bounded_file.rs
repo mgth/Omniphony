@@ -32,6 +32,9 @@ pub enum FileKind {
     /// A font the user names (`--cjk-font`). Large CJK collections are
     /// around 20 to 30 MB.
     Font,
+    /// The listener head model the user names (`--head-model`, a binary
+    /// glTF). The shipped one is about 1.3 MB.
+    HeadModel,
 }
 
 impl FileKind {
@@ -42,6 +45,7 @@ impl FileKind {
             Self::Sofa => 1 << 30,
             Self::SofaMeta => 64 << 10,
             Self::Font => 64 << 20,
+            Self::HeadModel => 64 << 20,
         }
     }
 
@@ -51,6 +55,7 @@ impl FileKind {
             Self::Sofa => "SOFA",
             Self::SofaMeta => "SOFA metadata",
             Self::Font => "font",
+            Self::HeadModel => "head model",
         }
     }
 }

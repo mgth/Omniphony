@@ -70,8 +70,9 @@ What the project protects, so a report can say which promise it breaks:
   engine as bounded regular files and parsed defensively. Studio reads the
   files the user points it at the same way: a regular file only, opened
   without waiting on a pipe, and parsed defensively. What it reads whole
-  (layouts, SOFA sets and their metadata, the `--cjk-font` file) is refused
-  past a size limit per kind (`bounded_file`). What it uploads into the
+  (layouts, SOFA sets and their metadata, the `--cjk-font` and
+  `--head-model` files) is refused past a size limit per kind
+  (`bounded_file`). What it uploads into the
   engine's file stores is read from disk as it is sent, never held whole,
   and the engine refuses what is larger than the store takes. A malformed
   file should never crash the engine or Studio, and a pipe, a device or an
