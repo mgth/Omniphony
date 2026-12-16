@@ -10,6 +10,9 @@
 //! - **IEC 61937**: the bridge for a burst type is found by
 //!   [`BridgeLib::probe`] once and remembered; a burst type that moves to
 //!   another bridge mid-stream resets the old one and reports `did_reset`.
+//!   A burst type no bridge claims, other than a null or pause burst, goes to
+//!   the bridge the bursts before it went to, which learns from it that
+//!   another stream holds the link; it moves no route.
 //! - **Raw**: a byte stream, cut anywhere by the reads that carry it. Until a
 //!   bridge claims a validated stream start, the undecided bytes are kept
 //!   (bounded) and offered to every bridge's probe; the earliest start wins,
@@ -81,6 +84,10 @@ pub struct BridgeSet {
     /// reset. Before that it is only the idle default, so a first burst for
     /// another bridge is no switch: nothing to reset, no new segment.
     fed: bool,
+    /// Whether that packet was an IEC 61937 burst: only then is `active`
+    /// handed the bursts no bridge claims. A bridge fed raw bytes may not
+    /// look at the transport at all, and would decode one as its stream.
+    fed_iec: bool,
     raw: RawRoute,
     /// The bridge `input_codec` named, which takes raw input unprobed.
     forced: Option<usize>,
@@ -175,6 +182,7 @@ impl BridgeSet {
             slots,
             active: 0,
             fed: false,
+            fed_iec: false,
             raw: RawRoute::Undecided,
             forced: None,
             iec_route: [IEC_UNPROBED; 256],
@@ -217,6 +225,19 @@ impl BridgeSet {
             self.unrouted.note(data.len(), || {
                 format!("no decoder bridge takes IEC 61937 burst type {data_type:#04x}")
             });
+            // Another stream holds the link. The bridge that had it is told,
+            // so it finishes nothing of its stream with what follows; what
+            // it does with a type it never claimed is its own business
+            // (`BRIDGE_API.md`, "Bursts no bridge claims"). It stays the
+            // active bridge: its stream may resume. A null or pause burst
+            // is a gap in the stream being played, and says nothing.
+            if self.fed_iec && !iec_burst_is_a_gap(data_type) {
+                return self.slots[self.active].bridge.push_packet(
+                    data.into(),
+                    RInputTransport::Iec61937,
+                    data_type,
+                );
+            }
             return empty_result();
         };
         let switched = index != self.active && self.fed;
@@ -225,6 +246,7 @@ impl BridgeSet {
         }
         self.active = index;
         self.fed = true;
+        self.fed_iec = true;
         let mut result =
             self.slots[index]
                 .bridge
@@ -262,6 +284,7 @@ impl BridgeSet {
     fn deliver(&mut self, index: usize, data: &[u8]) -> RPushResult {
         self.active = index;
         self.fed = true;
+        self.fed_iec = false;
         self.slots[index]
             .bridge
             .push_packet(data.into(), RInputTransport::Raw, 0)
@@ -399,6 +422,7 @@ impl BridgeSet {
         self.undecided.clear();
         self.unrouted = Unrouted::default();
         self.fed = false;
+        self.fed_iec = false;
     }
 
     /// Send a configuration key. `input_codec` names the bridge raw input
@@ -446,6 +470,8 @@ impl BridgeSet {
         self.forced = Some(index);
         self.raw = RawRoute::Locked(index);
         self.active = index;
+        // The named bridge took no burst: it is handed none unclaimed.
+        self.fed_iec = false;
         true
     }
 
@@ -822,6 +848,13 @@ impl Unrouted {
     }
 }
 
+/// Whether an IEC 61937 burst of this type is a gap in the stream being
+/// played rather than another stream: a null data burst (0x00) or a pause
+/// burst (0x03).
+fn iec_burst_is_a_gap(data_type: u8) -> bool {
+    matches!(data_type, 0x00 | 0x03)
+}
+
 fn empty_result() -> RPushResult {
     RPushResult {
         frames: RVec::new(),
@@ -914,6 +947,56 @@ mod tests {
         }
         fn fixed_channel_poses(&self) -> RVec<RChannelPose> {
             RVec::new()
+        }
+    }
+
+    /// A bridge that answers a burst type it does not decode (anything but
+    /// 0x15) with a reset and an error, as a strict one does.
+    struct ResetsOnUnclaimed(FormatBridgeBox);
+
+    impl FormatBridge for ResetsOnUnclaimed {
+        fn push_packet(
+            &mut self,
+            data: RSlice<'_, u8>,
+            transport: RInputTransport,
+            data_type: u8,
+        ) -> RPushResult {
+            let mut result = self.0.push_packet(data, transport, data_type);
+            if transport == RInputTransport::Iec61937 && data_type != 0x15 {
+                result.error_message = "unclaimed".into();
+                result.did_reset = true;
+            }
+            result
+        }
+        fn reset(&mut self) {
+            self.0.reset();
+        }
+        fn is_ready(&self) -> bool {
+            self.0.is_ready()
+        }
+        fn has_objects(&self) -> bool {
+            self.0.has_objects()
+        }
+        fn configure(&mut self, key: RStr<'_>, value: RStr<'_>) -> bool {
+            self.0.configure(key, value)
+        }
+        fn coordinate_format(&self) -> RCoordinateFormat {
+            self.0.coordinate_format()
+        }
+        fn vbap_cartesian_defaults(&self) -> RVbapCartesianDefaults {
+            self.0.vbap_cartesian_defaults()
+        }
+        fn preferred_vbap_table_mode(&self) -> RVbapTableMode {
+            self.0.preferred_vbap_table_mode()
+        }
+        fn supported_drc_modes(&self) -> RVec<RString> {
+            self.0.supported_drc_modes()
+        }
+        fn set_drc_mode(&mut self, mode: RStr<'_>) -> bool {
+            self.0.set_drc_mode(mode)
+        }
+        fn fixed_channel_poses(&self) -> RVec<RChannelPose> {
+            self.0.fixed_channel_poses()
         }
     }
 
@@ -1195,11 +1278,125 @@ mod tests {
         assert!(switched.did_reset);
         let steady = set.push_packet(b"", RInputTransport::Iec61937, 0x0B);
         assert!(!steady.did_reset);
-        let unknown = set.push_packet(b"", RInputTransport::Iec61937, 0x07);
-        assert!(unknown.frames.is_empty());
         assert_eq!(a.lock().unwrap().bursts, [0x15]);
         assert_eq!(a.lock().unwrap().resets, 1);
         assert_eq!(b.lock().unwrap().bursts, [0x0B, 0x0B]);
+        assert_eq!(b.lock().unwrap().resets, 0);
+    }
+
+    /// A burst type no bridge claims is another stream on the link: the
+    /// bridge that had the bursts before it is handed it, and stays the
+    /// active one, unreset, for when its own bursts resume.
+    #[test]
+    fn an_unclaimed_burst_type_goes_to_the_bridge_that_had_the_link() {
+        let (mut set, a, b) = set_ab();
+        set.push_packet(b"", RInputTransport::Iec61937, 0x15);
+        set.push_packet(b"", RInputTransport::Iec61937, 0x0B);
+        let resets = (a.lock().unwrap().resets, b.lock().unwrap().resets);
+        for _ in 0..2 {
+            let unclaimed = set.push_packet(b"aac", RInputTransport::Iec61937, 0x07);
+            assert!(!unclaimed.did_reset);
+            assert!(unclaimed.error_message.is_empty());
+        }
+        assert_eq!(set.active, 1);
+        assert!(set.fed);
+        assert_eq!(a.lock().unwrap().bursts, [0x15]);
+        assert_eq!(b.lock().unwrap().bursts, [0x0B, 0x07, 0x07]);
+        assert_eq!((a.lock().unwrap().resets, b.lock().unwrap().resets), resets);
+        // Its own type again is no switch.
+        let resumed = set.push_packet(b"", RInputTransport::Iec61937, 0x0B);
+        assert!(!resumed.did_reset);
+        assert_eq!(b.lock().unwrap().resets, resets.1);
+        // The other bridge's type still is one.
+        let switched = set.push_packet(b"", RInputTransport::Iec61937, 0x15);
+        assert!(switched.did_reset);
+        assert_eq!(b.lock().unwrap().resets, resets.1 + 1);
+    }
+
+    /// What the bridge answers to a burst it was handed unclaimed is the
+    /// push's answer, here a reset it made and its error.
+    #[test]
+    fn the_answer_to_an_unclaimed_burst_is_the_active_bridges() {
+        let log = Arc::default();
+        let other = Arc::default();
+        let set = BridgeSet::from_parts(vec![
+            (
+                probe_a as ProbeFn,
+                vec!["acodec".into()],
+                FormatBridge_TO::from_value(ResetsOnUnclaimed(test_bridge(&log)), TD_Opaque),
+            ),
+            (
+                probe_b as ProbeFn,
+                vec!["bcodec".into()],
+                test_bridge(&other),
+            ),
+        ]);
+        let mut set = set.unwrap();
+        set.push_packet(b"", RInputTransport::Iec61937, 0x15);
+        let unclaimed = set.push_packet(b"", RInputTransport::Iec61937, 0x07);
+        assert!(unclaimed.did_reset);
+        assert_eq!(unclaimed.error_message.as_str(), "unclaimed");
+        assert_eq!(set.active, 0);
+        assert!(other.lock().unwrap().bursts.is_empty());
+    }
+
+    /// Null and pause bursts are gaps in the stream being played: no bridge
+    /// is handed one.
+    #[test]
+    fn null_and_pause_bursts_reach_no_bridge() {
+        let (mut set, a, b) = set_ab();
+        set.push_packet(b"", RInputTransport::Iec61937, 0x0B);
+        for gap in [0x00, 0x03] {
+            let result = set.push_packet(b"gap", RInputTransport::Iec61937, gap);
+            assert!(result.frames.is_empty() && !result.did_reset);
+        }
+        assert_eq!(set.active, 1);
+        assert!(a.lock().unwrap().bursts.is_empty());
+        assert_eq!(b.lock().unwrap().bursts, [0x0B]);
+        assert_eq!(b.lock().unwrap().resets, 0);
+    }
+
+    /// With no burst routed yet, at start or after a seek, no bridge has a
+    /// stream to leave: an unclaimed type reaches none.
+    #[test]
+    fn an_unclaimed_burst_type_before_any_routed_burst_reaches_no_bridge() {
+        let (mut set, a, b) = set_ab();
+        set.push_packet(b"aac", RInputTransport::Iec61937, 0x07);
+        assert!(!set.fed);
+        set.push_packet(b"", RInputTransport::Iec61937, 0x0B);
+        set.reset();
+        set.push_packet(b"aac", RInputTransport::Iec61937, 0x07);
+        assert!(a.lock().unwrap().bursts.is_empty());
+        assert_eq!(b.lock().unwrap().bursts, [0x0B]);
+    }
+
+    /// `input_codec` names a bridge for raw input: it took no burst, and is
+    /// handed none unclaimed.
+    #[test]
+    fn an_unclaimed_burst_type_is_not_handed_to_a_bridge_named_by_input_codec() {
+        let (mut set, a, b) = set_ab();
+        set.push_packet(b"", RInputTransport::Iec61937, 0x0B);
+        assert!(set.configure("input_codec", "acodec"));
+        set.push_packet(b"aac", RInputTransport::Iec61937, 0x07);
+        assert!(a.lock().unwrap().bursts.is_empty());
+        assert_eq!(b.lock().unwrap().bursts, [0x0B]);
+    }
+
+    /// A bridge fed raw bytes never said it takes bursts: an unclaimed type
+    /// is not handed to it.
+    #[test]
+    fn an_unclaimed_burst_type_is_not_handed_to_a_bridge_fed_raw() {
+        let (mut set, a, b) = set_ab();
+        push_raw(&mut set, b"BBBBstream");
+        set.push_packet(b"aac", RInputTransport::Iec61937, 0x07);
+        assert!(b.lock().unwrap().bursts.is_empty());
+        // After bursts of its own, then raw bytes again, neither.
+        set.push_packet(b"", RInputTransport::Iec61937, 0x0B);
+        push_raw(&mut set, b"more");
+        set.push_packet(b"aac", RInputTransport::Iec61937, 0x07);
+        assert_eq!(b.lock().unwrap().bursts, [0x0B]);
+        assert!(a.lock().unwrap().bursts.is_empty());
+        assert_eq!(bytes(&b), b"BBBBstreammore");
     }
 
     /// The first bridge is active only by default until a packet arrives: a

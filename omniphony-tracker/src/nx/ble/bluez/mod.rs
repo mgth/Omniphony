@@ -7,9 +7,7 @@ mod device;
 mod discovery;
 mod link;
 
-pub use device::{
-    Adapters, DeviceAddress, device_address, discover, scan_for_match, subscribe,
-    wait_for_connection,
-};
+pub use super::address::{DeviceAddress, device_address};
+pub use device::{Adapters, discover, scan_for_match, subscribe, wait_for_connection};
 pub use discovery::Discovery;
 pub use link::{DeviceLink, LinkState};
