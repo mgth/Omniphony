@@ -174,6 +174,10 @@ pub enum OscEvent {
         /// `"height"`, `"phantom"`, or absent for an ordinary object.
         #[serde(skip_serializing_if = "Option::is_none")]
         kind: Option<String>,
+        /// The renderer holds it as static (`false` from a renderer that
+        /// predates the field).
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        still: bool,
     },
     #[serde(rename = "update:size")]
     UpdateSize {
@@ -453,6 +457,15 @@ pub enum OscEvent {
         enabled: bool,
         min: [f32; 3],
         max: [f32; 3],
+    },
+    /// Whether the renderer mutes everything that is not moving, and how long
+    /// an object still moves after its last move (absent from a renderer that
+    /// predates the hold).
+    #[serde(rename = "state:mute_static_objects")]
+    StateMuteStaticObjects {
+        on: bool,
+        #[serde(rename = "holdMs", skip_serializing_if = "Option::is_none")]
+        hold_ms: Option<f32>,
     },
     /// Where the object test's source is right now, orbit and clamp applied.
     /// Published by the renderer because it owns the orbit phase — an interface
@@ -781,8 +794,9 @@ fn parse_omniphony_object_size(
 }
 
 /// `/omniphony/object/{id}/meta` — fixed-channel flag + canonical label
-/// ([Int fixed, String label, Long generation]). Additive companion of the
-/// positional message (`docs/channel-object-contract.md`, phase 4).
+/// ([Int fixed, String label, Long generation, String kind, Int still]).
+/// Additive companion of the positional message
+/// (`docs/channel-object-contract.md`, phase 4).
 fn parse_omniphony_object_meta(
     parts: &[&str],
     args: &[f64],
@@ -810,12 +824,19 @@ fn parse_omniphony_object_meta(
         .map(|k| k.trim().to_ascii_lowercase())
         .filter(|k| matches!(k.as_str(), "height" | "phantom"))
         .or_else(|| infer_object_kind(label.as_deref()));
+    // Appended after `kind`: 1 while the renderer holds the object as static.
+    let still = args
+        .get(4)
+        .copied()
+        .and_then(to_number)
+        .is_some_and(|v| v != 0.0);
     Some(OscEvent::UpdateMeta {
         id,
         fixed,
         label,
         generation,
         kind,
+        still,
     })
 }
 
@@ -940,6 +961,10 @@ fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> 
             x: to_number(args[1])? as f32,
             y: to_number(args[2])? as f32,
             z: to_number(args[3])? as f32,
+        }),
+        (3, "mute_static_objects") => Some(OscEvent::StateMuteStaticObjects {
+            on: to_number(*args.first()?)? != 0.0,
+            hold_ms: args.get(1).copied().and_then(to_number).map(|v| v as f32),
         }),
         (3, "source_bounds") => {
             let side = |i: usize| Some(to_number(*args.get(i)?)? as f32);
@@ -1542,6 +1567,37 @@ mod tests {
                 id,
                 freq_high: Some(value)
             }) if id == "3" && (value - 12000.0).abs() < f32::EPSILON
+        ));
+    }
+
+    /// The fifth `/meta` argument says the renderer holds the object as
+    /// static; a renderer that predates it sends four, read as not static.
+    #[test]
+    fn parses_the_still_flag_of_an_object_meta() {
+        let meta = |args: &[OscType]| match parse_osc_message(
+            "/omniphony/object/12/meta",
+            args,
+            CoordinateFormat::Cartesian,
+        ) {
+            Some(OscEvent::UpdateMeta { still, .. }) => Some(still),
+            _ => None,
+        };
+        let head = [
+            OscType::Int(0),
+            OscType::String(String::new()),
+            OscType::Long(3),
+            OscType::String(String::new()),
+        ];
+        assert_eq!(meta(&[&head[..], &[OscType::Int(1)]].concat()), Some(true));
+        assert_eq!(meta(&[&head[..], &[OscType::Int(0)]].concat()), Some(false));
+        assert_eq!(meta(&head), Some(false));
+        assert!(matches!(
+            parse_osc_message(
+                osc_contract::STATE_MUTE_STATIC_OBJECTS,
+                &[OscType::Int(1), OscType::Float(250.0)],
+                CoordinateFormat::Cartesian,
+            ),
+            Some(OscEvent::StateMuteStaticObjects { on: true, hold_ms: Some(h) }) if h == 250.0
         ));
     }
 

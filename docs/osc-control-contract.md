@@ -302,6 +302,7 @@ payload shape.
 | `/control/gain` | f `[0,4]` (linear, inclusive; above 4 refused) | Master gain without a sequence number (scripts). Same field as the realtime address. Registry option `master_gain` (the file stores dB). |
 | `/control/object/{id}/mute` | int bool | Per-object mute. Transient: never saved. |
 | `/control/source_bounds` | enabled int bool, x_min f, x_max f, y_min f, y_max f, z_min f, z_max f `[-1,1]` | The box a source must sit in to be heard (`x` left → right, `y` back → front, `z` floor → ceiling). While enabled, every input channel outside it is muted: an object at its position, a bed channel at its speaker's, through the same gain slew as a mute. A side at the end of the cube bounds nothing. A min above its max is swapped. Transient, like a mute: never saved, off at start. Echoed on `/state/source_bounds`. |
+| `/control/mute_static_objects` | on int bool, hold_ms f (optional) | "Mute static objects", so that only what moves is heard: while on, every input channel that is not moving is muted through the same gain slew as a mute — the bed, direct or virtualized, and every object at rest. An object moves along a move's ramp and for `hold_ms` after its end, since a movement arrives in steps (30 to 130 ms apart in most streams); `hold_ms` is clamped to 40 – 5000 ms and keeps its value when left out. A move is a stated position more than 0.001 from the last one on an axis; being placed is not moving. Which slots it mutes is the fifth argument of `/omniphony/object/{id}/meta`. Transient, like a mute: never saved, off at start; the hold is the client's to remember. Echoed on `/state/mute_static_objects`. |
 | `/control/config/speakers` | json | Speaker edits: delay and room correction filter (`correctionFilter`, a file path or `null`; both saved) and mute (transient, never saved). |
 | `/control/loudness` | int bool | Dialogue-norm / loudness correction. Registry option alias (`use_loudness`). |
 | `/control/auto_gain` | int bool | Auto gain-reduction on clipping. Registry option alias. |
@@ -848,6 +849,8 @@ exhaustive machine-readable list.
 - **Object test** — `object_test/position` (`x, y, z, peak dB, rms dB` of the
   running test), `object_test/clip` (the loaded clip as JSON, `{"error"}`, or
   `{}` when cleared).
+- **Static objects** — `mute_static_objects` (`on, hold_ms`, as the engine
+  clamped them; on every change and in the snapshot).
 - **Source bounds** — `source_bounds` (`enabled, x_min, x_max, y_min, y_max,
   z_min, z_max`, as the engine clamped them; on every change and in the
   snapshot).
@@ -926,6 +929,15 @@ removed. An engine now answers it like any address it does not know
 (`/omniphony/state/control_error … unknown_address`). The render backend
 state still carries `restore_backend_available`, always `false`, because
 Studios before this revision require the field.
+
+Contract revision 14 adds `/omniphony/control/mute_static_objects`
+(on int, hold_ms float optional), echoed on
+`/omniphony/state/mute_static_objects` (on, hold_ms) on every change and in
+the snapshot, and a fifth argument to `/omniphony/object/{id}/meta`: `1` while
+"mute static objects" mutes that slot, `0` otherwise. An older engine answers
+the control with `/omniphony/state/control_error … unknown_address`, never
+sends the state, and sends four arguments on the meta address, which a client
+reads as no slot muted.
 
 ## Tracker helper
 
@@ -1058,7 +1070,7 @@ not catalogued: `/omniphony/control/object/{id}/mute`,
 `/omniphony/control/render_evaluation/polar/…` (see above), plus the
 per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id}`.
 
-<details><summary>Control (150)</summary>
+<details><summary>Control (151)</summary>
 
 - `/omniphony/control/audio/output_backend`
 - `/omniphony/control/audio/output_device`
@@ -1148,6 +1160,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/control/measurement`
 - `/omniphony/control/metering`
 - `/omniphony/control/metering/rate_hz`
+- `/omniphony/control/mute_static_objects`
 - `/omniphony/control/object_generator`
 - `/omniphony/control/object_generator/param`
 - `/omniphony/control/object_test`
@@ -1213,7 +1226,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 
 </details>
 
-<details><summary>State (75)</summary>
+<details><summary>State (76)</summary>
 
 - `/omniphony/state/audio`
 - `/omniphony/state/backend/file/content`
@@ -1249,6 +1262,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/state/measurement`
 - `/omniphony/state/measurement/noise`
 - `/omniphony/state/monitoring`
+- `/omniphony/state/mute_static_objects`
 - `/omniphony/state/object_generators`
 - `/omniphony/state/object_test/clip`
 - `/omniphony/state/object_test/position`
