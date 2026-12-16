@@ -714,7 +714,13 @@ mod tests {
                 &two_objects(-0.5 + 0.2 * f64::from(step), [20, 21]),
             );
         }
-        let conf = Configuration::from(&two_objects(0.3, [21, 20]).metadata[0]);
+        // Shown once in the declaration's order (whether `prepare` showed
+        // them depends on the overlay, which other tests drive and which
+        // counts as watched for the first second of the process), then a
+        // payload in the other order.
+        let conf = Configuration::from(&two_objects(0.1, [20, 21]).metadata[0]);
+        pipeline.stream.object_frame_metas(Some(&renderer), &conf);
+        let conf = Configuration::from(&two_objects(0.1, [21, 20]).metadata[0]);
         let shown = pipeline.stream.object_frame_metas(Some(&renderer), &conf);
         let still = |shown: &[ObjectMeta], name: &str| {
             shown
