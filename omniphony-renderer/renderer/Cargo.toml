@@ -40,7 +40,7 @@ harness = false
 
 # Loads a room-response SOFA file through the BRIR loader and prints what it
 # holds (`cargo run --release -p renderer --features sofa --example brir_probe
-# -- <file> [all|front|raw M R E N]`).
+# -- <file> [all|front|raw]`).
 [[example]]
 name = "brir_probe"
 required-features = ["sofa"]
