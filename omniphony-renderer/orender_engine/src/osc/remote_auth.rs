@@ -154,6 +154,14 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
+/// What is added to a credential file that this account may not read: the
+/// files are private to the account that made them, so on one machine one
+/// account serves remote control (`docs/remote-control.md`).
+const OTHER_ACCOUNT: &str = "The engine's identity and its paired clients are private to the \
+    account that first ran it with remote control on: an engine run by another account from \
+    the same config directory has no authenticated listener. Run it under that account, or \
+    give this one a config directory of its own (--config)";
+
 /// Read a credential file, at most `limit` bytes, only if it is the
 /// engine's own (`sys::private_file::open_private`: no link, owned by the
 /// engine's account, its private access set again on the same handle the
@@ -164,6 +172,12 @@ fn read_credential(path: &Path, limit: u64) -> Result<Option<String>, String> {
     let file = match sys::private_file::open_private(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // Another account's file, or one this account may not open: the
+        // usual cause is two accounts running the engine from one config
+        // directory (a service and a player, on Windows).
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(format!("{}: {e}. {OTHER_ACCOUNT}", path.display()));
+        }
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let mut text = String::new();

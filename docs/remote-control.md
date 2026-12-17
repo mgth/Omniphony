@@ -184,6 +184,21 @@ client's name and role, in `remote-clients.json` (owner-only, written by
 pairing and revocation, never by Save: it holds credentials, not render
 state, and is listed as such in the persistence policy's exceptions).
 
+**One account per config directory.** The identity and the client registry
+are private to the account that made them, and an engine reads them only as
+their owner (or as root, SYSTEM or an administrator). An engine run by
+another account from the same config directory keeps running, without the
+authenticated listener: its log says `remote control: no authenticated
+listener` with the file it could not read, and `orender pair` asked of it
+answers the same reason. This is what happens on Windows when the renderer
+service and a player's embedded engine both use `%ProgramData%\omniphony`:
+whichever ran first with `remote_control_port` set owns the files, and the
+other has no remote control. While a player plays there, it is the player's
+engine that holds the control ports. Use remote control with one of the two:
+the player's engine alone (no service), or the service alone. An engine
+started with its own `--config` in another directory has its own identity
+and its own clients, paired separately.
+
 `orender pair --list` and `orender pair --revoke <name>` manage clients;
 revoking one also ends the connections it has open, and withdraws a code
 still waiting for that name. The engine keeps up to 64 clients and 4 codes
@@ -348,8 +363,12 @@ engine fully usable. Steps 5 and 6 remove the need for the tunnel.
 - **Discovery.** Should the engine announce the listener (mDNS) so Studio
   can list engines, with pairing still required? It reveals the engine's
   presence, nothing more.
-- **Windows service account.** The virtual account must own the key, the
-  certificate and `remote-clients.json`; the installer already grants it
-  the config directory. To check with the installer's tests.
+- **Two accounts, one config directory.** Checked with the installer on
+  Windows (2026-12-17): the identity and `remote-clients.json` belong to
+  the account that made them, so the service (`NT SERVICE\omniphony-renderer`)
+  and an engine in the user's session (the one a player embeds) cannot both
+  have the listener from `%ProgramData%\omniphony` (see *One account per
+  config directory* above). Letting the two share them means widening who
+  reads the private key, which is not decided.
 - **Token lifetime.** Tokens do not expire in this draft; revocation is
   manual. An optional expiry per client is cheap to add.

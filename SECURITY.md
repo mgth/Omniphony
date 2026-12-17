@@ -44,7 +44,10 @@ What the project protects, so a report can say which promise it breaks:
   a path, loads a decoder bridge, or sets the input pipe, the output file or
   the output backend. Failed codes and tokens are rate limited per address,
   and `orender pair --revoke <name>` withdraws a client and ends its
-  connections. The design, roles and threat model are in
+  connections. The engine's key and its client registry are private to the
+  account that made them: an engine run by another account from the same
+  config directory (a Windows service and a player's engine) has no
+  listener, and says so. The design, roles and threat model are in
   `docs/remote-control.md`. A paired client getting past its role or out of
   the Lua sandbox, or anyone getting in without a pairing, is a
   vulnerability.
