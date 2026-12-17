@@ -45,16 +45,6 @@ fn load_catalogues(sources: &[(&str, &str)]) -> Catalogs {
     })
 }
 
-/// `Catalogs::tr` can return its input key. Borrow the key from the catalogue
-/// so a translation outlives even a temporary caller string. Membership also
-/// distinguishes a missing key from a translation equal to the key itself.
-static KEYS: LazyLock<Vec<HashSet<&'static str>>> = LazyLock::new(|| {
-    CATALOGUES
-        .iter()
-        .map(|(name, _)| TEXT.keys(name).collect())
-        .collect()
-});
-
 /// The languages the picker offers, `auto` first. The label is the language's
 /// own name: a reader looking for their language recognises it written the way
 /// they write it, not the way English writes it.
@@ -144,9 +134,9 @@ pub fn t(key: &str) -> &'static str {
 /// `t(key)` when the key exists, for callers that probe for an optional
 /// string (a translated parameter help, say) and fall back to their own.
 pub fn lookup(key: &str) -> Option<&'static str> {
-    let index = ACTIVE.load(Ordering::Relaxed);
-    let known = KEYS[index].get(key).or_else(|| KEYS[0].get(key))?;
-    Some(TEXT.tr(CATALOGUES[index].0, known))
+    // `get` borrows from the catalogues, not from `key`, and tells a missing
+    // key from a translation equal to the key itself.
+    TEXT.get(CATALOGUES[ACTIVE.load(Ordering::Relaxed)].0, key)
 }
 
 fn leak_key(key: &str) -> &'static str {
@@ -188,6 +178,18 @@ mod tests {
         assert_eq!(first, "no.such.key.anywhere");
         assert!(std::ptr::eq(first, second));
         assert_eq!(lookup("no.such.key.anywhere"), None);
+    }
+
+    /// `lookup` relies on `Catalogs::get` to tell these two cases apart: its
+    /// callers show their own text when a key is missing.
+    #[test]
+    fn a_translation_equal_to_its_key_is_not_a_missing_key() {
+        let text = Catalogs::from_json("en", &[("en", r#"{"same":"same"}"#), ("fr", "{}")])
+            .expect("valid catalogues");
+        for locale in ["en", "fr"] {
+            assert_eq!(text.get(locale, "same"), Some("same"));
+            assert_eq!(text.get(locale, "absent"), None);
+        }
     }
 
     #[test]

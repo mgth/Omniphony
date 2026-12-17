@@ -115,7 +115,10 @@ impl LoadedBridge {
 /// cache: each library keeps its root module in its header, so opening one
 /// file twice still yields one module, and two files yield two.
 pub fn load_bridge_library(path: &Path) -> Result<BridgeLibRef> {
-    let header = lib_header_from_path(path)
+    // What is opened is the file that was judged, by the path it was judged
+    // on (`ensure_trusted_library`).
+    let trusted = ensure_trusted_library(path)?;
+    let header = lib_header_from_path(&trusted)
         .with_context(|| format!("Failed to load bridge plugin from {}", path.display()))?;
     check_bridge_api_version(path, header)?;
     header
@@ -295,8 +298,8 @@ pub struct BridgeRequest {
 ///    every path is a strict instruction. It must name an existing file and
 ///    is never replaced by a discovered one; a path that does not is a
 ///    failure, reported while the others load. Only when none resolves is it
-///    an error. A **relative** path is tried against the working directory,
-///    then the host executable's directory. The one exception is the combined
+///    an error. A **relative** path is tried against the host executable's
+///    directory, never the working directory. The one exception is the combined
 ///    harletty library of `bridge_api` 0.5, replaced by its family libraries
 ///    ([`family_libraries_beside`]).
 /// 2. Nothing asked for: auto-discovery ([`discover_bridges`]), every bridge
@@ -327,10 +330,11 @@ fn resolve_bridges_with(
     } else {
         return discover_bridges(env, dirs, usable);
     };
-    if requested
-        .iter()
-        .all(|path| is_combined_library(path) && family_libraries_beside(path).is_empty())
-    {
+    if requested.iter().all(|path| {
+        !sys::trust::is_network_path(path)
+            && is_combined_library(path)
+            && family_libraries_beside(path).is_empty()
+    }) {
         // Only the old library was asked for, with no family library beside
         // it: as if nothing had been, and nothing discovered is recorded.
         log::warn!(
@@ -345,6 +349,16 @@ fn resolve_bridges_with(
     let search = || discover_bridges(env, dirs, usable);
     let mut fallback = CombinedFallback::new(&search);
     for path in requested {
+        if let Some(error) = network_refusal(path, origin) {
+            // Refused on its spelling, before the share is asked whether the
+            // file exists. Still asked for: kept in what a Save writes.
+            request.recorded.push(path.clone());
+            request.failures.push(BridgeFailure {
+                path: path.clone(),
+                error,
+            });
+            continue;
+        }
         if is_combined_library(path) {
             // The replacements take the old library's place in the order,
             // which is the priority between bridges, and in what a Save writes.
@@ -500,6 +514,9 @@ fn is_combined_library(path: &Path) -> bool {
 /// `combined`, sorted by name, whether `combined` itself is still there or
 /// not; a relative folder is tried where a relative bridge path is.
 fn family_libraries_beside(combined: &Path) -> Vec<PathBuf> {
+    if sys::trust::is_network_path(combined) || is_drive_relative(combined) {
+        return Vec::new();
+    }
     let parent = combined.parent().unwrap_or(Path::new(""));
     let dirs: Vec<PathBuf> = if parent.is_absolute() {
         vec![parent.to_path_buf()]
@@ -630,7 +647,8 @@ impl LoadedBridges {
 /// The version and layout check a bridge passes before it loads, read from
 /// its header alone: what makes a discovered candidate usable.
 fn check_bridge_header(path: &Path) -> Result<()> {
-    let header = lib_header_from_path(path)
+    let trusted = ensure_trusted_library(path)?;
+    let header = lib_header_from_path(&trusted)
         .with_context(|| format!("Failed to load bridge plugin from {}", path.display()))?;
     check_bridge_api_version(path, header)?;
     header
@@ -638,14 +656,53 @@ fn check_bridge_header(path: &Path) -> Result<()> {
         .with_context(|| format!("Failed to load bridge plugin from {}", path.display()))
 }
 
+/// Refuse, before it is opened, a library another account could have put
+/// there (`sys::trust::trusted_library`): opening a library runs its code,
+/// before any of the checks below. Returns the path to open: the one the
+/// check resolved and found closed to other accounts from the root down, so
+/// that nothing they do between the check and the load changes the file.
+fn ensure_trusted_library(path: &Path) -> Result<PathBuf> {
+    match sys::trust::trusted_library(path) {
+        Ok(Ok(trusted)) => Ok(trusted),
+        Ok(Err(reason)) => bail!("refusing to load bridge {}: {reason}", path.display()),
+        Err(e) => {
+            Err(e).with_context(|| format!("Failed to load bridge plugin from {}", path.display()))
+        }
+    }
+}
+
+/// Why `path` is not looked at, when it names a place on another machine
+/// (`sys::trust::is_network_path`, which answers without touching it), else
+/// `None`. Asked before a requested or discovered path is consulted in any
+/// way: `is_file`, `read_dir` and `canonicalize` on a share wait for its
+/// server, and Windows offers that server the user's credentials.
+fn network_refusal(path: &Path, origin: &str) -> Option<String> {
+    sys::trust::is_network_path(path).then(|| {
+        format!(
+            "{origin} '{}' is on another machine: network paths are refused, unread",
+            path.display()
+        )
+    })
+}
+
 /// Resolve a *requested* bridge path (CLI `--bridge-path`, FFI param, or
 /// `render.bridge_path`). An absolute path is taken verbatim. A **relative**
-/// path is resolved deterministically and CWD-independently: tried against the
-/// process working dir first (back-compat) then the host executable's directory,
-/// so a bare filename like `harletty_bridge.dll` dropped next to `mpv.exe` /
-/// `orender` is found no matter which folder the host was launched from. Returns
-/// the first candidate that is an existing file, else `None`.
+/// path is resolved against the host executable's directory only, so a bare
+/// filename like `harletty_bridge.dll` dropped next to `mpv.exe` / `orender`
+/// is found no matter which folder the host was launched from. Never against
+/// the working directory: a player opened by double-clicking a film starts
+/// in the film's folder, where whoever supplied the film could have put a
+/// library of the same name. Returns the candidate when it is an existing
+/// file, else `None`.
 fn resolve_requested(path: &Path) -> Option<PathBuf> {
+    if is_drive_relative(path) {
+        log::warn!(
+            "bridge path '{}' is relative to the current folder of its drive, which \
+             changes with the folder the host was started from; give the full path",
+            path.display()
+        );
+        return None;
+    }
     if path.is_absolute() {
         return path.is_file().then(|| path.to_path_buf());
     }
@@ -655,13 +712,32 @@ fn resolve_requested(path: &Path) -> Option<PathBuf> {
         .find(|cand| cand.is_file())
 }
 
-/// Base directories a *relative* requested bridge path is resolved against, in
-/// priority order: the process CWD, then the host executable's directory.
+/// Whether `path` is a Windows drive-relative path (`C:plugins`,
+/// `C:x_bridge.dll`): a drive letter without a root, which names a place
+/// under that drive's *current* folder. It is not absolute, and joining it
+/// to a folder gives it back unchanged, so it would be looked up wherever
+/// the host was started from: exactly what a relative bridge path must
+/// never do. Such a path is refused, unprobed. Always `false` off Windows.
+fn is_drive_relative(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        ) && !path.is_absolute()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Base directories a *relative* requested bridge path is resolved against:
+/// the host executable's directory, and never the working directory (see
+/// [`resolve_requested`]).
 fn requested_search_bases() -> Vec<PathBuf> {
     let mut bases = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        bases.push(cwd);
-    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             bases.push(dir.to_path_buf());
@@ -760,6 +836,11 @@ fn discover_bridges(
         let search = || find_bridges_in_dirs(dirs, usable);
         let mut fallback = CombinedFallback::new(&search);
         for path in std::env::split_paths(&value).filter(|path| !path.as_os_str().is_empty()) {
+            if let Some(error) = network_refusal(&path, &format!("${BRIDGE_FILE_ENV}")) {
+                log::warn!("{error}");
+                found.failures.push(BridgeFailure { path, error });
+                continue;
+            }
             if is_combined_library(&path) {
                 // As for a requested path: the family libraries beside it,
                 // else the folders' (never the old file again: a folder of
@@ -775,7 +856,10 @@ fn discover_bridges(
                     }
                     Err(failure) => found.failures.push(failure),
                 }
-            } else if path.is_file() {
+            } else if let Some(path) = resolve_requested(&path) {
+                // As a requested path: a relative entry names a file next
+                // to the host executable, never one in the working
+                // directory, which changes with the folder a film is in.
                 if !found.files.contains(&path) {
                     found.files.push(path);
                 }
@@ -802,9 +886,30 @@ fn discovery_dirs(
     env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Vec<PathBuf> {
     let mut dirs = Vec::with_capacity(4);
-    dirs.extend(exe_dir);
+    dirs.extend(exe_dir.clone());
     if let Some(dir) = env("ORENDER_BRIDGE_DIR").filter(|dir| !dir.is_empty()) {
-        dirs.push(PathBuf::from(dir));
+        let dir = PathBuf::from(dir);
+        if is_drive_relative(&dir) {
+            log::warn!(
+                "ORENDER_BRIDGE_DIR names '{}', relative to the current folder of its \
+                 drive; ignored (give the full path)",
+                dir.display()
+            );
+        } else if dir.is_absolute() {
+            dirs.push(dir);
+        } else if let Some(exe_dir) = &exe_dir {
+            // Against the host executable's folder, as a relative bridge
+            // path is, and never against the working directory: the same
+            // launcher must find the same bridges whatever folder it was
+            // started from.
+            dirs.push(exe_dir.join(dir));
+        } else {
+            log::warn!(
+                "ORENDER_BRIDGE_DIR names the relative folder '{}', and the host \
+                 executable's folder is unknown; ignored",
+                dir.display()
+            );
+        }
     }
     dirs.extend(user_engine_dir(env));
     if let Some(dir) = SYSTEM_BRIDGE_DIR.or(SYSTEM_BRIDGE_DIR_DEFAULT) {
@@ -855,6 +960,12 @@ fn find_bridges_in_dirs(
 ) -> Result<BridgeRequest> {
     let mut refused: Vec<BridgeFailure> = Vec::new();
     for dir in dirs {
+        // A folder on another machine is not even listed (`ORENDER_BRIDGE_DIR`
+        // can name one): listing it is already a connection to that machine.
+        if let Some(error) = network_refusal(dir, "bridge folder") {
+            log::warn!("{error}");
+            continue;
+        }
         // A missing or unreadable directory is not an error here: the list is
         // speculative by nature (the system dir is absent on a portable install,
         // and vice versa). Only an empty *search* is worth reporting.
@@ -1088,6 +1199,141 @@ mod tests {
         let got = resolve_bridge(Some(Path::new(&name)), None);
         fs::remove_file(&full).ok();
         assert_eq!(got.unwrap(), full);
+    }
+
+    // ...and never against the working directory: a player opened from a
+    // film's folder must not load a library of the requested name planted
+    // there.
+    #[test]
+    fn relative_never_resolves_in_the_working_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let name = format!("orender_{}_cwdtest_bridge.so", std::process::id());
+        let planted = cwd.join(&name);
+        fs::write(&planted, b"x").unwrap();
+        let got = resolve_bridge(Some(Path::new(&name)), None);
+        fs::remove_file(&planted).ok();
+        assert!(got.is_err(), "resolved in the working directory: {got:?}");
+    }
+
+    /// A Windows drive-relative path (`C:plugins`) names a place under the
+    /// drive's current folder, and joining it to the executable's folder
+    /// gives it back unchanged: it is refused for a requested path and for
+    /// both discovery variables, never probed or scanned.
+    #[cfg(windows)]
+    #[test]
+    fn drive_relative_paths_are_refused_unprobed() {
+        // On the drive of the working directory, so that probing it would
+        // find the planted files.
+        let cwd = std::env::current_dir().unwrap();
+        let drive = match cwd.components().next() {
+            Some(std::path::Component::Prefix(prefix)) => {
+                prefix.as_os_str().to_string_lossy().into_owned()
+            }
+            other => panic!("the working directory has no drive: {other:?}"),
+        };
+        if !drive.ends_with(':') {
+            return; // a UNC working directory has no drive-relative form
+        }
+        let name = format!("orender_{}_drive_bridge.dll", std::process::id());
+        let folder = format!("orender_{}_drive_dir", std::process::id());
+        fs::write(cwd.join(&name), b"x").unwrap();
+        fs::create_dir_all(cwd.join(&folder)).unwrap();
+        fs::write(cwd.join(&folder).join("planted_bridge.dll"), b"x").unwrap();
+        let file = PathBuf::from(format!("{drive}{name}"));
+        let dir = PathBuf::from(format!("{drive}{folder}"));
+        // What makes the case: the file is there for whoever probes it.
+        let probed = file.is_file() && dir.is_dir();
+
+        assert!(is_drive_relative(&file) && is_drive_relative(&dir));
+        assert!(!is_drive_relative(&cwd));
+        assert!(!is_drive_relative(Path::new("plugins")));
+        assert!(!is_drive_relative(Path::new(
+            r"\\server\share\x_bridge.dll"
+        )));
+        let requested = resolve_requested(&file);
+        let file_env = |key: &str| (key == BRIDGE_FILE_ENV).then(|| OsString::from(&file));
+        let by_file = discover_bridges(&file_env, &[], &usable);
+        let dir_env = |key: &str| (key == "ORENDER_BRIDGE_DIR").then(|| OsString::from(&dir));
+        let exe_dir = current_exe_dir().expect("the test binary's folder");
+        let dirs = discovery_dirs(Some(exe_dir.clone()), &dir_env);
+        let without = discovery_dirs(Some(exe_dir), &|_| None);
+
+        fs::remove_file(cwd.join(&name)).ok();
+        fs::remove_dir_all(cwd.join(&folder)).ok();
+
+        assert!(
+            probed,
+            "the planted files were not reachable drive-relative"
+        );
+        assert_eq!(requested, None);
+        assert!(by_file.is_err(), "{by_file:?}");
+        assert_eq!(dirs, without, "the drive-relative folder was kept");
+    }
+
+    /// The same for the two variables of auto-discovery: a relative
+    /// `ORENDER_BRIDGE_FILE` entry and a relative `ORENDER_BRIDGE_DIR` name
+    /// places next to the host executable, whatever the working directory.
+    #[test]
+    fn relative_discovery_variables_never_resolve_in_the_working_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let name = format!("orender_{}_cwdenv_bridge.so", std::process::id());
+        let folder = format!("orender_{}_cwdenv_dir", std::process::id());
+        fs::write(cwd.join(&name), b"x").unwrap();
+        fs::create_dir_all(cwd.join(&folder)).unwrap();
+        fs::write(cwd.join(&folder).join("planted_bridge.so"), b"x").unwrap();
+
+        let file_env = |key: &str| (key == BRIDGE_FILE_ENV).then(|| OsString::from(&name));
+        let by_file = discover_bridges(&file_env, &[], &usable);
+
+        let dir_env = |key: &str| (key == "ORENDER_BRIDGE_DIR").then(|| OsString::from(&folder));
+        let exe_dir = current_exe_dir().expect("the test binary's folder");
+        let dirs = discovery_dirs(Some(exe_dir.clone()), &dir_env);
+        // Only what the variable added: the other folders may hold real
+        // bridges on the machine running the test.
+        let without = discovery_dirs(Some(exe_dir.clone()), &|_| None);
+        let added: Vec<PathBuf> = dirs
+            .iter()
+            .filter(|dir| !without.contains(dir))
+            .cloned()
+            .collect();
+        let by_dir = find_bridges_in_dirs(&added, &usable);
+        let unknown_exe = discovery_dirs(None, &dir_env);
+
+        fs::remove_file(cwd.join(&name)).ok();
+        fs::remove_dir_all(cwd.join(&folder)).ok();
+
+        assert!(
+            by_file.is_err(),
+            "file resolved in the working directory: {by_file:?}"
+        );
+        assert_eq!(added, [exe_dir.join(&folder)]);
+        assert!(dirs.iter().all(|dir| dir.is_absolute()), "{dirs:?}");
+        assert!(
+            by_dir.is_err(),
+            "folder resolved in the working directory: {by_dir:?}"
+        );
+        assert!(
+            unknown_exe.iter().all(|dir| dir.is_absolute()),
+            "{unknown_exe:?}"
+        );
+    }
+
+    /// A library any user could have written is refused before it is opened
+    /// (opening runs its code).
+    #[cfg(unix)]
+    #[test]
+    fn a_world_writable_bridge_is_refused_before_it_is_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dir_with_bridge("worldwritable", "planted_bridge.so");
+        let lib = dir.join("planted_bridge.so");
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o666)).unwrap();
+        let err = load_bridge_library(&lib)
+            .err()
+            .expect("a world-writable library loaded");
+        let err = format!("{err:#}");
+        assert!(err.contains("refusing to load bridge"), "{err}");
+        assert!(err.contains("every user"), "{err}");
+        fs::remove_dir_all(&dir).ok();
     }
 
     // A scratch directory holding one bridge-looking file.

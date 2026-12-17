@@ -156,13 +156,18 @@ pub struct LocalSofa {
 /// Parsing a big file is not free, so the result is cached in a JSON sidecar
 /// (`<file>.meta.json`) written next to the .sofa.
 pub fn file_meta(path: &Path) -> SofaMeta {
+    use crate::bounded_file::{self, FileKind};
     let sidecar = path.with_extension("sofa.meta.json");
-    if let Ok(bytes) = std::fs::read(&sidecar)
+    if let Ok(bytes) = bounded_file::read(&sidecar, FileKind::SofaMeta)
         && let Ok(meta) = serde_json::from_slice::<SofaMeta>(&bytes)
     {
         return meta;
     }
-    let meta = match sofar::reader::Sofar::open(path) {
+    // Bounded like any file the user names: a FIFO or a device in the cache
+    // folder is refused (no metadata) rather than read until it ends.
+    let parsed = bounded_file::read(path, FileKind::Sofa)
+        .and_then(|bytes| sofar::reader::Sofar::open_data(bytes).map_err(|e| e.to_string()));
+    let meta = match parsed {
         Ok(sofa) => {
             let attrs = &sofa.hrtf().attributes;
             let get = |k: &str| attrs.get(k).cloned().unwrap_or_default();
@@ -175,7 +180,7 @@ pub fn file_meta(path: &Path) -> SofaMeta {
         Err(_) => SofaMeta::default(),
     };
     if let Ok(bytes) = serde_json::to_vec(&meta) {
-        let _ = std::fs::write(&sidecar, bytes);
+        let _ = bounded_file::write_replacing(&sidecar, &bytes);
     }
     meta
 }
@@ -255,9 +260,48 @@ pub fn import_local(dir: &Path, src: &Path) -> Result<PathBuf, String> {
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let dest = dir.join(&name);
-    std::fs::copy(src, &dest).map_err(|e| format!("copy {}: {e}", src.display()))?;
+    // A regular file of at most the SOFA limit, as every file the user names
+    // (`bounded_file`): a FIFO is refused rather than waited on.
+    crate::bounded_file::copy(src, crate::bounded_file::FileKind::Sofa, &dest)?;
     let _ = std::fs::remove_file(dest.with_extension("sofa.meta.json"));
     Ok(dest)
+}
+
+/// Select the SOFA file at `path` by its path when the renderer shares this
+/// file system (`engine_files::engine_shares_files_now`: the browser asks on
+/// the UI thread, which reads nothing). `false` when it does
+/// not: the file must be sent to it ([`upload_to_renderer`]), a path on this
+/// machine meaning nothing there, and refused over a paired link.
+pub fn activate_if_shared(state: &SharedState, path: &Path) -> bool {
+    if !super::engine_files::engine_shares_files_now(state) {
+        return false;
+    }
+    // A choice too: an upload still under way loses to it.
+    super::engine_files::choose(state, crate::osc::Setting::Hrir, |_| {
+        select_path(state, path)
+    });
+    true
+}
+
+fn select_path(state: &SharedState, path: &Path) {
+    super::binaural::control_hrir_source(state, format!("sofa:{}", path.display()));
+}
+
+/// [`activate_if_shared`] for a choice made earlier under `ticket` (a
+/// download chosen then, finished now): `None` when the file must be sent,
+/// else whether it was selected, which it is not once a newer choice was
+/// made meanwhile.
+pub fn activate_if_shared_as(
+    state: &SharedState,
+    path: &Path,
+    ticket: super::engine_files::UploadTicket,
+) -> Option<bool> {
+    if !super::engine_files::engine_shares_files_now(state) {
+        return None;
+    }
+    // A choice made effective now: an older HRIR transfer still under way
+    // is over (an old engine would activate it on its `end`).
+    Some(ticket.enact(state, || select_path(state, path)))
 }
 
 /// Push a cached .sofa to the renderer over OSC (chunked blobs) — for setups
@@ -272,19 +316,63 @@ pub fn import_local(dir: &Path, src: &Path) -> Result<PathBuf, String> {
 /// Takes the state rather than the channel: handing a `ControlTx` out to a
 /// caller is handing out the ability to send anything, which is the one thing
 /// the UI is not allowed to have.
-pub fn upload_to_renderer(state: &SharedState, dir: &Path, path: &Path) -> Result<u32, String> {
-    let tx = &state.osc_tx;
+/// `ticket` is taken when the user chooses the file
+/// ([`super::engine_files::upload_ticket`]): a later choice wins.
+pub fn upload_to_renderer(
+    state: &SharedState,
+    dir: &Path,
+    path: &Path,
+    ticket: super::engine_files::UploadTicket,
+) -> Result<u32, String> {
     if path.parent() != Some(dir) {
         return Err("upload source must be a cached file".into());
     }
+    // Chosen while the engine's locality proof was still being read
+    // (`activate_if_shared` reads nothing): read now, on this worker, and an
+    // engine that shares this file system gets the path after all, as an
+    // engine with no stores needs.
+    if super::engine_files::engine_shares_files(state) {
+        return if ticket.enact(state, || select_path(state, path)) {
+            Ok(0)
+        } else {
+            Err(super::engine_files::SUPERSEDED.to_string())
+        };
+    }
+    // An engine with stores (contract revision 13): the file goes into its
+    // `hrtf` store, read from disk as it is sent, then is selected by name.
+    let engine_revision = state
+        .inner
+        .lock()
+        .unwrap()
+        .app
+        .producer_capabilities
+        .as_ref()
+        .and_then(|caps| caps.get("contractRevision"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if engine_revision >= 13 {
+        let (name, chunks) =
+            super::engine_files::upload(state, super::engine_files::STORE_HRTF, path, ticket)?;
+        // Stored, but chosen over since: the newer choice stands.
+        if !ticket.select_if_latest(state, || {
+            super::binaural::control_hrir_source(state, format!("sofa:{name}"))
+        }) {
+            return Err(super::engine_files::SUPERSEDED.to_string());
+        }
+        return Ok(chunks);
+    }
+    let tx = &state.osc_tx;
     let name = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let data = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    // A regular file of at most the engine's upload limit, read no further
+    // than that (`bounded_file`): a FIFO or device in the cache is refused,
+    // not read until it ends.
+    let data = crate::bounded_file::read(path, crate::bounded_file::FileKind::Sofa)?;
     let total = data.len();
-    if total == 0 || total > (1 << 30) {
-        return Err(format!("bad file size: {total}"));
+    if total == 0 {
+        return Err(format!("{}: empty file", path.display()));
     }
     const STALLED: &str = "upload stalled: the renderer link stopped taking data";
     const SUPERSEDED: &str = "not uploaded: another upload was started meanwhile";
@@ -301,7 +389,9 @@ pub fn upload_to_renderer(state: &SharedState, dir: &Path, path: &Path) -> Resul
             // The listener settles on its new link first.
             std::thread::sleep(UPLOAD_RETRY_PAUSE);
         }
-        let transfer = link.begin();
+        let Some(transfer) = link.begin_as(ticket.raw()) else {
+            return Err(SUPERSEDED.to_string());
+        };
         let queued = std::cell::Cell::new(0u32);
         let queue = |first: bool, address: &str, args: Vec<OscType>, bytes: usize| {
             send_control(
@@ -553,7 +643,17 @@ mod tests {
         let uploader = {
             let state = state.clone();
             let dir = dir.path().to_path_buf();
-            std::thread::spawn(move || upload_to_renderer(&state, &dir, &file))
+            std::thread::spawn(move || {
+                upload_to_renderer(
+                    &state,
+                    &dir,
+                    &file,
+                    crate::host::commands::engine_files::upload_ticket(
+                        &state,
+                        crate::osc::Setting::Hrir,
+                    ),
+                )
+            })
         };
 
         // The listener's part: every message of the upload counts as sent
@@ -765,6 +865,9 @@ mod tests {
                 stats.clone(),
                 Arc::new(|| {}),
             ));
+            // An engine on another machine, reached on loopback (a tunnel):
+            // the file is sent, not named by its path here.
+            state.inner.lock().unwrap().engine_shares_files = Some(false);
             Self {
                 stats,
                 state,
@@ -802,7 +905,17 @@ mod tests {
             let state = self.state.clone();
             let dir = self.dir.path().to_path_buf();
             let file = self.file.clone();
-            std::thread::spawn(move || upload_to_renderer(&state, &dir, &file))
+            std::thread::spawn(move || {
+                upload_to_renderer(
+                    &state,
+                    &dir,
+                    &file,
+                    crate::host::commands::engine_files::upload_ticket(
+                        &state,
+                        crate::osc::Setting::Hrir,
+                    ),
+                )
+            })
         }
 
         fn open_window(&self) {
@@ -1007,7 +1120,13 @@ mod tests {
             Arc::new(|| {}),
         );
         let started = std::time::Instant::now();
-        let refused = upload_to_renderer(&state, dir.path(), &file).unwrap_err();
+        let refused = upload_to_renderer(
+            &state,
+            dir.path(),
+            &file,
+            crate::host::commands::engine_files::upload_ticket(&state, crate::osc::Setting::Hrir),
+        )
+        .unwrap_err();
         assert!(refused.contains("no renderer"), "{refused}");
         assert!(
             started.elapsed() < UPLOAD_PATIENCE / 2,
@@ -1129,5 +1248,45 @@ mod tests {
     fn sizes_switch_unit_at_a_megabyte() {
         assert_eq!(human_size(1024 * 1024), "1.0 MB");
         assert_eq!(human_size(512 * 1024), "512 kB");
+    }
+
+    /// The SOFA readers take bounded regular files (`bounded_file`): a FIFO
+    /// in the cache, or picked for import, is refused without waiting for a
+    /// writer, and a link to a real set still reads.
+    #[cfg(unix)]
+    #[test]
+    fn sofa_readers_refuse_a_fifo_and_follow_a_link() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../omniphony-renderer/renderer/tests/sofa");
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let fifo = dir.path().join("pipe.sofa");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path; mkfifo only creates the node.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let link = dir.path().join("linked.sofa");
+        std::os::unix::fs::symlink(fixtures.join("Pulse.sofa"), &link).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (fifo2, cache2) = (fifo.clone(), cache.clone());
+        std::thread::spawn(move || {
+            let meta = file_meta(&fifo2);
+            let import = import_local(&cache2, &fifo2);
+            let _ = tx.send((meta, import));
+        });
+        let (meta, import) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a FIFO named like a SOFA set must not block its readers");
+        assert!(meta.license.is_empty());
+        let err = import.unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(!cache.join("pipe.sofa").exists());
+
+        assert!(!file_meta(&link).license.is_empty());
+        let imported = import_local(&cache, &link).unwrap();
+        assert_eq!(
+            std::fs::read(&imported).unwrap(),
+            std::fs::read(fixtures.join("Pulse.sofa")).unwrap()
+        );
     }
 }

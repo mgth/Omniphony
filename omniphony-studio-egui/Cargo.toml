@@ -36,16 +36,17 @@ path = "src/main.rs"
 # `/usr/lib/omniphony-studio-egui/` in a deb or AppImage, `Contents/Resources/`
 # in the .app.
 #
-# Two inputs are not this crate's build and are staged into `target/release/`
-# first (release.yml does it): `orender[.exe]`, the renderer built from the
-# same commit, and `engine/`, the engine library (`liborender.so.<ABI major>`,
+# Three inputs are not this crate's build and are staged into `target/release/`
+# first (package.sh does it): `orender[.exe]`, the renderer built from the
+# same commit, `omniphony-tracker[.exe]`, the head-tracker helper the engine
+# starts and looks for next to orender, and `engine/`, the engine library (`liborender.so.<ABI major>`,
 # `liborender.dylib` or `orender.dll`) the Studio deploys for mpv on startup
 # (`core/src/host/engine_deploy.rs`).
 [package.metadata.packager]
 product-name = "Omniphony Studio (native)"
 identifier = "fr.omniphony.studio.native"
 description = "Control and 3D visualization UI for the orender spatial audio engine"
-long-description = "Omniphony Studio drives the orender spatial audio renderer: speaker layout, binaural output, placement and live object positions in a 3D view. This package ships the renderer (orender) and its engine library, which the Studio installs for the Omniphony mpv player on first start."
+long-description = "Omniphony Studio drives the orender spatial audio renderer: speaker layout, binaural output, placement and live object positions in a 3D view. This package ships the renderer (orender), the head-tracker helper it starts (omniphony-tracker) and its engine library, which the Studio installs for the Omniphony mpv player on first start."
 homepage = "https://github.com/mgth/Omniphony"
 authors = ["Mathieu Grenet <mathieu@mgth.fr>"]
 publisher = "Omniphony"
@@ -63,6 +64,8 @@ icons = [
 binaries = [
     { path = "omniphony-studio-egui", main = true },
     { path = "orender", main = false },
+    # The head-tracker helper the engine starts, found next to orender.
+    { path = "omniphony-tracker", main = false },
 ]
 resources = [
     { src = "../layouts/*.yaml", target = "layouts" },
@@ -77,6 +80,8 @@ resources = [
 # pipewire-rs 0.9's floor; Ubuntu 22.04's own 0.3.48 is too old.
 depends = [
     "libpipewire-0.3-0 (>= 0.3.65)",
+    # The head-tracker helper's Bluetooth source (BlueZ over D-Bus).
+    "libdbus-1-3",
     "libvulkan1",
     "libxkbcommon0",
     "libxkbcommon-x11-0",
@@ -108,6 +113,8 @@ excluded-libraries = [
     "libasound*",
     "libstdc++*",
     "libgcc_s*",
+    # The head-tracker helper's D-Bus client, which every desktop has.
+    "libdbus-1*",
 ]
 
 [package.metadata.packager.nsis]
@@ -116,6 +123,10 @@ installer-mode = "both"
 
 [package.metadata.packager.macos]
 minimum-system-version = "11.0"
+# Keys merged into the generated Info.plist: the Bluetooth usage text, without
+# which macOS kills the head-tracker helper the Studio's renderer starts. The
+# path is relative to this directory, where package.sh runs the packager.
+info-plist-path = "macos/Info.plist"
 
 [dependencies]
 # Protocol, state and behaviour. Everything below it is for drawing.

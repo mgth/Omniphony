@@ -509,7 +509,7 @@ pub fn value_slider(
     step: f64,
     format: impl Fn(f32) -> String,
 ) -> bool {
-    slider_row(ui, label, None, value, range, step, format, None)
+    slider_row(ui, label, None, value, range, step, format, None, false)
 }
 
 /// `value_slider` whose label opens `help`.
@@ -549,6 +549,34 @@ pub fn value_slider_help_inactive<'h>(
         step,
         format,
         inactive,
+        false,
+    );
+    super::help::card(ui, help);
+    changed
+}
+
+/// `value_slider_help` on a logarithmic track, for a value that spans
+/// decades and wants precision at its low end (40 ms to 5 s).
+pub fn log_slider_help<'h>(
+    ui: &mut Ui,
+    label: &str,
+    help: impl Into<Help<'h>>,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f64,
+    format: impl Fn(f32) -> String,
+) -> bool {
+    let help = help.into();
+    let changed = slider_row(
+        ui,
+        label,
+        Some(Trigger::Card(help)),
+        value,
+        range,
+        step,
+        format,
+        None,
+        true,
     );
     super::help::card(ui, help);
     changed
@@ -564,6 +592,7 @@ fn slider_row(
     step: f64,
     format: impl Fn(f32) -> String,
     inactive: Option<&str>,
+    logarithmic: bool,
 ) -> bool {
     let label_width = egui::WidgetText::from(label)
         .into_galley(
@@ -591,9 +620,8 @@ fn slider_row(
         }
         let room = ui.available_width() - label_width - ui.spacing().item_spacing.x;
         ui.spacing_mut().slider_width = room.clamp(MIN_TRACK, full_track.max(MIN_TRACK));
-        let response = stepped(egui::Slider::new(value, range), step)
-            .show_value(false)
-            .ui(ui);
+        let slider = egui::Slider::new(value, range).logarithmic(logarithmic);
+        let response = stepped(slider, step).show_value(false).ui(ui);
         name_control(&response, label);
         response.changed()
     })

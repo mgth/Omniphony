@@ -174,6 +174,10 @@ pub enum OscEvent {
         /// `"height"`, `"phantom"`, or absent for an ordinary object.
         #[serde(skip_serializing_if = "Option::is_none")]
         kind: Option<String>,
+        /// The renderer holds it as static (`false` from a renderer that
+        /// predates the field).
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        still: bool,
     },
     #[serde(rename = "update:size")]
     UpdateSize {
@@ -454,6 +458,15 @@ pub enum OscEvent {
         min: [f32; 3],
         max: [f32; 3],
     },
+    /// Whether the renderer mutes everything that is not moving, and how long
+    /// an object still moves after its last move (absent from a renderer that
+    /// predates the hold).
+    #[serde(rename = "state:mute_static_objects")]
+    StateMuteStaticObjects {
+        on: bool,
+        #[serde(rename = "holdMs", skip_serializing_if = "Option::is_none")]
+        hold_ms: Option<f32>,
+    },
     /// Where the object test's source is right now, orbit and clamp applied.
     /// Published by the renderer because it owns the orbit phase — an interface
     /// animating its own copy would drift from what is being heard.
@@ -608,6 +621,22 @@ pub enum OscEvent {
     StateBackendFileList {
         backend: String,
         json: String,
+    },
+    /// The files of one of the engine's stores (`hrtf`, `filters`, `clips`).
+    #[serde(rename = "state:file:list")]
+    StateFileList {
+        store: String,
+        json: String,
+    },
+    /// How an upload into a store ended: `status` is `stored` or `error`.
+    #[serde(rename = "state:file:upload")]
+    StateFileUpload {
+        store: String,
+        name: String,
+        status: String,
+        message: String,
+        /// The id the uploader gave it at `begin`, echoed (empty if none).
+        id: String,
     },
     #[serde(rename = "state:backend:file:error")]
     StateBackendFileError {
@@ -765,8 +794,9 @@ fn parse_omniphony_object_size(
 }
 
 /// `/omniphony/object/{id}/meta` — fixed-channel flag + canonical label
-/// ([Int fixed, String label, Long generation]). Additive companion of the
-/// positional message (`docs/channel-object-contract.md`, phase 4).
+/// ([Int fixed, String label, Long generation, String kind, Int still]).
+/// Additive companion of the positional message
+/// (`docs/channel-object-contract.md`, phase 4).
 fn parse_omniphony_object_meta(
     parts: &[&str],
     args: &[f64],
@@ -794,12 +824,19 @@ fn parse_omniphony_object_meta(
         .map(|k| k.trim().to_ascii_lowercase())
         .filter(|k| matches!(k.as_str(), "height" | "phantom"))
         .or_else(|| infer_object_kind(label.as_deref()));
+    // Appended after `kind`: 1 while the renderer holds the object as static.
+    let still = args
+        .get(4)
+        .copied()
+        .and_then(to_number)
+        .is_some_and(|v| v != 0.0);
     Some(OscEvent::UpdateMeta {
         id,
         fixed,
         label,
         generation,
         kind,
+        still,
     })
 }
 
@@ -924,6 +961,10 @@ fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> 
             x: to_number(args[1])? as f32,
             y: to_number(args[2])? as f32,
             z: to_number(args[3])? as f32,
+        }),
+        (3, "mute_static_objects") => Some(OscEvent::StateMuteStaticObjects {
+            on: to_number(*args.first()?)? != 0.0,
+            hold_ms: args.get(1).copied().and_then(to_number).map(|v| v as f32),
         }),
         (3, "source_bounds") => {
             let side = |i: usize| Some(to_number(*args.get(i)?)? as f32);
@@ -1089,6 +1130,19 @@ fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> 
         (4, "config") if parts[3] == "save_error" => Some(OscEvent::StateConfigSaveError {
             message: raw_args.first().and_then(unwrap_string).unwrap_or_default(),
         }),
+        // [store, json array of {name, bytes}]
+        (4, "file") if parts[3] == "list" => Some(OscEvent::StateFileList {
+            store: raw_args.first().and_then(unwrap_string)?,
+            json: raw_args.get(1).and_then(unwrap_string).unwrap_or_default(),
+        }),
+        // [store, name, status, message, id?]
+        (4, "file") if parts[3] == "upload" => Some(OscEvent::StateFileUpload {
+            store: raw_args.first().and_then(unwrap_string)?,
+            name: raw_args.get(1).and_then(unwrap_string).unwrap_or_default(),
+            status: raw_args.get(2).and_then(unwrap_string).unwrap_or_default(),
+            message: raw_args.get(3).and_then(unwrap_string).unwrap_or_default(),
+            id: raw_args.get(4).and_then(unwrap_string).unwrap_or_default(),
+        }),
         (5, "backend") if parts[3] == "file" => match parts[4] {
             // [backend_id, key, name, content]
             "content" => Some(OscEvent::StateBackendFileContent {
@@ -1224,6 +1278,13 @@ fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> 
     }
 }
 
+/// The most crossover bands a meter message may name. The renderer splits a
+/// speaker into a handful; the bound is what keeps a datagram from sizing
+/// the per-object band list (`apply` resizes it to the band named), which
+/// an address naming band 2^64 - 1 turned into an allocation failure, and a
+/// crash of the listener while it held the live state's lock.
+pub const MAX_METER_BANDS: usize = 64;
+
 fn parse_meter(parts: &[&str], args: &[f64]) -> Option<OscEvent> {
     let meter_idx = parts.iter().position(|&p| p == "meter")?;
     let after = &parts[meter_idx..];
@@ -1231,7 +1292,7 @@ fn parse_meter(parts: &[&str], args: &[f64]) -> Option<OscEvent> {
     // band gains: meter / object / {id} / band / {b} / gains
     if after.len() >= 6 && after[1] == "object" && after[3] == "band" && after[5] == "gains" {
         let id = after[2].to_string();
-        let band: usize = after[4].parse().ok()?;
+        let band: usize = after[4].parse().ok().filter(|&b| b < MAX_METER_BANDS)?;
         let gains: Vec<f64> = args.iter().map(|&v| v.max(0.0)).collect();
         return Some(OscEvent::MeterObjectBandGains { id, band, gains });
     }
@@ -1442,6 +1503,25 @@ mod tests {
         ));
     }
 
+    /// A band index past the bound is dropped, not handed on to size a list.
+    #[test]
+    fn a_band_index_past_the_bound_is_dropped() {
+        let gains = |band: &str| {
+            parse_osc_message(
+                &format!("/omniphony/meter/object/1/band/{band}/gains"),
+                &[OscType::Float(0.5)],
+                CoordinateFormat::Cartesian,
+            )
+        };
+        assert!(matches!(
+            gains("3"),
+            Some(OscEvent::MeterObjectBandGains { band: 3, .. })
+        ));
+        for refused in ["64", "4294967296", "18446744073709551615", "-1"] {
+            assert!(gains(refused).is_none(), "band {refused}");
+        }
+    }
+
     #[test]
     fn object_meter_without_band_args_keeps_an_empty_band_list() {
         let parsed = parse_osc_message(
@@ -1487,6 +1567,37 @@ mod tests {
                 id,
                 freq_high: Some(value)
             }) if id == "3" && (value - 12000.0).abs() < f32::EPSILON
+        ));
+    }
+
+    /// The fifth `/meta` argument says the renderer holds the object as
+    /// static; a renderer that predates it sends four, read as not static.
+    #[test]
+    fn parses_the_still_flag_of_an_object_meta() {
+        let meta = |args: &[OscType]| match parse_osc_message(
+            "/omniphony/object/12/meta",
+            args,
+            CoordinateFormat::Cartesian,
+        ) {
+            Some(OscEvent::UpdateMeta { still, .. }) => Some(still),
+            _ => None,
+        };
+        let head = [
+            OscType::Int(0),
+            OscType::String(String::new()),
+            OscType::Long(3),
+            OscType::String(String::new()),
+        ];
+        assert_eq!(meta(&[&head[..], &[OscType::Int(1)]].concat()), Some(true));
+        assert_eq!(meta(&[&head[..], &[OscType::Int(0)]].concat()), Some(false));
+        assert_eq!(meta(&head), Some(false));
+        assert!(matches!(
+            parse_osc_message(
+                osc_contract::STATE_MUTE_STATIC_OBJECTS,
+                &[OscType::Int(1), OscType::Float(250.0)],
+                CoordinateFormat::Cartesian,
+            ),
+            Some(OscEvent::StateMuteStaticObjects { on: true, hold_ms: Some(h) }) if h == 250.0
         ));
     }
 

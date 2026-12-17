@@ -26,6 +26,7 @@ where
         OsString::from("render"),
         OsString::from("generate-vbap"),
         OsString::from("check-bridges"),
+        OsString::from("pair"),
         OsString::from("wrap-iec61937"),
         #[cfg(target_os = "windows")]
         OsString::from("list-asio-devices"),
@@ -73,8 +74,9 @@ fn run_as_service() -> anyhow::Result<()> {
     use cli::command::Commands;
     use cli::decode::cmd_render;
 
-    // LocalSystem must never run a tracker helper found where the accounts
-    // reaching the control port can write (see `refuse_helper_launches`).
+    // The service (its own account, NT SERVICE\omniphony-renderer) must never
+    // run a tracker helper found where the accounts reaching the control port
+    // can write (see `refuse_helper_launches`).
     orender_engine::head_tracker::refuse_helper_launches();
     let parsed = ParsedCli::parse_from(normalize_cli_args(std::env::args_os()))?;
     let render_sources = parsed.render_sources();
@@ -89,6 +91,14 @@ fn run_as_service() -> anyhow::Result<()> {
 }
 
 fn main() -> Result<()> {
+    let result = run();
+    // The locality probe is the engine's own file in the shared temporary
+    // directory: not left behind.
+    runtime_control::locality::remove();
+    result
+}
+
+fn run() -> Result<()> {
     // Seed the machine-wide Windows config from the legacy per-user location
     // once, before any path resolution and before the service dispatch loop so
     // both the console and service flows are covered. No-op on Linux/macOS.
@@ -172,6 +182,7 @@ fn main() -> Result<()> {
         Commands::Render(ref args) => cmd_render(args, &cli, &parsed.render_sources()),
         Commands::GenerateVbap(ref args) => cmd_generate_vbap(args),
         Commands::CheckBridges(ref args) => cli::check_bridges::cmd_check_bridges(args, &cli),
+        Commands::Pair(ref args) => cli::pair::cmd_pair(args, &cli),
         Commands::WrapIec61937(ref args) => cli::wrap_iec61937::cmd_wrap_iec61937(args),
         #[cfg(target_os = "windows")]
         Commands::ListAsioDevices => cmd_list_asio_devices(),
