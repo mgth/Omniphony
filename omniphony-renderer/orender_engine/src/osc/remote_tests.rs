@@ -676,6 +676,13 @@ fn a_pairing_request_is_told_why_the_listener_is_off() {
         !error.contains("remote_control_port"),
         "the port is set: {error}"
     );
+    // Another account's identity is not this one's to delete.
+    assert!(!error.contains("delete the file"), "{error}");
+    assert_eq!(
+        error.matches("the authenticated listener is off").count(),
+        1,
+        "{error}"
+    );
     // The file is left as it was.
     assert_eq!(
         std::fs::metadata(bench.dir.join("remote-identity.pem"))
@@ -685,5 +692,24 @@ fn a_pairing_request_is_told_why_the_listener_is_off() {
             & 0o777,
         0
     );
+    drop(bench);
+}
+
+/// A credential file refused for what it is (here, one with a second name)
+/// is not another account's: the advice for that case is not given.
+#[cfg(unix)]
+#[test]
+fn a_hard_linked_identity_is_not_called_another_accounts() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::prepared("hard-link", |dir| {
+        let identity = dir.join("remote-identity.pem");
+        std::fs::write(&identity, "linked").unwrap();
+        std::fs::hard_link(&identity, dir.join("a-second-name")).unwrap();
+    });
+    let reply = bench.ask(osc_contract::PAIR_LIST, vec![]);
+    assert_eq!(reply["ok"], false);
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains("a hard link"), "{error}");
+    assert!(!error.contains("private to the account"), "{error}");
     drop(bench);
 }

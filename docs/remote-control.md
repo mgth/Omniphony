@@ -185,8 +185,11 @@ pairing and revocation, never by Save: it holds credentials, not render
 state, and is listed as such in the persistence policy's exceptions).
 
 **One account per config directory.** The identity and the client registry
-are private to the account that made them, and an engine reads them only as
-their owner (or as root, SYSTEM or an administrator). An engine run by
+are private to the account that made them: an engine reads them only when
+it runs as their owner. Files owned by root (Unix), or by SYSTEM or the
+administrators (Windows), are accepted too, from any account that can open
+them; running the engine as root or SYSTEM does not let it read another
+account's. An engine run by
 another account from the same config directory keeps running, without the
 authenticated listener: its log says `remote control: no authenticated
 listener` with the file it could not read, and `orender pair` asked of it

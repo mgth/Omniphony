@@ -810,7 +810,9 @@ impl OscSender {
             Some(Err(reason)) => Err(format!("the authenticated listener is off: {reason}")),
             None => Err(
                 "the authenticated listener is off: set render.remote_control_port in \
-                 config.yaml and restart the engine"
+                 config.yaml and restart the engine (with the port set, \
+                 render.remote_control_bind must be an IPv4 address: the engine's log says \
+                 when it is not)"
                     .to_string(),
             ),
         };
