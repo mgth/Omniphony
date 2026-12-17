@@ -67,7 +67,7 @@ fn the_callback_loop_does_not_allocate() {
 
 #[test]
 fn grouped_and_tail_frames_do_not_allocate() {
-    for channels in 1..=8 {
+    for channels in (1..=16).chain([24, 32]) {
         let mut rs = DriftResampler::new(channels, &Design::DRIFT_48K, 40, 1.01);
         let mut out = vec![0.0; 40 * channels];
         let before = ALLOCS.get();

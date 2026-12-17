@@ -320,6 +320,7 @@ fn fixed_frame<const C: usize>(kern: &[f32], win: &[f32], out: &mut [f32]) {
 /// At a unit step, adjacent output frames use the same taps on
 /// overlapping windows. Accumulate N interleaved samples together, keeping
 /// exactly the even/odd accumulation order of fixed_frame.
+#[inline(always)]
 fn unit_stride<const C: usize, const N: usize>(
     kern: &[f32],
     hist: &[f32],
@@ -446,6 +447,8 @@ pub struct DriftResampler {
     pending: usize,
     max_out: usize,
     max_step_q: u64,
+    #[cfg(target_arch = "x86_64")]
+    avx2: bool,
 }
 
 impl DriftResampler {
@@ -477,6 +480,8 @@ impl DriftResampler {
             pending: 0,
             max_out,
             max_step_q: (max_step * FRAC_ONE) as u64,
+            #[cfg(target_arch = "x86_64")]
+            avx2: std::is_x86_feature_detected!("avx2"),
         };
         rs.reset(0);
         rs
@@ -588,25 +593,88 @@ impl DriftResampler {
     /// untouched). Returns the number of frames written.
     pub fn render(&mut self, out: &mut [f32]) -> usize {
         let c = self.channels;
-        let t = self.taps;
         let n_out = self.plan_n.min(out.len() / c);
         self.consumed += self.pending as i64;
         self.pending = 0;
+        let out = &mut out[..n_out * c];
+        let q = self.convolve_block(out);
+        // The truncated per-frame increment can leave the ramp a few units of
+        // 2^-32 short of the target; land on it so the next call starts
+        // there. The position stays exact: it integrated the steps used.
+        self.step = self.plan_target;
+        self.pos = Position::from_q(q);
+        self.plan_n = 0;
+        let keep_from = self.pos.frame - self.half as i64 + 1;
+        self.drop_history_before(keep_from);
+        n_out
+    }
+
+    // Dispatch once per block so LLVM can vectorise across channels and
+    // adjacent frames without changing the tap order or enabling FMA.
+    fn convolve_block(&mut self, out: &mut [f32]) -> i128 {
+        #[cfg(target_arch = "x86_64")]
+        if self.avx2 {
+            // SAFETY: the AVX2 feature check runs once at construction.
+            unsafe {
+                match self.channels {
+                    1 => return self.convolve_avx2::<1, 16>(out),
+                    2 => return self.convolve_avx2::<2, 16>(out),
+                    3 => return self.convolve_avx2::<3, 24>(out),
+                    4 => return self.convolve_avx2::<4, 16>(out),
+                    5 => return self.convolve_avx2::<5, 20>(out),
+                    6 => return self.convolve_avx2::<6, 24>(out),
+                    7 => return self.convolve_avx2::<7, 28>(out),
+                    8 => return self.convolve_avx2::<8, 16>(out),
+                    9 => return self.convolve_avx2::<9, 18>(out),
+                    10 => return self.convolve_avx2::<10, 20>(out),
+                    11 => return self.convolve_avx2::<11, 22>(out),
+                    12 => return self.convolve_avx2::<12, 24>(out),
+                    13 => return self.convolve_avx2::<13, 26>(out),
+                    14 => return self.convolve_avx2::<14, 28>(out),
+                    15 => return self.convolve_avx2::<15, 30>(out),
+                    16 => return self.convolve_avx2::<16, 32>(out),
+                    24 => return self.convolve_avx2::<24, 24>(out),
+                    32 => return self.convolve_avx2::<32, 32>(out),
+                    _ => {}
+                }
+            }
+        }
+        self.convolve::<0, 0>(out)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn convolve_avx2<const C: usize, const N: usize>(&mut self, out: &mut [f32]) -> i128 {
+        self.convolve::<C, N>(out)
+    }
+
+    /// C = 0 selects the portable path for arbitrary channel counts.
+    /// N is the number of interleaved samples per unit-stride group.
+    /// Keep 16–32 samples in flight. At N = C use the single-frame loop.
+    #[inline(always)]
+    fn convolve<const C: usize, const N: usize>(&mut self, out: &mut [f32]) -> i128 {
+        let c = if C == 0 { self.channels } else { C };
+        let t = self.taps;
         let mut step = self.step as i64;
         let mut q = self.pos.q();
         let half = self.half as i64;
         // An integer Q32.32 stride keeps the same phase, including after
         // a fractional skip. Use the actual ramp increment, not its target.
         let fixed_phase = self.plan_dstep == 0 && step as u32 == 0;
-        if fixed_phase && n_out != 0 {
+        if fixed_phase && !out.is_empty() {
             self.table.kernel(q as u32, &mut self.kern);
         }
-        let out = &mut out[..n_out * c];
         let mut done = 0;
-        if fixed_phase && step == 1 << 32 && n_out != 0 {
+        if fixed_phase && step == 1 << 32 && !out.is_empty() {
             let start = (self.pos.frame - half + 1 - self.hist_start) as usize * c;
             let hist = &self.hist[start..];
-            done = unit_stride_groups(&self.kern, hist, c, out);
+            done = if C == 0 {
+                unit_stride_groups(&self.kern, hist, c, out)
+            } else if N > C {
+                unit_stride::<C, N>(&self.kern, hist, out)
+            } else {
+                0
+            };
             q += ((done / c) as i128) << 32;
         }
         for frame in out[done..].chunks_exact_mut(c) {
@@ -616,19 +684,16 @@ impl DriftResampler {
             if !fixed_phase {
                 self.table.kernel(frac, &mut self.kern);
             }
-            dot_frame(&self.kern, &self.hist[h0..h0 + t * c], c, frame);
+            let win = &self.hist[h0..h0 + t * c];
+            if C == 0 {
+                dot_frame(&self.kern, win, c, frame);
+            } else {
+                fixed_frame::<C>(&self.kern, win, frame);
+            }
             step += self.plan_dstep;
             q += step as i128;
         }
-        // The truncated per-frame increment can leave the ramp a few units of
-        // 2^-32 short of the target; land on it so the next call starts
-        // there. The position stays exact: it integrated the steps used.
-        self.step = self.plan_target;
-        self.pos = Position::from_q(q);
-        self.plan_n = 0;
-        let keep_from = self.pos.frame - half + 1;
-        self.drop_history_before(keep_from);
-        n_out
+        q
     }
 
     /// Drop history frames the next window can no longer reach.
@@ -651,7 +716,7 @@ mod tests {
 
     #[test]
     fn interleaved_blocks_match_per_frame_scalar_convolution() {
-        for c in (1..=16).chain([23]) {
+        for c in (1..=16).chain([23, 24, 32]) {
             for design in [Design::DRIFT_48K, Design::for_rates(96000, 48000)] {
                 let mut rs = DriftResampler::new(c, &design, 37, 2.1);
                 let mut kern = vec![0.0; rs.taps];
@@ -692,7 +757,7 @@ mod tests {
 
     #[test]
     fn unit_stride_groups_preserve_tail_phase_and_partial_output() {
-        for c in 1..=8 {
+        for c in (1..=16).chain([24, 32]) {
             let mut rs = DriftResampler::new(c, &Design::DRIFT_48K, 40, 1.01);
             rs.skip(0.375);
             let mut seed = 42u32;
@@ -717,6 +782,37 @@ mod tests {
                 assert_eq!(rs.pos.q(), pos + ((n as i128) << 32));
                 for (actual, want) in out.iter().zip(expected) {
                     assert_eq!(actual.to_bits(), want.to_bits(), "c={c}, n={n}");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn dispatched_and_portable_blocks_keep_identical_samples_and_position() {
+        for c in (1..=16).chain([24, 32]) {
+            let make = || DriftResampler::new(c, &Design::DRIFT_48K, 40, 1.01);
+            let mut dispatched = make();
+            let mut portable = make();
+            portable.avx2 = false;
+            let mut seed = 42u32;
+            for (n, ratio) in [(40, 1.0), (37, 1.0001), (0, 1.0), (1, 1.0), (40, 1.0)] {
+                assert_eq!(dispatched.skip(0.375), portable.skip(0.375));
+                assert_eq!(dispatched.prepare(40, ratio), portable.prepare(40, ratio));
+                for x in dispatched.input_slot() {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *x = seed as i32 as f32 / i32::MAX as f32;
+                }
+                portable
+                    .input_slot()
+                    .copy_from_slice(dispatched.input_slot());
+                let mut a = vec![9.0; n * c + c - 1];
+                let mut b = a.clone();
+                assert_eq!(dispatched.render(&mut a), n);
+                assert_eq!(portable.render(&mut b), n);
+                assert_eq!(dispatched.position(), portable.position());
+                for (x, y) in a.iter().zip(b) {
+                    assert_eq!(x.to_bits(), y.to_bits(), "c={c}, n={n}");
                 }
             }
         }
