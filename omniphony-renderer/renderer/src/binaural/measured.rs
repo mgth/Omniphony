@@ -781,18 +781,18 @@ const SILENT_PEAK: f32 = 1e-9;
 
 /// Refuse an HRIR set a SOFA file cannot actually drive.
 ///
-/// `sofar` reports no error when it fails to locate the impulse responses: it
-/// fills every query with zeros (the fallback in `Sofar::filter`), so a file
-/// whose layout it misreads yields a complete, entirely silent grid. Left
-/// alone that reaches the render path and mutes the binaural output — every
-/// channel except the LFE, which bypasses the binaural stage, hence "only the
-/// LFE is audible" (issue #219). Failing here turns that silence into a
-/// message and lets the caller keep the previous set.
+/// A set whose responses are all zeros is complete as far as the reader goes,
+/// and entirely silent. Left alone that reaches the render path and mutes the
+/// binaural output — every channel except the LFE, which bypasses the binaural
+/// stage, hence "only the LFE is audible" (issue #219). Failing here turns
+/// that silence into a message and lets the caller keep the previous set.
 ///
-/// The known trigger is a room impulse response. `MultiSpeakerBRIR` stores
-/// `Data.IR` as `[M][R][E][N]`; `sofar` reads it as `[M][R][N]`, takes the
-/// emitter count for the filter length, and so slices the handful of samples
-/// that *precede* the direct sound — all zeros, in every direction.
+/// The trigger of #219 was a room impulse response: `MultiSpeakerBRIR` stores
+/// `Data.IR` as `[M][R][E][N]`, which `sofar` 0.3 read as `[M][R][N]` without
+/// an error, slicing the handful of samples that *precede* the direct sound.
+/// The shape is now refused before the file is read ([`hrtf_refusal`]) and by
+/// the reader itself; this check is what remains for a file that is silent
+/// for another reason.
 #[cfg(any(test, feature = "sofa"))]
 fn check_loaded_set(
     set: &super::hrir::HrirSet,
@@ -1698,8 +1698,8 @@ mod tests {
         assert!(energy(&p.left) > 0.0);
     }
 
-    /// What `sofar` hands back for every direction once it has failed to
-    /// locate the impulse responses: zeros, with no error (issue #219).
+    /// A set with no impulse response in any direction: zeros, with no error
+    /// (what `sofar` 0.3 handed back for a room set, issue #219).
     struct SilentProvider;
     impl HrirProvider for SilentProvider {
         fn render(&self, _az: f32, _el: f32, _fs: u32) -> HrirPair {
