@@ -1564,6 +1564,7 @@ fn a_busy_crossover_reader_defers_the_swap_without_rebuilding() {
             size: Some([0.0; 3]),
             position: Some([0.3, 0.5, 0.2]),
             sample_pos: Some(0),
+            object_id: None,
         };
         for renderer in [&mut r, &mut reference] {
             renderer
