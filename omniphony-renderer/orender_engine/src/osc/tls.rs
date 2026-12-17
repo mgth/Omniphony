@@ -74,7 +74,11 @@ fn flush(conn: &mut ServerConnection, out: &mut TcpStream) -> io::Result<()> {
 }
 
 /// Complete the handshake on `stream`, each step within `patience`. Returns
-/// the two halves of the encrypted connection.
+/// the two halves of the encrypted connection. Their handles are duplicates
+/// of `stream` and keep `patience` as their own timeouts: a later change on
+/// `stream` does not reach them on Windows, where each handle has its own.
+/// [`TlsReader::set_timeouts`] and [`TlsWriter::set_write_timeout`] change
+/// them.
 pub(crate) fn accept(
     config: &Arc<ServerConfig>,
     stream: &TcpStream,
@@ -112,6 +116,20 @@ pub(crate) struct TlsReader {
     raw: Vec<u8>,
     /// The part of `raw` read from the socket and not yet taken by TLS.
     held: std::ops::Range<usize>,
+}
+
+impl TlsReader {
+    /// How long a read waits for the client, and how long what the
+    /// connection answers on its own may take to send. Set on this half's
+    /// own handles: see [`accept`].
+    pub(crate) fn set_timeouts(
+        &self,
+        read: Option<Duration>,
+        write: Option<Duration>,
+    ) -> io::Result<()> {
+        self.socket.set_read_timeout(read)?;
+        self.out.set_write_timeout(write)
+    }
 }
 
 impl Read for TlsReader {
@@ -153,6 +171,14 @@ impl Read for TlsReader {
 pub(crate) struct TlsWriter {
     conn: Shared,
     out: TcpStream,
+}
+
+impl TlsWriter {
+    /// How long a send may take. Set on this half's own handle: see
+    /// [`accept`].
+    pub(crate) fn set_write_timeout(&self, write: Option<Duration>) -> io::Result<()> {
+        self.out.set_write_timeout(write)
+    }
 }
 
 impl Write for TlsWriter {

@@ -577,6 +577,16 @@ pub(super) struct Admitted {
     pub(super) role: String,
 }
 
+impl Admitted {
+    /// How long a send may take, on every handle that sends (see
+    /// [`connect`]: each has its own timeouts on Windows).
+    pub(super) fn set_write_timeout(&self, write: Option<Duration>) -> io::Result<()> {
+        self.socket.set_write_timeout(write)?;
+        self.reader.out.set_write_timeout(write)?;
+        self.writer.out.set_write_timeout(write)
+    }
+}
+
 /// Connect to the engine at `target` as the client `pairing` names.
 pub(super) fn connect(target: SocketAddr, pairing: &Pairing) -> Result<Admitted, String> {
     let (socket, mut reader, mut writer) =
@@ -584,8 +594,14 @@ pub(super) fn connect(target: SocketAddr, pairing: &Pairing) -> Result<Admitted,
     write_message(&mut writer, osc_contract::AUTH, &pairing.token)
         .map_err(|e| format!("{target}: {e}"))?;
     let (role, _) = admission(&mut reader, TOKEN_UNKNOWN)?;
-    // Admitted: a quiet engine is no longer a failed connection.
+    // Admitted: a quiet engine is no longer a failed connection. On every
+    // handle that reads: the halves hold duplicates of the socket, and a
+    // duplicate keeps its own timeouts on Windows.
     socket.set_read_timeout(None).map_err(|e| e.to_string())?;
+    reader
+        .socket
+        .set_read_timeout(None)
+        .map_err(|e| e.to_string())?;
     Ok(Admitted {
         socket,
         reader,
