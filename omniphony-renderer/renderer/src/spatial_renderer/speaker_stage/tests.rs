@@ -328,6 +328,7 @@ fn scene_events(block: usize, block_len: usize, dated: bool) -> Vec<SpatialChann
             size: None,
             position: None,
             sample_pos: None,
+            object_id: None,
         })
         .collect();
     // Every third block carries no object metadata: the objects settle.
@@ -350,6 +351,7 @@ fn scene_events(block: usize, block_len: usize, dated: bool) -> Vec<SpatialChann
             } else {
                 0
             }),
+            object_id: None,
         });
     }
     events
@@ -419,6 +421,7 @@ fn assert_mix_matches_reference(
                 false,
                 48_000,
                 &events,
+                0,
                 block_start,
                 &strategy,
                 &ramp_context,
@@ -445,6 +448,7 @@ fn assert_mix_matches_reference(
             layout: &topology.speaker_layout,
             object_params: &object_params,
             source_bounds: None,
+            static_mute: None,
             ramp_mode,
             // The reference looks a moving object's gains up every sample.
             sample_ramp_stride: 1,
@@ -1192,6 +1196,7 @@ fn stride_deviation(cartesian: bool, band_limited: bool, moving: bool) -> (f32, 
                                 0.1 + 0.002 * block as f64 * (obj % 3) as f64,
                             ]),
                             sample_pos: Some(0),
+                            object_id: None,
                         }
                     })
                     .collect()
@@ -1390,6 +1395,7 @@ fn a_band_set_comes_with_the_filter_memory_of_the_channels_in_use() {
             size: (channel_idx > 0).then_some([0.0, 0.0, 0.0]),
             position: (channel_idx > 0).then_some([0.3, 0.5, 0.2]),
             sample_pos: Some(0),
+            object_id: None,
         })
         .collect();
     r.render_frame(&noise_block(3, BLOCK, 0), 3, &events, Vec::new(), false)

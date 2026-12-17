@@ -2184,11 +2184,10 @@ dependencies = [
 [[package]]
 name = "mgth-i18n"
 version = "0.1.0"
-source = "git+https://github.com/mgth/mgth-toolbox.git?rev=d6fb36d530b312c23e5d5179ca61268b2c222450#d6fb36d530b312c23e5d5179ca61268b2c222450"
+source = "git+https://github.com/mgth/mgth-toolbox.git?rev=1547da1c2665dd8957be49cba4afceee027e5078#1547da1c2665dd8957be49cba4afceee027e5078"
 dependencies = [
  "serde",
  "serde_json",
- "sys-locale",
 ]
 
 [[package]]
@@ -3689,7 +3688,7 @@ dependencies = [
 [[package]]
 name = "sofar"
 version = "0.3.0"
-source = "git+https://github.com/mgth/sofar?rev=26ca8670b09bd55febc19fbdd73be5af06825ddb#26ca8670b09bd55febc19fbdd73be5af06825ddb"
+source = "git+https://github.com/mgth/sofar?rev=7fb73f04dc87eaa0b418b17307886bd70d3cbaf3#7fb73f04dc87eaa0b418b17307886bd70d3cbaf3"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",

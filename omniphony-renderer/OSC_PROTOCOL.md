@@ -165,6 +165,22 @@ is `pending` until the filter is prepared, `loaded` (with `taps` at the engine r
 | `generation` | `i64` | Monotonic content generation ID |
 | `name` | `string` | Object or bed label |
 
+#### `/omniphony/object/{idx}/meta`
+
+Sent when it changes, and on every full resend.
+
+| Argument | Type | Description |
+|---|---|---|
+| `fixed` | `i32` | `1` for a fixed channel (its pose comes from the channel plan), `0` for an object |
+| `label` | `string` | Canonical channel label of a fixed channel (`"L"`, `"TFL"`…), empty otherwise |
+| `generation` | `i64` | Monotonic content generation ID |
+| `kind` | `string` | What a synthesized object is, empty for one the stream carries |
+| `still` | `i32` | `1` while `/omniphony/control/mute_static_objects` mutes this slot: it is on, and the slot is not moving (a bed channel never does) |
+
+The arguments after `generation` were appended one at a time; a client reads
+the ones it knows by index and may find the later ones missing from an older
+engine.
+
 #### `/omniphony/object/{idx}/remove`
 
 Sent when an object's slot goes away — the frame's `object_count` shrank past

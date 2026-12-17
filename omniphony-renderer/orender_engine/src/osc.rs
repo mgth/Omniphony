@@ -329,6 +329,9 @@ pub struct ObjectMeta {
     /// the same reason as `fixed`: clients used to read it off the name with a
     /// regular expression, so a rename silently reclassified everything.
     pub kind: crate::object_gen::ObjectKind,
+    /// "Mute static objects" mutes this slot's channel: it is on, and the
+    /// channel is not moving (`SpatialRenderer::channel_muted_as_static`).
+    pub still: bool,
 }
 
 impl Clone for ObjectMeta {
@@ -356,6 +359,7 @@ impl Clone for ObjectMeta {
         self.fixed = source.fixed;
         self.label.clone_from(&source.label);
         self.kind = source.kind;
+        self.still = source.still;
     }
 }
 
@@ -368,6 +372,7 @@ struct ObjectSnapshot {
     name: String,
     fixed: bool,
     label: String,
+    still: bool,
     x: f32,
     y: f32,
     z: f32,
@@ -384,6 +389,7 @@ impl ObjectSnapshot {
             name: o.name.clone(),
             fixed: o.fixed,
             label: o.label.clone(),
+            still: o.still,
             x: o.x,
             y: o.y,
             z: o.z,
@@ -407,7 +413,7 @@ impl ObjectSnapshot {
     }
 
     fn matches_meta(&self, o: &ObjectMeta) -> bool {
-        self.fixed == o.fixed && self.label == o.label
+        self.fixed == o.fixed && self.label == o.label && self.still == o.still
     }
 
     fn matches_size(&self, o: &ObjectMeta) -> bool {

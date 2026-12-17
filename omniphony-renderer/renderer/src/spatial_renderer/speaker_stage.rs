@@ -298,6 +298,8 @@ pub(super) struct SpeakerStageFrame<'a> {
     pub(super) object_params: &'a [ObjectLiveParams],
     /// The source box, `None` while it mutes nothing.
     pub(super) source_bounds: Option<SourceBounds>,
+    /// "Mute static objects" in this block; `None` while it is off.
+    pub(super) static_mute: Option<super::StaticMute>,
     pub(super) ramp_mode: RampMode,
     /// `RampMode::Sample`: samples between two gain lookups of a moving
     /// object (`LiveParams::sample_ramp_stride`).
@@ -845,6 +847,7 @@ impl SpeakerRenderStage {
             layout: active_layout,
             object_params,
             source_bounds,
+            static_mute,
             ramp_mode,
             sample_ramp_stride,
             ramp_strategy,
@@ -900,9 +903,12 @@ impl SpeakerRenderStage {
             // Get gain from cached metadata (common for ALL channels - beds and objects)
             let state = SpatialRenderer::state_mut(channel_states, input_channel_idx);
 
-            // Per-channel mute (applies to beds and objects), and the source
-            // box, which mutes a channel outside it alike: a 0/1 factor.
+            // Per-channel mute (applies to beds and objects), the source box,
+            // which mutes a channel outside it alike, and "mute static
+            // objects", which mutes anything not moving, the bed included: a
+            // 0/1 factor.
             let muted = matches!(object_params.get(input_channel_idx), Some(o) if o.muted);
+            let still = static_mute.is_some_and(|mute| mute.mutes(input_channel_idx, Some(state)));
             let outside = source_bounds.is_some_and(|bounds| {
                 !bounds.admits(SpatialRenderer::source_position(
                     input_channel_idx,
@@ -912,7 +918,7 @@ impl SpeakerRenderStage {
                     active_layout,
                 ))
             });
-            let obj_gain = if muted || outside { 0.0 } else { 1.0 };
+            let obj_gain = if muted || outside || still { 0.0 } else { 1.0 };
 
             // Convert gain from dB to linear (−inf floor honoured).
             let gain_linear = super::components::gain_db_to_linear(state.gain_db);

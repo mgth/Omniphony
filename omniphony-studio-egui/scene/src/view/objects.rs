@@ -379,10 +379,11 @@ pub fn collect(
         let level_scale = dbfs_to_scale(rms, 0.5, 2.4);
 
         let selected = selected_object == Some(id.as_str());
-        // Muted, or outside the source box: the renderer silences both
-        // alike, and both are drawn grey.
+        // Muted, outside the source box, or a static object while those are
+        // muted: the renderer silences them alike, and they are drawn grey.
         let muted = live.app.object_mutes.get(id).is_some_and(|m| *m != 0)
-            || live.outside_source_bounds(src);
+            || live.outside_source_bounds(src)
+            || live.muted_as_static(src);
         let (palette_color, semantic) = base_color(id, src.source_tag.as_deref());
         let use_object_color = settings.object_colors_enabled || semantic;
         let object_color = if use_object_color {
