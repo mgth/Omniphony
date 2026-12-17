@@ -83,7 +83,10 @@ pub(super) struct BandSet {
     crossover_filter_bank: Option<CrossoverBank>,
     /// The facts about that bank, published on the control when the set is
     /// installed: a set that is dropped instead must not be advertised.
-    crossover_info: CrossoverInfo,
+    crossover_info: Option<CrossoverInfo>,
+    /// Fresh alignment delays for the direct channels preceding the
+    /// filtered range. New routes still get their delay on first use.
+    bed_delays: Vec<Option<IntegerDelay>>,
     /// Fresh filter memory for that bank, for the channels that were being
     /// filtered when the set was asked for: allocated with the set, so the
     /// first block mixed on it does not (the FIR engine's is large).
@@ -137,7 +140,7 @@ pub(super) struct SpeakerRenderStage {
     /// evaluators (`None` → per-band path). `pub(super)`: tests force the
     /// per-band path by clearing it.
     pub(super) unified_table: Option<MultiBandTable>,
-    /// Per-channel copy of the unified-table cell each object sits in, keyed
+    /// Cached unified-table corners and gains for each object, keyed
     /// by channel index like `crossover_filter_states`. A cache names the table
     /// it was filled from, so one filled before a rebuild can never be read
     /// against the table that replaced it.
@@ -466,12 +469,23 @@ impl<'a> MixBus<'a> {
         fractions: &[f32],
         range: Range<usize>,
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if range.len() == 8
+            && let Ok(f) = <&[f32; 8]>::try_from(fractions)
+            && std::is_x86_feature_detected!("avx")
+        {
+            // SAFETY: the CPU supports AVX. All loads and stores are
+            // bounded by the eight-element arrays in the helper.
+            unsafe { self.add_lerp_avx(bands, start, end, f, range.start) };
+            return;
+        }
         for ((band, start), end) in bands.iter().zip(start.bands()).zip(end.bands()) {
             let Some(band) = band.get(range.clone()) else {
                 continue;
             };
             for ((row, &g0), &g1) in self.rows().zip(start.iter()).zip(end.iter()) {
-                if g0 == 0.0 && g1 == 0.0 {
+                // Test both endpoints without a branch on the first gain.
+                if (g0 == 0.0) & (g1 == 0.0) {
                     continue;
                 }
                 let Some(row) = row.get_mut(range.clone()) else {
@@ -479,6 +493,56 @@ impl<'a> MixBus<'a> {
                 };
                 for ((sum, &sample), &f) in row.iter_mut().zip(band).zip(fractions) {
                     *sum += sample * (g0 * (1.0 - f) + g1 * f);
+                }
+            }
+        }
+    }
+
+    /// The default ramp segment fits in one AVX register. Mix eight
+    /// adjacent samples per speaker, keeping band order and rounding.
+    /// Both endpoints change unpredictably during motion. Selecting the
+    /// old sum for silent speakers also preserves its exact zero sign.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx")]
+    fn add_lerp_avx(
+        &mut self,
+        bands: &[Vec<f32>],
+        start: &BandGains,
+        end: &BandGains,
+        fractions: &[f32; 8],
+        offset: usize,
+    ) {
+        use std::arch::x86_64::*;
+
+        // SAFETY: each loadu reads an array of eight contiguous f32s.
+        let right = unsafe { _mm256_loadu_ps(fractions.as_ptr()) };
+        let left = _mm256_sub_ps(_mm256_set1_ps(1.0), right);
+        let zero = _mm256_setzero_ps();
+        for ((band, start), end) in bands.iter().zip(start.bands()).zip(end.bands()) {
+            let Some(samples) = band.get(offset..).and_then(|b| b.first_chunk::<8>()) else {
+                continue;
+            };
+            // SAFETY: first_chunk checked all eight samples.
+            let signal = unsafe { _mm256_loadu_ps(samples.as_ptr()) };
+            for ((row, &g0), &g1) in self.rows().zip(start).zip(end) {
+                let Some(dst) = row.get_mut(offset..).and_then(|r| r.first_chunk_mut::<8>()) else {
+                    continue;
+                };
+                let from = _mm256_set1_ps(g0);
+                let to = _mm256_set1_ps(g1);
+                let silent = _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_EQ_OQ>(from, zero),
+                    _mm256_cmp_ps::<_CMP_EQ_OQ>(to, zero),
+                );
+                let gain = _mm256_add_ps(_mm256_mul_ps(from, left), _mm256_mul_ps(to, right));
+                // SAFETY: dst is an exclusive eight-element array. The
+                // unaligned operations allow any segment starting offset.
+                unsafe {
+                    let old = _mm256_loadu_ps(dst.as_ptr());
+                    let sum = _mm256_add_ps(old, _mm256_mul_ps(signal, gain));
+                    let keep = _mm256_and_ps(silent, old);
+                    let write = _mm256_andnot_ps(silent, sum);
+                    _mm256_storeu_ps(dst.as_mut_ptr(), _mm256_or_ps(keep, write));
                 }
             }
         }
@@ -596,18 +660,34 @@ impl LaneScratch {
             }
         }
         self.inputs.clear();
-        self.inputs.extend((0..sample_length).map(|sample_idx| {
-            std::array::from_fn(|lane| {
-                let channel = first + lane;
-                if active[lane] {
-                    let (gain_start, gain_step) = slew[channel];
-                    input_pcm[sample_idx * input_channel_count + channel]
-                        * (gain_start + gain_step * sample_idx as f32)
-                } else {
-                    0.0
-                }
-            })
-        }));
+        if active.iter().all(|&x| x) {
+            let gains = &slew[first..first + LANES];
+            self.inputs.extend(
+                input_pcm
+                    .chunks_exact(input_channel_count)
+                    .take(sample_length)
+                    .enumerate()
+                    .map(|(i, frame)| {
+                        let src = &frame[first..first + LANES];
+                        std::array::from_fn(|lane| {
+                            src[lane] * (gains[lane].0 + gains[lane].1 * i as f32)
+                        })
+                    }),
+            );
+        } else {
+            self.inputs.extend((0..sample_length).map(|sample_idx| {
+                std::array::from_fn(|lane| {
+                    let channel = first + lane;
+                    if active[lane] {
+                        let (gain_start, gain_step) = slew[channel];
+                        input_pcm[sample_idx * input_channel_count + channel]
+                            * (gain_start + gain_step * sample_idx as f32)
+                    } else {
+                        0.0
+                    }
+                })
+            }));
+        }
         lr4.process_block_lanes(&self.inputs, &mut self.states, active, &mut self.bands);
         for (lane, &on) in active.iter().enumerate() {
             if let (true, Some(Some(CrossoverStates::Lr4(states)))) =
@@ -617,6 +697,30 @@ impl LaneScratch {
             }
         }
     }
+}
+
+/// Can we skip checking for a repeated position inside the ramp? One
+/// coordinate must change on *every* sample. For normalized times in
+/// [0, 1], rounding the division, complement, products and sum costs
+/// at most a few epsilons times the larger endpoint per sample. Leave
+/// a wide margin for both samples and the comparison itself. Tiny
+/// displacements and long ramps keep the per-sample walk.
+#[inline]
+fn distinct_positions(ramp: &crate::ramp_strategy::ChannelRampState, samples: usize) -> bool {
+    let Some(left) = ramp.remaining_ramp_units else {
+        return false;
+    };
+    if left < samples as u64 || left > ramp.ramp_length {
+        return false;
+    }
+    let margin = 64.0 * f64::EPSILON * ramp.ramp_length as f64;
+    ramp.start_position
+        .iter()
+        .zip(ramp.target_position)
+        .any(|(&a, b)| {
+            let span = (b - a).abs();
+            span.is_finite() && span > margin * a.abs().max(b.abs()).max(1.0)
+        })
 }
 
 /// `RampMode::Sample`: advance the position ramp sample by sample and mix the
@@ -708,6 +812,47 @@ fn mix_sample_ramp<S: RampStrategy + ?Sized>(
         };
 
     let block_end = block_start + sample_length as u64;
+
+    // For the built-in strategy, a block without an event can sometimes
+    // be mixed directly. With no movement and no gains carried into this
+    // block, a single evaluation is enough. Otherwise we may jump between
+    // segment ends only if the position changes at every sample.
+    if sample_length > 1
+        && stride > 1
+        && schedule.next_at() >= block_end
+        && let Some(position) = ramp_strategy.as_position()
+    {
+        if !have_gains && ramp.remaining_ramp_units.is_none() {
+            schedule::evaluate(ramp, position, ramp_context);
+            lookup(ramp.output_position, ramp.current_size, band_gains);
+            bus.add_constant(bands, band_gains, 0..sample_length);
+            ramp.commit_output_position();
+            return;
+        }
+        if distinct_positions(ramp, sample_length) {
+            if !have_gains {
+                schedule::evaluate(ramp, position, ramp_context);
+                lookup(ramp.output_position, ramp.current_size, band_gains);
+                bus.add_constant(bands, band_gains, 0..1);
+                ramp.advance_ramp(1);
+                run_start = 1;
+            }
+            while run_start < sample_length {
+                let len = stride.min(sample_length - run_start);
+                ramp.advance_ramp((len - 1) as u64);
+                schedule::evaluate(ramp, position, ramp_context);
+                lookup(ramp.output_position, ramp.current_size, segment_end);
+                mix_segment(bus, band_gains, segment_end, run_start..run_start + len);
+                std::mem::swap(band_gains, segment_end);
+                ramp.commit_output_position();
+                ramp.advance_ramp(1);
+                run_start += len;
+            }
+            carry.gains.copy_from(band_gains);
+            carry.pass = pass;
+            return;
+        }
+    }
     let mut pass_start = 0;
     loop {
         // This pass runs up to the next move scheduled in the block.
@@ -1554,7 +1699,27 @@ impl SpeakerRenderStage {
         // published, or this one is taken as its answer.
         let current = control.topology_grid_is_current(topology);
         let mut installed = false;
-        match self.worker.take_finished() {
+        let synchronous = self.built.is_none() || self.synchronous_builds;
+        let needed = current && self.built != Some(wanted);
+        let mut publish = None;
+        let finished = if let Some(mut slot) = self.worker.try_finished() {
+            if let Some(Finished::Set(set)) = slot.as_ref()
+                && set.key == wanted
+                && needed
+                && !synchronous
+            {
+                let Some(ready) = control.try_band_publication(set.topology.grid) else {
+                    // Render on the installed set for another block. Recheck
+                    // the key on retry, as the request can be overtaken.
+                    return Ok(false);
+                };
+                publish = Some(ready);
+            }
+            slot.take()
+        } else {
+            None
+        };
+        match finished {
             Some(Finished::Set(set)) => {
                 // A set the topology or the options moved on from is dropped;
                 // so is a duplicate of the installed one, and the set of a
@@ -1564,11 +1729,14 @@ impl SpeakerRenderStage {
                     // wanted or not.
                     self.requested = None;
                 }
-                if set.key == wanted && self.built != Some(wanted) && current {
-                    self.install(control, set);
+                if let Some(publish) = publish {
+                    self.install(set, publish);
+                    installed = true;
+                } else if synchronous && needed && set.key == wanted {
+                    self.install_synchronously(control, set);
                     installed = true;
                 } else {
-                    self.worker.retire(Box::new(set));
+                    self.worker.retire(set);
                 }
             }
             Some(Finished::Failed(failed)) => {
@@ -1596,7 +1764,7 @@ impl SpeakerRenderStage {
             self.requested = None;
             return Ok(installed);
         }
-        if self.built.is_none() || self.synchronous_builds {
+        if synchronous {
             let set = Self::build_band_set(
                 control,
                 Arc::clone(topology),
@@ -1611,7 +1779,7 @@ impl SpeakerRenderStage {
             )?;
             self.worker
                 .seed(Arc::clone(topology), set.render_bands.clone());
-            self.install(control, set);
+            self.install_synchronously(control, Box::new(set));
             self.requested = None;
             return Ok(true);
         }
@@ -1674,52 +1842,54 @@ impl SpeakerRenderStage {
             .position(Option::is_some)
         {
             Some(first) => first..self.crossover_filter_states.len(),
-            None => 0..0,
+            // With only direct routes there may still be alignment
+            // delays to prepare, even though no channel is filtered.
+            None => self.bed_delays.len()..self.bed_delays.len(),
         }
     }
 
     /// Drop the remembered failure, its topology freed by the worker.
     fn forget_failure(&mut self) {
         if let Some(failed) = self.failed.take() {
-            self.worker.retire(Box::new(failed));
+            self.worker.retire_failure(failed);
         }
     }
 
-    /// Swap `set` in, publish its crossover facts, reset the state tied to
-    /// the bands it replaces, and hand the replaced bands to the worker to
-    /// free.
-    fn install(&mut self, control: &RendererControl, set: BandSet) {
-        let BandSet {
-            key,
-            topology,
-            render_bands,
-            band_scratches,
-            crossover_filter_bank,
-            crossover_info,
-            crossover_filter_states,
-            unified_table,
-            speaker_freq_ranges,
-        } = set;
-        // Here, not where the set is built: the control must name the bank
-        // that renders, and a set built for a key since left is never that.
-        control.set_crossover_info(crossover_info);
-        // Likewise the grid its tables were sampled on: what a switch to a
-        // forced grid starts from.
-        control.note_installed_grid(topology.grid);
+    fn install_synchronously(&mut self, control: &RendererControl, set: Box<BandSet>) {
+        let grid = set.topology.grid;
+        self.install(set, |info| {
+            control.exchange_crossover_info(info);
+            control.note_installed_grid(grid);
+        });
+    }
+
+    /// The worker's box makes the return trip carrying the replaced buffers.
+    /// This also keeps frees of the old or duplicate crossover facts off the
+    /// render thread.
+    fn install(&mut self, mut set: Box<BandSet>, publish: impl FnOnce(&mut Option<CrossoverInfo>)) {
+        use std::mem::swap;
+        publish(&mut set.crossover_info);
         self.forget_failure();
-        // The filter memory goes with the bank it was made for: the replaced
-        // one is freed by the worker with the rest, the new one came built.
-        let replaced = (
-            self.built_topology.replace(topology),
-            std::mem::replace(&mut self.render_bands, render_bands),
-            std::mem::replace(&mut self.band_scratches, band_scratches),
-            std::mem::replace(&mut self.crossover_filter_bank, crossover_filter_bank),
-            std::mem::replace(&mut self.crossover_filter_states, crossover_filter_states),
-            std::mem::replace(&mut self.unified_table, unified_table),
-            std::mem::replace(&mut self.speaker_freq_ranges, speaker_freq_ranges),
+        // Only the synchronous first install lacks a previous topology.
+        let topology = self
+            .built_topology
+            .get_or_insert_with(|| Arc::clone(&set.topology));
+        swap(topology, &mut set.topology);
+        swap(&mut self.render_bands, &mut set.render_bands);
+        swap(&mut self.band_scratches, &mut set.band_scratches);
+        swap(
+            &mut self.crossover_filter_bank,
+            &mut set.crossover_filter_bank,
         );
-        self.worker.retire(Box::new(replaced));
-        self.built = Some(key);
+        swap(
+            &mut self.crossover_filter_states,
+            &mut set.crossover_filter_states,
+        );
+        swap(&mut self.unified_table, &mut set.unified_table);
+        swap(&mut self.speaker_freq_ranges, &mut set.speaker_freq_ranges);
+        swap(&mut self.bed_delays, &mut set.bed_delays);
+        self.built = Some(set.key);
+        self.worker.retire(set);
         // Gains kept for the next block are those of the bands being replaced.
         self.drop_gain_carries();
         // The table identity already rules a stale cell out; emptying the
@@ -1727,7 +1897,6 @@ impl SpeakerRenderStage {
         self.table_caches
             .iter_mut()
             .for_each(CornerCache::invalidate);
-        self.bed_delays.clear();
         self.test_filter_states = None;
         self.test_direct_bank = None;
         self.object_test_filter_states = None;
@@ -1820,7 +1989,15 @@ impl SpeakerRenderStage {
             key.crossover_type,
             key.fir_ratio,
         )?;
-        let crossover_filter_states = match &crossover_filter_bank {
+        // The previous bank's delay lines must not leak samples into
+        // this one. Prepare silent rings alongside the new filter states.
+        let bed_delays = match &crossover_filter_bank {
+            Some(bank) if bank.latency_samples() > 0 => (0..filtered_channels.start)
+                .map(|_| Some(IntegerDelay::new(bank.latency_samples())))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut crossover_filter_states = match &crossover_filter_bank {
             Some(bank) => (0..filtered_channels.end)
                 .map(|channel| {
                     filtered_channels
@@ -1837,13 +2014,25 @@ impl SpeakerRenderStage {
             .iter()
             .map(|s| (s.freq_low, s.freq_high))
             .collect();
+        // Touch the channel buffers after the large table builds, just
+        // before handoff. Synchronous builds skip this extra work.
+        if let Some(CrossoverBank::Fir(bank)) = &crossover_filter_bank
+            && crate::background_pool::is_background()
+        {
+            for state in crossover_filter_states.iter_mut().flatten() {
+                if let CrossoverStates::Fir(state) = state {
+                    bank.warm_up(state);
+                }
+            }
+        }
         Ok(BandSet {
             key,
             topology,
             render_bands,
             band_scratches,
             crossover_filter_bank,
-            crossover_info,
+            crossover_info: Some(crossover_info),
+            bed_delays,
             crossover_filter_states,
             unified_table,
             speaker_freq_ranges,

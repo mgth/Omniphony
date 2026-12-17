@@ -263,6 +263,34 @@ impl Host {
     }
 }
 
+/// Change the topology repeatedly with a running FIR bank. Count requests,
+/// the blocks waiting for the worker and the handoffs, including retirement.
+#[test]
+fn live_fir_topology_swaps_keep_the_render_thread_off_the_heap() {
+    let mut r = renderer();
+    let control = r.renderer_control();
+    control.live.write().options.crossover_type = CrossoverType::Fir;
+    let mut host = Host::new();
+    host.render_until(&mut r, 128, "FIR warm-up", &|r| {
+        r.output_latency_samples() > 0
+    });
+    // Enough request/retire pairs to cross a queue segment in the old path.
+    for _ in 0..18 {
+        control.bump_geometry_generation();
+        let topology = control
+            .prepare_topology_rebuild()
+            .unwrap()
+            .build_topology_reusing(Some(&control.active_topology()))
+            .unwrap();
+        let before = r.speaker_stage_builds();
+        control.publish_topology(topology);
+        let events = host.render_until(&mut r, 1, "FIR handoff", &|r| {
+            r.speaker_stage_builds() != before
+        });
+        assert_eq!(events, 0, "heap events during FIR topology change");
+    }
+}
+
 #[test]
 fn a_warmed_up_render_does_not_allocate() {
     let (_, counted) = count_allocations(|| vec![0u8; 16]);

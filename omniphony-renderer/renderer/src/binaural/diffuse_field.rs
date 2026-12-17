@@ -43,19 +43,31 @@ pub fn diffuse_field_power(
     len: usize,
     sample_rate: u32,
 ) -> Vec<(f32, f32)> {
+    power_from_ears(
+        grid.iter().map(|p| (&p.left[..len], &p.right[..len])),
+        weights,
+        sample_rate,
+    )
+}
+
+pub(super) fn power_from_ears<'a>(
+    grid: impl Iterator<Item = (&'a [f32], &'a [f32])>,
+    weights: &[f32],
+    sample_rate: u32,
+) -> Vec<(f32, f32)> {
     let mut planner = RealFftPlanner::<f64>::new();
     let fft = planner.plan_fft_forward(FFT_LEN);
     let mut x = fft.make_input_vec();
     let mut spec = fft.make_output_vec();
     let mut power = vec![0.0f64; FFT_LEN / 2 + 1];
     let mut wsum = 0.0f64;
-    for (pair, &w) in grid.iter().zip(weights) {
+    for ((left, right), &w) in grid.zip(weights) {
         if w <= 0.0 {
             continue;
         }
-        for ear in [&pair.left, &pair.right] {
+        for ear in [left, right] {
             x.fill(0.0);
-            for (d, &s) in x.iter_mut().zip(&ear[..len]) {
+            for (d, &s) in x.iter_mut().zip(ear) {
                 *d = s as f64;
             }
             fft.process(&mut x, &mut spec).expect("forward FFT");
