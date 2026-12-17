@@ -27,6 +27,7 @@ pub struct SyncTelemetry {
     /// planning bug or a ring the producer rewound; zero in normal running.
     short_reads: AtomicU64,
     paced_demand_frames: AtomicU64,
+    next_cycle: AtomicU64,
     /// See [`SyncTelemetry::heard_frame`].
     heard_origin: AtomicU64,
     heard_rate: AtomicU64,
@@ -131,8 +132,30 @@ impl SyncTelemetry {
         put(&self.paced_demand_frames, t.paced_demand_frames);
     }
 
+    /// Publish after the ring read and the updated demand, including
+    /// cycles too short of data to play.
+    pub(crate) fn publish_next_cycle(&self, next_s: f64) {
+        self.next_cycle.store(next_s.to_bits(), Ordering::Release);
+    }
+
+    /// Estimated start of the next device-paced callback on the reference
+    /// clock, or zero before the first cycle. Read before rechecking room.
+    pub fn next_cycle_s(&self) -> f64 {
+        f64::from_bits(self.next_cycle.load(Ordering::Acquire))
+    }
+
     pub(crate) fn note_short_read(&self) {
         self.short_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Largest device-paced read including lookahead, in source frames.
+    pub fn paced_demand_frames(&self) -> f64 {
+        get(&self.paced_demand_frames)
+    }
+
+    /// Read the gap count without loading the rest of the snapshot.
+    pub fn underruns(&self) -> u64 {
+        self.underruns.load(Ordering::Relaxed)
     }
 
     pub fn snapshot(&self) -> SyncSnapshot {
@@ -149,11 +172,11 @@ impl SyncTelemetry {
             feedforward_ppm: get(&self.feedforward_ppm),
             correction_ppm: get(&self.correction_ppm),
             realigns: self.realigns.load(Ordering::Relaxed),
-            underruns: self.underruns.load(Ordering::Relaxed),
+            underruns: self.underruns(),
             source_rephases: self.source_rephases.load(Ordering::Relaxed),
             clock_mismatch: self.clock_mismatch.load(Ordering::Relaxed) != 0,
             short_reads: self.short_reads.load(Ordering::Relaxed),
-            paced_demand_frames: get(&self.paced_demand_frames),
+            paced_demand_frames: self.paced_demand_frames(),
         }
     }
 }

@@ -408,6 +408,20 @@ impl ReflectionBank {
         }
     }
 
+    /// Keep the same history as repeated push calls, with one copy per
+    /// contiguous run while no reflection tap needs to read the ring.
+    pub(super) fn push_block(&mut self, mut input: &[f32]) {
+        while !input.is_empty() {
+            let n = input.len().min(self.ring.len() - self.write_pos);
+            self.ring[self.write_pos..self.write_pos + n].copy_from_slice(&input[..n]);
+            self.write_pos += n;
+            if self.write_pos == self.ring.len() {
+                self.write_pos = 0;
+            }
+            input = &input[n..];
+        }
+    }
+
     /// Write one input sample and return the summed (left, right) reflection
     /// contribution.
     #[inline]
@@ -442,6 +456,28 @@ impl ReflectionBank {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dry_blocks_preserve_ring_history_across_wraps() {
+        let mut scalar = ReflectionBank::new(48_000);
+        let mut batched = ReflectionBank::new(48_000);
+        let cap = scalar.ring.len();
+        for n in [0, 1, cap - 1, cap, 37, 2 * cap + 3] {
+            let input: Vec<_> = (0..n).map(|i| -(i as f32)).collect();
+            for &sample in &input {
+                scalar.push(sample);
+            }
+            batched.push_block(&input);
+            assert_eq!(scalar.write_pos, batched.write_pos);
+            assert!(
+                scalar
+                    .ring
+                    .iter()
+                    .zip(&batched.ring)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+    }
 
     #[test]
     fn source_at_the_ears_images_sit_one_room_dimension_away() {

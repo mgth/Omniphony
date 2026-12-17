@@ -356,13 +356,13 @@ pub struct HrirSet {
     el_min_deg: f32,
     el_max_deg: f32,
     /// Taps in use per kernel ([`hrir_len`] at the build rate). Every pair
-    /// in `grid` is zero from this index on, and [`at`](Self::at) only
-    /// interpolates this many.
+    /// in `grid` stores exactly this many taps per ear.
     len: usize,
     /// Rate the set was built at.
     sample_rate: u32,
     /// Row-major `[el_idx * az_count + az_idx]`. Azimuth wraps; elevation clamps.
-    grid: Vec<HrirPair>,
+    /// Each node stores left followed by right, without the unused tails.
+    grid: Vec<f32>,
 }
 
 /// A direction snapped to the HRIR update lattice — see
@@ -397,7 +397,7 @@ impl HrirSet {
     /// Grid pitch. 5° follows the density of the embedded KEMAR set (836
     /// directions, ~7° apart): at 10° the set was decimated onto 504 nodes
     /// and then interpolated, which smoothed the elevation notches twice.
-    /// 72 × 27 = 1 944 nodes of a 4 KB pair ≈ 8 MB per grid.
+    /// 72 × 27 = 1 944 nodes, about 2 MB at 48 kHz or 8 MB at 192 kHz.
     const AZ_STEP_DEG: f32 = 5.0;
     const EL_STEP_DEG: f32 = 5.0;
     const EL_MIN_DEG: f32 = -40.0;
@@ -418,7 +418,14 @@ impl HrirSet {
         let el_count =
             ((Self::EL_MAX_DEG - Self::EL_MIN_DEG) / Self::EL_STEP_DEG).round() as usize + 1;
         let len = hrir_len(sample_rate);
-        let mut grid = Vec::with_capacity(az_count * el_count);
+        // Only diffuse-field EQ needs all full-capacity responses at once.
+        // Otherwise pack each node as soon as the provider has produced it.
+        let mut full = diffuse_field_eq.then(|| Vec::with_capacity(az_count * el_count));
+        let mut grid = Vec::with_capacity(az_count * el_count * 2 * len);
+        let mut pack = |p: &HrirPair| {
+            grid.extend_from_slice(&p.left[..len]);
+            grid.extend_from_slice(&p.right[..len]);
+        };
         for ei in 0..el_count {
             let el = Self::EL_MIN_DEG + ei as f32 * Self::EL_STEP_DEG;
             for ai in 0..az_count {
@@ -429,14 +436,21 @@ impl HrirSet {
                 // normalization, which must weigh the taps in use.
                 truncate_with_fade(&mut pair.left, len);
                 truncate_with_fade(&mut pair.right, len);
-                grid.push(pair);
+                if let Some(full) = &mut full {
+                    full.push(pair);
+                } else {
+                    pack(&pair);
+                }
             }
         }
 
-        if diffuse_field_eq {
+        if let Some(mut full) = full {
             let weights = Self::node_weights(az_count, el_count);
-            if super::diffuse_field::equalise(&mut grid, &weights, len, sample_rate) {
+            if super::diffuse_field::equalise(&mut full, &weights, len, sample_rate) {
                 log::debug!("HRIR set diffuse-field equalised");
+            }
+            for pair in &full {
+                pack(pair);
             }
         }
 
@@ -449,17 +463,11 @@ impl HrirSet {
         // cos(el) compensates the denser sampling of the grid near the pole.
         let mut num = 0.0f64;
         let mut den = 0.0f64;
-        for ei in 0..el_count {
+        for (ei, row) in grid.chunks_exact(az_count * 2 * len).enumerate() {
             let el = Self::EL_MIN_DEG + ei as f32 * Self::EL_STEP_DEG;
             let w = el.to_radians().cos().max(0.0) as f64;
-            for ai in 0..az_count {
-                let p = &grid[ei * az_count + ai];
-                let e: f64 = p
-                    .left
-                    .iter()
-                    .chain(p.right.iter())
-                    .map(|&x| (x as f64) * (x as f64))
-                    .sum();
+            for pair in row.chunks_exact(2 * len) {
+                let e: f64 = pair.iter().map(|&x| (x as f64) * (x as f64)).sum();
                 num += w * e / 2.0;
                 den += w;
             }
@@ -467,13 +475,8 @@ impl HrirSet {
         let mean = num / den.max(1e-12);
         if mean > 1e-12 {
             let scale = (1.0 / mean.sqrt()) as f32;
-            for p in grid.iter_mut() {
-                for v in p.left.iter_mut() {
-                    *v *= scale;
-                }
-                for v in p.right.iter_mut() {
-                    *v *= scale;
-                }
+            for v in &mut grid {
+                *v *= scale;
             }
             log::debug!(
                 "HRIR set normalized: mean energy {mean:.4} → gain {:+.2} dB",
@@ -520,10 +523,9 @@ impl HrirSet {
     /// the quantity [`build`](Self::build) flattens.
     pub fn diffuse_field_response(&self) -> Vec<(f32, f32)> {
         let weights = Self::node_weights(self.az_count, self.el_count);
-        super::diffuse_field::diffuse_field_power(
-            &self.grid,
+        super::diffuse_field::power_from_ears(
+            self.nodes().map(|p| p.split_at(self.len)),
             &weights,
-            self.len,
             self.sample_rate(),
         )
     }
@@ -540,8 +542,14 @@ impl HrirSet {
     }
 
     #[inline]
-    fn pair(&self, az_idx: usize, el_idx: usize) -> &HrirPair {
-        &self.grid[el_idx * self.az_count + az_idx]
+    fn nodes(&self) -> impl ExactSizeIterator<Item = &[f32]> {
+        self.grid.chunks_exact(2 * self.len)
+    }
+
+    #[inline]
+    fn pair(&self, az_idx: usize, el_idx: usize) -> &[f32] {
+        let start = (el_idx * self.az_count + az_idx) * 2 * self.len;
+        &self.grid[start..start + 2 * self.len]
     }
 
     /// Snap a direction onto the HRIR *update lattice*.
@@ -597,6 +605,25 @@ impl HrirSet {
     /// Bilinearly-interpolated HRIR pair for an arbitrary direction.
     /// `az_deg`: 0 = front, positive = right. `el_deg`: 0 = horizontal.
     pub fn at(&self, az_deg: f32, el_deg: f32, out: &mut HrirPair) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected above.
+            unsafe { self.at_avx2(az_deg, el_deg, out) };
+            return;
+        }
+        self.interpolate(az_deg, el_deg, out);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn at_avx2(&self, az_deg: f32, el_deg: f32, out: &mut HrirPair) {
+        self.interpolate(az_deg, el_deg, out);
+    }
+
+    // Both builds evaluate the same four products and add them in the
+    // same order. Only the width of the vectorized tap loops changes.
+    #[inline(always)]
+    fn interpolate(&self, az_deg: f32, el_deg: f32, out: &mut HrirPair) {
         // Azimuth: wrap into [0, az_count) cells.
         let az_norm = az_deg.rem_euclid(360.0) / Self::AZ_STEP_DEG;
         let a0 = az_norm.floor() as usize % self.az_count;
@@ -620,14 +647,18 @@ impl HrirSet {
         let w01 = (1.0 - fa) * fe;
         let w11 = fa * fe;
 
-        // Only the taps in use: past `len` every node is zero, and the
-        // convolvers never read that far.
-        for n in 0..self.len {
-            out.left[n] =
-                w00 * p00.left[n] + w10 * p10.left[n] + w01 * p01.left[n] + w11 * p11.left[n];
-            out.right[n] =
-                w00 * p00.right[n] + w10 * p10.right[n] + w01 * p01.right[n] + w11 * p11.right[n];
-        }
+        // A node contains both ears. Split once before the tap loops.
+        let (l00, r00) = p00.split_at(self.len);
+        let (l10, r10) = p10.split_at(self.len);
+        let (l01, r01) = p01.split_at(self.len);
+        let (l11, r11) = p11.split_at(self.len);
+        let blend = |out: &mut [f32], a: &[f32], b: &[f32], c: &[f32], d: &[f32]| {
+            for n in 0..out.len() {
+                out[n] = w00 * a[n] + w10 * b[n] + w01 * c[n] + w11 * d[n];
+            }
+        };
+        blend(&mut out.left[..self.len], l00, l10, l01, l11);
+        blend(&mut out.right[..self.len], r00, r10, r01, r11);
     }
 
     /// The largest absolute tap in the whole grid.
@@ -637,21 +668,18 @@ impl HrirSet {
     /// zero mean energy skips the rescale. Build-time only; the audio thread
     /// never asks.
     pub fn peak(&self) -> f32 {
-        self.grid
-            .iter()
-            .flat_map(|p| p.left.iter().chain(p.right.iter()))
-            .fold(0.0f32, |m, &x| m.max(x.abs()))
+        self.grid.iter().fold(0.0f32, |m, &x| m.max(x.abs()))
     }
 
     /// True when every node of the grid holds the same kernel — the provider
     /// collapsed onto a single response, so the set carries no direction
     /// information at all and the image cannot move.
     pub fn is_direction_invariant(&self) -> bool {
-        let Some((first, rest)) = self.grid.split_first() else {
+        let mut nodes = self.nodes();
+        let Some(first) = nodes.next() else {
             return true;
         };
-        rest.iter()
-            .all(|p| p.left == first.left && p.right == first.right)
+        nodes.all(|p| p == first)
     }
 }
 
@@ -661,6 +689,51 @@ mod tests {
 
     fn energy(h: &[f32; HRIR_LEN]) -> f32 {
         h.iter().map(|&x| x * x).sum()
+    }
+
+    #[test]
+    fn packed_nodes_and_dispatched_blend_match_scalar_taps() {
+        for rate in [48_000, 88_200, 96_000, 192_000] {
+            let set = HrirSet::synthetic(rate);
+            let len = hrir_len(rate);
+            assert_eq!(set.grid.len(), set.az_count * set.el_count * 2 * len);
+            // The final azimuth cell wraps to column zero. Halfway between
+            // rows and a quarter into the cell, all four weights are exact.
+            let i = set.az_count - 1;
+            let nodes = [
+                set.pair(i, 0),
+                set.pair(0, 0),
+                set.pair(i, 1),
+                set.pair(0, 1),
+            ];
+            let mut out = HrirPair {
+                left: [3.0; HRIR_LEN],
+                right: [-2.0; HRIR_LEN],
+            };
+            set.at(-3.75, HrirSet::EL_MIN_DEG + 2.5, &mut out);
+            for (offset, ear, pad) in [(0, &out.left, 3.0), (len, &out.right, -2.0)] {
+                for (n, &sample) in ear[..len].iter().enumerate() {
+                    let [a, b, c, d] = nodes.map(|p| p[offset + n]);
+                    let expected = 0.375 * a + 0.125 * b + 0.375 * c + 0.125 * d;
+                    assert_eq!(sample.to_bits(), expected.to_bits(), "{rate} Hz, tap {n}");
+                }
+                assert!(ear[len..].iter().all(|&x| x == pad));
+            }
+            // Also compare non-dyadic weights and both elevation clamps.
+            let mut portable = HrirPair::zeroed();
+            for (az, el) in [(0.01, -95.0), (23.43, 0.17), (-17.31, 92.0)] {
+                set.at(az, el, &mut out);
+                set.interpolate(az, el, &mut portable);
+                for (a, b) in [(&out.left, &portable.left), (&out.right, &portable.right)] {
+                    assert!(
+                        a[..len]
+                            .iter()
+                            .zip(b)
+                            .all(|(x, y)| x.to_bits() == y.to_bits())
+                    );
+                }
+            }
+        }
     }
 
     /// The contract the render path relies on to skip work: same key ⇒ the
@@ -764,11 +837,9 @@ mod tests {
             let el = HrirSet::EL_MIN_DEG + ei as f32 * HrirSet::EL_STEP_DEG;
             let w = el.to_radians().cos().max(0.0) as f64;
             for ai in 0..set.az_count {
-                let p = &set.grid[ei * set.az_count + ai];
-                let e: f64 = p
-                    .left
+                let e: f64 = set
+                    .pair(ai, ei)
                     .iter()
-                    .chain(p.right.iter())
                     .map(|&x| (x as f64) * (x as f64))
                     .sum();
                 num += w * e / 2.0;
@@ -1074,8 +1145,7 @@ mod tests {
         }
     }
 
-    /// A set built at 96 kHz convolves 256 taps, and every node is zero past
-    /// them — the convolver's contract for the taps it does not read.
+    /// A set built at 96 kHz convolves 256 taps, and stores exactly those taps.
     #[test]
     fn a_96k_set_uses_256_taps_and_is_silent_beyond() {
         let set = HrirSet::new(
@@ -1083,18 +1153,20 @@ mod tests {
             96_000,
         );
         assert_eq!(set.len(), 256);
-        assert!(set.grid.iter().all(|p| {
-            p.left[256..]
+        assert_eq!(set.grid.len(), set.az_count * set.el_count * 2 * 256);
+        let mut out = HrirPair::zeroed();
+        set.at(12.5, 23.0, &mut out);
+        assert!(
+            out.left[256..]
                 .iter()
-                .chain(&p.right[256..])
+                .chain(&out.right[256..])
                 .all(|&x| x == 0.0)
-        }));
+        );
         // The measured response really extends past the old 128-tap cut at
         // this rate: taps 128..256 must carry energy somewhere on the grid.
         let tail: f32 = set
-            .grid
-            .iter()
-            .map(|p| p.left[128..256].iter().map(|x| x * x).sum::<f32>())
+            .nodes()
+            .map(|p| p[128..256].iter().map(|x| x * x).sum::<f32>())
             .sum();
         assert!(tail > 0.0, "nothing past tap 128 at 96 kHz");
     }
@@ -1201,11 +1273,11 @@ mod tests {
         let elapsed = t0.elapsed();
         println!(
             "[measure] 5° KEMAR grid: {} nodes in {elapsed:?}",
-            set.grid.len()
+            set.nodes().len()
         );
         assert_eq!(set.az_count, 72);
         assert_eq!(set.el_count, 27);
-        assert_eq!(set.grid.len(), 1_944);
+        assert_eq!(set.nodes().len(), 1_944);
     }
 
     /// A response that runs past the kernel length is faded over its last

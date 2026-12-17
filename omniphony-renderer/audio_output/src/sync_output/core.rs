@@ -162,11 +162,7 @@ impl OutputCore {
 
         if played > 0 && !self.render(plan.skip_source_frames, plan.ratio, played) {
             out.fill(0.0);
-            self.telemetry
-                .publish(self.servo.phase(), self.servo.telemetry());
-            return frames;
-        }
-        if played > 0 {
+        } else if played > 0 {
             if plan.fade_in_frames > 0 {
                 self.fade_in_done = 0;
                 self.fade_in_total = plan.fade_in_frames;
@@ -181,6 +177,12 @@ impl OutputCore {
         }
         self.telemetry
             .publish(self.servo.phase(), self.servo.telemetry());
+        // Even a silent first cycle can raise the producer's target.
+        let config = self.servo.config();
+        if config.pacing == audio_sync::Pacing::Device {
+            self.telemetry
+                .publish_next_cycle(input.t + frames as f64 / config.output_rate_hz);
+        }
         frames
     }
 
@@ -236,6 +238,10 @@ impl OutputCore {
 
 /// Copy whole frames from a `src_ch`-wide buffer to a `dst_ch`-wide one.
 fn map_channels(src: &[f32], src_ch: usize, dst: &mut [f32], dst_ch: usize) {
+    if src_ch == dst_ch && src.len() == dst.len() {
+        dst.copy_from_slice(src);
+        return;
+    }
     let shared = src_ch.min(dst_ch);
     for (s, d) in src.chunks_exact(src_ch).zip(dst.chunks_exact_mut(dst_ch)) {
         d[..shared].copy_from_slice(&s[..shared]);
@@ -246,6 +252,38 @@ fn map_channels(src: &[f32], src_ch: usize, dst: &mut [f32], dst_ch: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_paced_cycles_follow_the_current_device_quantum() {
+        let (_tx, rx) = audio_rt::frame_ring(2, 4096);
+        let telemetry = Arc::new(SyncTelemetry::new());
+        let mut config = OutputCoreConfig::new(2, 44_100, 48_000, 512);
+        config.servo.pacing = audio_sync::Pacing::Device;
+        let mut core = OutputCore::new(config, rx, Arc::new(SourceTap::new()), telemetry.clone());
+        assert_eq!(telemetry.next_cycle_s(), 0.0);
+        let mut pos = 0;
+        for frames in [40, 512, 128] {
+            let timing = DeviceTiming {
+                t_s: 1.0 + pos as f64 / 48_000.0,
+                position_frames: pos as f64,
+                heard_delay_s: 0.01,
+            };
+            let mut out = vec![1.0; frames * 2];
+            assert_eq!(core.process(timing, &mut out, 2), frames);
+            assert!(out.iter().all(|&s| s == 0.0));
+            pos += frames;
+            let expected = 1.0 + pos as f64 / 48_000.0;
+            assert!((telemetry.next_cycle_s() - expected).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn matching_channels_copy_all_sample_bits() {
+        let src = [-0.0f32, 1.0, -0.5, 0.125];
+        let mut dst = [0.0; 4];
+        map_channels(&src, 2, &mut dst, 2);
+        assert_eq!(dst.map(f32::to_bits), src.map(f32::to_bits));
+    }
 
     #[test]
     fn channels_map_onto_wider_and_narrower_devices() {

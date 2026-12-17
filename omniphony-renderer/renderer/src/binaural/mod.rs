@@ -286,6 +286,16 @@ const REVERB_BUS_CAPACITY: usize = 8192;
 /// than this goes through in several runs, with the same result.
 const EAR_RUN: usize = 128;
 
+/// Exact inputs to the two direction-dependent targets. Match the bits
+/// seen by atan2 (including signed zeros) before doing any trigonometry.
+#[derive(PartialEq, Eq)]
+struct DirectionInputs {
+    head_relative: [u32; 3],
+    radius: u32,
+    lattice: crate::live_params::HrirUpdateLattice,
+    generation: u32,
+}
+
 /// Per-input-channel binaural DSP state, lazily created on first use.
 struct ChannelDsp {
     delay_l: ItdDelay,
@@ -325,6 +335,7 @@ struct ChannelDsp {
     /// the grid under us, and a key alone would then match across two
     /// different datasets and freeze the stale kernels in place.
     last_dir: Option<(u32, DirectionKey)>,
+    last_inputs: Option<DirectionInputs>,
     /// Samples of silence still to run through this state once the channel
     /// has gone silent. Every block that carries signal rearms it; a silent
     /// block runs the DSP on zeros and counts it down; at zero the channel
@@ -352,6 +363,7 @@ impl ChannelDsp {
             air_state: 0.0,
             air_coeff: 0.0,
             last_dir: None,
+            last_inputs: None,
             flush: 0,
         }
     }
@@ -1157,10 +1169,6 @@ impl BinauralRenderer {
             // World → head-relative direction, then spherical angles.
             let hp = head_pose.rotate(pos);
             let (hx, hy, hz) = (hp[0] as f32, hp[1] as f32, hp[2] as f32);
-            let az_rad = hx.atan2(hy); // 0 = front, + = right
-            let horiz = (hx * hx + hy * hy).sqrt();
-            let el_rad = hz.atan2(horiz);
-
             // Isotropic distance scale → metric distance (m). Direction is
             // scale-invariant. Object/bed levels are authored upstream (Atmos
             // object gain), so the direct path applies NO inverse-distance gain;
@@ -1182,26 +1190,6 @@ impl BinauralRenderer {
             let dist_norm = cue_distance.of(pos);
             let dist_m = (dist_norm * unit_scale_m).max(0.0);
 
-            // ITD stays continuous: it is the dominant lateralisation cue, and
-            // it is a closed-form formula feeding an interpolating delay line —
-            // cheap enough that quantizing it would buy nothing.
-            let (itd_l, itd_r) = itd::ear_delays_seconds(az_rad, el_rad, head_radius_m);
-
-            // The HRIR is the expensive one, so it updates on a lattice
-            // instead. The kernel is a pure function of this key, so an
-            // unchanged key means `at()` would rebuild the very kernels the
-            // convolvers already hold: skip the four-pair gather *and* the
-            // kernel compare rather than paying both to learn nothing moved.
-            // Skipping also leaves no crossfade armed, which halves the tap
-            // loop for the block (one dot product instead of two).
-            let dir = (
-                self.hrir_generation,
-                self.hrir.set.quantize_direction(
-                    az_rad.to_degrees(),
-                    el_rad.to_degrees(),
-                    hrir_update_lattice.subdiv(),
-                ),
-            );
             let rate = self.sample_rate;
             let dsp = if in_extra_slot {
                 &mut self.extra_dsp
@@ -1227,22 +1215,58 @@ impl BinauralRenderer {
                 }
                 dsp.direct_pending -= n;
             }
-            if dsp.last_dir != Some(dir) {
-                dsp.last_dir = Some(dir);
-                self.hrir.set.at_key(dir.1, &mut self.hrir_scratch);
-                // Kernel changes (moving object / head) crossfade over the
-                // block — capped at HRIR_LEN samples for large offline blocks
-                // — so the transfer function never jumps at a block boundary
-                // (issue #155).
-                let len = self.hrir.set.len();
-                let fade = sample_length.min(len);
-                dsp.conv_l
-                    .set_coeffs_smooth(&self.hrir_scratch.left[..len], fade);
-                dsp.conv_r
-                    .set_coeffs_smooth(&self.hrir_scratch.right[..len], fade);
+            // History clears retain the delay targets and kernels. A hit
+            // skips only target calculation: the existing ramps, fades
+            // and distance-dependent cues still advance normally.
+            let inputs = DirectionInputs {
+                head_relative: [hx, hy, hz].map(f32::to_bits),
+                radius: head_radius_m.to_bits(),
+                lattice: hrir_update_lattice,
+                generation: self.hrir_generation,
+            };
+            if dsp.last_inputs.as_ref() != Some(&inputs) {
+                dsp.last_inputs = Some(inputs);
+                let az_rad = hx.atan2(hy); // 0 = front, + = right
+                let horiz = (hx * hx + hy * hy).sqrt();
+                let el_rad = hz.atan2(horiz);
+
+                // ITD stays continuous: it is the dominant lateralisation cue, and
+                // it is a closed-form formula feeding an interpolating delay line —
+                // cheap enough that quantizing it would buy nothing.
+                let (itd_l, itd_r) = itd::ear_delays_seconds(az_rad, el_rad, head_radius_m);
+
+                // The HRIR is the expensive one, so it updates on a lattice
+                // instead. The kernel is a pure function of this key, so an
+                // unchanged key means `at()` would rebuild the very kernels the
+                // convolvers already hold: skip the four-pair gather *and* the
+                // kernel compare rather than paying both to learn nothing moved.
+                // Skipping also leaves no crossfade armed, which halves the tap
+                // loop for the block (one dot product instead of two).
+                let dir = (
+                    self.hrir_generation,
+                    self.hrir.set.quantize_direction(
+                        az_rad.to_degrees(),
+                        el_rad.to_degrees(),
+                        hrir_update_lattice.subdiv(),
+                    ),
+                );
+                if dsp.last_dir != Some(dir) {
+                    dsp.last_dir = Some(dir);
+                    self.hrir.set.at_key(dir.1, &mut self.hrir_scratch);
+                    // Kernel changes (moving object / head) crossfade over the
+                    // block — capped at HRIR_LEN samples for large offline blocks
+                    // — so the transfer function never jumps at a block boundary
+                    // (issue #155).
+                    let len = self.hrir.set.len();
+                    let fade = sample_length.min(len);
+                    dsp.conv_l
+                        .set_coeffs_smooth(&self.hrir_scratch.left[..len], fade);
+                    dsp.conv_r
+                        .set_coeffs_smooth(&self.hrir_scratch.right[..len], fade);
+                }
+                dsp.delay_l.set_target_ms(itd_l * 1000.0, self.sample_rate);
+                dsp.delay_r.set_target_ms(itd_r * 1000.0, self.sample_rate);
             }
-            dsp.delay_l.set_target_ms(itd_l * 1000.0, self.sample_rate);
-            dsp.delay_r.set_target_ms(itd_r * 1000.0, self.sample_rate);
 
             // Air absorption: a one-pole low-pass whose cutoff falls with
             // distance (HF dies in air — true outdoors as much as indoors).
@@ -1431,20 +1455,19 @@ impl BinauralRenderer {
                 dsp.delay_r.process_block(&mut ear_r[..n]);
                 dsp.conv_l.process_block(&mut ear_l[..n]);
                 dsp.conv_r.process_block(&mut ear_r[..n]);
-                for i in 0..n {
-                    let mut yl = ear_l[i];
-                    let mut yr = ear_r[i];
-                    if reflections_on {
+                let output = &mut out[run_start * 2..(run_start + n) * 2];
+                if reflections_on {
+                    for i in 0..n {
                         let (rl, rr) = dsp.refl.process(dry[i]);
-                        yl += rl;
-                        yr += rr;
-                    } else {
-                        // Keep the ring current for the moment they come back.
-                        dsp.refl.push(dry[i]);
+                        output[2 * i] += ear_l[i] + rl;
+                        output[2 * i + 1] += ear_r[i] + rr;
                     }
-                    let o = (run_start + i) * 2;
-                    out[o] += yl;
-                    out[o + 1] += yr;
+                } else {
+                    dsp.refl.push_block(&dry[..n]);
+                    for (i, pair) in output.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                        pair[0] += ear_l[i];
+                        pair[1] += ear_r[i];
+                    }
                 }
             }
         }
@@ -1479,6 +1502,68 @@ mod tests {
             air_absorption: false,
             hrir_update_lattice: crate::live_params::HrirUpdateLattice::default(),
             cue_distance: CueDistance::Cube,
+        }
+    }
+
+    #[test]
+    fn reusing_direction_targets_matches_recomputing_them_every_block() {
+        use crate::live_params::HrirUpdateLattice;
+        let mut cached = BinauralRenderer::new(48_000);
+        let mut reference = BinauralRenderer::new(48_000);
+        let mut params = dry_params();
+        let mut pos = [0.35, 0.6, -0.2];
+        for block in 0..96 {
+            match block {
+                5 => pos = [-0.75, 0.2, 0.4],
+                10 => params.head_radius_m = 0.104,
+                15 => params.head_pose = HeadPose::from_euler_deg(42.0, -11.0, 6.0),
+                20 => params.hrir_update_lattice = HrirUpdateLattice::Coarse,
+                25 => {
+                    cached.hrir_generation += 1;
+                    reference.hrir_generation += 1;
+                }
+                30 => {
+                    cached.clear_history();
+                    reference.clear_history();
+                }
+                35 => params.air_absorption = true,
+                40 => params.unit_scale_m = 2.5,
+                45 => params.reflections.enabled = true,
+                50 => params.hrir_update_lattice = HrirUpdateLattice::Exact,
+                55 => params.head_pose = HeadPose::identity(),
+                60 => pos = [0.0, -0.4, 0.1],
+                65 => pos[0] = -0.0,
+                70 => params.reflections.enabled = false,
+                75 => params.reflections.enabled = true,
+                _ => {}
+            }
+            if let Some(dsp) = reference.channels[0].as_mut() {
+                dsp.last_inputs = None;
+            }
+            let n = [1, 37, 40, 129, 512][block % 5];
+            let input: Vec<f32> = (0..n)
+                .map(|i| ((i + block) % 17) as f32 * 0.03 - 0.25)
+                .collect();
+            let render = |renderer: &mut BinauralRenderer| {
+                let mut out = vec![0.0; 2 * n];
+                renderer.render_frame(
+                    &input,
+                    1,
+                    n,
+                    &params,
+                    &[pos],
+                    &[ChannelGain::flat(1.0)],
+                    &[],
+                    None,
+                    &mut out,
+                );
+                out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            };
+            assert_eq!(render(&mut cached), render(&mut reference), "block {block}");
+            assert_eq!(
+                cached.channels[0].as_ref().unwrap().last_dir.unwrap().0,
+                cached.hrir_generation
+            );
         }
     }
 

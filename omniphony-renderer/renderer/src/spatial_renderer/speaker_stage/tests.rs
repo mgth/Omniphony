@@ -1544,3 +1544,154 @@ fn speaker_delay_capacity_matches_advertised_limit_without_clamping_projector_al
         );
     }
 }
+
+/// A busy control reader must leave the ready set in the slot. The next
+/// block either installs it or discards it if the options have moved on.
+#[test]
+fn a_busy_crossover_reader_defers_the_swap_without_rebuilding() {
+    for cancel in [false, true] {
+        let mut r = build_table_renderer(true, true);
+        let topology = r.control.active_topology();
+        let original = r.speaker_stage.built;
+        let first = r.control.crossover_info().unwrap();
+        assert_eq!(first.engine, CrossoverType::Lr4);
+        let mut reference = build_table_renderer(true, true);
+        let event = SpatialChannelEvent {
+            channel_idx: 0,
+            is_bed: false,
+            gain_db: Some(0.0),
+            ramp_length: Some(0),
+            size: Some([0.0; 3]),
+            position: Some([0.3, 0.5, 0.2]),
+            sample_pos: Some(0),
+            object_id: None,
+        };
+        for renderer in [&mut r, &mut reference] {
+            renderer
+                .render_frame(
+                    &noise_block(1, 40, 0),
+                    1,
+                    std::slice::from_ref(&event),
+                    Vec::new(),
+                    false,
+                )
+                .unwrap();
+        }
+        let stage = &mut r.speaker_stage;
+        let answered = stage.worker.answered();
+        r.control.live.write().options.crossover_type = CrossoverType::Fir;
+        assert!(!stage.refresh_for_topology(&r.control, &topology).unwrap());
+        wait_for_answer(stage, answered + 1);
+
+        // A bounded wait on a separate thread keeps a regression from
+        // deadlocking the test. The render loop must never wait for it.
+        let control = Arc::clone(&r.control);
+        std::thread::scope(|scope| {
+            let (ready, start) = std::sync::mpsc::channel();
+            let (release, done) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let busy = control.try_band_publication(None).unwrap();
+                ready.send(()).unwrap();
+                done.recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                drop(busy);
+            });
+            start.recv().unwrap();
+            for block in 1..=3 {
+                let input = noise_block(1, 40, block);
+                let actual = r.render_frame(&input, 1, &[], Vec::new(), false).unwrap();
+                let expected = reference
+                    .render_frame(&input, 1, &[], Vec::new(), false)
+                    .unwrap();
+                assert_eq!(bits(&actual.samples), bits(&expected.samples));
+                assert!(r.speaker_stage.worker.has_finished());
+                assert_eq!(r.speaker_stage.built, original);
+            }
+            release.send(()).unwrap();
+        });
+        let stage = &mut r.speaker_stage;
+        assert_eq!(r.control.crossover_info().unwrap(), first);
+        if cancel {
+            r.control.live.write().options.crossover_type = first.engine;
+        }
+        assert_eq!(
+            stage.refresh_for_topology(&r.control, &topology).unwrap(),
+            !cancel
+        );
+        assert!(!stage.worker.has_finished());
+        assert!(!stage.rebuild_pending());
+        assert_eq!(stage.worker.answered(), answered + 1);
+        let engine = if cancel {
+            first.engine
+        } else {
+            CrossoverType::Fir
+        };
+        assert_eq!(r.control.crossover_info().unwrap().engine, engine);
+        assert_eq!(stage.built.unwrap().crossover_type, engine);
+    }
+}
+
+#[test]
+fn a_busy_grid_leaves_both_publications_untouched() {
+    let r = build_table_renderer(true, true);
+    let grid = r.control.live_grid();
+    let before = r.control.crossover_info();
+    let locked = r.control.grid.installed.lock();
+    assert!(r.control.try_band_publication(Some(grid)).is_none());
+    // The failed attempt released the crossover lock. A set without a
+    // grid can still be published independently.
+    assert!(r.control.try_band_publication(None).is_some());
+    drop(locked);
+    assert_eq!(r.control.crossover_info(), before);
+    let mut duplicate = before.clone();
+    r.control.try_band_publication(Some(grid)).unwrap()(&mut duplicate);
+    assert_eq!(duplicate, before);
+    assert_eq!(r.control.installed_grid(), Some(grid));
+}
+
+#[test]
+fn band_publication_returns_displaced_and_duplicate_buffers() {
+    let r = build_table_renderer(true, true);
+    let mut next = r.control.crossover_info().unwrap();
+    next.cutoffs_hz = vec![400.0, 1800.0];
+    next.bands = 3;
+    r.control.set_crossover_info(next.clone());
+    let mut duplicate = Some(next.clone());
+    let ptr = duplicate.as_ref().unwrap().cutoffs_hz.as_ptr();
+    r.control.try_band_publication(None).unwrap()(&mut duplicate);
+    assert_eq!(duplicate.unwrap().cutoffs_hz.as_ptr(), ptr);
+    let mut replacement = Some(next.clone());
+    replacement.as_mut().unwrap().cutoffs_hz[1] = 1900.0;
+    r.control.try_band_publication(None).unwrap()(&mut replacement);
+    assert_eq!(replacement, Some(next));
+    assert_eq!(r.control.crossover_info().unwrap().cutoffs_hz[1], 1900.0);
+}
+
+#[test]
+fn eight_sample_ramps_preserve_sparse_sums_at_unaligned_offsets() {
+    const BLOCK: usize = 19;
+    const N: usize = 5;
+    let start = vec![vec![0.0, -0.0, 0.73, 0.0, -0.6]; 4];
+    let end = vec![vec![-0.0, 0.0, 0.0, -0.91, 0.32]; 4];
+    let bands: Vec<_> = (0..4).map(|i| noise_block(1, BLOCK, i)).collect();
+    let f = &SEGMENT_FRACTIONS[7][..8];
+    let mut got = vec![-0.0; BLOCK * N];
+    let mut expected = got.clone();
+    let mut planar = vec![0.0; BLOCK * N];
+    let mut bus = MixBus::over(&mut planar, &mut got, BLOCK, N);
+    for offset in [1, 9, 3, 11] {
+        bus.add_lerp(&bands, &flat(&start), &flat(&end), f, offset..offset + 8);
+        for (i, &fraction) in f.iter().enumerate() {
+            for (b, band) in bands.iter().enumerate() {
+                for (k, (&a, &z)) in start[b].iter().zip(&end[b]).enumerate() {
+                    if a != 0.0 || z != 0.0 {
+                        expected[(offset + i) * N + k] +=
+                            band[offset + i] * (a * (1.0 - fraction) + z * fraction);
+                    }
+                }
+            }
+        }
+    }
+    bus.finish();
+    assert_eq!(bits(&got), bits(&expected));
+}
