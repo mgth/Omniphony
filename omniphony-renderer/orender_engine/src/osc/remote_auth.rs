@@ -160,7 +160,8 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 const OTHER_ACCOUNT: &str = "The engine's identity and its paired clients are private to the \
     account that first ran it with remote control on: an engine run by another account from \
     the same config directory has no authenticated listener. Run it under that account, or \
-    give this one a config directory of its own (--config)";
+    give this one a config directory of its own (--config, or OMNIPHONY_CONFIG_DIR for an \
+    engine a player embeds)";
 
 /// Why a credential file was not read. `other_account`: it is another
 /// account's, and `message` already says what to do about that.

@@ -186,10 +186,12 @@ state, and is listed as such in the persistence policy's exceptions).
 
 **One account per config directory.** The identity and the client registry
 are private to the account that made them: an engine reads them only when
-it runs as their owner. Files owned by root (Unix), or by SYSTEM or the
-administrators (Windows), are accepted too, from any account that can open
-them; running the engine as root or SYSTEM does not let it read another
-account's. An engine run by
+it runs as their owner. Running it as root or SYSTEM does not let it read
+another account's, and handing the files to root does not share them: on
+Unix only the owner can set their private mode again, which every read
+does. On Windows a file owned by SYSTEM or the administrators is accepted
+from an account allowed to change its access, and that read takes the
+access back from every other account. An engine run by
 another account from the same config directory keeps running, without the
 authenticated listener: its log says `remote control: no authenticated
 listener` with the file it could not read, and `orender pair` asked of it
@@ -199,8 +201,9 @@ whichever ran first with `remote_control_port` set owns the files, and the
 other has no remote control. While a player plays there, it is the player's
 engine that holds the control ports. Use remote control with one of the two:
 the player's engine alone (no service), or the service alone. An engine
-started with its own `--config` in another directory has its own identity
-and its own clients, paired separately.
+started with its own `--config` in another directory (`OMNIPHONY_CONFIG_DIR`
+for an engine a player embeds) has its own identity and its own clients,
+paired separately.
 
 `orender pair --list` and `orender pair --revoke <name>` manage clients;
 revoking one also ends the connections it has open, and withdraws a code
