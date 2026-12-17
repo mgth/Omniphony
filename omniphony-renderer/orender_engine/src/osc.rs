@@ -791,7 +791,7 @@ impl OscSender {
         };
         // The authenticated listener for clients on other machines, when the
         // config asks for one (docs/remote-control.md).
-        let remote_listener = self.remote_control.and_then(|addr| {
+        let remote_listener = self.remote_control.map(|addr| {
             let dir = self
                 .remote_control_dir
                 .clone()
@@ -803,7 +803,20 @@ impl OscSender {
                 });
             inbound::RemoteListener::open(addr, dir.as_deref())
         });
-        let pairing = remote_listener.as_ref().map(inbound::RemoteListener::desk);
+        // What a pairing request is answered with: the desk, or why there is
+        // none (the listener is not asked for, or could not be opened).
+        let pairing: Result<inbound::PairingDesk, String> = match &remote_listener {
+            Some(Ok(listener)) => Ok(listener.desk()),
+            Some(Err(reason)) => Err(format!("the authenticated listener is off: {reason}")),
+            None => Err(
+                "the authenticated listener is off: set render.remote_control_port in \
+                 config.yaml and restart the engine (with the port set, \
+                 render.remote_control_bind must be an IPv4 address: the engine's log says \
+                 when it is not)"
+                    .to_string(),
+            ),
+        };
+        let remote_listener = remote_listener.and_then(Result::ok);
         let stream_bound = tcp_listener.is_some();
         let (feeds, inbound) = inbound::spawn_feeds(
             Arc::new(rx_socket),
@@ -1165,7 +1178,11 @@ impl OscSender {
                                             | osc_contract::PAIR_REVOKE
                                     ) =>
                                 {
-                                    let reply = pairing_reply(&msg, src.role(), pairing.as_ref());
+                                    let reply = pairing_reply(
+                                        &msg,
+                                        src.role(),
+                                        pairing.as_ref().map_err(String::as_str),
+                                    );
                                     let reply = OscMessage {
                                         addr: osc_contract::PAIR_REPLY.to_string(),
                                         args: vec![rosc::OscType::String(reply.to_string())],
@@ -1751,22 +1768,20 @@ fn maybe_broadcast_head_pose(
 /// real listener or otherwise reach the process-wide port state.
 /// The answer to a pairing request (`/omniphony/pair/{begin,list,revoke}`):
 /// from a client on this machine only, and only while the authenticated
-/// listener runs.
+/// listener runs. `Err` is why it does not, told to the one who asks.
 fn pairing_reply(
     msg: &OscMessage,
     role: runtime_control::remote_policy::Role,
-    desk: Option<&inbound::PairingDesk>,
+    desk: Result<&inbound::PairingDesk, &str>,
 ) -> serde_json::Value {
     use serde_json::json;
     let refuse = |error: &str| json!({ "ok": false, "error": error });
     if role != runtime_control::remote_policy::Role::Local {
         return refuse("pairing is asked from the engine's own machine");
     }
-    let Some(desk) = desk else {
-        return refuse(
-            "the authenticated listener is off: set render.remote_control_port in config.yaml \
-             and restart the engine",
-        );
+    let desk = match desk {
+        Ok(desk) => desk,
+        Err(why) => return refuse(why),
     };
     let text = |index: usize| match msg.args.get(index) {
         Some(rosc::OscType::String(text)) => text.trim().to_string(),

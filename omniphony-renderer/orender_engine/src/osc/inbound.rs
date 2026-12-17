@@ -444,9 +444,14 @@ pub(crate) struct RemoteListener {
 
 impl RemoteListener {
     /// Bind `addr` with the engine's identity, made in `config_dir` the first
-    /// time. An engine that cannot (no config directory, port taken) runs
-    /// without the listener, and says why.
-    pub(crate) fn open(addr: SocketAddrV4, config_dir: Option<&std::path::Path>) -> Option<Self> {
+    /// time. An engine that cannot (no config directory, port taken, an
+    /// identity that is another account's) runs without the listener, and
+    /// says why: on the log, and as the `Err` here, which a pairing request
+    /// is answered with.
+    pub(crate) fn open(
+        addr: SocketAddrV4,
+        config_dir: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
         let opened = (|| {
             let dir = config_dir.ok_or("the engine has no config directory")?;
             let identity = remote_auth::load_or_create_identity(dir)?;
@@ -472,11 +477,11 @@ impl RemoteListener {
                     remote.desk.port,
                     remote.desk.fingerprint
                 );
-                Some(remote)
+                Ok(remote)
             }
             Err(error) => {
                 log::error!("remote control: no authenticated listener: {error}");
-                None
+                Err(error)
             }
         }
     }
