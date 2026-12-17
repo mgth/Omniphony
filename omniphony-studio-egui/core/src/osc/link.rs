@@ -315,6 +315,9 @@ impl Link {
         }
         let opened = secure::connect(target, pairing).and_then(|admitted| {
             let role = admitted.role.clone();
+            admitted
+                .set_write_timeout(Some(WRITE_TIMEOUT))
+                .map_err(|e| e.to_string())?;
             let mut link = start(
                 admitted.socket,
                 admitted.reader,

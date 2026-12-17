@@ -622,3 +622,20 @@ fn engines_on_two_loopback_addresses_each_answer_at_their_own() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// An authenticated client may stay silent: the patience that bounds the
+/// authentication ends with it. On Windows each duplicate of the socket has
+/// its own timeouts, so lifting it on the accepted handle alone left the
+/// reading half with it, and a client that only listens was dropped.
+#[test]
+fn a_silent_authenticated_client_outlasts_the_authentication_patience() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("silent");
+    let (mut viewer, ..) = bench.pair("monitor", "viewer");
+    std::thread::sleep(super::inbound::AUTH_PATIENCE + std::time::Duration::from_secs(1));
+    assert!(
+        !viewer.is_disconnected(),
+        "a quiet connection is not a failed one"
+    );
+    drop(bench);
+}

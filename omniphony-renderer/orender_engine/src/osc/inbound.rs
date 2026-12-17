@@ -380,7 +380,7 @@ impl Drop for Credit {
 
 /// A connection has this long for each step of its TLS handshake, then to
 /// say who it is.
-const AUTH_PATIENCE: Duration = Duration::from_secs(10);
+pub(super) const AUTH_PATIENCE: Duration = Duration::from_secs(10);
 /// The first packet of a connection: an address and a token or a code.
 const AUTH_PACKET_MAX: usize = 1024;
 /// Connections that have not said who they are yet. More are refused: an
@@ -616,8 +616,12 @@ fn admit(
             )
             .map_err(|e| e.to_string())?;
             // Authenticated: a quiet connection is no longer a failed one.
+            // On every handle: the halves hold duplicates of `stream`, and a
+            // duplicate keeps its own timeouts on Windows.
             stream.set_read_timeout(None).map_err(|e| e.to_string())?;
             stream.set_write_timeout(None).map_err(|e| e.to_string())?;
+            reader.set_timeouts(None, None).map_err(|e| e.to_string())?;
+            writer.set_write_timeout(None).map_err(|e| e.to_string())?;
             Ok((reader, writer, role, credential))
         }
         Err(refusal) => {
