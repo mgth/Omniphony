@@ -153,7 +153,7 @@ Declared options (`renderer::options::LIVE_OPTIONS`):
 | `head_tracking_source` | `osc` \| `nx` \| `sony` | `"osc"` | `head_tracking` (live, none) | — | `/control/head/tracking/source` |
 | `head_tracking_sony_port` | int [1, 65535] | `4243` | `head_tracking` (live, none) | — | `/control/head/tracking/sony_port` |
 | `binaural_ear_gains` | 2 floats [0, 4], step 0.01 | `[1, 1]` | — | — | — |
-| `master_gain` | float [0, 1000], step 0.01 | `1` | — | — | `/control/gain` |
+| `master_gain` | float [0, 4], step 0.01 | `1` | — | — | `/control/gain` |
 <!-- END GENERATED live-options -->
 
 Generated from the registry (`renderer::options::doc_table`; a test fails
@@ -400,7 +400,7 @@ comparisons:
 | Table | Layer | What it holds |
 |---|---|---|
 | `LIVE_CONTROL_COMMANDS` | `runtime_control::live_control` | the generic setters and the group apply; the metering and diag cadences; the generator and phantom parameters; the placement |
-| `SIMPLE_CONTROL_COMMANDS` | `runtime_control::osc` | layout and speaker patches; the test signals; ear gain and mute; the manual head pose, recenter and calibration; backend parameters and the spread aliases; the layout radius; the hybrid curve; object mutes; the source bounds |
+| `SIMPLE_CONTROL_COMMANDS` | `runtime_control::osc` | layout and speaker patches; the test signals; ear gain and mute; the manual head pose, recenter and calibration; backend parameters and the spread aliases; the layout radius; the hybrid curve; object mutes; the source bounds; muting the static objects |
 | `ENGINE_COMMANDS` | `orender_engine::osc::dispatch` | the mpv overlay; metering, diag and gain-table subscriptions; the realtime gains; the bridge and input paths; the profiles; the backend files; the layout export; the SOFA upload |
 | `HOST_COMMANDS` | `host_audio` | the audio and input JSON patches and group applies; the device refresh; the input layout import; the resampling hold and reset |
 
@@ -415,7 +415,7 @@ Why these are not options:
 - **Commands**: save, apply, refresh, upload, recenter, calibrate, a profile
   switch, a file get/put, an export. They do something; they hold no value.
 - **Transient state**: the test signals, speaker / ear / object mutes, the source
-  bounds, the manual head pose, the resampling hold. A listening gesture, published and
+  bounds, muting the static objects, the manual head pose, the resampling hold. A listening gesture, published and
   never saved (`docs/persistence-policy.md`).
 - **Per-client subscriptions**: metering, diag, gain tables. They belong to
   the client that asked, not to the renderer.

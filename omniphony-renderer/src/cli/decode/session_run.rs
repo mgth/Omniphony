@@ -212,6 +212,9 @@ fn host_config_from(
             port_out: args.osc_port,
             port_in: args.osc_rx_port,
             metering: args.osc_metering,
+            bind: orender_engine::osc_settings::parse_osc_bind(&args.osc_bind)
+                .unwrap_or(std::net::Ipv4Addr::LOCALHOST),
+            remote_control: orender_engine::osc_settings::resolve_remote_control(Some(render_cfg)),
         },
         seconds: None,
         report_every: 0.0,
@@ -303,7 +306,7 @@ fn negotiate_osc_port_if_enabled(args: &RenderArgs, cli: &Cli, arg_sources: &Ren
     // The same resolution the run itself folds into its args.
     let osc = resolve_osc_settings(render_cfg.as_ref(), args, arg_sources);
     if osc.enabled {
-        let _ = orender_engine::osc::negotiate_rx_port(osc.port_in);
+        let _ = orender_engine::osc::negotiate_rx_port(osc.bind, osc.port_in);
     }
 }
 

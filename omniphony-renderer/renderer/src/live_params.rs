@@ -756,6 +756,48 @@ impl Default for ObjectLiveParams {
     }
 }
 
+/// "Mute static objects": while enabled, every input channel that is not
+/// moving is muted — the bed, direct or virtualized, and every object at rest
+/// — so only moving objects are heard. An object moves along a move's ramp
+/// and for `hold_secs` after its end: a movement coded in steps rests between
+/// two of them (30 to 130 ms apart in most streams). Being placed is not
+/// moving. Transient, like a mute (`docs/persistence-policy.md`): never saved,
+/// off at start; the hold is the client's to remember.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StaticObjectMute {
+    pub enabled: bool,
+    pub hold_secs: f32,
+}
+
+impl StaticObjectMute {
+    /// The shortest hold: two blocks of the gain slew, below which a step
+    /// would fade an object out and straight back in.
+    pub const MIN_HOLD_SECS: f32 = 0.04;
+    pub const MAX_HOLD_SECS: f32 = 5.0;
+    /// Bridges most of the gaps between the steps of a movement.
+    pub const DEFAULT_HOLD_SECS: f32 = 0.25;
+
+    /// `hold_secs` clamped to its range (a non-finite one reads as the
+    /// default).
+    pub fn new(enabled: bool, hold_secs: f32) -> Self {
+        let hold_secs = if hold_secs.is_finite() {
+            hold_secs.clamp(Self::MIN_HOLD_SECS, Self::MAX_HOLD_SECS)
+        } else {
+            Self::DEFAULT_HOLD_SECS
+        };
+        Self { enabled, hold_secs }
+    }
+}
+
+impl Default for StaticObjectMute {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hold_secs: Self::DEFAULT_HOLD_SECS,
+        }
+    }
+}
+
 /// The box a source must sit in to be heard, in the normalised cube
 /// (`x` left → right, `y` back → front, `z` floor → ceiling, each in
 /// `[-1, 1]`). An input channel outside it is muted: an object at its
@@ -1223,6 +1265,23 @@ pub fn speaker_live_from_layout(
 /// saves as this rather than as negative infinity.
 pub const SPEAKER_GAIN_FLOOR_DB: f32 = -120.0;
 
+/// The loudest linear gain any control sets, master or speaker, whatever
+/// the address, the representation (linear, dB) or the path (dedicated,
+/// generic option, batch, layout, config): 4 (+12 dB). Above it a client
+/// could drive every output as hard as a float carries, into the speakers
+/// and the listener's ears.
+pub const MAX_LINEAR_GAIN: f32 = 4.0;
+
+/// [`MAX_LINEAR_GAIN`] in dB, as a layout's `gain_db` stores it.
+pub const MAX_GAIN_DB: f32 = 12.041_2;
+
+/// Whether `gain` (linear) is one a control may set: finite, not negative
+/// (a polarity flip is never what a gain control means), at most
+/// [`MAX_LINEAR_GAIN`]. The one rule every gain path applies.
+pub fn is_settable_gain(gain: f32) -> bool {
+    gain.is_finite() && (0.0..=MAX_LINEAR_GAIN).contains(&gain)
+}
+
 /// A live linear speaker gain as the layout's `gain_db`, to 0.1 dB (the
 /// resolution Studio edits it at).
 pub fn speaker_gain_db(gain: f32) -> f32 {
@@ -1234,11 +1293,14 @@ pub fn speaker_gain_db(gain: f32) -> f32 {
 }
 
 /// A layout's `gain_db` as the live linear speaker gain.
+/// Never above [`MAX_LINEAR_GAIN`], whatever the file says.
 pub fn speaker_gain_linear(gain_db: f32) -> f32 {
     if gain_db <= SPEAKER_GAIN_FLOOR_DB {
         0.0
     } else {
-        10.0_f32.powf(gain_db / 20.0)
+        10.0_f32
+            .powf(gain_db.min(MAX_GAIN_DB) / 20.0)
+            .min(MAX_LINEAR_GAIN)
     }
 }
 
@@ -1376,6 +1438,10 @@ pub struct LiveParams {
 
     /// The box sources must sit in to be heard (transient, like the mutes).
     pub source_bounds: SourceBounds,
+
+    /// "Mute static objects": only what moves is heard (transient, like the
+    /// mutes).
+    pub static_objects: StaticObjectMute,
 
     /// Minimum spread applied when the object spread value is 0.0.
     pub spread_min: f32,
@@ -1999,6 +2065,17 @@ pub struct RendererControl {
     /// set a BRIR layout was derived from (never 0, which names the user's
     /// layout in [`Self::render_layout_key`]).
     brir_status_generation: std::sync::atomic::AtomicU64,
+    /// Bumped when the file the HRIR stage reads, or would read again for a
+    /// `Sofa` source, is replaced in the HRTF store (an upload over its
+    /// name, or over the file an alias in the store leads to): the stage
+    /// compares it with the name, so the next frame asks its worker for the
+    /// new content. Here rather than in the live params, which a profile
+    /// switch replaces: it only ever grows, so a stage that saw a value
+    /// never sees it again. Never saved.
+    pub hrir_file_generation: std::sync::atomic::AtomicU64,
+    /// The same for the room response the BRIR stage reads. Apart from the
+    /// HRIR one, so a replaced file reloads only the stage that reads it.
+    pub brir_file_generation: std::sync::atomic::AtomicU64,
     /// Which layout the last prepared topology rebuild was for: 0 for the
     /// editable layout, else the BRIR status generation whose emitters it
     /// was built on. Compared by [`Self::render_layout_outdated`].
@@ -2052,7 +2129,8 @@ pub struct RendererControl {
 
     /// Path of the active config file, used by the save-config handler.
     /// Set after construction via `set_config_path()`.
-    pub config_path: Mutex<Option<PathBuf>>,
+    /// Shared with this engine's [`StoreRoot`](crate::managed_files::StoreRoot)s.
+    pub config_path: Arc<Mutex<Option<PathBuf>>>,
 
     /// Diagnostic: did the active config path actually load, or did the host
     /// silently fall back to defaults? One of "loaded"/"missing"/"parse_error",
@@ -2267,6 +2345,8 @@ impl RendererControl {
             ),
             output_correction_settled: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             brir_status_generation: std::sync::atomic::AtomicU64::new(0),
+            hrir_file_generation: std::sync::atomic::AtomicU64::new(0),
+            brir_file_generation: std::sync::atomic::AtomicU64::new(0),
             render_layout_key: std::sync::atomic::AtomicU64::new(0),
             speaker_stage_width: std::sync::atomic::AtomicUsize::new(0),
             relayout_by_host: AtomicBool::new(false),
@@ -2276,7 +2356,7 @@ impl RendererControl {
             geometry_generation: std::sync::atomic::AtomicU64::new(0),
             options_epoch: std::sync::atomic::AtomicU64::new(0),
             clip_pending: AtomicI32::new(-1),
-            config_path: Mutex::new(None),
+            config_path: Arc::new(Mutex::new(None)),
             config_status: Mutex::new(None),
             bridge_error: Mutex::new(None),
             host_abi: Mutex::new(None),
@@ -2663,7 +2743,11 @@ impl RendererControl {
     }
 
     /// Store the active config file path so the save-config OSC handler can use it.
+    /// Made absolute here, once: a relative `--config` names a file where it
+    /// was given, and this engine's stores stay next to it whatever the
+    /// process's working directory becomes.
     pub fn set_config_path(&self, path: PathBuf) {
+        let path = std::path::absolute(&path).unwrap_or(path);
         *self.config_path.lock() = Some(path);
     }
 
@@ -2673,6 +2757,12 @@ impl RendererControl {
     /// config mismatches.
     pub fn config_path(&self) -> Option<PathBuf> {
         self.config_path.lock().clone()
+    }
+
+    /// Where this engine's stores are: next to its config, whenever that is
+    /// set, and only this engine's.
+    pub fn stores(&self) -> crate::managed_files::StoreRoot {
+        crate::managed_files::StoreRoot::following(Arc::clone(&self.config_path))
     }
 
     /// Record whether the active config path actually loaded (see field docs).
@@ -3680,5 +3770,24 @@ mod helper_selection_tests {
             .tracking
             .end_helper_sessions(6);
         assert_eq!(session(), 6);
+    }
+}
+
+#[cfg(test)]
+mod gain_ceiling_tests {
+    use super::*;
+
+    /// One gain ceiling, linear and in dB: a layout's `gain_db` never turns
+    /// into more than a control may set.
+    #[test]
+    fn every_gain_representation_shares_one_ceiling() {
+        assert!((20.0 * MAX_LINEAR_GAIN.log10() - MAX_GAIN_DB).abs() < 1e-3);
+        assert!(is_settable_gain(MAX_LINEAR_GAIN));
+        for refused in [MAX_LINEAR_GAIN + 0.01, -0.1, f32::NAN, f32::INFINITY] {
+            assert!(!is_settable_gain(refused), "{refused}");
+        }
+        assert!(speaker_gain_linear(60.0) <= MAX_LINEAR_GAIN);
+        assert!(speaker_gain_linear(MAX_GAIN_DB) <= MAX_LINEAR_GAIN);
+        assert!((speaker_gain_linear(6.0) - 1.995).abs() < 1e-2);
     }
 }

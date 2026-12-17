@@ -133,12 +133,17 @@ impl BrirSummary {
 /// Where the stage reports each load's [`BrirStatus`].
 pub type BrirStatusSink = Arc<dyn Fn(BrirStatus) + Send + Sync>;
 
-/// What a load is identified by: the file and the load options. A change
-/// reloads.
+/// What a load is identified by: the file, the load options, and the
+/// generation of the room-response file
+/// ([`RendererControl::brir_file_generation`], moved when the file was
+/// replaced under its name). A change reloads.
+///
+/// [`RendererControl::brir_file_generation`]: crate::live_params::RendererControl::brir_file_generation
 #[derive(Debug, Clone, PartialEq)]
 struct LoadKey {
     path: String,
     opts: BrirLoadOptions,
+    file_generation: u64,
 }
 
 /// The partitioned pairs of every emitter at one head orientation.
@@ -240,6 +245,8 @@ enum Request {
     Load {
         key: LoadKey,
         buses: usize,
+        /// Where a bare name is looked up: this engine's HRTF store.
+        stores: crate::managed_files::StoreRoot,
     },
     Bank {
         set: Arc<BrirSet>,
@@ -267,6 +274,8 @@ pub struct BrirStage {
     incoming_set: Arc<ArcSwapOption<Loaded>>,
     incoming_bank: Arc<ArcSwapOption<KernelBank>>,
     request_tx: mpsc::Sender<Request>,
+    /// Where a bare name is looked up ([`Self::set_stores`]).
+    stores: crate::managed_files::StoreRoot,
     /// Per bus: the kernel it is rendered from - an emitter's, or the
     /// room's LFE past them - `None` for a bus fed to both ears.
     bus_emitter: Vec<Option<usize>>,
@@ -335,6 +344,7 @@ impl BrirStage {
             incoming_set,
             incoming_bank,
             request_tx,
+            stores: crate::managed_files::StoreRoot::default(),
             bus_emitter: Vec::new(),
             geometry_id: usize::MAX,
             mapped_set_id: 0,
@@ -375,11 +385,11 @@ impl BrirStage {
         bank_slot: Arc<ArcSwapOption<KernelBank>>,
     ) {
         while let Ok(first) = rx.recv() {
-            let mut load: Option<(LoadKey, usize)> = None;
+            let mut load: Option<(LoadKey, usize, crate::managed_files::StoreRoot)> = None;
             let mut bank: Option<(Arc<BrirSet>, usize)> = None;
             let mut handle = |req: Request| match req {
-                Request::Load { key, buses } => {
-                    load = Some((key, buses));
+                Request::Load { key, buses, stores } => {
+                    load = Some((key, buses, stores));
                     bank = None;
                 }
                 Request::Bank { set, orientation } => bank = Some((set, orientation)),
@@ -389,8 +399,10 @@ impl BrirStage {
             while let Ok(next) = rx.try_recv() {
                 handle(next);
             }
-            if let Some((key, buses)) = load {
-                if let Some(loaded) = Self::load_ready(&plan, key, buses, sample_rate, &sink) {
+            if let Some((key, buses, stores)) = load {
+                if let Some(loaded) =
+                    Self::load_ready(&plan, key, buses, sample_rate, &sink, &stores)
+                {
                     set_slot.store(Some(Arc::new(loaded)));
                 }
             } else if let Some((set, orientation)) = bank {
@@ -408,8 +420,9 @@ impl BrirStage {
         buses: usize,
         sample_rate: u32,
         sink: &BrirStatusSink,
+        stores: &crate::managed_files::StoreRoot,
     ) -> Option<Loaded> {
-        match Self::load(&key, sample_rate) {
+        match Self::load(&key, sample_rate, stores) {
             Ok(set) => {
                 let set = Arc::new(set);
                 let (yaw, pitch) = (0.0, 0.0);
@@ -444,16 +457,29 @@ impl BrirStage {
     }
 
     #[cfg(feature = "sofa")]
-    fn load(key: &LoadKey, sample_rate: u32) -> Result<BrirSet, String> {
+    fn load(
+        key: &LoadKey,
+        sample_rate: u32,
+        stores: &crate::managed_files::StoreRoot,
+    ) -> Result<BrirSet, String> {
         if key.path.trim().is_empty() {
             return Err("no BRIR file selected".to_string());
         }
-        BrirSet::from_sofa(&key.path, sample_rate, &key.opts).map_err(|e| e.to_string())
+        BrirSet::from_sofa(&key.path, stores, sample_rate, &key.opts).map_err(|e| e.to_string())
     }
 
     #[cfg(not(feature = "sofa"))]
-    fn load(_key: &LoadKey, _sample_rate: u32) -> Result<BrirSet, String> {
+    fn load(
+        _key: &LoadKey,
+        _sample_rate: u32,
+        _stores: &crate::managed_files::StoreRoot,
+    ) -> Result<BrirSet, String> {
         Err("SOFA support not built into this renderer (enable the 'sofa' feature)".to_string())
+    }
+
+    /// Look bare names up in `stores`: the engine's own HRTF store.
+    pub fn set_stores(&mut self, stores: crate::managed_files::StoreRoot) {
+        self.stores = stores;
     }
 
     /// Engine rate the stage was built for.
@@ -499,27 +525,43 @@ impl BrirStage {
     /// with it).
     /// With [`Self::set_synchronous_builds`] on, the load runs here instead
     /// and the new set is live on this frame.
-    pub fn ensure_loaded(&mut self, path: &str, opts: &BrirLoadOptions, buses: usize) {
+    pub fn ensure_loaded(
+        &mut self,
+        path: &str,
+        opts: &BrirLoadOptions,
+        file_generation: u64,
+        buses: usize,
+    ) {
         let changed = match &self.key {
-            Some(k) => k.path != path || k.opts != *opts,
+            Some(k) => k.path != path || k.opts != *opts || k.file_generation != file_generation,
             None => true,
         };
         if changed {
             let key = LoadKey {
                 path: path.to_string(),
                 opts: *opts,
+                file_generation,
             };
             self.key = Some(key.clone());
             if self.synchronous_builds {
                 // Published through the slot the worker uses, so the swap
                 // below takes it exactly as it takes the worker's.
-                if let Some(loaded) =
-                    Self::load_ready(&self.plan, key, buses, self.sample_rate, &self.sink)
-                {
+                if let Some(loaded) = Self::load_ready(
+                    &self.plan,
+                    key,
+                    buses,
+                    self.sample_rate,
+                    &self.sink,
+                    &self.stores,
+                ) {
                     self.incoming_set.store(Some(Arc::new(loaded)));
                 }
             } else {
-                let _ = self.request_tx.send(Request::Load { key, buses });
+                let _ = self.request_tx.send(Request::Load {
+                    key,
+                    buses,
+                    stores: self.stores.clone(),
+                });
             }
         }
         if let Some(loaded) = self.incoming_set.swap(None) {
@@ -569,6 +611,7 @@ impl BrirStage {
             key: LoadKey {
                 path: String::new(),
                 opts: BrirLoadOptions::default(),
+                file_generation: 0,
             },
             set,
             bank,
@@ -590,6 +633,7 @@ impl BrirStage {
         let key = LoadKey {
             path: path.to_string(),
             opts,
+            file_generation: 0,
         };
         let front = set.nearest_orientation(0.0, 0.0);
         let bank = Arc::new(build_bank(&self.plan, &set, front));
@@ -1717,13 +1761,32 @@ mod tests {
             Arc::new(move |s| sink_seen.lock().unwrap().push(s)),
         );
         stage.set_synchronous_builds(true);
-        stage.ensure_loaded("/nonexistent.sofa", &BrirLoadOptions::default(), 3);
+        stage.ensure_loaded("/nonexistent.sofa", &BrirLoadOptions::default(), 0, 3);
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert_eq!(seen[0].path, "/nonexistent.sofa");
         assert!(seen[0].loaded.is_none());
         assert!(seen[0].error.is_some());
         assert!(!stage.is_ready());
+    }
+
+    /// A move of the file generation loads the same name again: a file
+    /// replaced under its name is read anew; steady state asks nothing.
+    #[test]
+    fn a_replaced_file_is_loaded_again() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<BrirStatus>::new()));
+        let sink_seen = Arc::clone(&seen);
+        let mut stage = BrirStage::with_status_sink(
+            48000,
+            Arc::new(move |s| sink_seen.lock().unwrap().push(s)),
+        );
+        stage.set_synchronous_builds(true);
+        let opts = BrirLoadOptions::default();
+        stage.ensure_loaded("/nonexistent.sofa", &opts, 0, 3);
+        stage.ensure_loaded("/nonexistent.sofa", &opts, 0, 3);
+        assert_eq!(seen.lock().unwrap().len(), 1, "steady state");
+        stage.ensure_loaded("/nonexistent.sofa", &opts, 1, 3);
+        assert_eq!(seen.lock().unwrap().len(), 2, "read again");
     }
 
     #[test]
@@ -1887,7 +1950,7 @@ mod tests {
             48000,
             Arc::new(move |s| sink_seen.lock().unwrap().push(s)),
         );
-        stage.ensure_loaded("/nonexistent.sofa", &BrirLoadOptions::default(), 3);
+        stage.ensure_loaded("/nonexistent.sofa", &BrirLoadOptions::default(), 0, 3);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while seen.lock().unwrap().is_empty() {
             assert!(std::time::Instant::now() < deadline);

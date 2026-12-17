@@ -48,6 +48,9 @@ pub(super) struct ScheduledEvent {
     pub(super) ramp_length: Option<u32>,
     pub(super) size: Option<[f32; 3]>,
     pub(super) position: Option<[f64; 3]>,
+    /// Its position moves the channel ("mute static objects"): counted, then
+    /// cleared, at the start of the block holding `at`, with its gain.
+    pub(super) moves: bool,
 }
 
 /// A channel's events waiting for their sample, in time order. Events due on
@@ -108,6 +111,14 @@ impl EventSchedule {
         self.events.copy_within(1..self.len, 0);
         self.len -= 1;
         Some(event)
+    }
+
+    /// The channel changed hands: the moves it holds were the previous
+    /// object's, and move nothing of the new one's.
+    pub(super) fn forget_moves(&mut self) {
+        for event in &mut self.events[..self.len] {
+            event.moves = false;
+        }
     }
 
     /// The events due before `end`, in time order, to take their gains.

@@ -28,9 +28,9 @@ Parts already exist, each covering one piece:
 
 | What | Where |
 |---|---|
-| Studio installers (deb, AppImage, NSIS with `installer-mode = "both"`, MSI, dmg), each carrying `orender` and the engine library | `omniphony-studio-egui/Cargo.toml` `[package.metadata.packager]`, `omniphony-studio-egui/scripts/package.sh`, `.github/workflows/release.yml` (cargo-packager 0.11.8) |
+| Studio installers (deb, AppImage, NSIS with `installer-mode = "both"`, MSI, dmg), each carrying `orender`, the head-tracker helper `omniphony-tracker` beside it, and the engine library. On Linux the helper's Bluetooth source needs BlueZ running (`bluetoothd`); no package declares it, as cargo-packager writes no `Recommends:` and the Arch `orender` lists `bluez` as optional | `omniphony-studio-egui/Cargo.toml` `[package.metadata.packager]`, `omniphony-studio-egui/scripts/package.sh`, `.github/workflows/release.yml` (cargo-packager 0.11.8) |
 | Studio copies its engine to `<local data>/omniphony/lib/` on every start, when the bytes differ | `omniphony-studio-egui/core/src/host/engine_deploy.rs` |
-| Arch packages: `orender` (`/usr/bin/orender`, `/usr/lib/liborender.so.0`), Studio (`omniphony-studio`); the bridges in `/usr/lib/orender/` come from the `harletty-bridge` AUR package, whose recipe is not in this repo | `packaging/arch/*/PKGBUILD`, `packaging/arch/README.md` |
+| Arch packages: `orender` (`/usr/bin/orender`, `/usr/bin/omniphony-tracker`, `/usr/lib/liborender.so.0`), Studio (`omniphony-studio`); the bridges in `/usr/lib/orender/` come from the `harletty-bridge` AUR package, whose recipe is not in this repo | `packaging/arch/*/PKGBUILD`, `packaging/arch/README.md` |
 | Studio installs, starts, stops and removes the engine as a service: a systemd **user** unit on Linux, a Windows service through `New-Service` | `omniphony-studio-egui/core/src/host/commands/orender.rs:390-399`, `:516-626`; offered from `host/services/operations.rs:95-112` |
 | `orender` runs under the Windows Service Control Manager and reports readiness to systemd (`Type=notify`) | `omniphony-renderer/src/main.rs:73-100`, `sys/src/lib.rs:43-71` |
 | A machine-wide config on Windows, so a service and the user's processes read one file | `renderer/src/config.rs:1552-1600` |
@@ -100,7 +100,7 @@ the Windows config.
 | Path | Content |
 |---|---|
 | `%LOCALAPPDATA%\Programs\Omniphony\player\` | the player folder as the `mpv-v*` zip has it (`mpv.exe`, `mpv.com`, its DLLs) |
-| `%LOCALAPPDATA%\Programs\Omniphony\studio\` | the Studio archive's tree: `omniphony-studio-egui.exe`, `orender.exe`, `engine\`, `layouts\`, `assets\` (`core/src/host/bundle.rs` finds them next to the executable) |
+| `%LOCALAPPDATA%\Programs\Omniphony\studio\` | the Studio archive's tree: `omniphony-studio-egui.exe`, `orender.exe`, `omniphony-tracker.exe`, `engine\`, `layouts\`, `assets\` (`core/src/host/bundle.rs` finds them next to the executable) |
 | `%LOCALAPPDATA%\omniphony\lib\` | `orender.dll` from the release's `liborender-v*` archive, and the bridge libraries (see *Decoder bridge*) |
 | `%ProgramData%\omniphony\` | created empty, Users granted Modify; no `config.yaml` |
 | Start menu | Studio, and the player started with `--ad=orender` |
@@ -130,7 +130,7 @@ listed in *Open questions*.
 | Path | Content |
 |---|---|
 | `~/.local/lib/omniphony/mpv-omniphony.AppImage` | the player (the AppImage, not the zip: the zip links Ubuntu 24.04's FFmpeg sonames, `docs/install/linux.md`) |
-| `~/.local/lib/omniphony/studio/` | the Studio archive's tree: `omniphony-studio-egui`, `orender`, `engine/`, `layouts/`, `assets/` |
+| `~/.local/lib/omniphony/studio/` | the Studio archive's tree: `omniphony-studio-egui`, `orender`, `omniphony-tracker`, `engine/`, `layouts/`, `assets/` |
 | `~/.local/bin/` | links `mpv-omniphony`, `orender`, `omniphony-studio-egui` (not `mpv`: a distribution's mpv stays what `mpv` runs) |
 | `$XDG_DATA_HOME/omniphony/lib/` (default `~/.local/share`) | `liborender.so.0` from the release, and the bridge libraries |
 | `~/.local/share/applications/` | desktop entries for Studio and for the player with `--ad=orender` |
@@ -288,10 +288,28 @@ enabled, which the installer does not do.
   no elevation. Studio does not recognise it as a service (`orender.rs:483-500`
   queries the SCM only), but its watchdog still finds the port held and does
   not start a second renderer (`watchdog.rs:93-95`, `:166-168`).
-- A Windows service starts before logon, under LocalSystem in session 0:
-  `%LOCALAPPDATA%` is the system profile's, so the bridge must sit next to
-  `orender.exe`; the config is shared through `%ProgramData%`, which was made
-  machine-wide for this case. Audio output from session 0 is untested in this
+- A Windows service starts before logon, in session 0, under its own
+  virtual account `NT SERVICE\omniphony-renderer` — never LocalSystem —
+  whose token keeps only `SeChangeNotifyPrivilege` and
+  `SeCreateGlobalPrivilege` (`sc privs`). The config it reads is shared
+  through `%ProgramData%`, which every account may write, and names the
+  native libraries it loads; it also takes controls from any local process.
+  As LocalSystem that was SYSTEM for any local user. On its own account,
+  without `SeImpersonatePrivilege`, it is no more than that account. The
+  installer and Studio's "Install service" both set it, and give the account
+  write access to the config directory; a service that cannot be moved off
+  LocalSystem is removed. A per-machine upgrade moves a service it finds
+  there whether or not `/SERVICE` is repeated, keeps its start type and its
+  arguments, points it at the `orender.exe` it installs (the one Studio
+  registered may be an earlier release's, in a folder the installer does
+  not update, which would otherwise go on running with that release's
+  listeners), and reads the binary and the account back before starting it
+  again; it
+  waits for a service it stopped to be running again, for as long as the
+  service's own start hint allows (120 s for the renderer), and fails
+  when it is not. `%LOCALAPPDATA%` is the service profile's, so the
+  bridge must sit next to `orender.exe`. Whether every ASIO driver works
+  from that account (some keep settings per user) has not been tried. Audio output from session 0 is untested in this
   repository (`scripts/install-jackd-service.bat` exists because session 0
   is isolated from a user session's JACK server). Offered in per-machine mode
   only, with the command Studio uses (`orender.rs:572-600`), start type

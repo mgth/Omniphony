@@ -119,6 +119,7 @@ fn osc_overrides(args: &RenderArgs, sources: &RenderArgSources<'_>) -> OscOverri
         port_out: explicit("osc_port").then_some(args.osc_port),
         port_in: explicit("osc_rx_port").then_some(args.osc_rx_port),
         metering: pair("osc_metering", "no_osc_metering"),
+        bind: explicit("osc_bind").then(|| args.osc_bind.clone()),
     }
 }
 
@@ -141,6 +142,7 @@ pub(super) fn apply_osc_settings(args: &mut RenderArgs, osc: OscSettings) {
     args.osc_port = osc.port_out;
     args.osc_rx_port = osc.port_in;
     args.osc_metering = osc.metering;
+    args.osc_bind = osc.bind.to_string();
 }
 
 pub(super) fn merge_render_config(
@@ -299,10 +301,17 @@ pub(super) fn effective_to_config(
     // only read, as a migration. Move them into the bag here too, in the
     // precedence the config seed replays them with (legacy over bag).
     migrate_legacy_spread_keys(&mut render);
-    renderer::config_fields::osc::store(&mut render, args.osc);
+    renderer::config_fields::store_osc_enabled(&mut render, args.osc);
+    // `--no-osc` given now is as explicit as an off the file held: kept, so
+    // the file read later under `OMNIPHONY_OSC_PORT` stays off. (Off left
+    // to the default stays out: the embedded engine's default is on.)
+    if !args.osc && sources.is_explicit("no_osc") {
+        render.osc = Some(false);
+    }
     renderer::config_fields::osc_metering::store(&mut render, args.osc_metering);
     renderer::config_fields::osc_rx_port::store(&mut render, args.osc_rx_port);
     renderer::config_fields::osc_host::store(&mut render, &args.osc_host);
+    renderer::config_fields::osc_bind::store(&mut render, &args.osc_bind);
     renderer::config_fields::osc_port::store(&mut render, args.osc_port);
     renderer::config_fields::continuous::store(&mut render, args.continuous);
     renderer::config_fields::bed_conform::store(&mut render, args.bed_conform);
@@ -388,6 +397,52 @@ mod tests {
             _ => unreachable!("explicit render subcommand"),
         };
         (parsed, *args)
+    }
+
+    /// A CLI save keeps an explicit `osc: false` with a LAN bind, with no
+    /// TLS port and no `OMNIPHONY_OSC_PORT` at save time: the same file read
+    /// later under that variable must not open the raw listener.
+    #[test]
+    fn a_cli_save_keeps_an_explicit_osc_off() {
+        // Meaningful where OMNIPHONY_OSC_PORT is unset (CI); set, the off
+        // must be kept all the same.
+        let (cli, args) = default_render_invocation();
+        let existing = renderer::config::Config {
+            render: Some(renderer::config::RenderConfig {
+                osc: Some(false),
+                osc_bind: Some("0.0.0.0".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let out = effective_to_config(&args, &cli.render_sources(), &cli.cli, Some(&existing))
+            .expect("build config");
+        let render = out.render.expect("render section present");
+        assert_eq!(render.osc, Some(false));
+    }
+
+    /// `--save-config render --no-osc` writes the off out, whatever the file
+    /// said before (on, or nothing), with no TLS port and no environment port.
+    #[test]
+    fn a_cli_no_osc_is_saved_explicitly() {
+        for before in [Some(true), None] {
+            let (cli, args) = render_invocation(&["--no-osc"]);
+            let existing = renderer::config::Config {
+                render: Some(renderer::config::RenderConfig {
+                    osc: before,
+                    osc_bind: Some("0.0.0.0".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut args = args;
+            let osc =
+                super::resolve_osc_settings(existing.render.as_ref(), &args, &cli.render_sources());
+            super::apply_osc_settings(&mut args, osc);
+            let out = effective_to_config(&args, &cli.render_sources(), &cli.cli, Some(&existing))
+                .expect("build config");
+            assert_eq!(out.render.unwrap().osc, Some(false), "before: {before:?}");
+        }
     }
 
     /// Build a fully-defaulted `render` arg set + `Cli`.
@@ -497,6 +552,27 @@ mod tests {
         let out = effective_to_config(&args, &cli.render_sources(), &cli.cli, Some(&existing))
             .expect("build config");
         assert_eq!(out.render.unwrap().vbap_distance_res, Some(12));
+    }
+
+    /// `osc: false` beside a `remote_control_port` survives a save: left
+    /// out, the port alone would start the control server at the next run.
+    #[test]
+    fn save_config_keeps_an_explicit_osc_off_beside_a_remote_port() {
+        let (cli, args) = default_render_invocation();
+        assert!(!args.osc);
+        let existing = renderer::config::Config {
+            render: Some(renderer::config::RenderConfig {
+                osc: Some(false),
+                remote_control_port: Some(9443),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let out = effective_to_config(&args, &cli.render_sources(), &cli.cli, Some(&existing))
+            .expect("build config");
+        let render = out.render.unwrap();
+        assert_eq!(render.osc, Some(false));
+        assert_eq!(render.remote_control_port, Some(9443));
     }
 
     /// A flag left at its default does not mask the file: the saved value is

@@ -91,6 +91,7 @@ fn events(block: usize, out: &mut Vec<SpatialChannelEvent>) {
         size: None,
         position: None,
         sample_pos: None,
+        object_id: None,
     }));
     out.extend((0..OBJECTS).map(|obj| {
         let az = (obj as f64 * 53.0 + block as f64 * (0.7 + obj as f64 * 0.4)).to_radians();
@@ -102,6 +103,7 @@ fn events(block: usize, out: &mut Vec<SpatialChannelEvent>) {
             size: Some([0.0; 3]),
             position: Some([az.sin() * 0.8, az.cos() * 0.8, (obj % 3) as f64 * 0.3]),
             sample_pos: Some(0),
+            object_id: None,
         }
     }));
 }
