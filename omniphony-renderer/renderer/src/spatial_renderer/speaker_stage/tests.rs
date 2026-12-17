@@ -1009,6 +1009,14 @@ fn a_move_scheduled_inside_a_segment_does_not_reach_back_into_it() {
             position: Some([0.5, 0.0, 0.0]),
             ..Default::default()
         });
+        // The idle stretch after the jump may be skipped, but only
+        // up to the next event in this block.
+        schedule.push(schedule::ScheduledEvent {
+            at: 12,
+            ramp_length: Some(0),
+            position: Some([0.75, 0.0, 0.0]),
+            ..Default::default()
+        });
         let bands = vec![vec![1.0f32; BLOCK]];
         let mut planar = vec![0.0f32; BLOCK];
         let mut output = vec![0.0f32; BLOCK];
@@ -1039,7 +1047,8 @@ fn a_move_scheduled_inside_a_segment_does_not_reach_back_into_it() {
     for (i, &g) in exact[..4].iter().enumerate() {
         assert!((g - i as f32 * 0.01).abs() < 1e-6, "sample {i}: {g}");
     }
-    assert_eq!(exact[4], 0.5, "the jump lands on its sample");
+    assert_eq!(&exact[4..12], &[0.5; 8], "hold until the next jump");
+    assert_eq!(&exact[12..], &[0.75; 4], "resume on the scheduled sample");
     for stride in [2, 8, crate::live_params::MAX_SAMPLE_RAMP_STRIDE] {
         let strided = run(stride);
         for i in 0..4 {

@@ -485,6 +485,24 @@ impl<'a> MixBus<'a> {
     }
 }
 
+/// Row `len - 1` holds the fractions for a sample-ramp segment. The
+/// stride bounds every segment, including those cut short by an event.
+/// Divide directly as the mixer did: multiplying by a rounded reciprocal
+/// (as in `block_fractions`) can change the last bit.
+static SEGMENT_FRACTIONS: [[f32; MAX_SAMPLE_RAMP_STRIDE]; MAX_SAMPLE_RAMP_STRIDE] = {
+    let mut rows = [[0.0; MAX_SAMPLE_RAMP_STRIDE]; MAX_SAMPLE_RAMP_STRIDE];
+    let mut len = 1;
+    while len <= MAX_SAMPLE_RAMP_STRIDE {
+        let mut i = 0;
+        while i < len {
+            rows[len - 1][i] = (i + 1) as f32 / len as f32;
+            i += 1;
+        }
+        len += 1;
+    }
+    rows
+};
+
 /// The interpolation fractions of a block of `len` samples that reaches its
 /// destination gains on the last one: `(i + 1) / len`. They depend on the
 /// block length only, so the buffer is refilled when that changes and not
@@ -680,11 +698,13 @@ fn mix_sample_ramp<S: RampStrategy + ?Sized>(
                 bus.add_constant(bands, end, range);
                 return;
             }
-            let mut fractions = [0.0f32; MAX_SAMPLE_RAMP_STRIDE];
-            for (i, f) in fractions.iter_mut().enumerate().take(len) {
-                *f = (i + 1) as f32 / len as f32;
-            }
-            bus.add_lerp(bands, band_gains, end, &fractions[..len], range);
+            bus.add_lerp(
+                bands,
+                band_gains,
+                end,
+                &SEGMENT_FRACTIONS[len - 1][..len],
+                range,
+            );
         };
 
     let block_end = block_start + sample_length as u64;
@@ -731,6 +751,12 @@ fn mix_sample_ramp<S: RampStrategy + ?Sized>(
                 std::mem::swap(band_gains, segment_end);
                 moving = false;
                 run_start = sample_idx;
+            } else if ramp.remaining_ramp_units.is_none() && ramp_strategy.as_position().is_some() {
+                // Same position and size, no open segment. The built-in
+                // ramp now repeats this sample until the next scheduled
+                // move. Leave the constant run open for the mixer below.
+                ramp.commit_output_position();
+                break;
             }
             if moving && sample_idx == segment_last {
                 lookup(position, size, segment_end);

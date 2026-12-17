@@ -279,8 +279,20 @@ impl EarConvolver {
 
     /// The block loop, inlined into each of its builds.
     #[inline(always)]
-    fn run_block(&mut self, mut buf: &mut [f32]) {
-        let len = self.len;
+    fn run_block(&mut self, buf: &mut [f32]) {
+        // The two common rates (44.1/48 and 96 kHz) get a constant
+        // trip count. LLVM can unroll the dot products and hoist the
+        // length checks out of the sample loop. Keep the same tap order
+        // and one generic fallback for every other kernel length.
+        match self.len {
+            128 => self.run_len(buf, 128),
+            256 => self.run_len(buf, 256),
+            len => self.run_len(buf, len),
+        }
+    }
+
+    #[inline(always)]
+    fn run_len(&mut self, mut buf: &mut [f32], len: usize) {
         self.started |= !buf.is_empty();
         while !buf.is_empty() {
             // One run of samples per pass, cut where the history wraps.
