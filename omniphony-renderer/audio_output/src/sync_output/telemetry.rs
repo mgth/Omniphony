@@ -149,9 +149,13 @@ impl SyncTelemetry {
     }
 
     /// Largest device-paced read including lookahead, in source frames.
-    /// The refill loop needs only this counter from the snapshot.
     pub fn paced_demand_frames(&self) -> f64 {
         get(&self.paced_demand_frames)
+    }
+
+    /// Read the gap count without loading the rest of the snapshot.
+    pub fn underruns(&self) -> u64 {
+        self.underruns.load(Ordering::Relaxed)
     }
 
     pub fn snapshot(&self) -> SyncSnapshot {
@@ -168,7 +172,7 @@ impl SyncTelemetry {
             feedforward_ppm: get(&self.feedforward_ppm),
             correction_ppm: get(&self.correction_ppm),
             realigns: self.realigns.load(Ordering::Relaxed),
-            underruns: self.underruns.load(Ordering::Relaxed),
+            underruns: self.underruns(),
             source_rephases: self.source_rephases.load(Ordering::Relaxed),
             clock_mismatch: self.clock_mismatch.load(Ordering::Relaxed) != 0,
             short_reads: self.short_reads.load(Ordering::Relaxed),

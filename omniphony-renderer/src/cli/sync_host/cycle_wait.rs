@@ -11,11 +11,19 @@ const CATCH_UP_S: f64 = 0.003;
 /// With short cycles, cover one read (including lookahead) plus the
 /// scheduler catch-up window. This limits how much the producer queues,
 /// never how long the device must wait before starting.
-pub(super) fn paced_level(target_frames: usize, demand: f64, rate: u32) -> usize {
+pub(super) fn paced_level(target_frames: usize, demand: f64, rate: u32, after_gap: bool) -> usize {
     if demand <= 0.0 {
         return target_frames.max(1);
     }
-    let reserve = demand.max(f64::from(rate) * CATCH_UP_S);
+    // A real underrun means the initial window was insufficient. Keep
+    // one extra window for this device epoch, never one per underrun.
+    // Initial silence is not an underrun.
+    let window = if after_gap {
+        2.0 * CATCH_UP_S
+    } else {
+        CATCH_UP_S
+    };
+    let reserve = demand.max(f64::from(rate) * window);
     // One extra frame for a fractional read position.
     target_frames.max(((demand + reserve).ceil() as usize).saturating_add(1))
 }
@@ -42,13 +50,14 @@ pub(super) fn refill_hint(
     demand: f64,
     lookahead: f64,
     rate: u32,
+    after_gap: bool,
 ) -> f64 {
     let period = (demand - lookahead) / f64::from(rate);
     if next_s > now_s
         && level as f64 > 4.0 * demand
         && period > 0.0
         && period <= 0.00095
-        && level as f64 >= paced_level(0, demand, rate) as f64 + (demand - lookahead)
+        && level as f64 >= paced_level(0, demand, rate, after_gap) as f64 + (demand - lookahead)
     {
         next_s + period
     } else {
@@ -110,18 +119,22 @@ mod tests {
 
     #[test]
     fn small_paced_reads_cover_the_catch_up_window_in_source_frames() {
-        assert_eq!(paced_level(0, 0.0, 48_000), 1);
-        assert_eq!(paced_level(0, 72.0, 48_000), 217);
-        assert_eq!(paced_level(0, 72.25, 48_000), 218);
-        assert_eq!(paced_level(0, 144.0, 48_000), 289);
-        assert_eq!(paced_level(0, 144.0, 96_000), 433);
-        assert_eq!(paced_level(480, 72.0, 48_000), 480);
+        assert_eq!(paced_level(0, 0.0, 48_000, false), 1);
+        assert_eq!(paced_level(0, 72.0, 48_000, false), 217);
+        assert_eq!(paced_level(0, 72.0, 48_000, true), 361);
+        assert_eq!(paced_level(480, 72.0, 48_000, true), 480);
+        assert_eq!(paced_level(0, 544.0, 48_000, true), 1089);
+        assert_eq!(paced_level(0, 72.25, 48_000, false), 218);
+        assert_eq!(paced_level(0, 144.0, 48_000, false), 289);
+        assert_eq!(paced_level(0, 144.0, 96_000, false), 433);
+        assert_eq!(paced_level(480, 72.0, 48_000, false), 480);
     }
 
     #[test]
     fn only_a_full_reserve_can_cover_an_extra_short_cycle() {
-        let hint = |now, level, demand| refill_hint(1.0, now, level, demand, 32.0, 48_000);
+        let hint = |now, level, demand| refill_hint(1.0, now, level, demand, 32.0, 48_000, false);
         assert_eq!(hint(0.999, 480, 72.0), 1.0 + 40.0 / 48_000.0);
+        assert_eq!(refill_hint(1.0, 0.999, 361, 72.0, 32.0, 48_000, true), 1.0);
         assert_eq!(hint(0.999, 193, 48.0), 1.0);
         assert_eq!(hint(0.999, 209, 48.0), 1.0 + 16.0 / 48_000.0);
         assert_eq!(hint(0.999, 288, 72.0), 1.0);

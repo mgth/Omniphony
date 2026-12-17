@@ -363,8 +363,8 @@ struct Epoch {
     /// that is more: [`paced_level`]), and nothing is dropped.
     paced: bool,
     pace_limit_frames: usize,
-    /// The level kept ahead had to be more than the target, and it was said.
-    pace_raised: bool,
+    /// Highest paced buffer override reported for this device.
+    reported_pace_limit: usize,
     /// Rendered blocks not in the ring yet, each with the frames of it
     /// already pushed.
     pending: VecDeque<(RenderedAudio, usize)>,
@@ -1267,7 +1267,7 @@ impl Epoch {
             telemetry: Arc::new(SyncTelemetry::new()),
             paced: false,
             pace_limit_frames: 0,
-            pace_raised: false,
+            reported_pace_limit: 0,
             pending: VecDeque::new(),
             finishing: false,
             hold: 0,
@@ -1395,6 +1395,7 @@ impl Epoch {
         self.audit.reset();
         self.anchor = None;
         self.telemetry = Arc::new(SyncTelemetry::new());
+        self.reported_pace_limit = 0;
         self.output_report = OutputReport::Pending;
     }
 
@@ -1485,7 +1486,13 @@ impl Epoch {
         // before checking whether it freed space or raised the limit.
         let next = self.telemetry.next_cycle_s();
         let demand = self.telemetry.paced_demand_frames();
-        let limit = paced_level(self.pace_limit_frames, demand, device.format.rate);
+        let after_gap = self.telemetry.underruns() != 0;
+        let limit = paced_level(
+            self.pace_limit_frames,
+            demand,
+            device.format.rate,
+            after_gap,
+        );
         let capacity = device.producer.capacity();
         let level = capacity - device.producer.free();
         if level >= limit.min(capacity) {
@@ -1498,6 +1505,7 @@ impl Epoch {
                 demand,
                 device.lookahead,
                 device.format.rate,
+                after_gap,
             );
             cycle_wait::sleep(hint, now, cap);
         }
@@ -1517,10 +1525,12 @@ impl Epoch {
             self.pace_limit_frames,
             self.telemetry.paced_demand_frames(),
             device.format.rate,
+            self.telemetry.underruns() != 0,
         );
-        if limit > self.pace_limit_frames && !std::mem::replace(&mut self.pace_raised, true) {
+        if limit > self.pace_limit_frames.max(self.reported_pace_limit) {
+            self.reported_pace_limit = limit;
             log::info!(
-                "sync host: raising the paced buffer from {:.1} ms to {:.1} ms for device reads and scheduling delays",
+                "sync host: paced target {:.1} ms, keeping {:.1} ms for device reads and scheduling delays",
                 self.pace_limit_frames as f64 * 1e3 / device.format.rate as f64,
                 limit as f64 * 1e3 / device.format.rate as f64
             );
@@ -3063,7 +3073,7 @@ mod tests {
     #[test]
     fn short_paced_reads_survive_a_stalled_producer_without_changing_samples() {
         use audio_output::sync_output::{DeviceTiming, OutputCore};
-        let run = |stall: bool| {
+        let run = |force_gap: bool, stall: bool| {
             let (mut producer, consumer) = frame_ring(2, 1024);
             let telemetry = Arc::new(SyncTelemetry::new());
             let mut cfg = OutputCoreConfig::new(2, 48_000, 48_000, 40);
@@ -3071,12 +3081,21 @@ mod tests {
             let mut core =
                 OutputCore::new(cfg, consumer, Arc::new(SourceTap::new()), telemetry.clone());
             let mut pending = VecDeque::from([(block(1024, 1.0), 0)]);
-            let mut output = vec![0.0; 12 * 80];
+            let mut output = vec![0.0; 16 * 80];
             for (cycle, out) in output.as_chunks_mut::<80>().0.iter_mut().enumerate() {
-                // A 2 ms target primes the first read. Once demand is known,
-                // read five consecutive blocks without an intervening refill.
-                if !stall || !(3..=6).contains(&cycle) {
-                    let limit = paced_level(96, telemetry.paced_demand_frames(), 48_000);
+                // Six reads exhaust the initial reserve. Compare with a
+                // control that has the same gap and the same restart fade.
+                let starve = force_gap && (3..=7).contains(&cycle);
+                // After refilling on cycle 8, cover five consecutive reads
+                // normally or seven if the producer has seen an underrun.
+                let last = if force_gap { 14 } else { 12 };
+                if !(starve || stall && (9..=last).contains(&cycle)) {
+                    let limit = paced_level(
+                        96,
+                        telemetry.paced_demand_frames(),
+                        48_000,
+                        telemetry.underruns() != 0,
+                    );
                     pump_into(&mut pending, &mut producer, 2, limit);
                 }
                 let pos = (cycle * 40) as f64;
@@ -3087,12 +3106,14 @@ mod tests {
                 };
                 assert_eq!(core.process(timing, out, 2), 40);
             }
-            assert_eq!(telemetry.snapshot().underruns, 0);
+            assert_eq!(telemetry.underruns(), u64::from(force_gap));
             assert_eq!(telemetry.snapshot().short_reads, 0);
             assert!(output.iter().any(|&v| v != 0.0));
             output.into_iter().map(f32::to_bits).collect::<Vec<_>>()
         };
-        assert_eq!(run(true), run(false));
+        for force_gap in [false, true] {
+            assert_eq!(run(force_gap, true), run(force_gap, false));
+        }
     }
 
     /// A paced source whose latency target is shorter than one device
@@ -3121,6 +3142,7 @@ mod tests {
                 target_frames,
                 telemetry.snapshot().paced_demand_frames,
                 48_000,
+                telemetry.underruns() != 0,
             );
             pump_into(&mut pending, &mut producer, 2, limit);
             let timing = DeviceTiming {
@@ -3134,9 +3156,9 @@ mod tests {
         assert!(pending.is_empty(), "{} blocks still wait", pending.len());
         assert!(heard >= 38, "only {heard} cycles of 100 played anything");
         // With the target alone as the level, nothing ever plays.
-        assert_eq!(paced_level(480, 0.0, 48_000), 480);
-        assert_eq!(paced_level(480, 1024.0 + 64.0, 48_000), 2177);
-        assert_eq!(paced_level(7200, 1088.0, 48_000), 7200);
+        assert_eq!(paced_level(480, 0.0, 48_000, false), 480);
+        assert_eq!(paced_level(480, 1024.0 + 64.0, 48_000, false), 2177);
+        assert_eq!(paced_level(7200, 1088.0, 48_000, false), 7200);
     }
 
     /// A capture opened for a run is read from its first byte: what its
