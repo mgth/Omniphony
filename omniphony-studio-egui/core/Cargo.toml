@@ -63,7 +63,7 @@ skrifa = "0.49.0"
 # The system's preferred UI languages, for the `auto` language on Windows
 # and macOS, where the POSIX locale variables are not set.
 sys-locale = "0.3"
-mgth-i18n = { git = "https://github.com/mgth/mgth-toolbox.git", rev = "d6fb36d530b312c23e5d5179ca61268b2c222450" }
+mgth-i18n = { git = "https://github.com/mgth/mgth-toolbox.git", rev = "1547da1c2665dd8957be49cba4afceee027e5078" }
 
 # The stats panel sums the process tree's working set on Windows, which needs
 # ToolHelp to walk the children and ProcessStatus to read each one. Declared
