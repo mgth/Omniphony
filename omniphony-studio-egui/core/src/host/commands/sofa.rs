@@ -165,9 +165,15 @@ pub fn file_meta(path: &Path) -> SofaMeta {
     }
     // Bounded like any file the user names: a FIFO or a device in the cache
     // folder is refused (no metadata) rather than read until it ends.
-    let parsed = bounded_file::read(path, FileKind::Sofa)
-        .and_then(|bytes| sofar::reader::Sofar::open_data(bytes).map_err(|e| e.to_string()));
-    let meta = match parsed {
+    // Opened without its responses: the reader that decodes them takes
+    // `Data.IR` as `[M][R][N]` only, and a room set (`[M][R][E][N]`) has the
+    // same three attributes to show.
+    let bytes = bounded_file::read(path, FileKind::Sofa);
+    let parsed = bytes
+        .as_deref()
+        .map_err(String::clone)
+        .and_then(|bytes| sofar::reader::LazySofa::open(bytes).map_err(|e| e.to_string()));
+    let meta = match &parsed {
         Ok(sofa) => {
             let attrs = &sofa.hrtf().attributes;
             let get = |k: &str| attrs.get(k).cloned().unwrap_or_default();
@@ -1226,6 +1232,9 @@ mod tests {
             to
         };
         let meta = file_meta(&copy(&fixtures.join("Pulse.sofa")));
+        assert!(!meta.license.is_empty(), "{meta:?}");
+        // A room set, `Data.IR` as `[M][R][E][N]`, shows its own like any other.
+        let meta = file_meta(&copy(&fixtures.join("chunked_multispeaker_brir.sofa")));
         assert!(!meta.license.is_empty(), "{meta:?}");
 
         let mut corrupt: Vec<_> = std::fs::read_dir(fixtures.join("malformed"))

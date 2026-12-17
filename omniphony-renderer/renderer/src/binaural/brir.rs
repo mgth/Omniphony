@@ -58,8 +58,8 @@
 //!
 //! # SOFA shape
 //!
-//! `sofar` assumes `Data.IR` is `[M][R][N]` and takes the third axis for
-//! `N`, so a `[M][R][E][N]` file reports `N = E` (issue #219). The file is
+//! `sofar`'s whole-file reader takes `Data.IR` as `[M][R][N]` only and
+//! refuses a `[M][R][E][N]` file (issue #219). The file is
 //! therefore opened without its responses (`LazySofa`, which neither
 //! resamples nor normalises), the shape is read from the HDF dataspace, and
 //! only the measurements the kept orientations come from are read: one head
@@ -1758,8 +1758,8 @@ fn with_sofa_geometry<T>(
     f(raw)
 }
 
-/// The first `count` values of a floating-point HDF dataset (little-endian,
-/// as the SOFA reader assumes); `None` for another class, or too short.
+/// The first `count` values of a floating-point HDF dataset, in the byte
+/// order its type declares; `None` for another class or order, or too short.
 #[cfg(feature = "sofa")]
 fn hdf_floats(obj: &sofar::hdf::DataObject, count: usize) -> Option<Vec<f32>> {
     if obj.dt.class_and_version & 0x0F != 1 {
@@ -1769,18 +1769,27 @@ fn hdf_floats(obj: &sofar::hdf::DataObject, count: usize) -> Option<Vec<f32>> {
         Some(sofar::hdf::DataFormat::Float { bit_precision, .. }) => *bit_precision,
         _ => 64,
     };
-    let width = match precision {
+    let width: usize = match precision {
         64 => 8,
         32 => 4,
         _ => return None,
     };
-    let bytes = obj.data.get(..width * count)?;
+    // Bits 0 and 6 of a float type's bit field hold its byte order: little
+    // endian, big endian, or VAX with both set.
+    let big_endian = match obj.dt.class_bit_field & 0x41 {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let bytes = obj.data.get(..width.checked_mul(count)?)?;
     Some(
         bytes
             .chunks_exact(width)
-            .map(|b| match width {
-                8 => f64::from_le_bytes(b.try_into().expect("8 bytes")) as f32,
-                _ => f32::from_le_bytes(b.try_into().expect("4 bytes")),
+            .map(|b| match (width, big_endian) {
+                (8, false) => f64::from_le_bytes(b.try_into().expect("8 bytes")) as f32,
+                (8, true) => f64::from_be_bytes(b.try_into().expect("8 bytes")) as f32,
+                (_, false) => f32::from_le_bytes(b.try_into().expect("4 bytes")),
+                (_, true) => f32::from_be_bytes(b.try_into().expect("4 bytes")),
             })
             .collect(),
     )
@@ -1789,6 +1798,37 @@ fn hdf_floats(obj: &sofar::hdf::DataObject, count: usize) -> Option<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dataset's values are read in the byte order its type declares: the
+    /// same corner stored big-endian reads the same, and an order that is
+    /// neither is refused rather than read as little-endian.
+    #[cfg(feature = "sofa")]
+    #[test]
+    fn hdf_floats_follow_the_byte_order_of_the_type() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/sofa/room_corners_cartesian.sofa"
+        );
+        let bytes = std::fs::read(path).expect("read fixture");
+        let parsed = sofar::hdf::parse_with_children(&bytes).expect("parse");
+        let mut corner = parsed
+            .get_child("RoomCornerB")
+            .expect("RoomCornerB is listed")
+            .expect("and reads");
+        let little = hdf_floats(&corner, 3).expect("little-endian values");
+        assert!(little.iter().any(|v| *v != 0.0), "{little:?}");
+
+        let width = corner.data.len() / 3;
+        corner
+            .data
+            .chunks_exact_mut(width)
+            .for_each(<[u8]>::reverse);
+        assert_ne!(hdf_floats(&corner, 3), Some(little.clone()));
+        corner.dt.class_bit_field |= 1;
+        assert_eq!(hdf_floats(&corner, 3), Some(little));
+        corner.dt.class_bit_field |= 0x40;
+        assert_eq!(hdf_floats(&corner, 3), None);
+    }
 
     /// A room's corners are published around the listener in the renderer's
     /// frame: a listener at (3, 2, 1.2) in a 6 × 4 × 2.5 m SOFA room has

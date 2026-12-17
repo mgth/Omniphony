@@ -205,21 +205,22 @@ asio = []
 # Legacy compatibility alias. PipeWire support is compiled by default on Linux.
 pipewire = []
 
-# sofar 0.3.0 drops variables from netCDF4-written SOFA files (ASH Toolset
-# exports, issue #185; upstream merged the fix in f99153f) and its chunk
-# reader stops at three dimensions, one B-tree level and 256 MiB — a
-# MultiSpeakerBRIR as netCDF4 writes it (issue #219, the BBC R&D set) needs
-# the fork's fix/chunked-nd-datasets. Its fix/no-debug-panics, on top, makes a
-# corrupt file an error in debug builds too (it panicked). Its
-# feat/lazy-measurements (from v-lix's fork), on top, reads only the
-# measurements a caller picks (reader::LazySofa) instead of inflating the whole
-# Data.IR, and reads string attributes written as UTF-8 or padded, which it
-# refused (every IRCAM LISTEN set). Its fix/chunk-index-cycles, on top, bounds
-# what reading a chunked dataset costs, whatever its index claims: each node
-# read once, one level below its parent (as upstream's #70), and no more
-# entries, chunks or unfiltered bytes than the rows read hold. An index listing
-# itself, or chunks declared far larger than their dataset, kept the reader
-# busy for hours. Drop once upstream carries all of them.
+# sofar: upstream 0.4.1 plus the fork's branch omniphony/0.4.1, five commits
+# that carry what the release lacks (issue #1032):
+# - chunked datasets of four dimensions and up to 4 GiB: a MultiSpeakerBRIR as
+#   netCDF4 writes it (issue #219, the BBC R&D set) has a four-dimensional
+#   Data.IR of hundreds of MB; 0.4.1 stops at three dimensions and 256 MiB;
+# - reader::LazySofa (from v-lix's fork), which reads only the measurements a
+#   caller picks instead of inflating the whole Data.IR, and opens a set with
+#   an emitter dimension;
+# - string attributes written as UTF-8 or padded, which 0.4.1 refuses (every
+#   IRCAM LISTEN set);
+# - bounds on what reading a chunked dataset costs, whatever its index claims:
+#   no more entries, chunks or unfiltered bytes than the rows read hold.
+# What earlier pins carried besides is in 0.4.1 itself: object headers written
+# by recent netCDF4 (issue #185), a corrupt file reported as an error in debug
+# builds too, each chunk-index node read once, one level below its parent.
+# Drop once an upstream release carries all of the above.
 #
 # asio-sys (cpal's ASIO host on Windows): 0.2.6 never clears the two output
 # buffer halves after ASIOCreateBuffers. JackRouter allocates them
@@ -230,4 +231,4 @@ pipewire = []
 # CI (build-windows). Drop once an upstream release carries it.
 [patch.crates-io]
 asio-sys = { git = "https://github.com/mgth/cpal", rev = "75ee82ee903d79bce93c72aec8bf914cc87ae9ca" }
-sofar = { git = "https://github.com/mgth/sofar", rev = "7fb73f04dc87eaa0b418b17307886bd70d3cbaf3" }
+sofar = { git = "https://github.com/mgth/sofar", rev = "471696c088978db597d2528bb407cfa82598ae17" }

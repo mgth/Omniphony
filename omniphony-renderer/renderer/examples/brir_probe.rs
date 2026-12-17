@@ -2,8 +2,8 @@
 //! holds: `cargo run --release -p renderer --features sofa --example
 //! brir_probe -- <file.sofa> [all|front]`. `all` keeps every head
 //! orientation (what head tracking loads), `front` the one nearest straight
-//! ahead. `raw M R E N` prints a few `Data.IR` values straight from the SOFA
-//! reader instead, for a cross-check against another HDF5 reader.
+//! ahead. `raw` prints a few `Data.IR` values straight from the SOFA reader
+//! instead, for a cross-check against another HDF5 reader.
 use renderer::binaural::brir::{BrirLoadOptions, BrirSet, OrientationSelection};
 
 fn main() {
@@ -29,21 +29,21 @@ fn main() {
         // Raw Data.IR values through the reader alone, for a cross-check
         // against another HDF5 reader: [M][R][E][N] flat indices.
         let bytes = std::fs::read(&path).expect("read");
-        let mut open = sofar::reader::OpenOptions::new();
-        open.sample_rate(48000.0).normalized(false);
-        let sofa = open.open_data(&bytes).expect("open");
-        let h = sofa.hrtf();
-        let v = &h.data_ir.values;
-        // The true [M][R][E][N] shape (the reader misreads a 4-D one).
-        let dim =
-            |d: Option<String>, default: usize| d.and_then(|s| s.parse().ok()).unwrap_or(default);
-        let m = dim(args.next(), 180);
-        let r = dim(args.next(), 2);
-        let e = dim(args.next(), 13);
-        let n = dim(args.next(), 16384);
+        // The whole-file reader takes [M][R][N] only; the lazy one reads
+        // either shape as stored.
+        let sofa = sofar::reader::LazySofa::open(&bytes).expect("open");
+        let [m, r, e, n] = match sofa.ir_shape().as_slice() {
+            &[m, r, n] => [m, r, 1, n],
+            &[m, r, e, n] => [m, r, e, n],
+            other => {
+                eprintln!("Data.IR has {} axes, expected 3 or 4", other.len());
+                std::process::exit(1);
+            }
+        };
+        let v = &sofa.read_ir(0, m).expect("read Data.IR");
         println!("Data.IR values: {} (M×R×E×N = {})", v.len(), m * r * e * n);
-        if v.len() != m * r * e * n {
-            eprintln!("shape mismatch: pass the file's M R E N after `raw`");
+        if v.len() != m * r * e * n || v.len() < 6 {
+            eprintln!("Data.IR holds {} values for {m}×{r}×{e}×{n}", v.len());
             std::process::exit(1);
         }
         // Six values at the start, at a chunk boundary, deep inside and at
@@ -51,11 +51,11 @@ fn main() {
         let probes = [
             (0, 0, 0, 0),
             (m / 2, r - 1, e / 2, n / 3),
-            (m - 1, r - 1, e - 1, n - 6),
-            (m / 4, 0, e / 6, n / 4 - 2),
+            (m - 1, r - 1, e - 1, n.saturating_sub(6)),
+            (m / 4, 0, e / 6, (n / 4).saturating_sub(2)),
         ];
         for (mi, ri, ei, n0) in probes {
-            let base = ((mi * r + ri) * e + ei) * n + n0;
+            let base = (((mi * r + ri) * e + ei) * n + n0).min(v.len() - 6);
             let vals: Vec<String> = v[base..base + 6]
                 .iter()
                 .map(|x| format!("{x:.6e}"))
