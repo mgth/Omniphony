@@ -22,7 +22,9 @@ const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 pub enum Release {
-    /// This process's discovery on adapter `adapter` (`hci0`).
+    /// This process's discovery on adapter `adapter` (`hci0`). Only BlueZ's
+    /// discovery is a session that outlives a failed stop.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Discovery {
         discovery: Discovery,
         adapter: String,

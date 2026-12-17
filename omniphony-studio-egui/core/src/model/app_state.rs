@@ -36,6 +36,10 @@ pub struct SourcePosition {
     /// that predate the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// "Mute static objects" mutes it: it is on, and this source is not
+    /// moving (a bed channel never does).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub still: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(rename = "sourceTag", skip_serializing_if = "Option::is_none")]
@@ -771,6 +775,19 @@ pub struct AppState {
     pub object_mutes: HashMap<String, u8>,
     #[serde(rename = "sourceBounds")]
     pub source_bounds: SourceBounds,
+    /// Whether the renderer mutes everything that is not moving
+    /// (`/state/mute_static_objects`). Transient, like a mute: the renderer
+    /// starts with it off and never saves it.
+    #[serde(rename = "muteStaticObjects")]
+    pub mute_static_objects: bool,
+    /// How long an object still moves after its last move, in ms, as the
+    /// renderer holds it.
+    #[serde(rename = "staticObjectsHoldMs")]
+    pub static_objects_hold_ms: f32,
+    /// The two above as the renderer last echoed them: what a refused
+    /// command falls back to (the model takes a command's values at once).
+    #[serde(skip)]
+    pub static_objects_confirmed: (bool, f32),
     #[serde(rename = "speakerMutes")]
     pub speaker_mutes: HashMap<String, u8>,
     /// How the renderer loaded each speaker's room correction filter, keyed
@@ -1219,13 +1236,28 @@ impl AppState {
     /// differ. An engine that advertises none predates revisions and counts
     /// as 0. `None` until the capabilities arrive.
     pub fn contract_mismatch(&self) -> Option<ContractMismatch> {
-        let caps = self.producer_capabilities.as_ref()?;
-        let engine = caps
-            .get("contractRevision")
-            .and_then(serde_json::Value::as_u64)
-            .map_or(0, |revision| u32::try_from(revision).unwrap_or(u32::MAX));
+        let engine = self.engine_contract_revision()?;
         let studio = crate::osc_contract::CONTRACT_REVISION;
         (engine != studio).then_some(ContractMismatch { engine, studio })
+    }
+
+    /// The engine's OSC contract revision; `None` until the capabilities
+    /// arrive. An engine that advertises none predates revisions: 0.
+    pub fn engine_contract_revision(&self) -> Option<u32> {
+        let caps = self.producer_capabilities.as_ref()?;
+        Some(
+            caps.get("contractRevision")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(0, |revision| u32::try_from(revision).unwrap_or(u32::MAX)),
+        )
+    }
+
+    /// Whether the connected engine knows "mute static objects": an older
+    /// one refuses the control and never says it is on.
+    pub fn supports_mute_static_objects(&self) -> bool {
+        self.engine_contract_revision().is_some_and(|revision| {
+            revision >= crate::osc_contract::MUTE_STATIC_OBJECTS_SINCE_REVISION
+        })
     }
 
     /// The current stream's dialogue tag, when it codes its dialogue apart
@@ -1374,6 +1406,9 @@ impl Default for AppState {
             speaker_gains: HashMap::new(),
             object_mutes: HashMap::new(),
             source_bounds: SourceBounds::default(),
+            mute_static_objects: false,
+            static_objects_hold_ms: 250.0,
+            static_objects_confirmed: (false, 250.0),
             speaker_mutes: HashMap::new(),
             speaker_corrections: HashMap::new(),
             speaker_live_corrections: Default::default(),

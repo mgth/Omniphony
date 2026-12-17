@@ -235,10 +235,44 @@ render_field! {
     eq = bool::eq
 }
 
+/// Store whether OSC is on, so that it reads back the same. Off is
+/// normally left out (the default), but a config with a
+/// `remote_control_port` and no `osc` key starts the control server (the
+/// documented one-key setup): there an off is written out, explicit.
+///
+/// An off the file already said explicitly is kept, whatever the
+/// environment of this save: the same file read later under
+/// `OMNIPHONY_OSC_PORT` (a workflow launcher) would otherwise open the
+/// unauthenticated control port the user turned off.
+pub fn store_osc_enabled(cfg: &mut RenderConfig, enabled: bool) {
+    let explicit_off = cfg.osc == Some(false);
+    osc::store(cfg, enabled);
+    // So does `OMNIPHONY_OSC_PORT` in the environment the config is read
+    // in: an off saved without the key would come back on.
+    if !enabled
+        && (explicit_off
+            || cfg.remote_control_port.is_some()
+            || crate::runtime_env::osc_port().is_some())
+    {
+        cfg.osc = Some(false);
+    }
+}
+
 render_field_str! {
     /// OSC target host (`render.osc_host`).
     pub osc_host = "127.0.0.1",
     field = osc_host
+}
+
+render_field_str! {
+    /// Address the OSC control port listens on (`render.osc_bind`). Loopback
+    /// by default: the control port can load native libraries and write
+    /// files, so only a client on this machine reaches it unless the user
+    /// opens it to the network with `0.0.0.0` (a remote Studio, head tracking
+    /// from a phone). A remote client never gets the controls that touch
+    /// files or the process, whatever this says.
+    pub osc_bind = "127.0.0.1",
+    field = osc_bind
 }
 
 render_field! {
@@ -246,6 +280,24 @@ render_field! {
     pub osc_port: u16 = 9000,
     field = osc_port,
     eq = u16::eq
+}
+
+render_field! {
+    /// Port of the authenticated control listener for clients on other
+    /// machines (`render.remote_control_port`, `docs/remote-control.md`):
+    /// TLS, paired clients only. 0, the default, is no listener. A startup
+    /// setting, read from the config file and never written by a control.
+    pub remote_control_port: u16 = 0,
+    field = remote_control_port,
+    eq = u16::eq
+}
+
+render_field_str! {
+    /// Address the authenticated control listener binds
+    /// (`render.remote_control_bind`): every interface by default, since it
+    /// is for other machines and gives nothing before authentication.
+    pub remote_control_bind = "0.0.0.0",
+    field = remote_control_bind
 }
 
 render_field! {
@@ -488,6 +540,35 @@ pub mod room {
 #[cfg(test)]
 mod tests {
     use crate::config::RenderConfig;
+
+    /// An off is written out whenever the config would otherwise be read
+    /// as on: beside a remote port, or under `OMNIPHONY_OSC_PORT`.
+    #[test]
+    fn an_osc_off_is_explicit_where_it_would_come_back_on() {
+        use super::store_osc_enabled;
+        crate::runtime_env::with_var("OMNIPHONY_OSC_PORT", None, || {
+            let mut cfg = RenderConfig::default();
+            store_osc_enabled(&mut cfg, false);
+            assert_eq!(cfg.osc, None, "off is the default there");
+            cfg.remote_control_port = Some(9443);
+            store_osc_enabled(&mut cfg, false);
+            assert_eq!(cfg.osc, Some(false));
+            // An explicit off is kept with neither a remote port nor the
+            // environment's port at save time.
+            let mut explicit = RenderConfig {
+                osc: Some(false),
+                osc_bind: Some("0.0.0.0".into()),
+                ..RenderConfig::default()
+            };
+            store_osc_enabled(&mut explicit, false);
+            assert_eq!(explicit.osc, Some(false), "the user's off stays");
+        });
+        crate::runtime_env::with_var("OMNIPHONY_OSC_PORT", Some("9100"), || {
+            let mut cfg = RenderConfig::default();
+            store_osc_enabled(&mut cfg, false);
+            assert_eq!(cfg.osc, Some(false), "the environment's port");
+        });
+    }
     use crate::live_params::HrirUpdateLattice;
 
     #[test]

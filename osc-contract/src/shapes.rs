@@ -43,6 +43,8 @@ pub const STATE: &[(&str, &[Arg])] = &[
     // backend, key, message; then the request id when one was sent.
     (STATE_BACKEND_FILE_ERROR, &[String, String, String]),
     (STATE_BACKEND_FILE_LIST, &[String, Json]),
+    (STATE_FILE_LIST, &[String, Json]),
+    (STATE_FILE_UPLOAD, &[String, String, String, String]),
     (STATE_CAPABILITIES, &[Json]),
     (STATE_CLIP, &[Int]),
     (STATE_CONTROL_ERROR, &[String, String, String]),
@@ -125,6 +127,7 @@ pub const STATE: &[(&str, &[Arg])] = &[
         STATE_SOURCE_BOUNDS,
         &[Int, Float, Float, Float, Float, Float, Float],
     ),
+    (STATE_MUTE_STATIC_OBJECTS, &[Int, Float]),
 ];
 
 /// The arguments `address` carries, when it is a state address.

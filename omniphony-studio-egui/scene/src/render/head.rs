@@ -12,8 +12,12 @@ use super::MeshVertex;
 
 pub const TARGET_MAX_DIMENSION: f32 = 0.34;
 
+/// Read as a bounded regular file (`bounded_file`): a FIFO or a file of
+/// gigabytes named by `--head-model` is refused, like any other load error,
+/// not waited on or read whole at startup.
 pub fn load(path: &Path) -> Result<(Vec<MeshVertex>, Vec<u32>), String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    use omniphony_studio_core::bounded_file::{self, FileKind};
+    let bytes = bounded_file::read(path, FileKind::HeadModel)?;
     let doc = gltf::Gltf::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     let blob = doc
         .blob
@@ -97,4 +101,22 @@ pub fn load(path: &Path) -> Result<(Vec<MeshVertex>, Vec<u32>), String> {
         largest
     );
     Ok((vertices, indices))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load;
+    use std::path::Path;
+
+    /// The shipped model still loads through the bounded read, and what is
+    /// not a regular file is refused instead of being read.
+    #[test]
+    fn the_shipped_model_loads_and_a_non_file_is_refused() {
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
+        let (vertices, indices) =
+            load(&assets.join("la_dame_de_brassempouy_centered.glb")).expect("shipped model");
+        assert!(!vertices.is_empty() && !indices.is_empty());
+        // A folder: refused at the open on Windows, by its type elsewhere.
+        assert!(load(&assets).is_err());
+    }
 }

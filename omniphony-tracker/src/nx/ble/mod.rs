@@ -9,7 +9,8 @@
 //! against those alone. What a backend offers:
 //!
 //! - `DeviceAddress` (`FromStr`, `Display`, `names(&Peripheral)`): what
-//!   `--nx-address` takes, and `device_address(&Peripheral)`, as it is shown.
+//!   `--nx-address` takes, and `device_address(&Peripheral)`, as it is shown
+//!   (the MAC address, or on macOS the identifier the system gives it).
 //! - `Adapters`: `open`, `current` (the btleplug `Adapter` scanned now),
 //!   `current_name`, `advance`, `replace_if_gone`, and `handoff_due`, which
 //!   resolves once a pending connection should be given up for a new scan.
@@ -19,9 +20,10 @@
 //!   `discover` (the services, once all are there) and `subscribe` (a
 //!   registration held until it is dropped).
 //! - `DeviceLink`, one device's link followed from before it is looked at:
-//!   `open`, `state`, `changes` (a watch of its [`LinkState`]), `sync` (the
-//!   state once every earlier change is seen), `disconnect`, and `frames`
-//!   (the notification stream and the answer that it is taken).
+//!   `open` (on the adapter it was found on), `state`, `changes` (a watch
+//!   of its [`LinkState`]), `sync` (the state once every earlier change is
+//!   seen), `disconnect`, and `frames` (the notification stream and the
+//!   answer that it is taken).
 //! - `LinkState`: `connected`, `pending` (a request of this process still
 //!   being carried out), `gone` (the watch is over), `generation` (how many
 //!   times the link came up), `ours` (the generation a request of this
@@ -34,6 +36,16 @@ pub mod uuids;
 #[cfg(target_os = "linux")]
 #[path = "bluez/mod.rs"]
 mod backend;
+#[cfg(windows)]
+#[path = "winrt/mod.rs"]
+mod backend;
+#[cfg(target_os = "macos")]
+#[path = "corebluetooth/mod.rs"]
+mod backend;
+
+/// The MAC address, where the platform shows it (not CoreBluetooth).
+#[cfg(not(target_os = "macos"))]
+mod address;
 
 mod release;
 mod select;

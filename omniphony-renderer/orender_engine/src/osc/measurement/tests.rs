@@ -538,6 +538,24 @@ fn profile_settings_are_absolute_atomic_and_revision_guarded() {
         "invalid_settings",
     );
     assert_eq!(service.snapshot(), before, "no partial write");
+    // Above the gain ceiling every control shares: refused whole, never
+    // clamped into a level the client did not ask for.
+    let mut too_loud = settings.clone();
+    too_loud[0].gain_db = 18.0;
+    assert_error(
+        command(
+            &mut service,
+            &owner,
+            1,
+            Command::SetOutputs {
+                expected_revision: before.revision.clone(),
+                settings: too_loud,
+            },
+            now,
+        ),
+        "invalid_settings",
+    );
+    assert_eq!(service.snapshot(), before, "no partial write");
     let Reply::Snapshot { snapshot: after } =
         command(&mut service, &owner, 2, request.clone(), now)
     else {

@@ -210,8 +210,12 @@ enum Command {
 }
 
 impl DeviceLink {
-    /// Follow `target` from now on.
-    pub async fn open(target: &Peripheral) -> Result<Self, NxError> {
+    /// Follow `target` from now on. (The adapter is the WinRT backend's
+    /// business: BlueZ's device object says all.)
+    pub async fn open(
+        _adapter: &btleplug::platform::Adapter,
+        target: &Peripheral,
+    ) -> Result<Self, NxError> {
         let path = format!("/org/bluez/{}", target.id());
         let watched = path.clone();
         let (commands, inbox) = std::sync::mpsc::channel();

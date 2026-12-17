@@ -570,8 +570,13 @@ fn build_renderer_capabilities_json(has_audio: bool, has_input: bool) -> String 
         domains.push("input");
         control_config.push("input");
     }
+    // What a client compares with its own file system, to know whether a
+    // path it holds means anything here (`crate::locality`).
+    let locality =
+        crate::locality::probe().map(|(path, token)| json!({ "path": path, "token": token }));
     json!({
         "producer": "renderer",
+        "locality": locality,
         "variant": if has_audio { "standalone" } else { "embedded" },
         "host": if has_audio { "cli" } else { "mpv" },
         "domains": domains,
@@ -579,6 +584,9 @@ fn build_renderer_capabilities_json(has_audio: bool, has_input: bool) -> String 
         "spatial": true,
         "metering": true,
         "fileRequestIds": true,
+        // Every /state/file/upload carries the upload_id its begin gave:
+        // a client that sent one never matches an outcome by name.
+        "uploadIds": true,
         "controlConfig": control_config,
         // What a client compares its own contract with (osc-contract).
         "contractRevision": crate::osc_contract::CONTRACT_REVISION
@@ -634,6 +642,7 @@ mod capability_tests {
                 v["contractRevision"],
                 crate::osc_contract::CONTRACT_REVISION
             );
+            assert_eq!(v["uploadIds"], true);
         }
     }
 
@@ -1098,6 +1107,10 @@ pub fn build_live_state_bundle_with_host(
     all_messages.push(OscPacket::Message(OscMessage {
         addr: crate::osc_contract::STATE_SOURCE_BOUNDS.to_string(),
         args: crate::osc::source_bounds_args(&live.source_bounds),
+    }));
+    all_messages.push(OscPacket::Message(OscMessage {
+        addr: crate::osc_contract::STATE_MUTE_STATIC_OBJECTS.to_string(),
+        args: crate::osc::mute_static_objects_args(&live.static_objects),
     }));
 
     for (&idx, obj) in &live.objects {

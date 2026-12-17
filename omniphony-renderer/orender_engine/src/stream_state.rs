@@ -256,6 +256,33 @@ pub struct StreamState {
     /// without clearing: sharing one buffer would leak a channel frame's events
     /// into the next object frame.
     pub bed_events: Vec<SpatialChannelEvent>,
+    /// The objects an object frame last showed, and the input channel each
+    /// one is rendered on (`None` for a fixed one, or an object no
+    /// declaration routes): kept so a change of what "mute static objects"
+    /// mutes is shown between two payloads ([`Self::refresh_still`]).
+    shown: Vec<ObjectMeta>,
+    shown_channels: Vec<Option<usize>>,
+    /// How many of `shown` are the fixed prefix; the object ids of the
+    /// rest, in order.
+    shown_fixed: usize,
+    shown_ids: Vec<u32>,
+    /// The ids of the payload being shown, in its order.
+    payload_ids: Vec<u32>,
+    /// The sample position and ramp of the payload last shown: what a
+    /// refresh of its flags is sent with, so it carries the payload's own
+    /// timing if it supersedes it before it is sent.
+    pub shown_timing: (u64, u32),
+    /// The object↔channel declaration changed since the last plan: every
+    /// declared channel is claimed by its object before the payload's events
+    /// ("mute static objects" keeps motion per object).
+    declaration_changed: bool,
+    /// The channels the last declaration change left undeclared: released
+    /// before the claims, so an object that comes back on one starts with no
+    /// motion.
+    released_channels: Vec<usize>,
+    /// A name update arrived since the objects were last shown: the kept
+    /// ones take it too.
+    names_changed: bool,
     /// Phantom extraction + bed→height lift, synthesizing objects from
     /// channel content.
     pub channel_objects: ChannelObjectStages,
@@ -280,6 +307,17 @@ impl Default for StreamState {
     }
 }
 
+/// What "mute static objects" makes of a shown object: a fixed channel is
+/// muted whenever it is on, an object by the motion of the input channel it
+/// is rendered on (`channel`); one no channel renders is silent anyway, and
+/// shown as muted while it is on.
+fn shown_still(renderer: &SpatialRenderer, object: &ObjectMeta, channel: Option<usize>) -> bool {
+    match channel {
+        Some(channel) if !object.fixed => renderer.channel_muted_as_static(channel),
+        _ => renderer.static_mute_active(),
+    }
+}
+
 impl StreamState {
     pub fn new(coordinate_format: RCoordinateFormat) -> Self {
         Self {
@@ -293,6 +331,15 @@ impl StreamState {
             object_names: HashMap::new(),
             frame_events: Vec::new(),
             bed_events: Vec::new(),
+            shown: Vec::new(),
+            shown_channels: Vec::new(),
+            shown_fixed: 0,
+            shown_ids: Vec::new(),
+            payload_ids: Vec::new(),
+            shown_timing: (0, 0),
+            declaration_changed: false,
+            released_channels: Vec::new(),
+            names_changed: false,
             channel_objects: ChannelObjectStages::new(),
             fixed_processing: FixedProcessingState::default(),
             dialnorm: None,
@@ -381,6 +428,12 @@ impl StreamState {
         self.object_names.clear();
         self.frame_events.clear();
         self.bed_events.clear();
+        self.shown.clear();
+        self.shown_channels.clear();
+        self.shown_fixed = 0;
+        self.shown_ids.clear();
+        self.declaration_changed = false;
+        self.released_channels.clear();
         self.dialnorm = None;
         if let Some(control) = control {
             self.fixed_processing.reset(control);
@@ -417,11 +470,22 @@ impl StreamState {
             declared.sort_unstable_by_key(|&(_, channel)| channel);
             if self.object_channels != *declared {
                 std::mem::swap(&mut self.object_channels, declared);
+                self.declaration_changed = true;
+                // `declared` now holds the previous declaration.
+                // Each at most once until planned: bounded by the channels.
+                for &(_, channel) in declared.iter() {
+                    if self.object_channels.iter().all(|&(_, c)| c != channel)
+                        && !self.released_channels.contains(&channel)
+                    {
+                        self.released_channels.push(channel);
+                    }
+                }
             }
         }
         for update in meta.name_updates.iter() {
             if self.object_names.get(&update.id).map(String::as_str) != Some(update.name.as_str()) {
                 self.object_names.insert(update.id, update.name.to_string());
+                self.names_changed = true;
             }
         }
     }
@@ -445,6 +509,40 @@ impl StreamState {
             renderer,
             &mut self.frame_events,
         );
+        // A declaration hands channels to objects, whether or not this
+        // payload places them: each declared channel is claimed by its
+        // object first, so no object inherits another's motion.
+        if std::mem::take(&mut self.declaration_changed) {
+            // A released channel: a claim by no object.
+            self.frame_events
+                .extend(
+                    self.released_channels
+                        .drain(..)
+                        .map(|channel_idx| SpatialChannelEvent {
+                            channel_idx,
+                            is_bed: false,
+                            gain_db: None,
+                            ramp_length: None,
+                            size: None,
+                            position: None,
+                            sample_pos: Some(0),
+                            object_id: None,
+                        }),
+                );
+            self.frame_events
+                .extend(self.object_channels.iter().map(|&(id, channel_idx)| {
+                    SpatialChannelEvent {
+                        channel_idx,
+                        is_bed: false,
+                        gain_db: None,
+                        ramp_length: None,
+                        size: None,
+                        position: None,
+                        sample_pos: Some(0),
+                        object_id: Some(id),
+                    }
+                }));
+        }
         crate::spatial::build_spatial_channel_events(
             conf,
             self.coordinate_format,
@@ -459,13 +557,70 @@ impl StreamState {
 
     /// The objects one metadata frame displays (OSC, overlay): the fixed
     /// prefix as planned, when there is a renderer, then the dynamic objects,
-    /// named.
+    /// named, each with what "mute static objects" makes of it. A declared
+    /// object a payload leaves out keeps its place and its last state, so a
+    /// sparse payload does not drop it from view; one no longer declared is
+    /// dropped. Kept until the next payload ([`Self::refresh_still`]).
     pub fn object_frame_metas(
-        &self,
+        &mut self,
         renderer: Option<&SpatialRenderer>,
         conf: &Configuration,
-    ) -> Vec<ObjectMeta> {
-        let mut objects = renderer
+    ) -> &[ObjectMeta] {
+        self.shown.drain(..self.shown_fixed);
+        let payload = crate::spatial::build_object_metas(
+            conf,
+            self.coordinate_format,
+            &self.object_names,
+            &mut self.payload_ids,
+        );
+        if self.object_channels.is_empty() {
+            // Nothing declared to keep: the payload is the list.
+            self.shown.clear();
+            self.shown_ids.clear();
+        }
+        for (&id, object) in self.payload_ids.iter().zip(payload) {
+            match self.shown_ids.iter().position(|&shown| shown == id) {
+                Some(slot) => self.shown[slot] = object,
+                None => {
+                    self.shown_ids.push(id);
+                    self.shown.push(object);
+                }
+            }
+        }
+        // A name update reaches the objects the payload leaves out too.
+        let names_changed = std::mem::take(&mut self.names_changed);
+        for (object, id) in self
+            .shown
+            .iter_mut()
+            .zip(&self.shown_ids)
+            .filter(|_| names_changed)
+        {
+            if let Some(name) = self.object_names.get(id)
+                && object.name != *name
+            {
+                object.name.clone_from(name);
+            }
+        }
+        if !self.object_channels.is_empty() {
+            let mut slot = 0;
+            while slot < self.shown_ids.len() {
+                let id = self.shown_ids[slot];
+                if self
+                    .object_channels
+                    .iter()
+                    .any(|&(declared, _)| declared == id)
+                {
+                    slot += 1;
+                } else {
+                    self.shown_ids.remove(slot);
+                    self.shown.remove(slot);
+                }
+            }
+        }
+        // An object is the channel its declaration routes it to, whatever
+        // its place in the payload.
+        self.shown_channels.clear();
+        let fixed = renderer
             .and_then(|renderer| {
                 build_fixed_channel_objects(
                     renderer,
@@ -475,12 +630,46 @@ impl StreamState {
                 )
             })
             .unwrap_or_default();
-        objects.extend(crate::spatial::build_object_metas(
-            conf,
-            self.coordinate_format,
-            &self.object_names,
-        ));
-        objects
+        self.shown_fixed = fixed.len();
+        self.shown_channels.resize(fixed.len(), None);
+        self.shown.splice(0..0, fixed);
+        self.shown_channels.extend(self.shown_ids.iter().map(|id| {
+            self.object_channels
+                .iter()
+                .find(|(declared, _)| declared == id)
+                .map(|&(_, channel)| channel)
+        }));
+        if let Some(renderer) = renderer {
+            self.refresh_still(renderer);
+        }
+        &self.shown
+    }
+
+    /// Bring what "mute static objects" makes of the objects last shown up
+    /// to what the last rendered block decided: whether any changed. Called
+    /// after each rendered block, so a hold running out or the switch turned
+    /// between two payloads is shown too.
+    pub fn refresh_still(&mut self, renderer: &SpatialRenderer) -> bool {
+        let mut changed = false;
+        for (object, &channel) in self.shown.iter_mut().zip(&self.shown_channels) {
+            let still = shown_still(renderer, object, channel);
+            changed |= std::mem::replace(&mut object.still, still) != still;
+        }
+        changed
+    }
+
+    /// Nobody is shown the objects: forget them, so a client that attaches
+    /// before the next payload is shown is sent nothing stale.
+    pub fn forget_shown(&mut self) {
+        self.shown.clear();
+        self.shown_channels.clear();
+        self.shown_ids.clear();
+        self.shown_fixed = 0;
+    }
+
+    /// The objects an object frame last showed.
+    pub fn shown_objects(&self) -> &[ObjectMeta] {
+        &self.shown
     }
 
     /// The coordinate format as the OSC object frame encodes it.
@@ -583,6 +772,7 @@ impl StreamState {
     /// read (and the layout copied) here, never on the render path.
     pub fn bed_frame_metas(
         &self,
+        renderer: &SpatialRenderer,
         control: &RendererControl,
         labels: &[RChannelLabel],
         topology: &renderer::live_params::RenderTopology,
@@ -603,7 +793,17 @@ impl StreamState {
             surround_placement,
         )
         .unwrap_or_default();
-        objects.extend(self.channel_objects.object_metas());
+        for object in &mut objects {
+            object.still = shown_still(renderer, object, None);
+        }
+        // The synthesized objects are rendered past the bed, in this order
+        // (`ChannelObjectStages::events`).
+        objects.extend(self.channel_objects.object_metas().enumerate().map(
+            |(index, mut object)| {
+                object.still = shown_still(renderer, &object, Some(labels.len() + index));
+                object
+            },
+        ));
         objects
     }
 }

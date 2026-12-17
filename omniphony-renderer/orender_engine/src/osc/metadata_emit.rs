@@ -197,9 +197,10 @@ impl ObjectDeltas {
             let meta_changed = force_full || prev.map_or(true, |p| !p.matches_meta(obj));
 
             // Sparse per-slot meta: fixed-channel flag + canonical label
-            // ([Int fixed, String label, Long generation]). A dedicated
-            // additive message — appending to the positional payload would
-            // break older clients' trailing-arg heuristics.
+            // ([Int fixed, String label, Long generation, String kind,
+            // Int still]). A dedicated additive message — appending to the
+            // positional payload would break older clients' trailing-arg
+            // heuristics.
             if meta_changed {
                 let meta_msg = OscMessage {
                     addr: format!("/omniphony/object/{}/meta", object_id),
@@ -210,6 +211,9 @@ impl ObjectDeltas {
                         // Appended, so a client reading the first three by
                         // index is unaffected. Empty for an ordinary object.
                         OscType::String(obj.kind.as_wire().to_string()),
+                        // Appended likewise: 1 while "mute static objects"
+                        // mutes this slot, which is not moving.
+                        OscType::Int(i32::from(obj.still)),
                     ],
                 };
                 let meta_bytes = rosc::encoder::encode(&OscPacket::Message(meta_msg))?;
