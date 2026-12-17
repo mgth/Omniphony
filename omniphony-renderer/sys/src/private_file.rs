@@ -80,7 +80,7 @@ pub fn open_private(path: &Path) -> io::Result<File> {
                 return Err(untrusted(path, "a file with another name (a hard link)"));
             }
             if meta.uid() != 0 && meta.uid() != unsafe { libc::geteuid() } {
-                return Err(untrusted(path, "owned by another account"));
+                return Err(owned_by_another(path));
             }
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             Ok(file)
@@ -90,6 +90,41 @@ pub fn open_private(path: &Path) -> io::Result<File> {
             options.open(path)
         }
     }
+}
+
+/// What marks an [`open_private`] refusal as "owned by another account".
+#[derive(Debug)]
+struct OwnedByAnother(String);
+
+impl std::fmt::Display for OwnedByAnother {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OwnedByAnother {}
+
+/// The error for a credential file that belongs to another account.
+fn owned_by_another(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        OwnedByAnother(format!(
+            "{}: owned by another account, so not this engine's own",
+            path.display()
+        )),
+    )
+}
+
+/// Whether `error`, from [`open_private`] or [`create_new`], says the file is
+/// another account's: the system refused this account the file, or the file
+/// is there and owned by someone else. A link, a second name or a file that
+/// is not a regular one are refused too, and are not this.
+pub fn is_another_accounts(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
+        && (error.raw_os_error().is_some()
+            || error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<OwnedByAnother>()))
 }
 
 /// The error for a credential file that is not the engine's own.
@@ -336,7 +371,7 @@ mod windows_impl {
         drop(descriptor);
         // SYSTEM, the administrators, or this process's own account.
         if owner != "S-1-5-18" && owner != "S-1-5-32-544" && owner != own_sid()? {
-            return Err(super::untrusted(path, "owned by another account"));
+            return Err(super::owned_by_another(path));
         }
 
         // The whole descriptor, its "protected" control bit included: the

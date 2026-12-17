@@ -188,9 +188,16 @@ struct Bench {
 
 impl Bench {
     fn new(tag: &str) -> Self {
+        Self::prepared(tag, |_| {})
+    }
+
+    /// As [`Bench::new`], with the config directory filled by `prepare`
+    /// before the engine opens its listener.
+    fn prepared(tag: &str, prepare: impl FnOnce(&std::path::Path)) -> Self {
         let dir = std::env::temp_dir().join(format!("remote-tests-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        prepare(&dir);
         let control = fixture_control();
         let mut sender = test_sender();
         sender.attach_renderer_control(Arc::clone(&control));
@@ -637,5 +644,72 @@ fn a_silent_authenticated_client_outlasts_the_authentication_patience() {
         !viewer.is_disconnected(),
         "a quiet connection is not a failed one"
     );
+    drop(bench);
+}
+
+/// An identity this account may not read is another account's: the engine
+/// runs without the authenticated listener, and whoever asks it for a pairing
+/// is told why, not that the listener is not configured.
+#[cfg(unix)]
+#[test]
+fn a_pairing_request_is_told_why_the_listener_is_off() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root reads any file: nothing to refuse.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::prepared("other-account", |dir| {
+        let identity = dir.join("remote-identity.pem");
+        std::fs::write(&identity, "another account's").unwrap();
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o000)).unwrap();
+    });
+    let reply = bench.ask(osc_contract::PAIR_LIST, vec![]);
+    assert_eq!(reply["ok"], false);
+    let error = reply["error"].as_str().unwrap();
+    assert!(
+        error.contains("the authenticated listener is off")
+            && error.contains("private to the account"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("remote_control_port"),
+        "the port is set: {error}"
+    );
+    // Another account's identity is not this one's to delete.
+    assert!(!error.contains("delete the file"), "{error}");
+    assert_eq!(
+        error.matches("the authenticated listener is off").count(),
+        1,
+        "{error}"
+    );
+    // The file is left as it was.
+    assert_eq!(
+        std::fs::metadata(bench.dir.join("remote-identity.pem"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0
+    );
+    drop(bench);
+}
+
+/// A credential file refused for what it is (here, one with a second name)
+/// is not another account's: the advice for that case is not given.
+#[cfg(unix)]
+#[test]
+fn a_hard_linked_identity_is_not_called_another_accounts() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::prepared("hard-link", |dir| {
+        let identity = dir.join("remote-identity.pem");
+        std::fs::write(&identity, "linked").unwrap();
+        std::fs::hard_link(&identity, dir.join("a-second-name")).unwrap();
+    });
+    let reply = bench.ask(osc_contract::PAIR_LIST, vec![]);
+    assert_eq!(reply["ok"], false);
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains("a hard link"), "{error}");
+    assert!(!error.contains("private to the account"), "{error}");
     drop(bench);
 }

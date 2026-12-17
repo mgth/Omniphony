@@ -154,24 +154,61 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
+/// What is added to a credential file that this account may not read: the
+/// files are private to the account that made them, so on one machine one
+/// account serves remote control (`docs/remote-control.md`).
+const OTHER_ACCOUNT: &str = "The engine's identity and its paired clients are private to the \
+    account that first ran it with remote control on: an engine run by another account from \
+    the same config directory has no authenticated listener. Run it under that account, or \
+    give this one a config directory of its own (--config, or OMNIPHONY_CONFIG_DIR for an \
+    engine a player embeds)";
+
+/// Why a credential file was not read. `other_account`: it is another
+/// account's, and `message` already says what to do about that.
+struct Unreadable {
+    message: String,
+    other_account: bool,
+}
+
+impl Unreadable {
+    fn plain(message: String) -> Self {
+        Self {
+            message,
+            other_account: false,
+        }
+    }
+}
+
 /// Read a credential file, at most `limit` bytes, only if it is the
 /// engine's own (`sys::private_file::open_private`: no link, owned by the
 /// engine's account, its private access set again on the same handle the
 /// bytes are read from). `Ok(None)` when there is none; any doubt is an
 /// error, never a read.
-fn read_credential(path: &Path, limit: u64) -> Result<Option<String>, String> {
+fn read_credential(path: &Path, limit: u64) -> Result<Option<String>, Unreadable> {
     use std::io::Read;
     let file = match sys::private_file::open_private(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+        // Another account's file, or one this account may not open: the
+        // usual cause is two accounts running the engine from one config
+        // directory (a service and a player, on Windows).
+        Err(e) if sys::private_file::is_another_accounts(&e) => {
+            return Err(Unreadable {
+                message: format!("{}: {e}. {OTHER_ACCOUNT}", path.display()),
+                other_account: true,
+            });
+        }
+        Err(e) => return Err(Unreadable::plain(format!("{}: {e}", path.display()))),
     };
     let mut text = String::new();
     file.take(limit + 1)
         .read_to_string(&mut text)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| Unreadable::plain(format!("{}: {e}", path.display())))?;
     if text.len() as u64 > limit {
-        return Err(format!("{}: larger than {limit} bytes", path.display()));
+        return Err(Unreadable::plain(format!(
+            "{}: larger than {limit} bytes",
+            path.display()
+        )));
     }
     Ok(Some(text))
 }
@@ -236,10 +273,15 @@ pub(crate) fn load_or_create_identity(dir: &Path) -> Result<Identity, String> {
     let path = dir.join(IDENTITY_FILE);
     match read_credential(&path, 64 << 10) {
         Ok(None) => {}
+        // Another account's identity is that account's to keep or delete:
+        // deleting it from here would unpair its clients and leave it
+        // without a listener in turn.
+        Err(e) if e.other_account => return Err(e.message),
         Err(e) => {
             return Err(format!(
-                "{e}. The identity is kept; the authenticated listener is off until it \
-                 can be read (delete the file to make a new one, and pair the clients again)"
+                "{}. The identity is kept; the authenticated listener is off until it \
+                 can be read (delete the file to make a new one, and pair the clients again)",
+                e.message
             ));
         }
         Ok(Some(text)) => {
@@ -442,6 +484,7 @@ impl RemoteAuth {
         let text = match read_credential(&path, 1 << 20) {
             Ok(text) => text,
             Err(error) => {
+                let error = error.message;
                 log::error!("remote control: nobody is let in: {error}");
                 return Self {
                     dir: dir.to_path_buf(),
