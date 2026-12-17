@@ -2684,7 +2684,7 @@ version = "0.1.0"
 
 [[package]]
 name = "omniphony-studio-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aws-lc-rs",
  "flate2",
@@ -2713,7 +2713,7 @@ dependencies = [
 
 [[package]]
 name = "omniphony-studio-egui"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bytemuck",
  "clap",
@@ -2738,7 +2738,7 @@ dependencies = [
 
 [[package]]
 name = "omniphony-studio-scene"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2753,7 +2753,7 @@ dependencies = [
 
 [[package]]
 name = "omniphony_geometry"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "once_cell"
