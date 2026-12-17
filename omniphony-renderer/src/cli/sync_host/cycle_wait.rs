@@ -5,6 +5,21 @@
 
 use std::time::{Duration, Instant};
 
+const CATCH_UP_S: f64 = 0.003;
+
+/// Keep at least two demands so a small target cannot stall playback.
+/// With short cycles, cover one read (including lookahead) plus the
+/// scheduler catch-up window. This limits how much the producer queues,
+/// never how long the device must wait before starting.
+pub(super) fn paced_level(target_frames: usize, demand: f64, rate: u32) -> usize {
+    if demand <= 0.0 {
+        return target_frames.max(1);
+    }
+    let reserve = demand.max(f64::from(rate) * CATCH_UP_S);
+    // One extra frame for a fractional read position.
+    target_frames.max(((demand + reserve).ceil() as usize).saturating_add(1))
+}
+
 /// Before the first timestamp, briefly cover short periods too.
 /// An idle graph goes back to its normal polling interval.
 pub(super) fn initial_cap(next_s: f64, started: Instant, cap: Duration) -> Duration {
@@ -16,7 +31,8 @@ pub(super) fn initial_cap(next_s: f64, started: Instant, cap: Duration) -> Durat
 }
 
 /// A full ring with four demands in reserve can cover two reads and
-/// still have the normal two-cycle minimum left. Only group short cycles
+/// still have two demands left. Preserve the catch-up reserve when
+/// deferring the refill by a cycle. Only group short cycles
 /// that fit inside the existing wait budget. Demand is a high-water mark
 /// in source frames, including the resampler's lookahead.
 pub(super) fn refill_hint(
@@ -28,7 +44,12 @@ pub(super) fn refill_hint(
     rate: u32,
 ) -> f64 {
     let period = (demand - lookahead) / f64::from(rate);
-    if next_s > now_s && level as f64 > 4.0 * demand && period > 0.0 && period <= 0.00095 {
+    if next_s > now_s
+        && level as f64 > 4.0 * demand
+        && period > 0.0
+        && period <= 0.00095
+        && level as f64 >= paced_level(0, demand, rate) as f64 + (demand - lookahead)
+    {
         next_s + period
     } else {
         next_s
@@ -78,7 +99,7 @@ pub(super) fn delay(next_s: f64, now_s: f64, ceiling: Duration) -> Duration {
     let wait = if ahead > 0.0 {
         ahead + MARGIN
     } else {
-        ((-ahead - 0.003) * 0.5).max(MARGIN)
+        ((-ahead - CATCH_UP_S) * 0.5).max(MARGIN)
     };
     Duration::from_secs_f64(wait.min(ceiling.as_secs_f64()))
 }
@@ -88,9 +109,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn small_paced_reads_cover_the_catch_up_window_in_source_frames() {
+        assert_eq!(paced_level(0, 0.0, 48_000), 1);
+        assert_eq!(paced_level(0, 72.0, 48_000), 217);
+        assert_eq!(paced_level(0, 72.25, 48_000), 218);
+        assert_eq!(paced_level(0, 144.0, 48_000), 289);
+        assert_eq!(paced_level(0, 144.0, 96_000), 433);
+        assert_eq!(paced_level(480, 72.0, 48_000), 480);
+    }
+
+    #[test]
     fn only_a_full_reserve_can_cover_an_extra_short_cycle() {
         let hint = |now, level, demand| refill_hint(1.0, now, level, demand, 32.0, 48_000);
         assert_eq!(hint(0.999, 480, 72.0), 1.0 + 40.0 / 48_000.0);
+        assert_eq!(hint(0.999, 193, 48.0), 1.0);
+        assert_eq!(hint(0.999, 209, 48.0), 1.0 + 16.0 / 48_000.0);
         assert_eq!(hint(0.999, 288, 72.0), 1.0);
         assert_eq!(hint(0.999, 145, 72.0), 1.0);
         assert_eq!(hint(1.001, 480, 72.0), 1.0);

@@ -41,6 +41,7 @@ mod pcm;
 mod reader;
 mod telemetry;
 
+use self::cycle_wait::paced_level;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -1484,7 +1485,7 @@ impl Epoch {
         // before checking whether it freed space or raised the limit.
         let next = self.telemetry.next_cycle_s();
         let demand = self.telemetry.paced_demand_frames();
-        let limit = paced_level(self.pace_limit_frames, demand);
+        let limit = paced_level(self.pace_limit_frames, demand, device.format.rate);
         let capacity = device.producer.capacity();
         let level = capacity - device.producer.free();
         if level >= limit.min(capacity) {
@@ -1512,11 +1513,14 @@ impl Epoch {
         if !self.paced {
             return;
         }
-        let limit = paced_level(self.pace_limit_frames, self.telemetry.paced_demand_frames());
+        let limit = paced_level(
+            self.pace_limit_frames,
+            self.telemetry.paced_demand_frames(),
+            device.format.rate,
+        );
         if limit > self.pace_limit_frames && !std::mem::replace(&mut self.pace_raised, true) {
             log::info!(
-                "sync host: the latency target ({:.0} ms) is shorter than two cycles of the \
-                 device: keeping {:.0} ms ahead of it",
+                "sync host: raising the paced buffer from {:.1} ms to {:.1} ms for device reads and scheduling delays",
                 self.pace_limit_frames as f64 * 1e3 / device.format.rate as f64,
                 limit as f64 * 1e3 / device.format.rate as f64
             );
@@ -1872,19 +1876,6 @@ fn idle_stand_by(osc: &mut orender_engine::osc::OscSender) {
         }
         log::warn!("sync host: the OSC port is still held, standing by again");
     }
-}
-
-/// The level a paced source keeps in the ring: the latency target as a
-/// buffer level, and never less than two device callbacks' worth (`demand`
-/// is what one asks for, as the output has measured it; 0 before its first
-/// callback): the one being played, and the next, which the host has to
-/// have rendered by the time the device comes back for it. A target
-/// shorter than a callback would otherwise leave the device with too
-/// little to play anything: it would stay silent without draining the ring,
-/// and the source would wait on it for ever.
-fn paced_level(target_frames: usize, demand: f64) -> usize {
-    // One frame over: the read front sits between two frames.
-    target_frames.max((2.0 * demand).ceil() as usize + 1)
 }
 
 /// Push the blocks in `pending`, oldest first, until the ring holds `limit`
@@ -3069,6 +3060,41 @@ mod tests {
         assert_eq!(heard_sample((48_000, 96_000), 60_000.0, 0), 96_000);
     }
 
+    #[test]
+    fn short_paced_reads_survive_a_stalled_producer_without_changing_samples() {
+        use audio_output::sync_output::{DeviceTiming, OutputCore};
+        let run = |stall: bool| {
+            let (mut producer, consumer) = frame_ring(2, 1024);
+            let telemetry = Arc::new(SyncTelemetry::new());
+            let mut cfg = OutputCoreConfig::new(2, 48_000, 48_000, 40);
+            cfg.servo.pacing = audio_sync::Pacing::Device;
+            let mut core =
+                OutputCore::new(cfg, consumer, Arc::new(SourceTap::new()), telemetry.clone());
+            let mut pending = VecDeque::from([(block(1024, 1.0), 0)]);
+            let mut output = vec![0.0; 12 * 80];
+            for (cycle, out) in output.as_chunks_mut::<80>().0.iter_mut().enumerate() {
+                // A 2 ms target primes the first read. Once demand is known,
+                // read five consecutive blocks without an intervening refill.
+                if !stall || !(3..=6).contains(&cycle) {
+                    let limit = paced_level(96, telemetry.paced_demand_frames(), 48_000);
+                    pump_into(&mut pending, &mut producer, 2, limit);
+                }
+                let pos = (cycle * 40) as f64;
+                let timing = DeviceTiming {
+                    t_s: pos / 48_000.0,
+                    position_frames: pos,
+                    heard_delay_s: 0.02,
+                };
+                assert_eq!(core.process(timing, out, 2), 40);
+            }
+            assert_eq!(telemetry.snapshot().underruns, 0);
+            assert_eq!(telemetry.snapshot().short_reads, 0);
+            assert!(output.iter().any(|&v| v != 0.0));
+            output.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        };
+        assert_eq!(run(true), run(false));
+    }
+
     /// A paced source whose latency target is shorter than one device
     /// callback still plays: the level it keeps ahead is raised to what the
     /// output says a callback asks for. At 10 ms (480 frames) under a
@@ -3091,7 +3117,11 @@ mod tests {
         let mut out = vec![0.0f32; 1024 * 2];
         let mut heard = 0usize;
         for cycle in 0..100 {
-            let limit = paced_level(target_frames, telemetry.snapshot().paced_demand_frames);
+            let limit = paced_level(
+                target_frames,
+                telemetry.snapshot().paced_demand_frames,
+                48_000,
+            );
             pump_into(&mut pending, &mut producer, 2, limit);
             let timing = DeviceTiming {
                 t_s: cycle as f64 * 1024.0 / 48_000.0,
@@ -3104,9 +3134,9 @@ mod tests {
         assert!(pending.is_empty(), "{} blocks still wait", pending.len());
         assert!(heard >= 38, "only {heard} cycles of 100 played anything");
         // With the target alone as the level, nothing ever plays.
-        assert_eq!(paced_level(480, 0.0), 480);
-        assert_eq!(paced_level(480, 1024.0 + 64.0), 2177);
-        assert_eq!(paced_level(7200, 1088.0), 7200);
+        assert_eq!(paced_level(480, 0.0, 48_000), 480);
+        assert_eq!(paced_level(480, 1024.0 + 64.0, 48_000), 2177);
+        assert_eq!(paced_level(7200, 1088.0, 48_000), 7200);
     }
 
     /// A capture opened for a run is read from its first byte: what its
