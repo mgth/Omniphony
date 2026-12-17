@@ -438,6 +438,9 @@ impl Budget {
 fn connect(target: SocketAddr) -> std::io::Result<StreamLink> {
     let stream = TcpStream::connect_timeout(&target, CONNECT_TIMEOUT)?;
     stream.set_nodelay(true)?;
+    // Before the duplicates: each keeps its own timeouts on Windows, and the
+    // writer is the one that sends.
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let reader = stream.try_clone()?;
     let writer = Box::new(stream.try_clone()?);
     start(stream, reader, writer, target, false)
