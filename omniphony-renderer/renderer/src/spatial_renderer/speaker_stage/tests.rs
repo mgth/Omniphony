@@ -893,6 +893,14 @@ impl RampProbe {
     /// Mix one block; `(gains of speaker 0 per sample, positions per sample,
     /// lookups)`.
     fn block(&mut self, len: usize) -> (Vec<f32>, Vec<f64>, usize) {
+        self.block_with(len, &PositionRampStrategy)
+    }
+
+    fn block_with(
+        &mut self,
+        len: usize,
+        strategy: &dyn RampStrategy,
+    ) -> (Vec<f32>, Vec<f64>, usize) {
         const SPEAKERS: usize = 2;
         self.pass += 1;
         let bands = vec![vec![1.0f32; len]];
@@ -922,7 +930,7 @@ impl RampProbe {
             &mut self.ramp,
             &mut EventSchedule::default(),
             0,
-            &PositionRampStrategy,
+            strategy,
             &Self::context(),
             self.stride,
             &mut self.carry,
@@ -942,6 +950,66 @@ impl RampProbe {
         );
         let mixed = output.chunks_exact(SPEAKERS).map(|f| f[0]).collect();
         (mixed, positions, lookups)
+    }
+}
+
+/// Force the original per-sample walk by leaving as_position() at None.
+/// The interpolated positions themselves still come from the same strategy.
+struct WalkEverySample;
+
+impl RampStrategy for WalkEverySample {
+    fn name(&self) -> &'static str {
+        "walk"
+    }
+
+    fn update_target(
+        &self,
+        state: &mut ChannelRampState,
+        target: crate::ramp_strategy::RampTarget,
+        at: Option<u64>,
+        context: &RampContext,
+    ) {
+        PositionRampStrategy.update_target(state, target, at, context);
+    }
+
+    fn evaluate(
+        &self,
+        state: &mut ChannelRampState,
+        progress: RampProgress,
+        context: &RampContext,
+    ) -> crate::ramp_strategy::RampStatus {
+        PositionRampStrategy.evaluate(state, progress, context)
+    }
+}
+
+#[test]
+fn segment_ends_match_the_per_sample_walk_across_retargets() {
+    for stride in [2, 3, 8, MAX_SAMPLE_RAMP_STRIDE] {
+        let mut fast = RampProbe::new(stride);
+        let mut slow = RampProbe::new(stride);
+        for (x, duration, blocks) in [
+            (0.8, 120, &[40, 39, 41][..]),
+            (-0.25, 150, &[1, 16, 37, 46]),
+            (0.25, 32, &[31, 8]),
+            (0.25 + f64::EPSILON, 64, &[32, 32]),
+            (1.0, u64::MAX, &[40, 40]),
+            (-1.0, 40, &[40, 40]),
+        ] {
+            fast.move_to(x, duration);
+            slow.move_to(x, duration);
+            for &n in blocks {
+                let (got, _, lookups) = fast.block(n);
+                let (want, _, expected) = slow.block_with(n, &WalkEverySample);
+                assert_eq!(bits(&got), bits(&want), "stride {stride}, length {n}");
+                assert_eq!(lookups, expected);
+                assert_eq!(
+                    fast.ramp.remaining_ramp_units,
+                    slow.ramp.remaining_ramp_units
+                );
+                assert_eq!(fast.ramp.current_position, slow.ramp.current_position);
+                assert_eq!(fast.carry.pass, slow.carry.pass);
+            }
+        }
     }
 }
 
