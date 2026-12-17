@@ -2468,11 +2468,6 @@ mod polar_lut_tests {
         }
     }
 
-    /// The wrapped azimuth seam must read the same physical cell as the reference.
-    /// At the `±180°` boundary index `len-1` and index `0` are `360°` apart; the
-    /// two paths may name the bracket differently (e.g. `{15,0,1.0}` vs
-    /// `{0,1,0.0}`) yet must yield the same interpolated value. Compare the actual
-    /// weighted read, which is the invariant that matters.
     #[test]
     fn factored_polar_grid_keeps_the_exact_adm_coordinates() {
         let az = polar_azimuth_axis(73);
@@ -2523,6 +2518,11 @@ mod polar_lut_tests {
         }
     }
 
+    /// The wrapped azimuth seam must read the same physical cell as the reference.
+    /// At the `±180°` boundary index `len-1` and index `0` are `360°` apart; the
+    /// two paths may name the bracket differently (e.g. `{15,0,1.0}` vs
+    /// `{0,1,0.0}`) yet must yield the same interpolated value. Compare the actual
+    /// weighted read, which is the invariant that matters.
     #[test]
     fn azimuth_seam_wraps_like_reference() {
         let values = polar_azimuth_axis(16);

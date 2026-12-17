@@ -1496,7 +1496,7 @@ impl Epoch {
         let capacity = device.producer.capacity();
         let level = capacity - device.producer.free();
         if level >= limit.min(capacity) {
-            let cap = cycle_wait::initial_cap(next, self.started, ceiling);
+            let cap = cycle_wait::initial_cap(next, self.device_opened, ceiling);
             let now = reference_now_s();
             let hint = cycle_wait::refill_hint(
                 next,
