@@ -455,6 +455,7 @@ impl SpatialRenderer {
             },
             objects: std::collections::HashMap::new(),
             source_bounds: crate::live_params::SourceBounds::default(),
+            static_objects: crate::live_params::StaticObjectMute::default(),
             spread_min,
             spread_max,
             spread_from_distance,
@@ -574,6 +575,7 @@ impl SpatialRenderer {
             reset_requested: std::sync::atomic::AtomicBool::new(false),
             rendered_samples: 0,
             schedule_active: false,
+            static_mute: None,
             far_event_warned: false,
             sample_rate,
             distance_model,
@@ -616,13 +618,16 @@ impl SpatialRenderer {
         sample_rate: u32,
     ) -> crate::binaural::BinauralRenderer {
         let status_control = Arc::clone(control);
-        crate::binaural::BinauralRenderer::with_status_sink(
+        let mut stage = crate::binaural::BinauralRenderer::with_status_sink(
             sample_rate,
             Arc::new(move |status| {
                 status_control.binaural_hrir_status.store(Arc::new(status));
                 status_control.bump_live_state();
             }),
-        )
+        );
+        // Its files from this engine's store, never another engine's.
+        stage.set_stores(control.stores());
+        stage
     }
 
     /// The BRIR stage of the cascaded path for `sample_rate`, reporting each
@@ -632,10 +637,12 @@ impl SpatialRenderer {
         sample_rate: u32,
     ) -> crate::binaural::BrirStage {
         let status_control = Arc::clone(control);
-        crate::binaural::BrirStage::with_status_sink(
+        let mut stage = crate::binaural::BrirStage::with_status_sink(
             sample_rate,
             Arc::new(move |status| status_control.set_binaural_brir_status(status)),
-        )
+        );
+        stage.set_stores(control.stores());
+        stage
     }
 
     /// The output correction stage for `sample_rate`, reporting each filter
@@ -650,6 +657,7 @@ impl SpatialRenderer {
             Arc::new(move |status| status_control.set_output_correction_status(status)),
         );
         stage.set_settled_flag(Arc::clone(&control.output_correction_settled));
+        stage.set_stores(control.stores());
         stage
     }
 

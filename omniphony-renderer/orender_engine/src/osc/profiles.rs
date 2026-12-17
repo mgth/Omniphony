@@ -848,7 +848,12 @@ mod tests {
         };
         let file = filter(config.profiles.get("c")).expect("the new profile names a file");
         assert!(file.contains("room-correction"), "{file}");
-        let loaded = load_filter(&FilterSource::File(file.as_str().into()), 48_000).unwrap();
+        let loaded = load_filter(
+            &FilterSource::File(file.as_str().into()),
+            &renderer::managed_files::StoreRoot::default(),
+            48_000,
+        )
+        .unwrap();
         assert_eq!(loaded.taps, [0.5, 0.25]);
         assert_eq!(
             filter(config.render.as_ref()),

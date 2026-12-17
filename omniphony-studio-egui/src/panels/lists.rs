@@ -17,6 +17,40 @@ use crate::view::{self, Selection};
 
 use crate::panels::object_test::OBJECT_TEST_SOURCE_ID;
 
+/// The "mute static objects" tool's setting: how long an object still counts
+/// as moving after its last move. A test-tool setting
+/// (`docs/persistence-policy.md`): kept the moment it changes, sent to the
+/// renderer with the switch.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct StaticObjectsPrefs {
+    pub hold_ms: f32,
+}
+
+impl Default for StaticObjectsPrefs {
+    fn default() -> Self {
+        Self {
+            hold_ms: gain::STATIC_HOLD_MS_DEFAULT,
+        }
+    }
+}
+
+/// The hold the slider shows: while the switch is on, the renderer's, which
+/// is what is heard (another client may have set it); while off, the one
+/// this Studio turns it on with.
+fn shown_hold(on: bool, live_ms: f32, pref_ms: f32) -> f32 {
+    if on { live_ms } else { pref_ms }
+}
+
+/// The hold as read on its slider: whole milliseconds below a second.
+fn format_hold(ms: f32) -> String {
+    if ms < 999.5 {
+        format!("{ms:.0} ms")
+    } else {
+        format!("{:.2} s", ms / 1000.0)
+    }
+}
+
 /// One row of a list, already read out of the model.
 struct Row {
     id: String,
@@ -24,9 +58,10 @@ struct Row {
     meter: Option<Meter>,
     hold: Option<f64>,
     muted: bool,
-    /// Left out of the render by the source box: silent like a mute while its
-    /// M is off, and drawn faded as a muted row is.
-    excluded: bool,
+    /// Left out of the render by something other than its M (the source box,
+    /// or "mute static objects"): silent like a mute while its M is off, and
+    /// drawn faded as a muted row is. The key of the note saying why.
+    excluded: Option<&'static str>,
     /// The one entry left playing while every other is muted: its S is lit.
     soloed: bool,
     colour: Color32,
@@ -97,9 +132,11 @@ impl StudioSpike {
             )
             .show(ui, |ui| {
                 self.metering_row(ui);
-                // Injecting a test object is a tool, not listening.
+                // Injecting a test object is a tool, not listening; muting the
+                // static objects is one too, for listening to what moves.
                 if self.advanced {
                     self.object_test_feature_row(ui);
+                    self.mute_static_objects_rows(ui);
                 }
                 if rows.is_empty() {
                     widgets::note(ui, t("objects.none"));
@@ -126,6 +163,56 @@ impl StudioSpike {
         if Section::header_toggled(ui, "objectsSection") {
             self.settings.show_object_details = !self.settings.show_object_details;
         }
+    }
+
+    /// "Mute static objects": the renderer silences everything that is not
+    /// moving, the bed included, so only moving objects are heard. The switch
+    /// is the renderer's (echoed on `/state/mute_static_objects`), transient
+    /// like a mute. While it is on, the slider shows the hold the renderer
+    /// holds, whoever set it; while off, the hold this Studio turns it on
+    /// with, a test-tool setting kept in the prefs. Both rows are always
+    /// there, so nothing above the list moves; an engine that predates the
+    /// control greys them out.
+    fn mute_static_objects_rows(&mut self, ui: &mut Ui) {
+        let (mut on, live_hold, supported) = {
+            let host = self.host.read();
+            (
+                host.app.mute_static_objects,
+                host.app.static_objects_hold_ms,
+                host.app.supports_mute_static_objects(),
+            )
+        };
+        let pref_hold = self.prefs.static_objects.hold_ms;
+        ui.add_enabled_ui(supported, |ui| {
+            widgets::label_row_help(
+                ui,
+                t("objects.muteStatic"),
+                "help.muteStaticObjects",
+                |ui| {
+                    if widgets::switch(ui, &mut on, t("objects.muteStatic")).changed() {
+                        // Turned on with this Studio's hold; turned off, the
+                        // renderer's is left as it is.
+                        gain::control_mute_static_objects(&self.host, on, on.then_some(pref_hold));
+                    }
+                },
+            );
+            let mut hold = shown_hold(on, live_hold, pref_hold);
+            if widgets::log_slider_help(
+                ui,
+                &t("objects.staticHold"),
+                "help.staticObjectsHold",
+                &mut hold,
+                gain::STATIC_HOLD_MS_MIN..=gain::STATIC_HOLD_MS_MAX,
+                1.0,
+                format_hold,
+            ) {
+                self.prefs.static_objects.hold_ms = hold;
+                self.mark_prefs_dirty();
+                if on {
+                    gain::control_mute_static_objects(&self.host, true, Some(hold));
+                }
+            }
+        });
     }
 
     /// The two ear rows (`#hpChannelsList`). They are the output in binaural
@@ -194,7 +281,7 @@ impl StudioSpike {
                     meter: live.ear_levels.get(&key).cloned(),
                     hold: live.peak_hold(&format!("ear:{key}")),
                     muted: muted[ear],
-                    excluded: false,
+                    excluded: None,
                     soloed: self.ear_solo == Some(ear),
                     colour: theme::TEXT,
                     detail: None,
@@ -521,7 +608,13 @@ impl StudioSpike {
                     meter: live.app.source_levels.get(id).cloned(),
                     hold: live.peak_hold(&format!("src:{id}")),
                     muted: live.app.object_mutes.get(id).is_some_and(|m| *m != 0),
-                    excluded: live.outside_source_bounds(src),
+                    excluded: if live.outside_source_bounds(src) {
+                        Some("sourceBounds.rowExcluded")
+                    } else if live.muted_as_static(src) {
+                        Some("objects.rowStaticMuted")
+                    } else {
+                        None
+                    },
                     soloed: false,
                     colour: Color32::from_rgb(
                         (base[0].powf(1.0 / 2.2) * 255.0) as u8,
@@ -683,7 +776,7 @@ impl StudioSpike {
                     meter: live.app.speaker_levels.get(&key).cloned(),
                     hold: live.peak_hold(&format!("spk:{key}")),
                     muted: !brir && live.app.speaker_mutes.get(&key).is_some_and(|m| *m != 0),
-                    excluded: false,
+                    excluded: None,
                     soloed: false,
                     colour: theme::TEXT,
                     detail: gain
@@ -1105,7 +1198,7 @@ fn list_row(
                 .id_salt(("row", list, row.id.as_str()))
                 .sense(Sense::click()),
             |ui| {
-                if row.muted || row.excluded {
+                if row.muted || row.excluded.is_some() {
                     ui.multiply_opacity(MUTED_OPACITY);
                 }
                 egui::Frame::new()
@@ -1119,11 +1212,10 @@ fn list_row(
             },
         )
         .response;
-    // Faded with its M off: what silences it is the source box.
-    let response = if row.excluded && !row.muted {
-        response.on_hover_text(t("sourceBounds.rowExcluded"))
-    } else {
-        response
+    // Faded with its M off: the note says what silences it.
+    let response = match row.excluded {
+        Some(why) if !row.muted => response.on_hover_text(t(why)),
+        _ => response,
     };
     if response.clicked() && matches!(action, RowAction::None) {
         action = RowAction::Select;
@@ -1418,6 +1510,14 @@ mod tests {
         band_contributions, contribution_fraction, coordinates, direct_speaker, dominant_speaker,
         object_badge,
     };
+
+    /// While "mute static objects" is on the slider shows the renderer's
+    /// hold, set by whichever client; off, the Studio's own.
+    #[test]
+    fn the_hold_shown_is_the_renderers_while_on() {
+        assert_eq!(super::shown_hold(true, 1200.0, 250.0), 1200.0);
+        assert_eq!(super::shown_hold(false, 1200.0, 250.0), 250.0);
+    }
     use crate::panels::row_glyphs::BadgeIcon;
 
     /// `getSoloTarget`: the one row left unmuted among several is the solo
@@ -1431,7 +1531,7 @@ mod tests {
             meter: None,
             hold: None,
             muted,
-            excluded: false,
+            excluded: None,
             soloed: false,
             colour: egui::Color32::WHITE,
             detail: None,
@@ -1495,7 +1595,7 @@ mod tests {
             meter: None,
             hold: None,
             muted: false,
-            excluded: false,
+            excluded: None,
             soloed: false,
             colour: egui::Color32::WHITE,
             detail: None,
@@ -1575,7 +1675,7 @@ mod tests {
             meter: None,
             hold: None,
             muted: false,
-            excluded: false,
+            excluded: None,
             soloed: false,
             colour: egui::Color32::WHITE,
             detail: None,

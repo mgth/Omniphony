@@ -168,10 +168,13 @@ fn main() -> eframe::Result {
 }
 
 /// The `--cjk-font` file, which `ui::fonts` installs ahead of the system's
-/// faces.
+/// faces. Read as a bounded regular file (`bounded_file`): a FIFO or a file
+/// of gigabytes named there is refused and ignored, not waited on or read
+/// whole at startup.
 fn read_explicit_font(path: Option<&Path>) -> Option<omniphony_studio_core::fonts::FontBytes> {
+    use omniphony_studio_core::bounded_file::{self, FileKind};
     let path = path?;
-    match std::fs::read(path) {
+    match bounded_file::read(path, FileKind::Font) {
         Ok(bytes) => {
             let bytes: omniphony_studio_core::fonts::FontBytes = std::sync::Arc::new(bytes);
             if !omniphony_studio_core::fonts::parses(&bytes, 0) {
@@ -185,7 +188,7 @@ fn read_explicit_font(path: Option<&Path>) -> Option<omniphony_studio_core::font
             Some(bytes)
         }
         Err(err) => {
-            log::warn!("[fonts] --cjk-font {}: {err}", path.display());
+            log::warn!("[fonts] --cjk-font: {err}; ignored");
             None
         }
     }

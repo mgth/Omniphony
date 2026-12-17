@@ -342,9 +342,28 @@ mod platform {
     pub fn open_pipe(path: &Path, drain_on_open: bool) -> std::io::Result<Box<dyn ByteSource>> {
         let c = CString::new(path.as_os_str().as_bytes())?;
         if !path.exists() {
+            // For this user alone (`sys::input::create_fifo` says why).
             // SAFETY: valid NUL-terminated path.
-            if unsafe { libc::mkfifo(c.as_ptr(), 0o666) } != 0 {
+            if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
                 return Err(std::io::Error::last_os_error());
+            }
+        }
+        // A pipe input is a FIFO: anything else at that path (a device, a
+        // regular file, a directory) is refused before it is opened, so
+        // opening it has no effect, and again on what was opened below.
+        let not_a_fifo = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "input pipe {} is not a FIFO: remove it, or choose another input path",
+                    path.display()
+                ),
+            )
+        };
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if !std::fs::metadata(path)?.file_type().is_fifo() {
+                return Err(not_a_fifo());
             }
         }
         // SAFETY: valid path; O_RDWR on a FIFO keeps a writer attached so
@@ -352,6 +371,31 @@ mod platform {
         let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
+        }
+        // Judged on what was opened, before anything is read: a FIFO another
+        // account made at this path is refused.
+        let source = FdSource(fd);
+        {
+            use std::os::fd::FromRawFd;
+            // SAFETY: `fd` is open and owned by `source`; the `File` is
+            // forgotten, not dropped, so it is closed once, by `source`.
+            let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+            let meta = file.metadata()?;
+            {
+                use std::os::unix::fs::FileTypeExt;
+                // Replaced between the check above and the open.
+                if !meta.file_type().is_fifo() {
+                    return Err(not_a_fifo());
+                }
+            }
+            sys::input::check_input_fifo(&meta, path).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{e:#}"))
+            })?;
+            // And one an earlier release left open to every account is
+            // closed to them, as `InputReader` does for the other hosts.
+            sys::input::narrow_legacy_fifo(&file, path).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{e:#}"))
+            })?;
         }
         if drain_on_open {
             let drained = drain(fd);
@@ -362,7 +406,7 @@ mod platform {
                 );
             }
         }
-        Ok(Box::new(FdSource(fd)))
+        Ok(Box::new(source))
     }
 
     /// The source, and whether a read of it can be waited out (always here:
@@ -585,6 +629,54 @@ mod tests {
             .write_all(bytes)
             .unwrap();
         Scratch(path)
+    }
+
+    /// `orender render` on a pipe reads through this opener, not through
+    /// `sys::input::InputReader`: the FIFO an earlier release left at 0666
+    /// is narrowed here too, and one shared through a group is kept.
+    #[cfg(unix)]
+    #[test]
+    fn opening_the_pipe_closes_an_old_open_fifo_and_keeps_a_group_one() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let fifo = |name: &str, mode: u32| {
+            let path = std::env::temp_dir().join(format!(
+                "orender-sync-reader-{}-{name}.pipe",
+                std::process::id()
+            ));
+            let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            Scratch(path)
+        };
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let old = fifo("legacy", 0o666);
+        let source = platform::open_pipe(&old.0, false).expect("this user's FIFO");
+        assert_eq!(mode(&old.0), 0o600);
+        drop(source);
+
+        let shared = fifo("group", 0o620);
+        let source = platform::open_pipe(&shared.0, false).expect("this user's FIFO");
+        assert_eq!(mode(&shared.0), 0o620);
+        drop(source);
+    }
+
+    /// A pipe input that is not a FIFO is refused: a regular file and a
+    /// device are never opened as a pipe, nor drained.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_input_that_is_not_a_fifo_is_refused() {
+        let file = scratch_file("not-a-fifo.pipe", b"keep me");
+        let err = platform::open_pipe(&file.0, true)
+            .err()
+            .expect("a regular file");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&file.0).unwrap(), b"keep me");
+        let err = platform::open_pipe(Path::new("/dev/null"), true)
+            .err()
+            .expect("a device");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     fn next(capture: &Capture) -> Option<ReaderMsg> {

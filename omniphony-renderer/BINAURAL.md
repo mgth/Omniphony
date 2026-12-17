@@ -228,16 +228,21 @@ the phone strapped to the headband:
    filtering adds 20–50 ms of latency and drifts near magnets (headphone
    drivers qualify). Game Rotation Vector is gyro+accelerometer only and
    tracks with no perceptible lag.
-2. Point it at the renderer's OSC port (default `9000`) and set
+2. Open the renderer's OSC port to the network: it listens on loopback
+   only by default. Set `render.osc_bind: 0.0.0.0` in the config (or pass
+   `--osc-bind 0.0.0.0`). A remote sender can then drive the live controls,
+   head tracking included, but never the ones that touch files or the
+   process (see `OSC_PROTOCOL.md`, *Listening address*).
+3. Point the app at the renderer's OSC port (default `9000`) and set
    `head_tracking.osc_address: /gamerotationvector` (`format: auto` handles
    the 4/5-float quaternion payload).
-3. If the renderer sees nothing while `tcpdump` does, check the host
-   firewall: incoming UDP on the OSC port must be allowed.
-4. Put the headphones on, look at the screen, press **Recenter** (Studio
+4. If the renderer sees nothing while `tcpdump` does, check `osc_bind`, then
+   the host firewall: incoming UDP on the OSC port must be allowed.
+5. Put the headphones on, look at the screen, press **Recenter** (Studio
    panel or `/omniphony/control/head/recenter`). That direction becomes
    "front".
-5. If the scene rotates the wrong way, toggle **Invert rotation**.
-6. If it rotates about the wrong axis — the phone is strapped on in some
+6. If the scene rotates the wrong way, toggle **Invert rotation**.
+7. If it rotates about the wrong axis — the phone is strapped on in some
    other orientation than "screen up, top forward" — run the **axis
    calibration** (Studio button **Calibrate axes**, or
    `/omniphony/control/head/calibrate` with `front`, `left`, `up`): look
