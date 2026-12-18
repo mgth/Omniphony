@@ -114,6 +114,8 @@ impl StudioSpike {
         //   renderer section does not draw the tab (`RendererTab::on_path`).
         let path = BinauralPath::of(doc);
         self.hrtf_block(ui, doc, path, true);
+        // Every headphone path plays the LFE, the measured room's included.
+        self.lfe_block(ui);
         if path != BinauralPath::Brir {
             self.distance_block(ui, doc, path);
             self.room_block(ui, doc);
@@ -874,6 +876,36 @@ impl StudioSpike {
             format!("{:.2}", 2f32.powf(v))
         }) {
             send(&self.host, 2f32.powf(octaves));
+        }
+    }
+
+    /// The LFE's level over a main channel's bass, in dB (the registry option
+    /// `binaural_lfe_gain_db`, +10 by default). Drawn only for a renderer that
+    /// declares it.
+    fn lfe_block(&mut self, ui: &mut Ui) {
+        const KEY: &str = "binaural_lfe_gain_db";
+        let mut db = {
+            let live = self.host.read();
+            if !live.declares_option(KEY) {
+                return;
+            }
+            live.option_f64(KEY).unwrap_or(10.0) as f32
+        };
+        let changed = Group::new(t("binaural.lfeTitle"))
+            .help("help.binaural.lfeGain")
+            .show(ui, |ui| {
+                widgets::value_slider_help(
+                    ui,
+                    t("binaural.lfeGain"),
+                    "help.binaural.lfeGain",
+                    &mut db,
+                    -20.0..=15.0,
+                    0.5,
+                    |v| format!("{v:+.1} dB"),
+                )
+            });
+        if changed {
+            self.set_option(KEY, serde_json::json!(db));
         }
     }
 
