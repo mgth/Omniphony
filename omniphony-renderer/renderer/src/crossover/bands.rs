@@ -27,11 +27,37 @@ pub struct FreqBand {
 /// Returns a single all-inclusive band when no speaker defines a finite crossover edge,
 /// which preserves the existing single-backend rendering behaviour.
 pub fn compute_bands(layout: &SpeakerLayout) -> Vec<FreqBand> {
+    compute_bands_with(layout, true)
+}
+
+/// [`compute_bands`] for a virtual room heard on headphones, where no speaker has a
+/// bass limit: every spatializable speaker reaches down to 0 Hz, whatever its
+/// `freq_low` says, so no band below the highest `freq_high` can be a coverage gap
+/// (#891). `freq_high` still holds: a subwoofer declared up to 80 Hz stays a
+/// low-band speaker, and does not become a full-range source the panner would place
+/// mid and high frequencies on. A layout whose speakers declare no `freq_high` gets
+/// the single all-inclusive band, so no crossover at all.
+pub fn compute_bands_without_bass_limits(layout: &SpeakerLayout) -> Vec<FreqBand> {
+    compute_bands_with(layout, false)
+}
+
+/// Whether any spatializable speaker of `layout` declares a `freq_low`: the only
+/// layouts [`compute_bands_without_bass_limits`] splits otherwise than
+/// [`compute_bands`].
+pub fn has_bass_limits(layout: &SpeakerLayout) -> bool {
+    layout
+        .speakers
+        .iter()
+        .any(|s| s.spatialize && s.freq_low.is_some())
+}
+
+fn compute_bands_with(layout: &SpeakerLayout, bass_limits: bool) -> Vec<FreqBand> {
+    let freq_low = |s: &crate::speaker_layout::Speaker| s.freq_low.filter(|_| bass_limits);
     let mut cutoffs: Vec<f32> = layout
         .speakers
         .iter()
         .filter(|s| s.spatialize)
-        .flat_map(|speaker| [speaker.freq_low, speaker.freq_high])
+        .flat_map(|speaker| [freq_low(speaker), speaker.freq_high])
         .flatten()
         .collect();
 
@@ -71,7 +97,7 @@ pub fn compute_bands(layout: &SpeakerLayout) -> Vec<FreqBand> {
                     if !s.spatialize {
                         return false;
                     }
-                    let speaker_lo = s.freq_low.unwrap_or(0.0);
+                    let speaker_lo = freq_low(s).unwrap_or(0.0);
                     let speaker_hi = s.freq_high.unwrap_or(f32::INFINITY);
                     // Contained, not merely overlapping: the band lies entirely
                     // within the speaker's usable range (see fn doc).
@@ -90,7 +116,7 @@ pub fn compute_bands(layout: &SpeakerLayout) -> Vec<FreqBand> {
 
 #[cfg(test)]
 mod tests {
-    use super::compute_bands;
+    use super::{compute_bands, compute_bands_without_bass_limits, has_bass_limits};
     use crate::speaker_layout::{Speaker, SpeakerLayout};
 
     fn spatial_speaker(name: &str) -> Speaker {
@@ -189,5 +215,65 @@ mod tests {
         assert!(bands[3].speaker_indices.is_empty());
         assert_eq!((bands[4].low_hz, bands[4].high_hz), (250.0, f32::INFINITY));
         assert_eq!(bands[4].speaker_indices, vec![2]);
+    }
+
+    /// Headphones (#891): the bass a speaker's `freq_low` leaves out must not
+    /// fall into a band no speaker covers. Every speaker reaches 0 Hz, so a
+    /// layout of mains declared from 80 Hz is one full-range band.
+    #[test]
+    fn without_bass_limits_every_speaker_reaches_0_hz() {
+        let mains = layout(vec![
+            spatial_speaker("FL").with_freq_low(80.0),
+            spatial_speaker("FR").with_freq_low(80.0),
+            spatial_speaker("top").with_freq_low(150.0),
+        ]);
+        assert!(has_bass_limits(&mains));
+        let with_limits = compute_bands(&mains);
+        assert!(
+            with_limits[0].speaker_indices.is_empty(),
+            "the speaker room has the gap below 80 Hz"
+        );
+        let bands = compute_bands_without_bass_limits(&mains);
+        assert_eq!(bands.len(), 1);
+        assert_eq!((bands[0].low_hz, bands[0].high_hz), (0.0, f32::INFINITY));
+        assert_eq!(bands[0].speaker_indices, vec![0, 1, 2]);
+    }
+
+    /// `freq_high` still holds without bass limits: a subwoofer stays a
+    /// low-band speaker, joined there by the mains, and out of the bands above.
+    #[test]
+    fn without_bass_limits_a_subwoofer_keeps_its_freq_high() {
+        let room = layout(vec![
+            spatial_speaker("FL").with_freq_low(120.0),
+            spatial_speaker("FR").with_freq_low(120.0),
+            spatial_speaker("LFE").with_freq_high(120.0),
+            spatial_speaker("mid")
+                .with_freq_low(250.0)
+                .with_freq_high(2000.0),
+        ]);
+        let bands = compute_bands_without_bass_limits(&room);
+        let summary: Vec<_> = bands
+            .iter()
+            .map(|b| (b.low_hz, b.high_hz, b.speaker_indices.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0.0, 120.0, vec![0, 1, 2, 3]),
+                (120.0, 2000.0, vec![0, 1, 3]),
+                (2000.0, f32::INFINITY, vec![0, 1]),
+            ]
+        );
+        assert!(bands.iter().all(|b| !b.speaker_indices.is_empty()));
+    }
+
+    /// Only a spatializable speaker's `freq_low` counts: a direct speaker's is
+    /// not in any band, so a layout limiting only that one splits the same
+    /// way with or without bass limits.
+    #[test]
+    fn a_direct_speakers_freq_low_is_no_bass_limit() {
+        let mut lfe = spatial_speaker("LFE").with_freq_low(20.0);
+        lfe.spatialize = false;
+        assert!(!has_bass_limits(&layout(vec![spatial_speaker("FL"), lfe])));
     }
 }

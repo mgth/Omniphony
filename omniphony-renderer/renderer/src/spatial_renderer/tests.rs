@@ -2052,6 +2052,112 @@ fn cascaded_matches_direct_at_virtual_speaker_direction() {
     );
 }
 
+/// Third-octave band power (dB) of an interleaved stereo response, both ears
+/// summed, for each centre in `centres_hz`.
+fn stereo_band_levels_db(stereo: &[f32], sample_rate: u32, centres_hz: &[f64]) -> Vec<f64> {
+    let frames = stereo.len() / 2;
+    let len = frames.next_power_of_two();
+    let mut planner = realfft::RealFftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(len);
+    let mut power = vec![0.0f64; len / 2 + 1];
+    for ear in 0..2 {
+        let mut buf = fft.make_input_vec();
+        for (d, s) in buf.iter_mut().zip(stereo.chunks_exact(2)) {
+            *d = s[ear] as f64;
+        }
+        let mut spec = fft.make_output_vec();
+        fft.process(&mut buf, &mut spec).unwrap();
+        for (p, c) in power.iter_mut().zip(&spec) {
+            *p += c.norm_sqr();
+        }
+    }
+    let bin_hz = sample_rate as f64 / len as f64;
+    centres_hz
+        .iter()
+        .map(|&fc| {
+            let lo = ((fc / 2f64.powf(1.0 / 6.0)) / bin_hz).ceil() as usize;
+            let hi = ((fc * 2f64.powf(1.0 / 6.0)) / bin_hz).floor() as usize;
+            let sum: f64 = power[lo..=hi].iter().sum();
+            10.0 * (sum + 1e-30).log10()
+        })
+        .collect()
+}
+
+/// Headphones have no bass limit (#891): in the virtual room a speaker's
+/// `freq_low` must not cut the bass. With every speaker of the layout
+/// declared from 80 Hz up and the LFE not spatialized, the crossover's low
+/// band had no speaker — a coverage gap — and the cascade dropped it
+/// (−42 dB at 30 Hz). A source on a virtual speaker direction must render
+/// with the bass of the direct per-object path, the 1 kHz band as reference.
+#[test]
+fn cascade_keeps_the_bass_below_the_speakers_freq_low() {
+    const BLOCK: usize = 480;
+    const PRIME: usize = 10; // 100 ms: past the gain slew and HRIR fade-in
+    const TAIL: usize = 34; // ~340 ms of response after the impulse
+    // FL of 7.1.4: one-hot under realtime VBAP.
+    let pos = [-1.0, 1.0, 0.0];
+    let mut layout = SpeakerLayout::preset("7.1.4").unwrap();
+    for s in layout.speakers.iter_mut().filter(|s| s.spatialize) {
+        s.freq_low = Some(80.0);
+    }
+    let render = |cascaded: bool| -> Vec<f32> {
+        let mut r = SpatialRenderer::new(RendererSpec {
+            distance_model: DistanceModel::None,
+            room_ratio: [1.0, 1.0, 1.0],
+            room_ratio_rear: 1.0,
+            room_ratio_lower: 1.0,
+            initial_evaluation_mode: LiveEvaluationMode::Realtime,
+            ..test_support::spec(layout.clone())
+        })
+        .unwrap();
+        r.set_synchronous_stage_builds(true);
+        {
+            let mut live = r.control.live.write();
+            live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+            live.binaural.mode = if cascaded {
+                crate::live_params::BinauralMode::Cascaded
+            } else {
+                crate::live_params::BinauralMode::Direct
+            };
+        }
+        let event = vec![SpatialChannelEvent {
+            channel_idx: 0,
+            is_bed: false,
+            gain_db: Some(0.0),
+            ramp_length: Some(0),
+            size: Some([0.0, 0.0, 0.0]),
+            position: Some(pos),
+            sample_pos: Some(0),
+            object_id: None,
+        }];
+        let mut out = Vec::new();
+        for i in 0..PRIME + TAIL {
+            let mut pcm = vec![0.0f32; BLOCK];
+            if i == PRIME {
+                pcm[0] = 1.0;
+            }
+            let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
+            let f = r.render_frame(&pcm, 1, ev, Vec::new(), false).unwrap();
+            if i >= PRIME {
+                out.extend_from_slice(&f.samples);
+            }
+        }
+        out
+    };
+    const CENTRES: [f64; 6] = [31.5, 40.0, 50.0, 63.0, 80.0, 1000.0];
+    let direct = stereo_band_levels_db(&render(false), 48_000, &CENTRES);
+    let cascaded = stereo_band_levels_db(&render(true), 48_000, &CENTRES);
+    let reference = cascaded[5] - direct[5];
+    for (i, fc) in CENTRES[..5].iter().enumerate() {
+        let deviation = cascaded[i] - direct[i] - reference;
+        assert!(
+            deviation.abs() <= 1.5,
+            "cascade at {fc} Hz is {deviation:+.1} dB off the direct render \
+             (1 kHz-normalised); every band: direct {direct:.1?}, cascade {cascaded:.1?}"
+        );
+    }
+}
+
 /// Master gain must scale the cascaded output exactly like every other path
 /// (applied once, on the final stereo — never inside the virtual mix too).
 #[test]
@@ -4110,6 +4216,111 @@ fn the_speaker_path_is_silent_while_a_brir_sets_bands_are_installed() {
     assert!(
         out.samples.iter().all(|&s| s == 0.0),
         "no BRIR bus reaches a physical speaker"
+    );
+}
+
+/// The 7.1.4 layout with every spatializable speaker declared from 80 Hz
+/// up: the speaker room has a coverage gap below 80 Hz.
+fn layout_from_80_hz() -> SpeakerLayout {
+    let mut layout = SpeakerLayout::preset("7.1.4").unwrap();
+    for s in layout.speakers.iter_mut().filter(|s| s.spatialize) {
+        s.freq_low = Some(80.0);
+    }
+    layout
+}
+
+/// The virtual room's bands lift the speakers' bass limits, so they are
+/// headphone-only like a BRIR set's: on a switch to the speakers, until the
+/// speaker layout's own bands are installed, the speaker path is silent
+/// rather than sending bass below a speaker's `freq_low` to it. Then the
+/// speakers get their crossover back.
+#[test]
+fn the_speaker_path_is_silent_while_the_virtual_rooms_bands_are_installed() {
+    let mut r = SpatialRenderer::new(test_support::spec(layout_from_80_hz())).unwrap();
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
+    }
+    r.prepare_speaker_stage().unwrap();
+    assert!(r.speaker_stage.virtual_room_bands_installed());
+    assert_eq!(
+        r.speaker_stage.render_bands.len(),
+        1,
+        "no bass limit, no band split in the virtual room"
+    );
+
+    r.control.live.write().binaural.output_mode = crate::live_params::OutputMode::SpeakerArray;
+    let pcm = vec![0.5f32; 40];
+    let event = vec![SpatialChannelEvent {
+        channel_idx: 0,
+        is_bed: false,
+        gain_db: Some(0.0),
+        ramp_length: Some(40),
+        size: Some([0.0, 0.0, 0.0]),
+        position: Some([1.0, 0.0, 0.0]),
+        sample_pos: Some(0),
+        object_id: None,
+    }];
+    let out = r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
+    assert!(!out.samples.is_empty());
+    assert!(
+        r.speaker_stage.virtual_room_bands_installed(),
+        "the speaker bands are built on the worker, not on the render thread"
+    );
+    assert!(
+        out.samples.iter().all(|&s| s == 0.0),
+        "no virtual-room band reaches a physical speaker"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while r.speaker_stage.virtual_room_bands_installed() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the speaker bands never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
+    }
+    assert_eq!(
+        r.speaker_stage.render_bands.len(),
+        2,
+        "the speakers keep their crossover, gap included"
+    );
+    let mut energy = 0.0f32;
+    for _ in 0..30 {
+        let out = r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
+        energy += out.samples.iter().map(|s| s * s).sum::<f32>();
+    }
+    assert!(energy > 0.0, "the speakers play once their bands are back");
+}
+
+/// A layout without bass limits renders the virtual room on the speaker
+/// bands, crossover included: a speaker↔headphone switch rebuilds nothing.
+#[test]
+fn a_layout_without_bass_limits_keeps_its_bands_across_a_switch() {
+    // A spatialized subwoofer up to 120 Hz under full-range mains: two
+    // bands, and no `freq_low` anywhere.
+    let mut layout = SpeakerLayout::preset("7.1.4").unwrap();
+    let lfe = layout.speakers.iter_mut().find(|s| !s.spatialize).unwrap();
+    lfe.spatialize = true;
+    lfe.freq_high = Some(120.0);
+    let mut r = SpatialRenderer::new(test_support::spec(layout)).unwrap();
+    r.set_synchronous_stage_builds(true);
+    r.prepare_speaker_stage().unwrap();
+    let builds = r.speaker_stage_builds;
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
+    }
+    r.render_frame(&[0.0; 40], 1, &[], Vec::new(), false)
+        .unwrap();
+    assert!(!r.speaker_stage.virtual_room_bands_installed());
+    assert_eq!(r.speaker_stage.render_bands.len(), 2);
+    assert_eq!(
+        r.speaker_stage_builds, builds,
+        "the switch rebuilt the bands"
     );
 }
 

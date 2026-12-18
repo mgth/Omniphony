@@ -18,7 +18,7 @@
 
 use crate::crossover::{
     CrossoverBank, CrossoverStates, FirCrossoverBank, FreqBand, LANES, LR4CrossoverBank,
-    LaneStates, compute_bands,
+    LaneStates, compute_bands, compute_bands_without_bass_limits, has_bass_limits,
 };
 use crate::delay_line::IntegerDelay;
 use crate::live_params::{
@@ -54,6 +54,12 @@ pub(super) struct BandSetKey {
     /// The FIR transition ratio; 0 when the engine is not FIR, so a tuning
     /// change of an inactive engine rebuilds nothing.
     fir_ratio: f32,
+    /// Built for the headphones' virtual room (the cascaded binaural mode):
+    /// no speaker's `freq_low` applies there
+    /// ([`compute_bands_without_bass_limits`], #891). Only set when the
+    /// layout declares one, so a layout without bass limits keeps its set
+    /// across a speaker↔headphone switch.
+    virtual_room: bool,
 }
 
 impl BandSetKey {
@@ -67,6 +73,11 @@ impl BandSetKey {
             } else {
                 0.0
             },
+            // The requested mode, not the one still fading out: the set of
+            // the mode being switched to is built while the other fades.
+            virtual_room: live.binaural.output_mode == crate::live_params::OutputMode::Binaural
+                && live.binaural.cascade_active()
+                && has_bass_limits(&topology.speaker_layout),
         }
     }
 }
@@ -1817,6 +1828,12 @@ impl SpeakerRenderStage {
         self.built.and(self.built_topology.as_ref())
     }
 
+    /// Whether the installed bands are the headphones' virtual room's, which
+    /// lift the speakers' bass limits: never meant for physical speakers.
+    pub(super) fn virtual_room_bands_installed(&self) -> bool {
+        self.built.is_some_and(|key| key.virtual_room)
+    }
+
     /// Whether a band set has been asked of the worker and not answered yet:
     /// neither installed nor failed.
     pub(super) fn rebuild_pending(&self) -> bool {
@@ -1988,6 +2005,7 @@ impl SpeakerRenderStage {
             same_topology,
             key.crossover_type,
             key.fir_ratio,
+            key.virtual_room,
         )?;
         // The previous bank's delay lines must not leak samples into
         // this one. Prepare silent rings alongside the new filter states.
@@ -2570,6 +2588,7 @@ impl SpeakerRenderStage {
         prev_bands_same_topology: bool,
         crossover_type: CrossoverType,
         fir_transition_ratio: f32,
+        virtual_room: bool,
     ) -> Result<(Vec<BandRenderer>, Option<CrossoverBank>, CrossoverInfo)> {
         // For each new band, the matching previous band (same speaker subset):
         // taken over as it is when the topology is the same, else reused for
@@ -2592,7 +2611,11 @@ impl SpeakerRenderStage {
             }
         };
 
-        let bands = compute_bands(layout);
+        let bands = if virtual_room {
+            compute_bands_without_bass_limits(layout)
+        } else {
+            compute_bands(layout)
+        };
         if bands.len() <= 1 {
             let render_bands = bands
                 .iter()

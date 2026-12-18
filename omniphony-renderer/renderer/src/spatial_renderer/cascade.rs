@@ -9,11 +9,17 @@
 //! idle in binaural mode anyway — so:
 //!
 //! - every rendering option applies (room mapping, distance, spread,
-//!   crossover, ramp modes, backend), exactly as on the physical room;
+//!   crossover, ramp modes, backend), exactly as on the physical room —
+//!   except the speakers' bass limits: headphones have none, so no
+//!   speaker's `freq_low` applies to its virtual twin, and the crossover
+//!   only splits where a `freq_high` asks it to (#891). A layout that
+//!   declares a `freq_low` has its bands rebuilt on a speaker↔headphone
+//!   switch, and the speaker path stays silent until its own are back;
 //! - the per-speaker live params (gain / mute / delay rows in Studio) drive
 //!   the virtual speakers one-for-one;
 //! - delay-line and crossover state carry over seamlessly across
-//!   speaker↔headphone switches (same stage, same width);
+//!   speaker↔headphone switches on a layout without bass limits (same
+//!   stage, same width, same bands);
 //! - the per-object monitoring outputs index the app layout, so the object
 //!   meters stay valid in cascade mode.
 //!

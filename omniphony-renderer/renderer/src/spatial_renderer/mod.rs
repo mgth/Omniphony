@@ -1026,15 +1026,18 @@ impl SpatialRenderer {
             );
         }
 
-        // Bands built for a BRIR set's virtual loudspeakers are only ever
+        // Bands built for a BRIR set's virtual loudspeakers, or for the
+        // virtual room without the speakers' bass limits, are only ever
         // meant for the headphones. While a switch back to the speakers waits
         // for the bands of the speaker layout, their channels would land on
         // the wrong physical speakers (a full-range bus on a subwoofer
-        // output), so the speaker path stays silent until then.
-        let brir_bands_installed = self
-            .speaker_stage
-            .installed_topology()
-            .is_some_and(|t| t.brir_layout);
+        // output), or bass below a speaker's `freq_low` would reach it, so
+        // the speaker path stays silent until then.
+        let headphone_bands_installed = self.speaker_stage.virtual_room_bands_installed()
+            || self
+                .speaker_stage
+                .installed_topology()
+                .is_some_and(|t| t.brir_layout);
 
         // BRIR source: track the file and options (one compare per frame;
         // the load itself runs on the stage's worker) and find out whether a
@@ -1819,7 +1822,7 @@ impl SpatialRenderer {
         };
         let test_active = test_active || measurement_active;
 
-        let (peak_sample, peak_speaker_idx) = if brir_bands_installed {
+        let (peak_sample, peak_speaker_idx) = if headphone_bands_installed {
             output.fill(0.0);
             (0.0, 0)
         } else {
