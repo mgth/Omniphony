@@ -389,7 +389,9 @@ pub enum BinauralMode {
     /// Objects are first panned (VBAP) onto a fixed virtual speaker layout,
     /// then each virtual speaker is binauralised as a static source. The
     /// convolution cost is bound by the layout size, independent of the object
-    /// count — the embedded/low-power path (issue #220).
+    /// count — the embedded/low-power path (issue #220). The virtual
+    /// speakers have no bass limit: a speaker's `freq_low` does not apply
+    /// to its virtual twin (#891).
     Cascaded,
 }
 

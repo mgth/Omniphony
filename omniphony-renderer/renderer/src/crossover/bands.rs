@@ -36,7 +36,9 @@ pub fn compute_bands(layout: &SpeakerLayout) -> Vec<FreqBand> {
 /// (#891). `freq_high` still holds: a subwoofer declared up to 80 Hz stays a
 /// low-band speaker, and does not become a full-range source the panner would place
 /// mid and high frequencies on. A layout whose speakers declare no `freq_high` gets
-/// the single all-inclusive band, so no crossover at all.
+/// the single all-inclusive band, so no crossover at all. The band above the highest
+/// `freq_high` is still a gap when every spatializable speaker declares one, as on
+/// the speakers: it is the treble, not the bass.
 pub fn compute_bands_without_bass_limits(layout: &SpeakerLayout) -> Vec<FreqBand> {
     compute_bands_with(layout, false)
 }
@@ -48,7 +50,7 @@ pub fn has_bass_limits(layout: &SpeakerLayout) -> bool {
     layout
         .speakers
         .iter()
-        .any(|s| s.spatialize && s.freq_low.is_some())
+        .any(|s| s.spatialize && s.freq_low.is_some_and(|hz| hz > 0.0))
 }
 
 fn compute_bands_with(layout: &SpeakerLayout, bass_limits: bool) -> Vec<FreqBand> {
@@ -269,11 +271,29 @@ mod tests {
 
     /// Only a spatializable speaker's `freq_low` counts: a direct speaker's is
     /// not in any band, so a layout limiting only that one splits the same
-    /// way with or without bass limits.
+    /// way with or without bass limits. Nor does a `freq_low` of 0 Hz.
     #[test]
     fn a_direct_speakers_freq_low_is_no_bass_limit() {
         let mut lfe = spatial_speaker("LFE").with_freq_low(20.0);
         lfe.spatialize = false;
-        assert!(!has_bass_limits(&layout(vec![spatial_speaker("FL"), lfe])));
+        let room = layout(vec![
+            spatial_speaker("FL"),
+            spatial_speaker("FR").with_freq_high(2000.0),
+            lfe,
+        ]);
+        assert!(!has_bass_limits(&room));
+        let edges = |bands: Vec<super::FreqBand>| -> Vec<_> {
+            bands
+                .into_iter()
+                .map(|b| (b.low_hz, b.high_hz, b.speaker_indices))
+                .collect()
+        };
+        assert_eq!(
+            edges(compute_bands(&room)),
+            edges(compute_bands_without_bass_limits(&room))
+        );
+        assert!(!has_bass_limits(&layout(vec![
+            spatial_speaker("FL").with_freq_low(0.0)
+        ])));
     }
 }

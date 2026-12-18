@@ -209,6 +209,12 @@ pub(super) struct SpeakerRenderStage {
     /// Crossover states for a measurement sweep played as a source
     /// ([`Self::inject_measurement_source`]): a fourth independent source.
     pub(super) measurement_filter_states: Option<CrossoverStates>,
+    /// The channels that held crossover filter memory when a set without a
+    /// bank (the virtual room's single band, a BRIR set's) replaced one with
+    /// a bank: no channel is filtered on it, so [`Self::filtered_channels`]
+    /// reports these instead, and the next set with a bank comes with their
+    /// memory rather than allocating it on the render thread.
+    bankless_filtered: Range<usize>,
     /// That sweep's gains, per band, at its fixed position.
     pub(super) measurement_gains: BandGains,
     /// Band samples of the source being mixed: one block per band, refilled
@@ -1640,6 +1646,7 @@ impl SpeakerRenderStage {
             object_test_prev_gains: BandGains::new(),
             object_test_end_gains: BandGains::new(),
             measurement_filter_states: None,
+            bankless_filtered: 0..0,
             measurement_gains: BandGains::new(),
             crossover_band_scratch: std::array::from_fn(|_| Vec::new()),
             slew_scratch: Vec::new(),
@@ -1853,6 +1860,9 @@ impl SpeakerRenderStage {
     /// is the objects; a channel that starts being filtered later gets its
     /// memory on its first block, as before.
     fn filtered_channels(&self) -> Range<usize> {
+        if self.crossover_filter_bank.is_none() {
+            return self.bankless_filtered.clone();
+        }
         match self
             .crossover_filter_states
             .iter()
@@ -1887,6 +1897,7 @@ impl SpeakerRenderStage {
         use std::mem::swap;
         publish(&mut set.crossover_info);
         self.forget_failure();
+        let filtered = self.filtered_channels();
         // Only the synchronous first install lacks a previous topology.
         let topology = self
             .built_topology
@@ -1905,6 +1916,9 @@ impl SpeakerRenderStage {
         swap(&mut self.unified_table, &mut set.unified_table);
         swap(&mut self.speaker_freq_ranges, &mut set.speaker_freq_ranges);
         swap(&mut self.bed_delays, &mut set.bed_delays);
+        if self.crossover_filter_bank.is_none() {
+            self.bankless_filtered = filtered;
+        }
         self.built = Some(set.key);
         self.worker.retire(set);
         // Gains kept for the next block are those of the bands being replaced.

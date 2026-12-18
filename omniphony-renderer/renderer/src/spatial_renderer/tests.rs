@@ -2062,7 +2062,7 @@ fn stereo_band_levels_db(stereo: &[f32], sample_rate: u32, centres_hz: &[f64]) -
     let mut power = vec![0.0f64; len / 2 + 1];
     for ear in 0..2 {
         let mut buf = fft.make_input_vec();
-        for (d, s) in buf.iter_mut().zip(stereo.chunks_exact(2)) {
+        for (d, s) in buf.iter_mut().zip(stereo.as_chunks::<2>().0) {
             *d = s[ear] as f64;
         }
         let mut spec = fft.make_output_vec();
@@ -4274,25 +4274,88 @@ fn the_speaker_path_is_silent_while_the_virtual_rooms_bands_are_installed() {
     );
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while r.speaker_stage.virtual_room_bands_installed() {
+    let first = loop {
         assert!(
             std::time::Instant::now() < deadline,
             "the speaker bands never landed"
         );
         std::thread::sleep(std::time::Duration::from_millis(2));
-        r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
-    }
+        let out = r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
+        if !r.speaker_stage.virtual_room_bands_installed() {
+            break out.samples;
+        }
+        assert!(out.samples.iter().all(|&s| s == 0.0));
+    };
     assert_eq!(
         r.speaker_stage.render_bands.len(),
         2,
         "the speakers keep their crossover, gap included"
     );
-    let mut energy = 0.0f32;
-    for _ in 0..30 {
-        let out = r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
-        energy += out.samples.iter().map(|s| s * s).sum::<f32>();
+    // The object's gain slewed in behind the silence: the speakers fade in
+    // from it rather than start at that level.
+    let speakers = r.speaker_stage.num_speakers;
+    let frame_energy = |frame: &[f32]| frame.iter().map(|s| s * s).sum::<f32>();
+    let opening = frame_energy(&first[..speakers]);
+    let closing = frame_energy(&first[first.len() - speakers..]);
+    assert!(closing > 0.0, "the speakers play once their bands are back");
+    assert!(
+        opening <= closing * 1e-3,
+        "the speakers start at full level: {opening} vs {closing} at the block's end"
+    );
+}
+
+/// Back on the speakers after the virtual room's single band, the crossover
+/// bank's filter memory comes with the speaker bands for the channels that
+/// were filtered before: it is not allocated on the render thread.
+#[test]
+fn the_speaker_bands_come_with_filter_memory_after_the_virtual_room() {
+    let mut r = SpatialRenderer::new(test_support::spec(layout_from_80_hz())).unwrap();
+    let event = vec![SpatialChannelEvent {
+        channel_idx: 0,
+        is_bed: false,
+        gain_db: Some(0.0),
+        ramp_length: Some(40),
+        size: Some([0.0, 0.0, 0.0]),
+        position: Some([1.0, 0.0, 0.0]),
+        sample_pos: Some(0),
+        object_id: None,
+    }];
+    let pcm = vec![0.5f32; 40];
+    r.prepare_speaker_stage().unwrap();
+    r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
+    assert!(r.speaker_stage.crossover_filter_states[0].is_some());
+
+    let topology = r.control.active_topology();
+    let settle = |r: &mut SpatialRenderer, virtual_room: bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while r.speaker_stage.virtual_room_bands_installed() != virtual_room {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the bands never landed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            // The stage alone: nothing is mixed on the set once it lands.
+            r.speaker_stage
+                .refresh_for_topology(&r.control, &topology)
+                .unwrap();
+        }
+    };
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
     }
-    assert!(energy > 0.0, "the speakers play once their bands are back");
+    settle(&mut r, true);
+    assert!(r.speaker_stage.crossover_filter_bank.is_none());
+    r.control.live.write().binaural.output_mode = crate::live_params::OutputMode::SpeakerArray;
+    settle(&mut r, false);
+    let bank = r.speaker_stage.crossover_filter_bank.as_ref().unwrap();
+    assert!(
+        r.speaker_stage.crossover_filter_states[0]
+            .as_ref()
+            .is_some_and(|states| bank.states_compatible(states)),
+        "the object's filter memory is left to the render thread"
+    );
 }
 
 /// A layout without bass limits renders the virtual room on the speaker

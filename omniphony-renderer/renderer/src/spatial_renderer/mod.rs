@@ -201,6 +201,10 @@ pub struct SpatialRenderer {
     /// discontinuity to hide, so a mode change is adopted outright instead of
     /// fading in from silence and clipping the opening block.
     has_rendered_frame: bool,
+    /// Whether the speaker path was held silent last frame because the
+    /// installed bands are headphone-only: when they make way for the
+    /// speaker layout's, the speakers fade in rather than start at full level.
+    speaker_path_held: bool,
 
     /// Spread resolution for multi-table VBAP (0.0 = single table)
     spread_resolution: f32,
@@ -1038,6 +1042,20 @@ impl SpatialRenderer {
                 .speaker_stage
                 .installed_topology()
                 .is_some_and(|t| t.brir_layout);
+        // The output-mode fade-in has usually run its 5 ms on that silence
+        // already, so the speaker bands landing get one of their own — unless
+        // the user flipped back and the speakers are fading out again.
+        if self.speaker_path_held
+            && !headphone_bands_installed
+            && self.mode_fade.as_ref().is_none_or(|fade| !fade.fading_out)
+        {
+            self.mode_fade = Some(OutputModeFade {
+                remaining: self.mode_fade_samples,
+                total: self.mode_fade_samples,
+                fading_out: false,
+            });
+        }
+        self.speaker_path_held = headphone_bands_installed && !binaural_active;
 
         // BRIR source: track the file and options (one compare per frame;
         // the load itself runs on the stage's worker) and find out whether a
