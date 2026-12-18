@@ -679,10 +679,11 @@ impl BinauralRenderer {
         // a control thread, and the renderer must be usable immediately.
         let head_radius_m = itd::DEFAULT_HEAD_RADIUS_M;
         // The default source reads no file.
+        let diffuse_field_eq = crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
         let initial = Self::build_grid(
             source.clone(),
             head_radius_m,
-            false,
+            diffuse_field_eq,
             sample_rate,
             &crate::managed_files::StoreRoot::default(),
         );
@@ -692,7 +693,7 @@ impl BinauralRenderer {
             hrir: std::sync::Arc::new(initial),
             source,
             head_radius_mm: head_radius_key(head_radius_m),
-            diffuse_field_eq: false,
+            diffuse_field_eq,
             file_generation: 0,
             incoming,
             rebuild_tx,
@@ -2000,7 +2001,8 @@ mod tests {
         let mut r = BinauralRenderer::new(48_000);
         let g0 = r.hrir_grid_id();
         // Measured (default KEMAR): a radius change is not a rebuild.
-        r.ensure_source(&HrirSource::SafKemar, 0.10, false, 0);
+        let eq = crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
+        r.ensure_source(&HrirSource::SafKemar, 0.10, eq, 0);
         assert!(
             !r.rebuild_pending(),
             "KEMAR must not rebuild on a radius change"
@@ -2009,11 +2011,11 @@ mod tests {
         // Parametric: it is.
         let settle = |r: &mut BinauralRenderer, radius: f32| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            r.ensure_source(&HrirSource::Synthetic, radius, false, 0);
+            r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
             while r.rebuild_pending() {
                 assert!(std::time::Instant::now() < deadline, "rebuild never landed");
                 std::thread::sleep(std::time::Duration::from_millis(5));
-                r.ensure_source(&HrirSource::Synthetic, radius, false, 0);
+                r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
             }
             r.hrir_grid_id()
         };
