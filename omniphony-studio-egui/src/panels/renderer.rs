@@ -1330,14 +1330,14 @@ impl StudioSpike {
                     .audio
                     .ramp_mode
                     .clone()
-                    .unwrap_or_else(|| "frame".into()),
+                    .unwrap_or_else(|| "sample".into()),
                 live.option_f64("sample_ramp_stride").unwrap_or(8.0),
             )
         };
         let current = if RAMP_MODES.iter().any(|(id, _)| *id == current) {
             current
         } else {
-            "frame".to_owned()
+            "sample".to_owned()
         };
         let mut chosen = current.clone();
         let mut stride = stride as f32;
@@ -1350,7 +1350,7 @@ impl StudioSpike {
                             .iter()
                             .find(|(id, _)| *id == current)
                             .map(|(_, key)| *key)
-                            .unwrap_or("audio.rampModeFrame")))
+                            .unwrap_or("audio.rampModeSample")))
                         .width(w)
                         .truncate()
                         .show_ui(ui, |ui| {
@@ -1548,7 +1548,8 @@ fn crossover_info(crossover: Option<&serde_json::Value>) -> String {
     }
 }
 
-/// The backend list the engine published, or the four built-in ids.
+/// The backend list the engine published, or the built-in ones
+/// ([`crate::model::backends::BUILTIN_BACKENDS`]).
 pub(crate) fn backend_list(available: &serde_json::Value) -> Vec<(String, String)> {
     if let Some(list) = available.as_array().filter(|l| !l.is_empty()) {
         return list
@@ -1564,27 +1565,17 @@ pub(crate) fn backend_list(available: &serde_json::Value) -> Vec<(String, String
             })
             .collect();
     }
-    [
-        ("vbap", "VBAP"),
-        ("barycenter", "Barycenter"),
-        ("experimental_distance", "Distance"),
-        ("hybrid", "Hybrid"),
-    ]
-    .into_iter()
-    .map(|(id, label)| (id.to_owned(), label.to_owned()))
-    .collect()
+    crate::model::backends::BUILTIN_BACKENDS
+        .iter()
+        .map(|&(id, label)| (id.to_owned(), label.to_owned()))
+        .collect()
 }
 
 /// `backendLabel`: the built-in names, or the raw id.
 fn backend_label(id: &str) -> String {
-    match id {
-        "vbap" => "VBAP",
-        "barycenter" => "Barycenter",
-        "experimental_distance" => "Distance",
-        "hybrid" => "Hybrid",
-        other => other,
-    }
-    .to_owned()
+    crate::model::backends::builtin_backend_label(id)
+        .unwrap_or(id)
+        .to_owned()
 }
 
 /// Which plugin a generated parameter form edits, and so where an edit goes.

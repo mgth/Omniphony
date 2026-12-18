@@ -27,6 +27,14 @@ impl Default for HostCapabilities {
     }
 }
 
+/// Control-thread state relevant to a measurement. Normal stream startup,
+/// device enumeration and status telemetry must not invalidate its configuration.
+#[derive(Debug, Default, PartialEq)]
+pub struct MeasurementHostState {
+    pub configuration: serde_json::Value,
+    pub unavailable_reason: Option<String>,
+}
+
 pub trait HostControlHandler: Send + Sync {
     /// What the capabilities handshake says of this host
     /// (`/omniphony/state/capabilities`): clients show the controls that
@@ -57,12 +65,30 @@ pub trait HostControlHandler: Send + Sync {
         0
     }
 
+    /// Settings and faults that can invalidate a measurement. Hosts that
+    /// distinguish settings from telemetry override this; the default retains
+    /// conservative invalidation on any host state change.
+    fn measurement_state(&self) -> MeasurementHostState {
+        MeasurementHostState {
+            configuration: self.state_generation().into(),
+            unavailable_reason: None,
+        }
+    }
+
     // ── Host-declared options (`renderer::options::HostOptionSpec` rows) ──
     //
     // Each a one-line call to the `renderer::options::host_*` helpers over
     // the host's static rows. The defaults declare none, so a host that owns
     // no settings (or the embedded engine, which registers no host) needs
     // nothing here.
+
+    /// Why a client on another machine may not send `msg` to this host, if it
+    /// may not: one of this host's own addresses (a JSON patch, an option's
+    /// dedicated address) writing an option [`crate::remote_policy`] keeps
+    /// local. The generic setters are checked by the policy itself.
+    fn remote_refusal(&self, _addr: &str, _msg: &OscMessage) -> Option<String> {
+        None
+    }
 
     /// The kind of this host's option `key` — how `/control/options` knows
     /// how many arguments its value takes. `None`: not one of this host's.

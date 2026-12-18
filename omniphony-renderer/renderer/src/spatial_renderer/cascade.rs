@@ -148,22 +148,18 @@ pub(super) fn reseed_interp_on_width_change(
         return;
     }
     for state in channel_states {
-        state.interp_prev_gains.clear();
+        state.last_block_gains.clear();
     }
     *last_mix_num_speakers = mix_width;
 }
 
 /// What the BRIR loader keeps resident for the live selection: every
 /// measured head orientation when the listener is tracked (an explicit
-/// choice, else whether a head-tracking OSC address is configured), a
-/// single one otherwise — the whole set's memory versus one orientation's.
+/// choice, else whether head tracking is in use: an OSC address with the
+/// `osc` source, or a helper source), a single one otherwise — the whole
+/// set's memory versus one orientation's.
 pub(super) fn brir_load_options(b: &BinauralLiveParams) -> BrirLoadOptions {
-    let tracked = b.brir.head_tracking.unwrap_or_else(|| {
-        b.tracking
-            .address
-            .as_deref()
-            .is_some_and(|a| !a.trim().is_empty())
-    });
+    let tracked = b.brir.head_tracking.unwrap_or_else(|| b.tracking.in_use());
     BrirLoadOptions {
         orientations: if tracked {
             OrientationSelection::All

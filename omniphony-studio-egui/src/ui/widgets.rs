@@ -20,7 +20,7 @@ pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
         response.mark_changed();
     }
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, label)
+        egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), *on, label)
     });
     if ui.is_rect_visible(rect) {
         let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
@@ -509,11 +509,55 @@ pub fn value_slider(
     step: f64,
     format: impl Fn(f32) -> String,
 ) -> bool {
-    slider_row(ui, label, None, value, range, step, format)
+    slider_row(ui, label, None, value, range, step, format, None, false)
 }
 
 /// `value_slider` whose label opens `help`.
 pub fn value_slider_help<'h>(
+    ui: &mut Ui,
+    label: &str,
+    help: impl Into<Help<'h>>,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f64,
+    format: impl Fn(f32) -> String,
+) -> bool {
+    value_slider_help_inactive(ui, label, help, value, range, step, format, None)
+}
+
+/// `value_slider_help` whose value, while `inactive` gives a reason, acts on
+/// nothing: the readout is struck through and its hover says why. The slider
+/// still moves the value, which takes effect once the reason is gone.
+#[allow(clippy::too_many_arguments)]
+pub fn value_slider_help_inactive<'h>(
+    ui: &mut Ui,
+    label: &str,
+    help: impl Into<Help<'h>>,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f64,
+    format: impl Fn(f32) -> String,
+    inactive: Option<&str>,
+) -> bool {
+    let help = help.into();
+    let changed = slider_row(
+        ui,
+        label,
+        Some(Trigger::Card(help)),
+        value,
+        range,
+        step,
+        format,
+        inactive,
+        false,
+    );
+    super::help::card(ui, help);
+    changed
+}
+
+/// `value_slider_help` on a logarithmic track, for a value that spans
+/// decades and wants precision at its low end (40 ms to 5 s).
+pub fn log_slider_help<'h>(
     ui: &mut Ui,
     label: &str,
     help: impl Into<Help<'h>>,
@@ -531,11 +575,14 @@ pub fn value_slider_help<'h>(
         range,
         step,
         format,
+        None,
+        true,
     );
     super::help::card(ui, help);
     changed
 }
 
+#[allow(clippy::too_many_arguments)]
 fn slider_row(
     ui: &mut Ui,
     label: &str,
@@ -544,6 +591,8 @@ fn slider_row(
     range: std::ops::RangeInclusive<f32>,
     step: f64,
     format: impl Fn(f32) -> String,
+    inactive: Option<&str>,
+    logarithmic: bool,
 ) -> bool {
     let label_width = egui::WidgetText::from(label)
         .into_galley(
@@ -556,19 +605,23 @@ fn slider_row(
         .x;
     let full_track = ui.spacing().slider_width;
     labelled(ui, label.into(), None, help, |ui| {
-        ui.add_sized(
+        let mut readout = egui::RichText::new(format(*value)).monospace();
+        readout = if inactive.is_some() {
+            readout.strikethrough().color(theme::TEXT_MUTED)
+        } else {
+            readout.color(theme::TEXT_STRONG)
+        };
+        let readout = ui.add_sized(
             vec2(64.0, ui.spacing().interact_size.y),
-            egui::Label::new(
-                egui::RichText::new(format(*value))
-                    .monospace()
-                    .color(theme::TEXT_STRONG),
-            ),
+            egui::Label::new(readout),
         );
+        if let Some(reason) = inactive {
+            readout.on_hover_text(reason);
+        }
         let room = ui.available_width() - label_width - ui.spacing().item_spacing.x;
         ui.spacing_mut().slider_width = room.clamp(MIN_TRACK, full_track.max(MIN_TRACK));
-        let response = stepped(egui::Slider::new(value, range), step)
-            .show_value(false)
-            .ui(ui);
+        let slider = egui::Slider::new(value, range).logarithmic(logarithmic);
+        let response = stepped(slider, step).show_value(false).ui(ui);
         name_control(&response, label);
         response.changed()
     })
@@ -1265,12 +1318,7 @@ pub fn choice_cards<T: PartialEq + Clone>(
             let active = option.value == *current;
             let (rect, response) = ui.allocate_exact_size(plan.size, Sense::click());
             response.widget_info(|| {
-                egui::WidgetInfo::selected(
-                    egui::WidgetType::RadioButton,
-                    enabled,
-                    active,
-                    option.name,
-                )
+                egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, active, option.name)
             });
             if response.clicked() && !active {
                 picked = Some(option.value.clone());
@@ -1464,7 +1512,7 @@ mod accessibility_tests {
                 .unwrap()
                 .1
         };
-        assert_eq!(node("Mesures audio").role(), Role::CheckBox);
+        assert_eq!(node("Mesures audio").role(), Role::Switch);
         assert_eq!(node("Mesures audio").toggled(), Some(Toggled::True));
         assert!(node("Mesures audio").supports_action(Action::Click));
         for label in ["Gain", "Rayon"] {
@@ -1931,5 +1979,54 @@ mod tests {
             ButtonProgress::Busy,
             centre
         ));
+    }
+}
+
+#[cfg(test)]
+mod inactive_slider_tests {
+    use super::value_slider_help_inactive;
+
+    /// Whether the readout `text` was painted struck through, `None` when it
+    /// was not painted at all.
+    fn struck(inactive: Option<&str>, text: &str) -> Option<bool> {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let mut value = 0.5;
+            value_slider_help_inactive(
+                ui,
+                "Gain",
+                "help.speaker.gain",
+                &mut value,
+                0.0..=2.0,
+                0.01,
+                |_| text.to_owned(),
+                inactive,
+            );
+        });
+        output.textures_delta.clear();
+        fn find(shape: &egui::Shape, text: &str) -> Option<bool> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(
+                    t.galley
+                        .job
+                        .sections
+                        .iter()
+                        .all(|s| s.format.strikethrough.width > 0.0),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, text)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| find(&clipped.shape, text))
+    }
+
+    /// A gain that acts on nothing is struck through; an active one is not.
+    #[test]
+    fn an_inactive_readout_is_struck_through() {
+        assert_eq!(struck(None, "-6.0 dB"), Some(false));
+        assert_eq!(struck(Some("skipped"), "-6.0 dB"), Some(true));
     }
 }

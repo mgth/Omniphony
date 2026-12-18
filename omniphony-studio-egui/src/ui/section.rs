@@ -79,7 +79,7 @@ pub struct Section<'a> {
 /// Where the header row's rect of the last frame is kept, so the "i" can be
 /// shown for a pointer anywhere on the row.
 fn row_id(section: &str) -> egui::Id {
-    egui::Id::new(("section-header-row", section))
+    egui::Id::unique(("section-header-row", section))
 }
 
 /// Where a header toggle leaves its click for the caller to pick up.
@@ -90,11 +90,11 @@ fn row_id(section: &str) -> egui::Id {
 pub type OpenStates = std::collections::BTreeMap<String, bool>;
 
 fn open_states_id() -> egui::Id {
-    egui::Id::new("section-open-states")
+    egui::Id::unique("section-open-states")
 }
 
 fn open_states_changed_id() -> egui::Id {
-    egui::Id::new("section-open-states-changed")
+    egui::Id::unique("section-open-states-changed")
 }
 
 /// Hand the saved open sections to the widgets, before the first frame.
@@ -114,11 +114,11 @@ pub fn take_changed_open_states(ctx: &egui::Context) -> Option<OpenStates> {
 }
 
 fn toggle_id(section: &str) -> egui::Id {
-    egui::Id::new(("section-header-toggle", section))
+    egui::Id::unique(("section-header-toggle", section))
 }
 
 fn open_request_id(section: &str) -> egui::Id {
-    egui::Id::new(("section-open-request", section))
+    egui::Id::unique(("section-open-request", section))
 }
 
 /// Ask a section to open on its next frame, from outside its panel (the

@@ -26,6 +26,18 @@ reflections and the reverb send are expressed relative to it, so their ratio
 to the direct sound falls with distance the way it does in a room, and the
 air absorption dulls far sources.
 
+The ITD is a fraction of a sample almost everywhere off the median plane.
+The per-ear delay reads that fraction through a 12-tap Kaiser-windowed sinc
+(flat within 0.1 dB to 18 kHz at 48 kHz), not by linear interpolation, which
+low-passed the shadowed ear by 1 dB at 8 kHz and up to 6 dB at 16 kHz,
+varying with direction (#891). The interpolator looks 5 samples ahead, so the
+HRTF paths are 5 samples (~0.1 ms at 48 kHz) behind their input; the
+reflections keep their place behind the direct sound, the direct
+(`spatialize: false`) feed is delayed by the same 5 samples, and the delay is
+reported to the host with the rest of the output latency. The kernels are
+tabulated at 1/256 sample and blended between neighbours, so the output is
+continuous in the delay.
+
 Measured cost: ~0.09 ms per 40-sample block for a 16-channel Atmos stream
 (~11 % of the realtime budget), reflections included.
 
@@ -97,11 +109,13 @@ smaller.
 | `hrir_source` | `saf` | `saf`/`kemar` (embedded measured KEMAR), `synthetic` (analytic head shadow), `sofa` (personalised set, needs the `sofa` build feature), `brir` (a measured room, see *Room responses* below; same build feature) |
 | `hrtf_sofa_path` | — | SOFA file used when `hrir_source: sofa`; kept while another source is selected, and reopened by a bare `sofa` |
 | `brir_sofa_path` | — | SOFA room-response file used when `hrir_source: brir`; kept while another source is selected, and reopened by a bare `brir` |
-| `brir_head_tracking` | — | keep every measured head orientation of the BRIR resident. Unset: follows `head_tracking.osc_address` (orientations are loaded when it is set, a single one otherwise) |
+| `brir_head_tracking` | — | keep every measured head orientation of the BRIR resident. Unset: follows head tracking (orientations are loaded while it is in use: `head_tracking.osc_address` set with the `osc` source, or the `nx` or `sony` source; a single one otherwise) |
 | `brir_max_length_s` | `2.0` | longest response kept, seconds (`0` = whole responses) |
 | `brir_tail_floor_db` | `60` | decibels below a response's total energy at which its tail is cut |
 | `head_tracking.osc_address` | — | OSC address carrying the orientation (empty disables tracking) |
 | `head_tracking.format` | `auto` | `auto` / `quat` / `rotvec` / `euler` |
+| `head_tracking.source` | `osc` | `osc` (the address above), `nx` or `sony` (tracker hardware through the `omniphony-tracker` helper, which the engine starts while one of them is selected with the binaural output; OSC poses are then ignored). A value this build does not know is kept in the file until a source is chosen. Saved with the Save button, like every render setting |
+| `head_tracking.sony_port` | `4243` | UDP port of the Sony Head Tracker app (`sony` source); a stored value out of [1, 65535] is brought into it |
 | `reflections.enabled` | `false` | shoebox early reflections (externalization) |
 | `reflections.room_width_m` | `4.0` | room extent, x (clamped 1–20 m). The three extents are minimums: the room grows to contain the scene (see *Scale* below) |
 | `reflections.room_depth_m` | `5.0` | room extent, y |
@@ -189,6 +203,22 @@ follow the same reading (the cartesian columns stay the room position).
 
 ## Head tracking
 
+`head_tracking.source` says where poses come from. `osc` (the default) is
+described below. `nx` (Waves Nx Head Tracker) and `sony` (Sony's Head Tracker
+app) are read by the `omniphony-tracker` helper, which the engine starts,
+restarts and stops itself while one of them is selected with the binaural
+output, and whose state it publishes as `binaural.tracking.helper`. Under
+them OSC poses are ignored, and a recenter or calibration step is refused
+(answered `not_applied`) until the helper has sent a pose. The helper is found where it is
+installed (next to the executable, next to the engine library, the
+folder of `$ORENDER_LIBRARY`, the per-user engine directory, then
+`PATH`) or at the full path in the environment variable
+`ORENDER_TRACKER_HELPER`; there is no setting for it (see the
+[control contract](../docs/osc-control-contract.md#tracker-helper)).
+Changing the source, the OSC
+address under `osc` or the Sony port under `sony` returns the head to the
+front unless the pose was set by hand.
+
 Any app or device that sends an orientation over OSC works; the address and
 format are free. The reference setup is the Android app **Sensors2OSC** with
 the phone strapped to the headband:
@@ -198,16 +228,21 @@ the phone strapped to the headband:
    filtering adds 20–50 ms of latency and drifts near magnets (headphone
    drivers qualify). Game Rotation Vector is gyro+accelerometer only and
    tracks with no perceptible lag.
-2. Point it at the renderer's OSC port (default `9000`) and set
+2. Open the renderer's OSC port to the network: it listens on loopback
+   only by default. Set `render.osc_bind: 0.0.0.0` in the config (or pass
+   `--osc-bind 0.0.0.0`). A remote sender can then drive the live controls,
+   head tracking included, but never the ones that touch files or the
+   process (see `OSC_PROTOCOL.md`, *Listening address*).
+3. Point the app at the renderer's OSC port (default `9000`) and set
    `head_tracking.osc_address: /gamerotationvector` (`format: auto` handles
    the 4/5-float quaternion payload).
-3. If the renderer sees nothing while `tcpdump` does, check the host
-   firewall: incoming UDP on the OSC port must be allowed.
-4. Put the headphones on, look at the screen, press **Recenter** (Studio
+4. If the renderer sees nothing while `tcpdump` does, check `osc_bind`, then
+   the host firewall: incoming UDP on the OSC port must be allowed.
+5. Put the headphones on, look at the screen, press **Recenter** (Studio
    panel or `/omniphony/control/head/recenter`). That direction becomes
    "front".
-5. If the scene rotates the wrong way, toggle **Invert rotation**.
-6. If it rotates about the wrong axis — the phone is strapped on in some
+6. If the scene rotates the wrong way, toggle **Invert rotation**.
+7. If it rotates about the wrong axis — the phone is strapped on in some
    other orientation than "screen up, top forward" — run the **axis
    calibration** (Studio button **Calibrate axes**, or
    `/omniphony/control/head/calibrate` with `front`, `left`, `up`): look
@@ -258,15 +293,17 @@ render:
 
 How it renders:
 
-- **The virtual-speaker path is implied.** A room response only knows its
-  loudspeakers, so the programme is first mixed onto the app's speaker layout
-  as a virtual room (the cascaded mode, whatever `mode` says), then each
-  virtual speaker is convolved with the pair measured from the set's nearest
-  loudspeaker. A channel whose label matches a virtual speaker is routed to
-  it directly, without panning: a 7.1.4 stream on a BRIR measured on a 7.1.4
-  array reaches the ears exactly as the measurement did. Configure the
-  speaker layout to match the set's loudspeakers for that; mismatches beyond
-  10° and loudspeakers shared by several virtual speakers are logged.
+- **The virtual-speaker path is implied, on the set's own loudspeakers.** A
+  room response only knows its loudspeakers, so the programme is first mixed
+  onto them as a virtual room (the cascaded mode, whatever `mode` says), then
+  each one is convolved with the pair measured from it. The layout is the
+  file's (#777), placed in the measured room (see *Enabling it*
+  above), not the app's speaker layout: that one is kept but unused, and its
+  per-speaker gain, mute, delay and bands do not apply. Each loudspeaker
+  within 20° of a standard position takes that position's label, so a channel
+  whose label matches is routed to it directly, without panning: a 7.1.4
+  stream on a BRIR measured on a 7.1.4 array reaches the ears exactly as the
+  measurement did.
 - **Nothing else is added**: no ITD model, air absorption, reflections or
   reverb — they are in the measurement. The LFE keeps its direct feed to
   both ears.
@@ -376,13 +413,24 @@ How it renders:
 - **Scale**: `unit_scale_m` sets how far "1 ADM unit" is in metres. At the
   default 1.0 the far wall of the mix is one metre from your nose — try 3–4
   for a room-sized stage. The reflection room grows on its own to contain
-  the scene: each half-extent is floored at `unit_scale_m + 0.35 m` (6.7 m
-  on every axis at a scale of 3, capped at 20 m), so the dimensions you set
-  are a minimum — a room smaller than the scene it holds has no physical
-  reading. Past the 20 m cap the image-source model pulls a source that
-  sits outside the room back inside before mirroring it, which keeps the
-  geometry valid but puts the reflections where the wall is, not where the
-  object is.
+  the scene, with 0.35 m between the scene and every side wall and the
+  ceiling: it is scaled *uniformly*, keeping its proportions, until the
+  scene fits or its longest side reaches 20 m, and only then are the sides
+  still too short raised one by one (the default 4 × 5 × 2.7 m holds the
+  scene as it is at a scale of 1 and becomes 6.7 × 8.4 × 4.55 m at a scale
+  of 3). Flooring each side on its own made a cube of most rooms, and a
+  cube puts the side walls', floor's and ceiling's echoes on one delay. The
+  dimensions you set are a minimum — a room smaller than the scene it holds
+  has no physical reading. The listener is centred across the room, with
+  their ears 1.2 m above the floor whatever the scale (lower in a room
+  under 2.7 m high, never at mid-height): the room grows upwards, the floor
+  bounce stays an early reflection, and the floor and ceiling echoes of a
+  source at ear height do not coincide. The floor is not lowered for the
+  bottom half of the scene, so a source more than about 1.15 m below the
+  ears is lifted to the floor. Past the 20 m cap the image-source
+  model pulls a source that sits outside the room back inside before
+  mirroring it, which keeps the geometry valid but puts the reflections
+  where the wall is, not where the object is.
 - **ITD fit**: `head_radius_m` defaults to a KEMAR-ish 8.75 cm. If
   localisation feels smeared, measure ear-to-ear width and set half of it.
 - **HRTF**: the embedded measured KEMAR (`saf`) is the best generic default —
@@ -459,6 +507,8 @@ carry no license at all). Accordingly:
 | `/omniphony/control/head/tracking/format` | `s` | `auto\|quat\|rotvec\|euler` |
 | `/omniphony/control/head/tracking/smoothing` | `f` (0–0.99) | pose smoothing |
 | `/omniphony/control/head/tracking/invert` | `i` (bool) | mirror the rotation |
+| `/omniphony/control/head/tracking/source` | `s` | `osc\|nx\|sony` |
+| `/omniphony/control/head/tracking/sony_port` | `i` (1–65535) | Sony Head Tracker app port |
 
 State broadcast: the `binaural` object inside `/omniphony/state/renderer`
 (10 Hz when the pose moves) — including `reflections.roomEffectiveM`, the

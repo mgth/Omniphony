@@ -17,19 +17,23 @@ use runtime_control::osc::{
 };
 use runtime_control::osc::{
     parse_bool_arg, parse_f32_arg, parse_nonnegative_u32_arg, parse_positive_u32_arg,
+    parse_string_arg,
 };
 use runtime_control::osc_contract;
+use runtime_control::remote_policy::Role;
 
 use super::client_registry::OscClientRegistry;
 use super::export::{broadcast_live_state, export_current_layout, save_live_config};
 use super::gaintable::GaintableCache;
+use super::hrtf_upload::{self, Begin, End, HrtfUpload};
 use super::peer::Peer;
 use super::recompute::trigger_layout_recompute;
 use super::transport::{
-    broadcast_blob, broadcast_fff, broadcast_float, broadcast_int, broadcast_string,
-    resolve_register_addr, send_diag_state, send_message_to_client, send_metering_state,
-    send_update_to_client,
+    broadcast_args, broadcast_blob, broadcast_fff, broadcast_float, broadcast_int,
+    broadcast_string, resolve_register_addr, send_diag_state, send_message_to_client,
+    send_metering_state, send_update_to_client,
 };
+use runtime_control::file_upload::{self, FileUpload};
 
 /// What became of a control message, for its sender
 /// ([`osc_contract::STATE_CONTROL_ERROR`]).
@@ -40,6 +44,9 @@ pub(crate) enum ControlOutcome {
     Handled,
     /// Its handler refused it, for this reason.
     Invalid(String),
+    /// Well formed, but its handler could not apply it now, for this reason
+    /// ([`osc_contract::CONTROL_ERROR_NOT_APPLIED`]).
+    NotApplied(String),
     /// No handler took it.
     Unhandled,
     /// Refused because of who sent it, for this reason
@@ -67,6 +74,8 @@ pub(crate) struct Dispatch<'a> {
     control: &'a Arc<RendererControl>,
     host: Option<&'a Arc<dyn HostControlHandler>>,
     realtime_seq: &'a mut RealtimeSeqState,
+    hrtf_upload: &'a mut HrtfUpload<Peer>,
+    store_upload: &'a mut FileUpload<Peer>,
     socket: &'a Arc<UdpSocket>,
     clients: &'a Arc<OscClientRegistry>,
     gaintable_cache: &'a Arc<GaintableCache>,
@@ -134,6 +143,22 @@ pub(crate) static ENGINE_COMMANDS: &[Command<EngineHandler>] = &[
     Command::exact(osc_contract::CONTROL_BACKEND_FILE_LIST, backend_file_list),
     Command::exact(osc_contract::CONTROL_BACKEND_FILE_PUT, backend_file_put),
     Command::exact(osc_contract::CONTROL_LAYOUT_EXPORT, layout_export),
+    Command::exact(
+        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
+        hrtf_upload_begin,
+    ),
+    Command::exact(
+        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK,
+        hrtf_upload_chunk,
+    ),
+    Command::exact(
+        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
+        hrtf_upload_end,
+    ),
+    Command::exact(osc_contract::CONTROL_FILE_UPLOAD_BEGIN, file_upload_begin),
+    Command::exact(osc_contract::CONTROL_FILE_UPLOAD_CHUNK, file_upload_chunk),
+    Command::exact(osc_contract::CONTROL_FILE_UPLOAD_END, file_upload_end),
+    Command::exact(osc_contract::CONTROL_FILE_LIST, file_list),
     Command::any(
         &[
             osc_contract::CONTROL_PROFILE_SWITCH,
@@ -144,6 +169,522 @@ pub(crate) static ENGINE_COMMANDS: &[Command<EngineHandler>] = &[
         profile,
     ),
 ];
+
+/// SOFA upload, for a Studio that does not share a filesystem with the
+/// renderer: see [`super::hrtf_upload`] for the transfer, whose it is and how
+/// it ends. Every refusal is answered to its sender; giving a transfer up is
+/// not one.
+fn hrtf_upload_begin(d: &mut Dispatch) -> ControlOutcome {
+    let name = parse_string_arg(d.msg.args.first()).unwrap_or_default();
+    let total = match d.msg.args.get(1) {
+        Some(OscType::Int(total)) => i64::from(*total),
+        _ => 0,
+    };
+    match d.hrtf_upload.begin(d.src.clone(), &name, total) {
+        Begin::Started {
+            name,
+            total,
+            replaced,
+        } => {
+            if let Some(replaced) = replaced {
+                log::warn!(
+                    "hrtf upload of {} dropped: replaced by a new upload from {}",
+                    replaced.name,
+                    if replaced.own {
+                        "its client"
+                    } else {
+                        "another client"
+                    }
+                );
+            }
+            log::info!("hrtf upload started: {name} ({total} bytes) from {}", d.src);
+            ControlOutcome::Handled
+        }
+        // A fixed reason: the name is the sender's, of any length, and a
+        // reply that carried it could outgrow what the transport takes.
+        Begin::BadName { .. } => ControlOutcome::invalid(format!(
+            "not a .sofa file name of at most {} bytes",
+            hrtf_upload::MAX_NAME_BYTES
+        )),
+        Begin::BadSize { .. } => ControlOutcome::invalid(format!(
+            "not a file size from 1 to {} bytes: {total}",
+            hrtf_upload::MAX_BYTES
+        )),
+    }
+}
+
+/// What a sender is told of a chunk or an `end` when the open transfer is
+/// another client's.
+const UPLOAD_NOT_OWNER: &str = "another client's upload is in progress: it is not this sender's";
+const UPLOAD_NONE: &str = "no upload in progress";
+
+fn hrtf_upload_chunk(d: &mut Dispatch) -> ControlOutcome {
+    let (Some(OscType::Int(seq)), Some(OscType::Blob(data))) =
+        (d.msg.args.first(), d.msg.args.get(1))
+    else {
+        return ControlOutcome::invalid("expected a sequence number and a blob");
+    };
+    let Ok(seq) = u32::try_from(*seq) else {
+        return ControlOutcome::invalid(format!("not a sequence number: {seq}"));
+    };
+    match d.hrtf_upload.chunk(d.src, seq, data) {
+        hrtf_upload::Chunk::Accepted => ControlOutcome::Handled,
+        hrtf_upload::Chunk::NoTransfer => ControlOutcome::invalid(UPLOAD_NONE),
+        hrtf_upload::Chunk::NotOwner => ControlOutcome::NotAllowed(UPLOAD_NOT_OWNER.into()),
+        hrtf_upload::Chunk::Aborted => {
+            log::info!("hrtf upload aborted: chunk {seq} out of sequence or oversize");
+            ControlOutcome::invalid(format!(
+                "chunk {seq} is out of sequence or past the announced size: upload dropped"
+            ))
+        }
+    }
+}
+
+fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
+    // A negative count gives the transfer up: nothing received matches it.
+    // Three outcomes: the owner's upload is dropped (handled); nothing is in
+    // progress, so nothing is done (handled); another sender's upload is in
+    // progress, and it is not this one's to give up (not allowed).
+    let chunks = match d.msg.args.first() {
+        Some(OscType::Int(chunks)) => u32::try_from(*chunks).ok(),
+        _ => return ControlOutcome::invalid("expected a chunk count"),
+    };
+    let mut effects = ControlEffects::default();
+    match d.hrtf_upload.end(d.src, chunks) {
+        End::Complete { name, segments } => {
+            // The active config's directory, as for the stores.
+            let config_dir = stores_config_dir(d.control);
+            let dir = config_dir
+                .as_deref()
+                .map(|dir| {
+                    renderer::managed_files::store_dir(dir, renderer::managed_files::Store::Hrtf)
+                })
+                .unwrap_or_else(|| PathBuf::from("hrtf"));
+            match write_hrtf_file(&dir, &name, &segments) {
+                Ok(file) => {
+                    // The copy in memory goes before the engine loads the file.
+                    drop(segments);
+                    // The source it selects may be the one live already (the
+                    // same name uploaded again): read anew, as from a store
+                    // upload.
+                    reload_replaced_file(
+                        d.control,
+                        config_dir.as_deref(),
+                        renderer::managed_files::Store::Hrtf,
+                        &file,
+                    );
+                    let path = file.to_string_lossy().into_owned();
+                    let source = renderer::binaural::HrirSource::Sofa(path.clone());
+                    let mut live = d.control.live.write();
+                    renderer::options::remember_hrir_file(&mut live.binaural, &source);
+                    live.binaural.hrir_source = source;
+                    drop(live);
+                    effects.mark_dirty = true;
+                    effects.log_message = Some(format!("hrtf upload complete, activated: {path}"));
+                }
+                Err(e) => {
+                    log::warn!("hrtf upload write failed: {e}");
+                    return ControlOutcome::invalid(format!(
+                        "upload received but not written, nothing selected: {e}"
+                    ));
+                }
+            }
+        }
+        End::Incomplete {
+            received,
+            total,
+            chunks,
+            expected_chunks: None,
+        } => {
+            log::info!(
+                "hrtf upload given up by its client, dropped: {received}/{total} bytes, \
+                 {chunks} chunks"
+            );
+            return ControlOutcome::Handled;
+        }
+        End::Incomplete {
+            received,
+            total,
+            chunks,
+            expected_chunks: Some(expected),
+        } => {
+            let reason = format!(
+                "upload incomplete, dropped: {received}/{total} bytes, {chunks}/{expected} chunks"
+            );
+            log::info!("hrtf {reason}");
+            return ControlOutcome::invalid(reason);
+        }
+        End::NotOwner => return ControlOutcome::NotAllowed(UPLOAD_NOT_OWNER.into()),
+        // Giving up what is no longer there is done.
+        End::NoTransfer if chunks.is_none() => return ControlOutcome::Handled,
+        End::NoTransfer => return ControlOutcome::invalid(UPLOAD_NONE),
+    }
+    apply_control_effects(
+        effects,
+        d.control,
+        d.host,
+        d.socket,
+        d.clients,
+        d.gaintable_cache,
+    )
+}
+
+/// Write a received upload, in order, as `dir/name`: to a file of its own
+/// first, which takes the name only once it is whole. A failed write leaves
+/// the file of that name as it was, and two listeners writing the same name
+/// (a second engine on this machine) never mix their bytes: the file is one
+/// upload's, whole. The name is taken by a rename, so what was there is
+/// replaced, not rewritten (a link is not written through).
+///
+/// A rename asks nothing of the file it replaces, only of the directory, so
+/// what rewriting a file in place would have respected is asked here: a file
+/// already there that the engine may not write is not replaced, and the one
+/// that takes its place has its access permissions, from before the first
+/// byte is written to it — less those of its owner or its group when the new
+/// file's is not the same (a file made by another user, or for another
+/// group: the same bits would then open it to other people).
+fn write_hrtf_file(dir: &Path, name: &str, segments: &[Vec<u8>]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(name);
+    let replaced = replaceable(&path)?;
+    let (partial, mut file) = create_partial(dir, replaced.as_ref())?;
+    let written = (|| {
+        for segment in segments {
+            file.write_all(segment)?;
+        }
+        drop(file);
+        std::fs::rename(&partial, &path)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e);
+    }
+    Ok(path)
+}
+
+/// The regular file at `path`, which an upload is about to replace; `None`
+/// when nothing is there, or something that is not a regular file (a link, a
+/// directory: the rename then decides). An error when the file is there and
+/// the engine may not write it — asked by opening it for writing, which
+/// changes nothing of it.
+fn replaceable(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    let existing = match std::fs::symlink_metadata(path) {
+        Ok(existing) if existing.is_file() => existing,
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    std::fs::OpenOptions::new().write(true).open(path)?;
+    Ok(Some(existing))
+}
+
+/// The access bits of the file that replaces one of mode `replaced`: the
+/// same, except that bits granted to an owner or a group that are not the
+/// new file's are not handed to the new file's. Its owner can always read
+/// and write it.
+#[cfg(unix)]
+fn access_kept(replaced: u32, same_owner: bool, same_group: bool) -> u32 {
+    // The access bits only: not what makes a file run as its owner.
+    let mut access = replaced & 0o777;
+    if !same_owner {
+        access = (access & 0o077) | 0o600;
+    }
+    if !same_group {
+        access &= !0o070;
+    }
+    access
+}
+
+/// A file of this call's own in `dir`, for an upload to be written to before
+/// it takes its name: never one that is already there (what a killed engine
+/// of the same process id left, another engine's in progress), so the next
+/// free name is taken instead. Short, whatever the upload's name, and not a
+/// `.sofa`: never listed, never loaded.
+///
+/// With `replaced`, the file it will replace, it is created readable by its
+/// owner alone and given that file's access permissions ([`access_kept`])
+/// before anything is written to it: at no time is it open to anyone the
+/// replaced file is closed to.
+fn create_partial(
+    dir: &Path,
+    replaced: Option<&std::fs::Metadata>,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+    let (partial, file) = loop {
+        let partial = dir.join(format!(
+            ".upload-{}-{}.part",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if replaced.is_some() {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
+        match options.open(&partial) {
+            Ok(file) => break (partial, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
+    #[cfg(unix)]
+    if let Some(replaced) = replaced {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let given = file.metadata().and_then(|mine| {
+            let access = access_kept(
+                replaced.mode(),
+                mine.uid() == replaced.uid(),
+                mine.gid() == replaced.gid(),
+            );
+            file.set_permissions(std::fs::Permissions::from_mode(access))
+        });
+        if let Err(e) = given {
+            drop(file);
+            let _ = std::fs::remove_file(&partial);
+            return Err(e);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = replaced;
+    Ok((partial, file))
+}
+
+/// The listener waited `wait` for a packet, which it has not dispatched yet:
+/// drop the upload it waited [`hrtf_upload::IDLE_TIMEOUT`] for in all. Told
+/// of every wait, so other clients' traffic does not keep a dead upload
+/// alive (short of a listener so loaded that it never waits at all).
+pub(crate) fn hrtf_upload_waited(upload: &mut HrtfUpload<Peer>, wait: std::time::Duration) {
+    log_expired_upload(upload.waited(wait));
+}
+
+/// A stream connection closed, and everything it sent has been dispatched
+/// (its reader queues this behind the last packet it read): drop its upload.
+pub(crate) fn hrtf_upload_peer_closed(upload: &mut HrtfUpload<Peer>, peer: &Peer) {
+    log_expired_upload(upload.closed(peer));
+}
+
+fn log_expired_upload(expired: Option<hrtf_upload::Expired>) {
+    if let Some(expired) = expired {
+        let why = match expired.why {
+            hrtf_upload::Expiry::Idle => "nothing received for too long",
+            hrtf_upload::Expiry::OwnerGone => "its client disconnected",
+        };
+        log::warn!(
+            "hrtf upload of {} dropped at {}/{} bytes: {why}",
+            expired.name,
+            expired.received,
+            expired.total
+        );
+    }
+}
+
+/// Upload into one of the engine's stores (`runtime_control::file_upload`,
+/// which says whose a transfer is and how it ends). The outcome of a
+/// transfer is published to every client on `/state/file/upload`; a chunk
+/// or an `end` that is not for the sender's own transfer is refused to it,
+/// and changes nothing.
+fn file_upload_begin(d: &mut Dispatch) -> ControlOutcome {
+    let effects = d.store_upload.begin(
+        d.src.clone(),
+        d.msg,
+        stores_config_dir(d.control).as_deref(),
+    );
+    d.apply(effects)
+}
+
+/// The directory the stores are under: next to this engine's config
+/// (`RendererControl::stores`), which is also where its stages look a
+/// selected name up. Never another engine's of the same process.
+fn stores_config_dir(control: &RendererControl) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_STORES_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Some(dir);
+    }
+    control.stores().dir()
+}
+
+/// Where the listeners started by a test that holds the tests' serial lock
+/// keep their stores, instead of the user's configuration.
+#[cfg(test)]
+pub(crate) static TEST_STORES_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+fn file_upload_chunk(d: &mut Dispatch) -> ControlOutcome {
+    match d.store_upload.chunk(d.src, d.msg) {
+        Ok(effects) => d.apply(effects),
+        Err(refusal) => file_upload_refused(refusal),
+    }
+}
+
+fn file_upload_end(d: &mut Dispatch) -> ControlOutcome {
+    match d.store_upload.end(d.src, d.msg) {
+        Ok(ended) => {
+            if let Some(stored) = &ended.stored {
+                // Names resolved as the stages resolve them now: against
+                // this engine's stores where they are now.
+                let dir = stores_config_dir(d.control);
+                reload_replaced_file(d.control, dir.as_deref(), stored.store, &stored.file);
+            }
+            d.apply(ended.effects)
+        }
+        Err(refusal) => file_upload_refused(refusal),
+    }
+}
+
+/// A file was stored under a name it may already have had: what reads it,
+/// under that name, a path to it or a link of the store to it
+/// ([`managed_files::opens`]), reads it again. The correction filters are
+/// reloaded whole under a new generation; the binaural stage that reads it
+/// sees its file generation move (`RendererControl::hrir_file_generation`,
+/// `brir_file_generation`): each keys on that, not on the unchanged names.
+/// The names are resolved here, off the audio thread, with no lock held;
+/// the loads stay on the stages' workers.
+///
+/// [`managed_files::opens`]: renderer::managed_files::opens
+fn reload_replaced_file(
+    control: &RendererControl,
+    config_dir: Option<&Path>,
+    store: renderer::managed_files::Store,
+    file: &Path,
+) {
+    use renderer::managed_files::{Store, opens};
+    let reads = |name: &str| opens(config_dir, store, name, file);
+    match store {
+        Store::Filters => loop {
+            let filters = control.live.read().output_filters.clone();
+            let Some(reloaded) = filters.reloaded(reads) else {
+                return;
+            };
+            let mut live = control.live.write();
+            // Edited meanwhile: look again at what is live now.
+            if live.output_filters.generation != filters.generation {
+                continue;
+            }
+            live.output_filters = reloaded;
+            log::info!(
+                "correction filters reloaded: {} was replaced",
+                file.display()
+            );
+            return;
+        },
+        Store::Hrtf => {
+            // What reads the file, by stage, now or when it runs again: the
+            // HRIR stage a `Sofa` source's, and the one its grid was last
+            // built for (it keeps that until the source changes); the BRIR
+            // stage a `Brir` source's, the one it last loaded (its status),
+            // and the one a bare `brir` selector reopens (`last_brir_path`).
+            // A stage that is not running keeps its key too: what it would
+            // reload on coming back is checked as well.
+            use renderer::binaural::HrirSource;
+            let (sofa, brir) = {
+                let live = control.live.read();
+                let b = &live.binaural;
+                let built = control.binaural_hrir_status();
+                let mut sofa = Vec::new();
+                let mut brir = vec![
+                    b.last_brir_path.clone(),
+                    control.binaural_brir_status().path.clone(),
+                ];
+                for source in [&b.hrir_source, &built.requested] {
+                    match source {
+                        HrirSource::Sofa(path) => sofa.push(path.clone()),
+                        HrirSource::Brir(path) => brir.push(path.clone()),
+                        _ => {}
+                    }
+                }
+                (sofa, brir)
+            };
+            let bump = |names: &[String], generation: &std::sync::atomic::AtomicU64| {
+                let read = names.iter().any(|name| reads(name));
+                if read {
+                    // Release: the stage that sees the move sees the new file.
+                    generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+                read
+            };
+            let hrir = bump(&sofa, &control.hrir_file_generation);
+            let brir = bump(&brir, &control.brir_file_generation);
+            if hrir || brir {
+                log::info!("binaural set reloaded: {} was replaced", file.display());
+            }
+        }
+        Store::Clips => {}
+    }
+}
+
+fn file_upload_refused(refusal: file_upload::Refusal) -> ControlOutcome {
+    match refusal {
+        file_upload::Refusal::NoTransfer => ControlOutcome::invalid(UPLOAD_NONE),
+        file_upload::Refusal::NotOwner => ControlOutcome::NotAllowed(UPLOAD_NOT_OWNER.into()),
+        file_upload::Refusal::Malformed(reason) => ControlOutcome::invalid(reason),
+    }
+}
+
+fn file_list(d: &mut Dispatch) -> ControlOutcome {
+    let effects = file_upload::list(d.msg, stores_config_dir(d.control).as_deref());
+    d.apply(effects)
+}
+
+impl Dispatch<'_> {
+    fn apply(&self, effects: ControlEffects) -> ControlOutcome {
+        apply_control_effects(
+            effects,
+            self.control,
+            self.host,
+            self.socket,
+            self.clients,
+            self.gaintable_cache,
+        )
+    }
+}
+
+/// The listener waited `wait` for a packet, which it has not dispatched yet:
+/// drop the store upload it waited the idle time for in all, and say so.
+pub(crate) fn store_upload_waited(
+    upload: &mut FileUpload<Peer>,
+    wait: std::time::Duration,
+    socket: &Arc<UdpSocket>,
+    clients: &Arc<OscClientRegistry>,
+) {
+    publish_expired_upload(upload.waited(wait), socket, clients);
+}
+
+/// A stream connection closed, and everything it sent has been dispatched:
+/// drop its store upload, and say so.
+pub(crate) fn store_upload_peer_closed(
+    upload: &mut FileUpload<Peer>,
+    peer: &Peer,
+    socket: &Arc<UdpSocket>,
+    clients: &Arc<OscClientRegistry>,
+) {
+    publish_expired_upload(upload.closed(peer), socket, clients);
+}
+
+/// An expired upload's effects are its outcome and a log line, nothing that
+/// needs the renderer.
+fn publish_expired_upload(
+    effects: Option<ControlEffects>,
+    socket: &Arc<UdpSocket>,
+    clients: &Arc<OscClientRegistry>,
+) {
+    let Some(effects) = effects else { return };
+    for update in effects.broadcasts {
+        if let BroadcastValue::Args(args) = update.value {
+            broadcast_args(socket, clients, &update.addr, args);
+        }
+    }
+    if let Some(message) = effects.log_message {
+        log::warn!("{message}");
+    }
+}
 
 /// Named config profiles: switch / create / delete / rename
 /// (docs/config-profiles.md). In the engine's table, so the profile
@@ -166,11 +707,26 @@ pub(crate) fn handle_control_message(
     control: &Arc<RendererControl>,
     host: Option<&Arc<dyn HostControlHandler>>,
     realtime_seq: &mut RealtimeSeqState,
+    hrtf_upload: &mut HrtfUpload<Peer>,
+    store_upload: &mut FileUpload<Peer>,
     socket: &Arc<UdpSocket>,
     clients: &Arc<OscClientRegistry>,
     gaintable_cache: &Arc<GaintableCache>,
 ) -> ControlOutcome {
     let addr = msg.addr.as_str();
+
+    // What the sender's role may not send (`runtime_control::remote_policy`):
+    // a client on another machine never reaches the controls that touch
+    // files by path or native code, and an unauthenticated one (the port
+    // opened with `render.osc_bind`) none that save or reach the process
+    // either — quit, yield and resume included (#680). Asked before any
+    // handler.
+    if let Some(reason) =
+        runtime_control::remote_policy::refusal(msg, src.role(), control, host.map(|h| h.as_ref()))
+    {
+        return ControlOutcome::NotAllowed(reason);
+    }
+
     let runtime_ctx = RuntimeControlContext::new(Arc::clone(control));
 
     // Pure live-state writes (declared live options, monitoring cadences,
@@ -191,6 +747,8 @@ pub(crate) fn handle_control_message(
             control,
             host,
             realtime_seq,
+            hrtf_upload,
+            store_upload,
             socket,
             clients,
             gaintable_cache,
@@ -198,18 +756,8 @@ pub(crate) fn handle_control_message(
     }
 
     if let Some(command) = parse_process_command(msg) {
-        // The OSC/UDP socket listens on the network (head tracking from a
-        // phone, a remote Studio); stopping the engine or taking its port is
-        // for a client on this machine only (#680).
-        if matches!(
-            command,
-            RuntimeCommand::Quit | RuntimeCommand::YieldPort | RuntimeCommand::Resume
-        ) && !src.is_loopback()
-        {
-            return ControlOutcome::NotAllowed(
-                "only a client on this machine may stop the engine or take its port".into(),
-            );
-        }
+        // Save, reload, restart, quit, yield and resume from another machine
+        // were refused above (`remote_policy`); the log level is open.
         match command {
             RuntimeCommand::SaveConfig => save_live_config(control, host, socket, clients),
             RuntimeCommand::ReloadConfig => {
@@ -366,6 +914,7 @@ fn apply_control_effects(
             BroadcastValue::String(value) => {
                 broadcast_string(socket, clients, &update.addr, &value)
             }
+            BroadcastValue::Args(args) => broadcast_args(socket, clients, &update.addr, args),
             BroadcastValue::Blob(bytes) => broadcast_blob(socket, clients, &update.addr, &bytes),
         }
     }
@@ -387,9 +936,10 @@ fn apply_control_effects(
         }
         trigger_layout_recompute(control, socket, clients, gaintable_cache);
     }
-    match effects.rejected {
-        Some(reason) => ControlOutcome::Invalid(reason),
-        None => ControlOutcome::Handled,
+    match (effects.rejected, effects.not_applied) {
+        (Some(reason), _) => ControlOutcome::Invalid(reason),
+        (None, Some(reason)) => ControlOutcome::NotApplied(reason),
+        (None, None) => ControlOutcome::Handled,
     }
 }
 
@@ -476,7 +1026,7 @@ fn handle_backend_file_get(
             .unwrap_or_default(),
     };
     let config_dir = backend_file_config_dir(control);
-    let allow_absolute = src.is_loopback();
+    let allow_absolute = src.role() == Role::Local;
     let Some(path) =
         backend_files::resolve(config_dir.as_deref(), &backend_id, &handle, allow_absolute)
     else {
@@ -490,7 +1040,9 @@ fn handle_backend_file_get(
         );
         return;
     };
-    match std::fs::read_to_string(&path) {
+    // A regular file no larger than the store takes (a local client may name
+    // any path, `/dev/zero` included).
+    match renderer::bounded_read::read_to_string(&path, BACKEND_FILE_MAX_BYTES as u64) {
         Ok(content) => send_message_to_client(
             socket,
             src,
@@ -575,7 +1127,7 @@ fn handle_backend_file_put(
         return;
     }
     let config_dir = backend_file_config_dir(control);
-    let allow_absolute = src.is_loopback();
+    let allow_absolute = src.role() == Role::Local;
     let Some(path) =
         backend_files::resolve(config_dir.as_deref(), &backend_id, &name, allow_absolute)
     else {
@@ -781,6 +1333,513 @@ mod backend_file_request_tests {
     }
 }
 
+/// The upload controls as the listener dispatches them: one slot kept across
+/// messages, the sender taken from the packet, every refusal an outcome its
+/// sender is told. The transfer itself is tested in `hrtf_upload`, the
+/// listener's part (the waits, the close of a connection, a bundle) in
+/// `stream_tests`.
+#[cfg(test)]
+mod hrtf_upload_tests {
+    use super::*;
+    use crate::osc::peer::StreamPeer;
+    use renderer::test_support::fixture_control;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// An engine host, as the one embedded in mpv: it counts what the engine
+    /// passes on to it.
+    #[derive(Default)]
+    struct CountingHost {
+        handled: AtomicUsize,
+    }
+
+    impl HostControlHandler for CountingHost {
+        fn handle(&self, _: &str, _: &OscMessage) -> Option<ControlEffects> {
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        fn extend_snapshot(&self) -> Vec<rosc::OscPacket> {
+            Vec::new()
+        }
+        fn amend_saved_config(&self, _: &mut renderer::config::RenderConfig) {}
+    }
+
+    struct Engine {
+        control: Arc<RendererControl>,
+        upload: HrtfUpload<Peer>,
+        store_upload: FileUpload<Peer>,
+        socket: Arc<UdpSocket>,
+        host: Option<Arc<dyn HostControlHandler>>,
+    }
+
+    impl Engine {
+        fn new() -> Self {
+            Self {
+                control: fixture_control(),
+                upload: HrtfUpload::default(),
+                store_upload: FileUpload::default(),
+                socket: Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+                host: None,
+            }
+        }
+
+        fn send(&mut self, from: &Peer, addr: &str, args: Vec<OscType>) -> ControlOutcome {
+            handle_control_message(
+                &OscMessage {
+                    addr: addr.to_string(),
+                    args,
+                },
+                from,
+                &self.control,
+                self.host.as_ref(),
+                &mut RealtimeSeqState::default(),
+                &mut self.upload,
+                &mut self.store_upload,
+                &self.socket,
+                &Arc::new(OscClientRegistry::new(std::time::Duration::from_secs(60))),
+                &Arc::new(GaintableCache::new()),
+            )
+        }
+
+        fn begin(&mut self, from: &Peer, name: &str, total: i32) -> ControlOutcome {
+            self.send(
+                from,
+                osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
+                vec![OscType::String(name.into()), OscType::Int(total)],
+            )
+        }
+
+        fn chunk(&mut self, from: &Peer, seq: i32, data: &[u8]) -> ControlOutcome {
+            self.send(
+                from,
+                osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK,
+                vec![OscType::Int(seq), OscType::Blob(data.to_vec())],
+            )
+        }
+
+        fn end(&mut self, from: &Peer, chunks: i32) -> ControlOutcome {
+            self.send(
+                from,
+                osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
+                vec![OscType::Int(chunks)],
+            )
+        }
+
+        /// Nothing was selected and no Save is owed.
+        fn assert_nothing_activated(&self, before: &renderer::binaural::HrirSource) {
+            assert_eq!(&self.control.live.read().binaural.hrir_source, before);
+            assert!(!self.control.config_dirty.load(Ordering::Relaxed));
+        }
+    }
+
+    use ControlOutcome::Handled;
+
+    fn not_allowed(outcome: &ControlOutcome) -> bool {
+        matches!(outcome, ControlOutcome::NotAllowed(_))
+    }
+
+    fn invalid(outcome: &ControlOutcome) -> bool {
+        matches!(outcome, ControlOutcome::Invalid(_))
+    }
+
+    fn datagram(port: u16) -> Peer {
+        Peer::Udp(([127, 0, 0, 1], port).into())
+    }
+
+    fn stream() -> (Peer, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, address) = listener.accept().unwrap();
+        (Peer::Tcp(StreamPeer::new(server, address)), client)
+    }
+
+    /// The transfer belongs to the peer that began it. Whoever else sends a
+    /// chunk or an `end` — a datagram client on another port of the same
+    /// machine, one on another machine, a stream connection — is told it is
+    /// not allowed, and the transfer is as it was. Nothing is selected on
+    /// the way.
+    #[test]
+    fn another_clients_chunks_and_ends_are_refused_and_change_nothing() {
+        let mut engine = Engine::new();
+        let before = engine.control.live.read().binaural.hrir_source.clone();
+        let owner = datagram(40001);
+        let (connection, _client) = stream();
+        let others = [
+            datagram(40002),
+            Peer::Udp(([192, 0, 2, 7], 40001).into()),
+            connection,
+        ];
+
+        assert_eq!(engine.begin(&owner, "set.sofa", 8), Handled);
+        assert_eq!(engine.chunk(&owner, 0, b"0123"), Handled);
+        for other in &others {
+            // The chunk the transfer expects next, one it does not, the
+            // `end` that gives up, one that matches nothing, and the one
+            // that would complete it once whole.
+            assert!(not_allowed(&engine.chunk(other, 1, b"XXXX")), "{other}");
+            assert!(not_allowed(&engine.chunk(other, 9, b"XXXX")), "{other}");
+            assert!(not_allowed(&engine.end(other, -1)), "{other}");
+            assert!(not_allowed(&engine.end(other, 7)), "{other}");
+            assert!(not_allowed(&engine.end(other, 2)), "{other}");
+            assert_eq!(engine.upload.received_bytes(), 4, "{other}");
+        }
+        assert_eq!(engine.chunk(&owner, 1, b"4567"), Handled);
+        for other in &others {
+            assert!(not_allowed(&engine.end(other, 2)), "{other}");
+        }
+        assert_eq!(
+            engine.upload.received_bytes(),
+            8,
+            "whole, and still the owner's"
+        );
+        engine.assert_nothing_activated(&before);
+
+        // A negative count never matches: how a sender gives its transfer
+        // up, even one whose every byte arrived. Not a refusal.
+        assert_eq!(engine.end(&owner, -1), Handled);
+        assert!(!engine.upload.is_open());
+        engine.assert_nothing_activated(&before);
+
+        // What follows a dropped transfer finds nothing to act on, and says
+        // so; giving up again is done already.
+        assert!(invalid(&engine.chunk(&owner, 2, b"89ab")));
+        assert!(invalid(&engine.end(&owner, 2)));
+        assert_eq!(engine.end(&owner, -1), Handled);
+        assert_eq!(engine.end(&others[0], -1), Handled);
+        assert!(!engine.upload.is_open());
+        engine.assert_nothing_activated(&before);
+    }
+
+    /// Another client's `begin` takes the slot (the newer upload wins), and
+    /// the former owner is from then on anyone else; the same client
+    /// beginning again replaces its own.
+    #[test]
+    fn a_newer_begin_takes_the_slot_whoever_sends_it() {
+        let mut engine = Engine::new();
+        let before = engine.control.live.read().binaural.hrir_source.clone();
+        let (first, second) = (datagram(40011), datagram(40012));
+
+        assert_eq!(engine.begin(&first, "first.sofa", 8), Handled);
+        assert_eq!(engine.chunk(&first, 0, b"0123"), Handled);
+        assert_eq!(engine.begin(&second, "second.sofa", 12), Handled);
+        assert_eq!(engine.upload.received_bytes(), 0);
+        assert_eq!(engine.chunk(&second, 0, b"abcd"), Handled);
+
+        // The rest of the first one, and its giving up.
+        assert!(not_allowed(&engine.chunk(&first, 1, b"4567")));
+        assert!(not_allowed(&engine.end(&first, 2)));
+        assert!(not_allowed(&engine.end(&first, -1)));
+        assert_eq!(engine.upload.received_bytes(), 4, "the second one's bytes");
+
+        // The same client again: its own transfer is replaced.
+        assert_eq!(engine.begin(&second, "third.sofa", 8), Handled);
+        assert_eq!(engine.upload.received_bytes(), 0);
+        assert_eq!(engine.chunk(&second, 0, b"efgh"), Handled);
+        assert_eq!(engine.upload.received_bytes(), 4);
+        engine.assert_nothing_activated(&before);
+    }
+
+    /// A stream connection's transfer is the connection's: not its client's
+    /// datagram socket's, not another connection's from the same address,
+    /// and the other way round.
+    #[test]
+    fn a_transfer_stays_on_the_link_it_was_begun_on() {
+        let mut engine = Engine::new();
+        let (connection, _client) = stream();
+        let (reconnected, _client_again) = stream();
+        let datagrams = datagram(40021);
+
+        assert_eq!(engine.begin(&connection, "set.sofa", 8), Handled);
+        assert_eq!(engine.chunk(&connection, 0, b"0123"), Handled);
+        for other in [&reconnected, &datagrams] {
+            assert!(not_allowed(&engine.chunk(other, 1, b"4567")), "{other}");
+            assert!(not_allowed(&engine.end(other, -1)), "{other}");
+        }
+        assert_eq!(engine.upload.received_bytes(), 4);
+
+        assert_eq!(engine.begin(&datagrams, "set.sofa", 8), Handled);
+        assert_eq!(engine.chunk(&datagrams, 0, b"0123"), Handled);
+        assert!(not_allowed(&engine.chunk(&connection, 1, b"4567")));
+        assert!(not_allowed(&engine.end(&connection, -1)));
+        assert_eq!(engine.upload.received_bytes(), 4);
+    }
+
+    /// Refused arguments are answered, open nothing and leave an open
+    /// transfer usable; the owner's bad chunk or `end` drops its transfer
+    /// and says so.
+    #[test]
+    fn refused_upload_controls_are_answered() {
+        let mut engine = Engine::new();
+        let peer = datagram(40003);
+        let begin = osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN;
+        assert!(invalid(&engine.send(&peer, begin, Vec::new())));
+        assert!(invalid(&engine.send(
+            &peer,
+            begin,
+            vec![OscType::String("a.sofa".into())]
+        )));
+        assert!(invalid(&engine.begin(&peer, "a.sofa", -5)));
+        assert!(invalid(&engine.begin(&peer, "../a.txt", 8)));
+        assert!(!engine.upload.is_open());
+
+        assert_eq!(engine.begin(&peer, "a.sofa", 8), Handled);
+        let chunk = osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK;
+        assert!(invalid(&engine.send(&peer, chunk, Vec::new())));
+        assert!(invalid(&engine.send(&peer, chunk, vec![OscType::Int(0)])));
+        assert!(invalid(&engine.send(
+            &peer,
+            chunk,
+            vec![OscType::Int(-1), OscType::Blob(vec![0; 4])],
+        )));
+        let end = osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END;
+        assert!(invalid(&engine.send(&peer, end, Vec::new())));
+        assert!(engine.upload.is_open());
+        assert_eq!(engine.upload.received_bytes(), 0);
+
+        assert_eq!(engine.chunk(&peer, 0, b"0123"), Handled);
+        let ControlOutcome::Invalid(reason) = engine.end(&peer, 3) else {
+            panic!("an end that does not match is refused");
+        };
+        assert!(reason.contains("4/8 bytes, 1/3 chunks"), "{reason}");
+        assert!(!engine.upload.is_open());
+
+        assert_eq!(engine.begin(&peer, "a.sofa", 8), Handled);
+        assert!(invalid(&engine.chunk(&peer, 1, b"0123")));
+        assert!(!engine.upload.is_open());
+    }
+
+    /// With a host — the engine embedded in a player — the upload controls
+    /// are still the engine's: none is passed on to the host, whatever
+    /// becomes of it, and the binding is the same.
+    #[test]
+    fn an_embedded_host_is_never_handed_an_upload_control() {
+        let mut engine = Engine::new();
+        let host = Arc::new(CountingHost::default());
+        engine.host = Some(host.clone());
+        let (owner, other) = (datagram(40031), datagram(40032));
+
+        assert_eq!(engine.begin(&owner, "set.sofa", 8), Handled);
+        assert_eq!(engine.chunk(&owner, 0, b"0123"), Handled);
+        assert!(not_allowed(&engine.chunk(&other, 1, b"4567")));
+        assert!(not_allowed(&engine.end(&other, -1)));
+        assert!(invalid(&engine.begin(&other, "set.txt", 8)));
+        assert_eq!(engine.upload.received_bytes(), 4);
+        assert_eq!(engine.end(&owner, -1), Handled);
+        assert!(invalid(&engine.chunk(&owner, 1, b"4567")));
+        assert_eq!(host.handled.load(Ordering::Relaxed), 0);
+    }
+
+    /// The listener's two reports to the slot: the waits add up to the idle
+    /// time, and a closed connection takes its own transfer only.
+    #[test]
+    fn the_listener_drops_an_idle_upload_and_a_closed_connections() {
+        let mut engine = Engine::new();
+        let owner = datagram(40006);
+        let half = hrtf_upload::IDLE_TIMEOUT / 2;
+
+        assert_eq!(engine.begin(&owner, "set.sofa", 8), Handled);
+        hrtf_upload_waited(&mut engine.upload, half);
+        assert!(engine.upload.is_open());
+        hrtf_upload_waited(&mut engine.upload, half);
+        assert!(!engine.upload.is_open());
+        assert!(invalid(&engine.chunk(&owner, 0, b"0123")));
+
+        let (connection, _client) = stream();
+        let (bystander, _other_client) = stream();
+        assert_eq!(engine.begin(&connection, "set.sofa", 8), Handled);
+        hrtf_upload_peer_closed(&mut engine.upload, &bystander);
+        hrtf_upload_peer_closed(&mut engine.upload, &owner);
+        assert!(engine.upload.is_open());
+        hrtf_upload_peer_closed(&mut engine.upload, &connection);
+        assert!(!engine.upload.is_open());
+    }
+
+    fn scratch_dir(test: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("orender-hrtf-upload-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_received_file_is_written_in_order() {
+        let dir = scratch_dir("order");
+        let hrtf = dir.join("hrtf");
+        let segments = vec![b"0123".to_vec(), b"4567".to_vec(), b"89".to_vec()];
+        let path = write_hrtf_file(&hrtf, "set.sofa", &segments).unwrap();
+        assert_eq!(path, hrtf.join("set.sofa"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
+        // A second upload of the same name replaces the file, and nothing
+        // else is left beside it.
+        write_hrtf_file(&hrtf, "set.sofa", &segments[..1]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123");
+        assert_eq!(names_in(&hrtf), ["set.sofa"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A write that fails leaves the file of that name as it was, and no
+    /// partial file behind. The failure here is the last step — the name is
+    /// taken by a directory — after every byte was written.
+    #[test]
+    fn a_failed_write_leaves_the_previous_file_and_no_partial_one() {
+        let dir = scratch_dir("failed");
+        let hrtf = dir.join("hrtf");
+        // A partial file left by a killed engine of this process id is
+        // neither written into nor removed.
+        std::fs::create_dir_all(&hrtf).unwrap();
+        let stale: Vec<PathBuf> = (0..64)
+            .map(|serial| hrtf.join(format!(".upload-{}-{serial}.part", std::process::id())))
+            .collect();
+        for path in &stale {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map(|mut file| std::io::Write::write_all(&mut file, b"stale"));
+        }
+        std::fs::create_dir_all(hrtf.join("set.sofa")).unwrap();
+        std::fs::write(hrtf.join("set.sofa").join("kept"), b"kept").unwrap();
+        assert!(write_hrtf_file(&hrtf, "set.sofa", &[b"0123".to_vec()]).is_err());
+        let mut left = names_in(&hrtf);
+        left.retain(|name| !stale.iter().any(|path| path.ends_with(name)));
+        assert_eq!(left, ["set.sofa"], "no partial file of this write");
+        for path in stale.iter().filter(|path| path.exists()) {
+            assert_eq!(std::fs::read(path).unwrap(), b"stale");
+        }
+        // And a name as long as a file name may be still gets written (where
+        // the whole path may be that long).
+        if cfg!(unix) {
+            let long = format!("{}.sofa", "n".repeat(250));
+            let path = write_hrtf_file(&hrtf, &long, &[b"0123".to_vec()]).unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), b"0123");
+        }
+        assert_eq!(
+            std::fs::read(hrtf.join("set.sofa").join("kept")).unwrap(),
+            b"kept"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Replacing a file keeps its access permissions — the rename would
+    /// otherwise install whatever a new file gets — and the file written
+    /// meanwhile has them before it holds a byte.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_access_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let dir = scratch_dir("permissions");
+        let hrtf = dir.join("hrtf");
+        std::fs::create_dir_all(&hrtf).unwrap();
+        let path = hrtf.join("set.sofa");
+        for private in [0o600, 0o640, 0o666, 0o200] {
+            std::fs::write(&path, b"before").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(private)).unwrap();
+
+            let replaced = replaceable(&path).unwrap();
+            assert_eq!(
+                replaced.as_ref().map(|file| file.permissions().mode()),
+                Some(0o100000 | private)
+            );
+            let (partial, file) = create_partial(&hrtf, replaced.as_ref()).unwrap();
+            assert_eq!(mode(&partial), private, "before anything is written");
+            assert_eq!(file.metadata().unwrap().len(), 0);
+            drop(file);
+            std::fs::remove_file(partial).unwrap();
+
+            write_hrtf_file(&hrtf, "set.sofa", &[b"after".to_vec()]).unwrap();
+            assert_eq!(mode(&path), private, "{private:o}");
+            // Not readable at 0o200: restore before reading it back.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"after");
+            assert_eq!(names_in(&hrtf), ["set.sofa"]);
+        }
+        // A file of another owner or group does not pass that one's rights
+        // on to the new file's owner or group; nor any special bit.
+        assert_eq!(access_kept(0o4640, true, true), 0o640);
+        assert_eq!(access_kept(0o660, true, false), 0o600);
+        assert_eq!(access_kept(0o464, false, true), 0o664);
+        assert_eq!(access_kept(0o777, false, false), 0o607);
+        // Nothing to replace: a new file is created as any file is.
+        std::fs::remove_file(&path).unwrap();
+        assert!(replaceable(&path).unwrap().is_none());
+        write_hrtf_file(&hrtf, "set.sofa", &[b"new".to_vec()]).unwrap();
+        let (probe, _) = create_partial(&hrtf, None).unwrap();
+        assert_eq!(mode(&path), mode(&probe));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file the engine may not write is not replaced through the rename,
+    /// which would only ask for the directory: it is refused, and stays as
+    /// it was, bytes and permissions.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_the_engine_may_not_write_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("read-only");
+        let hrtf = dir.join("hrtf");
+        std::fs::create_dir_all(&hrtf).unwrap();
+        let path = hrtf.join("set.sofa");
+        std::fs::write(&path, b"before").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Whoever may write anything (root) is not refused: nothing to test.
+        if std::fs::OpenOptions::new().write(true).open(&path).is_err() {
+            let refused = write_hrtf_file(&hrtf, "set.sofa", &[b"after".to_vec()]).unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(std::fs::read(&path).unwrap(), b"before");
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+                0o444
+            );
+            assert_eq!(names_in(&hrtf), ["set.sofa"], "no partial file");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Writers of one name at once — a second engine on this machine — each
+    /// write a file of their own before taking the name: what is there at
+    /// the end is one of the uploads, whole, never a mix.
+    #[test]
+    fn concurrent_writes_of_one_name_leave_one_whole_file() {
+        let dir = scratch_dir("concurrent");
+        let hrtf = dir.join("hrtf");
+        let uploads: Vec<Vec<Vec<u8>>> = (0..8u8).map(|n| vec![vec![n; 4 << 10]; 8]).collect();
+        // Where a rename onto a name being replaced can fail (Windows), a
+        // writer may be refused: it then leaves nothing.
+        let wrote = std::thread::scope(|scope| {
+            let writers: Vec<_> = uploads
+                .iter()
+                .map(|segments| {
+                    let hrtf = &hrtf;
+                    scope.spawn(move || write_hrtf_file(hrtf, "set.sofa", segments).is_ok())
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|writer| writer.join().unwrap())
+                .filter(|wrote| *wrote)
+                .count()
+        });
+        assert!(wrote > 0);
+        let written = std::fs::read(hrtf.join("set.sofa")).unwrap();
+        assert!(
+            uploads.iter().any(|segments| segments.concat() == written),
+            "the file is one upload's, whole"
+        );
+        assert_eq!(names_in(&hrtf), ["set.sofa"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// Process-lifecycle controls from another machine (#680, step 4).
 #[cfg(test)]
 mod lifecycle_tests {
@@ -798,6 +1857,8 @@ mod lifecycle_tests {
             &fixture_control(),
             None,
             &mut RealtimeSeqState::default(),
+            &mut HrtfUpload::default(),
+            &mut FileUpload::default(),
             &socket,
             &Arc::new(OscClientRegistry::new(std::time::Duration::from_secs(60))),
             &Arc::new(GaintableCache::new()),
@@ -824,6 +1885,83 @@ mod lifecycle_tests {
         assert_eq!(sys::shutdown::is_standby_requested(), standby_before);
     }
 
+    fn outcome_on(
+        control: &Arc<RendererControl>,
+        addr: &str,
+        args: Vec<OscType>,
+        from: &Peer,
+    ) -> ControlOutcome {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        handle_control_message(
+            &OscMessage {
+                addr: addr.to_string(),
+                args,
+            },
+            from,
+            control,
+            None,
+            &mut RealtimeSeqState::default(),
+            &mut HrtfUpload::default(),
+            &mut FileUpload::default(),
+            &socket,
+            &Arc::new(OscClientRegistry::new(std::time::Duration::from_secs(60))),
+            &Arc::new(GaintableCache::new()),
+        )
+    }
+
+    /// The remote-code chain the policy exists for: from another machine,
+    /// naming a bridge is refused and leaves the requested bridges as they
+    /// were, and so is the restart that would load it. From this machine the
+    /// same control is taken.
+    #[test]
+    fn bridges_are_named_from_this_machine_only() {
+        let control = fixture_control();
+        let remote = Peer::Udp("192.0.2.10:9000".parse().unwrap());
+        let local = Peer::Udp("127.0.0.1:9000".parse().unwrap());
+        let library = || vec![OscType::String("/tmp/planted_bridge.so".into())];
+        let before = control.bridge_paths();
+        for addr in [
+            osc_contract::CONTROL_RENDER_BRIDGE_PATH,
+            osc_contract::CONTROL_RENDER_BRIDGE_PATHS,
+        ] {
+            assert!(
+                matches!(
+                    outcome_on(&control, addr, library(), &remote),
+                    ControlOutcome::NotAllowed(_)
+                ),
+                "{addr} from another machine"
+            );
+            assert_eq!(control.bridge_paths(), before, "{addr} changed the bridges");
+        }
+        for addr in [
+            osc_contract::CONTROL_RESTART,
+            osc_contract::CONTROL_RELOAD_CONFIG,
+            osc_contract::CONTROL_SAVE_CONFIG,
+            osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
+        ] {
+            assert!(
+                matches!(
+                    outcome_on(&control, addr, Vec::new(), &remote),
+                    ControlOutcome::NotAllowed(_)
+                ),
+                "{addr} from another machine"
+            );
+        }
+        assert_eq!(
+            outcome_on(
+                &control,
+                osc_contract::CONTROL_RENDER_BRIDGE_PATHS,
+                library(),
+                &local
+            ),
+            ControlOutcome::Handled
+        );
+        assert_eq!(
+            control.bridge_paths(),
+            vec![std::path::PathBuf::from("/tmp/planted_bridge.so")]
+        );
+    }
+
     /// Everything else stays open to the network: a remote control reaches
     /// its handler, which here refuses the missing value, not the sender.
     #[test]
@@ -839,7 +1977,7 @@ mod lifecycle_tests {
 #[cfg(test)]
 mod notify_tests {
     use super::*;
-    use renderer::test_support::fixture_control;
+    use renderer::test_support::{TempDir, fixture_control};
     use std::time::Duration;
 
     /// The engine socket, a registry with two clients (the one that writes
@@ -890,6 +2028,8 @@ mod notify_tests {
             control,
             None,
             &mut RealtimeSeqState::default(),
+            &mut HrtfUpload::default(),
+            &mut FileUpload::default(),
             &wire.engine,
             &wire.clients,
             &wire.gaintable_cache,
@@ -905,9 +2045,7 @@ mod notify_tests {
         // The listener registers in the process-wide port registry and its
         // drop consumes the resume target, like the yield tests.
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("orender-osc-big-put-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("orender-osc-big-put");
         let control = fixture_control();
         control.set_config_path(dir.join("config.yaml"));
         let (sender, port) = listening_sender(&control);
@@ -936,7 +2074,6 @@ mod notify_tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), content);
 
         drop(sender);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The first message on `addr` the socket receives. A reply produced on
@@ -963,6 +2100,15 @@ mod notify_tests {
 
     /// Every message the bystander receives until the socket goes quiet.
     fn received(socket: &UdpSocket) -> Vec<OscMessage> {
+        received_with(socket, None)
+    }
+
+    /// As [`received`], for an answer the listener thread produces when it
+    /// gets to it: with `awaited`, a quiet socket ends the wait only once a
+    /// message on that address has come (or after ten seconds, with what
+    /// came). A loaded machine can leave the socket quiet for longer than
+    /// the pause that ends [`received`] before the answer starts.
+    fn received_with(socket: &UdpSocket, awaited: Option<&str>) -> Vec<OscMessage> {
         fn flatten(packet: rosc::OscPacket, out: &mut Vec<OscMessage>) {
             match packet {
                 rosc::OscPacket::Message(msg) => out.push(msg),
@@ -978,9 +2124,28 @@ mod notify_tests {
         socket
             .set_read_timeout(Some(Duration::from_millis(300)))
             .unwrap();
-        while let Ok(len) = socket.recv(&mut buf) {
-            let (_, packet) = rosc::decoder::decode_udp(&buf[..len]).expect("valid OSC");
-            flatten(packet, &mut out);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut pending = awaited;
+        loop {
+            match socket.recv(&mut buf) {
+                Ok(len) => {
+                    let (_, packet) = rosc::decoder::decode_udp(&buf[..len]).expect("valid OSC");
+                    flatten(packet, &mut out);
+                    // An awaited answer that never comes ends the wait even
+                    // on a socket that never goes quiet.
+                    if pending.is_some() && std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    if pending.is_some_and(|addr| out.iter().any(|m| m.addr == addr)) {
+                        pending = None;
+                    }
+                    if pending.is_none() || std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                }
+            }
         }
         out
     }
@@ -1051,13 +2216,9 @@ mod notify_tests {
 
     #[test]
     fn a_registry_option_write_waits_for_save_and_reaches_the_other_clients() {
+        let dir = TempDir::new("orender-dispatch-option-persist");
         let control = fixture_control();
         let wire = wire();
-        let dir = std::env::temp_dir().join(format!(
-            "orender-dispatch-option-persist-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.yaml");
         std::fs::write(&path, "render:\n  some_future_key: 42\n").unwrap();
         control.set_config_path(path.clone());
@@ -1087,8 +2248,31 @@ mod notify_tests {
             vec![OscType::String("back".into())],
         );
         assert!(!saw_dirty(&received(&wire.bystander)));
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    /// A realtime speaker gain for a speaker of the layout is stored; one
+    /// past it (a slider left over from a larger layout) is refused, and
+    /// stores neither its gain nor its sequence number.
+    #[test]
+    fn a_realtime_speaker_gain_past_the_layout_is_refused() {
+        let control = fixture_control();
+        let wire = wire();
+        let speakers = control.with_editable_layout(|layout| layout.speakers.len());
+        assert!(speakers > 0);
+        let gain = |idx: i32, value: f32, seq: i32| {
+            send(
+                &wire,
+                &control,
+                osc_contract::CONTROL_REALTIME_SPEAKER_GAIN,
+                vec![OscType::Int(idx), OscType::Float(value), OscType::Int(seq)],
+            )
+        };
+        gain(speakers as i32, 0.5, 1);
+        gain(4095, 0.5, 1);
+        assert!(control.live.read().speakers.is_empty());
+        gain(speakers as i32 - 1, 0.5, 1);
+        assert_eq!(control.live.read().speakers[&(speakers - 1)].gain, 0.5);
+        assert_eq!(control.live.read().speakers.len(), 1);
     }
 
     #[test]
@@ -1117,6 +2301,15 @@ mod notify_tests {
             &control,
             osc_contract::CONTROL_REALTIME_MASTER_GAIN,
             vec![OscType::Float(0.75), OscType::Int(2)],
+        );
+        assert_eq!(control.live.read().master_gain, 0.75);
+        // Above the ceiling, through the registry's address: rejected like
+        // the realtime one, not clamped.
+        send(
+            &wire,
+            &control,
+            osc_contract::CONTROL_GAIN,
+            vec![OscType::Float(runtime_control::osc::MAX_LINEAR_GAIN * 2.0)],
         );
         assert_eq!(control.live.read().master_gain, 0.75);
         let messages = received(&wire.bystander);
@@ -1310,7 +2503,6 @@ mod notify_tests {
             }
         }
         assert!(sent > 1000, "too few cases to mean anything: {sent}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What may write `config.yaml` without the Save button
@@ -1382,14 +2574,10 @@ mod notify_tests {
             writers_seen.contains(&osc_contract::CONTROL_SAVE_CONFIG),
             "Save never changed the file: the check is not watching the right file"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn tempfile_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("orender-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn tempfile_dir(tag: &str) -> TempDir {
+        TempDir::new(&format!("orender-{tag}"))
     }
 
     /// What a control came to, as its sender is told: taken, refused with a
@@ -1429,6 +2617,31 @@ mod notify_tests {
             ),
             ControlOutcome::Handled
         );
+        // Well formed, but no tracker pose to take yet: not applied, and
+        // only a malformed step is invalid.
+        control.live.write().binaural.tracking.source = renderer::binaural::HeadTrackingSource::Nx;
+        assert!(matches!(
+            send(&wire, &control, osc_contract::CONTROL_HEAD_RECENTER, vec![]),
+            ControlOutcome::NotApplied(_)
+        ));
+        assert!(matches!(
+            send(
+                &wire,
+                &control,
+                osc_contract::CONTROL_HEAD_CALIBRATE,
+                vec![OscType::String("front".into())],
+            ),
+            ControlOutcome::NotApplied(_)
+        ));
+        assert!(matches!(
+            send(
+                &wire,
+                &control,
+                osc_contract::CONTROL_HEAD_CALIBRATE,
+                vec![OscType::String("junk".into())],
+            ),
+            ControlOutcome::Invalid(_)
+        ));
     }
 
     /// A grouped option write applies the pairs it can and reports the ones
@@ -1557,6 +2770,17 @@ mod notify_tests {
             vec![OscType::String("hw:0".into())],
         );
         error(osc_contract::CONTROL_ERROR_NOT_APPLIED);
+        // Well formed, but the tracker has sent no pose to calibrate with.
+        send_to_engine(
+            osc_contract::CONTROL_HEAD_CALIBRATE,
+            vec![OscType::String("left".into())],
+        );
+        let reply = error(osc_contract::CONTROL_ERROR_NOT_APPLIED);
+        assert!(
+            matches!(reply.args.get(2), Some(OscType::String(m)) if m.contains("head/calibrate") && m.contains("not sent a pose")),
+            "the capture's reason comes back: {:?}",
+            reply.args
+        );
 
         let local_port = i32::from(client.local_addr().unwrap().port());
         send_to_engine(osc_contract::REGISTER, vec![OscType::Int(local_port)]);
@@ -1574,7 +2798,9 @@ mod notify_tests {
             osc_contract::CONTROL_STATE_REFRESH,
             vec![OscType::Int(local_port)],
         );
-        let messages = received(&client);
+        // The listener answers when it gets to the request: wait for the
+        // snapshot's end, then for the socket to go quiet.
+        let messages = received_with(&client, Some(osc_contract::STATE_SNAPSHOT_COMPLETE));
         assert!(
             messages
                 .iter()
@@ -1895,8 +3121,14 @@ fn debug_speaker_gaintable_subscribe(d: &mut Dispatch) -> ControlOutcome {
     };
     let client = &resolve_register_addr(src, &[]);
     // Ensure the client exists in the registry (refreshes liveness) so the
-    // subscribe flag sticks and the 5 s heartbeat keeps it alive.
-    clients.register(client);
+    // subscribe flag sticks and the 5 s heartbeat keeps it alive. A client
+    // the full registry does not take is not served a table either.
+    if clients.register(client).is_none() {
+        return ControlOutcome::NotAllowed(format!(
+            "{} clients already: not served",
+            super::client_registry::MAX_CLIENTS
+        ));
+    }
     clients.set_gaintable(client, true);
     // Additive: a client showing several heatmaps subscribes once per
     // target, and each must keep receiving pushes.
@@ -2028,7 +3260,10 @@ fn realtime_master_gain(d: &mut Dispatch) -> ControlOutcome {
     }
     // Same setter as `/control/gain`: one validation, one field.
     let Some(value) = runtime_control::osc::set_master_gain(control, value) else {
-        return ControlOutcome::invalid("the gain must be finite and non-negative");
+        return ControlOutcome::invalid(format!(
+            "the gain must be finite, non-negative and at most {}",
+            runtime_control::osc::MAX_LINEAR_GAIN
+        ));
     };
     realtime_seq.master_gain = Some(seq);
     // The realtime echo below is for the sender's own sequencing; the
@@ -2043,6 +3278,11 @@ fn realtime_master_gain(d: &mut Dispatch) -> ControlOutcome {
     }
     ControlOutcome::Handled
 }
+
+/// Speaker indices a realtime gain may name: far past any layout (the engine
+/// is tested to 128 speakers), a bound on the per-speaker entries a client
+/// can make.
+const MAX_SPEAKER_INDEX: usize = 4096;
 
 fn realtime_speaker_gain(d: &mut Dispatch) -> ControlOutcome {
     let msg = d.msg;
@@ -2079,9 +3319,21 @@ fn realtime_speaker_gain(d: &mut Dispatch) -> ControlOutcome {
     {
         return ControlOutcome::Handled;
     }
-    if !value.is_finite() || value < 0.0 {
+    if !value.is_finite() || !(0.0..=runtime_control::osc::MAX_LINEAR_GAIN).contains(&value) {
         log::warn!("OSC speaker gain: rejected value {value}");
-        return ControlOutcome::invalid("the gain must be finite and non-negative");
+        return ControlOutcome::invalid(format!(
+            "the gain must be finite, non-negative and at most {}",
+            runtime_control::osc::MAX_LINEAR_GAIN
+        ));
+    }
+    // Each index makes an entry: one past the layout (a stale slider after
+    // the layout shrank) is refused, and neither its gain nor its sequence
+    // number is stored.
+    let speakers = control.with_editable_layout(|layout| layout.speakers.len());
+    if idx >= speakers.min(MAX_SPEAKER_INDEX) {
+        return ControlOutcome::invalid(format!(
+            "speaker index {idx} out of range ({speakers} speakers)"
+        ));
     }
     realtime_seq.speaker_gain.insert(idx, seq);
     control.live.write().speakers.entry(idx).or_default().gain = value;

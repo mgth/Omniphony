@@ -21,7 +21,7 @@ serde_yaml_ng.workspace = true
 [build-dependencies]
 anyhow.workspace = true
 vergen-gitcl.workspace = true
-chrono.workspace = true
+time.workspace = true
 
 [dev-dependencies]
 # Shared renderer fixtures (`renderer::test_support`).

@@ -53,6 +53,45 @@ pub struct Config {
 /// Name of the implicit profile a flat legacy config migrates into.
 pub const DEFAULT_PROFILE: &str = "default";
 
+/// Longest profile name a create or a rename accepts, in bytes of UTF-8
+/// (after trimming).
+///
+/// Every profile name is saved in `config.yaml`, sent whole in
+/// `/omniphony/state/profiles` (one JSON string, one datagram) and names a
+/// directory (`room-correction/<name>/`), so its length is bounded where it
+/// enters:
+/// - the directory is one path component, at most 255 bytes on the common
+///   filesystems, and nothing is appended to it; the file-name form of a
+///   name has at most one byte per character (or is a short fixed word);
+/// - the state message has to fit a datagram (65 000 bytes here). JSON
+///   escapes a control character as six bytes, so a name costs at most
+///   `6 * 64 + 3` = 387 bytes there: 160 profiles named as badly as
+///   possible still fit, and about 900 with ordinary names;
+/// - 64 bytes still hold a descriptive name in any script (16 code points of
+///   four bytes at worst).
+///
+/// A name already in a file written before the limit is not touched: it
+/// loads, and can be switched to, deleted and renamed. Only a name coming in
+/// is checked ([`check_new_profile_name`]).
+pub const PROFILE_NAME_MAX_BYTES: usize = 64;
+
+/// Whether `name` may become a profile's name: not empty once trimmed, and at
+/// most [`PROFILE_NAME_MAX_BYTES`] bytes. The error never quotes the name, so
+/// it stays short whatever was sent.
+pub fn check_new_profile_name(name: &str) -> anyhow::Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        anyhow::bail!("profile name is empty");
+    }
+    if name.len() > PROFILE_NAME_MAX_BYTES {
+        anyhow::bail!(
+            "profile name too long: {} bytes, the limit is {PROFILE_NAME_MAX_BYTES}",
+            name.len()
+        );
+    }
+    Ok(())
+}
+
 /// The `schema_version` this build writes. Bump it when a build changes what
 /// an existing key means, or moves or retires one, so that an older build,
 /// which would read and save such a file on its own terms, refuses to write it
@@ -196,6 +235,15 @@ pub struct RenderConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub osc_bind: Option<String>,
+    /// Port of the authenticated control listener for clients on other
+    /// machines (`docs/remote-control.md`); absent or 0, there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_control_port: Option<u16>,
+    /// Address that listener binds (default every interface).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_control_bind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_port: Option<u16>,
     #[serde(
         skip_serializing_if = "Option::is_none",
@@ -209,14 +257,16 @@ pub struct RenderConfig {
     pub continuous: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bed_conform: Option<bool>,
-    /// How channel-based (non-object) content is rendered: `host` (let mpv/the
-    /// sink handle it) or `spatial` (render through the parametrable virtual bed
-    /// — the default). The legacy `direct`/`virtual` values load as `spatial`.
-    /// Absent = `spatial`.
+    /// Legacy global `channel_render_mode` key (`host`/`spatial`, with the
+    /// older `direct`/`virtual` aliases). Read only so an old file still
+    /// loads; nothing seeds the live mode from it (the engine starts in
+    /// `spatial`; only an embedding host or the CLI switches to `host`), and
+    /// it is never written back, so the first Save drops it. Any value,
+    /// unknown ones included, is accepted and discarded.
     #[serde(
         default,
-        deserialize_with = "kept_enum::channel_render_mode",
-        skip_serializing_if = "Option::is_none"
+        deserialize_with = "deserialize_legacy_channel_render_mode",
+        skip_serializing
     )]
     pub channel_render_mode: Option<crate::live_params::ChannelRenderMode>,
     /// Legacy flat parameter map of "the active object generator", read for
@@ -440,8 +490,10 @@ pub struct BinauralConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brir_sofa_path: Option<PathBuf>,
     /// Keep every measured head orientation of the BRIR resident (head
-    /// tracking). Default: only when `head_tracking.osc_address` is set;
-    /// otherwise the single orientation nearest straight ahead is loaded.
+    /// tracking). Default: while head tracking is in use
+    /// (`head_tracking.osc_address` set with the `osc` source, or the `nx`
+    /// or `sony` source); otherwise the single orientation nearest straight
+    /// ahead is loaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brir_head_tracking: Option<bool>,
     /// Longest BRIR kept, in seconds (default 2.0; 0 = whole responses).
@@ -544,6 +596,17 @@ pub struct ReflectionsConfig {
 /// the address and the value format are configurable.
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct HeadTrackingConfig {
+    /// Where poses come from: `"osc"` (default: the OSC address below),
+    /// `"nx"` or `"sony"` (tracker hardware, read by the `omniphony-tracker`
+    /// helper, which the engine starts with the binaural output). A value
+    /// this build does not know is kept as written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// UDP port of the Sony Head Tracker app (`sony` source). Absent → 4243.
+    /// Read wider than a port, so a value out of range does not fail the
+    /// file: the option brings it into [1, 65535].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sony_port: Option<i64>,
     /// OSC address carrying the head orientation. Empty/None → tracking disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_address: Option<String>,
@@ -596,6 +659,18 @@ pub enum InputBackendConfig {
 /// while a Windows capture path was planned, but that path was never
 /// implemented and the value has been removed.
 const RETIRED_ASIO_INPUT_BACKEND: &str = "asio";
+
+/// The legacy `render.channel_render_mode` key: any value loads, an unknown
+/// one as absent, and none is kept for the next save (see the field).
+fn deserialize_legacy_channel_render_mode<'de, D>(
+    deserializer: D,
+) -> Result<Option<crate::live_params::ChannelRenderMode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_yaml_ng::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_yaml_ng::from_value(value).ok()))
+}
 
 /// `live_input.backend`, tolerant of the retired `asio` value: a config saved
 /// with it still loads, with the key dropped (the platform default applies)
@@ -801,7 +876,6 @@ mod kept_enum {
     }
 
     reader!("render.", None, input_mode: InputModeConfig);
-    reader!("render.", None, channel_render_mode: crate::live_params::ChannelRenderMode);
     reader!("render.", None, size_to_spread_mode: crate::render_backend::SizeToSpreadMode);
     // The retired `asio` is read (and dropped) by the field's own reader, so
     // it is not kept.
@@ -853,10 +927,6 @@ macro_rules! live_input_enum_key {
 impl KeepsUnknownValues for RenderConfig {
     const ENUM_KEYS: &'static [EnumKey<Self>] = &[
         render_enum_key!(input_mode: InputModeConfig = InputModeConfig::Bridge),
-        render_enum_key!(
-            channel_render_mode: crate::live_params::ChannelRenderMode =
-                crate::config_fields::channel_render_mode::DEFAULT
-        ),
         render_enum_key!(
             size_to_spread_mode: crate::render_backend::SizeToSpreadMode =
                 crate::render_backend::SizeToSpreadMode::default()
@@ -1008,7 +1078,8 @@ impl ConfigLoadStatus {
 
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
+        // A regular file within a bound far above any config.
+        let content = crate::bounded_read::read_to_string(path, 64 << 20)?;
         let mut config: Self = serde_yaml_ng::from_str(&content)?;
         if let Some(render) = config.render.as_mut() {
             render.normalize_room_meters();
@@ -1165,6 +1236,12 @@ impl Config {
         names
     }
 
+    /// Whether `name` is a profile of this config: the active one (present
+    /// even before its mirror entry exists) or a listed one.
+    pub fn has_profile(&self, name: &str) -> bool {
+        name == self.active_profile_name() || self.profiles.contains_key(name)
+    }
+
     /// The client-visible profiles view (active name + name list), built here
     /// so the embedded engine, the CLI bootstrap and the OSC profile ops all
     /// derive it from the same accessors.
@@ -1191,8 +1268,10 @@ impl Config {
     /// Switch the active profile to `name`: mirror the current `render:` into
     /// the outgoing profile, install the target profile's content as the new
     /// `render:` — carrying over the machine-level input plumbing
-    /// (`input_mode`, `input_pipe`, `live_input`, `bridge_path`), which
-    /// belongs to the machine, not to a listening setup — and point
+    /// (`input_mode`, `input_pipe`, `live_input`, `bridge_path`) and who may
+    /// reach the engine (`osc`, `osc_rx_port`, `osc_bind`,
+    /// `remote_control_port`, `remote_control_bind`), which belong to the machine, not to a
+    /// listening setup — and point
     /// `active_profile` at it. Fails without touching anything if the target
     /// does not exist. The caller re-seeds the live state and rebuilds the
     /// topology from the new `render:` (see docs/config-profiles.md).
@@ -1227,6 +1306,19 @@ impl Config {
             incoming.bridge_path = outgoing.bridge_path.clone();
             incoming.bridge_paths = outgoing.bridge_paths.clone();
         }
+        // Who may reach the engine is the machine's too: a profile saved
+        // before these were set must not close the authenticated listener,
+        // nor one saved with them reopen a port. Whether the control server
+        // runs at all is part of it (a profile saved with `osc: false` must
+        // not turn this machine's listeners off, nor one saved with it on
+        // turn them on), and so is the port local controllers and pairing
+        // reach it on. A file with no `render:` section has the default
+        // listener settings, which a profile does not replace either (the
+        // input plumbing above is only carried over from a section there).
+        copy_listener_settings(
+            self.render.as_ref().unwrap_or(&RenderConfig::default()),
+            &mut incoming,
+        );
         incoming.normalize_room_meters();
         self.render = Some(incoming);
         self.active_profile = Some(name.to_string());
@@ -1235,12 +1327,10 @@ impl Config {
     }
 
     /// Create profile `name` as a copy of the current `render:` (no switch).
-    /// Fails if the name is empty or already taken.
+    /// Fails if the name is empty, too long or already taken.
     pub fn create_profile(&mut self, name: &str) -> anyhow::Result<()> {
         let name = name.trim();
-        if name.is_empty() {
-            anyhow::bail!("profile name is empty");
-        }
+        check_new_profile_name(name)?;
         if name == self.active_profile_name() || self.profiles.contains_key(name) {
             anyhow::bail!("profile '{name}' already exists");
         }
@@ -1265,15 +1355,21 @@ impl Config {
     }
 
     /// Rename profile `old` to `new`; follows `active_profile` when renaming
-    /// the active one. Fails on an unknown source or a colliding target.
+    /// the active one. Fails on an unknown source, a colliding target or a
+    /// target that is empty or too long; `old` is whatever the file holds.
     pub fn rename_profile(&mut self, old: &str, new: &str) -> anyhow::Result<()> {
         let (old, new) = (old.trim(), new.trim());
         if new.is_empty() {
             anyhow::bail!("profile name is empty");
         }
         if old == new {
+            // A no-op for a profile that exists; no other name is "kept".
+            if !self.has_profile(old) {
+                anyhow::bail!("unknown profile '{old}'");
+            }
             return Ok(());
         }
+        check_new_profile_name(new)?;
         if new == self.active_profile_name() || self.profiles.contains_key(new) {
             anyhow::bail!("profile '{new}' already exists");
         }
@@ -1324,7 +1420,8 @@ impl Config {
             };
             // Consume-once: the file goes away whether applied, stale or corrupt.
             let _ = std::fs::remove_file(&sidecar);
-            if let Some(cfg) = parsed {
+            if let Some(mut cfg) = parsed {
+                cfg.take_listener_settings_from(&Self::load_or_default(path));
                 log::info!(
                     "restored live state from {} (unsaved until an explicit save)",
                     sidecar.display()
@@ -1336,11 +1433,39 @@ impl Config {
                 return (cfg, true);
             }
         }
+        let base = Self::load_or_default(path);
         if let Some(cfg) = LIVE_OVERLAY.lock().unwrap().get(path) {
-            return (cfg.clone(), true);
+            let mut cfg = cfg.clone();
+            cfg.take_listener_settings_from(&base);
+            return (cfg, true);
         }
-        (Self::load_or_default(path), false)
+        (base, false)
     }
+
+    /// The settings of how and where the engine listens and answers, from
+    /// `base` (the file): they are the machine's, read from the file at each
+    /// start, and never taken from a handed-over live state. A live state
+    /// written before the user edited them would otherwise open a listener
+    /// the file now closes (`remote_control_port: 0`), or keep it on the
+    /// port it moved from, until a second restart.
+    fn take_listener_settings_from(&mut self, base: &Self) {
+        let from = base.render.clone().unwrap_or_default();
+        if self.render.is_none() && base.render.is_none() {
+            return;
+        }
+        copy_listener_settings(&from, self.render.get_or_insert_with(Default::default));
+    }
+}
+
+/// The machine's listener settings, from `from` to `to`: whether the control
+/// server runs, the port and address it listens on, and the authenticated
+/// listener's. Neither a profile nor a handed-over live state brings its own.
+fn copy_listener_settings(from: &RenderConfig, to: &mut RenderConfig) {
+    to.osc = from.osc;
+    to.osc_rx_port = from.osc_rx_port;
+    to.osc_bind = from.osc_bind.clone();
+    to.remote_control_port = from.remote_control_port;
+    to.remote_control_bind = from.remote_control_bind.clone();
 }
 
 /// Backup path for `path`: `config.yaml` → `config.yaml.bak`.
@@ -1640,7 +1765,7 @@ pub fn discard_live_sidecar(config_path: &Path) {
 /// - Windows: `%ProgramData%\omniphony\config.yaml`  (fallback: `C:\ProgramData\omniphony\config.yaml`)
 ///
 /// On Windows the config is machine-wide so that the user-mode renderer and a
-/// LocalSystem service resolve the *same* file — `%ProgramData%` is account
+/// service resolve the *same* file — `%ProgramData%` is account
 /// independent, unlike `%APPDATA%` which differs between the logged-in user and
 /// the service's system profile.
 pub fn default_config_path() -> Option<PathBuf> {
@@ -1801,6 +1926,35 @@ mod tests {
     }
 
     #[test]
+    fn head_tracking_helper_keys_round_trip_and_omit_when_absent() {
+        let yaml = "source: nx\nsony_port: 5000\nosc_address: /rot\nfuture_key: 1\n";
+        let ht: HeadTrackingConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(ht.source.as_deref(), Some("nx"));
+        assert_eq!(ht.sony_port, Some(5000));
+        assert_eq!(ht.osc_address.as_deref(), Some("/rot"));
+        assert_eq!(ht.extra.len(), 1, "only the unknown key lands in extra");
+        let back = serde_yaml_ng::to_string(&ht).unwrap();
+        assert!(back.contains("future_key"), "unknown key dropped: {back}");
+
+        let bare = serde_yaml_ng::to_string(&HeadTrackingConfig::default()).unwrap();
+        assert!(
+            !bare.contains("source") && !bare.contains("sony"),
+            "None should omit the keys: {bare}"
+        );
+    }
+
+    /// A port out of a port's range still loads the file (the option brings
+    /// it into range).
+    #[test]
+    fn head_tracking_port_out_of_range_still_loads_the_file() {
+        for port in ["0", "65536", "-5", "9999999999"] {
+            let yaml = format!("source: sony\nsony_port: {port}\n");
+            let ht: HeadTrackingConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+            assert_eq!(ht.sony_port, Some(port.parse().unwrap()));
+        }
+    }
+
+    #[test]
     fn room_legacy_without_metres_is_noop() {
         let mut rc = RenderConfig {
             room_ratio: Some("1.0,2.0,1.0".to_string()),
@@ -1810,6 +1964,22 @@ mod tests {
         rc.normalize_room_meters();
         assert_eq!(rc.room_ratio.as_deref(), Some("1.0,2.0,1.0"));
         assert_eq!(rc.room_ratio_rear, Some(1.0));
+    }
+
+    #[test]
+    fn legacy_channel_render_mode_loads_and_is_never_written_back() {
+        for value in ["host", "spatial", "direct", "hologram"] {
+            let yaml = format!("render:\n  channel_render_mode: {value}\n  master_gain: -3.5\n");
+            let cfg: Config = serde_yaml_ng::from_str(&yaml)
+                .unwrap_or_else(|e| panic!("legacy {value:?} must parse: {e}"));
+            let render = cfg.render.as_ref().unwrap();
+            assert_eq!(render.master_gain, Some(-3.5), "{value}: neighbour lost");
+            let out = serde_yaml_ng::to_string(&cfg).expect("serialize");
+            assert!(
+                !out.contains("channel_render_mode"),
+                "{value}: legacy key written back:\n{out}"
+            );
+        }
     }
 
     #[test]
@@ -1866,7 +2036,6 @@ render:
 render:
   input_mode: carrier_pigeon
   bridge_path: /opt/bridge.so
-  channel_render_mode: hologram
   surround_placement: ceiling
   output_channel_mapping: by_mood
   crossover_type: brickwall
@@ -1903,7 +2072,6 @@ render:
     /// Every enum-typed key with its value in [`VALUES_FROM_A_NEWER_BUILD`].
     pub(super) const UNKNOWN_VALUES: &[(&[&str], &str)] = &[
         (&["input_mode"], "carrier_pigeon"),
-        (&["channel_render_mode"], "hologram"),
         (&["surround_placement"], "ceiling"),
         (&["output_channel_mapping"], "by_mood"),
         (&["crossover_type"], "brickwall"),
@@ -1924,7 +2092,6 @@ render:
         let render = cfg.render.as_ref().unwrap();
         // Every enum field is at its default...
         assert_eq!(render.input_mode, None);
-        assert_eq!(render.channel_render_mode, None);
         assert_eq!(render.options.surround_placement, None);
         assert_eq!(render.options.output_channel_mapping, None);
         assert_eq!(render.options.crossover_type, None);
@@ -2247,14 +2414,8 @@ render:
     // Each test uses its own config path; the overlay cache is per-path so
     // parallel tests don't interact.
 
-    fn sidecar_test_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "omniphony-sidecar-test-{}-{tag}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn sidecar_test_dir(tag: &str) -> crate::test_support::TempDir {
+        crate::test_support::TempDir::new(&format!("omniphony-sidecar-test-{tag}"))
     }
 
     fn write_config_with_bridge(path: &Path, bridge: &str) {
@@ -2298,6 +2459,57 @@ render:
         // The persistent config was never touched.
         let base = Config::load(&config).unwrap();
         assert_eq!(bridge_of(&base).as_deref(), Some("/tmp/base.so"));
+    }
+
+    /// The listener settings come from the file, not from a handed-over
+    /// live state written before they were edited: enabling or disabling
+    /// remote control, or moving a port, takes effect at the first restart.
+    #[test]
+    fn a_handoff_keeps_the_files_listener_settings() {
+        for (live_port, file_port) in [(Some(9443), Some(0)), (None, Some(9443))] {
+            let dir = sidecar_test_dir(&format!("listener-{file_port:?}"));
+            let config = dir.join("config.yaml");
+            let sidecar = live_sidecar_path(&config);
+            let with = |bridge: &str, remote: Option<u16>, rx: u16| Config {
+                render: Some(RenderConfig {
+                    bridge_path: Some(PathBuf::from(bridge)),
+                    remote_control_port: remote,
+                    remote_control_bind: remote.map(|_| "0.0.0.0".to_string()),
+                    osc_rx_port: Some(rx),
+                    osc_bind: Some("127.0.0.1".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            with("/tmp/base.so", file_port, 9100).save(&config).unwrap();
+            with("/tmp/live.so", live_port, 9000)
+                .save_without_backup(&sidecar)
+                .unwrap();
+
+            let (cfg, restored) = Config::load_or_default_with_live(&config);
+            assert!(restored);
+            let render = cfg.render.as_ref().unwrap();
+            assert_eq!(
+                bridge_of(&cfg).as_deref(),
+                Some("/tmp/live.so"),
+                "the live state"
+            );
+            assert_eq!(render.remote_control_port, file_port, "the file's listener");
+            assert_eq!(
+                render.remote_control_bind.is_some(),
+                file_port.is_some(),
+                "the file's bind"
+            );
+            assert_eq!(render.osc_rx_port, Some(9100), "the file's port");
+            // From the cached overlay too, after the file changed again.
+            with("/tmp/base.so", None, 9200).save(&config).unwrap();
+            let (cfg, restored) = Config::load_or_default_with_live(&config);
+            assert!(restored);
+            let render = cfg.render.as_ref().unwrap();
+            assert_eq!(render.remote_control_port, None);
+            assert_eq!(render.osc_rx_port, Some(9200));
+            assert_eq!(bridge_of(&cfg).as_deref(), Some("/tmp/live.so"));
+        }
     }
 
     #[test]
@@ -2385,15 +2597,8 @@ mod profile_tests {
         }
     }
 
-    fn profile_test_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "omniphony-profile-test-{}-{}",
-            tag,
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn profile_test_dir(tag: &str) -> crate::test_support::TempDir {
+        crate::test_support::TempDir::new(&format!("omniphony-profile-test-{tag}"))
     }
 
     #[test]
@@ -2455,6 +2660,86 @@ mod profile_tests {
         );
     }
 
+    /// A profile from before the listeners were configured, or saved with
+    /// other ones, takes nothing of them: the machine's stay.
+    #[test]
+    fn switching_profiles_keeps_the_machines_listeners() {
+        let mut cfg = Config {
+            render: Some(RenderConfig {
+                render_backend: Some("vbap".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cfg.create_profile("old").unwrap();
+        cfg.profiles.get_mut("old").unwrap().osc_bind = Some("0.0.0.0".into());
+        cfg.profiles.get_mut("old").unwrap().osc = Some(false);
+        cfg.profiles.get_mut("old").unwrap().osc_rx_port = Some(9100);
+        let render = cfg.render.as_mut().unwrap();
+        render.osc_rx_port = Some(9900);
+        render.osc_bind = Some("127.0.0.1".into());
+        render.remote_control_port = Some(9443);
+        render.remote_control_bind = Some("192.168.1.5".into());
+
+        cfg.switch_profile("old").unwrap();
+        let render = cfg.render.as_ref().unwrap();
+        assert_eq!(render.osc_rx_port, Some(9900), "the machine's port");
+        assert_eq!(render.osc_bind.as_deref(), Some("127.0.0.1"));
+        assert_eq!(render.remote_control_port, Some(9443));
+        assert_eq!(render.remote_control_bind.as_deref(), Some("192.168.1.5"));
+        assert_eq!(
+            render.osc, None,
+            "the profile's osc: false does not come along"
+        );
+
+        cfg.switch_profile(DEFAULT_PROFILE).unwrap();
+        assert_eq!(cfg.render.as_ref().unwrap().remote_control_port, Some(9443));
+    }
+
+    /// A file with profiles but no `render:` section has the default
+    /// listener settings, and switching to a profile saved with others
+    /// keeps them, as `render: {}` does (review remark 67).
+    #[test]
+    fn switching_from_a_file_without_render_keeps_the_default_listeners() {
+        let listening = RenderConfig {
+            osc: Some(true),
+            osc_rx_port: Some(9099),
+            osc_bind: Some("0.0.0.0".into()),
+            remote_control_port: Some(9443),
+            remote_control_bind: Some("0.0.0.0".into()),
+            ..Default::default()
+        };
+        for render in [None, Some(RenderConfig::default())] {
+            let form = if render.is_some() {
+                "render: {}"
+            } else {
+                "no render"
+            };
+            let mut cfg = Config {
+                render,
+                ..Default::default()
+            };
+            cfg.profiles.insert("desk".into(), listening.clone());
+            cfg.switch_profile("desk").unwrap();
+            let render = cfg.render.as_ref().unwrap();
+            assert_eq!(render.osc, None, "{form}");
+            assert_eq!(render.osc_rx_port, None, "{form}");
+            assert_eq!(render.osc_bind, None, "{form}");
+            assert_eq!(render.remote_control_port, None, "{form}");
+            assert_eq!(render.remote_control_bind, None, "{form}");
+        }
+        // As the file reads them.
+        let parsed: Config = serde_yaml_ng::from_str("profiles:\n  desk:\n    osc: true\n    osc_rx_port: 9099\n    remote_control_port: 9443\n").unwrap();
+        let mut cfg = parsed;
+        assert!(cfg.render.is_none());
+        cfg.switch_profile("desk").unwrap();
+        let render = cfg.render.as_ref().unwrap();
+        assert_eq!(
+            (render.osc, render.osc_rx_port, render.remote_control_port),
+            (None, None, None)
+        );
+    }
+
     #[test]
     fn switch_to_unknown_or_active_profile_is_safe() {
         let mut cfg = Config {
@@ -2496,6 +2781,90 @@ mod profile_tests {
 
         cfg.delete_profile("couch").unwrap();
         assert_eq!(cfg.profile_names(), vec!["speakers".to_string()]);
+    }
+
+    /// No name longer than the limit comes in through create or rename, the
+    /// limit counts bytes of UTF-8 after trimming, and a refusal changes
+    /// nothing.
+    #[test]
+    fn create_and_rename_refuse_a_name_longer_than_the_limit() {
+        let mut cfg = Config {
+            render: Some(render_with_backend("vbap")),
+            ..Default::default()
+        };
+        cfg.create_profile("desk").unwrap();
+        let before = cfg.to_yaml().unwrap();
+
+        // 'é' is two bytes: 32 of them are the limit exactly, and the same
+        // number of characters plus one ASCII byte is over it.
+        let at_limit = "é".repeat(PROFILE_NAME_MAX_BYTES / 2);
+        assert_eq!(at_limit.len(), PROFILE_NAME_MAX_BYTES);
+        let over = format!("{at_limit}x");
+        // Fewer characters than the limit, more bytes.
+        let wide = "音".repeat(PROFILE_NAME_MAX_BYTES / 3 + 1);
+        assert!(wide.chars().count() < PROFILE_NAME_MAX_BYTES);
+
+        for name in [over.as_str(), wide.as_str()] {
+            let e = cfg.create_profile(name).unwrap_err().to_string();
+            assert!(e.contains("too long"), "{e}");
+            assert!(e.len() < 100, "the refusal quotes the name: {e}");
+            let e = cfg.rename_profile("desk", name).unwrap_err().to_string();
+            assert!(e.contains("too long"), "{e}");
+            let e = cfg
+                .rename_profile(DEFAULT_PROFILE, name)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("too long"), "{e}");
+            assert_eq!(cfg.to_yaml().unwrap(), before);
+        }
+
+        // The limit is on the trimmed name.
+        cfg.create_profile(&format!("  {at_limit}\t")).unwrap();
+        assert!(cfg.profiles.contains_key(&at_limit));
+        let ascii = "n".repeat(PROFILE_NAME_MAX_BYTES);
+        cfg.rename_profile("desk", &ascii).unwrap();
+        assert!(cfg.profiles.contains_key(&ascii));
+    }
+
+    /// A file written before the limit may hold a longer name. It loads and
+    /// saves as it is, and the profile can be switched to, renamed to a valid
+    /// name and deleted; only a new over-long name is refused.
+    #[test]
+    fn an_over_long_name_already_in_the_file_still_works() {
+        let long = "p".repeat(PROFILE_NAME_MAX_BYTES * 4);
+        let yaml = format!(
+            "render:\n  render_backend: vbap\nactive_profile: {long}\nprofiles:\n  {long}:\n    render_backend: vbap\n  {long}2:\n    render_backend: vbap\n  desk:\n    render_backend: vbap\n"
+        );
+        let mut cfg: Config = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert_eq!(cfg.active_profile_name(), long);
+        let reloaded: Config = serde_yaml_ng::from_str(&cfg.to_yaml().unwrap()).unwrap();
+        assert_eq!(reloaded.profile_names(), cfg.profile_names());
+
+        let other = format!("{long}2");
+        cfg.switch_profile("desk").unwrap();
+        cfg.switch_profile(&other).unwrap();
+        assert_eq!(cfg.active_profile_name(), other);
+        cfg.switch_profile(&long).unwrap();
+        // Renaming it to itself is the no-op it always was.
+        cfg.rename_profile(&long, &long).unwrap();
+        // Which a name the file does not hold never was.
+        assert!(cfg.rename_profile("nope", "nope").is_err());
+        assert!(
+            cfg.rename_profile(&format!("{long}x"), &format!("{long}x"))
+                .is_err()
+        );
+        // One over-long name does not license another.
+        assert!(
+            cfg.rename_profile("desk", &other[..other.len() - 2])
+                .is_err()
+        );
+        cfg.delete_profile(&other).unwrap();
+        cfg.rename_profile(&long, "main").unwrap();
+        assert_eq!(cfg.active_profile_name(), "main");
+        assert_eq!(
+            cfg.profile_names(),
+            vec!["desk".to_string(), "main".to_string()]
+        );
     }
 
     #[test]
@@ -2566,12 +2935,8 @@ mod save_tests {
 
     use super::*;
 
-    fn dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("orender-config-save-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn dir(tag: &str) -> crate::test_support::TempDir {
+        crate::test_support::TempDir::new(&format!("orender-config-save-{tag}"))
     }
 
     fn with_layout(name: &str) -> Config {

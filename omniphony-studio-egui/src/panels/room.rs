@@ -74,6 +74,7 @@ impl RoomDimensions {
             center_blend: self.center_blend.clamp(0.0, 1.0),
             scale_m: mpu,
             sphere: false,
+            direct: false,
         }
     }
 }
@@ -382,6 +383,7 @@ mod tests {
             center_blend: 0.25,
             scale_m: 3.0,
             sphere: false,
+            direct: false,
         };
         assert_eq!(RoomDimensions::from_ratio(&ratio).width, 6.0);
     }

@@ -36,6 +36,10 @@ pub struct SourcePosition {
     /// that predate the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// "Mute static objects" mutes it: it is on, and this source is not
+    /// moving (a bed channel never does).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub still: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(rename = "sourceTag", skip_serializing_if = "Option::is_none")]
@@ -72,6 +76,12 @@ pub struct RoomRatio {
     /// source read it, the room's own geometry does not.
     #[serde(skip)]
     pub sphere: bool,
+    /// Whether this is the direct headphone path's frame, which reads a
+    /// direction and a distance straight off a position, past the room's
+    /// walls too: a position is drawn where it is, not clamped into the room
+    /// (the object test's orbit, #892). Like `sphere`, never on the wire.
+    #[serde(skip)]
+    pub direct: bool,
 }
 
 fn default_room_scale_m() -> f64 {
@@ -89,6 +99,7 @@ impl Default for RoomRatio {
             center_blend: 0.5,
             scale_m: 1.0,
             sphere: false,
+            direct: false,
         }
     }
 }
@@ -208,6 +219,33 @@ impl BrirGeometry {
 }
 
 impl RoomRatio {
+    /// The object test's orbit point `offset` away from its placed `base`
+    /// (the circle's radius times its plane's unit vectors), in this frame:
+    /// a mirror of the renderer's `ObjectTestRotation::position_in` (#892).
+    /// On the speakers and the headphone paths that pan on loudspeakers the
+    /// circle is in room coordinates, clamped into the room per axis; on the
+    /// direct headphone path it is not clamped, and when that path reads
+    /// the listener's sphere the circle is drawn round `base` as heard and
+    /// stored as the reading's inverse.
+    pub fn orbit_point(&self, base: [f64; 3], offset: [f64; 3]) -> [f64; 3] {
+        use omniphony_geometry::f64 as g;
+        let centre = if self.direct && self.sphere {
+            g::sphere_reading(base)
+        } else {
+            base
+        };
+        let point = [
+            centre[0] + offset[0],
+            centre[1] + offset[1],
+            centre[2] + offset[2],
+        ];
+        match (self.direct, self.sphere) {
+            (true, true) => g::inverse_sphere_reading(point),
+            (true, false) => point,
+            (false, _) => point.map(|value| value.clamp(-1.0, 1.0)),
+        }
+    }
+
     /// The unit cube: no warp at all, every half-axis one unit, `scale_m`
     /// metres to the unit. What the direct binaural path renders in (the
     /// renderer's `RoomRatios::UNIT`, scaled by its `unit_scale_m`).
@@ -221,6 +259,7 @@ impl RoomRatio {
             center_blend: 0.0,
             scale_m,
             sphere: false,
+            direct: false,
         }
     }
 }
@@ -491,11 +530,6 @@ pub struct RenderBackendState {
     pub frozen_room_ratio: bool,
     #[serde(rename = "frozenSpeakers", alias = "frozen_speakers")]
     pub frozen_speakers: bool,
-    #[serde(
-        rename = "restoreBackendAvailable",
-        alias = "restore_backend_available"
-    )]
-    pub restore_backend_available: bool,
     pub hybrid: HybridState,
     /// Selectable backends with their declared param schema: `[{ id, label,
     /// params: [...] }]`. Passed through verbatim so the UI can populate the
@@ -654,6 +688,59 @@ impl ChannelTag {
     pub const DIALOGUE: &'static str = "dialogue";
 }
 
+/// The box a source must sit in to be heard, as the renderer holds it
+/// (`/state/source_bounds`): the normalised cube, `x` left → right, `y` back
+/// → front, `z` floor → ceiling. While enabled the renderer mutes every source
+/// outside it; a side at its end of the cube bounds nothing. Transient, like a
+/// mute: the renderer starts with it off and never saves it.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct SourceBounds {
+    pub enabled: bool,
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+impl Default for SourceBounds {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min: [-1.0; 3],
+            max: [1.0; 3],
+        }
+    }
+}
+
+impl SourceBounds {
+    /// Whether it mutes anything: enabled, with a side inside the cube.
+    pub fn is_active(&self) -> bool {
+        self.enabled
+            && (self.min.iter().any(|&lo| lo > -1.0) || self.max.iter().any(|&hi| hi < 1.0))
+    }
+
+    /// Whether a source at `position` is heard, by the renderer's own rule.
+    pub fn admits(&self, position: [f64; 3]) -> bool {
+        !self.is_active()
+            || (0..3).all(|axis| {
+                let p = position[axis] as f32;
+                (self.min[axis] <= -1.0 || p >= self.min[axis])
+                    && (self.max[axis] >= 1.0 || p <= self.max[axis])
+            })
+    }
+}
+
+/// How the renderer loaded a speaker's room correction filter
+/// (`correction` in `/omniphony/state/speakers`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum SpeakerCorrection {
+    /// Asked for, not prepared yet.
+    Pending,
+    /// Running: its length at the engine rate and the rate it was designed at.
+    Loaded { taps: u64, source_rate: u64 },
+    /// Not applied (the speaker plays unfiltered), with the renderer's reason.
+    Failed { error: String },
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct AppState {
     pub sources: HashMap<String, SourcePosition>,
@@ -686,8 +773,36 @@ pub struct AppState {
     pub speaker_gains: HashMap<String, f64>,
     #[serde(rename = "objectMutes")]
     pub object_mutes: HashMap<String, u8>,
+    #[serde(rename = "sourceBounds")]
+    pub source_bounds: SourceBounds,
+    /// Whether the renderer mutes everything that is not moving
+    /// (`/state/mute_static_objects`). Transient, like a mute: the renderer
+    /// starts with it off and never saves it.
+    #[serde(rename = "muteStaticObjects")]
+    pub mute_static_objects: bool,
+    /// How long an object still moves after its last move, in ms, as the
+    /// renderer holds it.
+    #[serde(rename = "staticObjectsHoldMs")]
+    pub static_objects_hold_ms: f32,
+    /// The two above as the renderer last echoed them: what a refused
+    /// command falls back to (the model takes a command's values at once).
+    #[serde(skip)]
+    pub static_objects_confirmed: (bool, f32),
     #[serde(rename = "speakerMutes")]
     pub speaker_mutes: HashMap<String, u8>,
+    /// How the renderer loaded each speaker's room correction filter, keyed
+    /// like [`Self::speaker_gains`]; absent where the speaker has none.
+    #[serde(rename = "speakerCorrections", default)]
+    pub speaker_corrections: HashMap<String, SpeakerCorrection>,
+    /// The speakers (keyed like [`Self::speaker_corrections`]) whose filter
+    /// is a measured one a measurement client set, live and not saved yet
+    /// (`origin: "live"`): the Save writes it to a file.
+    #[serde(rename = "speakerLiveCorrections", default)]
+    pub speaker_live_corrections: std::collections::HashSet<String>,
+    /// A measurement session holds every correction filter off
+    /// (`correctionBypassed` in `/state/speakers`).
+    #[serde(rename = "correctionBypassed", default)]
+    pub correction_bypassed: bool,
     #[serde(rename = "roomRatio")]
     pub room_ratio: RoomRatio,
     pub spread: SpreadState,
@@ -943,6 +1058,7 @@ impl AppState {
         match self.render_path() {
             RenderPath::Direct => RoomRatio {
                 sphere: self.reads_on_sphere(),
+                direct: true,
                 ..RoomRatio::unit(self.binaural_unit_scale_m())
             },
             // A renderer that publishes no measured room pans in the live
@@ -1120,13 +1236,28 @@ impl AppState {
     /// differ. An engine that advertises none predates revisions and counts
     /// as 0. `None` until the capabilities arrive.
     pub fn contract_mismatch(&self) -> Option<ContractMismatch> {
-        let caps = self.producer_capabilities.as_ref()?;
-        let engine = caps
-            .get("contractRevision")
-            .and_then(serde_json::Value::as_u64)
-            .map_or(0, |revision| u32::try_from(revision).unwrap_or(u32::MAX));
+        let engine = self.engine_contract_revision()?;
         let studio = crate::osc_contract::CONTRACT_REVISION;
         (engine != studio).then_some(ContractMismatch { engine, studio })
+    }
+
+    /// The engine's OSC contract revision; `None` until the capabilities
+    /// arrive. An engine that advertises none predates revisions: 0.
+    pub fn engine_contract_revision(&self) -> Option<u32> {
+        let caps = self.producer_capabilities.as_ref()?;
+        Some(
+            caps.get("contractRevision")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(0, |revision| u32::try_from(revision).unwrap_or(u32::MAX)),
+        )
+    }
+
+    /// Whether the connected engine knows "mute static objects": an older
+    /// one refuses the control and never says it is on.
+    pub fn supports_mute_static_objects(&self) -> bool {
+        self.engine_contract_revision().is_some_and(|revision| {
+            revision >= crate::osc_contract::MUTE_STATIC_OBJECTS_SINCE_REVISION
+        })
     }
 
     /// The current stream's dialogue tag, when it codes its dialogue apart
@@ -1161,6 +1292,7 @@ impl AppState {
                 center_blend: 0.5,
                 scale_m: 1.0,
                 sphere: false,
+                direct: false,
             },
             ..Default::default()
         }
@@ -1273,7 +1405,14 @@ impl Default for AppState {
             object_speaker_gains: HashMap::new(),
             speaker_gains: HashMap::new(),
             object_mutes: HashMap::new(),
+            source_bounds: SourceBounds::default(),
+            mute_static_objects: false,
+            static_objects_hold_ms: 250.0,
+            static_objects_confirmed: (false, 250.0),
             speaker_mutes: HashMap::new(),
+            speaker_corrections: HashMap::new(),
+            speaker_live_corrections: Default::default(),
+            correction_bypassed: false,
             room_ratio: RoomRatio::default(),
             spread: SpreadState::default(),
             loudness: None,
@@ -1701,4 +1840,44 @@ pub struct RenderBridge {
     pub families: Vec<String>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod orbit_tests {
+    use super::RoomRatio;
+
+    /// The object test's orbit preview mirrors the renderer's frames (#892):
+    /// a radius-1.3 circle is clamped onto the walls on the speakers, left a
+    /// circle on the direct path, and heard as a circle on the sphere.
+    #[test]
+    fn the_orbit_preview_follows_the_outputs_frame() {
+        let room = RoomRatio::unit(1.0);
+        let direct = RoomRatio {
+            direct: true,
+            ..room.clone()
+        };
+        let sphere = RoomRatio {
+            sphere: true,
+            ..direct.clone()
+        };
+        let length = |p: [f64; 3]| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        let mut clamped_min = f64::INFINITY;
+        for step in 0..360 {
+            let (s, c) = (step as f64).to_radians().sin_cos();
+            let offset = [1.3 * c, 1.3 * s, 0.0];
+            let walls = room.orbit_point([0.0; 3], offset);
+            clamped_min = clamped_min.min(length(walls));
+            assert!(walls.iter().all(|v| v.abs() <= 1.0));
+            assert!((length(direct.orbit_point([0.0; 3], offset)) - 1.3).abs() < 1e-9);
+            let heard =
+                omniphony_geometry::f64::sphere_reading(sphere.orbit_point([0.0; 3], offset));
+            for axis in 0..3 {
+                assert!(
+                    (heard[axis] - offset[axis]).abs() < 1e-9,
+                    "{offset:?} heard at {heard:?}"
+                );
+            }
+        }
+        assert!((clamped_min - 1.0).abs() < 1e-9);
+    }
 }

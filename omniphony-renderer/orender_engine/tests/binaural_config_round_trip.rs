@@ -28,16 +28,11 @@ render:
       future_reverb_key: {nested: true}
 ";
 
-fn temp_path(name: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!(
-        "orender-binaural-round-trip-{}-{name}.yaml",
-        std::process::id()
-    ))
-}
-
 #[test]
 fn binaural_section_survives_boot_and_save() {
-    let path = temp_path("config");
+    // Saving leaves a `.bak` next to the config: both go with the directory.
+    let dir = renderer::test_support::TempDir::new("orender-binaural-round-trip");
+    let path = dir.join("config.yaml");
     std::fs::write(&path, CONFIG).expect("write config");
     let mut config = Config::load(&path).expect("parse config");
     let render_cfg = config.render.clone().expect("render section");
@@ -71,7 +66,6 @@ fn binaural_section_survives_boot_and_save() {
     config.save(&path).expect("save config");
     let saved = std::fs::read_to_string(&path).expect("read saved config");
     let back = Config::load(&path).expect("reload saved config");
-    let _ = std::fs::remove_file(&path);
 
     for key in [
         "future_binaural_key",

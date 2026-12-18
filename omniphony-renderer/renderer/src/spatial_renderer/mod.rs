@@ -42,9 +42,7 @@
 //! ```
 
 use crate::live_params::{RampMode, RendererControl};
-use crate::ramp_strategy::{
-    PositionRampStrategy, RampContext, RampProgress, RampRenderParams, RampStrategy, RampTarget,
-};
+use crate::ramp_strategy::{PositionRampStrategy, RampContext, RampRenderParams, RampStrategy};
 
 use crate::dsp::db::{db_to_linear, linear_to_db};
 use crate::dsp::ensure_denormals_flushed;
@@ -56,6 +54,7 @@ mod cascade;
 mod components;
 mod construction;
 mod layout_follower;
+mod schedule;
 pub use construction::RendererSpec;
 mod speaker_stage;
 use components::{ChannelState, evaluation_build_config};
@@ -70,6 +69,10 @@ use speaker_stage::SpeakerRenderStage;
 struct LiveSnapshot<'a> {
     master_gain: f32,
     object_params: &'a [crate::live_params::ObjectLiveParams],
+    /// The source box, `None` while it mutes nothing.
+    source_bounds: Option<crate::live_params::SourceBounds>,
+    /// "Mute static objects" in this block; `None` while it is off.
+    static_mute: Option<StaticMute>,
     ramp_mode: RampMode,
     sample_ramp_stride: usize,
     use_loudness: bool,
@@ -95,6 +98,39 @@ struct LiveSnapshot<'a> {
     distance_diffuse_threshold: f32,
     distance_diffuse_curve: f32,
     diffuse_mirror_axes: crate::spatial_vbap::MirrorAxes,
+}
+
+/// "Mute static objects" in a block: every input channel that is not moving
+/// on its first sample is muted, and every fixed channel, which never moves.
+#[derive(Clone, Copy, Debug)]
+struct StaticMute {
+    /// The block's first sample, on the renderer's clock.
+    now: u64,
+    /// How long, in samples, a channel still moves after its last move ends.
+    hold: u64,
+    /// The fixed channels, routed direct or virtualized, are the first
+    /// `fixed` (the routing names one per fixed channel, and no other):
+    /// a new placement of one is no motion.
+    fixed: usize,
+}
+
+impl StaticMute {
+    /// Whether it mutes input channel `channel`, whose state is `state`
+    /// (`None`: no event has reached it yet).
+    #[inline]
+    fn mutes(self, channel: usize, state: Option<&ChannelState>) -> bool {
+        channel < self.fixed
+            || !state.is_some_and(|state| state.motion.is_moving(self.now, self.hold))
+    }
+}
+
+/// What [`SpatialRenderer::update_metadata`] found in a block's events.
+#[derive(Default)]
+struct MetadataUpdate {
+    /// An event was scheduled for a later sample.
+    scheduled: bool,
+    /// An event was dated a second or more past its block.
+    far: bool,
 }
 
 /// A speaker for a log line: its layout name, or `#index` when the index is
@@ -191,6 +227,24 @@ pub struct SpatialRenderer {
     /// it a flag keeps the render path lock-free.
     reset_requested: std::sync::atomic::AtomicBool,
 
+    /// The renderer's sample clock: samples rendered so far, which is where
+    /// the next block starts. Scheduled object events wait on it
+    /// (`schedule.rs`).
+    rendered_samples: u64,
+
+    /// Some channel may hold a scheduled event: the per-block pass over the
+    /// schedules runs only then, so a stream whose events all land on their
+    /// block's first sample (DTS, PCM, the virtual bed) never pays for it.
+    schedule_active: bool,
+
+    /// "Mute static objects" as the last block took it; `None` while it is
+    /// off. Read by [`Self::channel_muted_as_static`].
+    static_mute: Option<StaticMute>,
+
+    /// An event dated a second or more past its block was taken for a broken
+    /// clock and applied at once: said once.
+    far_event_warned: bool,
+
     /// Sample rate for ramp time calculations
     sample_rate: u32,
 
@@ -246,6 +300,9 @@ pub struct SpatialRenderer {
     /// The BRIR stage of the cascaded path, used while the HRIR source is a
     /// room response ([`crate::binaural::HrirSource::Brir`]).
     brir: crate::binaural::BrirStage,
+    /// Per-output FIR correction of the speaker feeds
+    /// ([`crate::output_correction`]), run on the speaker path only.
+    output_correction: crate::output_correction::OutputCorrectionStage,
     /// Rebuilds the topology on a BRIR set's loudspeakers (or back) for a
     /// real-time host that does not ([`layout_follower`]).
     layout_follower: layout_follower::LayoutFollower,
@@ -298,6 +355,10 @@ pub struct SpatialRenderer {
     /// what keeps the level contract and the restart behaviour identical
     /// between them.
     object_test_source: crate::object_test::ObjectTestSource,
+    /// The block of a bass-managed measurement sweep, placed as a source
+    /// ([`crate::measurement::MeasurementControl::render_with_source`]).
+    /// Grown by the first such signal, then reused.
+    measurement_source: Vec<f32>,
 }
 
 /// Fold one frame's measured crossover time into the duty-cycle EMA and
@@ -451,7 +512,14 @@ impl SpatialRenderer {
             {
                 let opts = cascade::brir_load_options(&g.binaural);
                 let buses = self.control.active_topology().speaker_layout.num_speakers();
-                self.brir.ensure_loaded(path, &opts, buses);
+                self.brir.ensure_loaded(
+                    path,
+                    &opts,
+                    self.control
+                        .brir_file_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    buses,
+                );
             }
         }
         // A new stream's grid, settled here too (`crate::evaluation_grid`).
@@ -521,6 +589,7 @@ impl SpatialRenderer {
         self.speaker_stage.synchronous_builds = on;
         self.binaural.set_synchronous_builds(on);
         self.brir.set_synchronous_builds(on);
+        self.output_correction.set_synchronous_builds(on);
     }
 
     pub fn set_ramp_strategy(&mut self, strategy: Arc<dyn RampStrategy>) {
@@ -560,6 +629,43 @@ impl SpatialRenderer {
         &mut states[channel_idx]
     }
 
+    /// Whether "mute static objects" muted input channel `channel_idx` in
+    /// the last rendered block: it is on, and the channel was not moving on
+    /// the block's first sample — a fixed channel never does. The decision
+    /// the block's audio took, which is what a client greys out.
+    pub fn channel_muted_as_static(&self, channel_idx: usize) -> bool {
+        self.static_mute
+            .is_some_and(|mute| mute.mutes(channel_idx, self.channel_states.get(channel_idx)))
+    }
+
+    /// Whether "mute static objects" was on in the last block: it then mutes
+    /// every fixed channel.
+    pub fn static_mute_active(&self) -> bool {
+        self.static_mute.is_some()
+    }
+
+    /// Where input channel `channel_idx` sits, for the source box: a directly
+    /// routed channel at the speaker its label maps to, any other at the
+    /// position its metadata last set — what a client shows, and known before
+    /// the block's ramp has moved the object there.
+    fn source_position(
+        channel_idx: usize,
+        state: &ChannelState,
+        channel_routing: &[ChannelRoute],
+        label_to_speaker: &std::collections::HashMap<bridge_api::RChannelLabel, usize>,
+        layout: &crate::speaker_layout::SpeakerLayout,
+    ) -> [f32; 3] {
+        if let Some(ChannelRoute::Direct(label)) = channel_routing.get(channel_idx)
+            && let Some(s) = label_to_speaker
+                .get(label)
+                .and_then(|&idx| layout.speakers.get(idx))
+        {
+            return [s.x, s.y, s.z];
+        }
+        let [x, y, z] = state.ramp.target_position;
+        [x as f32, y as f32, z as f32]
+    }
+
     pub fn reset_runtime_state(&self) {
         self.reset_requested
             .store(true, std::sync::atomic::Ordering::Release);
@@ -575,80 +681,198 @@ impl SpatialRenderer {
     /// Takes `&mut Vec<ChannelState>` rather than `&mut self` so the caller can
     /// split the borrow: `render_frame` holds an immutable snapshot of other
     /// fields while this mutates channel state.
+    ///
+    /// `block_start` is the first sample of the block the events come with,
+    /// on the renderer's clock. An object event on that sample is applied
+    /// now; one dated later in the block, or past it, is scheduled on its
+    /// channel for its sample (`schedule.rs`) — as is one on that sample when
+    /// the channel already holds an earlier one, so each channel's events
+    /// still take effect in order. A bed event is applied now: it only
+    /// carries a gain, and a bridge dates it on its frame's first sample.
+    #[allow(clippy::too_many_arguments)]
     fn update_metadata(
         states: &mut Vec<ChannelState>,
         log_object_positions: bool,
         sample_rate: u32,
         events: &[SpatialChannelEvent],
+        fixed_channels: usize,
+        block_start: u64,
         strategy: &dyn RampStrategy,
         ctx: &RampContext,
-    ) -> Result<()> {
+    ) -> Result<MetadataUpdate> {
+        // Past a second, an offset is a broken clock, not a schedule: the
+        // event is applied at once, as every event used to be.
+        let max_lead = u64::from(sample_rate.max(1));
+        let mut update = MetadataUpdate::default();
         for event in events {
             if event.channel_idx >= components::MAX_EVENT_CHANNELS {
                 continue;
             }
             let state = Self::state_mut(states, event.channel_idx);
-            state.initialized = true;
 
             // A gain no linear factor stands for (NaN, +inf, past ~770 dB) is
             // a broken event, not an instruction: the channel keeps the gain it
             // had. -inf is the mute it means (see `gain_db_to_linear`).
-            if let Some(gain) = event
+            let gain_db = event
                 .gain_db
-                .filter(|&g| components::gain_db_to_linear(g).is_finite())
-            {
-                state.gain_db = gain;
-            }
-            if let Some(ramp_length) = event.ramp_length {
-                state.ramp.ramp_length = ramp_length as u64;
-            }
+                .filter(|&g| components::gain_db_to_linear(g).is_finite());
 
             // Beds are routed directly to speakers — no position state needed.
             if event.is_bed {
+                state.initialized = true;
+                if let Some(gain) = gain_db {
+                    state.gain_db = gain;
+                }
+                if let Some(ramp_length) = event.ramp_length {
+                    state.ramp.ramp_length = ramp_length as u64;
+                }
                 continue;
             }
 
-            // Per-event size becomes the new ramp target. `None` = unchanged.
-            let new_target_size = event.size.unwrap_or(state.ramp.target_size);
-            let size_changed = state.ramp.target_size != new_target_size;
-
-            if let Some(target_position) = event.position {
-                if state.ramp.target_position != target_position || size_changed {
-                    let current_ramp_length = state.ramp.ramp_length;
-                    if log_object_positions {
-                        let remaining_units = state.ramp.remaining_ramp_units.unwrap_or(0);
-                        let sample_pos = event.sample_pos.unwrap_or(0);
-                        if state.ramp.target_position != target_position {
-                            log::info!(
-                                "  Obj ch{:2}: sample_pos {} remaining {} - Starting ramp over {} samples (~{}ms)",
-                                event.channel_idx,
-                                sample_pos,
-                                remaining_units,
-                                state.ramp.ramp_length,
-                                state.ramp.ramp_length as f32 / sample_rate as f32 * 1000.0
-                            );
-                        }
-                    }
-                    strategy.update_target(
-                        &mut state.ramp,
-                        RampTarget {
-                            position: target_position,
-                            size: new_target_size,
-                            ramp_length: current_ramp_length,
-                        },
-                        event.sample_pos,
-                        ctx,
-                    );
-                }
-            } else if size_changed {
-                state.ramp.target_size = new_target_size;
-                if state.ramp.remaining_ramp_units.is_none() {
-                    state.ramp.current_size = new_target_size;
-                }
+            let mut offset = event.sample_pos.unwrap_or(0);
+            if offset >= max_lead {
+                update.far = true;
+                offset = 0;
             }
+            // Motion is judged on the positions the stream states, in stream
+            // order, and counts once the move is due: from the block holding
+            // its sample (the mute lifts under the first of it), to the end of
+            // its ramp. A fixed channel never moves, whatever places it; an
+            // object handed a channel takes it over with no history.
+            if state.motion.claim(event.object_id) {
+                state.schedule.forget_moves();
+            }
+            // A claim and nothing else (a declaration handing the channel
+            // over): the new occupant has no motion, so "mute static
+            // objects" mutes it until it moves; the rest of the channel's
+            // state is left as it is, as a declaration change always did.
+            // One naming no object releases the channel (a declaration
+            // dropped it).
+            if event.position.is_none()
+                && event.gain_db.is_none()
+                && event.size.is_none()
+                && event.ramp_length.is_none()
+            {
+                if event.object_id.is_none() {
+                    state.motion.release();
+                    state.schedule.forget_moves();
+                }
+                continue;
+            }
+            let moves = event.channel_idx >= fixed_channels
+                && event.position.is_some_and(|p| state.motion.restate(p));
+            if log_object_positions
+                && let Some(target_position) = event.position
+                && state.ramp.target_position != target_position
+            {
+                log::info!(
+                    "  Obj ch{:2}: sample_pos +{} remaining {} - Ramp over {} samples (~{}ms)",
+                    event.channel_idx,
+                    offset,
+                    state.ramp.remaining_ramp_units.unwrap_or(0),
+                    event.ramp_length.map_or(state.ramp.ramp_length, u64::from),
+                    event.ramp_length.map_or(state.ramp.ramp_length, u64::from) as f32
+                        / sample_rate as f32
+                        * 1000.0
+                );
+            }
+
+            let (gain_db, ramp_length, size, position, moves) =
+                if offset == 0 && state.schedule.is_empty() {
+                    (
+                        gain_db,
+                        event.ramp_length,
+                        event.size,
+                        event.position,
+                        moves,
+                    )
+                } else {
+                    update.scheduled = true;
+                    let pushed_out = state.schedule.push(schedule::ScheduledEvent {
+                        at: block_start.saturating_add(offset),
+                        gain_db,
+                        ramp_length: event.ramp_length,
+                        size: event.size,
+                        position: event.position,
+                        moves,
+                    });
+                    // A full schedule hands its earliest event back: it
+                    // waits no longer.
+                    match pushed_out {
+                        Some(early) => (
+                            early.gain_db,
+                            early.ramp_length,
+                            early.size,
+                            early.position,
+                            early.moves,
+                        ),
+                        None => continue,
+                    }
+                };
+            if moves {
+                let ramp = ramp_length.map_or(state.ramp.ramp_length, u64::from);
+                state.motion.moved(block_start.saturating_add(ramp));
+            }
+            state.initialized = true;
+            if let Some(gain) = gain_db {
+                state.gain_db = gain;
+            }
+            schedule::apply_move(
+                &mut state.ramp,
+                ramp_length,
+                size,
+                position,
+                block_start,
+                strategy,
+                ctx,
+            );
         }
 
-        Ok(())
+        Ok(update)
+    }
+
+    /// At the start of a block (after [`Self::update_metadata`]), what the
+    /// scheduled events due in it set for the whole block: the channel comes
+    /// alive and takes their gains, in time order, so the gain slew computed
+    /// for the block already ramps to them. Their moves are left to the ramp
+    /// drivers, which start each one on its sample. A move due before the
+    /// block, on a channel no driver advanced (one the block's PCM does not
+    /// carry), starts now. Returns whether any channel still holds an event.
+    fn start_scheduled_block(
+        states: &mut [ChannelState],
+        block_start: u64,
+        block_end: u64,
+        strategy: &dyn RampStrategy,
+        ctx: &RampContext,
+    ) -> bool {
+        let mut held = false;
+        for state in states.iter_mut() {
+            if state.schedule.is_empty() {
+                continue;
+            }
+            if state.schedule.next_at() < block_start {
+                schedule::start_due_moves(
+                    &mut state.ramp,
+                    &mut state.schedule,
+                    block_start - 1,
+                    strategy,
+                    ctx,
+                );
+            }
+            for event in state.schedule.due_before_mut(block_end) {
+                state.initialized = true;
+                if let Some(gain) = event.gain_db.take() {
+                    state.gain_db = gain;
+                }
+                // Its move counts from this block, as its gain does.
+                if std::mem::take(&mut event.moves) {
+                    let ramp = event.ramp_length.map_or(state.ramp.ramp_length, u64::from);
+                    state.motion.moved(event.at.saturating_add(ramp));
+                }
+            }
+            held |= !state.schedule.is_empty();
+        }
+        held
     }
 
     /// Render audio objects to speaker channels for a single frame
@@ -711,7 +935,12 @@ impl SpatialRenderer {
             .swap(false, std::sync::atomic::Ordering::Acquire)
         {
             self.channel_states.clear();
+            self.schedule_active = false;
             self.speaker_stage.drop_gain_carries();
+            // The rooms too: the reflections, reverb and BRIR tails of the
+            // previous stream would otherwise ring on into the next one.
+            self.binaural.clear_history();
+            self.brir.clear_history();
         }
 
         // Offline, a BRIR set's loudspeakers replace the layout on the frame
@@ -816,22 +1045,51 @@ impl SpatialRenderer {
             let g = self.control.live.read();
             if let crate::binaural::HrirSource::Brir(path) = &g.binaural.hrir_source {
                 let opts = cascade::brir_load_options(&g.binaural);
-                self.brir
-                    .ensure_loaded(path, &opts, topology.speaker_layout.num_speakers());
+                self.brir.ensure_loaded(
+                    path,
+                    &opts,
+                    self.control
+                        .brir_file_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    topology.speaker_layout.num_speakers(),
+                );
             }
             self.brir.is_ready()
         } else {
             false
         };
 
+        // Output correction follows the live filters on the speaker path; the
+        // headphone paths leave it (its filters belong to the room's speakers).
+        if binaural_active {
+            self.output_correction.deactivate();
+        } else {
+            let g = self.control.live.read();
+            // A measurement session may hold the filters off: the same
+            // identity bank as the option off, so the latency stays.
+            let enabled = g.options.output_correction
+                && !self
+                    .control
+                    .measurement
+                    .filters_bypassed(std::time::Instant::now);
+            self.output_correction.ensure(
+                &g.output_filters,
+                enabled,
+                self.speaker_stage.num_speakers,
+            );
+        }
+
         // Latency of the path this frame takes: the speaker path and the
         // cascaded binaural path both mix through the main speaker stage
         // (crossover included); the plain binaural path bypasses the
-        // crossover entirely; the BRIR stage adds its own block. Cached for
+        // crossover entirely; the HRTF stage adds its ITD interpolator's
+        // lookahead, the BRIR stage its own block in its place, and the
+        // output correction its own on the speaker path. Cached for
         // [`Self::output_latency_samples`].
+        let hrtf_stage_latency = crate::binaural::itd_delay::LOOKAHEAD;
         self.last_output_latency = if binaural_active && !(cascade_active && self.cascade.is_some())
         {
-            0
+            hrtf_stage_latency
         } else {
             self.speaker_stage
                 .crossover_filter_bank
@@ -839,9 +1097,12 @@ impl SpatialRenderer {
                 .map_or(0, |b| b.latency_samples())
                 + if brir_in_use {
                     self.brir.latency_samples()
+                } else if binaural_active {
+                    hrtf_stage_latency
                 } else {
                     0
                 }
+                + self.output_correction.latency_samples()
         };
 
         // ── 1. Snapshot the live params this frame needs (a lock-free read) ──
@@ -908,6 +1169,12 @@ impl SpatialRenderer {
             LiveSnapshot {
                 master_gain: g.master_gain,
                 object_params: &self.object_params_buf[..input_channel_count],
+                source_bounds: g.source_bounds.is_active().then_some(g.source_bounds),
+                static_mute: g.static_objects.enabled.then(|| StaticMute {
+                    now: self.rendered_samples,
+                    hold: (self.sample_rate as f32 * g.static_objects.hold_secs) as u64,
+                    fixed: self.channel_routing.load().len(),
+                }),
                 ramp_mode: g.options.ramp_mode,
                 sample_ramp_stride: g.options.sample_ramp_stride,
                 use_loudness: g.options.use_loudness,
@@ -929,6 +1196,7 @@ impl SpatialRenderer {
         };
         self.speaker_stage
             .sync_position_interpolation(live_position_interpolation);
+        self.static_mute = live.static_mute;
 
         // The clip is kept out of `LiveSnapshot` — that struct is copied around
         // the render path and an `Arc` in it would be cloned on every hop. Taken
@@ -955,23 +1223,47 @@ impl SpatialRenderer {
             &POSITION_STRATEGY
         };
 
-        if !pending_events.is_empty() {
-            Self::update_metadata(
-                &mut self.channel_states,
-                self.log_object_positions,
-                self.sample_rate,
-                pending_events,
-                ramp_strategy,
-                &ramp_context,
-            )?;
-        }
-
         // Derive sample count from slice length and channel count.
         let sample_length = if input_channel_count > 0 {
             input_pcm.len() / input_channel_count
         } else {
             0
         };
+
+        // This block on the renderer's clock, which the scheduled events wait
+        // on. Advanced here, before any branch, so every path counts it once.
+        let block_start = self.rendered_samples;
+        let block_end = block_start.saturating_add(sample_length as u64);
+        self.rendered_samples = block_end;
+
+        if !pending_events.is_empty() {
+            let update = Self::update_metadata(
+                &mut self.channel_states,
+                self.log_object_positions,
+                self.sample_rate,
+                pending_events,
+                live.static_mute.map_or(0, |mute| mute.fixed),
+                block_start,
+                ramp_strategy,
+                &ramp_context,
+            )?;
+            self.schedule_active |= update.scheduled;
+            if update.far && !std::mem::replace(&mut self.far_event_warned, true) {
+                log::warn!(
+                    "An object event is dated a second or more past its block: \
+                     applied at once (the stream's clock looks broken)"
+                );
+            }
+        }
+        if self.schedule_active {
+            self.schedule_active = Self::start_scheduled_block(
+                &mut self.channel_states,
+                block_start,
+                block_end,
+                ramp_strategy,
+                &ramp_context,
+            );
+        }
 
         // Snapshot the routing once for this frame via ArcSwap: no mutex and no
         // Vec clone.
@@ -993,6 +1285,9 @@ impl SpatialRenderer {
                     &g.binaural.hrir_source,
                     g.binaural.head_radius_m,
                     g.binaural.diffuse_field_eq,
+                    self.control
+                        .hrir_file_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
                 );
                 (
                     crate::binaural::BinauralFrameParams {
@@ -1003,6 +1298,11 @@ impl SpatialRenderer {
                         reverb: g.binaural.reverb.clone(),
                         air_absorption: g.binaural.air_absorption,
                         hrir_update_lattice: g.binaural.hrir_update_lattice,
+                        cue_distance: if g.binaural.reads_on_sphere() {
+                            crate::binaural::CueDistance::Sphere
+                        } else {
+                            crate::binaural::CueDistance::Cube
+                        },
                     },
                     g.binaural.ears,
                     g.binaural.reads_on_sphere(),
@@ -1010,15 +1310,38 @@ impl SpatialRenderer {
             };
             // Where the direct path hears a position: in the room cube as it
             // is, or on the listener's sphere (#773). The reading returns the
-            // room position that lies in the heard direction at the same
-            // distance to the room's surface, which is the distance the
-            // stage's cues measure, so nothing downstream knows the
-            // difference. A pose stated as an angle was stored as the
-            // reading's inverse (`OutputWarp::Sphere`) and comes out on its
-            // angle.
+            // point in the heard direction whose radius is the position's
+            // distance to the room's surface (the surface is the unit sphere,
+            // #892), and the stage's cues measure that radius
+            // (`CueDistance::Sphere`). A pose stated as an angle was
+            // stored as the reading's inverse (`OutputWarp::Sphere`) and comes
+            // out on its angle.
             let heard_position = |position: [f64; 3]| -> [f64; 3] {
                 if reads_on_sphere {
                     omniphony_geometry::f64::sphere_reading(position)
+                } else {
+                    position
+                }
+            };
+            // A bed routed straight to an output speaker is heard at that
+            // speaker's own coordinates, not read on the sphere. Its distance
+            // stays the cube's (`|p|∞`, 1 on the room's surface), so with the
+            // sphere metric in force it is handed down at that radius, in its
+            // own direction.
+            let speaker_position = |position: [f64; 3]| -> [f64; 3] {
+                if !reads_on_sphere {
+                    return position;
+                }
+                let cube = position[0]
+                    .abs()
+                    .max(position[1].abs())
+                    .max(position[2].abs());
+                let radius = (position[0] * position[0]
+                    + position[1] * position[1]
+                    + position[2] * position[2])
+                    .sqrt();
+                if radius > 1e-12 {
+                    position.map(|v| v * cube / radius)
                 } else {
                     position
                 }
@@ -1031,9 +1354,21 @@ impl SpatialRenderer {
             // signal's continuity. Which arm consumes it differs — cascaded mode
             // pans it onto the virtual speakers, direct mode gives it its own
             // HRIR pair — but both are the same block.
-            let object_test_block = self.object_test_source.next_block(
+            // The orbit is drawn in the frame this path reads positions in:
+            // the virtual room's speakers pan inside the room, the direct path
+            // hears a circle as a circle, past the walls and on the sphere
+            // too (#892).
+            let orbit_frame = if cascade_active && self.cascade.is_some() {
+                crate::live_params::OrbitFrame::Room
+            } else if reads_on_sphere {
+                crate::live_params::OrbitFrame::Sphere
+            } else {
+                crate::live_params::OrbitFrame::Cube
+            };
+            let object_test_block = self.object_test_source.next_block_in(
                 live.object_test,
                 live.object_test_rotation,
+                orbit_frame,
                 object_test_clip.as_deref(),
                 self.sample_rate,
                 sample_length,
@@ -1071,10 +1406,13 @@ impl SpatialRenderer {
                         label_to_speaker: active_label_to_speaker,
                         layout: active_layout,
                         object_params: live.object_params,
+                        source_bounds: live.source_bounds,
+                        static_mute: live.static_mute,
                         ramp_mode: live.ramp_mode,
                         sample_ramp_stride: live.sample_ramp_stride,
                         ramp_strategy,
                         ramp_context: &ramp_context,
+                        block_start,
                         log_object_positions: self.log_object_positions,
                         is_first,
                         measure_breakdown,
@@ -1103,11 +1441,25 @@ impl SpatialRenderer {
                     let states = &mut self.channel_states;
                     for c in 0..input_channel_count {
                         // Object-level mute as a 0/1 factor (per-object output gain was
-                        // removed; only mute remains live-tunable).
-                        let obj_gain = match self.object_params_buf.get(c) {
-                            Some(o) if o.muted => 0.0,
-                            _ => 1.0,
-                        };
+                        // removed; only mute remains live-tunable), the
+                        // source box, which mutes a channel outside it alike,
+                        // and "mute static objects", anything not moving.
+                        let muted = matches!(self.object_params_buf.get(c), Some(o) if o.muted);
+                        let still = live
+                            .static_mute
+                            .is_some_and(|mute| mute.mutes(c, states.get(c)));
+                        let outside = live.source_bounds.is_some_and(|bounds| {
+                            states.get(c).is_some_and(|state| {
+                                !bounds.admits(Self::source_position(
+                                    c,
+                                    state,
+                                    &channel_routing,
+                                    active_label_to_speaker,
+                                    active_layout,
+                                ))
+                            })
+                        });
+                        let obj_gain = if muted || outside || still { 0.0 } else { 1.0 };
                         // Stream metadata gain, same semantics as the VBAP path:
                         // silent (−inf floor) until the first metadata arrives.
                         let gain_db = states
@@ -1144,7 +1496,8 @@ impl SpatialRenderer {
                             // HRTF (issue #156).
                             if let Some(&spk) = active_label_to_speaker.get(&label) {
                                 if let Some(s) = active_layout.speakers.get(spk) {
-                                    self.binaural_pos_buf[c] = [s.x as f64, s.y as f64, s.z as f64];
+                                    self.binaural_pos_buf[c] =
+                                        speaker_position([s.x as f64, s.y as f64, s.z as f64]);
                                     self.binaural_direct_buf[c] = !s.spatialize;
                                 }
                             }
@@ -1156,14 +1509,42 @@ impl SpatialRenderer {
                             // is bypassed — so without this every object stays at
                             // the ramp default [0,0,0]: dead centre, and rotation-
                             // invariant (the zero vector ignores the head pose).
-                            let progress = st.ramp.current_progress().unwrap_or(RampProgress {
-                                completed_units: 0,
-                                total_units: 0,
-                            });
-                            ramp_strategy.evaluate(&mut st.ramp, progress, &ramp_context);
-                            self.binaural_pos_buf[c] = heard_position(st.ramp.output_position);
-                            st.ramp.commit_output_position();
-                            st.ramp.advance_ramp(sample_length as u64);
+                            //
+                            // The block's position is the one on its first
+                            // sample; the moves scheduled on the samples
+                            // after it start on theirs as the ramp walks
+                            // through the block.
+                            let ramp = &mut st.ramp;
+                            let schedule = &mut st.schedule;
+                            if sample_length > 0 {
+                                schedule::start_due_moves(
+                                    ramp,
+                                    schedule,
+                                    block_start,
+                                    ramp_strategy,
+                                    &ramp_context,
+                                );
+                            }
+                            schedule::evaluate(ramp, ramp_strategy, &ramp_context);
+                            self.binaural_pos_buf[c] = heard_position(ramp.output_position);
+                            ramp.commit_output_position();
+                            match sample_length.checked_sub(1) {
+                                Some(last) => {
+                                    schedule::walk_to(
+                                        ramp,
+                                        schedule,
+                                        block_start,
+                                        0,
+                                        last,
+                                        ramp_strategy,
+                                        &ramp_context,
+                                    );
+                                    ramp.advance_ramp(1);
+                                }
+                                None => {
+                                    ramp.advance_ramp(0);
+                                }
+                            }
                         }
                     }
                 }
@@ -1198,7 +1579,7 @@ impl SpatialRenderer {
             let loudness = if live.use_loudness {
                 f32::from_bits(
                     self.loudness_gain
-                        .load(std::sync::atomic::Ordering::Relaxed),
+                        .load(std::sync::atomic::Ordering::Acquire),
                 )
             } else {
                 1.0
@@ -1325,10 +1706,13 @@ impl SpatialRenderer {
             label_to_speaker: active_label_to_speaker,
             layout: active_layout,
             object_params: live.object_params,
+            source_bounds: live.source_bounds,
+            static_mute: live.static_mute,
             ramp_mode: live.ramp_mode,
             sample_ramp_stride: live.sample_ramp_stride,
             ramp_strategy,
             ramp_context: &ramp_context,
+            block_start,
             log_object_positions: self.log_object_positions,
             is_first,
             measure_breakdown,
@@ -1350,7 +1734,7 @@ impl SpatialRenderer {
         let loudness = if live.use_loudness {
             f32::from_bits(
                 self.loudness_gain
-                    .load(std::sync::atomic::Ordering::Relaxed),
+                    .load(std::sync::atomic::Ordering::Acquire),
             )
         } else {
             1.0
@@ -1397,10 +1781,52 @@ impl SpatialRenderer {
             &mut output,
         ) || object_test_active;
 
+        // Measurement samples are prepared off-thread and sent directly to
+        // the selected physical output, through its existing gain and delay;
+        // a bass-managed sweep is placed at its speaker's position instead,
+        // through the crossover, like an object.
+        let measurement_active = self.control.measurement.armed() && {
+            let rendered = self.control.measurement.render_with_source(
+                &mut output,
+                &mut self.measurement_source,
+                crate::measurement::Configuration {
+                    sample_rate: self.sample_rate,
+                    width: self.speaker_stage.num_speakers,
+                    speaker_generation: self.speaker_params_generation_seen,
+                    geometry_generation: self
+                        .control
+                        .geometry_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    master_gain_bits: live.master_gain.to_bits(),
+                },
+                std::time::Instant::now(),
+            );
+            if let Some(position) = rendered.source_at {
+                self.speaker_stage.inject_measurement_source(
+                    &self.measurement_source,
+                    position,
+                    ramp_context.render_params(),
+                    &mut output,
+                );
+            }
+            rendered.owned
+        };
+        // Programme loudness metadata must not rescale a measurement.
+        let total_gain = if measurement_active {
+            live.master_gain
+        } else {
+            total_gain
+        };
+        let test_active = test_active || measurement_active;
+
         let (peak_sample, peak_speaker_idx) = if brir_bands_installed {
             output.fill(0.0);
             (0.0, 0)
         } else {
+            // Before each output's gain and delay: the filters shape the
+            // speaker feed, the level and time alignment come after.
+            self.output_correction
+                .process(&mut output, self.speaker_stage.num_speakers);
             self.speaker_stage
                 .finalize_output(live.speaker_params, total_gain, &mut output)
         };
@@ -1493,8 +1919,10 @@ impl SpatialRenderer {
     /// Constant DSP latency of the rendered output, in samples at the engine
     /// sample rate: input PCM fed to [`Self::render_frame`] emerges this many
     /// samples later in the rendered stream. 0 for the default filters;
-    /// non-zero when the linear-phase FIR crossover sits on the rendered path
-    /// or the cascaded binaural path convolves a BRIR set.
+    /// non-zero when the linear-phase FIR crossover sits on the rendered path,
+    /// on the HRTF binaural paths (the ITD interpolator's lookahead, see
+    /// [`crate::binaural::itd_delay`]), or when the cascaded binaural path
+    /// convolves a BRIR set.
     /// Reflects the path the LAST rendered frame took (0 before the first
     /// frame) and may change mid-stream when the crossover engine or the
     /// output mode is switched live. Hosts subtract `latency / sample_rate`

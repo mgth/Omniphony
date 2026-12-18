@@ -1,5 +1,4 @@
 use anyhow::Result;
-use chrono::TimeZone;
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
@@ -150,13 +149,17 @@ fn main() -> Result<()> {
 
     // Add build timestamp
     let now = match env::var("SOURCE_DATE_EPOCH") {
-        Ok(val) => chrono::Utc.timestamp_opt(val.parse::<i64>()?, 0).unwrap(),
-        Err(_) => chrono::Utc::now(),
+        Ok(val) => time::OffsetDateTime::from_unix_timestamp(val.parse::<i64>()?)?,
+        Err(_) => time::OffsetDateTime::now_utc(),
     };
-
     println!(
-        "cargo:rustc-env=BUILD_TIMESTAMP={}",
-        now.format("%Y-%m-%d %H:%M:%S UTC")
+        "cargo:rustc-env=BUILD_TIMESTAMP={:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
     );
 
     Ok(())

@@ -45,6 +45,21 @@ renderer. Do not use an installed renderer or service manager in automated
 tests. Native dialogs may appear on the UI thread; reading/writing their chosen
 files belongs in a core job.
 
+## Checking CJK text
+
+Glyphs that egui's bundled fonts lack (CJK and any other script) come from
+the system's fonts (`src/ui/fonts.rs`). Han characters are drawn differently
+in Simplified Chinese and Japanese, so the face for the Studio's language is
+installed up front, ahead of anything egui's own discovery finds. The core
+finds it once, in the background, at startup (`core/src/fonts.rs`): the
+system's Han fallback for that language, never a generic family, moved to the
+language's regional variant when the system ranked another region's first
+(`Noto Sans CJK KR` → `Noto Sans CJK JP`). The startup log names each face
+(`[fonts] Han face for ja: …`). To check it, start the Studio in Japanese and
+in Simplified Chinese on a system with faces for both: they differ.
+`--cjk-font path` adds an explicit face ahead of it, on every platform (a
+file egui cannot load is ignored with a warning).
+
 ## Where a change belongs
 
 | Change | Start here | Rule |
@@ -125,6 +140,13 @@ are complete: add or remove keys in every catalogue together, and preserve
 the English placeholders when translating (their order may change). The test
 reads the raw JSON before the runtime English fallback can hide a gap. Run it with
 `cargo test -p omniphony-studio-core --locked i18n::tests` from this directory.
+
+The core uses `mgth-i18n` for JSON parsing, English fallback, validation and
+substitution. Keep language preferences and regional matching in Studio.
+Use `tf` for named arguments. Names must be nonempty and contain no whitespace
+or braces. Each value is inserted literally, so a device called `USB {rate}`
+keeps its name. If an argument is supplied twice, the last value wins.
+
 The second script is a hard gate: every option the engine
 declares must resolve its label and help keys in `i18n/en.json`. CI runs it
 on the engine's schema and on the standalone host's (`host_audio`'s

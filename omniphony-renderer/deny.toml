@@ -33,8 +33,6 @@ multiple-versions = "deny"
 wildcards = 'allow'
 skip = [
     { crate = "windows-sys", reason = "windows-service 0.7 is on 0.52, the rest of the graph on 0.61" },
-    { crate = "windows-core@0.54.0", reason = "the workspace's own `windows` 0.54; iana-time-zone (chrono) is on 0.62" },
-    { crate = "windows-result@0.1.2", reason = "follows windows-core 0.54" },
     { crate = "bindgen@0.70.1", reason = "the renderer's build script; asio-sys, coreaudio-sys and the PipeWire -sys crates are on 0.72" },
     { crate = "rustc-hash@1.1.0", reason = "follows bindgen 0.70" },
     { crate = "shlex@1.3.0", reason = "bindgen (both); cc is on 2.0" },
@@ -47,9 +45,7 @@ skip = [
     { crate = "toml@0.8.23", reason = "cbindgen; system-deps is on 1.x" },
     { crate = "toml_datetime@0.6.11", reason = "follows toml 0.8" },
     { crate = "serde_spanned@0.6.9", reason = "follows toml 0.8" },
-    { crate = "winnow@0.7.15", reason = "toml 0.8 and the sofar fork" },
-    { crate = "miniz_oxide@0.8.9", reason = "the sofar fork; flate2 is on 0.9" },
-    { crate = "rubato@0.14.1", reason = "audio_output's resampler; the sofar fork is on 1.0" },
+    { crate = "winnow@0.7.15", reason = "toml 0.8" },
     { crate = "vergen-lib@0.1.6", reason = "vergen-gitcl 1.x and vergen 9.x depend on different vergen-lib generations" },
 ]
 
@@ -57,9 +53,11 @@ skip = [
 unknown-registry = "deny"
 unknown-git = "deny"
 # The `sofar` fork patched in by the workspace manifest ([patch.crates-io]:
-# netCDF4 variables and chunked N-d datasets, issues #185 and #219). Drop it
-# here when the patch goes.
-allow-git = ["https://github.com/mgth/sofar"]
+# upstream 0.4.1 plus chunked 4-d datasets, row reads and walk bounds, issues
+# #219 and #1032). Drop it here when the patch goes. The `cpal` fork carries
+# asio-sys (cpal's ASIO host), patched to zero the output buffer halves after
+# ASIOCreateBuffers.
+allow-git = ["https://github.com/mgth/sofar", "https://github.com/mgth/cpal"]
 
 [licenses]
 confidence-threshold = 0.93

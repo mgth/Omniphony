@@ -358,6 +358,29 @@ impl HostControlHandler for HostAudio {
         runtime_control::HostCapabilities { input: true }
     }
 
+    /// The output file and the backend that writes it are for a client on
+    /// this machine only (`runtime_control::remote_policy`): through the
+    /// audio JSON patch and through their own addresses alike.
+    fn remote_refusal(&self, addr: &str, msg: &OscMessage) -> Option<String> {
+        use runtime_control::remote_policy::{
+            LOCAL_ONLY_OPTIONS, option_write_is_local_only, refused,
+        };
+        if addr == osc_contract::CONTROL_CONFIG_AUDIO {
+            let patch = parse_json_string_arg::<AudioConfigPatch>(msg.args.first())?;
+            return (patch.output_file.is_some() || patch.output_backend.is_some())
+                .then(|| refused(&format!("{addr} with {}", LOCAL_ONLY_OPTIONS.join(" or "))));
+        }
+        let key = renderer::options::find_host_by_legacy_addr(self.rows(), addr)
+            .map(|spec| spec.key)
+            .or_else(|| {
+                options::EXTRA_ALIASES
+                    .iter()
+                    .find(|(alias, _)| *alias == addr)
+                    .map(|(_, key)| *key)
+            })?;
+        option_write_is_local_only(key, msg.args.first()).then(|| refused(&format!("option {key}")))
+    }
+
     fn handle(&self, addr: &str, msg: &OscMessage) -> Option<ControlEffects> {
         if let Some(run) = command_table::find(HOST_COMMANDS, addr) {
             return run(self, msg);
@@ -442,6 +465,23 @@ impl HostControlHandler for HostAudio {
             + self
                 .output_generation
                 .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn measurement_state(&self) -> runtime_control::host_control::MeasurementHostState {
+        runtime_control::host_control::MeasurementHostState {
+            // Requested output settings also catch writes outside OSC. Applied
+            // input settings catch a staged source change taking effect. Opening
+            // the output for an idle measurement only publishes status, as do
+            // device enumeration and the sync loop's held-latency updates.
+            configuration: json!({
+                "requested": self.options_json(),
+                "applied_input": self.options_applied_json(),
+            }),
+            unavailable_reason: self
+                .audio
+                .audio_error()
+                .map(|error| format!("audio output unavailable: {error}")),
+        }
     }
 
     fn option_kind(&self, key: &str) -> Option<OptionKind> {
@@ -587,6 +627,43 @@ mod tests {
         )
     }
 
+    #[test]
+    fn measurement_configuration_survives_idle_output_startup_and_telemetry() {
+        let host = host();
+        host.audio
+            .set_requested_output_device(Some("test-output".into()));
+        let before = host.measurement_state();
+        let generation = host.state_generation();
+        // The sync host publishes these when a measurement wakes the output.
+        host.audio.set_audio_state(48_000, "f32");
+        host.audio
+            .set_effective_output_device(Some("test-output".into()));
+        host.audio.set_audio_error(None);
+        host.mark_output_changed();
+        host.audio.set_latency_held_ms(Some(235.0));
+        host.mark_output_changed();
+        assert_ne!(host.state_generation(), generation);
+        assert_eq!(host.measurement_state(), before);
+    }
+
+    #[test]
+    fn measurement_tracks_output_settings_and_reports_output_failure() {
+        let host = host();
+        let before = host.measurement_state();
+        host.audio
+            .set_requested_output_device(Some("another-output".into()));
+        assert_ne!(host.measurement_state().configuration, before.configuration);
+        let routed = host.measurement_state();
+        host.audio.set_requested_output_sample_rate(Some(96_000));
+        assert_ne!(host.measurement_state().configuration, routed.configuration);
+        host.audio
+            .set_audio_error(Some("test device disconnected".into()));
+        assert_eq!(
+            host.measurement_state().unavailable_reason.as_deref(),
+            Some("audio output unavailable: test device disconnected")
+        );
+    }
+
     fn msg(addr: &str, args: Vec<OscType>) -> OscMessage {
         OscMessage {
             addr: addr.to_string(),
@@ -596,6 +673,46 @@ mod tests {
 
     fn s(v: &str) -> OscType {
         OscType::String(v.into())
+    }
+
+    /// The output file, and the backend that writes it, never from another
+    /// machine: through the JSON patch or their own addresses. The other
+    /// output settings stay open.
+    #[test]
+    fn the_output_file_is_refused_from_another_machine() {
+        let host = host();
+        let refusal = |addr: &str, args: Vec<OscType>| host.remote_refusal(addr, &msg(addr, args));
+        assert!(
+            refusal(
+                osc_contract::CONTROL_AUDIO_OUTPUT_FILE,
+                vec![s("/home/u/.bashrc")]
+            )
+            .is_some()
+        );
+        assert!(refusal(osc_contract::CONTROL_AUDIO_OUTPUT_BACKEND, vec![s("file")]).is_some());
+        assert!(
+            refusal(
+                osc_contract::CONTROL_CONFIG_AUDIO,
+                vec![s(r#"{"outputFile":"/x"}"#)]
+            )
+            .is_some()
+        );
+        assert!(
+            refusal(
+                osc_contract::CONTROL_CONFIG_AUDIO,
+                vec![s(r#"{"outputBackend":"file"}"#)]
+            )
+            .is_some()
+        );
+        assert!(
+            refusal(
+                osc_contract::CONTROL_CONFIG_AUDIO,
+                vec![s(r#"{"outputDevice":"hw:0"}"#)]
+            )
+            .is_none()
+        );
+        assert!(refusal(osc_contract::CONTROL_AUDIO_OUTPUT_DEVICE, vec![s("hw:0")]).is_none());
+        assert!(refusal(osc_contract::CONTROL_LATENCY_TARGET, vec![OscType::Int(40)]).is_none());
     }
 
     #[test]

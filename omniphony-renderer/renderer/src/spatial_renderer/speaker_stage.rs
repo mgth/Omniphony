@@ -10,7 +10,7 @@
 //! slew), which the binaural branch advances too — stays on `SpatialRenderer`
 //! and is passed in explicitly.
 //!
-//! NOTE (cascaded mode, phase B): `ChannelState::interp_prev_gains` and the
+//! NOTE (cascaded mode, phase B): `ChannelState::last_block_gains` and the
 //! gain slew are stateful *per channel* and layout-sized; two stages sharing
 //! one `channel_states` in the same frame would double-slew and thrash the
 //! interp re-seed check. Exactly one mix pass per `channel_states` per frame —
@@ -23,7 +23,7 @@ use crate::crossover::{
 use crate::delay_line::IntegerDelay;
 use crate::live_params::{
     CrossoverInfo, CrossoverType, MAX_SAMPLE_RAMP_STRIDE, ObjectLiveParams, RampMode,
-    RenderTopology, RendererControl,
+    RenderTopology, RendererControl, SourceBounds,
 };
 use crate::ramp_strategy::{RampContext, RampStrategy};
 use crate::render_backend::{BandGains, CornerCache, MultiBandTable};
@@ -35,6 +35,7 @@ use std::sync::Arc;
 
 use super::ChannelRoute;
 use super::components::{BandRenderer, BandScratch, ChannelState};
+use super::schedule::{self, EventSchedule};
 use super::{GAIN_SLEW_SECS, SpatialRenderer};
 use crate::ramp_strategy::RampProgress;
 
@@ -82,7 +83,10 @@ pub(super) struct BandSet {
     crossover_filter_bank: Option<CrossoverBank>,
     /// The facts about that bank, published on the control when the set is
     /// installed: a set that is dropped instead must not be advertised.
-    crossover_info: CrossoverInfo,
+    crossover_info: Option<CrossoverInfo>,
+    /// Fresh alignment delays for the direct channels preceding the
+    /// filtered range. New routes still get their delay on first use.
+    bed_delays: Vec<Option<IntegerDelay>>,
     /// Fresh filter memory for that bank, for the channels that were being
     /// filtered when the set was asked for: allocated with the set, so the
     /// first block mixed on it does not (the FIR engine's is large).
@@ -136,7 +140,7 @@ pub(super) struct SpeakerRenderStage {
     /// evaluators (`None` → per-band path). `pub(super)`: tests force the
     /// per-band path by clearing it.
     pub(super) unified_table: Option<MultiBandTable>,
-    /// Per-channel copy of the unified-table cell each object sits in, keyed
+    /// Cached unified-table corners and gains for each object, keyed
     /// by channel index like `crossover_filter_states`. A cache names the table
     /// it was filled from, so one filled before a rebuild can never be read
     /// against the table that replaced it.
@@ -185,12 +189,17 @@ pub(super) struct SpeakerRenderStage {
     pub(super) object_test_filter_states: Option<CrossoverStates>,
     /// Previous block's destination gains for the object test, per band — the
     /// start point of this block's interpolation. Exactly the role
-    /// `ChannelState::interp_prev_gains` plays for a real object; the test has
+    /// `ChannelState::last_block_gains` plays for a real object; the test has
     /// no `ChannelState` of its own, so it keeps its own copy. Empty when no
     /// test is running, which is also how a fresh start is detected.
     pub(super) object_test_prev_gains: BandGains,
     /// Destination gains for this block, per band.
     pub(super) object_test_end_gains: BandGains,
+    /// Crossover states for a measurement sweep played as a source
+    /// ([`Self::inject_measurement_source`]): a fourth independent source.
+    pub(super) measurement_filter_states: Option<CrossoverStates>,
+    /// That sweep's gains, per band, at its fixed position.
+    pub(super) measurement_gains: BandGains,
     /// Band samples of the source being mixed: one block per band, refilled
     /// for every object (and for the object test). The band meters read the
     /// last object's block back from here.
@@ -224,7 +233,7 @@ pub(super) struct SpeakerRenderStage {
     pub(super) interp_end_scratch: BandGains,
     /// Per-speaker gain scratch — pre-allocated once, reused every frame.
     pub(super) speaker_gains_buf: Vec<f32>,
-    /// Per-speaker delay lines — fixed 100 ms capacity, render-thread owned.
+    /// Per-speaker delay lines — fixed 250 ms capacity, render-thread owned.
     pub(super) delay_lines: Vec<crate::delay_line::DelayLine>,
     /// The metering lists a metered frame fills: lent to its
     /// [`SpeakerStageDiagnostics`] (then its `RenderedFrame`) and handed back
@@ -290,12 +299,19 @@ pub(super) struct SpeakerStageFrame<'a> {
     pub(super) label_to_speaker: &'a HashMap<bridge_api::RChannelLabel, usize>,
     pub(super) layout: &'a SpeakerLayout,
     pub(super) object_params: &'a [ObjectLiveParams],
+    /// The source box, `None` while it mutes nothing.
+    pub(super) source_bounds: Option<SourceBounds>,
+    /// "Mute static objects" in this block; `None` while it is off.
+    pub(super) static_mute: Option<super::StaticMute>,
     pub(super) ramp_mode: RampMode,
     /// `RampMode::Sample`: samples between two gain lookups of a moving
     /// object (`LiveParams::sample_ramp_stride`).
     pub(super) sample_ramp_stride: usize,
     pub(super) ramp_strategy: &'a dyn RampStrategy,
     pub(super) ramp_context: &'a RampContext,
+    /// The block's first sample on the renderer's clock, which scheduled
+    /// object events are dated on (`schedule.rs`).
+    pub(super) block_start: u64,
     pub(super) log_object_positions: bool,
     pub(super) is_first: bool,
     pub(super) measure_breakdown: bool,
@@ -453,12 +469,23 @@ impl<'a> MixBus<'a> {
         fractions: &[f32],
         range: Range<usize>,
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if range.len() == 8
+            && let Ok(f) = <&[f32; 8]>::try_from(fractions)
+            && std::is_x86_feature_detected!("avx")
+        {
+            // SAFETY: the CPU supports AVX. All loads and stores are
+            // bounded by the eight-element arrays in the helper.
+            unsafe { self.add_lerp_avx(bands, start, end, f, range.start) };
+            return;
+        }
         for ((band, start), end) in bands.iter().zip(start.bands()).zip(end.bands()) {
             let Some(band) = band.get(range.clone()) else {
                 continue;
             };
             for ((row, &g0), &g1) in self.rows().zip(start.iter()).zip(end.iter()) {
-                if g0 == 0.0 && g1 == 0.0 {
+                // Test both endpoints without a branch on the first gain.
+                if (g0 == 0.0) & (g1 == 0.0) {
                     continue;
                 }
                 let Some(row) = row.get_mut(range.clone()) else {
@@ -470,7 +497,75 @@ impl<'a> MixBus<'a> {
             }
         }
     }
+
+    /// The default ramp segment fits in one AVX register. Mix eight
+    /// adjacent samples per speaker, keeping band order and rounding.
+    /// Both endpoints change unpredictably during motion. Selecting the
+    /// old sum for silent speakers also preserves its exact zero sign.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx")]
+    fn add_lerp_avx(
+        &mut self,
+        bands: &[Vec<f32>],
+        start: &BandGains,
+        end: &BandGains,
+        fractions: &[f32; 8],
+        offset: usize,
+    ) {
+        use std::arch::x86_64::*;
+
+        // SAFETY: each loadu reads an array of eight contiguous f32s.
+        let right = unsafe { _mm256_loadu_ps(fractions.as_ptr()) };
+        let left = _mm256_sub_ps(_mm256_set1_ps(1.0), right);
+        let zero = _mm256_setzero_ps();
+        for ((band, start), end) in bands.iter().zip(start.bands()).zip(end.bands()) {
+            let Some(samples) = band.get(offset..).and_then(|b| b.first_chunk::<8>()) else {
+                continue;
+            };
+            // SAFETY: first_chunk checked all eight samples.
+            let signal = unsafe { _mm256_loadu_ps(samples.as_ptr()) };
+            for ((row, &g0), &g1) in self.rows().zip(start).zip(end) {
+                let Some(dst) = row.get_mut(offset..).and_then(|r| r.first_chunk_mut::<8>()) else {
+                    continue;
+                };
+                let from = _mm256_set1_ps(g0);
+                let to = _mm256_set1_ps(g1);
+                let silent = _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_EQ_OQ>(from, zero),
+                    _mm256_cmp_ps::<_CMP_EQ_OQ>(to, zero),
+                );
+                let gain = _mm256_add_ps(_mm256_mul_ps(from, left), _mm256_mul_ps(to, right));
+                // SAFETY: dst is an exclusive eight-element array. The
+                // unaligned operations allow any segment starting offset.
+                unsafe {
+                    let old = _mm256_loadu_ps(dst.as_ptr());
+                    let sum = _mm256_add_ps(old, _mm256_mul_ps(signal, gain));
+                    let keep = _mm256_and_ps(silent, old);
+                    let write = _mm256_andnot_ps(silent, sum);
+                    _mm256_storeu_ps(dst.as_mut_ptr(), _mm256_or_ps(keep, write));
+                }
+            }
+        }
+    }
 }
+
+/// Row `len - 1` holds the fractions for a sample-ramp segment. The
+/// stride bounds every segment, including those cut short by an event.
+/// Divide directly as the mixer did: multiplying by a rounded reciprocal
+/// (as in `block_fractions`) can change the last bit.
+static SEGMENT_FRACTIONS: [[f32; MAX_SAMPLE_RAMP_STRIDE]; MAX_SAMPLE_RAMP_STRIDE] = {
+    let mut rows = [[0.0; MAX_SAMPLE_RAMP_STRIDE]; MAX_SAMPLE_RAMP_STRIDE];
+    let mut len = 1;
+    while len <= MAX_SAMPLE_RAMP_STRIDE {
+        let mut i = 0;
+        while i < len {
+            rows[len - 1][i] = (i + 1) as f32 / len as f32;
+            i += 1;
+        }
+        len += 1;
+    }
+    rows
+};
 
 /// The interpolation fractions of a block of `len` samples that reaches its
 /// destination gains on the last one: `(i + 1) / len`. They depend on the
@@ -565,18 +660,34 @@ impl LaneScratch {
             }
         }
         self.inputs.clear();
-        self.inputs.extend((0..sample_length).map(|sample_idx| {
-            std::array::from_fn(|lane| {
-                let channel = first + lane;
-                if active[lane] {
-                    let (gain_start, gain_step) = slew[channel];
-                    input_pcm[sample_idx * input_channel_count + channel]
-                        * (gain_start + gain_step * sample_idx as f32)
-                } else {
-                    0.0
-                }
-            })
-        }));
+        if active.iter().all(|&x| x) {
+            let gains = &slew[first..first + LANES];
+            self.inputs.extend(
+                input_pcm
+                    .chunks_exact(input_channel_count)
+                    .take(sample_length)
+                    .enumerate()
+                    .map(|(i, frame)| {
+                        let src = &frame[first..first + LANES];
+                        std::array::from_fn(|lane| {
+                            src[lane] * (gains[lane].0 + gains[lane].1 * i as f32)
+                        })
+                    }),
+            );
+        } else {
+            self.inputs.extend((0..sample_length).map(|sample_idx| {
+                std::array::from_fn(|lane| {
+                    let channel = first + lane;
+                    if active[lane] {
+                        let (gain_start, gain_step) = slew[channel];
+                        input_pcm[sample_idx * input_channel_count + channel]
+                            * (gain_start + gain_step * sample_idx as f32)
+                    } else {
+                        0.0
+                    }
+                })
+            }));
+        }
         lr4.process_block_lanes(&self.inputs, &mut self.states, active, &mut self.bands);
         for (lane, &on) in active.iter().enumerate() {
             if let (true, Some(Some(CrossoverStates::Lr4(states)))) =
@@ -586,6 +697,30 @@ impl LaneScratch {
             }
         }
     }
+}
+
+/// Can we skip checking for a repeated position inside the ramp? One
+/// coordinate must change on *every* sample. For normalized times in
+/// [0, 1], rounding the division, complement, products and sum costs
+/// at most a few epsilons times the larger endpoint per sample. Leave
+/// a wide margin for both samples and the comparison itself. Tiny
+/// displacements and long ramps keep the per-sample walk.
+#[inline]
+fn distinct_positions(ramp: &crate::ramp_strategy::ChannelRampState, samples: usize) -> bool {
+    let Some(left) = ramp.remaining_ramp_units else {
+        return false;
+    };
+    if left < samples as u64 || left > ramp.ramp_length {
+        return false;
+    }
+    let margin = 64.0 * f64::EPSILON * ramp.ramp_length as f64;
+    ramp.start_position
+        .iter()
+        .zip(ramp.target_position)
+        .any(|(&a, b)| {
+            let span = (b - a).abs();
+            span.is_finite() && span > margin * a.abs().max(b.abs()).max(1.0)
+        })
 }
 
 /// `RampMode::Sample`: advance the position ramp sample by sample and mix the
@@ -611,6 +746,11 @@ impl LaneScratch {
 /// lookup per sample was eight times the work for a difference far below
 /// audibility.
 ///
+/// A move scheduled on a sample of the block (`schedule`, on the renderer's
+/// clock from `block_start`) starts on that sample: the pass runs up to it,
+/// starts it, and goes on. The samples are mixed exactly as they would be had
+/// the move arrived there, and a block without one is a single pass.
+///
 /// `band_gains` is left holding the gains of the block's last sample, which
 /// are those of its position; `segment_end` is scratch.
 #[inline(always)]
@@ -620,6 +760,8 @@ fn mix_sample_ramp<S: RampStrategy + ?Sized>(
     bands: &[Vec<f32>],
     sample_length: usize,
     ramp: &mut crate::ramp_strategy::ChannelRampState,
+    schedule: &mut EventSchedule,
+    block_start: u64,
     ramp_strategy: &S,
     ramp_context: &RampContext,
     stride: usize,
@@ -660,59 +802,143 @@ fn mix_sample_ramp<S: RampStrategy + ?Sized>(
                 bus.add_constant(bands, end, range);
                 return;
             }
-            let mut fractions = [0.0f32; MAX_SAMPLE_RAMP_STRIDE];
-            for (i, f) in fractions.iter_mut().enumerate().take(len) {
-                *f = (i + 1) as f32 / len as f32;
-            }
-            bus.add_lerp(bands, band_gains, end, &fractions[..len], range);
+            bus.add_lerp(
+                bands,
+                band_gains,
+                end,
+                &SEGMENT_FRACTIONS[len - 1][..len],
+                range,
+            );
         };
 
-    for sample_idx in 0..sample_length {
-        let progress = ramp.current_progress().unwrap_or(RampProgress {
-            completed_units: 0,
-            total_units: 0,
-        });
-        ramp_strategy.evaluate(ramp, progress, ramp_context);
-        let position = ramp.output_position;
-        let size = ramp.current_size;
+    let block_end = block_start + sample_length as u64;
 
-        if position != last_pos || size != last_size {
-            if !moving {
-                if have_gains {
-                    // The run so far keeps its gains; a segment starts here.
-                    bus.add_constant(bands, band_gains, run_start..sample_idx);
-                    moving = true;
-                    run_start = sample_idx;
-                    segment_last = (sample_idx + stride).min(sample_length) - 1;
-                } else {
-                    // Nothing to interpolate from: the block starts on the
-                    // gains of its first sample's position.
-                    lookup(position, size, band_gains);
-                    have_gains = true;
-                }
+    // For the built-in strategy, a block without an event can sometimes
+    // be mixed directly. With no movement and no gains carried into this
+    // block, a single evaluation is enough. Otherwise we may jump between
+    // segment ends only if the position changes at every sample.
+    if sample_length > 1
+        && stride > 1
+        && schedule.next_at() >= block_end
+        && let Some(position) = ramp_strategy.as_position()
+    {
+        if !have_gains && ramp.remaining_ramp_units.is_none() {
+            schedule::evaluate(ramp, position, ramp_context);
+            lookup(ramp.output_position, ramp.current_size, band_gains);
+            bus.add_constant(bands, band_gains, 0..sample_length);
+            ramp.commit_output_position();
+            return;
+        }
+        if distinct_positions(ramp, sample_length) {
+            if !have_gains {
+                schedule::evaluate(ramp, position, ramp_context);
+                lookup(ramp.output_position, ramp.current_size, band_gains);
+                bus.add_constant(bands, band_gains, 0..1);
+                ramp.advance_ramp(1);
+                run_start = 1;
             }
-            last_pos = position;
-            last_size = size;
-        } else if moving {
-            // The movement stopped on the previous sample: the segment ends
-            // there, and this sample starts a run on the gains it reached.
-            lookup(last_pos, last_size, segment_end);
-            mix_segment(bus, band_gains, segment_end, run_start..sample_idx);
-            std::mem::swap(band_gains, segment_end);
-            moving = false;
-            run_start = sample_idx;
+            while run_start < sample_length {
+                let len = stride.min(sample_length - run_start);
+                ramp.advance_ramp((len - 1) as u64);
+                schedule::evaluate(ramp, position, ramp_context);
+                lookup(ramp.output_position, ramp.current_size, segment_end);
+                mix_segment(bus, band_gains, segment_end, run_start..run_start + len);
+                std::mem::swap(band_gains, segment_end);
+                ramp.commit_output_position();
+                ramp.advance_ramp(1);
+                run_start += len;
+            }
+            carry.gains.copy_from(band_gains);
+            carry.pass = pass;
+            return;
         }
-        if moving && sample_idx == segment_last {
-            lookup(position, size, segment_end);
-            mix_segment(bus, band_gains, segment_end, run_start..sample_idx + 1);
-            std::mem::swap(band_gains, segment_end);
-            moving = false;
-            run_start = sample_idx + 1;
-            moving_until = sample_idx;
-        }
+    }
+    let mut pass_start = 0;
+    loop {
+        // This pass runs up to the next move scheduled in the block.
+        let next_move = schedule.next_at();
+        let pass_end = if next_move < block_end {
+            (next_move.saturating_sub(block_start) as usize).max(pass_start)
+        } else {
+            sample_length
+        };
+        for sample_idx in pass_start..pass_end {
+            let progress = ramp.current_progress().unwrap_or(RampProgress {
+                completed_units: 0,
+                total_units: 0,
+            });
+            ramp_strategy.evaluate(ramp, progress, ramp_context);
+            let position = ramp.output_position;
+            let size = ramp.current_size;
 
-        ramp.commit_output_position();
-        ramp.advance_ramp(1);
+            if position != last_pos || size != last_size {
+                if !moving {
+                    if have_gains {
+                        // The run so far keeps its gains; a segment starts here.
+                        bus.add_constant(bands, band_gains, run_start..sample_idx);
+                        moving = true;
+                        run_start = sample_idx;
+                        segment_last = (sample_idx + stride).min(sample_length) - 1;
+                    } else {
+                        // Nothing to interpolate from: the block starts on the
+                        // gains of its first sample's position.
+                        lookup(position, size, band_gains);
+                        have_gains = true;
+                    }
+                }
+                last_pos = position;
+                last_size = size;
+            } else if moving {
+                // The movement stopped on the previous sample: the segment ends
+                // there, and this sample starts a run on the gains it reached.
+                lookup(last_pos, last_size, segment_end);
+                mix_segment(bus, band_gains, segment_end, run_start..sample_idx);
+                std::mem::swap(band_gains, segment_end);
+                moving = false;
+                run_start = sample_idx;
+            } else if ramp.remaining_ramp_units.is_none() && ramp_strategy.as_position().is_some() {
+                // Same position and size, no open segment. The built-in
+                // ramp now repeats this sample until the next scheduled
+                // move. Leave the constant run open for the mixer below.
+                ramp.commit_output_position();
+                break;
+            }
+            if moving && sample_idx == segment_last {
+                lookup(position, size, segment_end);
+                mix_segment(bus, band_gains, segment_end, run_start..sample_idx + 1);
+                std::mem::swap(band_gains, segment_end);
+                moving = false;
+                run_start = sample_idx + 1;
+                moving_until = sample_idx;
+            }
+
+            ramp.commit_output_position();
+            ramp.advance_ramp(1);
+        }
+        if pass_end == sample_length {
+            break;
+        }
+        // A segment under way ends on the sample before the move, on the
+        // gains of its position there, as it would at the end of a block:
+        // finished later, it would interpolate those samples toward wherever
+        // the move goes — a jump would be heard before its sample.
+        if moving {
+            lookup(last_pos, last_size, segment_end);
+            mix_segment(bus, band_gains, segment_end, run_start..pass_end);
+            std::mem::swap(band_gains, segment_end);
+            moving = false;
+            run_start = pass_end;
+        }
+        // The move (and any due with it) starts on this sample, from the
+        // position committed on the one before.
+        schedule::start_due_moves(
+            ramp,
+            schedule,
+            block_start + pass_end as u64,
+            ramp_strategy,
+            ramp_context,
+        );
+        pass_start = pass_end;
     }
     bus.add_constant(bands, band_gains, run_start..sample_length);
 
@@ -791,10 +1017,13 @@ impl SpeakerRenderStage {
             label_to_speaker: active_label_to_speaker,
             layout: active_layout,
             object_params,
+            source_bounds,
+            static_mute,
             ramp_mode,
             sample_ramp_stride,
             ramp_strategy,
             ramp_context,
+            block_start,
             log_object_positions,
             is_first,
             measure_breakdown,
@@ -842,14 +1071,25 @@ impl SpeakerRenderStage {
         // all first changes nothing.
         self.slew_scratch.clear();
         for input_channel_idx in 0..input_channel_count {
-            // Per-channel mute (applies to beds and objects), as a 0/1 factor.
-            let obj_gain = match object_params.get(input_channel_idx) {
-                Some(o) if o.muted => 0.0,
-                _ => 1.0,
-            };
-
             // Get gain from cached metadata (common for ALL channels - beds and objects)
             let state = SpatialRenderer::state_mut(channel_states, input_channel_idx);
+
+            // Per-channel mute (applies to beds and objects), the source box,
+            // which mutes a channel outside it alike, and "mute static
+            // objects", which mutes anything not moving, the bed included: a
+            // 0/1 factor.
+            let muted = matches!(object_params.get(input_channel_idx), Some(o) if o.muted);
+            let still = static_mute.is_some_and(|mute| mute.mutes(input_channel_idx, Some(state)));
+            let outside = source_bounds.is_some_and(|bounds| {
+                !bounds.admits(SpatialRenderer::source_position(
+                    input_channel_idx,
+                    state,
+                    channel_routing,
+                    active_label_to_speaker,
+                    active_layout,
+                ))
+            });
+            let obj_gain = if muted || outside || still { 0.0 } else { 1.0 };
 
             // Convert gain from dB to linear (−inf floor honoured).
             let gain_linear = super::components::gain_db_to_linear(state.gain_db);
@@ -1077,6 +1317,16 @@ impl SpeakerRenderStage {
                 let mut band_gains = std::mem::take(&mut self.band_gains_scratch);
                 match ramp_mode {
                     RampMode::Off => {
+                        // No ramp: the block jumps to where its moves lead.
+                        if let Some(last) = sample_length.checked_sub(1) {
+                            schedule::start_due_moves(
+                                &mut state.ramp,
+                                &mut state.schedule,
+                                block_start + last as u64,
+                                ramp_strategy,
+                                ramp_context,
+                            );
+                        }
                         state.ramp.remaining_ramp_units = None;
                         state.ramp.start_position = state.ramp.target_position;
                         state.ramp.current_position = state.ramp.target_position;
@@ -1096,27 +1346,7 @@ impl SpeakerRenderStage {
                             &mut band_gains,
                         );
                         bus.add_constant(bands, &band_gains, 0..sample_length);
-                    }
-                    RampMode::Frame => {
-                        let progress = state.ramp.current_progress().unwrap_or(RampProgress {
-                            completed_units: 0,
-                            total_units: 0,
-                        });
-                        ramp_strategy.evaluate(&mut state.ramp, progress, &ramp_context);
-                        let position = state.ramp.output_position;
-                        let size = state.ramp.current_size;
-                        Self::fill_band_gains(
-                            &self.unified_table,
-                            Some(&mut self.table_caches[input_channel_idx]),
-                            (&self.render_bands, &mut self.band_scratches),
-                            render_params,
-                            position,
-                            size,
-                            &mut band_gains,
-                        );
-                        bus.add_constant(bands, &band_gains, 0..sample_length);
-                        state.ramp.commit_output_position();
-                        state.ramp.advance_ramp(sample_length as u64);
+                        state.last_block_gains.copy_from(&band_gains);
                     }
                     RampMode::Sample => {
                         // One gain set per band, reused across the block (and
@@ -1151,6 +1381,8 @@ impl SpeakerRenderStage {
                                 bands,
                                 sample_length,
                                 &mut state.ramp,
+                                &mut state.schedule,
+                                block_start,
                                 position,
                                 ramp_context,
                                 sample_ramp_stride,
@@ -1165,6 +1397,8 @@ impl SpeakerRenderStage {
                                 bands,
                                 sample_length,
                                 &mut state.ramp,
+                                &mut state.schedule,
+                                block_start,
                                 ramp_strategy,
                                 ramp_context,
                                 sample_ramp_stride,
@@ -1175,18 +1409,56 @@ impl SpeakerRenderStage {
                                 lookup,
                             ),
                         }
+                        // `band_gains` holds the last sample's gains, once
+                        // there is a sample.
+                        if sample_length > 0 {
+                            state.last_block_gains.copy_from(&band_gains);
+                        }
                     }
-                    RampMode::Interp => {
-                        // Destination gains for this block: one VBAP evaluation per
-                        // band at the target position. The object's audible path is
-                        // then a per-sample linear interpolation from the previous
-                        // block's end gains to these — no per-sample VBAP.
-                        state.ramp.remaining_ramp_units = None;
-                        state.ramp.current_position = state.ramp.target_position;
-                        state.ramp.current_size = state.ramp.target_size;
-                        state.ramp.output_position = state.ramp.target_position;
-                        let position = state.ramp.target_position;
-                        let size = state.ramp.target_size;
+                    RampMode::Frame | RampMode::Interp => {
+                        // This block's end gains: one evaluation per band. The
+                        // object's audible path is then a per-sample linear
+                        // interpolation from the gains the previous block ended
+                        // on to these — no per-sample VBAP, and no step at the
+                        // block boundary.
+                        if ramp_mode == RampMode::Frame {
+                            // Where the stream's ramp is on the block's last
+                            // sample: `sample_length - 1` steps on, each move
+                            // scheduled on the way started on its sample.
+                            match sample_length.checked_sub(1) {
+                                Some(last) => schedule::walk_to(
+                                    &mut state.ramp,
+                                    &mut state.schedule,
+                                    block_start,
+                                    0,
+                                    last,
+                                    ramp_strategy,
+                                    ramp_context,
+                                ),
+                                None => {
+                                    state.ramp.advance_ramp(0);
+                                }
+                            }
+                            schedule::evaluate(&mut state.ramp, ramp_strategy, ramp_context);
+                        } else {
+                            // Straight to the target of the block's last move,
+                            // whatever the ramp length.
+                            if let Some(last) = sample_length.checked_sub(1) {
+                                schedule::start_due_moves(
+                                    &mut state.ramp,
+                                    &mut state.schedule,
+                                    block_start + last as u64,
+                                    ramp_strategy,
+                                    ramp_context,
+                                );
+                            }
+                            state.ramp.remaining_ramp_units = None;
+                            state.ramp.current_position = state.ramp.target_position;
+                            state.ramp.current_size = state.ramp.target_size;
+                            state.ramp.output_position = state.ramp.target_position;
+                        }
+                        let position = state.ramp.output_position;
+                        let size = state.ramp.current_size;
 
                         Self::fill_band_gains(
                             &self.unified_table,
@@ -1199,14 +1471,14 @@ impl SpeakerRenderStage {
                         );
 
                         // First block for this channel → start == end (no jump in).
-                        if !state.interp_prev_gains.same_shape(&self.interp_end_scratch) {
-                            state.interp_prev_gains.copy_from(&self.interp_end_scratch);
+                        if !state.last_block_gains.same_shape(&self.interp_end_scratch) {
+                            state.last_block_gains.copy_from(&self.interp_end_scratch);
                         }
 
                         block_fractions(&mut self.block_fractions, sample_length);
                         bus.add_lerp(
                             bands,
-                            &state.interp_prev_gains,
+                            &state.last_block_gains,
                             &self.interp_end_scratch,
                             &self.block_fractions,
                             0..sample_length,
@@ -1222,7 +1494,7 @@ impl SpeakerRenderStage {
                                     for ((gain, &g0), &g1) in band_gains
                                         .as_mut_slice()
                                         .iter_mut()
-                                        .zip(state.interp_prev_gains.as_slice())
+                                        .zip(state.last_block_gains.as_slice())
                                         .zip(end.as_slice())
                                     {
                                         *gain = g0 * (1.0 - f) + g1 * f;
@@ -1234,7 +1506,15 @@ impl SpeakerRenderStage {
                         }
 
                         // Cache this block's destination as the next block's start.
-                        state.interp_prev_gains.copy_from(&self.interp_end_scratch);
+                        state.last_block_gains.copy_from(&self.interp_end_scratch);
+                        if ramp_mode == RampMode::Frame {
+                            // The last sample is mixed: step past it, as the
+                            // per-sample ramp does.
+                            state.ramp.commit_output_position();
+                            if sample_length > 0 {
+                                state.ramp.advance_ramp(1);
+                            }
+                        }
                     }
                 };
 
@@ -1348,6 +1628,8 @@ impl SpeakerRenderStage {
             object_test_filter_states: None,
             object_test_prev_gains: BandGains::new(),
             object_test_end_gains: BandGains::new(),
+            measurement_filter_states: None,
+            measurement_gains: BandGains::new(),
             crossover_band_scratch: std::array::from_fn(|_| Vec::new()),
             slew_scratch: Vec::new(),
             lanes: LaneScratch::default(),
@@ -1361,7 +1643,10 @@ impl SpeakerRenderStage {
             speaker_gains_buf: vec![0.0f32; num_speakers],
             meter_buffers: MeterBuffers::default(),
             delay_lines: {
-                let max_delay = (0.1 * sample_rate as f32) as usize; // 100 ms
+                let max_delay = (omniphony_osc_contract::measurement::MAX_DELAY_MS
+                    * sample_rate as f32
+                    / 1000.0)
+                    .ceil() as usize;
                 (0..num_speakers)
                     .map(|_| crate::delay_line::DelayLine::new(max_delay))
                     .collect()
@@ -1414,7 +1699,27 @@ impl SpeakerRenderStage {
         // published, or this one is taken as its answer.
         let current = control.topology_grid_is_current(topology);
         let mut installed = false;
-        match self.worker.take_finished() {
+        let synchronous = self.built.is_none() || self.synchronous_builds;
+        let needed = current && self.built != Some(wanted);
+        let mut publish = None;
+        let finished = if let Some(mut slot) = self.worker.try_finished() {
+            if let Some(Finished::Set(set)) = slot.as_ref()
+                && set.key == wanted
+                && needed
+                && !synchronous
+            {
+                let Some(ready) = control.try_band_publication(set.topology.grid) else {
+                    // Render on the installed set for another block. Recheck
+                    // the key on retry, as the request can be overtaken.
+                    return Ok(false);
+                };
+                publish = Some(ready);
+            }
+            slot.take()
+        } else {
+            None
+        };
+        match finished {
             Some(Finished::Set(set)) => {
                 // A set the topology or the options moved on from is dropped;
                 // so is a duplicate of the installed one, and the set of a
@@ -1424,11 +1729,14 @@ impl SpeakerRenderStage {
                     // wanted or not.
                     self.requested = None;
                 }
-                if set.key == wanted && self.built != Some(wanted) && current {
-                    self.install(control, set);
+                if let Some(publish) = publish {
+                    self.install(set, publish);
+                    installed = true;
+                } else if synchronous && needed && set.key == wanted {
+                    self.install_synchronously(control, set);
                     installed = true;
                 } else {
-                    self.worker.retire(Box::new(set));
+                    self.worker.retire(set);
                 }
             }
             Some(Finished::Failed(failed)) => {
@@ -1456,7 +1764,7 @@ impl SpeakerRenderStage {
             self.requested = None;
             return Ok(installed);
         }
-        if self.built.is_none() || self.synchronous_builds {
+        if synchronous {
             let set = Self::build_band_set(
                 control,
                 Arc::clone(topology),
@@ -1471,7 +1779,7 @@ impl SpeakerRenderStage {
             )?;
             self.worker
                 .seed(Arc::clone(topology), set.render_bands.clone());
-            self.install(control, set);
+            self.install_synchronously(control, Box::new(set));
             self.requested = None;
             return Ok(true);
         }
@@ -1534,52 +1842,54 @@ impl SpeakerRenderStage {
             .position(Option::is_some)
         {
             Some(first) => first..self.crossover_filter_states.len(),
-            None => 0..0,
+            // With only direct routes there may still be alignment
+            // delays to prepare, even though no channel is filtered.
+            None => self.bed_delays.len()..self.bed_delays.len(),
         }
     }
 
     /// Drop the remembered failure, its topology freed by the worker.
     fn forget_failure(&mut self) {
         if let Some(failed) = self.failed.take() {
-            self.worker.retire(Box::new(failed));
+            self.worker.retire_failure(failed);
         }
     }
 
-    /// Swap `set` in, publish its crossover facts, reset the state tied to
-    /// the bands it replaces, and hand the replaced bands to the worker to
-    /// free.
-    fn install(&mut self, control: &RendererControl, set: BandSet) {
-        let BandSet {
-            key,
-            topology,
-            render_bands,
-            band_scratches,
-            crossover_filter_bank,
-            crossover_info,
-            crossover_filter_states,
-            unified_table,
-            speaker_freq_ranges,
-        } = set;
-        // Here, not where the set is built: the control must name the bank
-        // that renders, and a set built for a key since left is never that.
-        control.set_crossover_info(crossover_info);
-        // Likewise the grid its tables were sampled on: what a switch to a
-        // forced grid starts from.
-        control.note_installed_grid(topology.grid);
+    fn install_synchronously(&mut self, control: &RendererControl, set: Box<BandSet>) {
+        let grid = set.topology.grid;
+        self.install(set, |info| {
+            control.exchange_crossover_info(info);
+            control.note_installed_grid(grid);
+        });
+    }
+
+    /// The worker's box makes the return trip carrying the replaced buffers.
+    /// This also keeps frees of the old or duplicate crossover facts off the
+    /// render thread.
+    fn install(&mut self, mut set: Box<BandSet>, publish: impl FnOnce(&mut Option<CrossoverInfo>)) {
+        use std::mem::swap;
+        publish(&mut set.crossover_info);
         self.forget_failure();
-        // The filter memory goes with the bank it was made for: the replaced
-        // one is freed by the worker with the rest, the new one came built.
-        let replaced = (
-            self.built_topology.replace(topology),
-            std::mem::replace(&mut self.render_bands, render_bands),
-            std::mem::replace(&mut self.band_scratches, band_scratches),
-            std::mem::replace(&mut self.crossover_filter_bank, crossover_filter_bank),
-            std::mem::replace(&mut self.crossover_filter_states, crossover_filter_states),
-            std::mem::replace(&mut self.unified_table, unified_table),
-            std::mem::replace(&mut self.speaker_freq_ranges, speaker_freq_ranges),
+        // Only the synchronous first install lacks a previous topology.
+        let topology = self
+            .built_topology
+            .get_or_insert_with(|| Arc::clone(&set.topology));
+        swap(topology, &mut set.topology);
+        swap(&mut self.render_bands, &mut set.render_bands);
+        swap(&mut self.band_scratches, &mut set.band_scratches);
+        swap(
+            &mut self.crossover_filter_bank,
+            &mut set.crossover_filter_bank,
         );
-        self.worker.retire(Box::new(replaced));
-        self.built = Some(key);
+        swap(
+            &mut self.crossover_filter_states,
+            &mut set.crossover_filter_states,
+        );
+        swap(&mut self.unified_table, &mut set.unified_table);
+        swap(&mut self.speaker_freq_ranges, &mut set.speaker_freq_ranges);
+        swap(&mut self.bed_delays, &mut set.bed_delays);
+        self.built = Some(set.key);
+        self.worker.retire(set);
         // Gains kept for the next block are those of the bands being replaced.
         self.drop_gain_carries();
         // The table identity already rules a stale cell out; emptying the
@@ -1587,10 +1897,10 @@ impl SpeakerRenderStage {
         self.table_caches
             .iter_mut()
             .for_each(CornerCache::invalidate);
-        self.bed_delays.clear();
         self.test_filter_states = None;
         self.test_direct_bank = None;
         self.object_test_filter_states = None;
+        self.measurement_filter_states = None;
         self.crossover_band_scratch.iter_mut().for_each(Vec::clear);
         self.lanes
             .bands
@@ -1679,7 +1989,15 @@ impl SpeakerRenderStage {
             key.crossover_type,
             key.fir_ratio,
         )?;
-        let crossover_filter_states = match &crossover_filter_bank {
+        // The previous bank's delay lines must not leak samples into
+        // this one. Prepare silent rings alongside the new filter states.
+        let bed_delays = match &crossover_filter_bank {
+            Some(bank) if bank.latency_samples() > 0 => (0..filtered_channels.start)
+                .map(|_| Some(IntegerDelay::new(bank.latency_samples())))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut crossover_filter_states = match &crossover_filter_bank {
             Some(bank) => (0..filtered_channels.end)
                 .map(|channel| {
                     filtered_channels
@@ -1696,13 +2014,25 @@ impl SpeakerRenderStage {
             .iter()
             .map(|s| (s.freq_low, s.freq_high))
             .collect();
+        // Touch the channel buffers after the large table builds, just
+        // before handoff. Synchronous builds skip this extra work.
+        if let Some(CrossoverBank::Fir(bank)) = &crossover_filter_bank
+            && crate::background_pool::is_background()
+        {
+            for state in crossover_filter_states.iter_mut().flatten() {
+                if let CrossoverStates::Fir(state) = state {
+                    bank.warm_up(state);
+                }
+            }
+        }
         Ok(BandSet {
             key,
             topology,
             render_bands,
             band_scratches,
             crossover_filter_bank,
-            crossover_info,
+            crossover_info: Some(crossover_info),
+            bed_delays,
             crossover_filter_states,
             unified_table,
             speaker_freq_ranges,
@@ -2038,6 +2368,86 @@ impl SpeakerRenderStage {
         true
     }
 
+    /// Place a measurement sweep's block (`samples`, one per frame of
+    /// `output`) as a point source at `position`, added onto `output`: split
+    /// by the crossover and each band panned with that band's gains, exactly
+    /// as [`Self::inject_object_test`] places its signal, so bass management
+    /// gives the subwoofers the low band. The source sits on a speaker, so
+    /// what is meant for objects moving through the room is left out: the
+    /// distance diffusion is off, and each band's gains are scaled to unit
+    /// energy, which takes out the distance model's attenuation (a factor
+    /// common to every gain of the position, a gain table's included), so
+    /// each band plays at the level a direct sweep would. The position is
+    /// fixed for a whole segment and the segments start and end in silence,
+    /// so the gains need no ramp. The states and gains are kept between
+    /// blocks: once the first block of a signal has sized them, nothing
+    /// allocates.
+    pub(super) fn inject_measurement_source(
+        &mut self,
+        samples: &[f32],
+        position: [f64; 3],
+        render_params: crate::ramp_strategy::RampRenderParams,
+        output: &mut [f32],
+    ) {
+        if self.num_speakers == 0 {
+            return;
+        }
+        let frames = (output.len() / self.num_speakers).min(samples.len());
+        if frames == 0 {
+            return;
+        }
+        let render_params = crate::ramp_strategy::RampRenderParams {
+            distance_model: crate::spatial_vbap::DistanceModel::None,
+            use_distance_diffuse: false,
+            ..render_params
+        };
+        let mut gains = std::mem::take(&mut self.measurement_gains);
+        Self::fill_band_gains(
+            &self.unified_table,
+            None,
+            (&self.render_bands, &mut self.band_scratches),
+            render_params,
+            position,
+            [0.0; 3],
+            &mut gains,
+        );
+        for band in gains.bands_mut() {
+            let energy = band.iter().map(|g| g * g).sum();
+            crate::render_backend::normalize_to_unit_energy(band, energy);
+        }
+        self.measurement_gains = gains;
+        if self.measurement_gains.is_empty() {
+            return;
+        }
+        let n_bands = match self.crossover_filter_bank.as_ref() {
+            Some(bank) => {
+                let states = bank.ensure_states(&mut self.measurement_filter_states);
+                bank.process_block(frames, states, &mut self.crossover_band_scratch, |i| {
+                    samples[i]
+                });
+                bank.num_bands().min(self.crossover_band_scratch.len())
+            }
+            None => {
+                let band = &mut self.crossover_band_scratch[0];
+                band.clear();
+                band.extend_from_slice(&samples[..frames]);
+                1
+            }
+        };
+        self.mix_bus.clear();
+        self.mix_bus.resize(self.num_speakers * frames, 0.0);
+        let mut bus = MixBus::over(&mut self.mix_bus, output, frames, self.num_speakers);
+        block_fractions(&mut self.block_fractions, frames);
+        bus.add_lerp(
+            &self.crossover_band_scratch[..n_bands],
+            &self.measurement_gains,
+            &self.measurement_gains,
+            &self.block_fractions,
+            0..frames,
+        );
+        bus.finish();
+    }
+
     /// Forget the gains the last mix pass left for the next one. For a frame
     /// that does not continue it: the stream restarted, or the frame is
     /// rendered without this stage.
@@ -2082,7 +2492,7 @@ impl SpeakerRenderStage {
         // speaker channel held the peak, for clip reporting).
         //
         // Speaker-major, not sample-major: a sample-major walk touches all N
-        // delay rings once per sample, so N × 100 ms of ring buffer is cycled
+        // delay rings once per sample, so N × 250 ms of ring buffer is cycled
         // through the cache every block. One speaker at a time keeps a single
         // ring hot, and lifts both the bypass test and the peak comparison out
         // of the per-sample loop.

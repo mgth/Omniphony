@@ -60,6 +60,8 @@ pub fn derive_bed_indices(channel_labels: &[RChannelLabel]) -> Vec<usize> {
 /// event position in the bridge's coordinate format, named from the
 /// accumulated `object_names` map (falling back to `Obj_<id>`).
 ///
+/// `ids` is left holding each entry's object id.
+///
 /// One entry per object id, in order of first appearance: a payload may carry
 /// several timed events for the same object (IAMF hands one position every
 /// 256 samples), and the broadcast shows where each object ends up — the last
@@ -68,12 +70,13 @@ pub fn build_object_metas(
     conf: &Configuration,
     coordinate_format: RCoordinateFormat,
     object_names: &HashMap<u32, String>,
+    ids: &mut Vec<u32>,
 ) -> Vec<ObjectMeta> {
     let coord_mode = match coordinate_format {
         RCoordinateFormat::Cartesian => "cartesian",
         RCoordinateFormat::Polar => "polar",
     };
-    let mut ids: Vec<u32> = Vec::with_capacity(conf.events.len());
+    ids.clear();
     let mut objects: Vec<ObjectMeta> = Vec::with_capacity(conf.events.len());
     for event in &conf.events {
         let Some(id) = event.id() else {
@@ -116,6 +119,8 @@ pub fn build_object_metas(
             label: String::new(),
             // Carried by the stream, not synthesized here.
             kind: crate::object_gen::ObjectKind::Dynamic,
+            // The renderer's to say (`StreamState::refresh_still`).
+            still: false,
         });
     }
     objects
@@ -152,6 +157,13 @@ pub fn event_pos_as_adm_cartesian(
 /// `object_channels` declaration (events for undeclared ids are skipped);
 /// `channel_gains` yields one gain/ramp-only event per listed fixed channel.
 ///
+/// `sample_pos` is the payload's own (`RMetadataFrame::sample_pos`): the first
+/// sample of the frame it comes with, on the bridge's clock. Each event's
+/// sample, on that clock too, is handed to the renderer as an offset from it,
+/// which is how the renderer dates events (`SpatialChannelEvent::sample_pos`);
+/// one before it is due at once. A bed gain is due on the frame's first
+/// sample.
+///
 /// `bed_trims` is the virtual bed's per-fixed-channel trim (dB, indexed by
 /// channel, from [`crate::virtual_bed::FixedChannelPlanner::fixed_trims`]),
 /// summed onto each stream channel gain. The stream re-stamps the bed gains on
@@ -182,7 +194,8 @@ pub fn build_spatial_channel_events(
             ramp_length: Some(ramp_duration),
             size: None,
             position: None,
-            sample_pos: Some(sample_pos),
+            sample_pos: Some(0),
+            object_id: None,
         });
     }
 
@@ -203,7 +216,8 @@ pub fn build_spatial_channel_events(
                 .size()
                 .map(|s| [s[0] as f32, s[1] as f32, s[2] as f32]),
             position: event_pos_as_adm_cartesian(coordinate_format, event),
-            sample_pos: event.sample_pos(),
+            sample_pos: event.sample_pos().map(|at| at.saturating_sub(sample_pos)),
+            object_id: Some(object_id),
         });
     }
 }
@@ -256,9 +270,56 @@ mod tests {
         assert_eq!(out[0].channel_idx, 2);
         assert_eq!(out[0].gain_db, Some(-3.0));
         assert_eq!(out[0].ramp_length, Some(32));
-        assert_eq!(out[0].sample_pos, Some(480));
+        assert_eq!(
+            out[0].sample_pos,
+            Some(0),
+            "a bed gain is due on the frame's first sample"
+        );
         assert!(!out[1].is_bed);
         assert_eq!(out[1].channel_idx, 6);
+    }
+
+    /// The renderer dates an event from the first sample of the frame it
+    /// comes with: the payload's own sample position, on the bridge's clock
+    /// like the event's. One dated before the frame is due at once; one
+    /// without a date stays undated.
+    #[test]
+    fn object_events_are_dated_from_their_frames_first_sample() {
+        let dated = |id: u32, at: Option<u64>| {
+            let mut event = Event::with_id(id);
+            event.set_pos([0.5, 0.5, 0.0]);
+            if let Some(at) = at {
+                event.set_sample_pos(at);
+            }
+            event
+        };
+        let conf = Configuration::new(vec![
+            dated(10, Some(96_000)),
+            dated(11, Some(96_000 + 688)),
+            dated(12, Some(96_000 + 2_000)),
+            dated(13, Some(95_000)),
+            dated(14, None),
+        ]);
+        let object_channels: Vec<(u32, usize)> = (10..15).map(|id| (id, id as usize - 4)).collect();
+
+        let mut out = Vec::new();
+        build_spatial_channel_events(
+            &conf,
+            RCoordinateFormat::Cartesian,
+            &object_channels,
+            &[],
+            &[],
+            96_000,
+            0,
+            &mut out,
+        );
+
+        let offsets: Vec<_> = out.iter().map(|e| e.sample_pos).collect();
+        assert_eq!(
+            offsets,
+            [Some(0), Some(688), Some(2_000), Some(0), None],
+            "on the frame's first sample, inside it, past it, before it, undated"
+        );
     }
 
     #[test]
@@ -313,7 +374,8 @@ mod tests {
         let conf = Configuration::new(vec![event]);
         let names = HashMap::from([(10, "Music".to_string())]);
 
-        let metas = build_object_metas(&conf, RCoordinateFormat::Cartesian, &names);
+        let metas =
+            build_object_metas(&conf, RCoordinateFormat::Cartesian, &names, &mut Vec::new());
 
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].name, "Music");
@@ -339,7 +401,12 @@ mod tests {
             at(7, -0.3),
         ]);
 
-        let metas = build_object_metas(&conf, RCoordinateFormat::Cartesian, &HashMap::new());
+        let metas = build_object_metas(
+            &conf,
+            RCoordinateFormat::Cartesian,
+            &HashMap::new(),
+            &mut Vec::new(),
+        );
 
         let names: Vec<_> = metas.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["Obj_4", "Obj_7"]);
@@ -350,7 +417,12 @@ mod tests {
     #[test]
     fn unnamed_objects_fall_back_to_their_id() {
         let conf = Configuration::new(vec![Event::with_id(12)]);
-        let metas = build_object_metas(&conf, RCoordinateFormat::Cartesian, &HashMap::new());
+        let metas = build_object_metas(
+            &conf,
+            RCoordinateFormat::Cartesian,
+            &HashMap::new(),
+            &mut Vec::new(),
+        );
         assert_eq!(metas[0].name, "Obj_12");
     }
 }

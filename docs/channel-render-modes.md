@@ -86,8 +86,12 @@ The declared options are available through `/omniphony/control/option` and the
 dedicated compatibility addresses documented in
 [`osc-control-contract.md`](osc-control-contract.md). Old `phantom_enabled` plus
 the phantom `method` parameter migrate to `phantom_extract_mode`. The former
-global `render.channel_render_mode` key is read only for compatibility and is
-dropped on save.
+global `render.channel_render_mode` key is legacy: a file carrying it still
+loads, but the value is ignored (the engine starts on the spatial path whatever
+it says) and the next Save drops it. In particular an old `host` no longer
+sends channel-based tracks to mpv's native decoder: mpv's default
+`--ad-orender-channel-mode=auto` keeps the engine's own mode, which is
+spatial; only an explicit `--ad-orender-channel-mode=host` selects host.
 
 ## Host override
 

@@ -5,8 +5,10 @@
 pub mod command;
 pub mod command_table;
 pub mod context;
+pub mod file_upload;
 pub mod host_control;
 pub mod live_control;
+pub mod locality;
 pub mod osc;
 /// The OSC address contract, shared with the Studio.
 ///
@@ -16,6 +18,7 @@ pub mod osc;
 /// get it.
 pub use omniphony_osc_contract as osc_contract;
 pub mod persist;
+pub mod remote_policy;
 pub mod snapshot;
 #[cfg(test)]
 mod test_support;

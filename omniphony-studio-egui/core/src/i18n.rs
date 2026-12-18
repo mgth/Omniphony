@@ -6,9 +6,11 @@
 //! for key and placeholder parity before this fallback can hide a gap.
 //! `t` resolves a key and `tf` substitutes `{name}` placeholders.
 
-use std::collections::{HashMap, HashSet};
+use mgth_i18n::{Catalogs, fill};
+use std::collections::HashSet;
+use std::fmt::Display;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 /// The locales, in the order the language picker offers them. The first is the
 /// base every other one falls back to.
@@ -23,32 +25,23 @@ const CATALOGUES: &[(&str, &str)] = &[
     ("zh-CN", include_str!("../../i18n/zh-CN.json")),
 ];
 
-/// Which catalogue `t` reads. An index rather than a name, so resolving a key
-/// costs an atomic load and a hash lookup.
+/// Index of the selected catalogue, shared by lookups and font selection.
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-fn parse_catalogue(json: &str) -> Result<HashMap<String, String>, serde_json::Error> {
-    serde_json::from_str(json)
-}
+static TEXT: LazyLock<Catalogs> = LazyLock::new(|| load_catalogues(CATALOGUES));
 
-/// Every catalogue, parsed once and merged over English.
-fn catalogues() -> &'static Vec<HashMap<String, String>> {
-    static ALL: OnceLock<Vec<HashMap<String, String>>> = OnceLock::new();
-    ALL.get_or_init(|| {
-        let parse = |name: &str, json: &str| {
-            parse_catalogue(json).unwrap_or_else(|e| {
-                log::error!("[i18n] {name}.json: {e}");
-                HashMap::new()
-            })
-        };
-        let base = parse(CATALOGUES[0].0, CATALOGUES[0].1);
-        let mut all = vec![base.clone()];
-        for (name, json) in &CATALOGUES[1..] {
-            let mut merged = base.clone();
-            merged.extend(parse(name, json));
-            all.push(merged);
+fn load_catalogues(sources: &[(&str, &str)]) -> Catalogs {
+    Catalogs::from_json("en", sources).unwrap_or_else(|_| {
+        // Keep the other languages usable if an embedded file is malformed.
+        // The structure test below checks the original files without recovery.
+        let mut repaired = sources.to_vec();
+        for (name, json) in &mut repaired {
+            if let Err(error) = Catalogs::from_json(name, &[(*name, *json)]) {
+                log::error!("[i18n] {name}.json: {error}");
+                *json = "{}";
+            }
         }
-        all
+        Catalogs::from_json("en", &repaired).expect("invalid Studio locale list")
     })
 }
 
@@ -89,21 +82,23 @@ pub fn active_locale() -> &'static str {
 
 /// The environment's language, mapped onto a catalogue.
 ///
-/// The web reads `navigator.languages`; a native process reads the POSIX
-/// variables, most specific first. Region matters for exactly two of the
-/// catalogues — Brazilian Portuguese and simplified Chinese — so those are
-/// matched on the full tag and everything else on the language alone.
+/// The POSIX variables come first, most specific first, so a shell can still
+/// force a language. Windows and a macOS app started from the Finder set none
+/// of them, so the system's preferred UI languages follow, in the user's order
+/// — what the web read from `navigator.languages`.
 fn detect_system_locale() -> String {
-    locale_from(|key| std::env::var(key).ok())
+    let variables = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok());
+    locale_from(variables.chain(sys_locale::get_locales()))
 }
 
-/// [`detect_system_locale`] over any variable lookup, so its rules are tested
-/// without touching the process environment.
-fn locale_from(var: impl Fn(&str) -> Option<String>) -> String {
-    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        let Some(value) = var(key) else {
-            continue;
-        };
+/// [`detect_system_locale`] over any list of tags, so its rules are tested
+/// without touching the process environment. Region matters for exactly two
+/// of the catalogues — Brazilian Portuguese and simplified Chinese — so those
+/// are matched on the full tag and everything else on the language alone.
+fn locale_from(candidates: impl IntoIterator<Item = String>) -> String {
+    for value in candidates {
         let tag = value
             .split(['.', '@'])
             .next()
@@ -130,23 +125,18 @@ fn locale_from(var: impl Fn(&str) -> Option<String>) -> String {
 
 /// The string for `key`, or the key itself when it is missing (like the web).
 pub fn t(key: &str) -> &'static str {
-    let all = catalogues();
-    let index = ACTIVE.load(Ordering::Relaxed).min(all.len() - 1);
-    match all[index].get(key) {
-        Some(s) => s.as_str(),
-        None => {
-            log::debug!("[i18n] missing key {key}");
-            leak_key(key)
-        }
-    }
+    lookup(key).unwrap_or_else(|| {
+        log::debug!("[i18n] missing key {key}");
+        leak_key(key)
+    })
 }
 
 /// `t(key)` when the key exists, for callers that probe for an optional
 /// string (a translated parameter help, say) and fall back to their own.
 pub fn lookup(key: &str) -> Option<&'static str> {
-    let all = catalogues();
-    let index = ACTIVE.load(Ordering::Relaxed).min(all.len() - 1);
-    all[index].get(key).map(String::as_str)
+    // `get` borrows from the catalogues, not from `key`, and tells a missing
+    // key from a translation equal to the key itself.
+    TEXT.get(CATALOGUES[ACTIVE.load(Ordering::Relaxed)].0, key)
 }
 
 fn leak_key(key: &str) -> &'static str {
@@ -167,19 +157,19 @@ fn leak_key(key: &str) -> &'static str {
     interned
 }
 
-/// `t(key)` with `{name}` placeholders replaced.
+/// Replace `{name}` placeholders once. Values are literal, and the last
+/// argument wins when a name is repeated.
 pub fn tf(key: &str, values: &[(&str, &str)]) -> String {
-    let mut out = t(key).to_owned();
-    for (name, value) in values {
-        out = out.replace(&format!("{{{name}}}"), value);
-    }
-    out
+    let args: Vec<_> = values
+        .iter()
+        .map(|(name, value)| (*name, value as &dyn Display))
+        .collect();
+    fill(t(key), &args)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     #[test]
     fn a_missing_key_is_leaked_once_not_once_per_call() {
@@ -190,12 +180,16 @@ mod tests {
         assert_eq!(lookup("no.such.key.anywhere"), None);
     }
 
-    /// The active locale is process-wide, so the tests read the catalogues
-    /// directly rather than switching it: a test that changed it would decide
-    /// what every other test in the binary resolves to.
-    fn catalogue(name: &str) -> &'static HashMap<String, String> {
-        let index = CATALOGUES.iter().position(|(id, _)| *id == name).unwrap();
-        &catalogues()[index]
+    /// `lookup` relies on `Catalogs::get` to tell these two cases apart: its
+    /// callers show their own text when a key is missing.
+    #[test]
+    fn a_translation_equal_to_its_key_is_not_a_missing_key() {
+        let text = Catalogs::from_json("en", &[("en", r#"{"same":"same"}"#), ("fr", "{}")])
+            .expect("valid catalogues");
+        for locale in ["en", "fr"] {
+            assert_eq!(text.get(locale, "same"), Some("same"));
+            assert_eq!(text.get(locale, "absent"), None);
+        }
     }
 
     #[test]
@@ -209,111 +203,39 @@ mod tests {
     }
 
     #[test]
-    fn every_locale_parses_and_falls_back_to_english() {
-        let all = catalogues();
-        assert_eq!(all.len(), CATALOGUES.len());
-        for (index, (name, _)) in CATALOGUES.iter().enumerate() {
-            // Probe the runtime maps as well as the raw catalogue gate below.
-            assert!(all[index].contains_key("app.title"), "{name}");
-        }
-    }
-
-    fn placeholders(value: &str) -> BTreeSet<&str> {
-        value
-            .split('{')
-            .skip(1)
-            .filter_map(|tail| tail.split_once('}').map(|(name, _)| name))
-            .collect()
-    }
-
-    fn catalogue_structure_errors(
-        english: &HashMap<String, String>,
-        translated: &HashMap<String, String>,
-    ) -> Vec<String> {
-        let mut errors = Vec::new();
-        for (key, source) in english {
-            match translated.get(key) {
-                None => errors.push(format!("{key} (missing translation)")),
-                Some(value) => {
-                    let expected = placeholders(source);
-                    let actual = placeholders(value);
-                    if expected != actual {
-                        errors.push(format!(
-                            "{key} (placeholders: expected {expected:?}, found {actual:?})"
-                        ));
-                    }
-                }
-            }
-        }
-        for key in translated.keys() {
-            if !english.contains_key(key) {
-                errors.push(format!("{key} (absent from en.json)"));
-            }
-        }
-        errors.sort();
-        errors
+    fn repeated_arguments_use_the_last_value_and_missing_arguments_stay_visible() {
+        assert_eq!(
+            tf("audio.summary", &[("rate", "44.1"), ("rate", "48")]),
+            "{device} • 48 • {format}"
+        );
     }
 
     #[test]
     fn every_catalogue_matches_english_structure() {
-        // Read the raw catalogues: catalogues() merges in English, hiding
-        // missing translations. With every locale complete, the ratchet is
-        // simply zero missing keys; there is no debt baseline to maintain.
-        let parse = |name: &str, json: &str| {
-            parse_catalogue(json).unwrap_or_else(|error| panic!("{name}.json: {error}"))
-        };
-        let english = parse(CATALOGUES[0].0, CATALOGUES[0].1);
-        let mut errors = Vec::new();
-        for (name, json) in &CATALOGUES[1..] {
-            let translated = parse(name, json);
-            errors.extend(
-                catalogue_structure_errors(&english, &translated)
-                    .into_iter()
-                    .map(|error| format!("{name}.json: {error}")),
-            );
-        }
-        assert!(
-            errors.is_empty(),
-            "Every i18n catalogue must match en.json's keys and placeholders:\n{}",
-            errors.join("\n")
-        );
+        Catalogs::from_json("en", CATALOGUES)
+            .unwrap()
+            .validate()
+            .unwrap();
     }
 
     #[test]
-    fn the_structure_gate_rejects_missing_and_orphaned_keys() {
-        let english = parse_catalogue(r#"{"kept":"Title", "missing":"Message"}"#).unwrap();
-        let translated = parse_catalogue(r#"{"kept":"Titel", "orphan":"Nachricht"}"#).unwrap();
-        assert_eq!(
-            catalogue_structure_errors(&english, &translated),
-            [
-                "missing (missing translation)",
-                "orphan (absent from en.json)"
-            ]
-        );
-    }
-
-    #[test]
-    fn the_structure_gate_checks_placeholder_sets() {
-        let english = HashMap::from([("status".into(), "Error: {error} at {path}".into())]);
-        for (value, valid) in [
-            ("Fehler bei {path}", false),
-            ("{fehler} bei {path}", false),
-            ("{error} bei {path}: {extra}", false),
-            ("{path}：エラー {error}", true),
-            ("{path}：{error}（{error}）", true),
-        ] {
-            let translated = HashMap::from([("status".into(), value.into())]);
-            let errors = catalogue_structure_errors(&english, &translated);
-            assert_eq!(errors.is_empty(), valid, "{value:?}: {errors:?}");
-        }
+    fn incomplete_or_malformed_files_do_not_disable_other_languages() {
+        let text = load_catalogues(&[
+            ("en", r#"{"title":"Title","cancel":"Cancel"}"#),
+            ("de", r#"{"title":"Titel"}"#),
+            ("fr", "{"),
+        ]);
+        assert_eq!(text.tr("de", "title"), "Titel");
+        assert_eq!(text.tr("de", "cancel"), "Cancel");
+        assert_eq!(text.tr("fr", "title"), "Title");
     }
 
     #[test]
     fn each_catalogue_actually_translates() {
-        assert_eq!(catalogue("en")["common.cancel"], "Cancel");
-        for name in ["fr", "de", "ja", "es", "it", "pt-BR", "zh-CN"] {
+        assert_eq!(TEXT.tr("en", "common.cancel"), "Cancel");
+        for (name, _) in &CATALOGUES[1..] {
             assert_ne!(
-                catalogue(name)["common.cancel"],
+                TEXT.tr(name, "common.cancel"),
                 "Cancel",
                 "{name} left a common key untranslated"
             );
@@ -322,25 +244,42 @@ mod tests {
 
     #[test]
     fn the_two_region_sensitive_tags_are_matched_on_the_full_tag() {
-        let lc_all =
-            |value: &'static str| locale_from(move |k| (k == "LC_ALL").then(|| value.into()));
+        let one = |value: &str| locale_from([value.to_owned()]);
         // Region matters for exactly these two catalogues.
-        assert_eq!(lc_all("pt_BR.UTF-8"), "pt-BR");
-        assert_eq!(lc_all("zh_CN.UTF-8"), "zh-CN");
+        assert_eq!(one("pt_BR.UTF-8"), "pt-BR");
+        assert_eq!(one("zh_CN.UTF-8"), "zh-CN");
+        for unsupported in ["pt", "pt-PT", "zh", "zh-Hant-TW", "zh-TW"] {
+            assert_eq!(one(unsupported), "en");
+            assert_eq!(locale_from([unsupported.into(), "fr-CA".into()]), "fr");
+        }
         // Everything else matches on the language alone.
-        assert_eq!(lc_all("fr_CA.UTF-8"), "fr");
+        assert_eq!(one("fr_CA.UTF-8"), "fr");
         // The C locale says nothing about a language.
-        assert_eq!(lc_all("C"), "en");
+        assert_eq!(one("C"), "en");
     }
 
     #[test]
-    fn a_silent_variable_defers_to_the_next_one() {
-        let vars = |k: &str| match k {
-            "LC_ALL" => Some("C".to_owned()),
-            "LANG" => Some("de_DE.UTF-8".to_owned()),
-            _ => None,
-        };
-        assert_eq!(locale_from(vars), "de");
-        assert_eq!(locale_from(|_| None), "en");
+    fn a_silent_candidate_defers_to_the_next_one() {
+        let tags = |list: &[&str]| locale_from(list.iter().map(|s| s.to_string()));
+        assert_eq!(tags(&["C", "de_DE.UTF-8"]), "de");
+        assert_eq!(tags(&[]), "en");
+    }
+
+    #[test]
+    fn system_language_tags_map_like_the_posix_variables() {
+        // What Windows and macOS report: BCP 47 tags, scripts included.
+        let one = |value: &str| locale_from([value.to_owned()]);
+        assert_eq!(one("fr-FR"), "fr");
+        assert_eq!(one("pt-BR"), "pt-BR");
+        assert_eq!(one("zh-Hans-CN"), "zh-CN");
+        assert_eq!(one("ja"), "ja");
+    }
+
+    #[test]
+    fn an_unknown_system_language_lets_a_later_preference_through() {
+        // A user whose first language has no catalogue gets their second
+        // choice, not English.
+        let tags = |list: &[&str]| locale_from(list.iter().map(|s| s.to_string()));
+        assert_eq!(tags(&["ru-RU", "de-DE", "en-US"]), "de");
     }
 }

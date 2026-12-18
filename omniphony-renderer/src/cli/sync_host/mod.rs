@@ -34,12 +34,14 @@
 #[cfg(target_os = "linux")]
 mod carrier;
 mod controls;
+mod cycle_wait;
 #[cfg(target_os = "linux")]
 mod own_sink;
 mod pcm;
 mod reader;
 mod telemetry;
 
+use self::cycle_wait::paced_level;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -238,6 +240,8 @@ struct Device {
     mapping: OutputChannelMapping,
     /// The rate the device runs at: the stream's, or the one asked for.
     device_rate: u32,
+    /// Included in the device's reported demand, in source frames.
+    lookahead: f64,
 }
 
 /// The file the run writes. One for the run, shared by its epochs: a capture
@@ -359,8 +363,8 @@ struct Epoch {
     /// that is more: [`paced_level`]), and nothing is dropped.
     paced: bool,
     pace_limit_frames: usize,
-    /// The level kept ahead had to be more than the target, and it was said.
-    pace_raised: bool,
+    /// Highest paced buffer override reported for this device.
+    reported_pace_limit: usize,
     /// Rendered blocks not in the ring yet, each with the frames of it
     /// already pushed.
     pending: VecDeque<(RenderedAudio, usize)>,
@@ -984,9 +988,8 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
         }
         // A paced source is held back here: while rendered audio waits for
         // room in the ring, nothing more is taken from it.
-        let backlog = epoch.as_ref().is_some_and(|ep| !ep.pending.is_empty());
-        let msg = if backlog {
-            std::thread::sleep(Duration::from_millis(2));
+        let msg = if let Some(ep) = epoch.as_ref().filter(|ep| !ep.pending.is_empty()) {
+            ep.wait_for_room();
             None
         } else if capture_gone {
             std::thread::sleep(Duration::from_millis(20));
@@ -1264,7 +1267,7 @@ impl Epoch {
             telemetry: Arc::new(SyncTelemetry::new()),
             paced: false,
             pace_limit_frames: 0,
-            pace_raised: false,
+            reported_pace_limit: 0,
             pending: VecDeque::new(),
             finishing: false,
             hold: 0,
@@ -1392,6 +1395,7 @@ impl Epoch {
         self.audit.reset();
         self.anchor = None;
         self.telemetry = Arc::new(SyncTelemetry::new());
+        self.reported_pace_limit = 0;
         self.output_report = OutputReport::Pending;
     }
 
@@ -1472,6 +1476,41 @@ impl Epoch {
         }
     }
 
+    fn wait_for_room(&self) {
+        let ceiling = Duration::from_millis(2);
+        let Some(device) = &self.device else {
+            std::thread::sleep(ceiling);
+            return;
+        };
+        // A callback could have run since pump_pending. Read its hint
+        // before checking whether it freed space or raised the limit.
+        let next = self.telemetry.next_cycle_s();
+        let demand = self.telemetry.paced_demand_frames();
+        let after_gap = self.telemetry.underruns() != 0;
+        let limit = paced_level(
+            self.pace_limit_frames,
+            demand,
+            device.format.rate,
+            after_gap,
+        );
+        let capacity = device.producer.capacity();
+        let level = capacity - device.producer.free();
+        if level >= limit.min(capacity) {
+            let cap = cycle_wait::initial_cap(next, self.device_opened, ceiling);
+            let now = reference_now_s();
+            let hint = cycle_wait::refill_hint(
+                next,
+                now,
+                level,
+                demand,
+                device.lookahead,
+                device.format.rate,
+                after_gap,
+            );
+            cycle_wait::sleep(hint, now, cap);
+        }
+    }
+
     /// Move rendered blocks that wait on a paced source into the ring, up to
     /// the level the source keeps ahead of the device.
     fn pump_pending(&mut self, engine: &mut Engine) {
@@ -1484,12 +1523,14 @@ impl Epoch {
         }
         let limit = paced_level(
             self.pace_limit_frames,
-            self.telemetry.snapshot().paced_demand_frames,
+            self.telemetry.paced_demand_frames(),
+            device.format.rate,
+            self.telemetry.underruns() != 0,
         );
-        if limit > self.pace_limit_frames && !std::mem::replace(&mut self.pace_raised, true) {
+        if limit > self.pace_limit_frames.max(self.reported_pace_limit) {
+            self.reported_pace_limit = limit;
             log::info!(
-                "sync host: the latency target ({:.0} ms) is shorter than two cycles of the \
-                 device: keeping {:.0} ms ahead of it",
+                "sync host: paced target {:.1} ms, keeping {:.1} ms for device reads and scheduling delays",
                 self.pace_limit_frames as f64 * 1e3 / device.format.rate as f64,
                 limit as f64 * 1e3 / device.format.rate as f64
             );
@@ -1643,6 +1684,7 @@ fn start_device(
     }
     core_config.servo.realign_threshold_s = settings.realign_threshold_ms / 1e3;
     core_config.servo.target_latency_s = ctx.target_ms / 1e3;
+    let lookahead = core_config.servo.resampler_lookahead_frames;
     let core = OutputCore::new(
         core_config,
         consumer,
@@ -1667,6 +1709,7 @@ fn start_device(
             format,
             mapping,
             device_rate,
+            lookahead,
         },
         pace_limit,
     ))
@@ -1845,19 +1888,6 @@ fn idle_stand_by(osc: &mut orender_engine::osc::OscSender) {
     }
 }
 
-/// The level a paced source keeps in the ring: the latency target as a
-/// buffer level, and never less than two device callbacks' worth (`demand`
-/// is what one asks for, as the output has measured it; 0 before its first
-/// callback): the one being played, and the next, which the host has to
-/// have rendered by the time the device comes back for it. A target
-/// shorter than a callback would otherwise leave the device with too
-/// little to play anything: it would stay silent without draining the ring,
-/// and the source would wait on it for ever.
-fn paced_level(target_frames: usize, demand: f64) -> usize {
-    // One frame over: the read front sits between two frames.
-    target_frames.max((2.0 * demand).ceil() as usize + 1)
-}
-
 /// Push the blocks in `pending`, oldest first, until the ring holds `limit`
 /// frames: a block that does not fit whole goes in by parts, in order, and
 /// stays at the front with what is left of it. Returns the frames pushed and
@@ -1938,7 +1968,9 @@ fn idle_feed_inputs(engine: &Engine) -> IdleFeedInputs {
     let live = control.live.read();
     IdleFeedInputs {
         arm_gen: live.speaker_test_idle_feed_gen,
-        test_active: live.speaker_test.is_some() || live.object_test.is_some(),
+        test_active: live.speaker_test.is_some()
+            || live.object_test.is_some()
+            || control.measurement.active(Instant::now()),
         sample_rate: engine.render_rate(),
     }
 }
@@ -3038,6 +3070,52 @@ mod tests {
         assert_eq!(heard_sample((48_000, 96_000), 60_000.0, 0), 96_000);
     }
 
+    #[test]
+    fn short_paced_reads_survive_a_stalled_producer_without_changing_samples() {
+        use audio_output::sync_output::{DeviceTiming, OutputCore};
+        let run = |force_gap: bool, stall: bool| {
+            let (mut producer, consumer) = frame_ring(2, 1024);
+            let telemetry = Arc::new(SyncTelemetry::new());
+            let mut cfg = OutputCoreConfig::new(2, 48_000, 48_000, 40);
+            cfg.servo.pacing = audio_sync::Pacing::Device;
+            let mut core =
+                OutputCore::new(cfg, consumer, Arc::new(SourceTap::new()), telemetry.clone());
+            let mut pending = VecDeque::from([(block(1024, 1.0), 0)]);
+            let mut output = vec![0.0; 16 * 80];
+            for (cycle, out) in output.as_chunks_mut::<80>().0.iter_mut().enumerate() {
+                // Six reads exhaust the initial reserve. Compare with a
+                // control that has the same gap and the same restart fade.
+                let starve = force_gap && (3..=7).contains(&cycle);
+                // After refilling on cycle 8, cover five consecutive reads
+                // normally or seven if the producer has seen an underrun.
+                let last = if force_gap { 14 } else { 12 };
+                if !(starve || stall && (9..=last).contains(&cycle)) {
+                    let limit = paced_level(
+                        96,
+                        telemetry.paced_demand_frames(),
+                        48_000,
+                        telemetry.underruns() != 0,
+                    );
+                    pump_into(&mut pending, &mut producer, 2, limit);
+                }
+                let pos = (cycle * 40) as f64;
+                let timing = DeviceTiming {
+                    t_s: pos / 48_000.0,
+                    position_frames: pos,
+                    heard_delay_s: 0.02,
+                };
+                assert_eq!(core.process(timing, out, 2), 40);
+            }
+            assert_eq!(telemetry.underruns(), u64::from(force_gap));
+            assert_eq!(telemetry.snapshot().short_reads, 0);
+            assert!(output.iter().any(|&v| v != 0.0));
+            output.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        };
+        for force_gap in [false, true] {
+            assert_eq!(run(force_gap, true), run(force_gap, false));
+        }
+    }
+
     /// A paced source whose latency target is shorter than one device
     /// callback still plays: the level it keeps ahead is raised to what the
     /// output says a callback asks for. At 10 ms (480 frames) under a
@@ -3060,7 +3138,12 @@ mod tests {
         let mut out = vec![0.0f32; 1024 * 2];
         let mut heard = 0usize;
         for cycle in 0..100 {
-            let limit = paced_level(target_frames, telemetry.snapshot().paced_demand_frames);
+            let limit = paced_level(
+                target_frames,
+                telemetry.snapshot().paced_demand_frames,
+                48_000,
+                telemetry.underruns() != 0,
+            );
             pump_into(&mut pending, &mut producer, 2, limit);
             let timing = DeviceTiming {
                 t_s: cycle as f64 * 1024.0 / 48_000.0,
@@ -3073,9 +3156,9 @@ mod tests {
         assert!(pending.is_empty(), "{} blocks still wait", pending.len());
         assert!(heard >= 38, "only {heard} cycles of 100 played anything");
         // With the target alone as the level, nothing ever plays.
-        assert_eq!(paced_level(480, 0.0), 480);
-        assert_eq!(paced_level(480, 1024.0 + 64.0), 2177);
-        assert_eq!(paced_level(7200, 1088.0), 7200);
+        assert_eq!(paced_level(480, 0.0, 48_000, false), 480);
+        assert_eq!(paced_level(480, 1024.0 + 64.0, 48_000, false), 2177);
+        assert_eq!(paced_level(7200, 1088.0, 48_000, false), 7200);
     }
 
     /// A capture opened for a run is read from its first byte: what its

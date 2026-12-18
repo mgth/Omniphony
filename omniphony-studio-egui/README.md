@@ -66,9 +66,10 @@ build.
 
 Every `v*` release attaches one archive per platform,
 `omniphony-studio-egui-<tag>-<platform>.{tar.gz,zip}`, holding the Studio, the
-`orender` renderer built from the same commit, the layouts and the head model
-(`.github/workflows/release.yml`). Arch users have `packaging/arch/omniphony-studio-egui`,
-which depends on the `orender` package instead of bundling it.
+`orender` renderer and the `omniphony-tracker` head-tracker helper built from
+the same commit, the layouts and the head model (`.github/workflows/release.yml`).
+Arch users have `packaging/arch/omniphony-studio`, which depends on the
+`orender` package (renderer and helper) instead of bundling them.
 
 ![phase 2, the panels over the phase 1 viewport](phase2-screenshot.png)
 

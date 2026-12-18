@@ -13,7 +13,7 @@ pub mod size_to_spread;
 mod vbap_backend;
 mod volumetric_backend;
 
-use crate::spatial_vbap::{DistanceModel, adm_to_spherical, spherical_to_adm};
+use crate::spatial_vbap::{DistanceModel, adm_to_spherical};
 use crate::speaker_layout::SpeakerLayout;
 use anyhow::Result;
 use rayon::prelude::*;
@@ -261,11 +261,17 @@ fn sample_rows(
     if row_len == 0 {
         return gains;
     }
+    // Give up a background time slice roughly every 128 cells,
+    // always at a row boundary so the neighbour walk stays intact.
+    let rows_per_yield = (128 / cells_per_row).max(1);
     crate::background_pool::install(|| {
         gains.par_chunks_mut(row_len).enumerate().for_each_init(
             // One scratch and one hint per worker, not per row.
             || (model.new_scratch(), NeighbourHint::new()),
             |(scratch, hint), (row, row_gains)| {
+                if row.is_multiple_of(rows_per_yield) {
+                    crate::background_pool::yield_if_background();
+                }
                 hint.begin_row();
                 let mut request = template;
                 for (cell, cell_gains) in row_gains.chunks_mut(speaker_count).enumerate() {
@@ -556,6 +562,39 @@ pub struct SampledPolarEvaluator {
     backend_restore_snapshot: Option<BackendRestoreSnapshot>,
 }
 
+fn polar_grid_positions<'a>(
+    azimuth_positions: &[f32],
+    elevation_positions: &[f32],
+    distance_positions: &'a [f32],
+) -> impl Fn(usize, usize) -> [f64; 3] + 'a {
+    let elevation_count = elevation_positions.len();
+    // A polar row has one elevation and one distance. Factor out
+    // the repeated trigonometry, keeping the multiply order of
+    // spherical_to_adm (distance * cos(el) before the azimuth).
+    let angles = |values: &[f32]| {
+        values
+            .iter()
+            .map(|angle| {
+                let rad = angle.to_radians();
+                (rad.sin(), rad.cos())
+            })
+            .collect::<Vec<_>>()
+    };
+    let azimuths = angles(azimuth_positions);
+    let elevations = angles(elevation_positions);
+    move |row, azimuth_index| {
+        let (sin_az, cos_az) = azimuths[azimuth_index];
+        let (sin_el, cos_el) = elevations[row % elevation_count];
+        let distance = distance_positions[row / elevation_count];
+        let horizontal = distance * cos_el;
+        [
+            (horizontal * sin_az) as f64,
+            (horizontal * cos_az) as f64,
+            (distance * sin_el) as f64,
+        ]
+    }
+}
+
 impl SampledPolarEvaluator {
     /// Sample `model` over the polar grid.
     pub fn new(model: Arc<dyn GainModel>, config: &EvaluationBuildConfig) -> Self {
@@ -578,14 +617,11 @@ impl SampledPolarEvaluator {
             config.request_template,
             distance_positions.len() * elevation_count,
             azimuth_positions.len(),
-            |row, azimuth_index| {
-                let (x, y, z) = spherical_to_adm(
-                    azimuth_positions[azimuth_index],
-                    elevation_positions[row % elevation_count],
-                    distance_positions[row / elevation_count],
-                );
-                [x as f64, y as f64, z as f64]
-            },
+            polar_grid_positions(
+                &azimuth_positions,
+                &elevation_positions,
+                &distance_positions,
+            ),
         );
         let backend_restore_snapshot = build_backend_restore_snapshot(
             model.backend_id(),
@@ -1361,7 +1397,7 @@ impl AzimuthLut {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn sample(&self, position: f32, interpolate: bool) -> AxisSample {
         match self {
             Self::WrappedUniform { min, inv_step, len } => {
@@ -1369,7 +1405,17 @@ impl AzimuthLut {
                 // wrap_degrees maps into (-180, 180]; with min == values[0] the
                 // cell coordinate f lands in (0, len], len being the seam point
                 // that reads back into index 0 (== min + 360°).
-                let f = (wrap_degrees(position) - min) * inv_step;
+                // Preserve both roundings in wrap_degrees, even when atan2
+                // already returned an angle in range. Only the remainder is
+                // redundant in the interior of a turn.
+                let shifted = position + 180.0;
+                let wrapped = if shifted > 0.0 && shifted < 360.0 {
+                    let degrees = shifted - 180.0;
+                    if degrees == -180.0 { 180.0 } else { degrees }
+                } else {
+                    wrap_degrees(position)
+                };
+                let f = (wrapped - min) * inv_step;
                 if !interpolate {
                     let nearest = (f + 0.5).floor() as usize % len;
                     return AxisSample {
@@ -1379,8 +1425,9 @@ impl AzimuthLut {
                     };
                 }
                 let base = f.floor();
-                let lower = (base as usize) % len;
-                let upper = (lower + 1) % len;
+                let index = base as usize;
+                let lower = if index < len { index } else { index % len };
+                let upper = if lower + 1 == len { 0 } else { lower + 1 };
                 AxisSample {
                     lower,
                     upper,
@@ -1462,6 +1509,17 @@ fn blend_corner_rows(rows: [&[f32]; 8], weights: [f32; 8], out: &mut [f32]) {
     else {
         return out.fill(0.0);
     };
+    // A constant width lets the compiler vectorize the whole 7.1.4 row.
+    if n == 12 {
+        blend_rows([r0, r1, r2, r3, r4, r5, r6, r7], weights, out, 12);
+    } else {
+        blend_rows([r0, r1, r2, r3, r4, r5, r6, r7], weights, out, n);
+    }
+}
+
+#[inline(always)]
+fn blend_rows(rows: [&[f32]; 8], weights: [f32; 8], out: &mut [f32], n: usize) {
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = rows;
     let [w0, w1, w2, w3, w4, w5, w6, w7] = weights;
     for i in 0..n {
         let mut acc = 0.0f32;
@@ -1647,35 +1705,22 @@ pub(crate) struct MultiBandTable {
 /// Source of [`MultiBandTable::id`]. Starts at 1: zero marks an empty cache.
 static NEXT_MULTI_BAND_TABLE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// One object's copy of the eight corner rows of the [`MultiBandTable`] cell it
-/// sits in, for [`MultiBandTable::sample_cached`].
-///
-/// A moving object is read once per sample and stays in a cell for many
-/// samples, while the table is megabytes wide and the eight rows of a cell lie
-/// in four separate regions of it. Copying them here on a cell change turns
-/// every other read into a blend over a few hundred contiguous bytes that stay
-/// in the first-level cache.
-///
-/// Owned by the render thread, one per input channel. Its storage is sized on
-/// the first read of a table and reused afterwards, so a steady-state read
-/// allocates nothing.
+/// One object's eight corner rows and one final gain row. A new
+/// position or cell is read directly first. Save the result only when
+/// it repeats, so a fast sweep never copies rows it won't reuse.
 #[derive(Default)]
 pub(crate) struct CornerCache {
-    /// [`MultiBandTable::id`] of the table the rows were copied from; zero
-    /// when the cache holds nothing.
     table_id: u64,
-    /// Flat cell indices of the lowest and highest corner. Together they name
-    /// all eight, including the degenerate brackets where an axis has
-    /// `lower == upper`.
-    low_cell: usize,
-    high_cell: usize,
-    /// The eight corner rows back to back, each `[band][speaker]`, in
-    /// [`corner_weights`] order.
+    position: [u32; 3],
+    gains_valid: bool,
+    // Lowest and highest corners identify the whole cell, including
+    // degenerate brackets where an axis has lower == upper.
+    cell: Option<(usize, usize)>,
+    corners_valid: bool,
     rows: Vec<f32>,
 }
 
 impl CornerCache {
-    /// Forget the cached cell, keeping the storage.
     pub(crate) fn invalidate(&mut self) {
         self.table_id = 0;
     }
@@ -1746,17 +1791,35 @@ impl MultiBandTable {
     ) -> Option<Self> {
         let n_cells = axes[0].len() * axes[1].len() * axes[2].len();
         let n_bands = bands.len();
-        let mut gains = vec![0.0f32; n_cells * n_bands * num_speakers];
-        for (b, (band_gains, sc, indices)) in bands.iter().enumerate() {
-            let sc = *sc;
-            if band_gains.len() != n_cells * sc || indices.len() != sc {
-                return None; // grid mismatch — fall back to the per-band path
+        for &(src, count, indices) in bands {
+            if src.len() != n_cells * count
+                || indices.len() != count
+                || indices.iter().any(|&i| i >= num_speakers)
+            {
+                return None;
             }
-            for cell in 0..n_cells {
-                let src = &band_gains[cell * sc..cell * sc + sc];
-                let dst_base = (cell * n_bands + b) * num_speakers;
-                for (i, &g) in src.iter().enumerate() {
-                    gains[dst_base + indices[i]] = g;
+        }
+        let stride = n_bands * num_speakers;
+        let mut gains = vec![0.0f32; n_cells * stride];
+        // Finish a small group of cells while its output rows are hot
+        // instead of streaming through the full table once per band.
+        const GROUP: usize = 32;
+        for first in (0..n_cells).step_by(GROUP) {
+            if first.is_multiple_of(256) {
+                crate::background_pool::yield_if_background();
+            }
+            let end = (first + GROUP).min(n_cells);
+            for (b, &(src, count, indices)) in bands.iter().enumerate() {
+                if count == 0 {
+                    continue;
+                }
+                let rows = src[first * count..end * count].chunks_exact(count);
+                for (i, row) in rows.enumerate() {
+                    let offset = (first + i) * stride + b * num_speakers;
+                    let dest = &mut gains[offset..offset + num_speakers];
+                    for (&value, &idx) in row.iter().zip(indices) {
+                        dest[idx] = value;
+                    }
                 }
             }
         }
@@ -1835,13 +1898,8 @@ impl MultiBandTable {
         }
     }
 
-    /// [`Self::sample_into`] for an object that owns a [`CornerCache`]: the
-    /// eight corner rows are copied out of the table only when the object
-    /// enters another cell, and every read blends the cached copy. Same
-    /// arithmetic in the same order, so the same gains bit for bit.
-    ///
-    /// Nearest-cell lookups read a single row and bypass the cache; it stays
-    /// valid for the cell it holds, since its key names all eight corners.
+    /// Reuse interpolated gains only when the table and all position
+    /// bits agree, including the sign of zero. Nearest reads bypass the cache.
     pub(crate) fn sample_cached(
         &self,
         cache: &mut CornerCache,
@@ -1859,12 +1917,7 @@ impl MultiBandTable {
         self.sample_cached_body(cache, position, out);
     }
 
-    /// [`Self::sample_cached_body`] compiled for AVX2: the blend over the
-    /// cached rows (`[band][speaker]`, 56 floats for four bands of fourteen
-    /// speakers) runs on eight lanes instead of the baseline's four. Same
-    /// operations in the same order per element, no FMA, so the same bits.
-    /// Measured alone, the blend goes 24 → 15 ns per read; AVX-512 would
-    /// take it to 14.7 ns, not worth a third build.
+    /// Compute eight gain entries at a time, in the portable summation order.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     fn sample_cached_avx2(&self, cache: &mut CornerCache, position: [f32; 3], out: &mut BandGains) {
@@ -1875,42 +1928,68 @@ impl MultiBandTable {
     #[inline(always)]
     fn sample_cached_body(&self, cache: &mut CornerCache, position: [f32; 3], out: &mut BandGains) {
         let interp = self.position_interpolation.load(Ordering::Relaxed);
-        let [x, y, z] = self.locate(position, interp);
+        out.shape(self.n_bands, self.num_speakers);
+        let stride = out.as_slice().len();
+        if stride == 0 {
+            return;
+        }
         let x_len = self.axes[0].len();
         let y_len = self.axes[1].len();
-        out.shape(self.n_bands, self.num_speakers);
-        let low_cell = ((z.lower * y_len) + y.lower) * x_len + x.lower;
         if !interp {
-            self.copy_nearest(low_cell, out);
+            let [x, y, z] = self.locate(position, false);
+            self.copy_nearest(((z.lower * y_len) + y.lower) * x_len + x.lower, out);
             return;
         }
-        let cell_stride = self.n_bands * self.num_speakers;
-        if cell_stride == 0 {
-            return;
-        }
-        let high_cell = ((z.upper * y_len) + y.upper) * x_len + x.upper;
-        if cache.table_id != self.id || cache.low_cell != low_cell || cache.high_cell != high_cell {
-            // Sized per table: a no-op from the second cell of a table on.
-            cache.rows.resize(8 * cell_stride, 0.0);
-            let cells = corner_cells(&x, &y, &z, x_len, y_len);
-            for (row, cell) in cache.rows.chunks_exact_mut(cell_stride).zip(cells) {
-                let base = cell * cell_stride;
-                match self.gains.get(base..base + cell_stride) {
-                    Some(src) => row.copy_from_slice(src),
-                    None => row.fill(0.0),
-                }
-            }
+        let bits = position.map(f32::to_bits);
+        let repeat = cache.table_id == self.id && cache.position == bits;
+        if cache.table_id != self.id {
+            cache.cell = None;
+            cache.rows.resize(9 * stride, 0.0);
             cache.table_id = self.id;
-            cache.low_cell = low_cell;
-            cache.high_cell = high_cell;
         }
-
-        // One flat pass over every band, straight into the caller's gains
-        // (`[band][speaker]`, as a cached row is): a single loop leaves one
-        // scalar tail where a loop per band would leave one per band.
-        let mut corner_rows = cache.rows.chunks_exact(cell_stride);
-        let rows: [&[f32]; 8] = std::array::from_fn(|_| corner_rows.next().unwrap_or(&[]));
-        blend_corner_rows(rows, corner_weights(&x, &y, &z), out.as_mut_slice());
+        let (gains, corners) = cache.rows.split_at_mut(stride);
+        if repeat && cache.gains_valid {
+            out.as_mut_slice().copy_from_slice(gains);
+            return;
+        }
+        let [x, y, z] = self.locate(position, true);
+        let low = ((z.lower * y_len) + y.lower) * x_len + x.lower;
+        let high = ((z.upper * y_len) + y.upper) * x_len + x.upper;
+        let key = (low, high);
+        if cache.cell != Some(key) {
+            cache.cell = Some(key);
+            cache.corners_valid = false;
+            blend_flat_sample(
+                &self.gains,
+                stride,
+                x_len,
+                y_len,
+                &x,
+                &y,
+                &z,
+                out.as_mut_slice(),
+            );
+        } else {
+            if !cache.corners_valid {
+                let cells = corner_cells(&x, &y, &z, x_len, y_len);
+                for (row, cell) in corners.chunks_exact_mut(stride).zip(cells) {
+                    let base = cell * stride;
+                    match self.gains.get(base..base + stride) {
+                        Some(src) => row.copy_from_slice(src),
+                        None => row.fill(0.0),
+                    }
+                }
+                cache.corners_valid = true;
+            }
+            let mut corner_rows = corners.chunks_exact(stride);
+            let rows = std::array::from_fn(|_| corner_rows.next().unwrap_or(&[]));
+            blend_corner_rows(rows, corner_weights(&x, &y, &z), out.as_mut_slice());
+        }
+        cache.gains_valid = repeat;
+        if repeat {
+            gains.copy_from_slice(out.as_slice());
+        }
+        cache.position = bits;
     }
 }
 
@@ -2389,6 +2468,56 @@ mod polar_lut_tests {
         }
     }
 
+    #[test]
+    fn factored_polar_grid_keeps_the_exact_adm_coordinates() {
+        let az = polar_azimuth_axis(73);
+        let el = polar_elevation_axis(37, true);
+        let distances = [0.0, 0.125, 0.81, 1.0, 1.48];
+        let position = polar_grid_positions(&az, &el, &distances);
+        for (di, &d) in distances.iter().enumerate() {
+            for (ei, &e) in el.iter().enumerate() {
+                for (ai, &a) in az.iter().enumerate() {
+                    let (x, y, z) = crate::spatial_vbap::spherical_to_adm(a, e, d);
+                    let expected = [x as f64, y as f64, z as f64];
+                    assert_eq!(
+                        position(di * el.len() + ei, ai).map(f64::to_bits),
+                        expected.map(f64::to_bits)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uniform_azimuth_matches_wrapping_and_modulo_bit_for_bit() {
+        for len in [2, 16, 72, 360] {
+            let lut = AzimuthLut::from_values(&polar_azimuth_axis(len));
+            let AzimuthLut::WrappedUniform { min, inv_step, .. } = lut else {
+                panic!("expected a uniform axis")
+            };
+            let angles = (-4096..=4096).map(|i| i as f32 * 0.173).chain([
+                -180.0,
+                -0.0,
+                0.0,
+                180.0,
+                540.0,
+                f32::from_bits(180f32.to_bits() - 1),
+                f32::from_bits(180f32.to_bits() + 1),
+            ]);
+            for angle in angles {
+                let f = (wrap_degrees(angle) - min) * inv_step;
+                let lower = (f.floor() as usize) % len;
+                let a = lut.sample(angle, true);
+                assert_eq!(
+                    (a.lower, a.upper, a.fraction.to_bits()),
+                    (lower, (lower + 1) % len, (f - f.floor()).to_bits())
+                );
+                let b = lut.sample(angle, false);
+                assert_eq!(b.lower, ((f + 0.5).floor() as usize) % len);
+            }
+        }
+    }
+
     /// The wrapped azimuth seam must read the same physical cell as the reference.
     /// At the `±180°` boundary index `len-1` and index `0` are `360°` apart; the
     /// two paths may name the bracket differently (e.g. `{15,0,1.0}` vs
@@ -2703,6 +2832,41 @@ mod one_pass_blend_tests {
     #[test]
     fn multi_band_polar_lookup_is_bit_identical_to_per_corner_accumulation() {
         assert_lookups_match_reference(&polar_table(3), "polar");
+    }
+
+    #[test]
+    fn repeated_gains_track_the_exact_position_table_and_interpolation_mode() {
+        let mut cache = CornerCache::default();
+        let mut out = BandGains::new();
+        let mut reference = Vec::new();
+        for table in [
+            cartesian_table(1, false),
+            cartesian_table(2, false),
+            polar_table(3),
+        ] {
+            let pos = [0.31, -0.2, 0.4];
+            for p in [
+                pos,
+                [0.310001, -0.2, 0.4],
+                [0.0, -0.2, 0.4],
+                [-0.0, -0.2, 0.4],
+                pos,
+            ] {
+                for interpolate in [true, true, true, false, true] {
+                    table.set_position_interpolation(interpolate);
+                    reference_sample_into(&table, p, &mut reference);
+                    out.as_mut_slice().fill(f32::NAN);
+                    table.sample_cached(&mut cache, p, &mut out);
+                    assert_eq!(band_bits(&out), bits(&reference));
+                }
+            }
+            cache.invalidate();
+            table.sample_cached(&mut cache, pos, &mut out);
+            assert_eq!(band_bits(&out), bits(&reference));
+            for _ in 0..2 {
+                table.sample_cached(&mut cache, pos, &mut out);
+            }
+        }
     }
 
     /// One cache read against several tables in turn — same grid and other

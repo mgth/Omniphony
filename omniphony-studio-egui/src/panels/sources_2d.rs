@@ -394,7 +394,7 @@ impl StudioSpike {
         } else {
             t("placement.useGeneric")
         };
-        let modal = egui::Modal::new(egui::Id::new("placement-reset-confirm"))
+        let modal = egui::Modal::new(egui::Id::unique("placement-reset-confirm"))
             .frame(widgets::modal_frame())
             .show(ctx, |ui| {
                 ui.set_max_width(340.0);

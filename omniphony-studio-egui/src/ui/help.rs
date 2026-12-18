@@ -19,18 +19,18 @@ use crate::i18n::t;
 
 /// The one open card, by its help's id.
 fn open_id() -> Id {
-    Id::new("inline-help-open")
+    Id::unique("inline-help-open")
 }
 
 /// Set for the frame when a click landed on a trigger or on the open card, so
 /// the end-of-frame check leaves the card alone.
 fn claimed_id() -> Id {
-    Id::new("inline-help-claimed")
+    Id::unique("inline-help-claimed")
 }
 
 /// Where a trigger leaves the overlay it wants opened; the app shows it.
 pub fn overlay_request_id() -> Id {
-    Id::new("help-overlay-request")
+    Id::unique("help-overlay-request")
 }
 
 /// A panel-level help: the overlay's title and its body. Bodies may carry the
@@ -51,7 +51,7 @@ impl Overlay {
     }
 
     /// A title key and a body key that do not share a prefix
-    /// (`input.clockInfoTitle` / `input.clockInfoBody`).
+    /// (`distance.modelInfoTitle` / `distance.modelInfoBody`).
     pub fn keys(title_key: &str, body_key: &str) -> Self {
         Self {
             title: t(title_key).to_owned(),
@@ -81,7 +81,7 @@ impl<'a> Help<'a> {
     /// rows sharing one would open together.
     pub fn text(source: impl std::hash::Hash + std::fmt::Debug, text: &'a str) -> Self {
         Self {
-            id: Id::new(("inline-help", source)),
+            id: Id::unique(("inline-help", source)),
             text,
         }
     }
@@ -98,7 +98,7 @@ impl From<&str> for Help<'static> {
     /// never reaches the screen.
     fn from(key: &str) -> Self {
         Help {
-            id: Id::new(("inline-help", key)),
+            id: Id::unique(("inline-help", key)),
             text: crate::i18n::lookup(key).unwrap_or(""),
         }
     }
@@ -188,11 +188,12 @@ pub fn trigger_any(ui: &Ui, text_rect: egui::Rect, what: Trigger<'_>) {
     match what {
         Trigger::Card(help) => trigger(ui, text_rect, help),
         Trigger::Info(prefix) => {
-            let response = ui.interact(text_rect, Id::new(("help-info", prefix)), Sense::click());
+            let response =
+                ui.interact(text_rect, Id::unique(("help-info", prefix)), Sense::click());
             overlay_trigger(ui, &response, || Overlay::info(prefix));
         }
         Trigger::InfoKeys(title, body) => {
-            let response = ui.interact(text_rect, Id::new(("help-info", title)), Sense::click());
+            let response = ui.interact(text_rect, Id::unique(("help-info", title)), Sense::click());
             overlay_trigger(ui, &response, || Overlay::keys(title, body));
         }
     }

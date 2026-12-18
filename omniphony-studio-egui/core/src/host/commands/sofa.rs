@@ -70,11 +70,11 @@ pub fn sanitize(rel: &str) -> Result<String, String> {
     Ok(rel.to_string())
 }
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(10))
-        .timeout_read(std::time::Duration::from_secs(60))
-        .build()
+fn agent() -> Result<crate::host::https::Client, String> {
+    crate::host::https::agent(
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(60),
+    )
 }
 
 pub fn parse_index(html: &str) -> Vec<SofaEntry> {
@@ -126,7 +126,7 @@ pub fn parse_index(html: &str) -> Vec<SofaEntry> {
 pub fn browse(path: &str) -> Result<Vec<SofaEntry>, String> {
     let rel = sanitize(path)?;
     let url = format!("{ROOT}{rel}");
-    let body = agent()
+    let body = agent()?
         .get(&url)
         .call()
         .map_err(|e| format!("fetch {url}: {e}"))?
@@ -156,13 +156,24 @@ pub struct LocalSofa {
 /// Parsing a big file is not free, so the result is cached in a JSON sidecar
 /// (`<file>.meta.json`) written next to the .sofa.
 pub fn file_meta(path: &Path) -> SofaMeta {
+    use crate::bounded_file::{self, FileKind};
     let sidecar = path.with_extension("sofa.meta.json");
-    if let Ok(bytes) = std::fs::read(&sidecar)
+    if let Ok(bytes) = bounded_file::read(&sidecar, FileKind::SofaMeta)
         && let Ok(meta) = serde_json::from_slice::<SofaMeta>(&bytes)
     {
         return meta;
     }
-    let meta = match sofar::reader::Sofar::open(path) {
+    // Bounded like any file the user names: a FIFO or a device in the cache
+    // folder is refused (no metadata) rather than read until it ends.
+    // Opened without its responses: the reader that decodes them takes
+    // `Data.IR` as `[M][R][N]` only, and a room set (`[M][R][E][N]`) has the
+    // same three attributes to show.
+    let bytes = bounded_file::read(path, FileKind::Sofa);
+    let parsed = bytes
+        .as_deref()
+        .map_err(String::clone)
+        .and_then(|bytes| sofar::reader::LazySofa::open(bytes).map_err(|e| e.to_string()));
+    let meta = match &parsed {
         Ok(sofa) => {
             let attrs = &sofa.hrtf().attributes;
             let get = |k: &str| attrs.get(k).cloned().unwrap_or_default();
@@ -175,7 +186,7 @@ pub fn file_meta(path: &Path) -> SofaMeta {
         Err(_) => SofaMeta::default(),
     };
     if let Ok(bytes) = serde_json::to_vec(&meta) {
-        let _ = std::fs::write(&sidecar, bytes);
+        let _ = bounded_file::write_replacing(&sidecar, &bytes);
     }
     meta
 }
@@ -255,9 +266,48 @@ pub fn import_local(dir: &Path, src: &Path) -> Result<PathBuf, String> {
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let dest = dir.join(&name);
-    std::fs::copy(src, &dest).map_err(|e| format!("copy {}: {e}", src.display()))?;
+    // A regular file of at most the SOFA limit, as every file the user names
+    // (`bounded_file`): a FIFO is refused rather than waited on.
+    crate::bounded_file::copy(src, crate::bounded_file::FileKind::Sofa, &dest)?;
     let _ = std::fs::remove_file(dest.with_extension("sofa.meta.json"));
     Ok(dest)
+}
+
+/// Select the SOFA file at `path` by its path when the renderer shares this
+/// file system (`engine_files::engine_shares_files_now`: the browser asks on
+/// the UI thread, which reads nothing). `false` when it does
+/// not: the file must be sent to it ([`upload_to_renderer`]), a path on this
+/// machine meaning nothing there, and refused over a paired link.
+pub fn activate_if_shared(state: &SharedState, path: &Path) -> bool {
+    if !super::engine_files::engine_shares_files_now(state) {
+        return false;
+    }
+    // A choice too: an upload still under way loses to it.
+    super::engine_files::choose(state, crate::osc::Setting::Hrir, |_| {
+        select_path(state, path)
+    });
+    true
+}
+
+fn select_path(state: &SharedState, path: &Path) {
+    super::binaural::control_hrir_source(state, format!("sofa:{}", path.display()));
+}
+
+/// [`activate_if_shared`] for a choice made earlier under `ticket` (a
+/// download chosen then, finished now): `None` when the file must be sent,
+/// else whether it was selected, which it is not once a newer choice was
+/// made meanwhile.
+pub fn activate_if_shared_as(
+    state: &SharedState,
+    path: &Path,
+    ticket: super::engine_files::UploadTicket,
+) -> Option<bool> {
+    if !super::engine_files::engine_shares_files_now(state) {
+        return None;
+    }
+    // A choice made effective now: an older HRIR transfer still under way
+    // is over (an old engine would activate it on its `end`).
+    Some(ticket.enact(state, || select_path(state, path)))
 }
 
 /// Push a cached .sofa to the renderer over OSC (chunked blobs) — for setups
@@ -272,64 +322,162 @@ pub fn import_local(dir: &Path, src: &Path) -> Result<PathBuf, String> {
 /// Takes the state rather than the channel: handing a `ControlTx` out to a
 /// caller is handing out the ability to send anything, which is the one thing
 /// the UI is not allowed to have.
-pub fn upload_to_renderer(state: &SharedState, dir: &Path, path: &Path) -> Result<u32, String> {
-    let tx = &state.osc_tx;
+/// `ticket` is taken when the user chooses the file
+/// ([`super::engine_files::upload_ticket`]): a later choice wins.
+pub fn upload_to_renderer(
+    state: &SharedState,
+    dir: &Path,
+    path: &Path,
+    ticket: super::engine_files::UploadTicket,
+) -> Result<u32, String> {
     if path.parent() != Some(dir) {
         return Err("upload source must be a cached file".into());
     }
+    // Chosen while the engine's locality proof was still being read
+    // (`activate_if_shared` reads nothing): read now, on this worker, and an
+    // engine that shares this file system gets the path after all, as an
+    // engine with no stores needs.
+    if super::engine_files::engine_shares_files(state) {
+        return if ticket.enact(state, || select_path(state, path)) {
+            Ok(0)
+        } else {
+            Err(super::engine_files::SUPERSEDED.to_string())
+        };
+    }
+    // An engine with stores (contract revision 13): the file goes into its
+    // `hrtf` store, read from disk as it is sent, then is selected by name.
+    let engine_revision = state
+        .inner
+        .lock()
+        .unwrap()
+        .app
+        .producer_capabilities
+        .as_ref()
+        .and_then(|caps| caps.get("contractRevision"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if engine_revision >= 13 {
+        let (name, chunks) =
+            super::engine_files::upload(state, super::engine_files::STORE_HRTF, path, ticket)?;
+        // Stored, but chosen over since: the newer choice stands.
+        if !ticket.select_if_latest(state, || {
+            super::binaural::control_hrir_source(state, format!("sofa:{name}"))
+        }) {
+            return Err(super::engine_files::SUPERSEDED.to_string());
+        }
+        return Ok(chunks);
+    }
+    let tx = &state.osc_tx;
     let name = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let data = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    // A regular file of at most the engine's upload limit, read no further
+    // than that (`bounded_file`): a FIFO or device in the cache is refused,
+    // not read until it ends.
+    let data = crate::bounded_file::read(path, crate::bounded_file::FileKind::Sofa)?;
     let total = data.len();
-    if total == 0 || total > (1 << 30) {
-        return Err(format!("bad file size: {total}"));
+    if total == 0 {
+        return Err(format!("{}: empty file", path.display()));
     }
-    send_control(
-        tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN.to_string(),
-            args: vec![OscType::String(name), OscType::Int(total as i32)],
-        },
-    );
+    const STALLED: &str = "upload stalled: the renderer link stopped taking data";
+    const SUPERSEDED: &str = "not uploaded: another upload was started meanwhile";
     let window = &state.stats.send_window;
-    let seq = send_upload_chunks(
-        &data,
-        || {
-            state
-                .stats
-                .stream_link
-                .load(std::sync::atomic::Ordering::Relaxed)
-        },
-        |seq, chunk| {
-            // Wait for the listener to have sent enough of what is queued:
-            // a file must never sit whole in the control queue.
-            if !window.reserve(chunk.len(), UPLOAD_PATIENCE) {
-                return false;
-            }
+    let link = &state.stats.upload_link;
+    // The renderer takes a transfer from one sender only, the one of its
+    // `begin`, and the listener changes link on its own (to the stream when
+    // it connects, back to datagrams when it ends): it sends nothing of a
+    // transfer on another link than its `begin`, and says so. The transfer
+    // is then begun again, from `begin` and chunk zero, on the link there is
+    // now; the renderer drops the one it had for the new one.
+    for attempt in 0..UPLOAD_ATTEMPTS {
+        if attempt > 0 {
+            // The listener settles on its new link first.
+            std::thread::sleep(UPLOAD_RETRY_PAUSE);
+        }
+        let Some(transfer) = link.begin_as(ticket.raw()) else {
+            return Err(SUPERSEDED.to_string());
+        };
+        let queued = std::cell::Cell::new(0u32);
+        let queue = |first: bool, address: &str, args: Vec<OscType>, bytes: usize| {
             send_control(
                 tx,
-                OscControlMsg::SendArgsCounted {
-                    address: osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK.to_string(),
-                    args: vec![OscType::Int(seq), OscType::Blob(chunk.to_vec())],
-                    bytes: chunk.len(),
+                OscControlMsg::SendUpload {
+                    transfer,
+                    first,
+                    address: address.to_string(),
+                    args,
+                    bytes,
                 },
             );
-            true
-        },
-        std::thread::sleep,
-    )
-    .ok_or_else(|| "upload stalled: the renderer link stopped taking data".to_string())?;
-    send_control(
-        tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END.to_string(),
-            args: vec![OscType::Int(seq)],
-        },
-    );
-    Ok(seq as u32)
+            queued.set(queued.get() + 1);
+        };
+        queue(
+            true,
+            osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
+            vec![OscType::String(name.clone()), OscType::Int(total as i32)],
+            0,
+        );
+        // The chunks are sized for the link the `begin` left on, which the
+        // listener alone knows, once it has sent it.
+        let on_stream = match link.begun(transfer, UPLOAD_PATIENCE) {
+            Ok(on_stream) => on_stream,
+            Err(crate::osc::UploadFate::Superseded) => return Err(SUPERSEDED.to_string()),
+            Err(crate::osc::UploadFate::Stalled) => return Err(STALLED.to_string()),
+            Err(_) => continue,
+        };
+        let mut stalled = false;
+        let seq = send_upload_chunks(
+            &data,
+            || on_stream,
+            |seq, chunk| {
+                // The rest of a transfer the link was lost for is not sent.
+                if !link.steady(transfer) {
+                    return false;
+                }
+                // Wait for the listener to have sent enough of what is
+                // queued: a file must never sit whole in the control queue.
+                if !window.reserve(chunk.len(), UPLOAD_PATIENCE) {
+                    stalled = true;
+                    return false;
+                }
+                queue(
+                    false,
+                    osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK,
+                    vec![OscType::Int(seq), OscType::Blob(chunk.to_vec())],
+                    chunk.len(),
+                );
+                true
+            },
+            std::thread::sleep,
+        );
+        if stalled {
+            return Err(STALLED.to_string());
+        }
+        if let Some(seq) = seq {
+            queue(
+                false,
+                osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
+                vec![OscType::Int(seq)],
+                0,
+            );
+        }
+        // Not done until the listener has sent the `end` too, on that link.
+        match (link.settled(transfer, queued.get(), UPLOAD_PATIENCE), seq) {
+            (crate::osc::UploadFate::Delivered, Some(seq)) => return Ok(seq as u32),
+            (crate::osc::UploadFate::Delivered | crate::osc::UploadFate::LinkLost, _) => {}
+            (crate::osc::UploadFate::Superseded, _) => return Err(SUPERSEDED.to_string()),
+            (crate::osc::UploadFate::Stalled, _) => return Err(STALLED.to_string()),
+        }
+    }
+    Err("not uploaded: the link to the renderer kept changing, or there is no renderer".to_string())
 }
+
+/// How many times an upload is begun before it is given up: once, and again
+/// for each change of link under it. A link does not change that often.
+const UPLOAD_ATTEMPTS: u32 = 3;
+/// How long an upload waits before it begins again.
+const UPLOAD_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// HRTF upload chunk over datagrams: well under a UDP payload.
 const UPLOAD_DATAGRAM_CHUNK: usize = 32 * 1024;
@@ -343,9 +491,10 @@ const UPLOAD_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 /// goes (`stream()`). `send` queues one chunk and says whether it could: it
 /// waits on the listener's send window, which is the backpressure. Over
 /// datagrams a pause every 16 chunks keeps hundreds of datagrams from leaving
-/// back to back. The renderer takes chunks of any size, in sequence, so a link
-/// that changes mid-upload changes only the size of the next one. Returns the
-/// chunk count, or `None` when a chunk could not be queued.
+/// back to back. The renderer takes chunks of any size, in sequence; a link
+/// that changes mid-upload ends the transfer, which the caller begins again
+/// (`send` says no). Returns the chunk count, or `None` when a chunk could
+/// not be queued.
 fn send_upload_chunks(
     data: &[u8],
     stream: impl Fn() -> bool,
@@ -395,7 +544,7 @@ pub fn download(
     let flat = percent_decode(&rel).replace('/', "_");
     let dest = dir.join(flat);
     let url = format!("{ROOT}{rel}");
-    let resp = agent()
+    let resp = agent()?
         .get(&url)
         .call()
         .map_err(|e| format!("fetch {url}: {e}"))?;
@@ -500,14 +649,39 @@ mod tests {
         let uploader = {
             let state = state.clone();
             let dir = dir.path().to_path_buf();
-            std::thread::spawn(move || upload_to_renderer(&state, &dir, &file))
+            std::thread::spawn(move || {
+                upload_to_renderer(
+                    &state,
+                    &dir,
+                    &file,
+                    crate::host::commands::engine_files::upload_ticket(
+                        &state,
+                        crate::osc::Setting::Hrir,
+                    ),
+                )
+            })
         };
 
+        // The listener's part: every message of the upload counts as sent
+        // on the link of its `begin`; a chunk is one that reserved bytes.
+        let take = |control: crate::osc::Control| match control {
+            crate::osc::Control::SendUpload {
+                transfer, bytes, ..
+            } => {
+                stats.upload_link.handled(transfer, true, true);
+                bytes
+            }
+            _ => 0,
+        };
+        // The `begin` leaves at once (on a stream, says this listener); the
+        // chunks are then left to queue.
+        take(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
         std::thread::sleep(std::time::Duration::from_millis(300));
         let mut queued = 0;
         let mut chunks = 0;
         for control in rx.try_iter() {
-            if let crate::osc::Control::SendCounted { bytes, .. } = control {
+            let bytes = take(control);
+            if bytes > 0 {
                 queued += bytes;
                 chunks += 1;
             }
@@ -525,21 +699,453 @@ mod tests {
         stats.send_window.release(queued);
         let expected = size.div_ceil(UPLOAD_STREAM_CHUNK);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while chunks < expected && std::time::Instant::now() < deadline {
-            if let Ok(crate::osc::Control::SendCounted { bytes, .. }) =
-                rx.recv_timeout(std::time::Duration::from_millis(50))
-            {
-                stats.send_window.release(bytes);
-                chunks += 1;
+        // Until the uploader is done: it waits for its `end` to be sent.
+        while !uploader.is_finished() && std::time::Instant::now() < deadline {
+            if let Ok(control) = rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                let bytes = take(control);
+                if bytes > 0 {
+                    stats.send_window.release(bytes);
+                    chunks += 1;
+                }
             }
         }
         assert_eq!(chunks, expected, "every chunk reached the listener");
         assert_eq!(uploader.join().unwrap(), Ok(chunks as u32));
     }
 
+    /// A renderer on this machine, as a test holds one: its datagram socket
+    /// and, once `serve_stream` is called, its stream transport on the same
+    /// port number.
+    struct Renderer {
+        udp: std::net::UdpSocket,
+        /// Bound to the same port number and not listening: the port stays
+        /// this renderer's, and a connection to it is refused. Taken by
+        /// [`Self::serve_stream`].
+        tcp: Option<socket2::Socket>,
+    }
+
+    impl Renderer {
+        /// On a port whose TCP side is free too, and not listening yet: a
+        /// Studio that tries the stream is refused and uses datagrams.
+        fn datagrams_only() -> Self {
+            for _ in 0..64 {
+                let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let tcp = socket2::Socket::new(
+                    socket2::Domain::IPV4,
+                    socket2::Type::STREAM,
+                    Some(socket2::Protocol::TCP),
+                )
+                .unwrap();
+                if tcp.bind(&udp.local_addr().unwrap().into()).is_ok() {
+                    udp.set_read_timeout(Some(std::time::Duration::from_millis(50)))
+                        .unwrap();
+                    return Self {
+                        udp,
+                        tcp: Some(tcp),
+                    };
+                }
+            }
+            panic!("no port free over both UDP and TCP");
+        }
+
+        fn addr(&self) -> std::net::SocketAddr {
+            self.udp.local_addr().unwrap()
+        }
+
+        /// Serve the stream transport: until the listener returned is
+        /// dropped, which gives the port up.
+        fn serve_stream(&mut self) -> std::net::TcpListener {
+            let tcp = self.tcp.take().expect("served once");
+            tcp.listen(8).unwrap();
+            tcp.into()
+        }
+
+        /// The upload messages among the datagrams received until `done`
+        /// says so of them, or for `within`.
+        fn upload_datagrams(
+            &self,
+            within: std::time::Duration,
+            done: impl Fn(&[rosc::OscMessage]) -> bool,
+        ) -> Vec<rosc::OscMessage> {
+            let deadline = std::time::Instant::now() + within;
+            let mut buf = vec![0u8; 65536];
+            let mut messages = Vec::new();
+            while !done(&messages) && std::time::Instant::now() < deadline {
+                if let Ok((n, _)) = self.udp.recv_from(&mut buf)
+                    && let Ok((_, rosc::OscPacket::Message(message))) =
+                        rosc::decoder::decode_udp(&buf[..n])
+                    && is_upload(&message)
+                {
+                    messages.push(message);
+                }
+            }
+            messages
+        }
+    }
+
+    fn is_upload(message: &rosc::OscMessage) -> bool {
+        [
+            osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
+            osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK,
+            osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
+        ]
+        .contains(&message.addr.as_str())
+    }
+
+    /// What a renderer that binds a transfer to the sender of its `begin`
+    /// ends up with from the upload messages one sender sent it, in order:
+    /// the file of the last transfer begun, if it is whole and ended.
+    fn received_file(messages: &[rosc::OscMessage]) -> Option<(String, Vec<u8>)> {
+        let mut open: Option<(String, usize, Vec<u8>, i32)> = None;
+        let mut file = None;
+        for message in messages {
+            match (message.addr.as_str(), message.args.as_slice()) {
+                (
+                    osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
+                    [OscType::String(name), OscType::Int(total)],
+                ) => open = Some((name.clone(), *total as usize, Vec::new(), 0)),
+                (
+                    osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK,
+                    [OscType::Int(seq), OscType::Blob(data)],
+                ) => match open.as_mut() {
+                    Some((_, _, bytes, next)) if seq == next => {
+                        bytes.extend_from_slice(data);
+                        *next += 1;
+                    }
+                    _ => open = None,
+                },
+                (osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END, [OscType::Int(count)]) => {
+                    file = open
+                        .take()
+                        .filter(|(_, total, bytes, next)| count == next && bytes.len() == *total)
+                        .map(|(name, _, bytes, _)| (name, bytes));
+                }
+                _ => {}
+            }
+        }
+        file
+    }
+
+    /// The real uploader and the real listener of a Studio registered with
+    /// `renderer`, and a file to upload.
+    struct Studio {
+        stats: std::sync::Arc<crate::osc::OscStats>,
+        state: std::sync::Arc<SharedState>,
+        listener: crate::host::runtime::Worker,
+        dir: tempfile::TempDir,
+        file: PathBuf,
+        data: Vec<u8>,
+    }
+
+    impl Studio {
+        fn registered_with(renderer: &Renderer) -> Self {
+            use std::sync::{Arc, Mutex};
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("set.sofa");
+            let data: Vec<u8> = (0..3 * UPLOAD_DATAGRAM_CHUNK + 7)
+                .map(|i| (i % 251) as u8)
+                .collect();
+            std::fs::write(&file, &data).unwrap();
+            let stats = crate::osc::OscStats::new();
+            let live = Arc::new(Mutex::new(crate::osc::dispatch::Live::new(
+                crate::model::app_state::AppState::new(Vec::new()),
+            )));
+            let (_, tx, listener) = crate::osc::spawn_listener(
+                live.clone(),
+                Arc::new(|| {}),
+                stats.clone(),
+                crate::osc::ListenerConfig {
+                    listen_port: 0,
+                    register: Some(renderer.addr()),
+                    metering: false,
+                    playout_sync: false,
+                },
+            )
+            .unwrap();
+            let state = Arc::new(SharedState::new(
+                live,
+                tx,
+                dir.path().join("config"),
+                0,
+                crate::host::commands::HostPaths::default(),
+                stats.clone(),
+                Arc::new(|| {}),
+            ));
+            // An engine on another machine, reached on loopback (a tunnel):
+            // the file is sent, not named by its path here.
+            state.inner.lock().unwrap().engine_shares_files = Some(false);
+            Self {
+                stats,
+                state,
+                listener,
+                dir,
+                file,
+                data,
+            }
+        }
+
+        fn on_stream(&self) -> bool {
+            self.stats
+                .stream_link
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn wait_for_link(&self, stream: bool) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while self.on_stream() != stream {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "stream link: {stream}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        /// Start the upload with the send window full: its `begin` leaves,
+        /// its chunks wait for [`Self::open_window`].
+        fn upload_held(&self) -> std::thread::JoinHandle<Result<u32, String>> {
+            assert!(self.stats.send_window.reserve(
+                crate::osc::SEND_WINDOW_BYTES,
+                std::time::Duration::from_secs(1)
+            ));
+            let state = self.state.clone();
+            let dir = self.dir.path().to_path_buf();
+            let file = self.file.clone();
+            std::thread::spawn(move || {
+                upload_to_renderer(
+                    &state,
+                    &dir,
+                    &file,
+                    crate::host::commands::engine_files::upload_ticket(
+                        &state,
+                        crate::osc::Setting::Hrir,
+                    ),
+                )
+            })
+        }
+
+        fn open_window(&self) {
+            self.stats
+                .send_window
+                .release(crate::osc::SEND_WINDOW_BYTES);
+        }
+    }
+
+    /// The renderer's end of the connection Studio opens once `stream`
+    /// listens: accepted, and answered as an engine answers.
+    fn accept_studio(stream: &std::net::TcpListener) -> std::net::TcpStream {
+        use std::io::Write;
+        use std::time::Duration;
+        stream.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut connection = loop {
+            if let Ok((connection, _)) = stream.accept() {
+                break connection;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Studio tries the stream"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        connection.set_nonblocking(false).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let ack = rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {
+            addr: osc_contract::HEARTBEAT_ACK.to_string(),
+            args: Vec::new(),
+        }))
+        .unwrap();
+        connection
+            .write_all(&osc_contract::stream::frame(&ack).unwrap())
+            .unwrap();
+        connection
+    }
+
+    /// The upload messages read off `connection` until `done` says so.
+    fn upload_frames(
+        connection: &mut std::net::TcpStream,
+        done: impl Fn(&[rosc::OscMessage]) -> bool,
+    ) -> Vec<rosc::OscMessage> {
+        let mut messages = Vec::new();
+        while !done(&messages) {
+            let packet =
+                osc_contract::stream::read_frame(connection, osc_contract::stream::MAX_PACKET)
+                    .expect("the upload arrives over the stream")
+                    .expect("the connection stays open");
+            if let Ok((_, rosc::OscPacket::Message(message))) = rosc::decoder::decode_udp(&packet)
+                && is_upload(&message)
+            {
+                messages.push(message);
+            }
+        }
+        messages
+    }
+
+    fn addresses(messages: &[rosc::OscMessage]) -> Vec<&str> {
+        messages.iter().map(|m| m.addr.as_str()).collect()
+    }
+
+    /// The real uploader and the real listener, against a renderer on this
+    /// machine whose stream transport comes up while a transfer begun over
+    /// datagrams waits for the send window. The listener moves to the
+    /// stream on its own; nothing of the transfer follows it there (the
+    /// renderer would refuse a chunk or an `end` from another sender than
+    /// the `begin`'s): the upload is begun again on the stream, and all of
+    /// it arrives there.
+    #[test]
+    fn an_upload_whose_link_changes_is_begun_again_on_the_new_link() {
+        use std::time::Duration;
+        let mut renderer = Renderer::datagrams_only();
+        let mut studio = Studio::registered_with(&renderer);
+
+        let uploader = studio.upload_held();
+        let over_datagrams =
+            renderer.upload_datagrams(Duration::from_secs(5), |seen| !seen.is_empty());
+        assert_eq!(
+            addresses(&over_datagrams),
+            [osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN],
+            "the transfer begins over datagrams"
+        );
+        assert!(!studio.on_stream());
+
+        // The stream transport comes up, and the listener finds it.
+        let stream = renderer.serve_stream();
+        let mut connection = accept_studio(&stream);
+        studio.wait_for_link(true);
+
+        // The window opens: the chunks would now leave on the stream.
+        studio.open_window();
+        let over_stream = upload_frames(&mut connection, |seen| received_file(seen).is_some());
+        assert_eq!(
+            over_stream[0].addr,
+            osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
+            "nothing of the first transfer came over the stream: {:?}",
+            addresses(&over_stream)
+        );
+        assert_eq!(
+            received_file(&over_stream),
+            Some(("set.sofa".to_string(), studio.data.clone())),
+            "the renderer holds the whole file, from one sender"
+        );
+        let chunks = over_stream.len() as u32 - 2;
+        assert_eq!(uploader.join().unwrap(), Ok(chunks));
+        // And nothing more of it went over datagrams.
+        assert_eq!(
+            renderer
+                .upload_datagrams(Duration::from_millis(300), |_| false)
+                .len(),
+            0
+        );
+        studio.listener.shutdown();
+    }
+
+    /// The other way: a transfer begun on the stream, whose connection ends
+    /// while it waits. The listener is back on datagrams; the upload is
+    /// begun again there, in chunks a datagram can carry, and all of it
+    /// arrives from that one sender.
+    #[test]
+    fn an_upload_whose_stream_ends_is_begun_again_over_datagrams() {
+        use std::time::Duration;
+        let mut renderer = Renderer::datagrams_only();
+        let stream = renderer.serve_stream();
+        let mut studio = Studio::registered_with(&renderer);
+        let mut connection = accept_studio(&stream);
+        studio.wait_for_link(true);
+
+        let uploader = studio.upload_held();
+        let over_stream = upload_frames(&mut connection, |seen| !seen.is_empty());
+        assert_eq!(
+            addresses(&over_stream),
+            [osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN],
+            "the transfer begins on the stream"
+        );
+
+        // The stream transport goes away, port and all.
+        drop(connection);
+        drop(stream);
+        studio.wait_for_link(false);
+
+        studio.open_window();
+        let over_datagrams = renderer.upload_datagrams(Duration::from_secs(10), |seen| {
+            received_file(seen).is_some()
+        });
+        assert_eq!(
+            received_file(&over_datagrams),
+            Some(("set.sofa".to_string(), studio.data.clone())),
+            "the renderer holds the whole file, from one sender: {:?}",
+            addresses(&over_datagrams)
+        );
+        assert_eq!(
+            over_datagrams[0].addr,
+            osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
+            "nothing of the first transfer came over datagrams"
+        );
+        let chunks = over_datagrams.len() as u32 - 2;
+        assert_eq!(
+            chunks as usize,
+            studio.data.len().div_ceil(UPLOAD_DATAGRAM_CHUNK),
+            "chunks sized for datagrams"
+        );
+        assert_eq!(uploader.join().unwrap(), Ok(chunks));
+        studio.listener.shutdown();
+    }
+
+    /// With no renderer to send to, an upload says so instead of reporting
+    /// a file sent.
+    #[test]
+    fn an_upload_with_no_renderer_is_not_reported_sent() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("set.sofa");
+        std::fs::write(&file, vec![7u8; 100]).unwrap();
+        let stats = crate::osc::OscStats::new();
+        let live = Arc::new(Mutex::new(crate::osc::dispatch::Live::new(
+            crate::model::app_state::AppState::new(Vec::new()),
+        )));
+        let (_, tx, mut listener) = crate::osc::spawn_listener(
+            live.clone(),
+            Arc::new(|| {}),
+            stats.clone(),
+            crate::osc::ListenerConfig {
+                listen_port: 0,
+                register: None,
+                metering: false,
+                playout_sync: false,
+            },
+        )
+        .unwrap();
+        let state = SharedState::new(
+            live,
+            tx,
+            dir.path().join("config"),
+            0,
+            crate::host::commands::HostPaths::default(),
+            stats,
+            Arc::new(|| {}),
+        );
+        let started = std::time::Instant::now();
+        let refused = upload_to_renderer(
+            &state,
+            dir.path(),
+            &file,
+            crate::host::commands::engine_files::upload_ticket(&state, crate::osc::Setting::Hrir),
+        )
+        .unwrap_err();
+        assert!(refused.contains("no renderer"), "{refused}");
+        assert!(
+            started.elapsed() < UPLOAD_PATIENCE / 2,
+            "said at once, not after waiting for a listener that sends nothing"
+        );
+        listener.shutdown();
+    }
+
     /// Datagram-sized chunks with a pause every 16 over UDP; large chunks over
-    /// the stream (#680, step 3); and a link that changes mid-upload changes
-    /// only the size of what follows, in sequence.
+    /// the stream (#680, step 3); the size follows what the link is said to
+    /// be at each chunk (an upload says the same for all of a transfer, the
+    /// link of its `begin`: a transfer does not survive a change of link,
+    /// see `an_upload_whose_link_changes_is_begun_again_on_the_new_link`).
     #[test]
     fn upload_chunks_follow_the_link() {
         let data = vec![1u8; 3 * UPLOAD_STREAM_CHUNK + 5];
@@ -627,6 +1233,9 @@ mod tests {
         };
         let meta = file_meta(&copy(&fixtures.join("Pulse.sofa")));
         assert!(!meta.license.is_empty(), "{meta:?}");
+        // A room set, `Data.IR` as `[M][R][E][N]`, shows its own like any other.
+        let meta = file_meta(&copy(&fixtures.join("chunked_multispeaker_brir.sofa")));
+        assert!(!meta.license.is_empty(), "{meta:?}");
 
         let mut corrupt: Vec<_> = std::fs::read_dir(fixtures.join("malformed"))
             .unwrap()
@@ -648,5 +1257,45 @@ mod tests {
     fn sizes_switch_unit_at_a_megabyte() {
         assert_eq!(human_size(1024 * 1024), "1.0 MB");
         assert_eq!(human_size(512 * 1024), "512 kB");
+    }
+
+    /// The SOFA readers take bounded regular files (`bounded_file`): a FIFO
+    /// in the cache, or picked for import, is refused without waiting for a
+    /// writer, and a link to a real set still reads.
+    #[cfg(unix)]
+    #[test]
+    fn sofa_readers_refuse_a_fifo_and_follow_a_link() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../omniphony-renderer/renderer/tests/sofa");
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let fifo = dir.path().join("pipe.sofa");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path; mkfifo only creates the node.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let link = dir.path().join("linked.sofa");
+        std::os::unix::fs::symlink(fixtures.join("Pulse.sofa"), &link).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (fifo2, cache2) = (fifo.clone(), cache.clone());
+        std::thread::spawn(move || {
+            let meta = file_meta(&fifo2);
+            let import = import_local(&cache2, &fifo2);
+            let _ = tx.send((meta, import));
+        });
+        let (meta, import) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a FIFO named like a SOFA set must not block its readers");
+        assert!(meta.license.is_empty());
+        let err = import.unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(!cache.join("pipe.sofa").exists());
+
+        assert!(!file_meta(&link).license.is_empty());
+        let imported = import_local(&cache, &link).unwrap();
+        assert_eq!(
+            std::fs::read(&imported).unwrap(),
+            std::fs::read(fixtures.join("Pulse.sofa")).unwrap()
+        );
     }
 }

@@ -6,29 +6,14 @@ use rosc::{OscMessage, OscType};
 use serde::Deserialize;
 use std::hash::{Hash, Hasher};
 
-/// In-flight SOFA upload (single slot — Studio serialises uploads).
-struct HrtfUpload {
-    name: String,
-    total: usize,
-    data: Vec<u8>,
-    chunks: u32,
-}
-
-/// 1 GiB cap on an uploaded HRTF file.
-const HRTF_UPLOAD_MAX_BYTES: usize = 1 << 30;
-
-fn hrtf_upload_state() -> &'static std::sync::Mutex<Option<HrtfUpload>> {
-    static STATE: std::sync::OnceLock<std::sync::Mutex<Option<HrtfUpload>>> =
-        std::sync::OnceLock::new();
-    STATE.get_or_init(|| std::sync::Mutex::new(None))
-}
-
 #[derive(Debug, Clone)]
 pub enum BroadcastValue {
     Int(i32),
     Float(f32),
     Fff(f32, f32, f32),
     String(String),
+    /// Several arguments of any type, as the state address's shape says.
+    Args(Vec<OscType>),
     /// Raw bytes sent as a single OSC `blob` arg. Used for bulk binary payloads
     /// (e.g. the chunked, compressed speaker gain table) where text/float args
     /// would be far too verbose. Any framing (version, chunk index, …) is encoded
@@ -107,6 +92,13 @@ pub struct ControlEffects {
     /// still apply, so a grouped write reports the pairs it dropped and keeps
     /// the ones it took.
     pub rejected: Option<String>,
+    /// Why a well-formed message could not be applied in the engine's
+    /// current state (a head-tracker capture the tracker's poses do not
+    /// support: no pose yet, a step out of order, no turn or no nod):
+    /// returned to its sender (`/state/control_error`, `not_applied`), so a
+    /// client can tell it from a malformed command. `rejected` wins when both
+    /// are set. The rest of the effects still apply.
+    pub not_applied: Option<String>,
 }
 
 impl ControlEffects {
@@ -147,7 +139,22 @@ impl ControlEffects {
             ..Self::default()
         }
     }
+
+    /// A well-formed message that could not be applied now, for `reason`:
+    /// nothing changes.
+    pub fn not_applied(reason: impl Into<String>) -> Self {
+        Self {
+            not_applied: Some(reason.into()),
+            ..Self::default()
+        }
+    }
 }
+
+/// The highest linear gain a client may set on the master or a speaker:
+/// +12 dB, the bound the headphone ears already had (Studio's sliders stop at
+/// 2, +6 dB). Without it a client could drive every output as hard as a
+/// float carries, into the speakers and the listener's ears.
+pub const MAX_LINEAR_GAIN: f32 = renderer::live_params::MAX_LINEAR_GAIN;
 
 /// Validate and apply a master gain (linear) from any control address.
 ///
@@ -156,9 +163,10 @@ impl ControlEffects {
 /// negative gain went straight to the audio thread (and on to the config as a
 /// NaN dB value). Both now land here. Returns the applied gain, or `None` when
 /// the value is rejected (non-finite or negative: a negative linear gain is a
-/// polarity flip, never what a gain control means).
+/// polarity flip, never what a gain control means; or above
+/// [`MAX_LINEAR_GAIN`]).
 pub fn set_master_gain(control: &renderer::live_params::RendererControl, gain: f32) -> Option<f32> {
-    if !gain.is_finite() || gain < 0.0 {
+    if !renderer::live_params::is_settable_gain(gain) {
         log::warn!("OSC master gain: rejected value {gain}");
         return None;
     }
@@ -220,6 +228,8 @@ struct LayoutAddSpeakerPatch {
     delay_ms: Option<f32>,
     /// The speaker's saved output gain, when the layout carries one.
     gain_db: Option<f32>,
+    /// The speaker's room correction filter, when the layout carries one.
+    correction_filter: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
     freq_low: Option<Option<f32>>,
     #[serde(default, deserialize_with = "double_option")]
@@ -262,6 +272,9 @@ struct SpeakersRuntimePatch {
     id: usize,
     muted: Option<bool>,
     delay_ms: Option<f32>,
+    /// Room correction filter file; `null` or an empty path removes it.
+    #[serde(default, deserialize_with = "double_option")]
+    correction_filter: Option<Option<String>>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -641,8 +654,16 @@ fn build_layout_speaker_from_patch(
         speaker.freq_high = freq_high.filter(|value| *value > 0.0);
     }
     if let Some(gain_db) = patch.gain_db.filter(|value| value.is_finite()) {
-        speaker.gain_db = gain_db.max(renderer::live_params::SPEAKER_GAIN_FLOOR_DB);
+        // Under the ceiling every gain path shares; the layout's dB is
+        // clamped into it, as the rest of a layout patch is.
+        speaker.gain_db = gain_db.clamp(
+            renderer::live_params::SPEAKER_GAIN_FLOOR_DB,
+            renderer::live_params::MAX_GAIN_DB,
+        );
     }
+    speaker.correction_filter = patch
+        .correction_filter
+        .filter(|path| !path.trim().is_empty());
     if patch.coord_mode.as_deref().is_some() {
         speaker.coord_mode = normalize_coord_mode(patch.coord_mode.as_deref()).to_string();
     }
@@ -705,24 +726,8 @@ pub static SIMPLE_CONTROL_COMMANDS: &[Command<SimpleHandler>] = &[
     Command::exact(osc_contract::CONTROL_BINAURAL_EAR_MUTE, binaural_ear_mute),
     Command::exact(osc_contract::CONTROL_HEAD_ORIENTATION, head_orientation),
     Command::exact(osc_contract::CONTROL_HEAD_QUAT, head_quat),
-    Command::exact(
-        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
-        binaural_hrtf_upload_begin,
-    ),
-    Command::exact(
-        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK,
-        binaural_hrtf_upload_chunk,
-    ),
-    Command::exact(
-        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
-        binaural_hrtf_upload_end,
-    ),
     Command::exact(osc_contract::CONTROL_HEAD_CALIBRATE, head_calibrate),
     Command::exact(osc_contract::CONTROL_HEAD_RECENTER, head_recenter),
-    Command::exact(
-        osc_contract::CONTROL_RENDER_BACKEND_RESTORE,
-        render_backend_restore,
-    ),
     Command::exact(osc_contract::CONTROL_BACKEND_PARAM, backend_param),
     Command::exact(
         osc_contract::CONTROL_RENDER_EVALUATION_MODE_FROM_FILE,
@@ -748,6 +753,11 @@ pub static SIMPLE_CONTROL_COMMANDS: &[Command<SimpleHandler>] = &[
         spread_distance_curve,
     ),
     Command::prefix(osc_contract::CONTROL_HYBRID_PREFIX, hybrid),
+    Command::exact(osc_contract::CONTROL_SOURCE_BOUNDS, source_bounds),
+    Command::exact(
+        osc_contract::CONTROL_MUTE_STATIC_OBJECTS,
+        mute_static_objects,
+    ),
     Command::prefix(osc_contract::CONTROL_OBJECT_PREFIX, object),
 ];
 
@@ -823,21 +833,38 @@ fn hybrid(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffect
     Some(effects)
 }
 
+/// The highest object index a control may name, plus one: above every
+/// stream's object count, so a mute set before its object appears is kept,
+/// while a sender cannot make the live map grow without bound.
+pub const MAX_OBJECT_INDEX: usize = 4096;
+
 /// `object/<index>/mute`; any other tail passes on.
 fn object(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffects> {
     let mut effects = ControlEffects::default();
     let rest = msg.addr.strip_prefix(osc_contract::CONTROL_OBJECT_PREFIX)?;
     if let Some(idx_str) = rest.strip_suffix("/mute") {
-        if let Ok(idx) = idx_str.parse::<usize>() {
+        if let Ok(idx) = idx_str.parse::<usize>().map_err(|_| ()).and_then(|idx| {
+            if idx < MAX_OBJECT_INDEX {
+                Ok(idx)
+            } else {
+                Err(())
+            }
+        }) {
             if let Some(muted) = parse_bool_arg(msg.args.first()) {
-                ctx.renderer
-                    .live
-                    .write()
-                    .objects
-                    .entry(idx)
-                    .or_default()
-                    .muted = muted;
-                ctx.renderer.mark_object_params_dirty();
+                // Unmuting an object nothing was set for changes nothing: no
+                // entry and no render update (the state is still published,
+                // for a client that thought otherwise).
+                let stored = {
+                    let mut live = ctx.renderer.live.write();
+                    let stored = muted || live.objects.contains_key(&idx);
+                    if stored {
+                        live.objects.entry(idx).or_default().muted = muted;
+                    }
+                    stored
+                };
+                if stored {
+                    ctx.renderer.mark_object_params_dirty();
+                }
                 // Transient, like a speaker mute: its own state address
                 // publishes it, and no Save is for it.
                 effects.broadcasts.push(BroadcastUpdate {
@@ -852,7 +879,138 @@ fn object(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffect
     None
 }
 
+/// `[enabled, x_min, x_max, y_min, y_max, z_min, z_max]`: the box a source
+/// must sit in to be heard. Transient, like a mute: its own state address
+/// publishes it (a drag sends a burst, so no bundle per write) and no Save is
+/// for it.
+fn source_bounds(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffects> {
+    let enabled = parse_bool_arg(msg.args.first());
+    let side = |i: usize| parse_f32_arg(msg.args.get(i));
+    let (Some(enabled), Some(x0), Some(x1), Some(y0), Some(y1), Some(z0), Some(z1)) = (
+        enabled,
+        side(1),
+        side(2),
+        side(3),
+        side(4),
+        side(5),
+        side(6),
+    ) else {
+        return Some(ControlEffects::rejected(
+            "source_bounds takes enabled, x_min, x_max, y_min, y_max, z_min, z_max",
+        ));
+    };
+    let bounds = renderer::live_params::SourceBounds::new(enabled, [x0, y0, z0], [x1, y1, z1]);
+    ctx.renderer.live.write().source_bounds = bounds;
+    let mut effects = ControlEffects::transient(Notify::DirtyOnly);
+    effects.broadcasts.push(BroadcastUpdate {
+        addr: osc_contract::STATE_SOURCE_BOUNDS.to_string(),
+        value: BroadcastValue::Args(source_bounds_args(&bounds)),
+    });
+    effects.log_message = Some(format!(
+        "OSC: source_bounds -> {} x[{}, {}] y[{}, {}] z[{}, {}]",
+        if bounds.enabled { "on" } else { "off" },
+        bounds.min[0],
+        bounds.max[0],
+        bounds.min[1],
+        bounds.max[1],
+        bounds.min[2],
+        bounds.max[2],
+    ));
+    Some(effects)
+}
+
+/// `[on, hold_ms]`: "mute static objects" — only what moves is heard: the
+/// bed and every object at rest are muted. `hold_ms`, how long an object still
+/// moves after the end of its last move, is clamped to 40 ms – 5 s; left out,
+/// it keeps its value. Transient, like a mute: its own state address publishes
+/// it and no Save is for it.
+fn mute_static_objects(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffects> {
+    let Some(on) = parse_bool_arg(msg.args.first()) else {
+        return Some(ControlEffects::rejected(
+            "mute_static_objects takes on (0|1), then hold_ms",
+        ));
+    };
+    // A hold left out keeps its value; one given must be a finite number,
+    // or nothing changes (the switch included).
+    let hold_ms = match msg.args.get(1) {
+        None => None,
+        Some(arg) => match parse_f32_arg(Some(arg)).filter(|ms| ms.is_finite()) {
+            Some(ms) => Some(ms),
+            None => {
+                return Some(ControlEffects::rejected(
+                    "mute_static_objects: hold_ms must be a finite number",
+                ));
+            }
+        },
+    };
+    let mute = {
+        let mut live = ctx.renderer.live.write();
+        let hold_secs = hold_ms.map_or(live.static_objects.hold_secs, |ms| ms / 1000.0);
+        live.static_objects = renderer::live_params::StaticObjectMute::new(on, hold_secs);
+        live.static_objects
+    };
+    let mut effects = ControlEffects::transient(Notify::DirtyOnly);
+    effects.broadcasts.push(BroadcastUpdate {
+        addr: osc_contract::STATE_MUTE_STATIC_OBJECTS.to_string(),
+        value: BroadcastValue::Args(mute_static_objects_args(&mute)),
+    });
+    effects.log_message = Some(format!(
+        "OSC: mute_static_objects -> {}, hold {} ms",
+        if mute.enabled { "on" } else { "off" },
+        mute.hold_secs * 1000.0
+    ));
+    Some(effects)
+}
+
+/// The arguments of `/state/mute_static_objects`: the control's, as clamped.
+pub fn mute_static_objects_args(mute: &renderer::live_params::StaticObjectMute) -> Vec<OscType> {
+    vec![
+        OscType::Int(i32::from(mute.enabled)),
+        OscType::Float(mute.hold_secs * 1000.0),
+    ]
+}
+
+/// The arguments of `/state/source_bounds`: the control's, as clamped.
+pub fn source_bounds_args(bounds: &renderer::live_params::SourceBounds) -> Vec<OscType> {
+    vec![
+        OscType::Int(i32::from(bounds.enabled)),
+        OscType::Float(bounds.min[0]),
+        OscType::Float(bounds.max[0]),
+        OscType::Float(bounds.min[1]),
+        OscType::Float(bounds.max[1]),
+        OscType::Float(bounds.min[2]),
+        OscType::Float(bounds.max[2]),
+    ]
+}
+
 /// Gain-table chunking at both sizes (#680, step 3).
+#[cfg(test)]
+mod master_gain_tests {
+    use super::*;
+
+    /// A master gain is taken up to +12 dB, and refused past it, negative or
+    /// not a number; a refused value leaves the gain as it was.
+    #[test]
+    fn the_master_gain_is_bounded() {
+        let control = crate::test_support::fixture_control();
+        assert_eq!(set_master_gain(&control, 0.5), Some(0.5));
+        assert_eq!(
+            set_master_gain(&control, MAX_LINEAR_GAIN),
+            Some(MAX_LINEAR_GAIN)
+        );
+        for refused in [
+            MAX_LINEAR_GAIN + 0.01,
+            1000.0,
+            -0.1,
+            f32::NAN,
+            f32::INFINITY,
+        ] {
+            assert_eq!(set_master_gain(&control, refused), None, "{refused}");
+        }
+        assert_eq!(control.live.read().master_gain, MAX_LINEAR_GAIN);
+    }
+}
+
 #[cfg(test)]
 mod gaintable_chunk_tests {
     use super::*;
@@ -1112,6 +1270,147 @@ mod persistence_class_tests {
             "object mute is still published"
         );
         assert!(ctx.renderer.live.read().objects[&3].muted);
+
+        let (effects, ctx) = apply(
+            osc_contract::CONTROL_SOURCE_BOUNDS,
+            vec![
+                OscType::Int(1),
+                OscType::Float(0.5),
+                OscType::Float(-0.5),
+                OscType::Float(-1.0),
+                OscType::Float(1.0),
+                OscType::Float(0.0),
+                OscType::Float(2.0),
+            ],
+        );
+        assert!(!effects.mark_dirty, "source bounds");
+        assert!(effects.publish_only, "source bounds are still published");
+        let bounds = ctx.renderer.live.read().source_bounds;
+        assert!(bounds.enabled);
+        assert_eq!(bounds.min, [-0.5, -1.0, 0.0], "ordered and clamped");
+        assert_eq!(bounds.max, [0.5, 1.0, 1.0]);
+        let echoed = &effects.broadcasts[0];
+        assert_eq!(echoed.addr, osc_contract::STATE_SOURCE_BOUNDS);
+        match &echoed.value {
+            BroadcastValue::Args(args) => assert_eq!(*args, source_bounds_args(&bounds)),
+            other => panic!("source bounds echoed as {other:?}"),
+        }
+    }
+
+    /// "Mute static objects" is transient: published, echoed with its hold as
+    /// clamped, never dirtying; a hold left out keeps its value.
+    #[test]
+    fn mute_static_objects_is_transient_and_echoed() {
+        let (effects, ctx) = apply(
+            osc_contract::CONTROL_MUTE_STATIC_OBJECTS,
+            vec![OscType::Int(1), OscType::Float(10.0)],
+        );
+        assert!(!effects.mark_dirty);
+        assert!(effects.publish_only, "it is still published");
+        let mute = ctx.renderer.live.read().static_objects;
+        assert!(mute.enabled);
+        assert_eq!(mute.hold_secs, 0.04, "clamped to its shortest");
+        let echoed = &effects.broadcasts[0];
+        assert_eq!(echoed.addr, osc_contract::STATE_MUTE_STATIC_OBJECTS);
+        match &echoed.value {
+            BroadcastValue::Args(args) => assert_eq!(*args, mute_static_objects_args(&mute)),
+            other => panic!("echoed as {other:?}"),
+        }
+
+        let (_, ctx) = apply(
+            osc_contract::CONTROL_MUTE_STATIC_OBJECTS,
+            vec![OscType::Int(0)],
+        );
+        let mute = ctx.renderer.live.read().static_objects;
+        assert!(!mute.enabled);
+        assert_eq!(
+            mute.hold_secs,
+            renderer::live_params::StaticObjectMute::DEFAULT_HOLD_SECS,
+            "a hold left out keeps its value"
+        );
+
+        let (effects, ctx) = apply(osc_contract::CONTROL_MUTE_STATIC_OBJECTS, vec![]);
+        assert!(effects.rejected.is_some(), "it takes a value");
+        assert!(!ctx.renderer.live.read().static_objects.enabled);
+    }
+
+    /// A hold that is given but is no finite number is refused whole: the
+    /// switch and the hold keep their values.
+    #[test]
+    fn mute_static_objects_refuses_a_malformed_hold() {
+        for hold in [
+            OscType::String("junk".into()),
+            OscType::Float(f32::NAN),
+            OscType::Double(f64::INFINITY),
+        ] {
+            let (_, ctx) = apply(
+                osc_contract::CONTROL_MUTE_STATIC_OBJECTS,
+                vec![OscType::Int(1), OscType::Float(1200.0)],
+            );
+            let msg = OscMessage {
+                addr: osc_contract::CONTROL_MUTE_STATIC_OBJECTS.to_string(),
+                args: vec![OscType::Int(0), hold.clone()],
+            };
+            let effects = apply_simple_osc_control(&msg, &ctx).expect("handled");
+            assert!(effects.rejected.is_some(), "{hold:?} is refused");
+            assert!(effects.broadcasts.is_empty(), "{hold:?}: nothing echoed");
+            let mute = ctx.renderer.live.read().static_objects;
+            assert!(mute.enabled, "{hold:?}: the switch is unchanged");
+            assert_eq!(mute.hold_secs, 1.2, "{hold:?}: the hold is unchanged");
+        }
+    }
+
+    /// A speaker past the layout, an object index past any stream, or an
+    /// unmute of an object nothing was set for: nothing is stored, so a
+    /// sender cannot grow the live maps.
+    #[test]
+    fn controls_naming_nothing_store_nothing() {
+        let ctx = RuntimeControlContext::new(crate::test_support::fixture_control());
+        let send = |addr: &str, args: Vec<OscType>| {
+            let msg = OscMessage {
+                addr: addr.to_string(),
+                args,
+            };
+            apply_simple_osc_control(&msg, &ctx).expect("handled")
+        };
+        let past = ctx.renderer.editable_layout().speakers.len();
+        let effects = send(
+            osc_contract::CONTROL_CONFIG_SPEAKERS,
+            vec![OscType::String(format!(
+                r#"{{"speakerEdits":[{{"id":{past},"muted":true,"delayMs":2.5}},{{"id":1000000,"delayMs":1.0}}]}}"#
+            ))],
+        );
+        assert!(!effects.mark_dirty);
+        assert!(ctx.renderer.live.read().speakers.is_empty());
+
+        let mute = |idx: usize, on: i32| {
+            send(
+                &format!("{}{idx}/mute", osc_contract::CONTROL_OBJECT_PREFIX),
+                vec![OscType::Int(on)],
+            )
+        };
+        mute(MAX_OBJECT_INDEX, 1);
+        mute(usize::MAX, 1);
+        mute(7, 0);
+        assert!(ctx.renderer.live.read().objects.is_empty());
+        // One that may still appear is kept, and its unmute applies.
+        mute(MAX_OBJECT_INDEX - 1, 1);
+        mute(MAX_OBJECT_INDEX - 1, 0);
+        assert!(!ctx.renderer.live.read().objects[&(MAX_OBJECT_INDEX - 1)].muted);
+    }
+
+    /// Source bounds missing a side are refused whole: nothing changes.
+    #[test]
+    fn source_bounds_need_every_side() {
+        let (effects, ctx) = apply(
+            osc_contract::CONTROL_SOURCE_BOUNDS,
+            vec![OscType::Int(1), OscType::Float(0.0)],
+        );
+        assert!(effects.rejected.is_some());
+        assert_eq!(
+            ctx.renderer.live.read().source_bounds,
+            renderer::live_params::SourceBounds::default()
+        );
     }
 
     /// A delay in the same patch as a mute is a setting: the patch dirties.
@@ -1124,6 +1423,137 @@ mod persistence_class_tests {
             )],
         );
         assert!(effects.mark_dirty);
+    }
+
+    /// A correction filter is a saved speaker setting applied live: the
+    /// layout keeps the path for Save, the live filters follow it, `null`
+    /// removes it, and moving the speaker carries its filter along.
+    #[test]
+    fn a_correction_filter_follows_its_speaker() {
+        use renderer::output_correction::FilterSource;
+        let (effects, ctx) = apply(
+            osc_contract::CONTROL_CONFIG_SPEAKERS,
+            vec![OscType::String(
+                r#"{"speakerEdits":[{"id":1,"correctionFilter":"/f/one.wav"}]}"#.into(),
+            )],
+        );
+        assert!(effects.mark_dirty);
+        assert_eq!(
+            ctx.renderer.editable_layout().speakers[1]
+                .correction_filter
+                .as_deref(),
+            Some("/f/one.wav")
+        );
+        let one = Some(FilterSource::File("/f/one.wav".into()));
+        assert_eq!(
+            ctx.renderer.live.read().output_filters.source(1),
+            one.as_ref()
+        );
+
+        let send = |addr: &str, json: &str| {
+            let msg = OscMessage {
+                addr: addr.to_string(),
+                args: vec![OscType::String(json.into())],
+            };
+            apply_simple_osc_control(&msg, &ctx).expect("handled")
+        };
+        send(
+            osc_contract::CONTROL_CONFIG_LAYOUT,
+            r#"{"moveSpeaker":{"from":1,"to":0}}"#,
+        );
+        let live = ctx.renderer.live.read().output_filters.clone();
+        assert_eq!((live.source(0), live.source(1)), (one.as_ref(), None));
+
+        send(
+            osc_contract::CONTROL_CONFIG_SPEAKERS,
+            r#"{"speakerEdits":[{"id":0,"correctionFilter":null}]}"#,
+        );
+        assert!(!ctx.renderer.live.read().output_filters.any());
+        assert_eq!(
+            ctx.renderer.editable_layout().speakers[0].correction_filter,
+            None
+        );
+    }
+
+    /// An inline filter (a measurement client's upload, not saved yet) is
+    /// laid over the layout by speaker name: layout edits rebuild the live
+    /// filters from the layout, and must carry it with its speaker through
+    /// a move, a removal of another speaker and a whole-layout replacement,
+    /// never silently fall back to the file. Choosing a file for that
+    /// speaker replaces it.
+    #[test]
+    fn an_inline_filter_follows_its_speaker_through_layout_edits() {
+        use renderer::output_correction::{FilterSamples, FilterSource};
+        let ctx = RuntimeControlContext::new(crate::test_support::fixture_control());
+        let send = |addr: &str, json: &str| {
+            let msg = OscMessage {
+                addr: addr.to_string(),
+                args: vec![OscType::String(json.into())],
+            };
+            apply_simple_osc_control(&msg, &ctx).expect("handled")
+        };
+        let names: Vec<String> = ctx
+            .renderer
+            .editable_layout()
+            .speakers
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        // Speaker 2 names a file, and has a measured inline filter over it.
+        send(
+            osc_contract::CONTROL_CONFIG_SPEAKERS,
+            r#"{"speakerEdits":[{"id":2,"correctionFilter":"/f/two.wav"}]}"#,
+        );
+        let samples = std::sync::Arc::new(
+            FilterSamples::new(48_000, vec![0.5, 0.25, 0.125], 48_000).unwrap(),
+        );
+        {
+            let mut live = ctx.renderer.live.write();
+            let mut inline = (*live.inline_filters).clone();
+            inline.insert(names[2].clone(), std::sync::Arc::clone(&samples));
+            live.inline_filters = std::sync::Arc::new(inline);
+        }
+        refresh_output_filters(&ctx.renderer);
+        let inline = Some(FilterSource::Samples(std::sync::Arc::clone(&samples)));
+        let at = |index: usize| {
+            ctx.renderer
+                .live
+                .read()
+                .output_filters
+                .source(index)
+                .cloned()
+        };
+        assert_eq!(at(2), inline);
+
+        send(
+            osc_contract::CONTROL_CONFIG_LAYOUT,
+            r#"{"moveSpeaker":{"from":2,"to":0}}"#,
+        );
+        assert_eq!((at(0), at(2)), (inline.clone(), None));
+        send(
+            osc_contract::CONTROL_CONFIG_LAYOUT,
+            r#"{"removeSpeaker":1}"#,
+        );
+        assert_eq!(at(0), inline);
+
+        // A wholesale replacement (the Studio's layout editor) keeps it on
+        // the speaker of the same name, wherever it lands.
+        let replaced = format!(
+            r#"{{"replaceLayout":{{"speakers":[{{"name":"Other","azimuth":30}},{{"name":"{}","azimuth":-30,"correctionFilter":"/f/two.wav"}}]}}}}"#,
+            names[2]
+        );
+        send(osc_contract::CONTROL_CONFIG_LAYOUT, &replaced);
+        assert_eq!((at(0), at(1)), (None, inline.clone()));
+
+        // A file chosen for the speaker (even the one it already names)
+        // replaces the unsaved inline filter.
+        let effects = send(
+            osc_contract::CONTROL_CONFIG_SPEAKERS,
+            r#"{"speakerEdits":[{"id":1,"correctionFilter":"/f/two.wav"}]}"#,
+        );
+        assert!(effects.mark_dirty);
+        assert_eq!(at(1), Some(FilterSource::File("/f/two.wav".into())));
+        assert!(ctx.renderer.live.read().inline_filters.is_empty());
     }
 
     /// A replaced layout seeds the live output gains from the speakers it
@@ -1174,6 +1604,7 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
             });
             ctx.renderer.live.write().speakers = speakers;
             ctx.renderer.mark_speaker_params_dirty();
+            sync_output_filters(ctx);
             changed = true;
         }
 
@@ -1206,6 +1637,7 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
                     .delay_ms = delay_ms;
                 ctx.renderer.mark_speaker_params_dirty();
             }
+            sync_output_filters(ctx);
             changed = true;
         }
 
@@ -1224,6 +1656,7 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
                     remap_live_speakers_remove(&mut live.speakers, remove_idx);
                 }
                 ctx.renderer.mark_speaker_params_dirty();
+                sync_output_filters(ctx);
                 changed = true;
             }
         }
@@ -1252,6 +1685,7 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
                     );
                 }
                 ctx.renderer.mark_speaker_params_dirty();
+                sync_output_filters(ctx);
                 changed = true;
             }
         }
@@ -1279,6 +1713,31 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
     Some(effects)
 }
 
+/// The live correction filters follow the editable layout's
+/// `correction_filter` entries: after an edit that moved, added or removed
+/// speakers, or named a filter. Left alone when they already match, so the
+/// stage reloads nothing.
+fn sync_output_filters(ctx: &RuntimeControlContext) {
+    refresh_output_filters(&ctx.renderer);
+}
+
+/// Rebuild the live correction filters from the editable layout and the
+/// unsaved inline filters laid over it (`LiveParams::inline_filters`, by
+/// speaker name), so an inline filter follows its speaker through a move, an
+/// addition, a removal or a whole-layout replacement the way a file does. A
+/// speaker renamed away from its inline filter loses it (the name is the
+/// filter's identity, as it is the measurement protocol's output ID). Left
+/// alone when the sources already match, so the stage reloads nothing.
+pub fn refresh_output_filters(control: &renderer::live_params::RendererControl) {
+    let layout = control.editable_layout();
+    let mut live = control.live.write();
+    let next =
+        renderer::output_correction::OutputFilters::for_layout(&layout, &live.inline_filters);
+    if *live.output_filters.sources != *next.sources {
+        live.output_filters = next;
+    }
+}
+
 fn config_layout_apply(_msg: &OscMessage, _ctx: &RuntimeControlContext) -> Option<ControlEffects> {
     Some(ControlEffects {
         mark_dirty: true,
@@ -1294,7 +1753,13 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
     if let Some(patch) = patch {
         let mut changed = false;
         if let Some(speaker_edits) = patch.speaker_edits {
+            let speakers = ctx.renderer.editable_layout().speakers.len();
             for speaker_patch in speaker_edits {
+                // A speaker of the layout only: an index past it would make
+                // a live entry, and a render update, for nothing.
+                if speaker_patch.id >= speakers {
+                    continue;
+                }
                 if let Some(delay_ms) = speaker_patch.delay_ms.map(|value| value.max(0.0)) {
                     ctx.renderer
                         .live
@@ -1310,6 +1775,35 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
                     });
                     ctx.renderer.mark_speaker_params_dirty();
                     changed = true;
+                }
+                if let Some(filter) = speaker_patch.correction_filter.clone() {
+                    let filter = filter.filter(|path| !path.trim().is_empty());
+                    let (edited, name) = ctx.renderer.with_editable_layout(|layout| {
+                        match layout.speakers.get_mut(speaker_patch.id) {
+                            Some(speaker) => {
+                                let edited = speaker.correction_filter != filter;
+                                speaker.correction_filter = filter;
+                                (edited, Some(speaker.name.clone()))
+                            }
+                            None => (false, None),
+                        }
+                    });
+                    // Choosing a file (or none) for a speaker replaces an
+                    // unsaved inline filter it had.
+                    let dropped_inline = name.is_some_and(|name| {
+                        let mut live = ctx.renderer.live.write();
+                        if !live.inline_filters.contains_key(&name) {
+                            return false;
+                        }
+                        let mut inline = (*live.inline_filters).clone();
+                        inline.remove(&name);
+                        live.inline_filters = std::sync::Arc::new(inline);
+                        true
+                    });
+                    if edited || dropped_inline {
+                        sync_output_filters(ctx);
+                        changed = true;
+                    }
                 }
                 // A mute is a listening gesture, not a setting: it is
                 // published, never saved (docs/persistence-policy.md).
@@ -1532,7 +2026,7 @@ fn object_test_clip(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Con
             .sample_rate
             .load(std::sync::atomic::Ordering::Relaxed)
             .max(1);
-        match renderer::object_test::clip::load(&path, rate) {
+        match renderer::object_test::clip::load(&path, &ctx.renderer.stores(), rate) {
             Ok(clip) => {
                 let name = std::path::Path::new(&clip.path)
                     .file_name()
@@ -1647,7 +2141,10 @@ fn head_orientation(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Con
     let pitch = parse_f32_arg(msg.args.get(1)).unwrap_or(0.0);
     let roll = parse_f32_arg(msg.args.get(2)).unwrap_or(0.0);
     let mut live = ctx.renderer.live.write();
-    live.binaural.head_pose = renderer::binaural::HeadPose::from_euler_deg(yaw, pitch, roll);
+    live.binaural
+        .set_manual_pose(renderer::binaural::HeadPose::from_euler_deg(
+            yaw, pitch, roll,
+        ));
     // A manual pose, like the tracker's, is transient: never saved.
     effects.publish_only = true;
     effects.log_message = Some(format!("OSC: head/orientation -> {yaw},{pitch},{roll}"));
@@ -1662,126 +2159,11 @@ fn head_quat(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEff
     let y = parse_f32_arg(msg.args.get(2)).unwrap_or(0.0);
     let z = parse_f32_arg(msg.args.get(3)).unwrap_or(0.0);
     let mut live = ctx.renderer.live.write();
-    live.binaural.head_pose = renderer::binaural::HeadPose::from_quat(w, x, y, z);
+    live.binaural
+        .set_manual_pose(renderer::binaural::HeadPose::from_quat(w, x, y, z));
     // A manual pose, like the tracker's, is transient: never saved.
     effects.publish_only = true;
     effects.log_message = Some("OSC: head/quat".to_string());
-    Some(effects)
-}
-
-/// ── SOFA upload (Studio → renderer, chunked OSC blobs) ──────────────────
-/// For setups where Studio does not share a filesystem with the renderer:
-/// begin [s name, i total_bytes] → chunk [i seq, b data]* → end [i chunks].
-/// The file lands in <config dir>/hrtf/ and is activated on completion.
-fn binaural_hrtf_upload_begin(
-    msg: &OscMessage,
-    _ctx: &RuntimeControlContext,
-) -> Option<ControlEffects> {
-    let mut effects = ControlEffects::default();
-    let name = parse_string_arg(msg.args.first()).unwrap_or_default();
-    let total = match msg.args.get(1) {
-        Some(rosc::OscType::Int(i)) if *i > 0 => *i as usize,
-        _ => 0,
-    };
-    let base = std::path::Path::new(&name)
-        .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut upload = hrtf_upload_state().lock().unwrap();
-    if base.is_empty() || !base.to_ascii_lowercase().ends_with(".sofa") {
-        *upload = None;
-        effects.log_message = Some(format!("hrtf upload rejected: bad name {name:?}"));
-    } else if total == 0 || total > HRTF_UPLOAD_MAX_BYTES {
-        *upload = None;
-        effects.log_message = Some(format!("hrtf upload rejected: bad size {total}"));
-    } else {
-        *upload = Some(HrtfUpload {
-            name: base.clone(),
-            total,
-            data: Vec::with_capacity(total),
-            chunks: 0,
-        });
-        effects.log_message = Some(format!("hrtf upload started: {base} ({total} bytes)"));
-    }
-    Some(effects)
-}
-
-fn binaural_hrtf_upload_chunk(
-    msg: &OscMessage,
-    _ctx: &RuntimeControlContext,
-) -> Option<ControlEffects> {
-    let mut effects = ControlEffects::default();
-    let seq = match msg.args.first() {
-        Some(rosc::OscType::Int(i)) if *i >= 0 => *i as u32,
-        _ => return Some(effects),
-    };
-    let mut upload = hrtf_upload_state().lock().unwrap();
-    let abort = match (upload.as_mut(), msg.args.get(1)) {
-        (Some(up), Some(rosc::OscType::Blob(data))) => {
-            if seq != up.chunks || up.data.len() + data.len() > up.total {
-                true
-            } else {
-                up.data.extend_from_slice(data);
-                up.chunks += 1;
-                false
-            }
-        }
-        _ => return Some(effects),
-    };
-    if abort {
-        *upload = None;
-        effects.log_message =
-            Some("hrtf upload aborted: chunk out of sequence or oversize".to_string());
-    }
-    Some(effects)
-}
-
-fn binaural_hrtf_upload_end(
-    msg: &OscMessage,
-    ctx: &RuntimeControlContext,
-) -> Option<ControlEffects> {
-    let mut effects = ControlEffects::default();
-    let chunks = match msg.args.first() {
-        Some(rosc::OscType::Int(i)) if *i >= 0 => *i as u32,
-        _ => 0,
-    };
-    let done = hrtf_upload_state().lock().unwrap().take();
-    match done {
-        Some(up) if up.chunks == chunks && up.data.len() == up.total => {
-            let dir = renderer::config::default_config_path()
-                .and_then(|p| p.parent().map(|d| d.join("hrtf")))
-                .unwrap_or_else(|| std::path::PathBuf::from("hrtf"));
-            let write = std::fs::create_dir_all(&dir)
-                .and_then(|_| std::fs::write(dir.join(&up.name), &up.data));
-            match write {
-                Ok(()) => {
-                    let path = dir.join(&up.name).to_string_lossy().into_owned();
-                    let source = renderer::binaural::HrirSource::Sofa(path.clone());
-                    let mut live = ctx.renderer.live.write();
-                    renderer::options::remember_hrir_file(&mut live.binaural, &source);
-                    live.binaural.hrir_source = source;
-                    drop(live);
-                    effects.mark_dirty = true;
-                    effects.log_message = Some(format!("hrtf upload complete, activated: {path}"));
-                }
-                Err(e) => {
-                    effects.log_message = Some(format!("hrtf upload write failed: {e}"));
-                }
-            }
-        }
-        Some(up) => {
-            effects.log_message = Some(format!(
-                "hrtf upload incomplete: {}/{} bytes, {}/{} chunks",
-                up.data.len(),
-                up.total,
-                up.chunks,
-                chunks
-            ));
-        }
-        None => {
-            effects.log_message = Some("hrtf upload end without begin".to_string());
-        }
-    }
     Some(effects)
 }
 
@@ -1792,9 +2174,9 @@ fn head_calibrate(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
         _ => None,
     });
     let Some(step) = step else {
-        effects.log_message =
-            Some("OSC: head/calibrate expects front | left | up | reset".to_string());
-        return Some(effects);
+        return Some(ControlEffects::rejected(
+            "head/calibrate expects front | left | up | reset",
+        ));
     };
     let mut live = ctx.renderer.live.write();
     match live.binaural.tracking.calibrate(step) {
@@ -1819,7 +2201,9 @@ fn head_calibrate(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
         Err(reason) => {
             // Nothing changed, but the step's state is published.
             effects.publish_only = true;
-            effects.log_message = Some(format!("OSC: head/calibrate {step:?} refused: {reason}"));
+            // A well-formed step the tracker's poses do not support yet:
+            // not applied, never invalid arguments.
+            effects.not_applied = Some(format!("head/calibrate {step:?} refused: {reason}"));
         }
     }
     Some(effects)
@@ -1830,7 +2214,24 @@ fn head_recenter(_msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
     // Capture the current raw tracker orientation as "forward" and snap the
     // rendered pose to identity so the scene faces straight ahead.
     let mut live = ctx.renderer.live.write();
-    live.binaural.tracking.recenter();
+    let captured = live.binaural.tracking.recenter();
+    if let Err(reason) = captured
+        && live.binaural.tracking.in_use()
+    {
+        // Nothing of the tracker's to take as forward yet: not applied,
+        // the command itself is well formed.
+        return Some(ControlEffects::not_applied(format!(
+            "head/recenter refused: {reason}"
+        )));
+    }
+    if captured.is_err() {
+        // No tracker: only the manual pose goes back to forward.
+        live.binaural
+            .set_manual_pose(renderer::binaural::HeadPose::identity());
+        effects.publish_only = true;
+        effects.log_message = Some("OSC: head/recenter".to_string());
+        return Some(effects);
+    }
     live.binaural.head_pose = renderer::binaural::HeadPose::identity();
     // Persist the new reference to config right away so the centering survives
     // an engine rebuild (mpv track change) and a restart.
@@ -1838,19 +2239,6 @@ fn head_recenter(_msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
     effects.publish_only = true;
     effects.log_message = Some("OSC: head/recenter".to_string());
     Some(effects)
-}
-
-fn render_backend_restore(
-    _msg: &OscMessage,
-    _ctx: &RuntimeControlContext,
-) -> Option<ControlEffects> {
-    Some(ControlEffects {
-        log_message: Some(
-            "OSC: render_backend/restore is no longer supported after removing from_file"
-                .to_string(),
-        ),
-        ..Default::default()
-    })
 }
 
 /// Generic backend parameter set. Two forms:
@@ -1968,4 +2356,220 @@ fn spread_size_to_spread_mode(
         }
     }
     Some(effects)
+}
+
+#[cfg(test)]
+mod head_capture_tests {
+    use super::*;
+    use renderer::binaural::{HeadPose, HeadTrackingSource};
+
+    fn message(addr: &str, args: Vec<OscType>) -> OscMessage {
+        OscMessage {
+            addr: addr.to_string(),
+            args,
+        }
+    }
+
+    /// After a switch to another source, neither a recenter nor a calibration
+    /// step takes (or writes to the file) a pose of the source before.
+    #[test]
+    fn a_capture_waits_for_a_sample_of_the_source_in_use() {
+        let ctx = RuntimeControlContext::new(crate::test_support::fixture_control());
+        let select = |source| ctx.renderer.live.write().binaural.tracking.source = source;
+        let feed = || {
+            ctx.renderer.live.write().binaural.tracking.ingest(
+                HeadPose::from_euler_deg(90.0, 0.0, 0.0),
+                HeadPose::identity(),
+                std::time::Instant::now(),
+            );
+        };
+        let reference = || ctx.renderer.live.read().binaural.tracking.reference;
+        let recenter = || {
+            let msg = message(osc_contract::CONTROL_HEAD_RECENTER, vec![]);
+            head_recenter(&msg, &ctx).unwrap()
+        };
+        let front = || {
+            let front = vec![OscType::String("front".into())];
+            let msg = message(osc_contract::CONTROL_HEAD_CALIBRATE, front);
+            head_calibrate(&msg, &ctx).unwrap()
+        };
+        select(HeadTrackingSource::Sony);
+        feed();
+        select(HeadTrackingSource::Nx);
+        let before = reference();
+        for effects in [recenter(), front()] {
+            assert!(effects.persist.is_empty());
+            assert_eq!(effects.rejected, None);
+            assert!(effects.not_applied.unwrap().contains("refused"));
+            assert_eq!(reference(), before);
+        }
+        feed();
+        let captured = recenter();
+        assert_eq!(
+            (
+                captured.persist.len(),
+                captured.rejected,
+                captured.not_applied
+            ),
+            (1, None, None)
+        );
+        assert_ne!(reference(), before);
+        assert_eq!(front().persist.len(), 1);
+
+        // No tracking in use: the manual pose goes back to forward, and the
+        // reference is left alone.
+        {
+            let mut live = ctx.renderer.live.write();
+            live.binaural.tracking.source = HeadTrackingSource::Osc;
+            live.binaural.tracking.address = None;
+            live.binaural.head_pose = HeadPose::from_euler_deg(30.0, 0.0, 0.0);
+        }
+        let before = reference();
+        assert!(recenter().persist.is_empty());
+        assert_eq!(reference(), before);
+        let live = ctx.renderer.live.read();
+        assert_eq!(live.binaural.head_pose, HeadPose::identity());
+    }
+
+    // ── Every capture refusal is `not_applied`, never `invalid_arguments` ──
+    //
+    // A well-formed recenter or calibration step that the tracker's poses do
+    // not support is not applied; only a malformed command is invalid.
+
+    fn tracked(source: HeadTrackingSource) -> RuntimeControlContext {
+        let ctx = RuntimeControlContext::new(crate::test_support::fixture_control());
+        {
+            let mut live = ctx.renderer.live.write();
+            live.binaural.tracking.source = source;
+            if source == HeadTrackingSource::Osc {
+                live.binaural.tracking.address = Some("/head".into());
+            }
+        }
+        ctx
+    }
+
+    fn feed(ctx: &RuntimeControlContext, yaw: f32, pitch: f32) {
+        ctx.renderer.live.write().binaural.tracking.ingest(
+            HeadPose::from_euler_deg(yaw, pitch, 0.0),
+            HeadPose::identity(),
+            std::time::Instant::now(),
+        );
+    }
+
+    fn calibrate(ctx: &RuntimeControlContext, args: Vec<OscType>) -> ControlEffects {
+        let msg = message(osc_contract::CONTROL_HEAD_CALIBRATE, args);
+        head_calibrate(&msg, ctx).unwrap()
+    }
+
+    fn step(ctx: &RuntimeControlContext, step: &str) -> ControlEffects {
+        calibrate(ctx, vec![OscType::String(step.into())])
+    }
+
+    fn recenter(ctx: &RuntimeControlContext) -> ControlEffects {
+        let msg = message(osc_contract::CONTROL_HEAD_RECENTER, vec![]);
+        head_recenter(&msg, ctx).unwrap()
+    }
+
+    #[track_caller]
+    fn assert_not_applied(effects: ControlEffects, reason: &str) {
+        assert_eq!(effects.rejected, None, "not invalid arguments");
+        let got = effects.not_applied.expect("not applied");
+        assert!(got.contains(reason), "{got:?} lacks {reason:?}");
+        assert!(effects.persist.is_empty(), "nothing written");
+    }
+
+    #[test]
+    fn a_recenter_with_no_sample_is_not_applied_for_every_tracked_source() {
+        for source in [
+            HeadTrackingSource::Osc,
+            HeadTrackingSource::Nx,
+            HeadTrackingSource::Sony,
+        ] {
+            assert_not_applied(recenter(&tracked(source)), "not sent a pose yet");
+        }
+    }
+
+    #[test]
+    fn a_calibration_step_with_no_sample_is_not_applied() {
+        for name in ["front", "left", "up"] {
+            let ctx = tracked(HeadTrackingSource::Nx);
+            assert_not_applied(step(&ctx, name), "not sent a pose yet");
+        }
+    }
+
+    #[test]
+    fn a_left_turn_before_looking_ahead_is_not_applied() {
+        let ctx = tracked(HeadTrackingSource::Nx);
+        feed(&ctx, 90.0, 0.0);
+        assert_not_applied(step(&ctx, "left"), "look ahead first");
+    }
+
+    #[test]
+    fn a_left_step_without_a_turn_is_not_applied() {
+        let ctx = tracked(HeadTrackingSource::Sony);
+        feed(&ctx, 0.0, 0.0);
+        assert!(step(&ctx, "front").not_applied.is_none());
+        assert_not_applied(step(&ctx, "left"), "did not turn");
+    }
+
+    #[test]
+    fn an_up_step_before_the_turn_is_not_applied() {
+        let ctx = tracked(HeadTrackingSource::Nx);
+        feed(&ctx, 0.0, 0.0);
+        assert!(step(&ctx, "front").not_applied.is_none());
+        feed(&ctx, 0.0, 30.0);
+        assert_not_applied(step(&ctx, "up"), "then turn left");
+    }
+
+    #[test]
+    fn an_up_step_without_a_nod_is_not_applied() {
+        let ctx = tracked(HeadTrackingSource::Nx);
+        feed(&ctx, 0.0, 0.0);
+        assert!(step(&ctx, "front").not_applied.is_none());
+        feed(&ctx, 90.0, 0.0);
+        assert!(step(&ctx, "left").not_applied.is_none());
+        feed(&ctx, 0.0, 0.0);
+        assert_not_applied(step(&ctx, "up"), "did not nod");
+    }
+
+    #[test]
+    fn a_nod_along_the_turn_axis_is_not_applied() {
+        let ctx = tracked(HeadTrackingSource::Osc);
+        feed(&ctx, 0.0, 0.0);
+        assert!(step(&ctx, "front").not_applied.is_none());
+        feed(&ctx, 90.0, 0.0);
+        assert!(step(&ctx, "left").not_applied.is_none());
+        feed(&ctx, 45.0, 0.0);
+        assert_not_applied(step(&ctx, "up"), "along the turn's axis");
+    }
+
+    /// The control case: the same steps, well taken, complete the
+    /// calibration, so the refusals above are the poses' and not the setup's.
+    #[test]
+    fn a_full_calibration_is_applied() {
+        let ctx = tracked(HeadTrackingSource::Nx);
+        feed(&ctx, 0.0, 0.0);
+        assert!(step(&ctx, "front").not_applied.is_none());
+        feed(&ctx, 90.0, 0.0);
+        assert!(step(&ctx, "left").not_applied.is_none());
+        feed(&ctx, 0.0, 30.0);
+        let done = step(&ctx, "up");
+        assert_eq!((done.rejected, done.not_applied), (None, None));
+        assert!(!done.persist.is_empty());
+    }
+
+    #[test]
+    fn a_malformed_calibration_is_invalid_arguments() {
+        let ctx = tracked(HeadTrackingSource::Nx);
+        feed(&ctx, 0.0, 0.0);
+        for args in [
+            vec![],
+            vec![OscType::String("junk".into())],
+            vec![OscType::Int(1)],
+        ] {
+            let effects = calibrate(&ctx, args);
+            assert_eq!(effects.not_applied, None);
+            assert!(effects.rejected.unwrap().contains("expects"));
+        }
+    }
 }

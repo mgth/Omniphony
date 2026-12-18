@@ -110,6 +110,147 @@ pub fn output_host_label() -> Option<&'static str> {
     imp::output_host_label()
 }
 
+/// The channels to open a device's stream with, for an output `needed`
+/// channels wide (the layout's speakers, port N carrying speaker N) on an
+/// offer `offered` wide: no wider than needed where the host can open a
+/// stream narrower than the device (`host_narrows`: CoreAudio, whose output
+/// unit leaves the device's remaining ports silent), else the offer's width,
+/// the output core zeroing every channel past the layout's (#886).
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", feature = "cpal-check")),
+    allow(dead_code)
+)]
+fn stream_channels(offered: u16, needed: u32, host_narrows: bool) -> u16 {
+    if host_narrows {
+        needed.clamp(1, u32::from(offered.max(1))) as u16
+    } else {
+        offered
+    }
+}
+
+/// The names of the devices `devices` yields, each device dropped before the
+/// next is asked for. An ASIO device holds its driver loaded, and ASIO loads
+/// one driver at a time per process: while one device is alive, the host's
+/// iterator fails to load the next driver and skips it silently. Collecting
+/// the devices first therefore lists only the first ASIO driver installed.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", feature = "cpal-check")),
+    allow(dead_code)
+)]
+fn names_one_at_a_time<D>(
+    devices: impl Iterator<Item = D>,
+    name: impl Fn(&D) -> Option<String>,
+) -> Vec<String> {
+    // `filter_map` takes each device by value and drops it once its name
+    // is read, before `next` loads the following one.
+    devices.filter_map(|device| name(&device)).collect()
+}
+
+#[cfg(test)]
+mod device_name_tests {
+    use super::names_one_at_a_time;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// A device that holds its "driver" loaded until dropped.
+    struct Loaded {
+        name: &'static str,
+        alive: Rc<Cell<usize>>,
+    }
+
+    impl Drop for Loaded {
+        fn drop(&mut self) {
+            self.alive.set(self.alive.get() - 1);
+        }
+    }
+
+    /// A host that, like ASIO, cannot load a driver while another device is
+    /// alive, and skips that driver silently (cpal's ASIO `Devices::next`).
+    struct OneDriverAtATime {
+        drivers: std::vec::IntoIter<&'static str>,
+        alive: Rc<Cell<usize>>,
+    }
+
+    impl Iterator for OneDriverAtATime {
+        type Item = Loaded;
+
+        fn next(&mut self) -> Option<Loaded> {
+            for name in self.drivers.by_ref() {
+                if self.alive.get() == 0 {
+                    self.alive.set(1);
+                    return Some(Loaded {
+                        name,
+                        alive: self.alive.clone(),
+                    });
+                }
+            }
+            None
+        }
+    }
+
+    fn host(drivers: &[&'static str]) -> OneDriverAtATime {
+        OneDriverAtATime {
+            drivers: Vec::from(drivers).into_iter(),
+            alive: Rc::new(Cell::new(0)),
+        }
+    }
+
+    /// Every driver installed is listed, not only the first.
+    #[test]
+    fn every_driver_is_listed() {
+        let names = names_one_at_a_time(host(&["ASIO4ALL v2", "JackRouter"]), |d| {
+            Some(d.name.into())
+        });
+        assert_eq!(names, ["ASIO4ALL v2", "JackRouter"]);
+    }
+
+    /// What the list did before: collecting the devices first keeps the
+    /// first one loaded, and the host skips the rest.
+    #[test]
+    fn collecting_the_devices_first_loses_all_but_one() {
+        let devices: Vec<Loaded> = host(&["ASIO4ALL v2", "JackRouter"]).collect();
+        assert_eq!(devices.len(), 1);
+    }
+
+    /// A device whose name cannot be read is left out, the others kept.
+    #[test]
+    fn an_unnamed_device_is_skipped() {
+        let names = names_one_at_a_time(host(&["A", "", "B"]), |d| {
+            (!d.name.is_empty()).then(|| d.name.into())
+        });
+        assert_eq!(names, ["A", "B"]);
+    }
+}
+
+#[cfg(test)]
+mod width_tests {
+    use super::stream_channels;
+
+    /// #886: a 12-speaker layout on a 64-output CoreAudio interface opens
+    /// 12 channels, not 64.
+    #[test]
+    fn a_host_that_narrows_opens_only_the_layouts_channels() {
+        assert_eq!(stream_channels(64, 12, true), 12);
+        assert_eq!(stream_channels(12, 12, true), 12);
+        assert_eq!(stream_channels(2, 2, true), 2);
+    }
+
+    /// A host that cannot (the Windows mixer, a host whose offers are
+    /// already exact) opens the offer: the core zeroes the rest.
+    #[test]
+    fn a_host_that_does_not_keeps_the_offer() {
+        assert_eq!(stream_channels(64, 12, false), 64);
+        assert_eq!(stream_channels(8, 6, false), 8);
+    }
+
+    /// Never wider than the offer, never zero channels.
+    #[test]
+    fn the_width_stays_within_the_offer() {
+        assert_eq!(stream_channels(8, 12, true), 8);
+        assert_eq!(stream_channels(8, 0, true), 1);
+    }
+}
+
 #[cfg(all(target_os = "linux", not(feature = "cpal-check")))]
 mod imp {
     use anyhow::Result;
@@ -337,12 +478,19 @@ mod imp {
         label: &'static str,
         /// WASAPI shared mode: the Windows mixer fixes the channel count.
         shared_mode: bool,
+        /// The host can open a stream narrower than the device's own width
+        /// though it only lists that width (CoreAudio: the output unit takes
+        /// a client format with fewer channels and leaves the device's other
+        /// ports silent). ASIO and ALSA list every width they can open, so
+        /// [`choose_offer`] already picks the narrowest.
+        narrows_streams: bool,
     }
 
-    #[cfg(target_os = "windows")]
+    /// The host's output devices by name, one device alive at a time
+    /// ([`super::names_one_at_a_time`]: ASIO loads one driver at a time).
     fn device_names(host: &cpal::Host) -> Option<Vec<String>> {
         host.output_devices()
-            .map(|devices| devices.filter_map(|d| d.name().ok()).collect())
+            .map(|devices| super::names_one_at_a_time(devices, |d| d.name().ok()))
             .map_err(|e| log::debug!("{:?} host cannot list output devices: {e}", host.id()))
             .ok()
     }
@@ -382,6 +530,7 @@ mod imp {
             name: choice.host_name(),
             label: choice.label(),
             shared_mode: matches!(choice, HostChoice::WasapiFallback(_)),
+            narrows_streams: false,
         })
     }
 
@@ -392,6 +541,7 @@ mod imp {
             name: "CoreAudio",
             label: "CoreAudio",
             shared_mode: false,
+            narrows_streams: true,
         })
     }
 
@@ -403,6 +553,7 @@ mod imp {
             name: "ALSA",
             label: "ALSA",
             shared_mode: false,
+            narrows_streams: false,
         })
     }
 
@@ -504,6 +655,7 @@ mod imp {
             name,
             label,
             shared_mode,
+            narrows_streams,
         } = output_host(config.target.as_deref())?;
         let device = match config.target.as_deref() {
             Some(target) => host
@@ -550,27 +702,73 @@ mod imp {
                 config.rate
             );
         }
+        let format = range.sample_format();
+        let mut stream_config = range.with_sample_rate(cpal::SampleRate(rate)).config();
+        let narrow = super::stream_channels(range.channels(), config.channels, narrows_streams);
+        if narrow < stream_config.channels {
+            // Open no more ports than the layout uses (#886). A device that
+            // refuses the narrower stream is played at its own width: the
+            // output core zeroes every channel past the layout's.
+            let narrowed = cpal::StreamConfig {
+                channels: narrow,
+                ..stream_config.clone()
+            };
+            match accepts(&device, &narrowed, format) {
+                Ok(()) => stream_config = narrowed,
+                Err(e) => log::warn!(
+                    "{name} device '{device_name}' refused a {narrow}-channel stream ({e}): \
+                     opening its {} channels, the ones past the layout silent",
+                    stream_config.channels
+                ),
+            }
+        }
         log::info!(
-            "{label} output on '{device_name}': {} channels at {rate} Hz, {:?}",
+            "{label} output on '{device_name}': {} of its {} channels at {rate} Hz, {format:?}",
+            stream_config.channels,
             range.channels(),
-            range.sample_format()
         );
         Ok(Negotiated {
-            format: range.sample_format(),
-            config: range.with_sample_rate(cpal::SampleRate(rate)).config(),
+            format,
+            config: stream_config,
             device,
             label,
         })
     }
 
+    /// Whether `device` opens a stream of `config`: one is built, playing
+    /// silence, and dropped at once. Only asked for a width the device does
+    /// not list (see `OutputHost::narrows_streams`).
+    fn accepts(
+        device: &cpal::Device,
+        config: &cpal::StreamConfig,
+        format: cpal::SampleFormat,
+    ) -> Result<(), cpal::BuildStreamError> {
+        let silent = move |data: &mut cpal::Data, _: &cpal::OutputCallbackInfo| {
+            // All-zero bytes are silence in every signed and float format;
+            // an unsigned one is mid-scale, written as such.
+            if format == cpal::SampleFormat::U16
+                && let Some(samples) = data.as_slice_mut::<u16>()
+            {
+                samples.fill(u16::MAX / 2 + 1);
+                return;
+            }
+            data.bytes_mut().fill(0);
+        };
+        let probe = device.build_output_stream_raw(config, format, silent, |_| {}, None)?;
+        drop(probe);
+        Ok(())
+    }
+
     pub fn list_output_devices() -> Vec<(String, String)> {
         let _one_at_a_time = host_lock();
+        // Names only: holding the devices would keep the first ASIO driver
+        // loaded and hide every other one.
         output_host(None)
-            .and_then(|opened| Ok(opened.host.output_devices()?.collect::<Vec<_>>()))
             .map_err(|e| log::debug!("listing the output devices: {e:#}"))
+            .ok()
+            .and_then(|opened| device_names(&opened.host))
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|device| device.name().ok())
             .map(|name| (name.clone(), name))
             .collect()
     }

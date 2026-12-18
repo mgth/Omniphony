@@ -75,9 +75,12 @@ saves keep the new keys through `extra`.
 
 Everything in `render:` — with one carve-out at **switch time**: the
 machine-level input plumbing (`input_mode`, `input_pipe`, `live_input`,
-`bridge_path`) is carried over from the outgoing render section instead of
-taken from the incoming profile. Profiles describe the *output/listening*
-side; the input side belongs to the machine. Output-side device fields stay
+`bridge_path` / `bridge_paths`) and who may reach the engine (`osc`,
+`osc_rx_port`, `osc_bind`, `remote_control_port`, `remote_control_bind`) are
+carried over from the
+outgoing render section instead of taken from the incoming profile. Profiles
+describe the *output/listening* side; the input side and the listeners belong
+to the machine. Output-side device fields stay
 per-profile on purpose (a different speaker set is often a different DAC).
 
 Fields that are only read at engine construction (input plumbing, output
@@ -144,8 +147,10 @@ Primitive operations, composed by Studio:
 | `/omniphony/control/profile/rename`  | `s old, s new` | rename key; follows `active_profile` if it was active |
 | `/omniphony/state/profiles`          | `s json`       | broadcast `{"active": …, "names": […]}` |
 
-Names are trimmed, non-empty, unique; create refuses an existing name,
-rename refuses a colliding target. Every mutation writes the profile list and
+Names are trimmed, non-empty, unique and at most 64 bytes of UTF-8
+(`renderer::config::PROFILE_NAME_MAX_BYTES`; a longer name already in the file
+is left alone, only a new one is refused, on `/state/config/save_error`);
+create refuses an existing name, rename refuses a colliding target. Every mutation writes the profile list and
 re-broadcasts the profiles state (unsaved edits stay pending, except across a
 switch); the state also rides the periodic snapshot.
 

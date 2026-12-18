@@ -913,6 +913,7 @@ mod tests {
             center_blend: 0.5,
             scale_m: 1.5,
             sphere: false,
+            direct: false,
         }
     }
 
@@ -1056,6 +1057,7 @@ mod tests {
             center_blend: 0.5,
             scale_m: 2.5,
             sphere: false,
+            direct: false,
         };
         for (az, el) in [(-30.0, 30.0), (110.0, 30.0), (-45.0, 45.0), (-135.0, 0.0)] {
             let adm = polar_to_adm(&low, az, el, 1.0);

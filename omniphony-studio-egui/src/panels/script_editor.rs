@@ -350,7 +350,7 @@ impl StudioSpike {
         if self.script_editor.is_none() {
             return;
         }
-        let modal = egui::Modal::new(egui::Id::new("script-editor"))
+        let modal = egui::Modal::new(egui::Id::unique("script-editor"))
             .frame(widgets::modal_frame())
             .show(ctx, |ui| {
                 let content = ctx.content_rect();

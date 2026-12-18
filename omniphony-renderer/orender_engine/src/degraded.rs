@@ -174,7 +174,7 @@ impl NoBridgeRuntime {
     ) -> Result<()> {
         let target = SocketAddrV4::from_str(&format!("{}:{}", opts.host, opts.port_out))
             .map_err(|e| anyhow!("invalid OSC target {}:{}: {e}", opts.host, opts.port_out))?;
-        let mut sender = OscSender::new(target)?;
+        let mut sender = OscSender::listening_on(target, opts.bind)?;
         log::info!("OSC output enabled: {}:{}", opts.host, opts.port_out);
         if opts.metering {
             sender.set_default_metering(true);
@@ -183,9 +183,17 @@ impl NoBridgeRuntime {
         if let Some(handler) = host_handler {
             sender.attach_host_handler(handler);
         }
+        sender.set_remote_control(opts.remote_control);
         sender.start_listener(opts.port_in, request_yield)?;
         self.osc = Some(sender);
         Ok(())
+    }
+
+    /// [`OscSender::without_locality`] on this runtime's OSC server.
+    pub fn without_locality(&mut self) {
+        if let Some(osc) = self.osc.as_mut() {
+            osc.without_locality();
+        }
     }
 
     /// Hand the renderer and the OSC server over to a host that drives its
@@ -297,6 +305,7 @@ fn truncate_at_char_boundary(s: &mut String, max: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use renderer::test_support::TempDir;
 
     /// A config with a bridge that is not there, a small evaluation grid (the
     /// renderer builds in a debug test run in no time) and one seeded field.
@@ -308,17 +317,17 @@ mod tests {
   evaluation_cartesian_z_size: 5
 ";
 
-    fn temp_config(tag: &str) -> (PathBuf, RenderConfig) {
-        let dir =
-            std::env::temp_dir().join(format!("orender-no-bridge-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+    /// [`CONFIG`] in a scratch directory of its own, removed when the returned
+    /// guard is dropped.
+    fn temp_config(tag: &str) -> (TempDir, PathBuf, RenderConfig) {
+        let dir = TempDir::new(&format!("orender-no-bridge-{tag}"));
         let path = dir.join("config.yaml");
         std::fs::write(&path, CONFIG).expect("write config");
         let render_cfg = renderer::config::Config::load(&path)
             .expect("parse config")
             .render
             .expect("render section");
-        (path, render_cfg)
+        (dir, path, render_cfg)
     }
 
     /// The embedded host's no-bridge runtime publishes what the engine would
@@ -329,7 +338,7 @@ mod tests {
     /// empty `render.bridge_path` and unseeded runtime state into the config.
     #[test]
     fn the_embedded_setup_publishes_the_engine_state_and_the_bridge_error() {
-        let (path, render_cfg) = temp_config("embedded");
+        let (_dir, path, render_cfg) = temp_config("embedded");
         let runtime = NoBridgeRuntime::build(NoBridgeSetup::embedded(
             Some(path.clone()),
             Some(render_cfg),
@@ -369,7 +378,7 @@ mod tests {
     /// and a layout file that does not load does not keep the runtime down.
     #[test]
     fn the_config_bridge_path_and_layout_stand_in_for_the_host_s() {
-        let (path, mut render_cfg) = temp_config("config-bridge");
+        let (_dir, path, mut render_cfg) = temp_config("config-bridge");
         let layout = SpeakerLayout::preset("5.1").expect("preset layout");
         let speakers = layout.num_speakers();
         render_cfg.current_layout = Some(layout);

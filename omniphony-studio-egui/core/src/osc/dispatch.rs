@@ -43,6 +43,16 @@ pub enum Change {
     Snapshot,
 }
 
+/// Level noise a measurement companion is playing on one speaker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeasurementNoise {
+    /// The speaker's index in the layout.
+    pub speaker: usize,
+    /// The noise skips this speaker's gain: it plays at 0 dB whatever the
+    /// gain shows, which then acts on nothing the speaker plays.
+    pub gain_bypassed: bool,
+}
+
 /// One recorded trail sample (`trails.js` point record).
 #[derive(Clone, Debug)]
 pub struct TrailPoint {
@@ -113,6 +123,9 @@ pub struct Live {
     pub ear_levels: HashMap<String, Meter>,
     /// Last clip report: speaker index and when it arrived.
     pub clip: Option<(i32, Instant)>,
+    /// The speaker a measurement companion plays level noise on, from
+    /// `/state/measurement/noise`; `None` once none does.
+    pub measurement_noise: Option<MeasurementNoise>,
     pub last_frame_reset: Option<Instant>,
     /// Bumped on every `Change::Snapshot`; the UI compares it to rebuild caches.
     pub snapshot_epoch: u64,
@@ -184,6 +197,35 @@ pub struct Live {
     pub object_test_clip: Option<serde_json::Value>,
     /// Script files declared by each backend, and the last one fetched.
     pub backend_files: HashMap<String, Vec<String>>,
+    /// The files of the engine's own stores (`hrtf`, `filters`, `clips`), by
+    /// store: what a Studio on another machine selects in place of a path.
+    pub engine_files: HashMap<String, Vec<EngineFile>>,
+    /// How the last uploads into a store ended (every client's: the engine
+    /// tells them all), each with its place in [`Self::file_upload_seq`].
+    /// Several, so that an uploader polling for its own does not miss it
+    /// behind another one received meanwhile.
+    pub file_uploads: std::collections::VecDeque<(u64, FileUploadOutcome)>,
+    /// Counts the outcomes received, so an uploader tells the ones after its
+    /// `begin` from earlier ones.
+    pub file_upload_seq: u64,
+    /// The engine's refusals of this Studio's upload `begin` (its role may
+    /// not send one, say), each with its place in
+    /// [`Self::upload_refusal_seq`]: they come as control errors, with no
+    /// outcome of the upload, and the uploader stops on them.
+    pub upload_refusals: std::collections::VecDeque<(u64, String)>,
+    /// Counts the refusals received, as [`Self::file_upload_seq`] does.
+    pub upload_refusal_seq: u64,
+    /// Whether the engine proved it is on this file system (its `locality`
+    /// capability): a path chosen here then means the same file to it. `None`
+    /// until its capabilities arrive, or when it gives no proof.
+    pub engine_shares_files: Option<bool>,
+    /// The probe the engine advertises (`locality`: its path and token),
+    /// read off the event loop by `engine_files::engine_shares_files`,
+    /// which then fills `engine_shares_files`.
+    pub locality_probe: Option<(String, String)>,
+    /// The probe being read off the UI thread for
+    /// `engine_files::engine_shares_files_now`, while it is.
+    pub locality_check: Option<(String, String)>,
     pub backend_file_content: Option<BackendFile>,
     pub backend_file_error: Option<BackendFileError>,
 }
@@ -590,6 +632,14 @@ impl Live {
             recompute_timed_out: false,
             object_test_clip: None,
             backend_files: HashMap::new(),
+            engine_files: HashMap::new(),
+            file_uploads: std::collections::VecDeque::new(),
+            file_upload_seq: 0,
+            upload_refusals: std::collections::VecDeque::new(),
+            upload_refusal_seq: 0,
+            engine_shares_files: None,
+            locality_check: None,
+            locality_probe: None,
             backend_file_content: None,
             backend_file_pending: None,
             backend_file_error: None,
@@ -600,6 +650,7 @@ impl Live {
             drc_gain: None,
             ear_levels: HashMap::new(),
             clip: None,
+            measurement_noise: None,
             last_frame_reset: None,
             snapshot_epoch: 0,
             layout_context_generation: 0,
@@ -623,6 +674,33 @@ impl Live {
             .find(|l| Some(l.key.as_str()) == key)
             .map(|l| l.speakers.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Where the renderer judges a source against the source box: a channel
+    /// routed straight to a speaker at that speaker, any other at its own
+    /// position.
+    pub fn source_bounds_position(
+        &self,
+        src: &crate::model::app_state::SourcePosition,
+    ) -> [f64; 3] {
+        src.direct_speaker_index
+            .and_then(|i| self.selected_speakers().get(i as usize))
+            .map_or([src.x, src.y, src.z], |s| [s.x, s.y, s.z])
+    }
+
+    /// Whether "mute static objects" leaves `src` out of the render: it is
+    /// on, and `src` is not moving, as the renderer says.
+    pub fn muted_as_static(&self, src: &crate::model::app_state::SourcePosition) -> bool {
+        self.app.mute_static_objects && src.still
+    }
+
+    /// Whether the source box leaves `src` out of the render: it is on,
+    /// and `src` sits outside it.
+    pub fn outside_source_bounds(&self, src: &crate::model::app_state::SourcePosition) -> bool {
+        !self
+            .app
+            .source_bounds
+            .admits(self.source_bounds_position(src))
     }
 
     fn with_selected_speaker(&mut self, id: &str, f: impl FnOnce(&mut Speaker)) {
@@ -782,6 +860,7 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             label,
             generation,
             kind,
+            still,
         } => {
             let s = &mut live.app;
             let current_generation = s.current_content_generation;
@@ -789,6 +868,7 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             entry.fixed = Some(fixed);
             entry.label = label;
             entry.kind = kind;
+            entry.still = still;
             if entry.generation.is_none() {
                 entry.generation = generation.or(current_generation);
             }
@@ -926,6 +1006,18 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             }
             Change::Scene
         }
+        OscEvent::StateMuteStaticObjects { on, hold_ms } => {
+            live.app.mute_static_objects = on;
+            if let Some(hold_ms) = hold_ms {
+                live.app.static_objects_hold_ms = hold_ms;
+            }
+            live.app.static_objects_confirmed = (on, live.app.static_objects_hold_ms);
+            Change::Scene
+        }
+        OscEvent::StateSourceBounds { enabled, min, max } => {
+            live.app.source_bounds = crate::model::app_state::SourceBounds { enabled, min, max };
+            Change::Scene
+        }
         OscEvent::StateObjectSourceTag { id, source_tag } => {
             live.app.sources.entry(id).or_default().source_tag = Some(source_tag);
             Change::Scene
@@ -950,12 +1042,32 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
                 return Change::None;
             };
             let changed = live.app.producer_capabilities.as_ref() != Some(&caps);
+            if changed {
+                // Only parsed here: the file is read when a choice needs it,
+                // never under this lock.
+                live.engine_shares_files = None;
+                live.locality_probe = crate::host::commands::engine_files::locality_probe(&caps);
+            }
             live.app.producer_capabilities = Some(caps);
             snapshot_if(changed)
         }
         OscEvent::StateSession { value } => {
             live.app.producer_session = serde_json::from_str(&value).ok();
             Change::None
+        }
+        OscEvent::StateMeasurementNoise {
+            output,
+            gain_bypassed,
+        } => {
+            let noise = usize::try_from(output)
+                .ok()
+                .map(|speaker| MeasurementNoise {
+                    speaker,
+                    gain_bypassed,
+                });
+            let changed = live.measurement_noise != noise;
+            live.measurement_noise = noise;
+            snapshot_if(changed)
         }
         OscEvent::StateClip { speaker } => {
             live.clip = Some((speaker, Instant::now()));
@@ -1051,15 +1163,40 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             code,
             message,
         } => {
+            // A refused upload `begin`: its uploader stops on it, whether or
+            // not the log line below repeats. A refused chunk or end says
+            // nothing more (a `begin` refused is refused first), and may be
+            // an earlier attempt's, late: it must not end a newer one.
+            if address == crate::osc_contract::CONTROL_FILE_UPLOAD_BEGIN {
+                live.upload_refusal_seq += 1;
+                if live.upload_refusals.len() >= RECENT_FILE_UPLOADS {
+                    live.upload_refusals.pop_front();
+                }
+                live.upload_refusals
+                    .push_back((live.upload_refusal_seq, message.clone()));
+            }
             // In the log rather than a dialog: a control that does nothing is
             // what this replaces, and the log line says which and why.
             let now = Instant::now();
             let repeated = live.last_control_error.as_ref().is_some_and(|(a, c, at)| {
                 *a == address && *c == code && now.duration_since(*at) < CONTROL_ERROR_REPEAT
             });
+            // A refused "mute static objects" changed nothing: the switch and
+            // the hold go back to what the renderer last said.
+            let rolled_back = address == crate::osc_contract::CONTROL_MUTE_STATIC_OBJECTS;
+            if rolled_back {
+                (
+                    live.app.mute_static_objects,
+                    live.app.static_objects_hold_ms,
+                ) = live.app.static_objects_confirmed;
+            }
             live.last_control_error = Some((address.clone(), code.clone(), now));
             if repeated {
-                return Change::None;
+                return if rolled_back {
+                    Change::Scene
+                } else {
+                    Change::None
+                };
             }
             let address = if address.is_empty() {
                 "(undecodable)"
@@ -1318,6 +1455,34 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
         }
 
         // ── panels: backend script files (editor phase) ──────────────────
+        OscEvent::StateFileList { store, json } => {
+            let files: Vec<EngineFile> = serde_json::from_str(&json).unwrap_or_default();
+            live.engine_files.insert(store, files);
+            Change::Snapshot
+        }
+        OscEvent::StateFileUpload {
+            store,
+            name,
+            status,
+            message,
+            id,
+        } => {
+            live.file_upload_seq += 1;
+            if live.file_uploads.len() >= RECENT_FILE_UPLOADS {
+                live.file_uploads.pop_front();
+            }
+            live.file_uploads.push_back((
+                live.file_upload_seq,
+                FileUploadOutcome {
+                    store,
+                    name,
+                    stored: status == "stored",
+                    message,
+                    id,
+                },
+            ));
+            Change::Snapshot
+        }
         OscEvent::StateBackendFileList { backend, json } => {
             let names: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
             live.backend_files.insert(backend, names);
@@ -1387,6 +1552,28 @@ fn snapshot_if(changed: bool) -> Change {
     }
 }
 
+/// A file of one of the engine's stores (`/state/file/list`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct EngineFile {
+    pub name: String,
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+/// How many upload outcomes are kept ([`Live::file_uploads`]).
+pub const RECENT_FILE_UPLOADS: usize = 16;
+
+/// How an upload into one of the engine's stores ended (`/state/file/upload`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileUploadOutcome {
+    pub store: String,
+    pub name: String,
+    pub stored: bool,
+    pub message: String,
+    /// The uploader's id for it, empty from an engine that echoes none.
+    pub id: String,
+}
+
 #[cfg(test)]
 mod panel_event_tests {
     use super::*;
@@ -1396,10 +1583,145 @@ mod panel_event_tests {
         Live::new(AppState::new(Vec::new()))
     }
 
+    /// The source box judges a direct channel by its speaker's place and
+    /// any other source by its own, as the renderer does; off, or open to the
+    /// whole room, it leaves nothing out.
+    #[test]
+    fn the_source_box_judges_a_direct_channel_by_its_speaker() {
+        use crate::model::app_state::{SourceBounds, SourcePosition};
+        let mut live = live();
+        // One speaker, up at the front left.
+        live.app.brir_speakers = Some(vec![Speaker {
+            id: "TFL".into(),
+            x: -1.0,
+            y: 1.0,
+            z: 1.0,
+            azimuth_deg: -45.0,
+            elevation_deg: 35.0,
+            distance_m: 1.0,
+            coord_mode: "cartesian".into(),
+            spatialize: 1,
+            delay_ms: 0.0,
+            freq_low: None,
+            freq_high: None,
+            correction_filter: None,
+        }]);
+        // A channel routed to it, whose own position says floor.
+        let direct = SourcePosition {
+            direct_speaker_index: Some(0),
+            ..SourcePosition::default()
+        };
+        // An object on the floor at the back.
+        let object = SourcePosition {
+            y: -1.0,
+            ..SourcePosition::default()
+        };
+        assert!(!live.outside_source_bounds(&direct));
+        assert!(!live.outside_source_bounds(&object));
+        live.app.source_bounds = SourceBounds {
+            enabled: true,
+            min: [-1.0, -1.0, 0.5],
+            max: [1.0; 3],
+        };
+        assert!(!live.outside_source_bounds(&direct), "its speaker is up");
+        assert!(live.outside_source_bounds(&object), "the floor is out");
+        live.app.source_bounds.enabled = false;
+        assert!(
+            !live.outside_source_bounds(&object),
+            "off leaves nothing out"
+        );
+    }
+
+    /// "Mute static objects" leaves out what the renderer holds as static,
+    /// only while it is on.
+    #[test]
+    fn mute_static_objects_leaves_out_the_still_objects_while_on() {
+        use crate::model::app_state::SourcePosition;
+        let mut live = live();
+        let still = SourcePosition {
+            still: true,
+            ..SourcePosition::default()
+        };
+        let moving = SourcePosition::default();
+        assert!(!live.muted_as_static(&still), "off");
+        live.app.mute_static_objects = true;
+        assert!(live.muted_as_static(&still));
+        assert!(!live.muted_as_static(&moving));
+    }
+
+    /// The switch and the hold the renderer echoes are what a refused
+    /// command falls back to: an older engine's `unknown_address`, or a
+    /// `not_allowed`, leaves the switch as the renderer has it.
+    #[test]
+    fn a_refused_mute_static_objects_falls_back_to_the_renderers_word() {
+        let mut live = live();
+        apply_event(
+            &mut live,
+            OscEvent::StateMuteStaticObjects {
+                on: true,
+                hold_ms: Some(1200.0),
+            },
+        );
+        for code in ["unknown_address", "not_allowed", "not_allowed"] {
+            // What a command takes at once.
+            live.app.mute_static_objects = false;
+            live.app.static_objects_hold_ms = 250.0;
+            apply_event(
+                &mut live,
+                OscEvent::StateControlError {
+                    address: crate::osc_contract::CONTROL_MUTE_STATIC_OBJECTS.to_string(),
+                    code: code.to_string(),
+                    message: String::new(),
+                },
+            );
+            assert!(live.app.mute_static_objects, "{code}");
+            assert_eq!(live.app.static_objects_hold_ms, 1200.0, "{code}");
+        }
+    }
+
     /// A renderer that does not declare an option refuses a write to it, so
     /// the schema decides whether its control is offered: a value in the
     /// snapshot is not enough (an older standalone renderer publishes
     /// `decode_thread` there and still refuses it).
+    /// A measurement companion's level noise names its speaker and whether it
+    /// skips that speaker's gain; `-1` clears it.
+    #[test]
+    fn measurement_noise_follows_the_renderer() {
+        use crate::osc::parser::{CoordinateFormat, parse_osc_message};
+        use rosc::OscType;
+        let mut live = live();
+        let noise = |output: i32, bypassed: i32| {
+            parse_osc_message(
+                crate::osc_contract::STATE_MEASUREMENT_NOISE,
+                &[OscType::Int(output), OscType::Int(bypassed)],
+                CoordinateFormat::Cartesian,
+            )
+            .expect("parsed")
+        };
+        assert!(matches!(
+            apply_event(&mut live, noise(3, 1)),
+            Change::Snapshot
+        ));
+        assert_eq!(
+            live.measurement_noise,
+            Some(MeasurementNoise {
+                speaker: 3,
+                gain_bypassed: true
+            })
+        );
+        assert!(matches!(apply_event(&mut live, noise(3, 1)), Change::None));
+        apply_event(&mut live, noise(3, 0));
+        assert_eq!(
+            live.measurement_noise,
+            Some(MeasurementNoise {
+                speaker: 3,
+                gain_bypassed: false
+            })
+        );
+        apply_event(&mut live, noise(-1, 0));
+        assert_eq!(live.measurement_noise, None);
+    }
+
     #[test]
     fn an_option_is_declared_by_the_schema_not_by_the_snapshot() {
         let mut live = live();

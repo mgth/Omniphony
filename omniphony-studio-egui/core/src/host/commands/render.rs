@@ -506,16 +506,6 @@ pub fn backend_file_put(
     );
 }
 
-pub fn control_restore_render_backend(state: &SharedState) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: osc_contract::CONTROL_RENDER_BACKEND_RESTORE.to_string(),
-            value: 1,
-        },
-    );
-}
-
 pub fn control_render_evaluation_mode(state: &SharedState, value: String) {
     let normalized = value.trim().to_ascii_lowercase();
     if !matches!(

@@ -327,9 +327,17 @@ impl ConvolutionPlan {
             "kernel has {partitions} partitions but the input history holds {}",
             input.capacity
         );
+        self.accumulate_spectra(input, &kernel.spectra, scratch);
+    }
+
+    fn accumulate_spectra(
+        &self,
+        input: &InputHistory,
+        spectra: &[Complex<f32>],
+        scratch: &mut OutputScratch,
+    ) {
         let acc = scratch.spec_acc.as_mut_slice();
         let (fdl, cap, newest) = (input.fdl.as_slice(), input.capacity, input.fdl_pos);
-        let spectra = kernel.spectra.as_slice();
         match self.mac {
             MacPath::Portable => multiply_accumulate(acc, fdl, cap, newest, spectra, self.bins),
             #[cfg(target_arch = "x86_64")]
@@ -349,6 +357,16 @@ impl ConvolutionPlan {
 
     /// Inverse-transform the accumulated spectrum into `scratch.ifft_out`.
     fn inverse(&self, scratch: &mut OutputScratch) {
+        // The DC and Nyquist bins of a real signal's spectrum are real, and
+        // the inverse transform refuses them otherwise. They are, up to a
+        // non-finite sample upstream (NaN times zero is NaN): such a block
+        // must come out as garbage, never as a panic on the audio thread.
+        if let Some(first) = scratch.spec_acc.first_mut() {
+            first.im = 0.0;
+        }
+        if let Some(last) = scratch.spec_acc.last_mut() {
+            last.im = 0.0;
+        }
         self.ifft
             .process_with_scratch(
                 &mut scratch.spec_acc,
@@ -413,6 +431,24 @@ impl ConvolutionPlan {
         self.finish(scratch, out);
     }
 
+    /// Single-kernel synthesis during FIR startup. Only the newest
+    /// `filled` spectra have been written since the input was created or
+    /// reset. With a finite kernel the remaining products are all zero.
+    pub(crate) fn synthesize_prefix(
+        &self,
+        input: &InputHistory,
+        kernel: &PartitionedKernel,
+        filled: usize,
+        scratch: &mut OutputScratch,
+        out: &mut [f32],
+    ) {
+        debug_assert_eq!(kernel.block, self.block);
+        debug_assert!(filled <= input.capacity);
+        scratch.clear();
+        self.accumulate_spectra(input, &kernel.spectra[..filled * self.bins], scratch);
+        self.finish(scratch, out);
+    }
+
     /// Like [`Self::synthesize`], but blending linearly from the output of
     /// `from` to the output of `to` across the block (see
     /// [`Self::finish_blend`]). Use it for the single block in which a kernel
@@ -441,6 +477,12 @@ impl OutputScratch {
 }
 
 impl PartitionedKernel {
+    pub(crate) fn is_finite(&self) -> bool {
+        self.spectra
+            .iter()
+            .all(|bin| bin.re.is_finite() && bin.im.is_finite())
+    }
+
     /// Kernel length in samples (before partitioning).
     #[inline]
     pub fn taps(&self) -> usize {
@@ -472,6 +514,14 @@ impl InputHistory {
         );
         self.pending.push(x);
         self.pending.len() == self.prev_block.len()
+    }
+
+    /// Append a run that stays within this hop, leaving its last
+    /// sample to `push` so it signals when to analyze the block.
+    #[inline]
+    pub(crate) fn extend_pending(&mut self, samples: impl ExactSizeIterator<Item = f32>) {
+        debug_assert!(samples.len() < self.prev_block.len() - self.pending.len());
+        self.pending.extend(samples);
     }
 
     /// Samples pushed since the last [`ConvolutionPlan::analyze`].
@@ -608,6 +658,23 @@ mod tests {
 
     /// A unit impulse through a unit kernel comes back at exactly
     /// `latency_samples()`, pinning the latency accounting.
+    #[test]
+    fn a_non_finite_input_does_not_panic() {
+        let plan = ConvolutionPlan::new(16);
+        let kernel = plan.partition(&[1.0, 0.5, 0.25]);
+        let mut input = plan.make_input(kernel.partitions());
+        let mut scratch = plan.make_scratch();
+        let mut out = vec![0.0f32; 16];
+        for block in 0..3 {
+            for i in 0..16 {
+                let x = if block == 1 && i == 3 { f32::NAN } else { 0.5 };
+                input.push(x);
+            }
+            plan.analyze(&mut input);
+            plan.synthesize(&input, &kernel, &mut scratch, &mut out);
+        }
+    }
+
     #[test]
     fn impulse_lands_at_latency() {
         let plan = ConvolutionPlan::new(32);

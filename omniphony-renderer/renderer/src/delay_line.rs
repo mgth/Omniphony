@@ -4,7 +4,7 @@
 //!
 //! # `DelayLine` design
 //!
-//! Each `DelayLine` holds a fixed-size circular buffer sized for 100 ms at the
+//! Each `DelayLine` holds a fixed-size circular buffer sized by its caller at the
 //! renderer's sample rate.  The read pointer is fractional and ramps toward the
 //! target at a capped velocity of **1 delay-sample per output sample**, so a
 //! 100 ms delay change takes at most 100 ms to complete with no discontinuity.
@@ -46,6 +46,11 @@ impl DelayLine {
             current: 0.0,
             target: 0.0,
         }
+    }
+
+    /// Zero the history in place, keeping the delay and its ramp.
+    pub fn clear(&mut self) {
+        self.buf.fill(0.0);
     }
 
     /// Set the target delay from milliseconds + sample rate.

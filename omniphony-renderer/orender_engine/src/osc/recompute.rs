@@ -241,6 +241,7 @@ fn start_recompute(
                                 &control_clone.binaural_hrir_status(),
                                 &control_clone.binaural_brir_status(),
                                 brir_layout_error,
+                                &control_clone.head_tracker_status(),
                             )
                         };
                         let layout_json = {
@@ -250,7 +251,12 @@ fn start_recompute(
                         let speakers_state_json = {
                             let live = control_clone.live.read();
                             let layout = control_clone.editable_layout();
-                            build_speakers_state_json(&live, &layout)
+                            build_speakers_state_json(
+                                &live,
+                                &layout,
+                                &control_clone.output_correction_status(),
+                                control_clone.measurement.filters_bypass_requested(),
+                            )
                         };
                         let message = |addr: &str, json: String| OscMessage {
                             addr: addr.to_string(),

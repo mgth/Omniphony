@@ -86,10 +86,11 @@ Declared options (`renderer::options::LIVE_OPTIONS`):
 | `auto_gain` | bool | `false` | — | — | `/control/auto_gain` |
 | `auto_gain_ceiling_db` | float [-12, 0], step 0.1 | `-1` | — | — | `/control/auto_gain_ceiling` |
 | `use_loudness` | bool | `false` | — | — | `/control/loudness` |
-| `ramp_mode` | `off` \| `frame` \| `interp` \| `sample` | `"frame"` | — | — | `/control/ramp_mode` |
+| `ramp_mode` | `off` \| `frame` \| `interp` \| `sample` | `"sample"` | — | — | `/control/ramp_mode` |
 | `sample_ramp_stride` | int [1, 32] | `8` | — | — | — |
 | `drc_mode` | string | `"Off"` | — | — | `/control/input/drc_mode` |
 | `drc_weight` | float [0, 1], step 0.01 | `1` | — | — | `/control/input/drc_weight` |
+| `output_correction` | bool | `true` | — | — | — |
 | `dialogue_gain_db` | float [-12, 12], step 0.5 | `0` | — | — | — |
 | `hrir_update_lattice` | `exact` \| `fine` \| `balanced` \| `coarse` | `"exact"` | `hrir_source` (live, reload) | — | `/control/binaural/hrir_update_lattice` |
 | `room_ratio` | 3 floats [0.01, 100], step 0.01 | `[1, 2, 1]` | `room` (live, topology) | — | `/control/room_ratio` |
@@ -149,8 +150,10 @@ Declared options (`renderer::options::LIVE_OPTIONS`):
 | `head_tracking_invert` | bool | `false` | `head_tracking` (live, none) | — | `/control/head/tracking/invert` |
 | `head_tracking_osc_address` | string | `""` | `head_tracking` (live, none) | — | `/control/head/tracking/address` |
 | `head_tracking_format` | `auto` \| `quat` \| `rotvec` \| `euler` | `"auto"` | `head_tracking` (live, none) | — | `/control/head/tracking/format` |
+| `head_tracking_source` | `osc` \| `nx` \| `sony` | `"osc"` | `head_tracking` (live, none) | — | `/control/head/tracking/source` |
+| `head_tracking_sony_port` | int [1, 65535] | `4243` | `head_tracking` (live, none) | — | `/control/head/tracking/sony_port` |
 | `binaural_ear_gains` | 2 floats [0, 4], step 0.01 | `[1, 1]` | — | — | — |
-| `master_gain` | float [0, 1000], step 0.01 | `1` | — | — | `/control/gain` |
+| `master_gain` | float [0, 4], step 0.01 | `1` | — | — | `/control/gain` |
 <!-- END GENERATED live-options -->
 
 Generated from the registry (`renderer::options::doc_table`; a test fails
@@ -285,7 +288,8 @@ The binaural groups' effect is `Reload`: the HRIR grid, the BRIR set and
 the crossover bank are rebuilt by the stage that uses them when it sees the
 value change, so the engine has nothing to trigger — the effect is declared
 so a client knows the change is not instant. `head_tracking` has none: each
-incoming packet is matched against the address as it arrives. Rows whose
+incoming packet is matched against the address and source as it arrives.
+Rows whose
 pre-registry address takes another shape (one ear of the pair, by index)
 declare `LegacyAddr::None` and are reached through the generic setters only.
 
@@ -396,8 +400,8 @@ comparisons:
 | Table | Layer | What it holds |
 |---|---|---|
 | `LIVE_CONTROL_COMMANDS` | `runtime_control::live_control` | the generic setters and the group apply; the metering and diag cadences; the generator and phantom parameters; the placement |
-| `SIMPLE_CONTROL_COMMANDS` | `runtime_control::osc` | layout and speaker patches; the test signals; ear gain and mute; the manual head pose, recenter and calibration; the SOFA upload; backend parameters and the spread aliases; the layout radius; the hybrid curve; object mutes |
-| `ENGINE_COMMANDS` | `orender_engine::osc::dispatch` | the mpv overlay; metering, diag and gain-table subscriptions; the realtime gains; the bridge and input paths; the profiles; the backend files; the layout export |
+| `SIMPLE_CONTROL_COMMANDS` | `runtime_control::osc` | layout and speaker patches; the test signals; ear gain and mute; the manual head pose, recenter and calibration; backend parameters and the spread aliases; the layout radius; the hybrid curve; object mutes; the source bounds; muting the static objects |
+| `ENGINE_COMMANDS` | `orender_engine::osc::dispatch` | the mpv overlay; metering, diag and gain-table subscriptions; the realtime gains; the bridge and input paths; the profiles; the backend files; the layout export; the SOFA upload |
 | `HOST_COMMANDS` | `host_audio` | the audio and input JSON patches and group applies; the device refresh; the input layout import; the resampling hold and reset |
 
 The process commands (save, reload, restart, quit, yield, resume, log
@@ -410,8 +414,8 @@ Why these are not options:
 
 - **Commands**: save, apply, refresh, upload, recenter, calibrate, a profile
   switch, a file get/put, an export. They do something; they hold no value.
-- **Transient state**: the test signals, speaker / ear / object mutes, the
-  manual head pose, the resampling hold. A listening gesture, published and
+- **Transient state**: the test signals, speaker / ear / object mutes, the source
+  bounds, muting the static objects, the manual head pose, the resampling hold. A listening gesture, published and
   never saved (`docs/persistence-policy.md`).
 - **Per-client subscriptions**: metering, diag, gain tables. They belong to
   the client that asked, not to the renderer.

@@ -100,6 +100,15 @@ SHAs and the guard rejects the tag.
 too, so the promotion PR re-runs the full suite it just ran on `main` — budget
 for two CI passes (~6 min each at 0.5.1) between the bump merge and the tag.
 
+A second promotion before the tag (0.7.0 had one: fifteen pull requests
+landed on `main` between the first promotion and the tag) shows as **behind**
+and cannot be merged the ordinary way: `release` requires an up-to-date head,
+and its own head is the first promotion's merge commit, which `main` does not
+contain. That commit adds nothing (its tree is `main`'s at the time), so the
+owner merges past the rule (`gh pr merge N --merge --admin`); the other way is
+a real merge of `release` into `main`, as after 0.6.0. The `listened` label is
+needed again whenever the new commits touch the render or output path.
+
 **`listened`** (`.github/workflows/listened.yml`, rules in
 `.github/scripts/listened-check.sh`): when the PR changes the render or output
 path — the sources of the crates between the decoder and the device, the CLI,
@@ -198,11 +207,19 @@ runners (prefer `auto`), and any step that only runs on a tag push. Never cap
   Ubuntu 22.04 (glibc ≥ 2.35; the `orender` beside the Studio also needs a
   system PipeWire); the player zip links Ubuntu 24.04's FFmpeg and libplacebo
   and runs only there; the bridge is built on Ubuntu 24.04 and needs only glibc.
+  From 0.7.0: the player also ships an AppImage (built on Ubuntu 24.04, glibc
+  ≥ 2.38, its own libraries inside), and the bridge's IAMF library needs the
+  system's `libopus.so.0`.
 - After publishing, bump the asset names and release links in
   `docs/install/{linux,windows,macos}.md` on `main` (and the version pairing
-  stated at the top of each page) together with the README download badges.
-  At 0.7.0, also drop the Tauri Studio's row (`Omniphony.Studio_…`) from the
-  Linux page's asset table.
+  stated at the top of each page) together with the README download badges:
+  the player badge at every `mpv-v*` release, the FEL badge only when a FEL
+  beta was cut.
+  0.7.0 made the family bridges (`harletty_{dolby,dts,iamf}_bridge`,
+  `docs/multi-bridge.md`) the pages' main text and kept the combined
+  `harletty_bridge` as an "Upgrading from 0.6.0" note; drop that note at the
+  release whose engine no longer reads the combined name as the family
+  libraries beside it.
 
 ```sh
 gh release edit vX.Y.Z --repo mgth/Omniphony --notes-file notes.md
@@ -329,7 +346,9 @@ publishes the bundles as a **draft on `mgth/Omniphony` under `mpv-vX.Y.Z`**
 
 Every release bumps the AUR packages before the release is considered done.
 Local clones live in `aur/<pkg>/` at the workspace root (PKGBUILD sources of
-truth: `packaging/arch/` in this repo, `packaging/` in mpv-omniphony).
+truth: `packaging/arch/` in this repo; `packaging/PKGBUILD` and, from 0.7.0,
+`packaging/PKGBUILD-fel` in mpv-omniphony; the `harletty-bridge` recipe has no
+copy here and lives in its AUR clone only).
 
 | Package | Bump when |
 |---|---|
@@ -338,7 +357,7 @@ truth: `packaging/arch/` in this repo, `packaging/` in mpv-omniphony).
 | `omniphony-studio-egui` | no longer bumped from 0.7.0: the native Studio's separate package (0.6.0 only), folded into `omniphony-studio`. Ask the AUR for a merge into `omniphony-studio` once that package ships 0.7.0 |
 | `mpv-omniphony` | when an `mpv-v*` bundle was cut: `_tag`, `_forktag` (the `MPV_FORK_STABLE_TAG` of `mpv-fork.env` at that tag: the package builds the fork's tag archive, nothing is patched), `depends=('orender>=X.Y.Z')` (the release-train couple) |
 | `mpv-omniphony-fel` | with mpv-omniphony; `_tag` names the mpv-omniphony tag (for `patches-libplacebo/` and the licence texts) and `_forktag` the fork's master-track tag at that tag (`MPV_FORK_MASTER_TAG`), whose archive replaces the mpv master snapshot plus `patches-master/` the package used up to 0.6.0; a build verified (`makepkg -fCd` itself, or `scripts/build-fel-local.sh`) |
-| `harletty-bridge` | on its own line only (0.7.x, 0.8.x…) — never the stack number. Its `_omniver` names the Omniphony source tag the bridge's path-deps (`bridge_api`/`spdif`/`sys`) are taken from: the current Studio `v*` tag, fetched as the `v<_omniver>` archive (directory `Omniphony-<_omniver>`) — not a `liborender-v*` tag, which the PKGBUILD used to fetch and which no longer exists past 0.4.3 |
+| `harletty-bridge` | on its own line only (0.7.x, 0.8.x…) — never the stack number. Its recipe lives in `aur/harletty-bridge/` only, with no template in this repo. Its `_omniver` names the Omniphony source tag the bridge's path-deps (`bridge_api`/`spdif`/`sys`) are taken from: the current Studio `v*` tag, fetched as the `v<_omniver>` archive (directory `Omniphony-<_omniver>`) — not a `liborender-v*` tag, which the PKGBUILD used to fetch and which no longer exists past 0.4.3. From the bridge release with one library per codec family, it builds the `harletty-<family>-bridge` crates listed in `_families` (check them against that release's workspace) and installs `libharletty_{dolby,dts,iamf}_bridge.so`; pacman drops the old `libharletty_bridge.so` on upgrade, and `opus` is a dependency of the IAMF one |
 
 The templates in `packaging/arch/` are kept in step with the AUR clones (the
 clones had drifted ahead — licence fix, engine resource — until 0.6.0 synced
@@ -352,11 +371,24 @@ Judge each package by its `.pkg.tar.zst`, not by the exit status of a
 status, and at 0.6.0 a 404 on the source tarball went unnoticed that way
 until the package list was checked.
 
+A template that fetches a tag of its own repository cannot carry that
+archive's checksum before the tag exists: after the push, copy each published
+PKGBUILD back over its template (one pull request per repository), so the
+templates are what the AUR builds.
+
+`mpv-omniphony-fel` pins libplacebo by commit (`_plcommit`). Move that pin
+only to a commit of libplacebo's own history that a build and a playback
+verified, never to the head of the local FEL work tree
+(`mpv-omniphony/fel-work/libplacebo`), which may hold uncommitted work: at
+0.7.0 it reported an API version no upstream commit has.
+
 Check the ssh agent holds the AUR key first
 (`SSH_AUTH_SOCK=/run/user/1000/ssh-agent.socket ssh-add -l`) and only ask for
 an `ssh-add` when it is empty. The AUR web site blocks robots (Anubis):
 verify with `ssh aur@aur.archlinux.org list-repos` or the RPC API
-(`aur.archlinux.org/rpc/v5/…`), never by scraping the site.
+(`aur.archlinux.org/rpc/v5/…`), never by scraping the site. The RPC index
+lags behind a push (about ten minutes at 0.7.0): what was pushed is
+`git ls-remote origin master` against the local head.
 
 ## 9. Post-release checks
 

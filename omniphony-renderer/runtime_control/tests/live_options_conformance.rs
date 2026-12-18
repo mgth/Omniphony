@@ -230,6 +230,7 @@ fn snapshot_json(control: &Arc<RendererControl>) -> serde_json::Value {
         &control.binaural_hrir_status(),
         &control.binaural_brir_status(),
         brir_layout_error,
+        &control.head_tracker_status(),
     );
     serde_json::from_str(&json).expect("snapshot is valid JSON")
 }
@@ -391,9 +392,9 @@ mod registry {
             ("head_tracking_smoothing", RawOptionValue::Number(0.5)),
             ("head_tracking_invert", RawOptionValue::Bool(true)),
             ("binaural_ear_gains", RawOptionValue::Numbers(&[0.8, 1.2])),
-            // +20 dB: the file stores decibels, and 10 survives the trip
-            // exactly.
-            ("master_gain", RawOptionValue::Number(10.0)),
+            // About +6 dB, under the shared ceiling (4): the file stores
+            // decibels, and 2 survives the trip.
+            ("master_gain", RawOptionValue::Number(2.0)),
         ]
     }
 
@@ -557,6 +558,29 @@ mod registry {
                 spec.key
             );
         }
+    }
+
+    /// The default source chosen while the config holds one this build does
+    /// not know reads the same live, yet a save now replaces the stored
+    /// value: it is a change to save, once.
+    #[test]
+    fn the_default_source_chosen_over_an_unknown_stored_one_is_a_change() {
+        let dirty = |control: &RendererControl| {
+            control
+                .config_dirty
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let control = fixture_control();
+        let source = options::find("head_tracking_source").expect("registered");
+        control.live.write().binaural.tracking.unknown_source_kept = true;
+        control.mark_clean();
+        let applied = options::apply_to_control(&control, source, &RawOptionValue::Str("osc"))
+            .expect("accepted");
+        assert!(applied.changed && dirty(&control));
+        control.mark_clean();
+        let again = options::apply_to_control(&control, source, &RawOptionValue::Str("osc"))
+            .expect("accepted");
+        assert!(!again.changed && !dirty(&control));
     }
 
     /// `apply_to_control` bumps the replan epoch exactly when a REPLAN-flagged

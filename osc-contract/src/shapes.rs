@@ -43,9 +43,14 @@ pub const STATE: &[(&str, &[Arg])] = &[
     // backend, key, message; then the request id when one was sent.
     (STATE_BACKEND_FILE_ERROR, &[String, String, String]),
     (STATE_BACKEND_FILE_LIST, &[String, Json]),
+    (STATE_FILE_LIST, &[String, Json]),
+    (STATE_FILE_UPLOAD, &[String, String, String, String]),
     (STATE_CAPABILITIES, &[Json]),
     (STATE_CLIP, &[Int]),
     (STATE_CONTROL_ERROR, &[String, String, String]),
+    (STATE_MEASUREMENT, &[Json]),
+    // output index (-1: none), output gain skipped (0/1).
+    (STATE_MEASUREMENT_NOISE, &[Int, Int]),
     (STATE_OBJECT_TEST_CLIP, &[Json]),
     (STATE_OVERLAY, &[Json]),
     (STATE_CONFIG_SAVED, &[Int]),
@@ -117,6 +122,12 @@ pub const STATE: &[(&str, &[Arg])] = &[
         &[Float, Float, Float, Float, Float],
     ),
     (STATE_PHANTOM, &[Json]),
+    // enabled, then x_min, x_max, y_min, y_max, z_min, z_max.
+    (
+        STATE_SOURCE_BOUNDS,
+        &[Int, Float, Float, Float, Float, Float, Float],
+    ),
+    (STATE_MUTE_STATIC_OBJECTS, &[Int, Float]),
 ];
 
 /// The arguments `address` carries, when it is a state address.

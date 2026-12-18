@@ -11,8 +11,6 @@
 //! the point of the feature is to hear a known signal, so a file that cannot be
 //! read exactly should not be guessed at.
 
-use std::path::Path;
-
 use crate::binaural::measured::ResampleKernel;
 
 /// Longest clip kept, in seconds. A test that outlives the safety cap cannot be
@@ -50,9 +48,20 @@ impl ObjectTestClip {
     }
 }
 
+/// The largest clip file read: minutes of multichannel float audio, far more
+/// than a test signal needs; a device or a FIFO is not read at all.
+pub const CLIP_MAX_FILE_BYTES: u64 = 512 << 20;
+
 /// Read `path` and prepare it for playback at `target_rate`.
-pub fn load(path: &str, target_rate: u32) -> Result<ObjectTestClip, String> {
-    let bytes = std::fs::read(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
+pub fn load(
+    path: &str,
+    stores: &crate::managed_files::StoreRoot,
+    target_rate: u32,
+) -> Result<ObjectTestClip, String> {
+    // A bare name is a file of the engine's own clip store.
+    let file = stores.locate(crate::managed_files::Store::Clips, path);
+    let bytes = crate::bounded_read::read(&file, CLIP_MAX_FILE_BYTES)
+        .map_err(|e| format!("{path}: {e}"))?;
     from_bytes(path, &bytes, target_rate)
 }
 
@@ -110,10 +119,11 @@ fn from_bytes(path: &str, bytes: &[u8], target_rate: u32) -> Result<ObjectTestCl
     })
 }
 
-struct Wav {
-    samples: Vec<f32>,
-    channels: u16,
-    sample_rate: u32,
+/// A decoded WAV file: interleaved samples in [−1, 1].
+pub(crate) struct Wav {
+    pub(crate) samples: Vec<f32>,
+    pub(crate) channels: u16,
+    pub(crate) sample_rate: u32,
 }
 
 fn u16le(b: &[u8], at: usize) -> u16 {
@@ -127,7 +137,7 @@ fn finite_or_silence(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
-fn parse_wav(b: &[u8]) -> Result<Wav, String> {
+pub(crate) fn parse_wav(b: &[u8]) -> Result<Wav, String> {
     if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         return Err("not a RIFF/WAVE file".to_string());
     }

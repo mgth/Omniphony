@@ -25,6 +25,10 @@ pub enum Purpose {
     Brir,
     /// A decoder bridge library, appended to the bridge list.
     Bridge,
+    /// A room correction filter (mono WAV) for the speaker at this index.
+    CorrectionFilter {
+        speaker: usize,
+    },
 }
 pub struct PendingPicker {
     purpose: Purpose,
@@ -105,6 +109,29 @@ impl StudioSpike {
                 navigation,
                 Arc::new(picker.session),
             ),
+            // Files the engine reads: its own path when Studio shares its
+            // file system, an upload into the engine's store otherwise.
+            purpose @ (Purpose::ObjectClip | Purpose::Brir | Purpose::CorrectionFilter { .. }) => {
+                use crate::host::commands::engine_files::{self, FileUse};
+                let file_use = match purpose {
+                    Purpose::ObjectClip => FileUse::ObjectClip,
+                    Purpose::Brir => FileUse::Brir,
+                    Purpose::CorrectionFilter { speaker } => FileUse::CorrectionFilter {
+                        speaker: speaker as i32,
+                    },
+                    _ => unreachable!("matched above"),
+                };
+                let accepted = picker.session.with_current(&self.host, || {
+                    engine_files::use_file(&self.host, file_use, path)
+                });
+                if accepted.is_none() {
+                    self.log(
+                        "warn",
+                        "files",
+                        "File choice discarded: renderer session or profile changed",
+                    );
+                }
+            }
             purpose => {
                 let accepted = picker
                     .session
@@ -116,12 +143,6 @@ impl StudioSpike {
                                 serde_json::json!(path),
                                 Some(backend),
                             )
-                        }
-                        Purpose::ObjectClip => {
-                            crate::host::commands::gain::control_object_test_clip(&self.host, path)
-                        }
-                        Purpose::Brir => {
-                            crate::host::commands::binaural::control_brir_file(&self.host, &path)
                         }
                         Purpose::Bridge => crate::host::commands::bridges::apply(
                             &self.host,

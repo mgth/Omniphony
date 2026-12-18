@@ -83,22 +83,25 @@ Bridge lookup order:
 3. else auto-discovery:
    1. `$ORENDER_BRIDGE_FILE`, a path list: the files it names that exist
       (Studio sets it, see below). Names of no file are logged and skipped;
-      when none exists, the folders are searched;
+      when none exists, the folders are searched. A relative entry names a
+      file next to the host executable, as a relative `bridge_path` does,
+      never one in the working directory;
    2. else every `*_bridge.so`, `*_bridge.dll` or `*_bridge.dylib`
       (in name order) of the first of these folders that holds a usable one
       (one whose header passes the version and layout check; the others are
       reported and do not stop the search). Folders are not merged:
       1. the folder of the host executable (`orender`, or the player that loads
          liborender, e.g. mpv-omniphony);
-      2. `$ORENDER_BRIDGE_DIR`;
+      2. `$ORENDER_BRIDGE_DIR` (a relative folder is taken from the host
+         executable's folder too);
       3. the per-user engine folder, where Studio deploys liborender and
          mpv-omniphony's loader looks for it: `$XDG_DATA_HOME/omniphony/lib`
          (default `~/.local/share/omniphony/lib`) on Linux,
          `~/Library/Application Support/omniphony/lib` on macOS,
          `%LOCALAPPDATA%\omniphony\lib` on Windows;
       4. the system plugin folder, `/usr/lib/orender` on Unix (where the AUR's
-         `harletty-bridge` installs it; packagers override it with
-         `ORENDER_BRIDGE_DIR` at build time). None on Windows.
+         `harletty-bridge` installs its family libraries; packagers override
+         it with `ORENDER_BRIDGE_DIR` at build time). None on Windows.
 
 A path named in 1 or 2 must exist: it is never replaced by a discovered one.
 One that does not, or a bridge that does not load, is skipped and reported
@@ -108,6 +111,21 @@ when none does. One exception, for one release: a named
 the combined library of `bridge_api` 0.5, stands for the `harletty_*_bridge`
 family libraries in the same folder (auto-discovery when there are none), and
 the next Save writes them instead.
+
+A relative path in 1 or 2 is resolved against the host executable's folder,
+never the working directory: a player opened by double-clicking a film starts
+in the film's folder, where whoever supplied the film could have put a library
+of the requested name.
+
+Opening a library runs its code (constructors, `DllMain`) before any check of
+what it is, so some are refused before they are opened, wherever they come
+from (named or discovered), and reported like a bridge that does not load:
+- on Windows, one reached over the network (`\\server\share\…`, a mapped
+  network drive): it would run another machine's code, and hand that machine
+  the user's NTLM credentials;
+- on Unix, one another user could have written: owned by neither root nor the
+  user running the engine, writable by every user, or in a folder every user
+  may write without the sticky bit.
 
 When nothing is named and nothing is found, `orender` still starts, without a
 decoder: PCM and channel input work, and the published
@@ -265,6 +283,26 @@ Supported transports:
 
 The bridge validates whether it supports the provided payload.
 
+### Bursts no bridge claims
+
+`data_type` is not always a type the bridge decodes. A host with one bridge
+hands it every burst. A host with several hands a burst type none of them
+claims (`probe`) to the active bridge, when the last packet that bridge took
+since it was opened or reset was a burst;
+null (`0x00`) and pause (`0x03`) bursts, which are gaps in the stream being
+played, are not handed to a bridge of a set. So a bridge that takes bursts
+must expect types it never claimed:
+
+- such a burst means another stream holds the link. The bridge decodes
+  nothing from it, and must not finish a frame of its own stream with the
+  bytes of a later burst: what it held back whole may go out in this push's
+  result, what was cut across bursts is dropped;
+- in non-strict mode it returns no error and no `did_reset`: the host keeps
+  the bridge active, and its own burst type may resume without a reset.
+
+The host keeps its routes: the bridge stays the active one, and the next
+burst of a claimed type goes where its type says.
+
 ## Result Contract
 
 `push_packet(...)` returns:
@@ -356,6 +394,14 @@ pub struct REvent {
   - distance non-negative
 
 If `has_pos == false`, the event is a gain/ramp-only update for its object.
+
+`sample_pos` is the sample the event takes effect on, on the bridge's own
+clock: the clock of `RMetadataFrame::sample_pos`, which is the first sample of
+the frame the metadata comes with. The host starts the object's ramp on that
+sample, inside the frame or in the later frame that holds it, and applies its
+gain from the start of that frame; an event dated before its frame takes
+effect at once. Date an event on the PCM it belongs to: an event dated on the
+frame's first sample is what every event used to be.
 
 ### Objects, channel gains and names
 

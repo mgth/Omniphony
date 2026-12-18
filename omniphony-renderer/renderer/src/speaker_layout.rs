@@ -40,7 +40,6 @@ use omniphony_geometry::f32 as geometry;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 
 /// Legacy 0-9 bed id for a channel label. The renderer no longer routes by
@@ -66,6 +65,71 @@ pub fn legacy_bed_id(label: bridge_api::RChannelLabel) -> Option<usize> {
         Label::Lh => Some(8),
         Label::Rh => Some(9),
         _ => None,
+    }
+}
+
+/// The nominal direction of a label on the listener's sphere, `(azimuth,
+/// elevation)` in degrees: where the engine's sphere placement puts a
+/// channel whose format declares none, and what tells the panner's listener
+/// layer from the heights ([`on_listener_layer`]). ITU-R BS.2051 where it names the position (`M±030`, `M±110`, `U±045`,
+/// `T+000`…), the tier's convention otherwise: the top tier at 45° of
+/// elevation, the height tier at 30°, the wide pair at ±60°, the front
+/// centre pair halfway to the centre. A 7.x source's side pair is `M±090`;
+/// a 4.x/5.x source's surround pair is `M±110`. `None` for the labels that
+/// are not a direction (`Object`, `Unknown`).
+pub fn nominal_angle(label: bridge_api::RChannelLabel, use_7_1: bool) -> Option<(f32, f32)> {
+    use bridge_api::RChannelLabel::*;
+    Some(match label {
+        L => (-30.0, 0.0),
+        R => (30.0, 0.0),
+        C | LFE | LFE2 => (0.0, 0.0),
+        Ls => (if use_7_1 { -90.0 } else { -110.0 }, 0.0),
+        Rs => (if use_7_1 { 90.0 } else { 110.0 }, 0.0),
+        Lb => (-135.0, 0.0),
+        Rb => (135.0, 0.0),
+        Cb => (180.0, 0.0),
+        Lsc => (-15.0, 0.0),
+        Rsc => (15.0, 0.0),
+        Lw => (-60.0, 0.0),
+        Rw => (60.0, 0.0),
+        Lsd => (-120.0, 0.0),
+        Rsd => (120.0, 0.0),
+        Tfl => (-45.0, 45.0),
+        Tfr => (45.0, 45.0),
+        Tsl => (-90.0, 45.0),
+        Tsr => (90.0, 45.0),
+        Tbl => (-135.0, 45.0),
+        Tbr => (135.0, 45.0),
+        Tfc => (0.0, 45.0),
+        Tc => (0.0, 90.0),
+        Lh => (-30.0, 30.0),
+        Rh => (30.0, 30.0),
+        Ch => (0.0, 30.0),
+        Lhs => (-110.0, 30.0),
+        Rhs => (110.0, 30.0),
+        Object | Unknown => return None,
+    })
+}
+
+/// Whether a loudspeaker named `name`, panned at `elevation_deg`, is on the
+/// listener layer: the ear-height ring a film's bed channels name
+/// (`spatial_vbap::ListenerLayerMode`). A recognised name decides by its
+/// label's nominal elevation ([`nominal_angle`]) — L, C, R, the surrounds,
+/// backs and wides are, the heights and tops are not, wherever the room put
+/// them — and the LFE never is. An unrecognised name decides by where it is:
+/// between the bottom layer ([`crate::spatial_vbap::SHADOW_ELEVATION_DEG`],
+/// BS.2051's −30°) and the height tier at 30°, exclusive.
+pub fn on_listener_layer(name: &str, elevation_deg: f32) -> bool {
+    use bridge_api::RChannelLabel as Label;
+    let label = bridge_api::labels::label_for_name(name);
+    match label {
+        Label::LFE | Label::LFE2 => false,
+        _ => match nominal_angle(label, false) {
+            Some((_, nominal_elevation)) => nominal_elevation == 0.0,
+            None => {
+                elevation_deg > crate::spatial_vbap::SHADOW_ELEVATION_DEG && elevation_deg < 30.0
+            }
+        },
     }
 }
 
@@ -114,6 +178,11 @@ pub struct Speaker {
 
     /// Highest frequency this speaker can reproduce, in Hz (default: None = +∞ Hz).
     pub freq_high: Option<f32>,
+
+    /// Room correction filter of this output: a mono WAV impulse response
+    /// the output is convolved with (`output_correction`). `None`: no
+    /// filter.
+    pub correction_filter: Option<String>,
 }
 
 /// How far a BRIR emitter may sit from a standard position and still take its
@@ -197,6 +266,8 @@ struct RawSpeaker {
     freq_low: Option<f32>,
     #[serde(default)]
     freq_high: Option<f32>,
+    #[serde(default)]
+    correction_filter: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for Speaker {
@@ -245,6 +316,7 @@ impl<'de> Deserialize<'de> for Speaker {
             delay_ms: raw.delay_ms,
             freq_low: raw.freq_low.filter(|value| *value > 0.0),
             freq_high: raw.freq_high.filter(|value| *value > 0.0),
+            correction_filter: raw.correction_filter.filter(|path| !path.trim().is_empty()),
         })
     }
 }
@@ -255,7 +327,7 @@ impl Serialize for Speaker {
         S: Serializer,
     {
         let cartesian = self.coord_mode.eq_ignore_ascii_case("cartesian");
-        let field_count = 9;
+        let field_count = 10;
         let mut state = serializer.serialize_struct("Speaker", field_count)?;
         state.serialize_field("name", &self.name)?;
         state.serialize_field("coord_mode", if cartesian { "cartesian" } else { "polar" })?;
@@ -280,6 +352,9 @@ impl Serialize for Speaker {
         }
         if self.freq_high.is_some() {
             state.serialize_field("freq_high", &self.freq_high)?;
+        }
+        if self.correction_filter.is_some() {
+            state.serialize_field("correction_filter", &self.correction_filter)?;
         }
         state.end()
     }
@@ -310,6 +385,7 @@ impl Speaker {
             delay_ms: delay_ms.max(0.0),
             freq_low: None,
             freq_high: None,
+            correction_filter: None,
         }
     }
 
@@ -342,6 +418,7 @@ impl Speaker {
             delay_ms: delay_ms.max(0.0),
             freq_low: None,
             freq_high: None,
+            correction_filter: None,
         }
     }
 
@@ -411,11 +488,11 @@ impl SpeakerLayout {
     /// Load speaker layout from YAML file
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let file = File::open(path)
+        // A regular file within a bound far above any layout: a device or a
+        // FIFO named as a layout is not read without end.
+        let text = crate::bounded_read::read_to_string(path, 16 << 20)
             .with_context(|| format!("Failed to open speaker layout file: {}", path.display()))?;
-
-        let reader = BufReader::new(file);
-        let layout: SpeakerLayout = serde_yaml_ng::from_reader(reader)
+        let layout: SpeakerLayout = serde_yaml_ng::from_str(&text)
             .with_context(|| format!("Failed to parse speaker layout YAML: {}", path.display()))?;
 
         layout.validate()?;
@@ -464,9 +541,12 @@ impl SpeakerLayout {
     }
 
     /// The virtual loudspeakers of a measured room (a BRIR set): one
-    /// spatialized speaker per emitter, in the set's order, so bus `n` is
-    /// emitter `n`, plus a non-spatialized `LFE` last — the set measures no
-    /// subwoofer, and the cascade's direct-bus policy feeds it to both ears.
+    /// spatialized speaker per emitter, in the set's order, plus a
+    /// non-spatialized `LFE` last. A room that measures its LFE loudspeakers
+    /// (a 22.2 room, [`crate::binaural::brir::lfe_emitters`]) has them carry
+    /// that LFE, and they take no speaker of their own: nothing is panned to
+    /// a subwoofer. Without them the cascade's direct-bus policy feeds the
+    /// LFE to both ears.
     ///
     /// `positions` are the emitters relative to the listener in the
     /// renderer's frame (`x` right, `y` front, `z` up, metres). Each is
@@ -486,6 +566,7 @@ impl SpeakerLayout {
         radius_m: f32,
     ) -> Result<Self> {
         let radius_m = radius_m.max(0.01);
+        let lfe = crate::binaural::brir::lfe_emitters(positions);
         let directions: Vec<(f32, f32)> = positions
             .iter()
             .map(|&[x, y, z]| {
@@ -496,6 +577,9 @@ impl SpeakerLayout {
         let mut names: Vec<Option<&str>> = vec![None; positions.len()];
         let mut candidates: Vec<(f32, usize, usize)> = Vec::new();
         for (e, &(azimuth, elevation)) in directions.iter().enumerate() {
+            if lfe[e] {
+                continue;
+            }
             for (n, &(_, std_azimuth, std_elevation)) in BRIR_STANDARD_POSITIONS.iter().enumerate()
             {
                 let angle = angle_between_deg(azimuth, elevation, std_azimuth, std_elevation);
@@ -516,6 +600,7 @@ impl SpeakerLayout {
             .iter()
             .zip(&names)
             .enumerate()
+            .filter(|&(e, _)| !lfe[e])
             .map(|(e, (&[x, y, z], name))| {
                 let [x, y, z] = room.inverse([x / radius_m, y / radius_m, z / radius_m]);
                 let name = name.map_or_else(|| format!("E{}", e + 1), str::to_string);
@@ -552,6 +637,20 @@ impl SpeakerLayout {
         }
 
         (positions, mapping)
+    }
+
+    /// Per spatializable speaker, in the order of
+    /// [`Self::spatializable_positions`], whether it is on the listener layer
+    /// ([`on_listener_layer`]). `directions` are the directions the panner is
+    /// given, in that order: an unrecognised name is judged by its
+    /// elevation there.
+    pub fn spatializable_listener_layer(&self, directions: &[[f32; 2]]) -> Vec<bool> {
+        self.speakers
+            .iter()
+            .filter(|speaker| speaker.spatialize)
+            .zip(directions)
+            .map(|(speaker, direction)| on_listener_layer(&speaker.name, direction[1]))
+            .collect()
     }
 
     /// Get positions for speakers that participate in spatialization, with
@@ -1181,6 +1280,53 @@ mod tests {
         assert_eq!(names[0], "L");
         assert_eq!(names[1], "R");
         assert_eq!(names[2], "Top");
+    }
+
+    /// The listener layer is named by label wherever the room put the
+    /// loudspeaker, by position for a name no label knows, and never takes
+    /// the LFE or a height.
+    #[test]
+    fn the_listener_layer_is_named_by_label_then_by_position() {
+        for (name, elevation, on) in [
+            ("L", 0.0, true),
+            ("FL", 25.0, true),
+            ("C", -12.0, true),
+            ("SR", 15.0, true),
+            ("BC", 0.0, true),
+            ("Lw", 40.0, true),
+            ("TFL", 10.0, false),
+            ("Lh", 20.0, false),
+            ("LFE", 0.0, false),
+            ("spk-12", 10.0, true),
+            ("spk-12", -20.0, true),
+            ("spk-12", 30.0, false),
+            ("spk-12", -30.0, false),
+        ] {
+            assert_eq!(
+                on_listener_layer(name, elevation),
+                on,
+                "{name} at {elevation}°"
+            );
+        }
+    }
+
+    /// One flag per spatializable speaker, in panner order: a speaker left
+    /// out of the panning is left out here too.
+    #[test]
+    fn the_listener_layer_follows_the_spatializable_order() {
+        let layout = SpeakerLayout::from_speakers(vec![
+            Speaker::new("FL", -30.0, 20.0),
+            Speaker::new_with_spatialize("LFE", 0.0, 0.0, false),
+            Speaker::new("TFL", -45.0, 45.0),
+            Speaker::new("C", 0.0, -10.0),
+            Speaker::new("LFE2", 0.0, -90.0),
+        ])
+        .unwrap();
+        let (positions, _) = layout.spatializable_positions();
+        assert_eq!(
+            layout.spatializable_listener_layer(&positions),
+            [true, false, true, false]
+        );
     }
 }
 #[cfg(test)]
