@@ -316,13 +316,27 @@ How it renders:
   16.8 dB for the HRTF stage's default reflections and 10.7 dB at their
   maximum. Most of that room is early reflections (2.7–50 ms; C50 is over
   20 dB in both), which colour dialogue and blur it (#891), so cutting the
-  tail (`brir_tail_floor_db`) does not dry it. A negative room level scales,
-  per ear, everything after the direct sound (a 1 ms crossfade 2.7 ms past
-  its onset) above 150 Hz, with a causal fourth-order Linkwitz-Riley split:
-  the direct sound is kept sample for sample, and the room's bass, which
-  cannot be told from the direct sound in time and does not mask speech, is
-  kept as measured. −6 dB brings the centre's ratio to 9.8 dB (IoSR) and
-  13.5 dB (System G), −12 dB to 13.9 and 18.3 dB. It is applied once, when
+  tail (`brir_tail_floor_db`) does not dry it. The room level scales, per
+  ear, everything after the direct sound (a 1 ms crossfade 2.7 ms past its
+  onset) above 150 Hz: the room is high-passed with a second-order
+  Butterworth run forward and backward (zero phase, the Linkwitz-Riley
+  magnitude) and that part is scaled, so the room's gain is real at every
+  frequency and goes monotonically from unity in the bass to the set level
+  over the octave or so around 150 Hz (at −6 dB, −0.75 dB at 100 Hz),
+  without a notch. Zero phase because nothing else may turn: in the bass
+  the direct sound and the room are one sum at the ear (a period of 100 Hz
+  is longer than the direct-sound window), and the LFE is fed to both ears
+  beside the convolved loudspeakers. A causal split puts an allpass phase on
+  the room or on the whole response and changes that bass by several
+  decibels at any level but zero; here a level a hair from zero is a hair
+  from the measurement, and the response's bass and the direct sound's
+  treble are as measured. The price is that the room's bass, smoothed by
+  the backward pass, starts a few milliseconds early, inside the
+  direct-sound window: shorter than a period at those frequencies, and some
+  30 dB below the direct sound in the measured sets. The set
+  keeps the normalisation of the measurement. −6 dB brings the centre's
+  ratio to 9.5 dB (IoSR) and 13.1 dB (System G), −12 dB to 13.4 and
+  17.5 dB. It is applied once, when
   the set loads: a change reloads it, and it costs nothing per sample.
 - **Head tracking** selects, per loudspeaker, the response measured at the
   head orientation nearest to the tracked one (yaw and pitch; the sets
