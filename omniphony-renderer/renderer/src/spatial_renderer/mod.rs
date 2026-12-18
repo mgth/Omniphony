@@ -201,6 +201,10 @@ pub struct SpatialRenderer {
     /// discontinuity to hide, so a mode change is adopted outright instead of
     /// fading in from silence and clipping the opening block.
     has_rendered_frame: bool,
+    /// Whether the speaker path was held silent last frame because the
+    /// installed bands are headphone-only: when they make way for the
+    /// speaker layout's, the speakers fade in rather than start at full level.
+    speaker_path_held: bool,
 
     /// Spread resolution for multi-table VBAP (0.0 = single table)
     spread_resolution: f32,
@@ -483,11 +487,21 @@ impl SpatialRenderer {
     /// table on the defaults and the first frame would sample them again. A
     /// host that wants the cost off its first frame calls this once its seed
     /// is done; tests call it to inspect the stage.
+    ///
+    /// With headphone output it also builds the HRIR set the seed asks for
+    /// (source, head radius, diffuse-field EQ) here, when it is not the one
+    /// construction built on the defaults: otherwise the first frames would
+    /// play the default set while the worker builds the configured one.
     pub fn prepare_speaker_stage(&mut self) -> Result<()> {
         if self.synchronous_stage_builds {
             self.settle_brir_layout()?;
         }
+        self.settle_binaural_grid();
         let topology = self.control.active_topology();
+        // Before the first frame the requested mode is adopted outright, with
+        // no fade to keep: nothing to hold a band switch for.
+        self.speaker_stage.hold_band_switch = self.has_rendered_frame
+            && self.active_output_mode != self.control.live.read().binaural.output_mode;
         // Here, unlike a frame, the build may hold the caller.
         let synchronous = std::mem::replace(&mut self.speaker_stage.synchronous_builds, true);
         let refreshed = self
@@ -498,6 +512,35 @@ impl SpatialRenderer {
             self.speaker_stage_builds += 1;
         }
         Ok(())
+    }
+
+    /// Build the HRIR set the live parameters ask for on the calling thread,
+    /// when the output is headphones and it is not the current one: a no-op
+    /// otherwise, and on a set that is already up to date.
+    fn settle_binaural_grid(&mut self) {
+        let g = self.control.live.read();
+        if g.binaural.output_mode != crate::live_params::OutputMode::Binaural {
+            return;
+        }
+        let synchronous = self.synchronous_stage_builds;
+        let started = std::time::Instant::now();
+        self.binaural.set_synchronous_builds(true);
+        let generation = self.binaural.grid_generation();
+        self.binaural.ensure_source(
+            &g.binaural.hrir_source,
+            g.binaural.head_radius_m,
+            g.binaural.diffuse_field_eq,
+            self.control
+                .hrir_file_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        self.binaural.set_synchronous_builds(synchronous);
+        if self.binaural.grid_generation() != generation {
+            log::info!(
+                "binaural: configured HRIR set built before the first frame in {:.0} ms",
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
     }
 
     /// With synchronous builds (offline renders): load the BRIR set a
@@ -1001,6 +1044,7 @@ impl SpatialRenderer {
         );
 
         // ── 1. Load the current immutable render topology and keep band engines in sync ──
+        self.speaker_stage.hold_band_switch = requested_output_mode != self.active_output_mode;
         let topology_guard = self.control.active_topology();
         let topology = &*topology_guard;
         if self
@@ -1027,15 +1071,32 @@ impl SpatialRenderer {
             );
         }
 
-        // Bands built for a BRIR set's virtual loudspeakers are only ever
+        // Bands built for a BRIR set's virtual loudspeakers, or for the
+        // virtual room without the speakers' bass limits, are only ever
         // meant for the headphones. While a switch back to the speakers waits
         // for the bands of the speaker layout, their channels would land on
         // the wrong physical speakers (a full-range bus on a subwoofer
-        // output), so the speaker path stays silent until then.
-        let brir_bands_installed = self
-            .speaker_stage
-            .installed_topology()
-            .is_some_and(|t| t.brir_layout);
+        // output), or bass below a speaker's `freq_low` would reach it, so
+        // the speaker path stays silent until then.
+        let headphone_bands_installed = self.speaker_stage.virtual_room_bands_installed()
+            || self
+                .speaker_stage
+                .installed_topology()
+                .is_some_and(|t| t.brir_layout);
+        // The output-mode fade-in has usually run its 5 ms on that silence
+        // already, so the speaker bands landing get one of their own — unless
+        // the user flipped back and the speakers are fading out again.
+        if self.speaker_path_held
+            && !headphone_bands_installed
+            && self.mode_fade.as_ref().is_none_or(|fade| !fade.fading_out)
+        {
+            self.mode_fade = Some(OutputModeFade {
+                remaining: self.mode_fade_samples,
+                total: self.mode_fade_samples,
+                fading_out: false,
+            });
+        }
+        self.speaker_path_held = headphone_bands_installed && !binaural_active;
 
         // BRIR source: track the file and options (one compare per frame;
         // the load itself runs on the stage's worker) and find out whether a
@@ -1836,7 +1897,7 @@ impl SpatialRenderer {
         };
         let test_active = test_active || measurement_active;
 
-        let (peak_sample, peak_speaker_idx) = if brir_bands_installed {
+        let (peak_sample, peak_speaker_idx) = if headphone_bands_installed {
             output.fill(0.0);
             (0.0, 0)
         } else {

@@ -148,6 +148,7 @@ smaller.
 | `brir_head_tracking` | — | keep every measured head orientation of the BRIR resident. Unset: follows head tracking (orientations are loaded while it is in use: `head_tracking.osc_address` set with the `osc` source, or the `nx` or `sony` source; a single one otherwise) |
 | `brir_max_length_s` | `2.0` | longest response kept, seconds (`0` = whole responses) |
 | `brir_tail_floor_db` | `60` | decibels below a response's total energy at which its tail is cut |
+| `brir_room_level_db` | `0` | level of the room against the direct sound, decibels (−30 to +6): what each ear receives more than 2.7 ms after its direct sound is scaled by this much above 150 Hz, the bass kept. `0` plays the room as measured; see *Room level* under *Room responses* |
 | `head_tracking.osc_address` | — | OSC address carrying the orientation (empty disables tracking) |
 | `head_tracking.format` | `auto` | `auto` / `quat` / `rotvec` / `euler` |
 | `head_tracking.source` | `osc` | `osc` (the address above), `nx` or `sony` (tracker hardware through the `omniphony-tracker` helper, which the engine starts while one of them is selected with the binaural output; OSC poses are then ignored). A value this build does not know is kept in the file until a source is chosen. Saved with the Save button, like every render setting |
@@ -166,7 +167,7 @@ smaller.
 | `reverb.rt60_low_ratio` | `1.0` | decay time below ~250 Hz as a ratio of `rt60_s` (0.25–4): above 1 the bass lingers (hard walls), below 1 it dies first |
 | `reverb.rt60_high_ratio` | `1.0` | decay time above ~4 kHz as a ratio of `rt60_s` (0.25–4): below 1 the treble dies first (air, soft furnishings), on top of the network's fixed wall damping |
 | `air_absorption` | `true` | distance low-pass on the direct path (HF dies with distance — true outdoors too) |
-| `diffuse_field_eq` | `false` | divide the HRIR set by its own diffuse-field response (third-octave smoothed, ±12 dB, 40 Hz–16 kHz) at build time: removes the measured head's tonal signature, keeps every interaural difference. The bass is equalised with the rest, within the ±12 dB bound and what a short kernel can hold: the built-in KEMAR set comes out flat from 40 Hz up, while a set measured with little bass (some SOFA files) keeps part of its roll-off |
+| `diffuse_field_eq` | `true` | divide the HRIR set by its own diffuse-field response (third-octave smoothed, ±12 dB, 40 Hz–16 kHz) at build time: removes the measured head's tonal signature, keeps every interaural difference. The bass is equalised with the rest, within the ±12 dB bound and what a short kernel can hold: the built-in KEMAR set comes out flat from 40 Hz up, while a set measured with little bass (some SOFA files) keeps part of its roll-off. On by default: without it a measured set keeps the bass tilt its level normalisation gives it (KEMAR: about 8 dB under the 2–12 kHz average) |
 | `sphere_coordinates` | `false` | read room coordinates on the listener's sphere rather than in the room cube: the room's corners are heard where a layout's speakers stand (see *Sphere coordinates* below). Direct path only |
 
 ## Sphere coordinates
@@ -349,6 +350,37 @@ How it renders:
   is the room's. A 22.2 room plays it through its measured LFE loudspeakers,
   low-passed and leveled the same way. Another direct bus (a fixed bed
   speaker) goes to both ears dry, at constant power.
+- **Room level** (`brir_room_level_db`, default `0`): a measured listening
+  room is wetter than the synthetic one. The direct-to-reverberant ratio of
+  the centre loudspeaker, direct sound taken as the first 2.7 ms, is 4.4 dB
+  in the IoSR listening room and 7.7 dB in BBC R&D's System G room, against
+  16.8 dB for the HRTF stage's default reflections and 10.7 dB at their
+  maximum. Most of that room is early reflections (2.7–50 ms; C50 is over
+  20 dB in both), which colour dialogue and blur it (#891), so cutting the
+  tail (`brir_tail_floor_db`) does not dry it. The room level scales, per
+  ear, everything after the direct sound (a 1 ms crossfade 2.7 ms past its
+  onset) above 150 Hz: the room is high-passed with a second-order
+  Butterworth run forward and backward (zero phase, the Linkwitz-Riley
+  magnitude) and that part is scaled, so the room's gain is real at every
+  frequency and goes monotonically from unity in the bass to the set level
+  over the octave or so around 150 Hz (at −6 dB, −0.75 dB at 100 Hz),
+  without a notch. Zero phase because nothing else may turn: in the bass
+  the direct sound and the room are one sum at the ear (a period of 100 Hz
+  is longer than the direct-sound window), and the LFE is fed to both ears
+  beside the convolved loudspeakers. A causal split puts an allpass phase on
+  the room or on the whole response and changes that bass by several
+  decibels at any level but zero; here a level a hair from zero is a hair
+  from the measurement, and the response's bass and the direct sound's
+  treble are as measured. The price is that the room's bass, smoothed by
+  the backward pass, starts a few milliseconds early, inside the
+  direct-sound window: shorter than a period at those frequencies, and some
+  30 dB below the direct sound in the measured sets. The LFE's own
+  level (`binaural_lfe_gain_db`) is untouched by it: the room level leaves
+  the bass at unity, where the LFE and the mains' bass meet. The set
+  keeps the normalisation of the measurement. −6 dB brings the centre's
+  ratio to 9.5 dB (IoSR) and 13.1 dB (System G), −12 dB to 13.4 and
+  17.5 dB. It is applied once, when
+  the set loads: a change reloads it, and it costs nothing per sample.
 - **Head tracking** selects, per loudspeaker, the response measured at the
   head orientation nearest to the tracked one (yaw and pitch; the sets
   measure yaw), blended over a few milliseconds. The first 19 ms of the

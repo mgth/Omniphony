@@ -18,7 +18,7 @@
 
 use crate::crossover::{
     CrossoverBank, CrossoverStates, FirCrossoverBank, FreqBand, LANES, LR4CrossoverBank,
-    LaneStates, compute_bands,
+    LaneStates, compute_bands, compute_bands_without_bass_limits, has_bass_limits,
 };
 use crate::delay_line::IntegerDelay;
 use crate::live_params::{
@@ -54,6 +54,12 @@ pub(super) struct BandSetKey {
     /// The FIR transition ratio; 0 when the engine is not FIR, so a tuning
     /// change of an inactive engine rebuilds nothing.
     fir_ratio: f32,
+    /// Built for the headphones' virtual room (the cascaded binaural mode):
+    /// no speaker's `freq_low` applies there
+    /// ([`compute_bands_without_bass_limits`], #891). Only set when the
+    /// layout declares one, so a layout without bass limits keeps its set
+    /// across a speaker↔headphone switch.
+    virtual_room: bool,
 }
 
 impl BandSetKey {
@@ -67,6 +73,11 @@ impl BandSetKey {
             } else {
                 0.0
             },
+            // The requested mode, not the one still fading out: the set of
+            // the mode being switched to is built while the other fades.
+            virtual_room: live.binaural.output_mode == crate::live_params::OutputMode::Binaural
+                && live.binaural.cascade_active()
+                && has_bass_limits(&topology.speaker_layout),
         }
     }
 }
@@ -93,6 +104,8 @@ pub(super) struct BandSet {
     crossover_filter_states: Vec<Option<CrossoverStates>>,
     unified_table: Option<MultiBandTable>,
     speaker_freq_ranges: Vec<(Option<f32>, Option<f32>)>,
+    /// The cutoffs of `crossover_filter_bank` (empty without one).
+    bank_cutoffs: Vec<f32>,
 }
 
 /// Bands a build can start from. For the topology they were built for, they
@@ -136,6 +149,16 @@ pub(super) struct SpeakerRenderStage {
     /// Build band sets on the render thread, on the frame that needs them —
     /// see [`SpatialRenderer::set_synchronous_stage_builds`].
     pub(super) synchronous_builds: bool,
+    /// An output-mode cross-fade is under way (the requested mode is not the
+    /// active one yet): a set that switches between the headphones' virtual
+    /// room and the speakers' bands ([`BandSetKey::virtual_room`]) waits — in
+    /// the worker's slot, or unbuilt with synchronous builds — until the
+    /// fade-out has handed over, and is installed on the first frame of the
+    /// incoming mode. Installed mid-fade, the virtual room's set would
+    /// silence the speakers' fade-out (their path is held silent on it), and
+    /// the speakers' set would play the headphones' fade-out on bands with
+    /// the speakers' coverage gap. Set by the renderer every frame.
+    pub(super) hold_band_switch: bool,
     /// Merged multi-band cartesian table when all bands use cartesian
     /// evaluators (`None` → per-band path). `pub(super)`: tests force the
     /// per-band path by clearing it.
@@ -198,6 +221,10 @@ pub(super) struct SpeakerRenderStage {
     /// Crossover states for a measurement sweep played as a source
     /// ([`Self::inject_measurement_source`]): a fourth independent source.
     pub(super) measurement_filter_states: Option<CrossoverStates>,
+    /// The cutoffs [`Self::crossover_filter_bank`] splits at (empty without
+    /// one): with the engine and its tuning in the installed key, what tells
+    /// a set's bank to be the same filters (see [`Self::install`]).
+    bank_cutoffs: Vec<f32>,
     /// That sweep's gains, per band, at its fixed position.
     pub(super) measurement_gains: BandGains,
     /// Band samples of the source being mixed: one block per band, refilled
@@ -1609,6 +1636,7 @@ impl SpeakerRenderStage {
             requested: None,
             failed: None,
             worker: BandWorker::spawn(Arc::clone(control), num_speakers, sample_rate),
+            hold_band_switch: false,
             synchronous_builds: false,
             unified_table: None,
             table_caches: Vec::new(),
@@ -1629,6 +1657,7 @@ impl SpeakerRenderStage {
             object_test_prev_gains: BandGains::new(),
             object_test_end_gains: BandGains::new(),
             measurement_filter_states: None,
+            bank_cutoffs: Vec::new(),
             measurement_gains: BandGains::new(),
             crossover_band_scratch: std::array::from_fn(|_| Vec::new()),
             slew_scratch: Vec::new(),
@@ -1685,8 +1714,9 @@ impl SpeakerRenderStage {
     /// on it; the installed one renders on.
     ///
     /// Deliberately does NOT clear the delay lines: those keep their memory
-    /// across topology refreshes (only the crossover filter states reset, as
-    /// their count depends on the new bank).
+    /// across topology refreshes. So do the crossover filter states when the
+    /// new set's bank is the same filters; they reset with a new bank, whose
+    /// shape they depend on (see [`Self::install`]).
     pub(super) fn refresh_for_topology(
         &mut self,
         control: &Arc<RendererControl>,
@@ -1702,7 +1732,21 @@ impl SpeakerRenderStage {
         let synchronous = self.built.is_none() || self.synchronous_builds;
         let needed = current && self.built != Some(wanted);
         let mut publish = None;
+        // The set of the incoming mode, while the outgoing one fades out.
+        let held = self.hold_band_switch
+            && self
+                .built
+                .is_some_and(|built| built.virtual_room != wanted.virtual_room);
         let finished = if let Some(mut slot) = self.worker.try_finished() {
+            if held
+                && needed
+                && let Some(Finished::Set(set)) = slot.as_ref()
+                && set.key == wanted
+            {
+                // Left in the slot: taken on the first frame of the incoming
+                // mode, or retired if the key moves on before.
+                return Ok(false);
+            }
             if let Some(Finished::Set(set)) = slot.as_ref()
                 && set.key == wanted
                 && needed
@@ -1764,6 +1808,10 @@ impl SpeakerRenderStage {
             self.requested = None;
             return Ok(installed);
         }
+        if synchronous && held {
+            // Built on the first frame of the incoming mode instead.
+            return Ok(installed);
+        }
         if synchronous {
             let set = Self::build_band_set(
                 control,
@@ -1815,6 +1863,18 @@ impl SpeakerRenderStage {
     /// from the layout and must agree with the gains follows this one.
     pub(super) fn installed_topology(&self) -> Option<&Arc<RenderTopology>> {
         self.built.and(self.built_topology.as_ref())
+    }
+
+    /// Whether the installed bands are the headphones' virtual room's, which
+    /// lift the speakers' bass limits: never meant for physical speakers.
+    pub(super) fn virtual_room_bands_installed(&self) -> bool {
+        self.built.is_some_and(|key| key.virtual_room)
+    }
+
+    /// Band sets the worker has answered so far, for tests to wait on.
+    #[cfg(test)]
+    pub(super) fn worker_answered(&self) -> usize {
+        self.worker.answered()
     }
 
     /// Whether a band set has been asked of the worker and not answered yet:
@@ -1870,6 +1930,20 @@ impl SpeakerRenderStage {
         use std::mem::swap;
         publish(&mut set.crossover_info);
         self.forget_failure();
+        // A set whose bank is the installed one's filters — same engine,
+        // tuning and cutoffs, as across a speaker↔headphone switch (the
+        // virtual room keeps the speakers' edges) or a layout edit that
+        // moves no cutoff — keeps the installed bank and its filter memory:
+        // a fresh one starts empty, and an FIR bank outputs nothing reliable
+        // for its latency (about 100 ms at an 80 Hz cutoff) before the
+        // programme comes out of it at once. Its own fresh memory goes back
+        // to the worker with the box.
+        let same_bank = self.crossover_filter_bank.is_some()
+            && set.crossover_filter_bank.is_some()
+            && self.built.is_some_and(|key| {
+                key.crossover_type == set.key.crossover_type && key.fir_ratio == set.key.fir_ratio
+            })
+            && self.bank_cutoffs == set.bank_cutoffs;
         // Only the synchronous first install lacks a previous topology.
         let topology = self
             .built_topology
@@ -1877,17 +1951,20 @@ impl SpeakerRenderStage {
         swap(topology, &mut set.topology);
         swap(&mut self.render_bands, &mut set.render_bands);
         swap(&mut self.band_scratches, &mut set.band_scratches);
-        swap(
-            &mut self.crossover_filter_bank,
-            &mut set.crossover_filter_bank,
-        );
-        swap(
-            &mut self.crossover_filter_states,
-            &mut set.crossover_filter_states,
-        );
+        if !same_bank {
+            swap(
+                &mut self.crossover_filter_bank,
+                &mut set.crossover_filter_bank,
+            );
+            swap(
+                &mut self.crossover_filter_states,
+                &mut set.crossover_filter_states,
+            );
+            swap(&mut self.bed_delays, &mut set.bed_delays);
+            swap(&mut self.bank_cutoffs, &mut set.bank_cutoffs);
+        }
         swap(&mut self.unified_table, &mut set.unified_table);
         swap(&mut self.speaker_freq_ranges, &mut set.speaker_freq_ranges);
-        swap(&mut self.bed_delays, &mut set.bed_delays);
         self.built = Some(set.key);
         self.worker.retire(set);
         // Gains kept for the next block are those of the bands being replaced.
@@ -1988,6 +2065,7 @@ impl SpeakerRenderStage {
             same_topology,
             key.crossover_type,
             key.fir_ratio,
+            key.virtual_room,
         )?;
         // The previous bank's delay lines must not leak samples into
         // this one. Prepare silent rings alongside the new filter states.
@@ -2005,6 +2083,10 @@ impl SpeakerRenderStage {
                         .then(|| bank.make_channel_states(channel))
                 })
                 .collect(),
+            None => Vec::new(),
+        };
+        let bank_cutoffs = match &crossover_filter_bank {
+            Some(_) => crossover_info.cutoffs_hz.clone(),
             None => Vec::new(),
         };
         let unified_table = Self::build_unified_table(&render_bands, num_speakers);
@@ -2036,6 +2118,7 @@ impl SpeakerRenderStage {
             crossover_filter_states,
             unified_table,
             speaker_freq_ranges,
+            bank_cutoffs,
         })
     }
 
@@ -2570,6 +2653,7 @@ impl SpeakerRenderStage {
         prev_bands_same_topology: bool,
         crossover_type: CrossoverType,
         fir_transition_ratio: f32,
+        virtual_room: bool,
     ) -> Result<(Vec<BandRenderer>, Option<CrossoverBank>, CrossoverInfo)> {
         // For each new band, the matching previous band (same speaker subset):
         // taken over as it is when the topology is the same, else reused for
@@ -2592,7 +2676,11 @@ impl SpeakerRenderStage {
             }
         };
 
-        let bands = compute_bands(layout);
+        let bands = if virtual_room {
+            compute_bands_without_bass_limits(layout)
+        } else {
+            compute_bands(layout)
+        };
         if bands.len() <= 1 {
             let render_bands = bands
                 .iter()
