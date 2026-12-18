@@ -538,6 +538,7 @@ dedicated address, under `/omniphony`):
 | `brir_head_tracking` | `auto` \| `on` \| `off` | `"auto"` | `brir` (live, reload) | — | `/control/binaural/brir/head_tracking` |
 | `brir_max_length_s` | float [0, 10], step 0.1 | `2` | `brir` (live, reload) | — | `/control/binaural/brir/max_length` |
 | `brir_tail_floor_db` | float [20, 120], step 1 | `60` | `brir` (live, reload) | — | `/control/binaural/brir/tail_floor` |
+| `brir_room_level_db` | float [-30, 6], step 0.5 | `0` | `brir` (live, reload) | — | — |
 | `binaural_unit_scale_m` | float [0.01, 100], step 0.01 | `1` | — | — | `/control/binaural/unit_scale` |
 | `binaural_head_radius_m` | float [0.05, 0.15], step 0.001 | `0.0875` | — | — | `/control/binaural/head_radius` |
 | `binaural_air_absorption` | bool | `true` | — | — | `/control/binaural/air_absorption` |

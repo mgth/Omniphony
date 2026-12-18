@@ -605,6 +605,23 @@ impl StudioSpike {
         ) {
             cmd::control_brir_tail_floor(&self.host, floor);
         }
+        // The registry carries the optimistic value until the echo.
+        let mut room =
+            self.host
+                .read()
+                .option_f64("brir_room_level_db")
+                .unwrap_or_else(|| number(doc, &["brir", "roomLevelDb"], 0.0)) as f32;
+        if widgets::value_slider_help(
+            ui,
+            t("binaural.brirRoomLevel"),
+            "help.binaural.brirRoomLevel",
+            &mut room,
+            -30.0..=6.0,
+            0.5,
+            |v| format!("{v:+.1} dB"),
+        ) {
+            cmd::control_brir_room_level(&self.host, room);
+        }
     }
 
     /// The parametric sources encode their parameters in the source string.

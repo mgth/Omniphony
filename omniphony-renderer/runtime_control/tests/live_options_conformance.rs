@@ -366,6 +366,7 @@ mod registry {
             ("brir_head_tracking", RawOptionValue::Str("on")),
             ("brir_max_length_s", RawOptionValue::Number(1.5)),
             ("brir_tail_floor_db", RawOptionValue::Number(70.0)),
+            ("brir_room_level_db", RawOptionValue::Number(-9.0)),
             ("binaural_unit_scale_m", RawOptionValue::Number(2.0)),
             ("binaural_head_radius_m", RawOptionValue::Number(0.09)),
             ("binaural_air_absorption", RawOptionValue::Bool(false)),
