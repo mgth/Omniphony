@@ -278,11 +278,9 @@ mod tests {
         (max - min) as f32
     }
 
-    /// The equalised KEMAR set is spectrally flat on average across the
-    /// band the kernel length can hold — a 128-tap kernel (2.7 ms at
-    /// 48 kHz) cannot carry a correction finer than a few hundred hertz,
-    /// so the octaves below 1 kHz are only partly corrected; the raw set is
-    /// not flat anywhere.
+    /// The equalised KEMAR set is spectrally flat on average from 300 Hz to
+    /// 12 kHz, where the raw set is not flat anywhere. Its bass, down to
+    /// 40 Hz, is checked by `equalisation_keeps_the_bass_level_with_the_rest`.
     #[test]
     fn equalised_kemar_is_flat_in_the_diffuse_field() {
         let raw = HrirSet::new(&*MeasuredHrirData::saf_kemar_shared(48_000), 48_000);
