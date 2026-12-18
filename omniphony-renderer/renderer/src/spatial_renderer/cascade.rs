@@ -11,15 +11,17 @@
 //! - every rendering option applies (room mapping, distance, spread,
 //!   crossover, ramp modes, backend), exactly as on the physical room —
 //!   except the speakers' bass limits: headphones have none, so no
-//!   speaker's `freq_low` applies to its virtual twin, and the crossover
-//!   only splits where a `freq_high` asks it to (#891). A layout that
-//!   declares a `freq_low` has its bands rebuilt on a speaker↔headphone
-//!   switch, and the speaker path stays silent until its own are back;
+//!   speaker's `freq_low` applies to its virtual twin (#891). The crossover
+//!   splits at the same edges, every virtual speaker in every band below
+//!   its `freq_high`. A layout that declares a `freq_low` has its bands
+//!   rebuilt on a speaker↔headphone switch (on the first frame of the
+//!   incoming mode), and the speaker path stays silent until its own are
+//!   back;
 //! - the per-speaker live params (gain / mute / delay rows in Studio) drive
 //!   the virtual speakers one-for-one;
 //! - delay-line and crossover state carry over seamlessly across
-//!   speaker↔headphone switches on a layout without bass limits (same
-//!   stage, same width, same bands);
+//!   speaker↔headphone switches (same stage, same width, same crossover
+//!   bank, whose filter memory a rebuild of the bands keeps);
 //! - the per-object monitoring outputs index the app layout, so the object
 //!   meters stay valid in cascade mode.
 //!

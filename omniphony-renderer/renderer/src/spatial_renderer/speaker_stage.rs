@@ -104,6 +104,8 @@ pub(super) struct BandSet {
     crossover_filter_states: Vec<Option<CrossoverStates>>,
     unified_table: Option<MultiBandTable>,
     speaker_freq_ranges: Vec<(Option<f32>, Option<f32>)>,
+    /// The cutoffs of `crossover_filter_bank` (empty without one).
+    bank_cutoffs: Vec<f32>,
 }
 
 /// Bands a build can start from. For the topology they were built for, they
@@ -220,12 +222,10 @@ pub(super) struct SpeakerRenderStage {
     /// Crossover states for a measurement sweep played as a source
     /// ([`Self::inject_measurement_source`]): a fourth independent source.
     pub(super) measurement_filter_states: Option<CrossoverStates>,
-    /// The channels that held crossover filter memory when a set without a
-    /// bank (the virtual room's single band, a BRIR set's) replaced one with
-    /// a bank: no channel is filtered on it, so [`Self::filtered_channels`]
-    /// reports these instead, and the next set with a bank comes with their
-    /// memory rather than allocating it on the render thread.
-    bankless_filtered: Range<usize>,
+    /// The cutoffs [`Self::crossover_filter_bank`] splits at (empty without
+    /// one): with the engine and its tuning in the installed key, what tells
+    /// a set's bank to be the same filters (see [`Self::install`]).
+    bank_cutoffs: Vec<f32>,
     /// That sweep's gains, per band, at its fixed position.
     pub(super) measurement_gains: BandGains,
     /// Band samples of the source being mixed: one block per band, refilled
@@ -1658,7 +1658,7 @@ impl SpeakerRenderStage {
             object_test_prev_gains: BandGains::new(),
             object_test_end_gains: BandGains::new(),
             measurement_filter_states: None,
-            bankless_filtered: 0..0,
+            bank_cutoffs: Vec::new(),
             measurement_gains: BandGains::new(),
             crossover_band_scratch: std::array::from_fn(|_| Vec::new()),
             slew_scratch: Vec::new(),
@@ -1732,12 +1732,11 @@ impl SpeakerRenderStage {
         let synchronous = self.built.is_none() || self.synchronous_builds;
         let needed = current && self.built != Some(wanted);
         let mut publish = None;
-        // The set of the incoming mode, while the outgoing one fades out:
-        // one that switches between headphone-only bands (the virtual
-        // room's, a BRIR set's loudspeakers') and the speakers'.
+        // The set of the incoming mode, while the outgoing one fades out.
         let held = self.hold_band_switch
-            && self.built.is_some()
-            && self.headphone_bands_installed() != (wanted.virtual_room || topology.brir_layout);
+            && self
+                .built
+                .is_some_and(|built| built.virtual_room != wanted.virtual_room);
         let finished = if let Some(mut slot) = self.worker.try_finished() {
             if held
                 && needed
@@ -1872,13 +1871,6 @@ impl SpeakerRenderStage {
         self.built.is_some_and(|key| key.virtual_room)
     }
 
-    /// Whether the installed bands are only ever meant for the headphones:
-    /// the virtual room's, or a BRIR set's loudspeakers'.
-    pub(super) fn headphone_bands_installed(&self) -> bool {
-        self.virtual_room_bands_installed()
-            || self.installed_topology().is_some_and(|t| t.brir_layout)
-    }
-
     /// Band sets the worker has answered so far, for tests to wait on.
     #[cfg(test)]
     pub(super) fn worker_answered(&self) -> usize {
@@ -1904,9 +1896,6 @@ impl SpeakerRenderStage {
     /// is the objects; a channel that starts being filtered later gets its
     /// memory on its first block, as before.
     fn filtered_channels(&self) -> Range<usize> {
-        if self.crossover_filter_bank.is_none() {
-            return self.bankless_filtered.clone();
-        }
         match self
             .crossover_filter_states
             .iter()
@@ -1941,7 +1930,20 @@ impl SpeakerRenderStage {
         use std::mem::swap;
         publish(&mut set.crossover_info);
         self.forget_failure();
-        let filtered = self.filtered_channels();
+        // A set whose bank is the installed one's filters — same engine,
+        // tuning and cutoffs, as across a speaker↔headphone switch (the
+        // virtual room keeps the speakers' edges) or a layout edit that
+        // moves no cutoff — keeps the installed bank and its filter memory:
+        // a fresh one starts empty, and an FIR bank outputs nothing reliable
+        // for its latency (about 100 ms at an 80 Hz cutoff) before the
+        // programme comes out of it at once. Its own fresh memory goes back
+        // to the worker with the box.
+        let same_bank = self.crossover_filter_bank.is_some()
+            && set.crossover_filter_bank.is_some()
+            && self.built.is_some_and(|key| {
+                key.crossover_type == set.key.crossover_type && key.fir_ratio == set.key.fir_ratio
+            })
+            && self.bank_cutoffs == set.bank_cutoffs;
         // Only the synchronous first install lacks a previous topology.
         let topology = self
             .built_topology
@@ -1949,20 +1951,20 @@ impl SpeakerRenderStage {
         swap(topology, &mut set.topology);
         swap(&mut self.render_bands, &mut set.render_bands);
         swap(&mut self.band_scratches, &mut set.band_scratches);
-        swap(
-            &mut self.crossover_filter_bank,
-            &mut set.crossover_filter_bank,
-        );
-        swap(
-            &mut self.crossover_filter_states,
-            &mut set.crossover_filter_states,
-        );
+        if !same_bank {
+            swap(
+                &mut self.crossover_filter_bank,
+                &mut set.crossover_filter_bank,
+            );
+            swap(
+                &mut self.crossover_filter_states,
+                &mut set.crossover_filter_states,
+            );
+            swap(&mut self.bed_delays, &mut set.bed_delays);
+            swap(&mut self.bank_cutoffs, &mut set.bank_cutoffs);
+        }
         swap(&mut self.unified_table, &mut set.unified_table);
         swap(&mut self.speaker_freq_ranges, &mut set.speaker_freq_ranges);
-        swap(&mut self.bed_delays, &mut set.bed_delays);
-        if self.crossover_filter_bank.is_none() {
-            self.bankless_filtered = filtered;
-        }
         self.built = Some(set.key);
         self.worker.retire(set);
         // Gains kept for the next block are those of the bands being replaced.
@@ -2083,6 +2085,10 @@ impl SpeakerRenderStage {
                 .collect(),
             None => Vec::new(),
         };
+        let bank_cutoffs = match &crossover_filter_bank {
+            Some(_) => crossover_info.cutoffs_hz.clone(),
+            None => Vec::new(),
+        };
         let unified_table = Self::build_unified_table(&render_bands, num_speakers);
         let band_scratches = render_bands.iter().map(BandRenderer::new_scratch).collect();
         let speaker_freq_ranges = layout
@@ -2112,6 +2118,7 @@ impl SpeakerRenderStage {
             crossover_filter_states,
             unified_table,
             speaker_freq_ranges,
+            bank_cutoffs,
         })
     }
 

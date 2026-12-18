@@ -35,10 +35,13 @@ pub fn compute_bands(layout: &SpeakerLayout) -> Vec<FreqBand> {
 /// `freq_low` says, so no band below the highest `freq_high` can be a coverage gap
 /// (#891). `freq_high` still holds: a subwoofer declared up to 80 Hz stays a
 /// low-band speaker, and does not become a full-range source the panner would place
-/// mid and high frequencies on. A layout whose speakers declare no `freq_high` gets
-/// the single all-inclusive band, so no crossover at all. The band above the highest
-/// `freq_high` is still a gap when every spatializable speaker declares one, as on
-/// the speakers: it is the treble, not the bass.
+/// mid and high frequencies on. The band above the highest `freq_high` is still a
+/// gap when every spatializable speaker declares one, as on the speakers: it is the
+/// treble, not the bass.
+///
+/// The band edges are the speakers' own, `freq_low` included: only who covers each
+/// band changes. The crossover bank is then the same filters on the speakers and on
+/// the headphones, and its filter memory carries over a switch between them.
 pub fn compute_bands_without_bass_limits(layout: &SpeakerLayout) -> Vec<FreqBand> {
     compute_bands_with(layout, false)
 }
@@ -59,7 +62,7 @@ fn compute_bands_with(layout: &SpeakerLayout, bass_limits: bool) -> Vec<FreqBand
         .speakers
         .iter()
         .filter(|s| s.spatialize)
-        .flat_map(|speaker| [freq_low(speaker), speaker.freq_high])
+        .flat_map(|speaker| [speaker.freq_low, speaker.freq_high])
         .flatten()
         .collect();
 
@@ -220,8 +223,8 @@ mod tests {
     }
 
     /// Headphones (#891): the bass a speaker's `freq_low` leaves out must not
-    /// fall into a band no speaker covers. Every speaker reaches 0 Hz, so a
-    /// layout of mains declared from 80 Hz is one full-range band.
+    /// fall into a band no speaker covers. Every speaker reaches 0 Hz, in
+    /// bands split where the speakers' are.
     #[test]
     fn without_bass_limits_every_speaker_reaches_0_hz() {
         let mains = layout(vec![
@@ -236,9 +239,11 @@ mod tests {
             "the speaker room has the gap below 80 Hz"
         );
         let bands = compute_bands_without_bass_limits(&mains);
-        assert_eq!(bands.len(), 1);
-        assert_eq!((bands[0].low_hz, bands[0].high_hz), (0.0, f32::INFINITY));
-        assert_eq!(bands[0].speaker_indices, vec![0, 1, 2]);
+        let edges = |bands: &[super::FreqBand]| -> Vec<_> {
+            bands.iter().map(|b| (b.low_hz, b.high_hz)).collect()
+        };
+        assert_eq!(edges(&bands), edges(&with_limits), "the speakers' edges");
+        assert!(bands.iter().all(|b| b.speaker_indices == vec![0, 1, 2]));
     }
 
     /// `freq_high` still holds without bass limits: a subwoofer stays a
@@ -262,7 +267,8 @@ mod tests {
             summary,
             vec![
                 (0.0, 120.0, vec![0, 1, 2, 3]),
-                (120.0, 2000.0, vec![0, 1, 3]),
+                (120.0, 250.0, vec![0, 1, 3]),
+                (250.0, 2000.0, vec![0, 1, 3]),
                 (2000.0, f32::INFINITY, vec![0, 1]),
             ]
         );
