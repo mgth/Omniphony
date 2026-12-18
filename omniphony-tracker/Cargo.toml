@@ -5,7 +5,7 @@
 
 [package]
 name = "omniphony-tracker"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.89"
 license = "GPL-3.0-or-later"
