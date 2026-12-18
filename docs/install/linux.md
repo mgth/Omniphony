@@ -69,8 +69,8 @@ same install by hand.
 
 The engine and the bridge must come from matching releases: the 0.8.0 engine
 loads a 0.9.x or 0.10.x bridge (both built against `bridge_api` 0.6), and
-refuses a bridge built against any other `bridge_api`, older or newer. When a newer
-release is out, take the versions its release notes pair together.
+refuses a bridge built against any other `bridge_api`, older or newer. When a
+newer release is out, take the versions its release notes pair together.
 
 The bridge zip holds one library per codec family:
 `libharletty_dolby_bridge.so`, `libharletty_dts_bridge.so` and
