@@ -3592,6 +3592,21 @@ fn brir_auto_follows_head_tracking_in_use_helper_sources_included() {
     assert_eq!(orientations(Some(false), Osc, Some("/rotation")), FrontOnly);
 }
 
+/// The BRIR load-time choices the live params hold reach the loader: a
+/// change of any of them is a new key, and so a reload.
+#[test]
+fn brir_load_options_carry_the_live_load_choices() {
+    let control = test_support::fixture_control();
+    let mut live = control.live.write();
+    live.binaural.brir.max_length_s = 0.7;
+    live.binaural.brir.tail_floor_db = 45.0;
+    live.binaural.brir.room_level_db = -9.0;
+    let opts = cascade::brir_load_options(&live.binaural);
+    assert_eq!(opts.max_length_s, 0.7);
+    assert_eq!(opts.tail_floor_db, 45.0);
+    assert_eq!(opts.room_level_db, -9.0);
+}
+
 /// A renderer on the 7.1.4 layout with a resident BRIR set of the 7.1
 /// horizontal loudspeakers (SOFA azimuths, left positive), selected as the
 /// headphone source and reported loaded the way a real load reports it.

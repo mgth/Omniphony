@@ -601,6 +601,9 @@ pub struct BrirLiveParams {
     pub max_length_s: f32,
     /// Decibels below a response's total energy at which its tail is cut.
     pub tail_floor_db: f32,
+    /// Level of the room against the direct sound, decibels, above
+    /// [`crate::binaural::brir::ROOM_SPLIT_HZ`] (`0` = as measured).
+    pub room_level_db: f32,
 }
 
 impl Default for BrirLiveParams {
@@ -610,6 +613,7 @@ impl Default for BrirLiveParams {
             head_tracking: None,
             max_length_s: d.max_length_s,
             tail_floor_db: d.tail_floor_db,
+            room_level_db: d.room_level_db,
         }
     }
 }

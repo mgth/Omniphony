@@ -17,6 +17,10 @@
 //! * resamples to the engine rate with the crate's own windowed-sinc kernel
 //!   (the SOFA reader's resampler works on a misread shape for
 //!   `MultiSpeakerBRIR`, see below);
+//! * when [`BrirLoadOptions::room_level_db`] is not zero, scales the room —
+//!   what each ear receives after its direct sound — above
+//!   [`ROOM_SPLIT_HZ`], leaving the direct sound and the room's bass as
+//!   measured (see [`scale_room`]);
 //! * normalises the set so the mean direct-sound energy is one, the same
 //!   scale as an HRIR set, so switching between the two keeps the level.
 //!
@@ -82,6 +86,14 @@ const SAME_POINT_M: f32 = 0.01;
 const SAME_ANGLE_DEG: f32 = 0.05;
 /// Below this peak a set is silence (the HRIR loader's bound).
 const SILENT_PEAK: f32 = 1e-9;
+/// Crossover of the room level, Hz: [`BrirLoadOptions::room_level_db`]
+/// applies above it. The bass of a room cannot be told from the direct sound
+/// in time (a period of 100 Hz is longer than the direct-sound window) and
+/// does not mask speech; it is what gives a measured room its weight. The
+/// synthetic reflections are high-passed at the same frequency (#1049).
+pub const ROOM_SPLIT_HZ: f32 = 150.0;
+/// Raised-cosine crossfade from the direct sound to the room, seconds.
+const ROOM_FADE_S: f32 = 0.001;
 
 /// Which measured head orientations to keep.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,6 +118,11 @@ pub struct BrirLoadOptions {
     /// Tail cut: decibels below the response's total energy at which the
     /// remaining tail is dropped (Schroeder backward integration).
     pub tail_floor_db: f32,
+    /// Level of the room against the direct sound, decibels: what each ear
+    /// receives after its direct sound ([`HRIR_SPAN_S`] from its onset) is
+    /// scaled by this much above [`ROOM_SPLIT_HZ`]. `0` keeps the
+    /// measurement as it is; a negative value dries the room (#891).
+    pub room_level_db: f32,
 }
 
 impl Default for BrirLoadOptions {
@@ -114,6 +131,7 @@ impl Default for BrirLoadOptions {
             orientations: OrientationSelection::All,
             max_length_s: 2.0,
             tail_floor_db: 60.0,
+            room_level_db: 0.0,
         }
     }
 }
@@ -547,6 +565,58 @@ fn tail_cut(ir: &[f32], floor_db: f32) -> usize {
     1
 }
 
+/// Scale the room of one ear's response by `gain` above [`ROOM_SPLIT_HZ`].
+///
+/// The response is split at its direct sound: `w` is one up to
+/// [`HRIR_SPAN_S`] after the onset (the window [`BrirSet::finish`]
+/// normalises on), falls over [`ROOM_FADE_S`] and is zero after, and the
+/// room is `r = (1 − w)·h`. The room is replaced by
+/// `g·r + (1 − g)·LP(r)`, `LP` a causal fourth-order Linkwitz-Riley
+/// low-pass at [`ROOM_SPLIT_HZ`]: unity below the split, `g` above it.
+/// Causal, so nothing ahead of the room changes: the direct sound is kept
+/// sample for sample. `scratch` holds the low-passed room between calls.
+fn scale_room(ir: &mut [f32], gain: f32, rate: u32, scratch: &mut Vec<f64>) {
+    let start = onset(ir) + (HRIR_SPAN_S * rate as f32).ceil() as usize;
+    if start >= ir.len() {
+        return;
+    }
+    let fade = ((ROOM_FADE_S * rate as f32).round() as usize).max(1);
+    let room = |k: usize, x: f32| -> f64 {
+        let i = k - start;
+        let w = if i < fade {
+            0.5 + 0.5 * (std::f64::consts::PI * (i + 1) as f64 / (fade + 1) as f64).cos()
+        } else {
+            0.0
+        };
+        x as f64 * (1.0 - w)
+    };
+    // Two cascaded Butterworth sections (LR4), transposed direct form II in
+    // double precision: a pole pair this close to DC wants it.
+    let c = crate::dsp::iir::BiquadCoeffs::butterworth2_lp(ROOM_SPLIT_HZ, rate).0;
+    let [b0, b1, b2, a1, a2] = c.map(f64::from);
+    scratch.clear();
+    scratch.extend(
+        ir[start..]
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| room(start + i, x)),
+    );
+    for _ in 0..2 {
+        let (mut z1, mut z2) = (0.0f64, 0.0f64);
+        for x in scratch.iter_mut() {
+            let y = b0 * *x + z1;
+            z1 = b1 * *x - a1 * y + z2;
+            z2 = b2 * *x - a2 * y;
+            *x = y;
+        }
+    }
+    let g = gain as f64;
+    for (i, (x, &lp)) in ir[start..].iter_mut().zip(scratch.iter()).enumerate() {
+        let r = room(start + i, *x);
+        *x = (*x as f64 - r + g * r + (1.0 - g) * lp) as f32;
+    }
+}
+
 /// Apply a raised-cosine fade over the last `fade` samples of `ir`.
 fn fade_out(ir: &mut [f32], fade: usize) {
     let n = ir.len();
@@ -962,7 +1032,8 @@ fn common_lead(pairs: &[BrirPair]) -> usize {
 impl BrirSet {
     /// Make an extracted room renderable at `engine_rate`: drop the silence
     /// common to the set, cut each tail under `opts` with a short fade,
-    /// resample, and normalise to unit mean direct-sound energy (see the
+    /// resample, scale the room by `opts.room_level_db`, and normalise to
+    /// unit mean direct-sound energy (see the
     /// module doc). `opts.orientations` is not consulted: the room holds the
     /// orientations it was extracted with. A set that comes out silent is
     /// refused rather than rendered.
@@ -1005,32 +1076,42 @@ impl BrirSet {
         };
         let kernel =
             (file_rate != engine_rate).then(|| ResampleKernel::new(file_rate, engine_rate));
+        // Exactly zero keeps the measurement untouched, bit for bit.
+        let room_gain = (opts.room_level_db != 0.0 && opts.room_level_db.is_finite())
+            .then(|| 10f32.powf(opts.room_level_db / 20.0));
         let pairs: Vec<BrirPair> = crate::background_pool::install(|| {
             pairs
                 .into_par_iter()
-                .map_init(Vec::new, |buf, mut p| {
-                    p.left.drain(..lead.min(p.left.len()));
-                    p.right.drain(..lead.min(p.right.len()));
-                    // The fade lies beyond the cut point, so what is faded is
-                    // already below the floor; a length bound is a hard limit
-                    // and may fade audible content instead.
-                    let cut = tail_cut(&p.left, opts.tail_floor_db)
-                        .max(tail_cut(&p.right, opts.tail_floor_db));
-                    let keep = (cut + fade).min(max_len).max(1);
-                    p.left.resize(keep, 0.0);
-                    p.right.resize(keep, 0.0);
-                    fade_out(&mut p.left, fade);
-                    fade_out(&mut p.right, fade);
-                    if let Some(k) = &kernel {
-                        k.resample_into(&p.left, buf);
-                        p.left.clear();
-                        p.left.extend_from_slice(buf);
-                        k.resample_into(&p.right, buf);
-                        p.right.clear();
-                        p.right.extend_from_slice(buf);
-                    }
-                    p
-                })
+                .map_init(
+                    || (Vec::new(), Vec::new()),
+                    |(buf, room), mut p| {
+                        p.left.drain(..lead.min(p.left.len()));
+                        p.right.drain(..lead.min(p.right.len()));
+                        // The fade lies beyond the cut point, so what is faded is
+                        // already below the floor; a length bound is a hard limit
+                        // and may fade audible content instead.
+                        let cut = tail_cut(&p.left, opts.tail_floor_db)
+                            .max(tail_cut(&p.right, opts.tail_floor_db));
+                        let keep = (cut + fade).min(max_len).max(1);
+                        p.left.resize(keep, 0.0);
+                        p.right.resize(keep, 0.0);
+                        fade_out(&mut p.left, fade);
+                        fade_out(&mut p.right, fade);
+                        if let Some(k) = &kernel {
+                            k.resample_into(&p.left, buf);
+                            p.left.clear();
+                            p.left.extend_from_slice(buf);
+                            k.resample_into(&p.right, buf);
+                            p.right.clear();
+                            p.right.extend_from_slice(buf);
+                        }
+                        if let Some(g) = room_gain {
+                            scale_room(&mut p.left, g, engine_rate, room);
+                            scale_room(&mut p.right, g, engine_rate, room);
+                        }
+                        p
+                    },
+                )
                 .collect()
         });
 
@@ -2226,6 +2307,7 @@ mod tests {
             max_length_s: 0.0,
             tail_floor_db: 60.0,
             orientations: OrientationSelection::All,
+            ..Default::default()
         };
         let set = BrirSet::from_raw(&s.raw(), 48000, &opts).unwrap();
         let taps = set.max_taps();
@@ -2250,6 +2332,78 @@ mod tests {
         };
         let set = BrirSet::from_raw(&s.raw(), 48000, &bounded).unwrap();
         assert_eq!(set.max_taps(), 4800);
+    }
+
+    /// Energy of `x` between `lo` and `hi` Hz at 48 kHz.
+    fn band_energy(x: &[f32], lo: f64, hi: f64) -> f64 {
+        let n = x.len().next_power_of_two();
+        let fft = realfft::RealFftPlanner::<f64>::new().plan_fft_forward(n);
+        let mut buf = fft.make_input_vec();
+        for (d, &v) in buf.iter_mut().zip(x) {
+            *d = v as f64;
+        }
+        let mut spec = fft.make_output_vec();
+        fft.process(&mut buf, &mut spec).unwrap();
+        let bin = 48_000.0 / n as f64;
+        spec.iter()
+            .enumerate()
+            .filter(|(k, _)| (lo..hi).contains(&(*k as f64 * bin)))
+            .map(|(_, c)| c.norm_sqr())
+            .sum()
+    }
+
+    #[test]
+    fn room_level_scales_the_room_above_the_split_and_keeps_the_direct_sound() {
+        // Half a second of broadband room behind an impulse of direct sound.
+        let s = multi_speaker(&[0.0], &[0.0], 24_000, 48_000.0, 0.3);
+        let load = |room_level_db| {
+            let opts = BrirLoadOptions {
+                max_length_s: 0.0,
+                tail_floor_db: 120.0,
+                room_level_db,
+                ..Default::default()
+            };
+            BrirSet::from_raw(&s.raw(), 48_000, &opts).unwrap()
+        };
+        let (measured, dried) = (load(0.0), load(-20.0));
+        for ear in 0..2 {
+            let pick = |set: &BrirSet| -> Vec<f32> {
+                let p = set.pair(0, 0);
+                if ear == 0 {
+                    p.left.clone()
+                } else {
+                    p.right.clone()
+                }
+            };
+            let (a, b) = (pick(&measured), pick(&dried));
+            assert_eq!(a.len(), b.len());
+            // The direct sound, and so the normalisation, is untouched.
+            let direct = onset(&a) + (HRIR_SPAN_S * 48_000.0).ceil() as usize;
+            assert_eq!(a[..direct], b[..direct], "ear {ear}: direct sound kept");
+            // The room past the crossfade is 20 dB down above the split; all
+            // of it (the low-pass carries the bass of its first milliseconds
+            // later) is as measured well below it.
+            let past_fade = direct + (ROOM_FADE_S * 48_000.0).round() as usize;
+            let db_from = |from: usize, lo, hi| {
+                10.0 * (band_energy(&b[from..], lo, hi) / band_energy(&a[from..], lo, hi)).log10()
+            };
+            let db = |lo, hi| db_from(past_fade, lo, hi);
+            let high = db(1_000.0, 16_000.0);
+            assert!(
+                (high + 20.0).abs() < 0.5,
+                "ear {ear}: room above the split {high:.2} dB"
+            );
+            let mid = db(400.0, 1_000.0);
+            assert!(
+                (mid + 20.0).abs() < 1.5,
+                "ear {ear}: room at 400 Hz-1 kHz {mid:.2} dB"
+            );
+            let low = db_from(direct, 20.0, 50.0);
+            assert!(
+                low.abs() < 1.0,
+                "ear {ear}: room below the split {low:.2} dB"
+            );
+        }
     }
 
     #[test]

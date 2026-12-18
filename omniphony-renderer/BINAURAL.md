@@ -113,6 +113,7 @@ smaller.
 | `brir_head_tracking` | — | keep every measured head orientation of the BRIR resident. Unset: follows head tracking (orientations are loaded while it is in use: `head_tracking.osc_address` set with the `osc` source, or the `nx` or `sony` source; a single one otherwise) |
 | `brir_max_length_s` | `2.0` | longest response kept, seconds (`0` = whole responses) |
 | `brir_tail_floor_db` | `60` | decibels below a response's total energy at which its tail is cut |
+| `brir_room_level_db` | `0` | level of the room against the direct sound, decibels (−30 to +6): what each ear receives more than 2.7 ms after its direct sound is scaled by this much above 150 Hz, the bass kept. `0` plays the room as measured; see *Room level* under *Room responses* |
 | `head_tracking.osc_address` | — | OSC address carrying the orientation (empty disables tracking) |
 | `head_tracking.format` | `auto` | `auto` / `quat` / `rotvec` / `euler` |
 | `head_tracking.source` | `osc` | `osc` (the address above), `nx` or `sony` (tracker hardware through the `omniphony-tracker` helper, which the engine starts while one of them is selected with the binaural output; OSC poses are then ignored). A value this build does not know is kept in the file until a source is chosen. Saved with the Save button, like every render setting |
@@ -308,6 +309,21 @@ How it renders:
 - **Nothing else is added**: no ITD model, air absorption, reflections or
   reverb — they are in the measurement. The LFE keeps its direct feed to
   both ears.
+- **Room level** (`brir_room_level_db`, default `0`): a measured listening
+  room is wetter than the synthetic one. The direct-to-reverberant ratio of
+  the centre loudspeaker, direct sound taken as the first 2.7 ms, is 4.4 dB
+  in the IoSR listening room and 7.7 dB in BBC R&D's System G room, against
+  16.8 dB for the HRTF stage's default reflections and 10.7 dB at their
+  maximum. Most of that room is early reflections (2.7–50 ms; C50 is over
+  20 dB in both), which colour dialogue and blur it (#891), so cutting the
+  tail (`brir_tail_floor_db`) does not dry it. A negative room level scales,
+  per ear, everything after the direct sound (a 1 ms crossfade 2.7 ms past
+  its onset) above 150 Hz, with a causal fourth-order Linkwitz-Riley split:
+  the direct sound is kept sample for sample, and the room's bass, which
+  cannot be told from the direct sound in time and does not mask speech, is
+  kept as measured. −6 dB brings the centre's ratio to 9.8 dB (IoSR) and
+  13.5 dB (System G), −12 dB to 13.9 and 18.3 dB. It is applied once, when
+  the set loads: a change reloads it, and it costs nothing per sample.
 - **Head tracking** selects, per loudspeaker, the response measured at the
   head orientation nearest to the tracked one (yaw and pitch; the sets
   measure yaw), blended over a few milliseconds. The first 19 ms of the

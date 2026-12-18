@@ -1044,6 +1044,7 @@ mod tests {
                         brir_head_tracking: Some(false),
                         brir_max_length_s: Some(1.5),
                         brir_tail_floor_db: Some(200.0),
+                        brir_room_level_db: Some(-9.0),
                         head_tracking: Some(renderer::config::HeadTrackingConfig {
                             osc_address: Some("/rotation".into()),
                             format: Some("euler".into()),
