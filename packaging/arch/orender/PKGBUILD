@@ -11,7 +11,7 @@
 # renders PCM input; the bridge adds compressed/object-audio decoding.
 
 pkgname=orender
-pkgver=0.7.0
+pkgver=0.8.0
 pkgrel=1
 pkgdesc="Omniphony spatial audio engine (orender CLI + liborender.so + head-tracker helper)"
 arch=('x86_64')
@@ -30,7 +30,7 @@ options=('!lto')
 # orender_engine's layouts search list (virtual_bed.rs) — a dead path on user
 # machines; the packaged /usr/share/orender/layouts candidate is used instead.
 source=("omniphony-$pkgver.tar.gz::https://github.com/mgth/Omniphony/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('ad1a093ddbd83e71ed6182a49009f66b7b5c421efdd25915cc72451c33844f38')
+sha256sums=('ab89038720132f8346f72bc78bd15cda93ee312d0b14966ff15959801f5cd797')
 
 # Workspace inside the extracted Omniphony source tree.
 _src="Omniphony-$pkgver"
