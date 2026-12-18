@@ -8,16 +8,16 @@ Other systems: [Windows](windows.md) · [macOS](macos.md).
 
 ## The installer
 
-`omniphony-v0.7.0-linux-x86_64.tar.gz`, on the
-[v0.7.0](https://github.com/mgth/Omniphony/releases/tag/v0.7.0) release page,
+`omniphony-v0.8.0-linux-x86_64.tar.gz`, on the
+[v0.8.0](https://github.com/mgth/Omniphony/releases/tag/v0.8.0) release page,
 holds the player, the engine and Studio of that release in one download, and
 puts each where the others look for it. It needs no root and writes no config
 file. It runs on any x86_64 distribution with glibc 2.38 or newer and
 PipeWire.
 
 ```bash
-tar -xzf ~/Downloads/omniphony-v0.7.0-linux-x86_64.tar.gz
-cd omniphony-v0.7.0-linux-x86_64
+tar -xzf ~/Downloads/omniphony-v0.8.0-linux-x86_64.tar.gz
+cd omniphony-v0.8.0-linux-x86_64
 ./install.sh
 ```
 
@@ -63,12 +63,12 @@ same install by hand.
 
 | Piece | Asset | From |
 | --- | --- | --- |
-| Player, with the engine inside | `mpv-omniphony-v0.7.0-linux-x86_64.zip` (Ubuntu 24.04) or `mpv-omniphony-v0.7.0-linux-x86_64.AppImage` | [mpv-v0.7.0](https://github.com/mgth/Omniphony/releases/tag/mpv-v0.7.0) |
-| Decoder bridge | `harletty-bridge-v0.9.0-linux-x86_64.zip` | [harletty v0.9.0](https://github.com/harletty/harletty-bridge/releases/tag/v0.9.0) |
-| Studio (optional) | `omniphony-studio-egui_0.7.0_amd64.deb`, `omniphony-studio-egui_0.7.0_x86_64.AppImage` or `omniphony-studio-egui-v0.7.0-linux-x86_64.tar.gz` | [v0.7.0](https://github.com/mgth/Omniphony/releases/tag/v0.7.0) |
+| Player, with the engine inside | `mpv-omniphony-v0.8.0-linux-x86_64.zip` (Ubuntu 24.04) or `mpv-omniphony-v0.8.0-linux-x86_64.AppImage` | [mpv-v0.8.0](https://github.com/mgth/Omniphony/releases/tag/mpv-v0.8.0) |
+| Decoder bridge | `harletty-bridge-v0.10.0-linux-x86_64.zip` | [harletty v0.10.0](https://github.com/harletty/harletty-bridge/releases/tag/v0.10.0) |
+| Studio (optional) | `omniphony-studio-egui_0.8.0_amd64.deb`, `omniphony-studio-egui_0.8.0_x86_64.AppImage` or `omniphony-studio-egui-v0.8.0-linux-x86_64.tar.gz` | [v0.8.0](https://github.com/mgth/Omniphony/releases/tag/v0.8.0) |
 
-The engine and the bridge must come from matching releases: the 0.7.0 engine
-loads only a 0.9.x bridge, and refuses older and newer ones. When a newer
+The engine and the bridge must come from matching releases: the 0.8.0 engine
+loads a 0.9.x or 0.10.x bridge (`bridge_api` 0.6), and refuses older ones. When a newer
 release is out, take the versions its release notes pair together.
 
 The bridge zip holds one library per codec family:
@@ -107,7 +107,7 @@ looks. The Studio prebuilts work as they are. The bridge prebuilt needs glibc
 
 ```bash
 mkdir -p ~/omniphony && cd ~/omniphony
-unzip ~/Downloads/mpv-omniphony-v0.7.0-linux-x86_64.zip
+unzip ~/Downloads/mpv-omniphony-v0.8.0-linux-x86_64.zip
 ```
 
 The folder now holds `mpv`, `liborender.so.0` (the engine), `orender.h` and a
@@ -127,7 +127,7 @@ sudo apt install mpv
 The first line names the engine and where it came from:
 
 ```text
-orender: loaded liborender ABI 0.12 0.7.0 … from /home/you/omniphony/liborender.so.0 (next to mpv)
+orender: loaded liborender ABI 0.12 0.8.0 … from /home/you/omniphony/liborender.so.0 (next to mpv)
 ```
 
 The text in the last brackets says which copy was loaded. `(next to mpv)` is
@@ -142,7 +142,7 @@ it finds next to the player, so no configuration is needed:
 
 ```bash
 cd ~/omniphony
-unzip ~/Downloads/harletty-bridge-v0.9.0-linux-x86_64.zip
+unzip ~/Downloads/harletty-bridge-v0.10.0-linux-x86_64.zip
 ```
 
 That adds three libraries, one per codec family:
@@ -174,7 +174,7 @@ render:
 - Delete the old `libharletty_bridge.so`. The engine refuses it, says so, and
   loads the others, but it has no use left.
 - A `render.bridge_path` that still names `libharletty_bridge.so` keeps
-  working in 0.7.0: the engine loads the family libraries found in the same
+  working in 0.8.0: the engine loads the family libraries found in the same
   folder in its place, and the next Save writes them as `render.bridge_paths`.
   Removing the line, so that the engine finds them on its own, works too.
 
@@ -241,7 +241,7 @@ the engine inside mpv over OSC.
 Take one of the three forms. The deb, on Debian and Ubuntu:
 
 ```bash
-sudo apt install ~/Downloads/omniphony-studio-egui_0.7.0_amd64.deb
+sudo apt install ~/Downloads/omniphony-studio-egui_0.8.0_amd64.deb
 ```
 
 The AppImage: make it executable and run it. Or the archive, which runs from
@@ -249,7 +249,7 @@ its folder:
 
 ```bash
 mkdir -p ~/omniphony/studio && cd ~/omniphony/studio
-tar xzf ~/Downloads/omniphony-studio-egui-v0.7.0-linux-x86_64.tar.gz --strip-components=1
+tar xzf ~/Downloads/omniphony-studio-egui-v0.8.0-linux-x86_64.tar.gz --strip-components=1
 ```
 
 1. Start the player first: `~/omniphony/mpv --ad=orender film.mkv`. With the
@@ -283,7 +283,7 @@ by `:` (the player reads the same list):
 ad-orender-bridge-path=/home/you/omniphony/libharletty_dolby_bridge.so:/home/you/omniphony/libharletty_dts_bridge.so:/home/you/omniphony/libharletty_iamf_bridge.so
 ```
 
-A line that still names `libharletty_bridge.so` keeps working in 0.7.0, even
+A line that still names `libharletty_bridge.so` keeps working in 0.8.0, even
 once the file is deleted: the engine loads the family libraries of the same
 folder in its place.
 
@@ -368,13 +368,13 @@ just before it, starting with `orender_create failed:`:
   `libharletty_*_bridge.so` is next to `mpv`. Unzip them there (step 2).
 - `no usable decoder bridge in the auto-discovery folders`: the folder only
   holds libraries this engine refuses, usually the single
-  `libharletty_bridge.so` of bridge 0.8. Unzip the 0.9.0 bridge (step 2).
+  `libharletty_bridge.so` of bridge 0.8. Unzip the 0.10.0 bridge (step 2).
 - `render.bridge_path (from config) '…' does not exist or is not a file`:
   the config names a path that is wrong. Fix it or remove it (step 2).
 - `Bridge plugin … cannot be loaded: it was built against bridge_api …, older
   than the bridge_api 0.6.x this host loads` (or `newer than`): the bridge and
-  the engine come from releases that do not match. With the 0.7.0 engine, use
-  bridge 0.9.x. If the engine line of step 1 says `(studio install)`, the
+  the engine come from releases that do not match. With the 0.8.0 engine, use
+  bridge 0.9.x or 0.10.x. If the engine line of step 1 says `(studio install)`, the
   mismatch may be that engine's, not the player's.
 
 ### 4. The film plays, but nothing from Omniphony appears

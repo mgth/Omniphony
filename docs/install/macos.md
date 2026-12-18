@@ -12,12 +12,12 @@ Other systems: [Linux](linux.md) · [Windows](windows.md).
 
 | Piece | Asset | From |
 | --- | --- | --- |
-| Player, with the engine inside | `mpv-omniphony-v0.7.0-macos-arm64.zip` | [mpv-v0.7.0](https://github.com/mgth/Omniphony/releases/tag/mpv-v0.7.0) |
-| Decoder bridge | `harletty-bridge-v0.9.0-macos-arm64.zip` | [harletty v0.9.0](https://github.com/harletty/harletty-bridge/releases/tag/v0.9.0) |
-| Studio (optional) | `omniphony-studio-egui_0.7.0_aarch64.dmg` or `omniphony-studio-egui-v0.7.0-macos-arm64.zip` | [v0.7.0](https://github.com/mgth/Omniphony/releases/tag/v0.7.0) |
+| Player, with the engine inside | `mpv-omniphony-v0.8.0-macos-arm64.zip` | [mpv-v0.8.0](https://github.com/mgth/Omniphony/releases/tag/mpv-v0.8.0) |
+| Decoder bridge | `harletty-bridge-v0.10.0-macos-arm64.zip` | [harletty v0.10.0](https://github.com/harletty/harletty-bridge/releases/tag/v0.10.0) |
+| Studio (optional) | `omniphony-studio-egui_0.8.0_aarch64.dmg` or `omniphony-studio-egui-v0.8.0-macos-arm64.zip` | [v0.8.0](https://github.com/mgth/Omniphony/releases/tag/v0.8.0) |
 
-The engine and the bridge must come from matching releases: the 0.7.0 engine
-loads only a 0.9.x bridge, and refuses older and newer ones. When a newer
+The engine and the bridge must come from matching releases: the 0.8.0 engine
+loads a 0.9.x or 0.10.x bridge (`bridge_api` 0.6), and refuses older ones. When a newer
 release is out, take the versions its release notes pair together.
 
 The bridge zip holds one library per codec family:
@@ -35,7 +35,7 @@ are for the Terminal.
 
 ```bash
 cd ~/Downloads
-unzip mpv-omniphony-v0.7.0-macos-arm64.zip
+unzip mpv-omniphony-v0.8.0-macos-arm64.zip
 mv mpv-omniphony.app /Applications/
 xattr -dr com.apple.quarantine /Applications/mpv-omniphony.app
 ```
@@ -58,7 +58,7 @@ mpv --no-config --ao=null --vo=null --length=1 av://lavfi:sine
 The first line names the engine and where it came from:
 
 ```text
-orender: loaded liborender ABI 0.12 0.7.0 … from /Applications/mpv-omniphony.app/Contents/MacOS/liborender.dylib (next to mpv)
+orender: loaded liborender ABI 0.12 0.8.0 … from /Applications/mpv-omniphony.app/Contents/MacOS/liborender.dylib (next to mpv)
 ```
 
 The text in the last brackets says which copy was loaded. `(next to mpv)` is
@@ -74,7 +74,7 @@ breaks the app's signature.
 
 ```bash
 mkdir -p ~/omniphony && cd ~/omniphony
-unzip ~/Downloads/harletty-bridge-v0.9.0-macos-arm64.zip     # the three libharletty_*_bridge.dylib
+unzip ~/Downloads/harletty-bridge-v0.10.0-macos-arm64.zip     # the three libharletty_*_bridge.dylib
 xattr -d com.apple.quarantine libharletty_*_bridge.dylib 2>/dev/null
 ```
 
@@ -98,7 +98,7 @@ paths must be absolute: `~` is not expanded.
 
 **Upgrading from 0.6.0 and bridge 0.8:** delete the old
 `libharletty_bridge.dylib` (`rm -f ~/omniphony/libharletty_bridge.dylib`). A
-`bridge_path` that still names it keeps working in 0.7.0: the engine loads
+`bridge_path` that still names it keeps working in 0.8.0: the engine loads
 the family libraries found in the same folder in its place, and the next Save
 writes them as `render.bridge_paths`.
 
@@ -160,7 +160,7 @@ double-clicking the app also uses that file.
 Studio shows the objects in the room and changes the render live. It talks to
 the engine inside mpv over OSC.
 
-Open `omniphony-studio-egui_0.7.0_aarch64.dmg`, drag the app to
+Open `omniphony-studio-egui_0.8.0_aarch64.dmg`, drag the app to
 *Applications*, then clear its quarantine:
 
 ```bash
@@ -171,8 +171,8 @@ Or take the zip, which runs from its folder:
 
 ```bash
 cd ~/omniphony
-unzip ~/Downloads/omniphony-studio-egui-v0.7.0-macos-arm64.zip
-xattr -dr com.apple.quarantine omniphony-studio-egui-v0.7.0-macos-arm64
+unzip ~/Downloads/omniphony-studio-egui-v0.8.0-macos-arm64.zip
+xattr -dr com.apple.quarantine omniphony-studio-egui-v0.8.0-macos-arm64
 ```
 
 1. Start the player first: `mpv --ad=orender film.mkv`. With no config file
@@ -182,7 +182,7 @@ xattr -dr com.apple.quarantine omniphony-studio-egui-v0.7.0-macos-arm64
    off: add `--ad-orender-osc` to the command, or set `osc: true` under
    `render:`.
 2. Then open the app, or from another Terminal window start
-   `~/omniphony/omniphony-studio-egui-v0.7.0-macos-arm64/omniphony-studio-egui`.
+   `~/omniphony/omniphony-studio-egui-v0.8.0-macos-arm64/omniphony-studio-egui`.
    It connects by itself.
 
 Start them in this order. If Studio finds no renderer for six seconds, it starts
@@ -233,8 +233,8 @@ just before it, starting with `orender_create failed:`:
   `not allowed`: the bridge is still quarantined. Run its `xattr` line (step 2).
 - `Bridge plugin … cannot be loaded: it was built against bridge_api …, older
   than the bridge_api 0.6.x this host loads` (or `newer than`): the bridge and
-  the engine come from releases that do not match. With the 0.7.0 engine, use
-  bridge 0.9.x. If the engine line of step 1 says `(studio install)`, the
+  the engine come from releases that do not match. With the 0.8.0 engine, use
+  bridge 0.9.x or 0.10.x. If the engine line of step 1 says `(studio install)`, the
   mismatch may be that engine's, not the player's.
 
 ### 4. The film plays, but nothing from Omniphony appears
