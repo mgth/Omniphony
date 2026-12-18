@@ -933,6 +933,64 @@ jobs:
           cargo test --locked --no-fail-fast --no-default-features
           cargo test --locked --no-fail-fast
 
+  build-android:
+    # Not on a draft, and under another name then (see the top of this file).
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'build-android (draft, not run)' || 'build-android' }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # liborender for Android arm64, built with the runner's NDK: the library
+    # an Android player would load (#885). Built only, nothing runs: there is
+    # no device. Until this job, nothing compiled the engine for Android, and
+    # a libc constant Android lacks (AT_EACCESS) broke it unseen.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ANDROID_TARGET: aarch64-linux-android
+      ANDROID_API: "29"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          targets: aarch64-linux-android
+
+      # Dependencies only, saved from main only: see build-and-test.
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        continue-on-error: true
+        with:
+          workspaces: omniphony-renderer
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # See the x64 job: a restored build tree can be newer than this checkout.
+      - name: Date the checkout after the restored build trees
+        shell: bash
+        run: git ls-files -z | xargs -0 touch -c
+
+      # The NDK's clang compiles the C the build scripts carry (aws-lc,
+      # Lua) and links the library.
+      - name: Point Cargo at the runner's NDK
+        shell: bash
+        run: |
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+            echo "::error::no Android NDK on this runner (ANDROID_NDK_LATEST_HOME / ANDROID_NDK_HOME unset)"
+            exit 1
+          fi
+          bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          clang="$bin/${ANDROID_TARGET}${ANDROID_API}-clang"
+          test -x "$clang"
+          echo "NDK: $ndk"
+          {
+            echo "CC_aarch64_linux_android=$clang"
+            echo "AR_aarch64_linux_android=$bin/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$clang"
+          } >> "$GITHUB_ENV"
+
+      - name: Build liborender (Android arm64)
+        working-directory: omniphony-renderer
+        run: cargo build --locked -p orender_ffi --target "$ANDROID_TARGET"
+
   lint:
     # Not on a draft, and under another name then (see the top of this file).
     name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'lint (draft, not run)' || 'lint' }}
