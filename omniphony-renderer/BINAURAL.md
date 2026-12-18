@@ -14,7 +14,8 @@ position → rotate(head pose) → (azimuth, elevation, distance)
          → per-ear ITD delay → per-ear HRIR convolution   (authored level, no 1/d)
          → + 6 first-order shoebox reflections (per-ear delay incl. the image's
              ITD + ILD pan, level relative to the direct: d_source / d_image,
-             low-passed by the wall and by the air over the image path)
+             low-passed by the wall and by the air over the image path;
+             the reflections of every source then high-passed at 150 Hz)
          → + shared late-reverb tail (stereo FDN, send ∝ distance)
          → mix into [L, R]
 ```
@@ -116,7 +117,7 @@ smaller.
 | `head_tracking.format` | `auto` | `auto` / `quat` / `rotvec` / `euler` |
 | `head_tracking.source` | `osc` | `osc` (the address above), `nx` or `sony` (tracker hardware through the `omniphony-tracker` helper, which the engine starts while one of them is selected with the binaural output; OSC poses are then ignored). A value this build does not know is kept in the file until a source is chosen. Saved with the Save button, like every render setting |
 | `head_tracking.sony_port` | `4243` | UDP port of the Sony Head Tracker app (`sony` source); a stored value out of [1, 65535] is brought into it |
-| `reflections.enabled` | `false` | shoebox early reflections (externalization) |
+| `reflections.enabled` | `false` | shoebox early reflections (externalization). They leave the bass to the direct sound: their sum goes through a 150 Hz high-pass, without which each reflection, a copy of the direct sound a few milliseconds late, carved comb notches into the bass (11 dB at 63 Hz in the default room) |
 | `reflections.room_width_m` | `4.0` | room extent, x (clamped 1–20 m). The three extents are minimums: the room grows to contain the scene (see *Scale* below) |
 | `reflections.room_depth_m` | `5.0` | room extent, y |
 | `reflections.room_height_m` | `2.7` | room extent, z |
