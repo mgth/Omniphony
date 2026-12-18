@@ -335,9 +335,14 @@ const TRUNCATION_FADE_TAPS: usize = 8;
 pub(super) fn truncate_with_fade(h: &mut [f32; HRIR_LEN], len: usize) {
     let cut = h[len..].iter().any(|&x| x != 0.0);
     h[len..].fill(0.0);
-    if !cut {
-        return;
+    if cut {
+        fade_cut_end(h, len);
     }
+}
+
+/// The fade [`truncate_with_fade`] gives the last taps of a response it cut
+/// at `len`.
+pub(super) fn fade_cut_end(h: &mut [f32; HRIR_LEN], len: usize) {
     let fade = TRUNCATION_FADE_TAPS.min(len);
     for j in 0..fade {
         // From ≈1 at the first faded tap to ≈0 at the last.

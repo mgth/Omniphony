@@ -70,36 +70,64 @@ pub(super) fn power_from_ears<'a>(
     weights: &[f32],
     sample_rate: u32,
 ) -> Vec<(f32, f32)> {
+    // The weighted sum of the responses' power spectra is the transform of
+    // the weighted sum of their autocorrelations. Those are summed through
+    // a transform of twice the longest response (`ACF_LEN`), where a
+    // circular autocorrelation equals the linear one, then one transform of
+    // the sum to `FFT_LEN` gives the same power, bin for bin, as one
+    // `FFT_LEN` transform per response.
+    const ACF_LEN: usize = 2 * HRIR_LEN;
+    const _: () = assert!(ACF_LEN <= FFT_LEN);
     let mut planner = RealFftPlanner::<f64>::new();
-    let fft = planner.plan_fft_forward(FFT_LEN);
-    let mut x = fft.make_input_vec();
-    let mut spec = fft.make_output_vec();
-    let mut power = vec![0.0f64; FFT_LEN / 2 + 1];
+    let short = planner.plan_fft_forward(ACF_LEN);
+    let mut xs = short.make_input_vec();
+    let mut ss = short.make_output_vec();
+    let mut psd = vec![0.0f64; ss.len()];
     let mut wsum = 0.0f64;
     for ((left, right), &w) in grid.zip(weights) {
         if w <= 0.0 {
             continue;
         }
         for ear in [left, right] {
-            x.fill(0.0);
-            for (d, &s) in x.iter_mut().zip(ear) {
+            debug_assert!(ear.len() <= HRIR_LEN, "a response longer than a kernel");
+            xs.fill(0.0);
+            for (d, &s) in xs.iter_mut().zip(&ear[..ear.len().min(HRIR_LEN)]) {
                 *d = s as f64;
             }
-            fft.process(&mut x, &mut spec).expect("forward FFT");
-            for (p, c) in power.iter_mut().zip(&spec) {
+            short.process(&mut xs, &mut ss).expect("forward FFT");
+            for (p, c) in psd.iter_mut().zip(&ss) {
                 *p += w as f64 * c.norm_sqr();
             }
             wsum += w as f64;
         }
     }
-    let scale = if wsum > 0.0 { 1.0 / wsum } else { 0.0 };
-    power
+    let inverse = planner.plan_fft_inverse(ACF_LEN);
+    let mut spec_short: Vec<Complex<f64>> = psd.iter().map(|&p| Complex::new(p, 0.0)).collect();
+    inverse
+        .process(&mut spec_short, &mut xs)
+        .expect("inverse FFT");
+    // Unnormalised inverse: lag `l` is `xs[l] / ACF_LEN`.
+    let acf: Vec<f64> = xs[..=HRIR_LEN]
         .iter()
+        .map(|&r| r / ACF_LEN as f64)
+        .collect();
+    let fft = planner.plan_fft_forward(FFT_LEN);
+    let mut x = fft.make_input_vec();
+    let mut spec = fft.make_output_vec();
+    x[0] = acf[0];
+    for lag in 1..acf.len() {
+        x[lag] = acf[lag];
+        x[FFT_LEN - lag] = acf[lag];
+    }
+    fft.process(&mut x, &mut spec).expect("forward FFT");
+    let scale = if wsum > 0.0 { 1.0 / wsum } else { 0.0 };
+    spec.iter()
         .enumerate()
-        .map(|(k, &p)| {
+        .map(|(k, c)| {
             (
                 k as f32 * sample_rate as f32 / FFT_LEN as f32,
-                (p * scale) as f32,
+                // Real and non-negative up to rounding: clamp the rounding.
+                (c.re.max(0.0) * scale) as f32,
             )
         })
         .collect()
@@ -225,21 +253,32 @@ fn design_from_power(power: &[f32], sample_rate: u32) -> Option<Vec<f32>> {
 /// Convolve every kernel of `grid` with `eq`, keeping `len` taps of the
 /// result (the tail past `len` is faded before the cut, like a provider's).
 pub fn apply(grid: &mut [HrirPair], eq: &[f32], len: usize) {
-    let mut acc = [0.0f32; HRIR_LEN + EQ_TAPS];
+    // Only the first `len` taps of each convolution are kept: compute those
+    // alone, then fade them as a cut does (the product runs past `len`
+    // whenever the response and the filter are longer than one tap).
+    let mut acc = [0.0f32; HRIR_LEN];
+    // Taps up to the filter's last non-zero one: past it, a product is 0.
+    let reach = eq.iter().rposition(|&e| e != 0.0).map_or(0, |i| i + 1);
     for pair in grid.iter_mut() {
         for ear in [&mut pair.left, &mut pair.right] {
-            acc.fill(0.0);
+            let mut cut = false;
+            acc[..len].fill(0.0);
             for (n, &h) in ear[..len].iter().enumerate() {
                 if h == 0.0 {
                     continue;
                 }
-                for (k, &e) in eq.iter().enumerate() {
-                    acc[n + k] += h * e;
+                cut |= n + reach > len;
+                for (a, &e) in acc[n..len].iter_mut().zip(eq) {
+                    *a += h * e;
                 }
             }
             ear.fill(0.0);
-            ear[..HRIR_LEN].copy_from_slice(&acc[..HRIR_LEN]);
-            super::hrir::truncate_with_fade(ear, len);
+            ear[..len].copy_from_slice(&acc[..len]);
+            // `truncate_with_fade` sees nothing past a full-capacity kernel
+            // (192 kHz): the product was cut there without a fade.
+            if cut && len < HRIR_LEN {
+                super::hrir::fade_cut_end(ear, len);
+            }
         }
     }
 }
@@ -261,6 +300,71 @@ mod tests {
     use super::*;
     use crate::binaural::hrir::HrirSet;
     use crate::binaural::measured::MeasuredHrirData;
+
+    /// The set's power is the weighted mean of each response's own
+    /// `FFT_LEN` power spectrum, whatever the response length up to a full
+    /// kernel: the summed-autocorrelation route is exact, not an estimate.
+    #[test]
+    fn the_set_power_is_the_mean_of_each_response_power() {
+        // Deterministic, decaying, broadband responses.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        for len in [64usize, 128, 300, HRIR_LEN] {
+            let ears: Vec<(Vec<f32>, Vec<f32>)> = (0..12)
+                .map(|_| {
+                    let mut ear = || -> Vec<f32> {
+                        (0..len)
+                            .map(|n| noise() * (-(n as f32) / (len as f32 / 6.0)).exp())
+                            .collect()
+                    };
+                    (ear(), ear())
+                })
+                .collect();
+            let weights: Vec<f32> = (0..ears.len()).map(|i| (i % 4) as f32 * 0.5).collect();
+            let got = power_from_ears(
+                ears.iter().map(|(l, r)| (l.as_slice(), r.as_slice())),
+                &weights,
+                48_000,
+            );
+
+            let mut planner = RealFftPlanner::<f64>::new();
+            let fft = planner.plan_fft_forward(FFT_LEN);
+            let mut x = fft.make_input_vec();
+            let mut spec = fft.make_output_vec();
+            let mut want = vec![0.0f64; spec.len()];
+            let mut wsum = 0.0f64;
+            for ((l, r), &w) in ears.iter().zip(&weights) {
+                if w <= 0.0 {
+                    continue;
+                }
+                for ear in [l, r] {
+                    x.fill(0.0);
+                    for (d, &s) in x.iter_mut().zip(ear) {
+                        *d = s as f64;
+                    }
+                    fft.process(&mut x, &mut spec).unwrap();
+                    for (p, c) in want.iter_mut().zip(&spec) {
+                        *p += w as f64 * c.norm_sqr();
+                    }
+                    wsum += w as f64;
+                }
+            }
+            let peak = want.iter().cloned().fold(0.0f64, f64::max) / wsum;
+            assert_eq!(got.len(), want.len());
+            for (k, (&(_, g), &w)) in got.iter().zip(&want).enumerate() {
+                let w = w / wsum;
+                assert!(
+                    (g as f64 - w).abs() <= 1e-5 * w + 1e-9 * peak,
+                    "length {len}, bin {k}: {g} against {w}"
+                );
+            }
+        }
+    }
 
     /// Peak-to-peak spread (dB) of the diffuse-field power between `lo` and
     /// `hi` Hz, on the set's own grid.
