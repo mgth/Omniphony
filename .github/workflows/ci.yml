@@ -7,7 +7,9 @@ name: CI
 # test the renderer workspace, the OSC contract, the head-tracker helper
 # (omniphony-tracker) and the native Studio; Windows also checks that its
 # binaries need no Visual C++ runtime. Linux arm64 builds and tests the
-# renderer workspace and the helper, the engine an embedded box runs. Release archives are built by release.yml.
+# renderer workspace and the helper, the engine an embedded box runs. Android
+# arm64 builds liborender with the runner's NDK and runs nothing
+# (build-android). Release archives are built by release.yml.
 # The supported targets, and what each job guarantees for them, are listed in
 # the README ("Supported platforms"); keep the two in step.
 #

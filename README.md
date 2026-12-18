@@ -192,11 +192,12 @@ prebuilt download for it.
 | Windows x86_64 | tested | tested | yes — Studio installers, combined installer, `liborender` |
 | macOS arm64 (Apple Silicon) | tested | tested | yes — Studio `.dmg`, `liborender` |
 | Linux arm64 (aarch64) | tested | not built | no — build from source |
+| Android arm64 (aarch64) | `liborender` built only, no test runs | not built | no — build from source with the NDK |
 
 Tests that need a sound device or a running PipeWire
 session are skipped by CI on every platform, so the audio backends themselves
-(PipeWire, ASIO, CoreAudio) are compiled but not exercised there. Anything not listed — macOS on Intel, 32-bit targets — is not built by
-CI.
+(PipeWire, ASIO, CoreAudio) are compiled but not exercised there. Anything not listed — macOS on Intel, 32-bit targets, other Android
+architectures — is not built by CI.
 
 ## License
 
