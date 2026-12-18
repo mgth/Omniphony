@@ -37,6 +37,7 @@ pub mod head_pose;
 pub mod hrir;
 pub mod itd;
 pub mod itd_delay;
+pub mod lfe;
 pub mod measured;
 pub mod prtf;
 pub mod reflections;
@@ -55,10 +56,6 @@ pub use tracking::{
 
 use itd_delay::ItdDelay;
 
-/// Gain of a direct (non-spatialized) bus into each ear: constant power, the
-/// binaural stage's standing policy for the LFE (issue #156). Shared by the
-/// direct and the BRIR paths.
-const DIRECT_EAR_GAIN: f32 = std::f32::consts::FRAC_1_SQRT_2;
 use crate::live_params::{BinauralReflections, BinauralReverb};
 use convolver::EarConvolver;
 use hrir::{DirectionKey, HRIR_LEN, HrirPair, HrirSet, ParametricPinnaHrir};
@@ -310,6 +307,8 @@ struct ChannelDsp {
     /// routing they are played out on schedule by the spatialized path,
     /// so the ring holds nothing to replay if it comes back.
     direct_pending: usize,
+    /// The direct feed's low-pass (see [`lfe`]).
+    lfe_lp: lfe::LfeFilter,
     /// The spatialized path has run on this state since it last entered
     /// direct routing: its ITD, convolver and reflection histories may hold
     /// a tail, which the direct path does not advance.
@@ -355,6 +354,7 @@ impl ChannelDsp {
             direct_ring: [0.0; itd_delay::LOOKAHEAD],
             direct_pos: 0,
             direct_pending: 0,
+            lfe_lp: lfe::LfeFilter::new(sample_rate),
             spatial_live: false,
             conv_l: EarConvolver::new(),
             conv_r: EarConvolver::new(),
@@ -375,6 +375,7 @@ impl ChannelDsp {
         self.direct_ring = [0.0; itd_delay::LOOKAHEAD];
         self.direct_pos = 0;
         self.direct_pending = 0;
+        self.lfe_lp.reset();
         self.clear_spatial_history();
     }
 
@@ -625,6 +626,8 @@ pub struct BinauralRenderer {
     /// The high-pass of the reflection buses, per ear (see
     /// [`reflections::HIGHPASS_HZ`]).
     refl_hp: [crate::dsp::iir::Biquad; 2],
+    /// The direct (LFE) feed's level over the set's bass (see [`lfe`]).
+    lfe_gain: lfe::LfeGain,
 }
 
 impl BinauralRenderer {
@@ -718,7 +721,22 @@ impl BinauralRenderer {
             refl_bus_l: Vec::with_capacity(REVERB_BUS_CAPACITY),
             refl_bus_r: Vec::with_capacity(REVERB_BUS_CAPACITY),
             refl_hp: [reflections::highpass(sample_rate); 2],
+            lfe_gain: lfe::LfeGain::default(),
         }
+    }
+
+    /// What one sample on a direct (LFE) channel weighs in each ear, past
+    /// its low-pass: the live level over the set's bass.
+    #[cfg(test)]
+    pub(crate) fn lfe_ear_gain(&self) -> f32 {
+        self.lfe_gain.linear() * self.hrir.set.bass_gain()
+    }
+
+    /// The LFE's level in each ear over a main channel's bass, in dB: the
+    /// live option `binaural_lfe_gain_db` (see [`lfe`]). Cheap to call every
+    /// frame.
+    pub fn set_lfe_gain_db(&mut self, db: f32) {
+        self.lfe_gain.set_db(db);
     }
 
     /// Build requested grids on the calling thread, inside
@@ -1087,6 +1105,10 @@ impl BinauralRenderer {
         let mut dry = [0.0f32; EAR_RUN];
         let mut ear_l = [0.0f32; EAR_RUN];
         let mut ear_r = [0.0f32; EAR_RUN];
+        // The direct (LFE) feed into each ear: the live level over the set's
+        // own bass (see [`lfe`]). Once per frame.
+        let lfe_ear_gain = self.lfe_gain.linear() * self.hrir.set.bass_gain();
+        let lfe_settle = lfe::settle_samples(self.sample_rate);
 
         for c in 0..source_count {
             // Past the input channels sits the extra source (the object test).
@@ -1138,13 +1160,12 @@ impl BinauralRenderer {
                     continue;
                 }
             }
-            // Direct (non-spatialized) feed — the LFE policy (issue #156):
+            // Direct (non-spatialized) feed — the LFE (issues #156, #891):
             // sub-bass carries no usable direction, so the channel goes to
-            // both ears at constant power (−3 dB each), dry and full-range —
-            // no HRIR, no ITD, no air, no reflections, no reverb send. Unity
-            // overall (no +10 dB LFE convention), matching the speaker path's
-            // untouched one-hot routing. Head rotation deliberately has no
-            // effect, like real sub-bass.
+            // both ears alike, dry — no HRIR, no ITD, no air, no reflections,
+            // no reverb send — low-passed to the LFE band and at its in-band
+            // level over the mains' bass (see [`lfe`]). Head rotation
+            // deliberately has no effect, like real sub-bass.
             // The extra source is never "direct": it is an object by definition,
             // and placing it is the entire point.
             if !in_extra_slot && chan_direct.get(c).copied().unwrap_or(false) {
@@ -1163,18 +1184,24 @@ impl BinauralRenderer {
                 // played out yet: the drain counter restarts from that, not
                 // from zero, or a muted channel would skip the rest and
                 // replay it on unmute.
+                // The low-pass is this path's alone: what it held when the
+                // channel left direct routing is stale by now.
                 if dsp.spatial_live {
                     dsp.clear_spatial_history();
+                    dsp.lfe_lp.reset();
                     dsp.flush = dsp.direct_pending as u32;
                 }
+                // Once silent, the low-pass rings on past the lookahead ring:
+                // the drain runs both out.
                 dsp.flush = if silent {
                     dsp.flush.saturating_sub(span as u32)
                 } else {
-                    itd_delay::LOOKAHEAD as u32
+                    itd_delay::LOOKAHEAD as u32 + lfe_settle
                 };
                 for s in 0..span {
                     let g = gain.start + gain.step * s as f32;
-                    let v = src_pcm[s * src_stride + src_offset] * g * DIRECT_EAR_GAIN;
+                    let x = src_pcm[s * src_stride + src_offset] * g;
+                    let v = dsp.lfe_lp.process(x) * lfe_ear_gain;
                     let delayed = std::mem::replace(&mut dsp.direct_ring[dsp.direct_pos], v);
                     dsp.direct_pos += 1;
                     if dsp.direct_pos == itd_delay::LOOKAHEAD {
@@ -1548,6 +1575,189 @@ mod tests {
             hrir_update_lattice: crate::live_params::HrirUpdateLattice::default(),
             cue_distance: CueDistance::Cube,
         }
+    }
+
+    /// What a unit impulse on a direct (LFE) channel of `r` becomes in each
+    /// ear, sample by sample from its arrival: the LFE band's low-pass at the
+    /// LFE level over the set's bass, computed the way the render does.
+    fn lfe_impulse_feed(r: &BinauralRenderer, len: usize) -> Vec<f32> {
+        let gain = r.lfe_ear_gain();
+        let mut lp = lfe::LfeFilter::new(r.sample_rate);
+        (0..len)
+            .map(|i| lp.process(if i == 0 { 1.0 } else { 0.0 }) * gain)
+            .collect()
+    }
+
+    /// Steady-state power of a `hz` tone on one channel at `pos` (direct or
+    /// not), summed over both ears, in dB: the last half of a second.
+    fn tone_power_db(
+        source: &HrirSource,
+        diffuse_field_eq: bool,
+        lfe_gain_db: f32,
+        hz: f32,
+        pos: [f64; 3],
+        direct: bool,
+    ) -> f64 {
+        let fs = 48_000u32;
+        let mut r = BinauralRenderer::new(fs);
+        r.set_synchronous_builds(true);
+        r.set_lfe_gain_db(lfe_gain_db);
+        let block = 480;
+        let blocks = fs as usize / block;
+        let mut power = 0.0f64;
+        let mut count = 0usize;
+        for b in 0..blocks {
+            r.ensure_source(source, itd::DEFAULT_HEAD_RADIUS_M, diffuse_field_eq, 0);
+            let input: Vec<f32> = (0..block)
+                .map(|i| {
+                    let t = (b * block + i) as f32 / fs as f32;
+                    (std::f32::consts::TAU * hz * t).sin()
+                })
+                .collect();
+            let mut out = vec![0.0f32; 2 * block];
+            r.render_frame(
+                &input,
+                1,
+                block,
+                &dry_params(),
+                &[pos],
+                &[ChannelGain::flat(1.0)],
+                &[direct],
+                None,
+                &mut out,
+            );
+            if b >= blocks / 2 {
+                power += out.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>();
+                count += block;
+            }
+        }
+        10.0 * (power / count as f64).log10()
+    }
+
+    /// The LFE sits its level above a main channel's bass in the ears: +10
+    /// dB by default, the in-band gain a subwoofer's calibration gives it on
+    /// loudspeakers, and whatever `binaural_lfe_gain_db` asks for — for every
+    /// HRIR set, equalised or not, whose bass is the reference. Before
+    /// (#891) the LFE went to each ear at -3 dB of unity whatever the set:
+    /// 2 to 5 dB *under* one main channel's bass, and 7 dB over it with the
+    /// embedded KEMAR set unequalised, whose bass sits that low.
+    #[test]
+    fn the_lfe_sits_its_level_above_a_main_channels_bass() {
+        let front = [0.0, 1.0, 0.0];
+        let left = [-0.5, 0.866_025_4, 0.0];
+        for (source, eq) in [
+            (HrirSource::Synthetic, false),
+            (HrirSource::SafKemar, false),
+            (HrirSource::SafKemar, true),
+        ] {
+            for db in [lfe::DEFAULT_GAIN_DB, 0.0, 6.0] {
+                for hz in [31.5, 63.0] {
+                    let lfe = tone_power_db(&source, eq, db, hz, front, true);
+                    for pos in [front, left] {
+                        let main = tone_power_db(&source, eq, db, hz, pos, false);
+                        // Less the low-pass's own slope in the band.
+                        let over = lfe - main - lfe::lowpass_response_db(hz as f64);
+                        assert!(
+                            (over - db as f64).abs() < 0.5,
+                            "{source:?} eq {eq}, {hz} Hz, at {pos:?}: LFE {over:+.2} dB over \
+                             the main channel, asked {db:+} dB"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A muted LFE channel plays its low-pass's ring out on schedule and
+    /// keeps nothing to replay: an impulse, then the channel muted for a
+    /// tenth of a second, then unmuted on silence. The output is the
+    /// impulse's whole low-passed feed, as if nothing had been muted, and
+    /// nothing after it. Without the drain, the channel stopped with the
+    /// lookahead ring: the ring cut the tail short and the filter resumed it
+    /// on unmute.
+    #[test]
+    fn a_muted_lfe_rings_out_and_keeps_nothing() {
+        let n = 64;
+        let latency = itd_delay::LOOKAHEAD;
+        let mut r = BinauralRenderer::new(48_000);
+        let feed = lfe_impulse_feed(&r, 48_000);
+        let mut out = Vec::new();
+        let mut block = |input: &[f32], gain: f32| {
+            let mut o = vec![0.0f32; input.len() * 2];
+            r.render_frame(
+                input,
+                1,
+                input.len(),
+                &dry_params(),
+                &[[0.0, 1.0, 0.0]],
+                &[ChannelGain::flat(gain)],
+                &[true],
+                None,
+                &mut o,
+            );
+            out.extend_from_slice(&o);
+        };
+        let mut impulse = vec![0.0f32; n];
+        impulse[0] = 1.0;
+        block(&impulse, 1.0);
+        for _ in 0..75 {
+            block(&vec![0.0; n], 0.0);
+        }
+        for _ in 0..5 {
+            block(&vec![0.0; n], 1.0);
+        }
+        for (t, f) in out.as_chunks::<2>().0.iter().enumerate() {
+            let want = t.checked_sub(latency).map_or(0.0, |k| feed[k]);
+            assert!(
+                (f[0] - want).abs() < 1e-9 && f[0] == f[1],
+                "sample {t}: {f:?}, {want} expected"
+            );
+        }
+    }
+
+    /// A seek (`clear_history`) leaves nothing of the LFE's low-pass to
+    /// ring on into what plays next: an impulse on the LFE, a clear, then
+    /// silence comes out silent, as from a fresh renderer.
+    #[test]
+    fn clearing_the_history_silences_the_lfe_low_pass() {
+        let n = 64;
+        let mut r = BinauralRenderer::new(48_000);
+        let block = |r: &mut BinauralRenderer, input: &[f32]| -> Vec<f32> {
+            let mut o = vec![0.0f32; input.len() * 2];
+            r.render_frame(
+                input,
+                1,
+                input.len(),
+                &dry_params(),
+                &[[0.0, 1.0, 0.0]],
+                &[ChannelGain::flat(1.0)],
+                &[true],
+                None,
+                &mut o,
+            );
+            o
+        };
+        let mut impulse = vec![0.0f32; n];
+        impulse[0] = 1.0;
+        let _ = block(&mut r, &impulse);
+        r.clear_history();
+        let after = block(&mut r, &vec![0.0; n]);
+        assert!(after.iter().all(|&v| v == 0.0), "rang on: {after:?}");
+    }
+
+    /// Above its band the LFE is cut like a subwoofer's low-pass cuts it:
+    /// what the channel carries two octaves over the band is not boosted by
+    /// its +10 dB but heard some 40 dB down.
+    #[test]
+    fn the_lfe_feed_is_cut_above_its_band() {
+        let front = [0.0, 1.0, 0.0];
+        let src = HrirSource::Synthetic;
+        let band = tone_power_db(&src, false, lfe::DEFAULT_GAIN_DB, 40.0, front, true);
+        let above = tone_power_db(&src, false, lfe::DEFAULT_GAIN_DB, 480.0, front, true);
+        assert!(
+            band - above > 40.0,
+            "{band:.1} dB in band, {above:.1} above"
+        );
     }
 
     #[test]
@@ -2273,17 +2483,17 @@ mod tests {
             out
         };
         let onset = |out: &[f32]| out.iter().position(|v| v.abs() > 1e-6).map(|i| i / 2);
+        let feed = lfe_impulse_feed(&BinauralRenderer::new(48_000), n);
         for block in [n, 3] {
             let spatial = render([1.0, 0.0], block);
             let lfe = render([0.0, 1.0], block);
             assert_eq!(onset(&spatial), Some(latency), "spatial, block {block}");
-            assert_eq!(onset(&lfe), Some(latency), "direct, block {block}");
-            // The direct feed is the impulse itself, one sample, both ears.
-            let i = latency * 2;
-            assert_eq!(lfe[i], DIRECT_EAR_GAIN);
-            assert_eq!(lfe[i + 1], DIRECT_EAR_GAIN);
-            let rest: f32 = lfe.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
-            assert!(rest.abs() < 1e-6, "direct, block {block}: {rest}");
+            // The direct feed is the impulse's low-pass, both ears alike,
+            // from the latency on and not a sample before.
+            for (t, f) in lfe.as_chunks::<2>().0.iter().enumerate() {
+                let want = t.checked_sub(latency).map_or(0.0, |k| feed[k]);
+                assert_eq!(*f, [want, want], "direct, block {block}, sample {t}");
+            }
         }
     }
 
@@ -2323,11 +2533,14 @@ mod tests {
         let second = block(&silence, false);
         let third = block(&silence, true);
         assert!(first.iter().all(|&v| v == 0.0), "first: {first:?}");
-        // Due `latency` samples after the last frame of the first block.
+        // Due `latency` samples after the last frame of the first block:
+        // the first sample of its low-pass, the only one that entered the
+        // ring before the channel left direct routing.
         let at = (latency - 1) * 2;
-        assert_eq!(second[at], DIRECT_EAR_GAIN);
-        assert_eq!(second[at + 1], DIRECT_EAR_GAIN);
-        let rest: f32 = second.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
+        let v0 = lfe_impulse_feed(&BinauralRenderer::new(48_000), 1)[0];
+        assert_eq!(second[at], v0);
+        assert_eq!(second[at + 1], v0);
+        let rest: f32 = second.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * v0;
         assert!(rest.abs() < 1e-6, "second: {rest}");
         assert!(third.iter().all(|&v| v == 0.0), "replayed: {third:?}");
 
@@ -2380,9 +2593,10 @@ mod tests {
             block(&vec![0.0; n], true, 0.0);
             block(&vec![0.0; n], true, 1.0);
             let at = (n - 1 + latency) * 2;
-            assert_eq!(out[at], DIRECT_EAR_GAIN, "after {spatial_len} spatial");
-            assert_eq!(out[at + 1], DIRECT_EAR_GAIN, "after {spatial_len} spatial");
-            let rest: f32 = out.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
+            let v0 = lfe_impulse_feed(&BinauralRenderer::new(48_000), 1)[0];
+            assert_eq!(out[at], v0, "after {spatial_len} spatial");
+            assert_eq!(out[at + 1], v0, "after {spatial_len} spatial");
+            let rest: f32 = out.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * v0;
             assert!(
                 rest.abs() < 1e-6,
                 "after {spatial_len} spatial: replayed {rest}"

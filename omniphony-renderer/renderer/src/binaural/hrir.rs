@@ -363,6 +363,8 @@ pub struct HrirSet {
     /// Row-major `[el_idx * az_count + az_idx]`. Azimuth wraps; elevation clamps.
     /// Each node stores left followed by right, without the unused tails.
     grid: Vec<f32>,
+    /// The set's bass level in each ear: see [`Self::bass_gain`].
+    bass_gain: f32,
 }
 
 /// A direction snapped to the HRIR update lattice — see
@@ -484,6 +486,7 @@ impl HrirSet {
             );
         }
 
+        let bass_gain = Self::bass_level(&grid, az_count, len);
         Self {
             az_count,
             el_count,
@@ -492,7 +495,39 @@ impl HrirSet {
             len,
             sample_rate,
             grid,
+            bass_gain,
         }
+    }
+
+    /// The level a source's bass reaches each ear with: the RMS over the
+    /// sphere (cos(el)-weighted, both ears) of every kernel's DC gain, the
+    /// sum of its taps. The kernels are far shorter than a bass period, so
+    /// their response below ~150 Hz is that DC gain, and a far-field set's
+    /// is the same from every direction (#1047), the head being transparent
+    /// there. What the LFE's level is referenced to ([`super::lfe`]): a set
+    /// whose data or equalisation leaves its bass a few dB off unity keeps
+    /// the LFE's balance with the mains all the same.
+    fn bass_level(grid: &[f32], az_count: usize, len: usize) -> f32 {
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (ei, row) in grid.chunks_exact(az_count * 2 * len).enumerate() {
+            let el = Self::EL_MIN_DEG + ei as f32 * Self::EL_STEP_DEG;
+            let w = el.to_radians().cos().max(0.0) as f64;
+            for pair in row.chunks_exact(2 * len) {
+                let (l, r) = pair.split_at(len);
+                let dc = |h: &[f32]| h.iter().map(|&x| x as f64).sum::<f64>();
+                num += w * (dc(l).powi(2) + dc(r).powi(2)) / 2.0;
+                den += w;
+            }
+        }
+        (num / den.max(1e-12)).sqrt() as f32
+    }
+
+    /// The level (linear, per ear) a source's bass reaches each ear with
+    /// through this set; see [`Self::bass_level`].
+    #[inline]
+    pub fn bass_gain(&self) -> f32 {
+        self.bass_gain
     }
 
     /// Taps in use per kernel — what the convolvers must run over.

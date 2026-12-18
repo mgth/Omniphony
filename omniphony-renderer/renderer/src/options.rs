@@ -651,6 +651,15 @@ const DIALOGUE_GAIN_DB_KIND: OptionKind = OptionKind::Float {
     step: 0.5,
 };
 
+/// The LFE's level in headphones over a main channel's bass: from well under
+/// the mains (a listener who wants little sub-bass) to 5 dB past the +10 dB
+/// in-band convention.
+const BINAURAL_LFE_GAIN_DB_KIND: OptionKind = OptionKind::Float {
+    min: -20.0,
+    max: 15.0,
+    step: 0.5,
+};
+
 /// Room ratios: floored like the geometry floors them, bounded far above any
 /// real room so a typo cannot blow the scene up.
 const ROOM_RATIO_KIND: OptionKind = OptionKind::FloatArray {

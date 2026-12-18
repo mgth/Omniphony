@@ -92,6 +92,7 @@ Declared options (`renderer::options::LIVE_OPTIONS`):
 | `drc_weight` | float [0, 1], step 0.01 | `1` | — | — | `/control/input/drc_weight` |
 | `output_correction` | bool | `true` | — | — | — |
 | `dialogue_gain_db` | float [-12, 12], step 0.5 | `0` | — | — | — |
+| `binaural_lfe_gain_db` | float [-20, 15], step 0.5 | `10` | — | — | — |
 | `hrir_update_lattice` | `exact` \| `fine` \| `balanced` \| `coarse` | `"exact"` | `hrir_source` (live, reload) | — | `/control/binaural/hrir_update_lattice` |
 | `room_ratio` | 3 floats [0.01, 100], step 0.01 | `[1, 2, 1]` | `room` (live, topology) | — | `/control/room_ratio` |
 | `room_ratio_rear` | float [0.01, 100], step 0.01 | `2` | `room` (live, topology) | — | `/control/room_ratio_rear` |

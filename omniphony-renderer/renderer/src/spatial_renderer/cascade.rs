@@ -48,8 +48,8 @@ pub(super) struct CascadeStage {
     /// Identity of the topology this geometry was derived from.
     pub(super) topology_identity: usize,
     /// One entry per speaker of the app layout. Non-spatialized entries (the
-    /// LFE) are flagged direct: both ears, −3 dB, no HRTF — the binaural
-    /// stage's standing policy (issue #156).
+    /// LFE) are flagged direct: both ears, no HRTF, low-passed and at the
+    /// LFE level (issues #156, #891; see `binaural::lfe`).
     pub(super) bin_pos: Vec<[f64; 3]>,
     pub(super) bin_gain: Vec<crate::binaural::ChannelGain>,
     pub(super) bin_direct: Vec<bool>,

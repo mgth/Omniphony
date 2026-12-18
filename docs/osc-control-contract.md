@@ -345,6 +345,7 @@ same wire format; `null` unsets a nullable field.
 | `/control/input/drc_mode` | s | Dynamic-range-control mode (one of the bridge's `supportedDrcModes`). Registry option alias. |
 | `/control/input/drc_weight` | f `[0,1]` | DRC weight. Registry option alias. |
 | `/control/option dialogue_gain_db <f>` | f `[-12,12]` | Level of the channels the bridge tags as dialogue (`channelTags` on `/state/input`: `[{kind, language, label, channels}]`, empty when the stream tags nothing). Registry option, no alias. |
+| `/control/option binaural_lfe_gain_db <f>` | f `[-20,15]` | The LFE's level in headphones, in dB over a main channel's bass in each ear (default `10`: the in-band gain a subwoofer's calibration adds on loudspeakers). The binaural render only, HRTF and BRIR; the speaker output's LFE stays at unity. See `omniphony-renderer/BINAURAL.md`. Registry option, no alias. |
 | `/control/input/live/{node,description}` | s | Name and description of the renderer's PipeWire sink, staged. Host options `live_input_node` and `live_input_description`. |
 | `/control/render/bridge_path` | s | Path to one decoder bridge library (`""`: auto-discovery). |
 | `/control/render/bridge_paths` | s… | The decoder bridge libraries, in load order, one argument each (none: auto-discovery). Saved as `render.bridge_path(s)`; takes effect on restart or `reload_config`. |
@@ -502,6 +503,7 @@ dedicated address, under `/omniphony`):
 | `drc_weight` | float [0, 1], step 0.01 | `1` | — | — | `/control/input/drc_weight` |
 | `output_correction` | bool | `true` | — | — | — |
 | `dialogue_gain_db` | float [-12, 12], step 0.5 | `0` | — | — | — |
+| `binaural_lfe_gain_db` | float [-20, 15], step 0.5 | `10` | — | — | — |
 | `hrir_update_lattice` | `exact` \| `fine` \| `balanced` \| `coarse` | `"exact"` | `hrir_source` (live, reload) | — | `/control/binaural/hrir_update_lattice` |
 | `room_ratio` | 3 floats [0.01, 100], step 0.01 | `[1, 2, 1]` | `room` (live, topology) | — | `/control/room_ratio` |
 | `room_ratio_rear` | float [0.01, 100], step 0.01 | `2` | `room` (live, topology) | — | `/control/room_ratio_rear` |

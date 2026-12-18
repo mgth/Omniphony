@@ -7,8 +7,9 @@
 //! speaker bus with the pair measured from the nearest emitter of the set,
 //! at the head orientation nearest the tracked one. Nothing else is
 //! applied: the propagation delay, the interaural delay, the reflections
-//! and the tail are the measurement. A non-spatialized bus (the LFE) is fed
-//! to both ears at constant power, as on the HRTF path.
+//! and the tail are the measurement. A non-spatialized bus (the LFE) is
+//! low-passed and leveled as on the HRTF path ([`super::lfe`]), then fed to
+//! both ears, or through the room's LFE loudspeakers where it measures them.
 //!
 //! # Streaming
 //!
@@ -49,9 +50,9 @@ use std::sync::mpsc;
 
 use arc_swap::ArcSwapOption;
 
-use super::DIRECT_EAR_GAIN;
 use super::brir::{BrirLoadOptions, BrirSet};
 use super::head_pose::HeadPose;
+use super::lfe::{LfeFilter, LfeGain};
 use crate::partitioned_conv::nonuniform::{NonUniformKernel, NonUniformPlan, TailStreams};
 use crate::partitioned_conv::{InputHistory, OutputScratch};
 
@@ -279,6 +280,14 @@ pub struct BrirStage {
     /// Per bus: the kernel it is rendered from - an emitter's, or the
     /// room's LFE past them - `None` for a bus fed to both ears.
     bus_emitter: Vec<Option<usize>>,
+    /// Per bus: a direct bus (the LFE), low-passed and leveled on its way in
+    /// (see [`super::lfe`]), whether it then goes through the room's LFE
+    /// loudspeakers or straight to both ears.
+    bus_direct: Vec<bool>,
+    /// Per bus: the direct buses' low-pass (unused on the others).
+    lfe_lp: Vec<LfeFilter>,
+    /// The LFE's level over the mains (see [`super::lfe`]).
+    lfe_gain: LfeGain,
     /// Identity of the bus geometry `bus_emitter` was built for.
     geometry_id: usize,
     /// Identity of the set `bus_emitter` was built against.
@@ -346,6 +355,9 @@ impl BrirStage {
             request_tx,
             stores: crate::managed_files::StoreRoot::default(),
             bus_emitter: Vec::new(),
+            bus_direct: Vec::new(),
+            lfe_lp: Vec::new(),
+            lfe_gain: LfeGain::default(),
             geometry_id: usize::MAX,
             mapped_set_id: 0,
             streams: Streams::empty(),
@@ -671,6 +683,11 @@ impl BrirStage {
             || self.bus_emitter.len() != total
         {
             self.bus_emitter.clear();
+            self.bus_direct.clear();
+            self.bus_direct
+                .extend((0..total).map(|b| direct.get(b).copied().unwrap_or(false)));
+            self.lfe_lp.clear();
+            self.lfe_lp.resize(total, LfeFilter::new(self.sample_rate));
             let emitters = set.emitters();
             let unit = |p: [f32; 3]| {
                 let n = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
@@ -778,8 +795,18 @@ impl BrirStage {
         for scratch in &mut self.scratch {
             scratch.clear();
         }
+        for lp in &mut self.lfe_lp {
+            lp.reset();
+        }
         self.fifo.fill(0.0);
         self.read_pos = 0;
+    }
+
+    /// The LFE's level over the mains, in dB: the live option
+    /// `binaural_lfe_gain_db` (see [`super::lfe`]). Cheap to call every
+    /// frame.
+    pub fn set_lfe_gain_db(&mut self, db: f32) {
+        self.lfe_gain.set_db(db);
     }
 
     /// Per bus: the kernel it is rendered from - emitter `n`, or the room's
@@ -804,10 +831,17 @@ impl BrirStage {
         if !self.is_ready() || self.streams.inputs.len() != total || total == 0 {
             return;
         }
+        let lfe_gain = self.lfe_gain.linear();
         for i in 0..sample_length {
             let frame = &bus[i * total..(i + 1) * total];
             let mut complete = false;
-            for (input, &x) in self.streams.inputs.iter_mut().zip(frame) {
+            for (b, (input, &x)) in self.streams.inputs.iter_mut().zip(frame).enumerate() {
+                // A direct bus (the LFE) enters low-passed and at its level,
+                // the same for the room's LFE loudspeakers and both ears.
+                let x = match (self.bus_direct.get(b), self.lfe_lp.get_mut(b)) {
+                    (Some(true), Some(lp)) => lp.process(x) * lfe_gain,
+                    _ => x,
+                };
                 complete = input.push(x);
             }
             if complete {
@@ -902,11 +936,14 @@ impl BrirStage {
                 plan.finish_blend(scratch, out);
             }
             // Direct buses: the block just analysed is the one this output
-            // block corresponds to, so no extra delay is needed.
+            // block corresponds to, so no extra delay is needed. Each ear
+            // gets the bus as it entered (low-passed and leveled), the
+            // level being referenced to unity: the engine's scale for a
+            // loudspeaker's direct sound, which the set is normalised to.
             for (input, e) in inputs.iter().zip(bus_emitter) {
                 if e.is_none() {
                     for (o, &x) in out.iter_mut().zip(input.last_block()) {
-                        *o += DIRECT_EAR_GAIN * x;
+                        *o += x;
                     }
                 }
             }
@@ -1272,25 +1309,47 @@ mod tests {
         );
     }
 
+    /// What a unit impulse on a direct bus becomes on its way in: the LFE
+    /// band's low-pass at the LFE level of `db` (see `binaural::lfe`).
+    fn lfe_feed(len: usize, db: f32) -> Vec<f32> {
+        let mut lp = LfeFilter::new(48000);
+        let mut gain = LfeGain::default();
+        gain.set_db(db);
+        (0..len)
+            .map(|i| lp.process(if i == 0 { 1.0 } else { 0.0 }) * gain.linear())
+            .collect()
+    }
+
+    /// A direct bus (the LFE) reaches both ears alike, not convolved: the
+    /// LFE band's low-pass of it, at its level over the mains — +10 dB by
+    /// default, then the level asked for. Before, it was the bus itself at
+    /// -3 dB, full band.
     #[test]
-    fn direct_bus_feeds_both_ears_at_constant_power() {
+    fn direct_bus_feeds_both_ears_low_passed_at_the_lfe_level() {
         let set = synth_set(&[30.0, -30.0], &[0.0], 300);
-        let mut stage = ready_stage(&set);
-        let len = 3 * BRIR_BLOCK;
-        let (l, r) = run(&mut stage, &impulse_on(2, len), 64, HeadPose::identity());
-        let lat = stage.latency_samples();
-        assert!((l[lat] - DIRECT_EAR_GAIN).abs() < 1e-6);
-        assert!((r[lat] - DIRECT_EAR_GAIN).abs() < 1e-6);
-        let rest: f32 = l.iter().chain(&r).map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
-        assert!(
-            rest.abs() < 1e-6,
-            "a direct bus is not convolved: residual {rest}"
-        );
+        for db in [crate::binaural::lfe::DEFAULT_GAIN_DB, 0.0, -6.0] {
+            let mut stage = ready_stage(&set);
+            stage.set_lfe_gain_db(db);
+            let len = 3 * BRIR_BLOCK;
+            let (l, r) = run(&mut stage, &impulse_on(2, len), 64, HeadPose::identity());
+            let lat = stage.latency_samples();
+            let want = lfe_feed(len - lat, db);
+            assert!(l[..lat].iter().chain(&r[..lat]).all(|&v| v == 0.0));
+            for (k, &w) in want.iter().enumerate() {
+                assert!(
+                    (l[lat + k] - w).abs() < 1e-6 && (r[lat + k] - w).abs() < 1e-6,
+                    "{db} dB, sample {k}: {} {} vs {w}",
+                    l[lat + k],
+                    r[lat + k]
+                );
+            }
+        }
     }
 
     /// A 22.2 room's LFE bus plays through its two LFE loudspeakers, each at
     /// half so that the two sum to one loudspeaker's level, and no panned
-    /// bus is rendered from either of them.
+    /// bus is rendered from either of them. The bus enters low-passed and at
+    /// the LFE level, as it does when it goes straight to the ears.
     #[test]
     fn a_22_2_rooms_lfe_bus_plays_through_its_lfe_loudspeakers() {
         let emitters = crate::binaural::brir::iosr_22_2_emitters(2.0);
@@ -1331,12 +1390,10 @@ mod tests {
         bus[total - 1] = 1.0;
         let (l, r) = render(&mut stage, &bus, total, 64, HeadPose::identity());
         let lat = stage.latency_samples();
+        let feed = lfe_feed(len, crate::binaural::lfe::DEFAULT_GAIN_DB);
+        let at = |i: usize, d: usize| i.checked_sub(lat + d).map_or(0.0, |k| feed[k]);
         for (i, (&x, &y)) in l.iter().zip(&r).enumerate() {
-            let want = if i == lat + 5 + 3 || i == lat + 5 + 9 {
-                0.5
-            } else {
-                0.0
-            };
+            let want = 0.5 * (at(i, 5 + 3) + at(i, 5 + 9));
             assert!(
                 (x - want).abs() < 1e-5 && (y + want).abs() < 1e-5,
                 "sample {i}: {x} {y}"

@@ -1289,6 +1289,11 @@ impl SpatialRenderer {
                         .hrir_file_generation
                         .load(std::sync::atomic::Ordering::Acquire),
                 );
+                // The LFE's level over the mains, for both stages (the BRIR
+                // one renders in cascaded mode).
+                self.binaural
+                    .set_lfe_gain_db(g.options.binaural_lfe_gain_db);
+                self.brir.set_lfe_gain_db(g.options.binaural_lfe_gain_db);
                 (
                     crate::binaural::BinauralFrameParams {
                         head_pose: g.binaural.head_pose,

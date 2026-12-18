@@ -44,11 +44,37 @@ Measured cost: ~0.09 ms per 40-sample block for a 16-channel Atmos stream
 
 One exception: a bed mapped to a **`spatialize: false` speaker** (the LFE)
 keeps its direct-routing intent. Sub-bass carries no usable direction, so the
-channel skips the whole pipeline above and feeds **both ears equally at
-constant power** (−3 dB each), dry and full-range — no HRIR, no ITD, no
-reverb send, and head rotation has no effect on it. Level is unity overall
-(no +10 dB LFE convention), matching the speaker path's untouched one-hot
-routing.
+channel skips the whole pipeline above and feeds **both ears alike**, dry —
+no HRIR, no ITD, no reverb send, and head rotation has no effect on it.
+
+Its level is the LFE's own (#891). The LFE channel is mixed 10 dB down, to
+be played 10 dB up in its band. On loudspeakers the engine sends it out at
+unity and the subwoofer's calibration (or the receiver's bass management)
+adds those 10 dB; over headphones nothing comes after the engine, so the
+binaural stage adds them itself. Each ear gets the LFE
+**`binaural_lfe_gain_db` above the level a main channel's bass reaches it
+with** — +10 dB by default, from −20 to +15 dB (`render.binaural_lfe_gain_db`
+in the config, `/control/option binaural_lfe_gain_db` live). The reference is
+the HRIR set's own bass (the RMS over the sphere of its kernels' DC gain), so
+the balance holds whatever the set and its diffuse-field equalisation: the
+embedded KEMAR set unequalised, whose bass sits 7 dB under the others', moves
+its LFE with it. Measured at 31.5 and 63 Hz, the LFE sits within 0.5 dB of
+the asked level over a source in front and at 30°.
+
+Like a subwoofer, the feed is **low-passed at 120 Hz** (4th-order
+Linkwitz-Riley: −0.5 dB at 60 Hz, −6 dB at 120 Hz, −24 dB per octave above),
+before the gain: the +10 dB is the LFE band's, not a boost of whatever the
+channel carries above it. The filter adds the low-pass's phase lag to the
+LFE (a few milliseconds of group delay in the band), as a subwoofer's does.
+
+That is a level a hot LFE can clip at: a full-scale LFE comes out some 10 dB
+over full scale. The engine has no limiter; `auto_gain`
+(off by default) lowers the master gain on the first clip, and the master
+gain or this option give the headroom by hand.
+
+Before #891 the LFE went to each ear at −3 dB of unity (#156), whatever the
+set: 2 to 5 dB *under* one main channel's bass, and 4 dB over it only with
+the embedded KEMAR set unequalised.
 
 ## Enabling it
 
@@ -307,7 +333,12 @@ How it renders:
   measurement did.
 - **Nothing else is added**: no ITD model, air absorption, reflections or
   reverb — they are in the measurement. The LFE keeps its direct feed to
-  both ears.
+  both ears, low-passed and at `binaural_lfe_gain_db` like the HRTF path's,
+  referenced to unity (the set is normalised to unit direct-sound energy,
+  the engine's scale for a loudspeaker): the mains carry their measured
+  room's bass, modes and all, so in a BRIR room the LFE's balance with them
+  is the room's. A 22.2 room plays it through its measured LFE loudspeakers,
+  low-passed and leveled the same way.
 - **Head tracking** selects, per loudspeaker, the response measured at the
   head orientation nearest to the tracked one (yaw and pitch; the sets
   measure yaw), blended over a few milliseconds. The first 19 ms of the
