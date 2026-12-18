@@ -3698,6 +3698,21 @@ fn brir_auto_follows_head_tracking_in_use_helper_sources_included() {
     assert_eq!(orientations(Some(false), Osc, Some("/rotation")), FrontOnly);
 }
 
+/// The BRIR load-time choices the live params hold reach the loader: a
+/// change of any of them is a new key, and so a reload.
+#[test]
+fn brir_load_options_carry_the_live_load_choices() {
+    let control = test_support::fixture_control();
+    let mut live = control.live.write();
+    live.binaural.brir.max_length_s = 0.7;
+    live.binaural.brir.tail_floor_db = 45.0;
+    live.binaural.brir.room_level_db = -9.0;
+    let opts = cascade::brir_load_options(&live.binaural);
+    assert_eq!(opts.max_length_s, 0.7);
+    assert_eq!(opts.tail_floor_db, 45.0);
+    assert_eq!(opts.room_level_db, -9.0);
+}
+
 /// A renderer on the 7.1.4 layout with a resident BRIR set of the 7.1
 /// horizontal loudspeakers (SOFA azimuths, left positive), selected as the
 /// headphone source and reported loaded the way a real load reports it.
@@ -6086,4 +6101,64 @@ fn an_interrupting_move_ends_the_motion() {
         r.channel_muted_as_static(0),
         "at rest once the hold after the interrupting move is over"
     );
+}
+
+/// The hosts seed the config after the renderer exists, so construction
+/// builds the HRIR set on the defaults. Once the seed is done,
+/// `prepare_speaker_stage` builds the set it asks for: the first frames play
+/// the configured set, with no rebuild queued behind them. A sample rate
+/// change rebuilds the stage on the live value too.
+#[test]
+fn the_configured_hrir_set_is_built_before_the_first_frame() {
+    let default_eq = crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
+    let layout = SpeakerLayout::preset("7.1.4").unwrap();
+    let mut r = SpatialRenderer::new(test_support::small_grid_spec(layout)).unwrap();
+    assert_eq!(r.binaural.grid_diffuse_field_eq(), default_eq);
+    {
+        // What a config holding the other value seeds.
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.binaural.diffuse_field_eq = !default_eq;
+    }
+    r.prepare_speaker_stage().unwrap();
+    assert_eq!(
+        r.binaural.grid_diffuse_field_eq(),
+        !default_eq,
+        "the first frame would play the default set"
+    );
+    assert!(!r.binaural.rebuild_pending());
+
+    r.set_sample_rate(44_100).unwrap();
+    assert_eq!(
+        r.binaural.grid_diffuse_field_eq(),
+        !default_eq,
+        "a rate change rebuilt the set on the default"
+    );
+
+    // Another source and head radius than the defaults.
+    r.control.live.write().binaural.hrir_source = crate::binaural::HrirSource::Synthetic;
+    r.control.live.write().binaural.head_radius_m = 0.07;
+    r.prepare_speaker_stage().unwrap();
+    assert_eq!(
+        r.binaural.grid_source(),
+        &crate::binaural::HrirSource::Synthetic
+    );
+    assert!(!r.binaural.rebuild_pending());
+}
+
+/// Speaker output does not convolve HRIRs: preparing its stage builds no
+/// HRIR set, whatever the binaural options say.
+#[test]
+fn speaker_output_builds_no_hrir_set_when_prepared() {
+    let layout = SpeakerLayout::preset("7.1.4").unwrap();
+    let mut r = SpatialRenderer::new(test_support::small_grid_spec(layout)).unwrap();
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::SpeakerArray;
+        live.binaural.diffuse_field_eq = !crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
+        live.binaural.hrir_source = crate::binaural::HrirSource::Synthetic;
+    }
+    let generation = r.binaural.grid_generation();
+    r.prepare_speaker_stage().unwrap();
+    assert_eq!(r.binaural.grid_generation(), generation);
 }

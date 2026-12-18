@@ -917,6 +917,11 @@ const BRIR_TAIL_FLOOR_KIND: OptionKind = OptionKind::Float {
     max: 120.0,
     step: 1.0,
 };
+const BRIR_ROOM_LEVEL_KIND: OptionKind = OptionKind::Float {
+    min: -30.0,
+    max: 6.0,
+    step: 0.5,
+};
 const UNIT_SCALE_KIND: OptionKind = OptionKind::Float {
     min: 0.01,
     max: 100.0,
@@ -2273,6 +2278,32 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
         },
     },
     OptionSpec {
+        key: "brir_room_level_db",
+        kind: BRIR_ROOM_LEVEL_KIND,
+        default: OptionDefault::Float(0.0),
+        flags: OptionFlags::NONE,
+        group: Some(&BRIR),
+        i18n_key: "binaural.brirRoomLevel",
+        help_i18n_key: Some("help.binaural.brirRoomLevel"),
+        legacy_control_addr: LegacyAddr::None,
+        set: |live, raw, _env| {
+            let v = raw_float_if(raw, BRIR_ROOM_LEVEL_KIND, any_value)?;
+            live.binaural.brir.room_level_db = v;
+            Some(format!("{v}"))
+        },
+        get_json: |live| live.binaural.brir.room_level_db.into(),
+        config_store: |render, live, _env| {
+            binaural_cfg_mut(render).brir_room_level_db = Some(live.binaural.brir.room_level_db);
+        },
+        config_seed: |live, render, _env| {
+            if let Some(v) = binaural_cfg(render).and_then(|b| b.brir_room_level_db)
+                && v.is_finite()
+            {
+                live.binaural.brir.room_level_db = v.clamp(-30.0, 6.0);
+            }
+        },
+    },
+    OptionSpec {
         key: "binaural_unit_scale_m",
         kind: UNIT_SCALE_KIND,
         default: OptionDefault::Float(1.0),
@@ -2353,7 +2384,7 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     OptionSpec {
         key: "binaural_diffuse_field_eq",
         kind: OptionKind::Bool,
-        default: OptionDefault::Bool(false),
+        default: OptionDefault::Bool(crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ),
         flags: OptionFlags::NONE,
         group: None,
         i18n_key: "binaural.diffuseFieldEq",

@@ -371,6 +371,7 @@ pub fn build_renderer_state_json(
                 },
                 "maxLengthS": live.binaural.brir.max_length_s,
                 "tailFloorDb": live.binaural.brir.tail_floor_db,
+                "roomLevelDb": live.binaural.brir.room_level_db,
                 "path": brir_status.path,
                 "loaded": brir_status.loaded.as_ref().map(brir_loaded_json),
                 "error": brir_status.error,

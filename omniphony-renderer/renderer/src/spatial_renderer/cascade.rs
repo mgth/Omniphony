@@ -176,6 +176,7 @@ pub(super) fn brir_load_options(b: &BinauralLiveParams) -> BrirLoadOptions {
         },
         max_length_s: b.brir.max_length_s,
         tail_floor_db: b.brir.tail_floor_db,
+        room_level_db: b.brir.room_level_db,
     }
 }
 

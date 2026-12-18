@@ -486,10 +486,16 @@ impl SpatialRenderer {
     /// table on the defaults and the first frame would sample them again. A
     /// host that wants the cost off its first frame calls this once its seed
     /// is done; tests call it to inspect the stage.
+    ///
+    /// With headphone output it also builds the HRIR set the seed asks for
+    /// (source, head radius, diffuse-field EQ) here, when it is not the one
+    /// construction built on the defaults: otherwise the first frames would
+    /// play the default set while the worker builds the configured one.
     pub fn prepare_speaker_stage(&mut self) -> Result<()> {
         if self.synchronous_stage_builds {
             self.settle_brir_layout()?;
         }
+        self.settle_binaural_grid();
         let topology = self.control.active_topology();
         // Before the first frame the requested mode is adopted outright, with
         // no fade to keep: nothing to hold a band switch for.
@@ -505,6 +511,35 @@ impl SpatialRenderer {
             self.speaker_stage_builds += 1;
         }
         Ok(())
+    }
+
+    /// Build the HRIR set the live parameters ask for on the calling thread,
+    /// when the output is headphones and it is not the current one: a no-op
+    /// otherwise, and on a set that is already up to date.
+    fn settle_binaural_grid(&mut self) {
+        let g = self.control.live.read();
+        if g.binaural.output_mode != crate::live_params::OutputMode::Binaural {
+            return;
+        }
+        let synchronous = self.synchronous_stage_builds;
+        let started = std::time::Instant::now();
+        self.binaural.set_synchronous_builds(true);
+        let generation = self.binaural.grid_generation();
+        self.binaural.ensure_source(
+            &g.binaural.hrir_source,
+            g.binaural.head_radius_m,
+            g.binaural.diffuse_field_eq,
+            self.control
+                .hrir_file_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        self.binaural.set_synchronous_builds(synchronous);
+        if self.binaural.grid_generation() != generation {
+            log::info!(
+                "binaural: configured HRIR set built before the first frame in {:.0} ms",
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
     }
 
     /// With synchronous builds (offline renders): load the BRIR set a

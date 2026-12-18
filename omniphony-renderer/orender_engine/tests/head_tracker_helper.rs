@@ -737,9 +737,10 @@ fn the_next_engine_takes_over_a_lingering_helper() {
     let pid = supervisor.helper_pid().unwrap();
 
     // A track change: the engine goes, the next one comes with the same
-    // options and keeps the same helper.
-    supervisor.detach(id);
+    // options and keeps the same helper. The next engine is built first, so
+    // that the time a renderer takes to build is not spent from the linger.
     let next = tracked_control(HeadTrackingSource::Nx, 4243);
+    supervisor.detach(id);
     let id = supervisor.attach(Arc::clone(&next), None, spec_of(&next));
     assert_eq!(
         state_of(&next),
