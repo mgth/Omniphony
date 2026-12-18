@@ -520,7 +520,8 @@ pub struct BinauralConfig {
     /// Distance low-pass on the direct path (air absorption). Default true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub air_absorption: Option<bool>,
-    /// Diffuse-field equalisation of the HRIR set. Default false.
+    /// Diffuse-field equalisation of the HRIR set. Default true
+    /// (`live_params::DEFAULT_DIFFUSE_FIELD_EQ`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diffuse_field_eq: Option<bool>,
     /// Read room coordinates on the listener's sphere on the direct path

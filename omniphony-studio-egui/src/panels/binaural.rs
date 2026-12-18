@@ -319,7 +319,7 @@ impl StudioSpike {
         if !full {
             return;
         }
-        let mut eq = flag(doc, &["diffuseFieldEq"], false);
+        let mut eq = flag(doc, &["diffuseFieldEq"], true);
         if widgets::switch_row_help(
             ui,
             t("binaural.diffuseFieldEq"),

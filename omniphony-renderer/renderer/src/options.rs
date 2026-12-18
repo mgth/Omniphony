@@ -2384,7 +2384,7 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     OptionSpec {
         key: "binaural_diffuse_field_eq",
         kind: OptionKind::Bool,
-        default: OptionDefault::Bool(false),
+        default: OptionDefault::Bool(crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ),
         flags: OptionFlags::NONE,
         group: None,
         i18n_key: "binaural.diffuseFieldEq",

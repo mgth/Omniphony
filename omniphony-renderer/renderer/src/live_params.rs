@@ -618,6 +618,13 @@ impl Default for BrirLiveParams {
     }
 }
 
+/// Whether the binaural stage equalises its HRIR set to the diffuse field
+/// unless told otherwise (#891). Without it a measured set keeps the tilt
+/// its broadband normalisation gives it: with KEMAR, the bass about 8 dB
+/// under the average from 2 to 12 kHz, heard as a high-pass on headphones.
+/// The synthetic model is flat either way.
+pub const DEFAULT_DIFFUSE_FIELD_EQ: bool = true;
+
 /// Live-tunable parameters for the binaural (headphone) output stage.
 ///
 /// `unit_scale_m` is an **isotropic** metres-per-ADM-unit factor for distance
@@ -658,7 +665,8 @@ pub struct BinauralLiveParams {
     pub air_absorption: bool,
     /// Divide the HRIR set by its own diffuse-field response at build time
     /// (see `binaural::diffuse_field`): takes the measured head's tonal
-    /// signature out while keeping every interaural difference. Opt-in.
+    /// signature out while keeping every interaural difference. On by
+    /// default ([`DEFAULT_DIFFUSE_FIELD_EQ`]).
     pub diffuse_field_eq: bool,
     /// Read room coordinates on the listener's sphere instead of in the room
     /// cube (#773): a position is mapped to the direction a layout's speaker
@@ -695,7 +703,7 @@ impl Default for BinauralLiveParams {
             reflections: BinauralReflections::default(),
             reverb: BinauralReverb::default(),
             air_absorption: true,
-            diffuse_field_eq: false,
+            diffuse_field_eq: DEFAULT_DIFFUSE_FIELD_EQ,
             sphere_coordinates: false,
             brir: BrirLiveParams::default(),
             last_sofa_path: String::new(),
