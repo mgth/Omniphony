@@ -4386,10 +4386,10 @@ fn the_virtual_rooms_bands_wait_for_the_speakers_fade_out() {
 
 /// Headphones → speakers on a layout with bass limits, FIR crossover, blocks
 /// shorter than the output-mode fade: the speakers' bands wait for the
-/// headphones' fade-out too. Installed mid-fade they would swap the fading
-/// cascade onto a fresh FIR bank, whose empty delay line steps the output
-/// to silence (a click in the headphones). The speakers then start on their
-/// own bands, with nothing to hold silent. Live and offline.
+/// headphones' fade-out too, which would otherwise end on bands with the
+/// speakers' coverage gap. The speakers then start on their own bands, with
+/// nothing to hold silent, and on the bank the headphones ran: they play
+/// from their first frame. Live and offline.
 #[test]
 fn the_speakers_bands_wait_for_the_headphones_fade_out() {
     for synchronous in [false, true] {
@@ -4493,13 +4493,14 @@ fn the_crossover_keeps_its_filter_memory_across_a_switch() {
     let pcm = vec![0.5f32; 40];
     r.prepare_speaker_stage().unwrap();
     r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
-    let memory = |r: &SpatialRenderer| -> (*const crate::crossover::CrossoverBank, *const ()) {
-        let bank = r.speaker_stage.crossover_filter_bank.as_ref().unwrap();
-        let states = match r.speaker_stage.crossover_filter_states[0].as_ref().unwrap() {
+    // The object's filter memory, by address: a fresh bank comes with fresh
+    // memory (the bank itself sits inline in the stage, so its own address
+    // says nothing).
+    let memory = |r: &SpatialRenderer| -> *const () {
+        match r.speaker_stage.crossover_filter_states[0].as_ref().unwrap() {
             crate::crossover::CrossoverStates::Fir(state) => &**state as *const _ as *const (),
             crate::crossover::CrossoverStates::Lr4(state) => state.as_ptr() as *const (),
-        };
-        (bank as *const _, states)
+        }
     };
     let before = memory(&r);
 

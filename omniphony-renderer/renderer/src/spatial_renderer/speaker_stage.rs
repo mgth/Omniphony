@@ -156,9 +156,8 @@ pub(super) struct SpeakerRenderStage {
     /// fade-out has handed over, and is installed on the first frame of the
     /// incoming mode. Installed mid-fade, the virtual room's set would
     /// silence the speakers' fade-out (their path is held silent on it), and
-    /// the speakers' set would swap the fading headphones onto a fresh
-    /// crossover bank (an empty FIR delay line) without a ramp. Set by the
-    /// renderer every frame.
+    /// the speakers' set would play the headphones' fade-out on bands with
+    /// the speakers' coverage gap. Set by the renderer every frame.
     pub(super) hold_band_switch: bool,
     /// Merged multi-band cartesian table when all bands use cartesian
     /// evaluators (`None` → per-band path). `pub(super)`: tests force the
@@ -1715,8 +1714,9 @@ impl SpeakerRenderStage {
     /// on it; the installed one renders on.
     ///
     /// Deliberately does NOT clear the delay lines: those keep their memory
-    /// across topology refreshes (only the crossover filter states reset, as
-    /// their count depends on the new bank).
+    /// across topology refreshes. So do the crossover filter states when the
+    /// new set's bank is the same filters; they reset with a new bank, whose
+    /// shape they depend on (see [`Self::install`]).
     pub(super) fn refresh_for_topology(
         &mut self,
         control: &Arc<RendererControl>,
