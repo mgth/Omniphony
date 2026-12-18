@@ -78,6 +78,13 @@ Before #891 the LFE went to each ear at −3 dB of unity (#156), whatever the
 set: 2 to 5 dB *under* one main channel's bass, and 4 dB over it only with
 the embedded KEMAR set unequalised.
 
+All that is the LFE's alone: the channel the LFE labels carry, or, in the
+cascaded and BRIR renders, the speaker they map to. Any other bed on a
+`spatialize: false` speaker (a "fixed bed" speaker, such as a centre kept
+out of object panning) is direct too, but plays as before #891: both ears
+alike, dry, **full band**, at −3 dB of unity each (constant power), and in
+a BRIR room never through its LFE loudspeakers.
+
 ## Enabling it
 
 Set the output mode in `~/.config/omniphony/config.yaml`:
@@ -340,7 +347,8 @@ How it renders:
   the engine's scale for a loudspeaker): the mains carry their measured
   room's bass, modes and all, so in a BRIR room the LFE's balance with them
   is the room's. A 22.2 room plays it through its measured LFE loudspeakers,
-  low-passed and leveled the same way.
+  low-passed and leveled the same way. Another direct bus (a fixed bed
+  speaker) goes to both ears dry, at constant power.
 - **Head tracking** selects, per loudspeaker, the response measured at the
   head orientation nearest to the tracked one (yaw and pitch; the sets
   measure yaw), blended over a few milliseconds. The first 19 ms of the

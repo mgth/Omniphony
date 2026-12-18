@@ -47,12 +47,13 @@ use super::speaker_stage::{SpeakerRenderStage, SpeakerStageDiagnostics, SpeakerS
 pub(super) struct CascadeStage {
     /// Identity of the topology this geometry was derived from.
     pub(super) topology_identity: usize,
-    /// One entry per speaker of the app layout. Non-spatialized entries (the
-    /// LFE) are flagged direct: both ears, no HRTF, low-passed and at the
-    /// LFE level (issues #156, #891; see `binaural::lfe`).
+    /// One entry per speaker of the app layout. Non-spatialized entries are
+    /// fed direct: both ears, no HRTF (issue #156). The speaker the LFE
+    /// labels map to is low-passed and at the LFE level (#891, see
+    /// `binaural::lfe`); any other plays dry, full band.
     pub(super) bin_pos: Vec<[f64; 3]>,
     pub(super) bin_gain: Vec<crate::binaural::ChannelGain>,
-    pub(super) bin_direct: Vec<bool>,
+    pub(super) bin_direct: Vec<crate::binaural::ChannelFeed>,
     /// The topology is a BRIR set's own loudspeakers
     /// ([`RenderTopology::brir_layout`]): the editable layout's per-speaker
     /// rows index other speakers, so none applies.
@@ -100,9 +101,24 @@ impl CascadeStage {
                 [p[0] as f64, p[1] as f64, p[2] as f64]
             })
             .collect();
-        let mut bin_direct: Vec<bool> = speakers.iter().map(|s| !s.spatialize).collect();
+        // Where the LFE plays: the speaker(s) its labels map to.
+        let lfe_speakers = [
+            bridge_api::RChannelLabel::LFE,
+            bridge_api::RChannelLabel::LFE2,
+        ]
+        .map(|label| topology.label_to_speaker.get(&label).copied());
+        let mut bin_direct: Vec<crate::binaural::ChannelFeed> = speakers
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                crate::binaural::ChannelFeed::for_speaker(
+                    s.spatialize,
+                    lfe_speakers.contains(&Some(i)),
+                )
+            })
+            .collect();
         bin_pos.resize(total, [0.0, 1.0, 0.0]);
-        bin_direct.resize(total, true);
+        bin_direct.resize(total, crate::binaural::ChannelFeed::Dry);
         Self {
             topology_identity,
             bin_pos,

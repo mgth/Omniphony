@@ -1955,9 +1955,15 @@ fn cascaded_binaural_builds_stage_and_lateralizes() {
         "the virtual room must mirror the app layout (7.1.4 = 12 speakers)"
     );
     assert_eq!(
-        stage.bin_direct.iter().filter(|&&d| d).count(),
+        stage.bin_direct.iter().filter(|d| d.is_direct()).count(),
         1,
         "exactly the LFE entry must bypass the HRTF as a direct bus"
+    );
+    assert!(
+        stage
+            .bin_direct
+            .contains(&crate::binaural::ChannelFeed::Lfe),
+        "and it is fed as the LFE"
     );
 
     let (mut e_l, mut e_r) = (0.0f32, 0.0f32);
@@ -2216,6 +2222,93 @@ fn the_binaural_lfe_level_follows_its_option() {
             (ratio_db - crate::binaural::lfe::DEFAULT_GAIN_DB).abs() < 0.01,
             "{render:?}: the default sits {ratio_db:.3} dB over 0 dB"
         );
+    }
+}
+
+/// Only the LFE gets the LFE's low-pass and level. A main bed kept on a
+/// "fixed bed" speaker (the centre with `spatialize` off, which the Studio
+/// offers on any speaker) is direct too, but plays dry and full band, at
+/// constant power as before #891, in the direct, the cascaded and the BRIR
+/// render alike. Before the fix it went through the LFE's 120 Hz low-pass
+/// at +10 dB: the dialogue gone, a rumble in its place.
+#[test]
+fn a_fixed_bed_speaker_plays_dry_not_as_the_lfe() {
+    let event = vec![SpatialChannelEvent {
+        channel_idx: 0,
+        is_bed: true,
+        gain_db: Some(0.0),
+        ramp_length: Some(0),
+        size: None,
+        position: None,
+        sample_pos: Some(0),
+        object_id: None,
+    }];
+    #[derive(Debug, Clone, Copy)]
+    enum Render {
+        Direct,
+        Cascaded,
+        Brir,
+    }
+    // The centre's peak in each ear, a full-band signal on it: the
+    // Nyquist tone, which the LFE's low-pass would take 100 dB down.
+    let peaks = |render: Render| -> (f32, f32) {
+        let mut layout = SpeakerLayout::preset("7.1.4").unwrap();
+        let centre = layout.speakers.iter_mut().find(|s| s.name == "C").unwrap();
+        centre.spatialize = false;
+        let mut r = SpatialRenderer::new(RendererSpec {
+            distance_model: DistanceModel::None,
+            initial_evaluation_mode: LiveEvaluationMode::PrecomputedCartesian,
+            ..test_support::spec(layout)
+        })
+        .unwrap();
+        {
+            let mut live = r.control.live.write();
+            live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+            match render {
+                Render::Direct => {}
+                Render::Cascaded => {
+                    live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
+                }
+                Render::Brir => {
+                    live.binaural.hrir_source =
+                        crate::binaural::HrirSource::Brir("synthetic (installed below)".into());
+                }
+            }
+        }
+        if matches!(render, Render::Brir) {
+            use crate::binaural::brir_stage::test_support::synth_set;
+            let set = synth_set(&[30.0, -30.0, 0.0, 90.0, -90.0, 150.0, -150.0], &[0.0], 400);
+            r.brir.install_set(set, 12);
+        }
+        r.configure_channel_routing(&[ChannelRoute::Direct(bridge_api::RChannelLabel::C)]);
+        let pcm: Vec<f32> = (0..40)
+            .map(|i| if i % 2 == 0 { 0.25 } else { -0.25 })
+            .collect();
+        let mut out = Vec::new();
+        for i in 0..150 {
+            let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
+            out = r
+                .render_frame(&pcm, 1, ev, Vec::new(), false)
+                .unwrap()
+                .samples;
+        }
+        let peak = |ear: usize| {
+            out.iter()
+                .skip(ear)
+                .step_by(2)
+                .fold(0.0f32, |m, &v| m.max(v.abs()))
+        };
+        (peak(0), peak(1))
+    };
+    let want = 0.25 * std::f32::consts::FRAC_1_SQRT_2;
+    for render in [Render::Direct, Render::Cascaded, Render::Brir] {
+        let (l, r) = peaks(render);
+        for (ear, v) in [("left", l), ("right", r)] {
+            assert!(
+                (v - want).abs() < 0.02 * want,
+                "{render:?}, {ear} ear: the centre at {v}, want {want} (dry, constant power)"
+            );
+        }
     }
 }
 

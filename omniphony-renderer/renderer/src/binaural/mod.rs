@@ -56,6 +56,46 @@ pub use tracking::{
 
 use itd_delay::ItdDelay;
 
+/// Gain of a dry direct feed into each ear: constant power, the binaural
+/// stage's standing policy for a non-spatialized channel that is not the
+/// LFE (issue #156). Shared by the direct and the BRIR paths.
+const DIRECT_EAR_GAIN: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+/// How an input channel, or a virtual speaker's bus, reaches the ears.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChannelFeed {
+    /// Placed: HRIR, interaural delay and the distance cues.
+    #[default]
+    Spatialized,
+    /// Both ears alike, dry and full band, at constant power
+    /// ([`DIRECT_EAR_GAIN`]): a bed channel kept on a `spatialize: false`
+    /// speaker that is not the LFE's — a "fixed bed" speaker (issue #156).
+    Dry,
+    /// The LFE: both ears alike, dry, low-passed to its band and at its
+    /// level over the mains' bass (issue #891, see [`lfe`]).
+    Lfe,
+}
+
+impl ChannelFeed {
+    /// Fed to both ears alike rather than placed.
+    #[inline]
+    pub fn is_direct(self) -> bool {
+        self != Self::Spatialized
+    }
+
+    /// The feed of what plays on a speaker: placed when the speaker is
+    /// spatialized, otherwise the LFE's when `lfe` (the speaker the LFE
+    /// labels map to, or the LFE label itself), dry when not.
+    #[inline]
+    pub fn for_speaker(spatialize: bool, lfe: bool) -> Self {
+        match (spatialize, lfe) {
+            (true, _) => Self::Spatialized,
+            (false, true) => Self::Lfe,
+            (false, false) => Self::Dry,
+        }
+    }
+}
+
 use crate::live_params::{BinauralReflections, BinauralReverb};
 use convolver::EarConvolver;
 use hrir::{DirectionKey, HRIR_LEN, HrirPair, HrirSet, ParametricPinnaHrir};
@@ -1010,10 +1050,12 @@ impl BinauralRenderer {
     /// - `chan_pos[c]`: world (ADM) position of input channel `c`.
     /// - `chan_gain[c]`: linear gain ramp for channel `c` over the block
     ///   (object mute/gain folded in), applied per sample.
-    /// - `chan_direct[c]`: `true` for channels that keep their direct-routing
-    ///   intent (beds mapped to a `spatialize: false` speaker — the LFE): fed
-    ///   to both ears equally, bypassing HRIR/ITD/air/reflections/reverb.
-    ///   Missing entries read as `false`.
+    /// - `chan_feed[c]`: how channel `c` reaches the ears. A channel that
+    ///   keeps its direct-routing intent (a bed mapped to a `spatialize:
+    ///   false` speaker) is fed to both ears equally, bypassing
+    ///   HRIR/ITD/air/reflections/reverb: dry at constant power, or, the
+    ///   LFE, low-passed and at its level (see [`ChannelFeed`]). Missing
+    ///   entries read as spatialized.
     /// - `out`: must be `sample_length * 2`, pre-zeroed.
     /// - `extra`: an optional source that is not an input channel — the object
     ///   test. Rendered exactly like a spatialized channel, from its own DSP
@@ -1027,7 +1069,7 @@ impl BinauralRenderer {
         params: &BinauralFrameParams,
         chan_pos: &[[f64; 3]],
         chan_gain: &[ChannelGain],
-        chan_direct: &[bool],
+        chan_feed: &[ChannelFeed],
         extra: Option<ExtraSource<'_>>,
         out: &mut [f32],
     ) {
@@ -1160,15 +1202,22 @@ impl BinauralRenderer {
                     continue;
                 }
             }
-            // Direct (non-spatialized) feed — the LFE (issues #156, #891):
-            // sub-bass carries no usable direction, so the channel goes to
-            // both ears alike, dry — no HRIR, no ITD, no air, no reflections,
-            // no reverb send — low-passed to the LFE band and at its in-band
-            // level over the mains' bass (see [`lfe`]). Head rotation
-            // deliberately has no effect, like real sub-bass.
+            // Direct (non-spatialized) feed (issues #156, #891): the channel
+            // goes to both ears alike, dry — no HRIR, no ITD, no air, no
+            // reflections, no reverb send. The LFE, whose sub-bass carries no
+            // usable direction, is low-passed to its band and played at its
+            // in-band level over the mains' bass (see [`lfe`]); any other
+            // channel kept on a non-spatialized speaker goes full band at
+            // constant power. Head rotation deliberately has no effect.
             // The extra source is never "direct": it is an object by definition,
             // and placing it is the entire point.
-            if !in_extra_slot && chan_direct.get(c).copied().unwrap_or(false) {
+            let feed = if in_extra_slot {
+                ChannelFeed::Spatialized
+            } else {
+                chan_feed.get(c).copied().unwrap_or_default()
+            };
+            if feed.is_direct() {
+                let lfe = feed == ChannelFeed::Lfe;
                 // Delayed by the ITD lines' lookahead, like every spatialized
                 // channel, so a bed's LFE lands with the rest of it (and the
                 // output latency the renderer reports holds for it too).
@@ -1186,22 +1235,29 @@ impl BinauralRenderer {
                 // replay it on unmute.
                 // The low-pass is this path's alone: what it held when the
                 // channel left direct routing is stale by now.
+                // A dry feed has none: it must not carry the LFE's into a
+                // later switch back.
+                if dsp.spatial_live || !lfe {
+                    dsp.lfe_lp.reset();
+                }
                 if dsp.spatial_live {
                     dsp.clear_spatial_history();
-                    dsp.lfe_lp.reset();
                     dsp.flush = dsp.direct_pending as u32;
                 }
-                // Once silent, the low-pass rings on past the lookahead ring:
-                // the drain runs both out.
+                // Once silent, the LFE's low-pass rings on past the lookahead
+                // ring: the drain runs both out.
                 dsp.flush = if silent {
                     dsp.flush.saturating_sub(span as u32)
-                } else {
+                } else if lfe {
                     itd_delay::LOOKAHEAD as u32 + lfe_settle
+                } else {
+                    itd_delay::LOOKAHEAD as u32
                 };
+                let ear_gain = if lfe { lfe_ear_gain } else { DIRECT_EAR_GAIN };
                 for s in 0..span {
                     let g = gain.start + gain.step * s as f32;
                     let x = src_pcm[s * src_stride + src_offset] * g;
-                    let v = dsp.lfe_lp.process(x) * lfe_ear_gain;
+                    let v = if lfe { dsp.lfe_lp.process(x) } else { x } * ear_gain;
                     let delayed = std::mem::replace(&mut dsp.direct_ring[dsp.direct_pos], v);
                     dsp.direct_pos += 1;
                     if dsp.direct_pos == itd_delay::LOOKAHEAD {
@@ -1596,7 +1652,7 @@ mod tests {
         lfe_gain_db: f32,
         hz: f32,
         pos: [f64; 3],
-        direct: bool,
+        feed: ChannelFeed,
     ) -> f64 {
         let fs = 48_000u32;
         let mut r = BinauralRenderer::new(fs);
@@ -1622,7 +1678,7 @@ mod tests {
                 &dry_params(),
                 &[pos],
                 &[ChannelGain::flat(1.0)],
-                &[direct],
+                &[feed],
                 None,
                 &mut out,
             );
@@ -1653,9 +1709,10 @@ mod tests {
         ] {
             for db in [lfe::DEFAULT_GAIN_DB, 0.0, 6.0] {
                 for hz in [31.5, 63.0] {
-                    let lfe = tone_power_db(&source, eq, db, hz, front, true);
+                    let lfe = tone_power_db(&source, eq, db, hz, front, ChannelFeed::Lfe);
                     for pos in [front, left] {
-                        let main = tone_power_db(&source, eq, db, hz, pos, false);
+                        let main =
+                            tone_power_db(&source, eq, db, hz, pos, ChannelFeed::Spatialized);
                         // Less the low-pass's own slope in the band.
                         let over = lfe - main - lfe::lowpass_response_db(hz as f64);
                         assert!(
@@ -1692,7 +1749,7 @@ mod tests {
                 &dry_params(),
                 &[[0.0, 1.0, 0.0]],
                 &[ChannelGain::flat(gain)],
-                &[true],
+                &[ChannelFeed::Lfe],
                 None,
                 &mut o,
             );
@@ -1716,6 +1773,49 @@ mod tests {
         }
     }
 
+    /// A dry direct channel (a fixed bed speaker, not the LFE) plays an
+    /// impulse whole, full band, at constant power in both ears, after the
+    /// lookahead; muted, it drains that ring and keeps nothing; switched to
+    /// the LFE on silence it brings nothing of an LFE low-pass with it.
+    #[test]
+    fn a_dry_direct_channel_plays_full_band_and_drains() {
+        let n = 64;
+        let latency = itd_delay::LOOKAHEAD;
+        let mut r = BinauralRenderer::new(48_000);
+        let mut out = Vec::new();
+        let mut block = |input: &[f32], gain: f32, feed: ChannelFeed| {
+            let mut o = vec![0.0f32; input.len() * 2];
+            r.render_frame(
+                input,
+                1,
+                input.len(),
+                &dry_params(),
+                &[[0.0, 1.0, 0.0]],
+                &[ChannelGain::flat(gain)],
+                &[feed],
+                None,
+                &mut o,
+            );
+            out.extend_from_slice(&o);
+        };
+        let mut impulse = vec![0.0f32; n];
+        impulse[0] = 1.0;
+        block(&impulse, 1.0, ChannelFeed::Dry);
+        for _ in 0..10 {
+            block(&vec![0.0; n], 0.0, ChannelFeed::Dry);
+        }
+        for _ in 0..5 {
+            block(&vec![0.0; n], 1.0, ChannelFeed::Lfe);
+        }
+        for (t, f) in out.as_chunks::<2>().0.iter().enumerate() {
+            let want = if t == latency { DIRECT_EAR_GAIN } else { 0.0 };
+            assert!(
+                f[0] == want && f[1] == want,
+                "sample {t}: {f:?}, {want} expected"
+            );
+        }
+    }
+
     /// A seek (`clear_history`) leaves nothing of the LFE's low-pass to
     /// ring on into what plays next: an impulse on the LFE, a clear, then
     /// silence comes out silent, as from a fresh renderer.
@@ -1732,7 +1832,7 @@ mod tests {
                 &dry_params(),
                 &[[0.0, 1.0, 0.0]],
                 &[ChannelGain::flat(1.0)],
-                &[true],
+                &[ChannelFeed::Lfe],
                 None,
                 &mut o,
             );
@@ -1753,8 +1853,22 @@ mod tests {
     fn the_lfe_feed_is_cut_above_its_band() {
         let front = [0.0, 1.0, 0.0];
         let src = HrirSource::Synthetic;
-        let band = tone_power_db(&src, false, lfe::DEFAULT_GAIN_DB, 40.0, front, true);
-        let above = tone_power_db(&src, false, lfe::DEFAULT_GAIN_DB, 480.0, front, true);
+        let band = tone_power_db(
+            &src,
+            false,
+            lfe::DEFAULT_GAIN_DB,
+            40.0,
+            front,
+            ChannelFeed::Lfe,
+        );
+        let above = tone_power_db(
+            &src,
+            false,
+            lfe::DEFAULT_GAIN_DB,
+            480.0,
+            front,
+            ChannelFeed::Lfe,
+        );
         assert!(
             band - above > 40.0,
             "{band:.1} dB in band, {above:.1} above"
@@ -1970,7 +2084,7 @@ mod tests {
                 &dry_params(),
                 &vec![[0.0, 1.0, 0.0]; channels],
                 &vec![ChannelGain::flat(0.0); channels],
-                &vec![false; channels],
+                &vec![ChannelFeed::Spatialized; channels],
                 Some(ExtraSource {
                     pcm: &extra_pcm,
                     position: [1.0, 0.0, 0.0],
@@ -2462,7 +2576,7 @@ mod tests {
         input[0] = 1.0;
         input[1] = 1.0;
         let pos = [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
-        let direct = [false, true];
+        let direct = [ChannelFeed::Spatialized, ChannelFeed::Lfe];
         let render = |gains: [f32; 2], block: usize| -> Vec<f32> {
             let gains = gains.map(ChannelGain::flat);
             let mut r = BinauralRenderer::new(48_000);
@@ -2521,7 +2635,11 @@ mod tests {
                 &dry_params(),
                 &pos,
                 &gains,
-                &[direct],
+                &[if direct {
+                    ChannelFeed::Lfe
+                } else {
+                    ChannelFeed::Spatialized
+                }],
                 None,
                 &mut out,
             );
@@ -2580,7 +2698,11 @@ mod tests {
                     &dry_params(),
                     &pos,
                     &[ChannelGain::flat(gain)],
-                    &[direct],
+                    &[if direct {
+                        ChannelFeed::Lfe
+                    } else {
+                        ChannelFeed::Spatialized
+                    }],
                     None,
                     &mut o,
                 );

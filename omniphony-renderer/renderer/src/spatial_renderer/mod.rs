@@ -344,10 +344,11 @@ pub struct SpatialRenderer {
     /// Scratch per-channel gain ramps for the binaural path (reused).
     binaural_gain_buf: Vec<crate::binaural::ChannelGain>,
 
-    /// Scratch per-channel "direct" flags for the binaural path (reused):
-    /// beds mapped to a `spatialize: false` speaker (the LFE) feed both ears
-    /// equally instead of being HRTF-spatialized.
-    binaural_direct_buf: Vec<bool>,
+    /// Scratch per-channel feeds for the binaural path (reused): beds mapped
+    /// to a `spatialize: false` speaker feed both ears equally instead of
+    /// being HRTF-spatialized, the LFE low-passed and at its level, any
+    /// other dry.
+    binaural_direct_buf: Vec<crate::binaural::ChannelFeed>,
 
     /// Signal source for the object test. Owned here rather than by the speaker
     /// stage because both output paths draw from it: the speaker stage pans the
@@ -1440,7 +1441,8 @@ impl SpatialRenderer {
                 self.binaural_gain_buf
                     .resize(input_channel_count, crate::binaural::ChannelGain::flat(0.0));
                 self.binaural_direct_buf.clear();
-                self.binaural_direct_buf.resize(input_channel_count, false);
+                self.binaural_direct_buf
+                    .resize(input_channel_count, Default::default());
                 let num_routed = channel_routing.len();
                 {
                     let states = &mut self.channel_states;
@@ -1496,14 +1498,24 @@ impl SpatialRenderer {
                         if let Some(label) = direct_label {
                             // Direct channel: place it at its resolved speaker's
                             // direction. A channel routed to a non-spatialized
-                            // speaker (the LFE) keeps the direct-routing intent in
+                            // speaker keeps the direct-routing intent in
                             // headphone mode too: fed to both ears equally, no
-                            // HRTF (issue #156).
+                            // HRTF (issue #156). Only the LFE itself gets the
+                            // LFE's low-pass and level (#891): a main bed kept
+                            // on a "fixed bed" speaker plays dry, full band.
                             if let Some(&spk) = active_label_to_speaker.get(&label) {
                                 if let Some(s) = active_layout.speakers.get(spk) {
                                     self.binaural_pos_buf[c] =
                                         speaker_position([s.x as f64, s.y as f64, s.z as f64]);
-                                    self.binaural_direct_buf[c] = !s.spatialize;
+                                    self.binaural_direct_buf[c] =
+                                        crate::binaural::ChannelFeed::for_speaker(
+                                            s.spatialize,
+                                            matches!(
+                                                label,
+                                                bridge_api::RChannelLabel::LFE
+                                                    | bridge_api::RChannelLabel::LFE2
+                                            ),
+                                        );
                                 }
                             }
                         } else if let Some(st) = states.get_mut(c) {
