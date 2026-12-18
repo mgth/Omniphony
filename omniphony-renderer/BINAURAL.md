@@ -44,11 +44,46 @@ Measured cost: ~0.09 ms per 40-sample block for a 16-channel Atmos stream
 
 One exception: a bed mapped to a **`spatialize: false` speaker** (the LFE)
 keeps its direct-routing intent. Sub-bass carries no usable direction, so the
-channel skips the whole pipeline above and feeds **both ears equally at
-constant power** (−3 dB each), dry and full-range — no HRIR, no ITD, no
-reverb send, and head rotation has no effect on it. Level is unity overall
-(no +10 dB LFE convention), matching the speaker path's untouched one-hot
-routing.
+channel skips the whole pipeline above and feeds **both ears alike**, dry —
+no HRIR, no ITD, no reverb send, and head rotation has no effect on it.
+
+Its level is the LFE's own (#891). The LFE channel is mixed 10 dB down, to
+be played 10 dB up in its band. On loudspeakers the engine sends it out at
+unity and the subwoofer's calibration (or the receiver's bass management)
+adds those 10 dB; over headphones nothing comes after the engine, so the
+binaural stage adds them itself. Each ear gets the LFE
+**`binaural_lfe_gain_db` above the level a main channel's bass reaches it
+with** — +10 dB by default, from −20 to +15 dB (`render.binaural_lfe_gain_db`
+in the config, `/control/option binaural_lfe_gain_db` live). The reference is
+the HRIR set's own bass (the RMS over the sphere of its kernels' DC gain), so
+the balance holds whatever the set and its diffuse-field equalisation: the
+embedded KEMAR set unequalised, whose bass sits 7 dB under the others', moves
+its LFE with it. Measured from 20 to 40 Hz, the LFE sits at the asked level
+over a source in front and at 30° (10.0 dB at the default, for every set
+tried, equalised or not); above that the low-pass's slope takes it down,
+−0.6 dB at 63 Hz.
+
+Like a subwoofer, the feed is **low-passed at 120 Hz** (4th-order
+Linkwitz-Riley: −0.5 dB at 60 Hz, −6 dB at 120 Hz, −24 dB per octave above),
+before the gain: the +10 dB is the LFE band's, not a boost of whatever the
+channel carries above it. The filter adds the low-pass's phase lag to the
+LFE (a few milliseconds of group delay in the band), as a subwoofer's does.
+
+That is a level a hot LFE can clip at: a full-scale LFE comes out some 10 dB
+over full scale. The engine has no limiter; `auto_gain`
+(off by default) lowers the master gain on the first clip, and the master
+gain or this option give the headroom by hand.
+
+Before #891 the LFE went to each ear at −3 dB of unity (#156), whatever the
+set: 2 to 5 dB *under* one main channel's bass, and 4 dB over it only with
+the embedded KEMAR set unequalised.
+
+All that is the LFE's alone: the channel the LFE labels carry, or, in the
+cascaded and BRIR renders, the speaker they map to. Any other bed on a
+`spatialize: false` speaker (a "fixed bed" speaker, such as a centre kept
+out of object panning) is direct too, but plays as before #891: both ears
+alike, dry, **full band**, at −3 dB of unity each (constant power), and in
+a BRIR room never through its LFE loudspeakers.
 
 ## Enabling it
 
@@ -308,7 +343,13 @@ How it renders:
   measurement did.
 - **Nothing else is added**: no ITD model, air absorption, reflections or
   reverb — they are in the measurement. The LFE keeps its direct feed to
-  both ears.
+  both ears, low-passed and at `binaural_lfe_gain_db` like the HRTF path's,
+  referenced to unity (the set is normalised to unit direct-sound energy,
+  the engine's scale for a loudspeaker): the mains carry their measured
+  room's bass, modes and all, so in a BRIR room the LFE's balance with them
+  is the room's. A 22.2 room plays it through its measured LFE loudspeakers,
+  low-passed and leveled the same way. Another direct bus (a fixed bed
+  speaker) goes to both ears dry, at constant power.
 - **Room level** (`brir_room_level_db`, default `0`): a measured listening
   room is wetter than the synthetic one. The direct-to-reverberant ratio of
   the centre loudspeaker, direct sound taken as the first 2.7 ms, is 4.4 dB
@@ -333,7 +374,9 @@ How it renders:
   treble are as measured. The price is that the room's bass, smoothed by
   the backward pass, starts a few milliseconds early, inside the
   direct-sound window: shorter than a period at those frequencies, and some
-  30 dB below the direct sound in the measured sets. The set
+  30 dB below the direct sound in the measured sets. The LFE's own
+  level (`binaural_lfe_gain_db`) is untouched by it: the room level leaves
+  the bass at unity, where the LFE and the mains' bass meet. The set
   keeps the normalisation of the measurement. −6 dB brings the centre's
   ratio to 9.5 dB (IoSR) and 13.1 dB (System G), −12 dB to 13.4 and
   17.5 dB. It is applied once, when

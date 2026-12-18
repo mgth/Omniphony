@@ -440,8 +440,9 @@ macro_rules! declared_options {
 }
 
 use super::{
-    AUTO_GAIN_CEILING_DB_KIND, CROSSOVER, CROSSOVER_FIR_TRANSITION_RATIO_KIND,
-    DIALOGUE_GAIN_DB_KIND, DRC_WEIGHT_KIND, SAMPLE_RAMP_STRIDE_KIND,
+    AUTO_GAIN_CEILING_DB_KIND, BINAURAL_LFE_GAIN_DB_KIND, CROSSOVER,
+    CROSSOVER_FIR_TRANSITION_RATIO_KIND, DIALOGUE_GAIN_DB_KIND, DRC_WEIGHT_KIND,
+    SAMPLE_RAMP_STRIDE_KIND,
 };
 
 declared_options! {
@@ -708,6 +709,21 @@ declared_options! {
         group: None,
         i18n: "input.dialogue_gain",
         help: Some("help.drc.dialogueGain"),
+        alias: LegacyAddr::None,
+    }
+
+    /// The LFE's level in headphones, in dB over a main channel's bass in
+    /// each ear (`binaural::lfe`). +10 is the in-band gain the LFE is mixed
+    /// for, which on loudspeakers the subwoofer's calibration adds after
+    /// the engine and which the binaural render has to add itself. Read
+    /// every frame; the speaker path does not use it (its LFE output stays
+    /// at unity).
+    binaural_lfe_gain_db: Float = crate::binaural::lfe::DEFAULT_GAIN_DB => {
+        kind: BINAURAL_LFE_GAIN_DB_KIND,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "binaural.lfeGain",
+        help: Some("help.binaural.lfeGain"),
         alias: LegacyAddr::None,
     }
 }
