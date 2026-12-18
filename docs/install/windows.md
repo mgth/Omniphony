@@ -64,7 +64,8 @@ Then go to [step 3](#3-headphones-or-speakers), using
 | Studio (optional) | `omniphony-studio-egui_0.8.0_x64-setup.exe`, `omniphony-studio-egui_0.8.0_x64_en-US.msi` or `omniphony-studio-egui-v0.8.0-windows-x86_64.zip` | [v0.8.0](https://github.com/mgth/Omniphony/releases/tag/v0.8.0) |
 
 The engine and the bridge must come from matching releases: the 0.8.0 engine
-loads a 0.9.x or 0.10.x bridge (`bridge_api` 0.6), and refuses older ones. When a newer
+loads a 0.9.x or 0.10.x bridge (both built against `bridge_api` 0.6), and
+refuses a bridge built against any other `bridge_api`, older or newer. When a newer
 release is out, take the versions its release notes pair together.
 
 The bridge zip holds one library per codec family:
