@@ -606,6 +606,10 @@ impl BrirStage {
         if !old_streams.inputs.is_empty() {
             self.retire(Box::new(old_streams));
         }
+        // The load's streams start from silence: so do the low-passes.
+        for lp in &mut self.lfe_lp {
+            lp.reset();
+        }
         self.pending_orientation = None;
         self.fifo.fill(0.0);
         self.read_pos = 0;
@@ -683,11 +687,20 @@ impl BrirStage {
             || self.bus_emitter.len() != total
         {
             self.bus_emitter.clear();
+            // The low-passes carry on through a remap, like the buses'
+            // convolution histories: a topology republish must not restart
+            // a playing LFE from rest (a thump). A bus new to the map starts
+            // at rest, and one whose direct flag flips starts over.
+            self.lfe_lp.resize(total, LfeFilter::new(self.sample_rate));
+            for (b, lp) in self.lfe_lp.iter_mut().enumerate() {
+                let now = direct.get(b).copied().unwrap_or(false);
+                if self.bus_direct.get(b).copied() != Some(now) {
+                    lp.reset();
+                }
+            }
             self.bus_direct.clear();
             self.bus_direct
                 .extend((0..total).map(|b| direct.get(b).copied().unwrap_or(false)));
-            self.lfe_lp.clear();
-            self.lfe_lp.resize(total, LfeFilter::new(self.sample_rate));
             let emitters = set.emitters();
             let unit = |p: [f32; 3]| {
                 let n = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
@@ -762,6 +775,10 @@ impl BrirStage {
             let old = std::mem::replace(&mut self.streams, streams);
             if !old.inputs.is_empty() {
                 self.retire(Box::new(old));
+            }
+            // Fresh streams, fresh low-passes.
+            for lp in &mut self.lfe_lp {
+                lp.reset();
             }
             self.fifo.fill(0.0);
             self.read_pos = 0;
@@ -1343,6 +1360,41 @@ mod tests {
                     r[lat + k]
                 );
             }
+        }
+    }
+
+    /// A remap that keeps the streams (a new topology identity, the same
+    /// buses: what any live layout republish does) leaves the LFE running:
+    /// a steady tone on the direct bus comes out as it does uninterrupted.
+    /// Before, the remap restarted its low-pass from rest mid-signal, a
+    /// drop to nearly zero and a thump at the LFE's +10 dB. A main bus was
+    /// never affected; the check covers both.
+    #[test]
+    fn a_remap_keeping_the_streams_keeps_the_lfe_running() {
+        let set = synth_set(&[30.0, -30.0], &[0.0], 300);
+        let len = 40 * BRIR_BLOCK;
+        let mut bus = vec![0.0f32; 3 * len];
+        for i in 0..len {
+            let x = 0.3 * (std::f32::consts::TAU * 40.0 * i as f32 / 48_000.0).sin();
+            bus[3 * i] = x;
+            bus[3 * i + 2] = x;
+        }
+        let (pos, direct) = buses();
+        let block = 64;
+        let mut whole = ready_stage(&set);
+        let (wl, wr) = run(&mut whole, &bus, block, HeadPose::identity());
+        let mut remapped = ready_stage(&set);
+        let (mut l, mut r) = (Vec::new(), Vec::new());
+        for (k, chunk) in bus.chunks(3 * block).enumerate() {
+            if k == len / block / 2 {
+                remapped.configure_buses(&pos, &direct, 2);
+            }
+            let (cl, cr) = run(&mut remapped, chunk, block, HeadPose::identity());
+            l.extend(cl);
+            r.extend(cr);
+        }
+        for (i, (a, b)) in l.iter().chain(&r).zip(wl.iter().chain(&wr)).enumerate() {
+            assert!((a - b).abs() < 1e-6, "sample {i}: {a} vs {b}");
         }
     }
 

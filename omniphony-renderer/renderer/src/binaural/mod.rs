@@ -1639,8 +1639,9 @@ mod tests {
     /// loudspeakers, and whatever `binaural_lfe_gain_db` asks for — for every
     /// HRIR set, equalised or not, whose bass is the reference. Before
     /// (#891) the LFE went to each ear at -3 dB of unity whatever the set:
-    /// 2 to 5 dB *under* one main channel's bass, and 7 dB over it with the
-    /// embedded KEMAR set unequalised, whose bass sits that low.
+    /// 2 to 5 dB *under* one main channel's bass, and 4.3 dB over it only
+    /// with the embedded KEMAR set unequalised, whose bass sits 7 dB under
+    /// the other sets'.
     #[test]
     fn the_lfe_sits_its_level_above_a_main_channels_bass() {
         let front = [0.0, 1.0, 0.0];

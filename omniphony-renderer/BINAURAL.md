@@ -58,8 +58,10 @@ in the config, `/control/option binaural_lfe_gain_db` live). The reference is
 the HRIR set's own bass (the RMS over the sphere of its kernels' DC gain), so
 the balance holds whatever the set and its diffuse-field equalisation: the
 embedded KEMAR set unequalised, whose bass sits 7 dB under the others', moves
-its LFE with it. Measured at 31.5 and 63 Hz, the LFE sits within 0.5 dB of
-the asked level over a source in front and at 30°.
+its LFE with it. Measured from 20 to 40 Hz, the LFE sits at the asked level
+over a source in front and at 30° (10.0 dB at the default, for every set
+tried, equalised or not); above that the low-pass's slope takes it down,
+−0.6 dB at 63 Hz.
 
 Like a subwoofer, the feed is **low-passed at 120 Hz** (4th-order
 Linkwitz-Riley: −0.5 dB at 60 Hz, −6 dB at 120 Hz, −24 dB per octave above),
