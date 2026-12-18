@@ -84,6 +84,28 @@ fn gain_smooth_for(sample_rate: u32) -> f32 {
     1.0 - crate::dsp::iir::pole_at_rate(1.0 - GAIN_SMOOTH_48K, sample_rate)
 }
 
+/// Corner (Hz) of the 2nd-order Butterworth high-pass the summed reflections
+/// go through (#891).
+///
+/// Each reflection is a copy of the direct sound a few milliseconds behind
+/// it (about 2 to 15 ms in a living room), so the sum of the two is a comb
+/// filter whose first notches fall in the bass: with the default room, a
+/// third-octave dip of about 11 dB at 63 Hz, averaged over the directions.
+/// A real room does the same, but there the bass is set by the room's modes,
+/// not by six images of a source, and what the reflections bring to the
+/// render (where the source is, how far, the room around it) is carried
+/// above a few hundred hertz. Below this corner the direct sound is left
+/// alone.
+pub const HIGHPASS_HZ: f32 = 150.0;
+
+/// The reflections' high-pass at `sample_rate` (see [`HIGHPASS_HZ`]).
+pub fn highpass(sample_rate: u32) -> crate::dsp::iir::Biquad {
+    crate::dsp::iir::Biquad::new(crate::dsp::iir::BiquadCoeffs::butterworth2_hp(
+        HIGHPASS_HZ,
+        sample_rate,
+    ))
+}
+
 /// Number of first-order images of a shoebox (one per wall).
 pub const NUM_REFLECTIONS: usize = 6;
 
