@@ -147,6 +147,13 @@ pub(super) struct SpeakerRenderStage {
     /// Build band sets on the render thread, on the frame that needs them —
     /// see [`SpatialRenderer::set_synchronous_stage_builds`].
     pub(super) synchronous_builds: bool,
+    /// The speakers are the active output: a set built for the headphones'
+    /// virtual room ([`BandSetKey::virtual_room`]) waits — in the worker's
+    /// slot, or unbuilt with synchronous builds — until the output-mode
+    /// fade has handed over to the headphones. Installed mid-fade, it would
+    /// silence the speakers' fade-out (their path is held silent on such a
+    /// set) instead of letting it ramp. Set by the renderer every frame.
+    pub(super) hold_virtual_room: bool,
     /// Merged multi-band cartesian table when all bands use cartesian
     /// evaluators (`None` → per-band path). `pub(super)`: tests force the
     /// per-band path by clearing it.
@@ -1626,6 +1633,7 @@ impl SpeakerRenderStage {
             requested: None,
             failed: None,
             worker: BandWorker::spawn(Arc::clone(control), num_speakers, sample_rate),
+            hold_virtual_room: false,
             synchronous_builds: false,
             unified_table: None,
             table_caches: Vec::new(),
@@ -1720,7 +1728,18 @@ impl SpeakerRenderStage {
         let synchronous = self.built.is_none() || self.synchronous_builds;
         let needed = current && self.built != Some(wanted);
         let mut publish = None;
+        // The set the speakers must not get while they are still the output.
+        let held = wanted.virtual_room && self.hold_virtual_room;
         let finished = if let Some(mut slot) = self.worker.try_finished() {
+            if held
+                && needed
+                && let Some(Finished::Set(set)) = slot.as_ref()
+                && set.key == wanted
+            {
+                // Left in the slot: taken on the first frame the headphones
+                // render, or retired if the key moves on before.
+                return Ok(false);
+            }
             if let Some(Finished::Set(set)) = slot.as_ref()
                 && set.key == wanted
                 && needed
@@ -1782,6 +1801,10 @@ impl SpeakerRenderStage {
             self.requested = None;
             return Ok(installed);
         }
+        if synchronous && held && self.built.is_some() {
+            // Built on the frame the headphones take over instead.
+            return Ok(installed);
+        }
         if synchronous {
             let set = Self::build_band_set(
                 control,
@@ -1839,6 +1862,12 @@ impl SpeakerRenderStage {
     /// lift the speakers' bass limits: never meant for physical speakers.
     pub(super) fn virtual_room_bands_installed(&self) -> bool {
         self.built.is_some_and(|key| key.virtual_room)
+    }
+
+    /// Band sets the worker has answered so far, for tests to wait on.
+    #[cfg(test)]
+    pub(super) fn worker_answered(&self) -> usize {
+        self.worker.answered()
     }
 
     /// Whether a band set has been asked of the worker and not answered yet:
