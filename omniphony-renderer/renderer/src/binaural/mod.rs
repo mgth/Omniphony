@@ -617,6 +617,14 @@ pub struct BinauralRenderer {
     /// starts on the source's side before it goes diffuse.
     reverb_bus_l: Vec<f32>,
     reverb_bus_r: Vec<f32>,
+    /// Early-reflection buses, one sample per frame each (reused): every
+    /// channel's reflections sum here, and go through [`Self::refl_hp`]
+    /// once for the whole mix rather than once per channel.
+    refl_bus_l: Vec<f32>,
+    refl_bus_r: Vec<f32>,
+    /// The high-pass of the reflection buses, per ear (see
+    /// [`reflections::HIGHPASS_HZ`]).
+    refl_hp: [crate::dsp::iir::Biquad; 2],
 }
 
 impl BinauralRenderer {
@@ -707,6 +715,9 @@ impl BinauralRenderer {
             fdn_live: false,
             reverb_bus_l: Vec::with_capacity(REVERB_BUS_CAPACITY),
             reverb_bus_r: Vec::with_capacity(REVERB_BUS_CAPACITY),
+            refl_bus_l: Vec::with_capacity(REVERB_BUS_CAPACITY),
+            refl_bus_r: Vec::with_capacity(REVERB_BUS_CAPACITY),
+            refl_hp: [reflections::highpass(sample_rate); 2],
         }
     }
 
@@ -736,6 +747,9 @@ impl BinauralRenderer {
         self.extra_dsp.clear_history();
         self.fdn.clear();
         self.fdn_live = false;
+        for hp in &mut self.refl_hp {
+            hp.reset();
+        }
     }
 
     /// Identity of the active HRIR grid (tests observe the async swap with it).
@@ -1053,6 +1067,18 @@ impl BinauralRenderer {
             // rebuilding the network used to do, minus the allocation).
             self.fdn.clear();
             self.fdn_live = false;
+        }
+        if reflections.enabled {
+            self.refl_bus_l.clear();
+            self.refl_bus_l.resize(sample_length, 0.0);
+            self.refl_bus_r.clear();
+            self.refl_bus_r.resize(sample_length, 0.0);
+        } else {
+            // Switched off, the taps stop at once (they only keep their ring
+            // current): so does the filter, which starts from rest next time.
+            for hp in &mut self.refl_hp {
+                hp.reset();
+            }
         }
 
         // One run of a channel on its way through the sample loop below: the
@@ -1457,10 +1483,14 @@ impl BinauralRenderer {
                 dsp.conv_r.process_block(&mut ear_r[..n]);
                 let output = &mut out[run_start * 2..(run_start + n) * 2];
                 if reflections_on {
+                    let bus_l = &mut self.refl_bus_l[run_start..run_start + n];
+                    let bus_r = &mut self.refl_bus_r[run_start..run_start + n];
                     for i in 0..n {
                         let (rl, rr) = dsp.refl.process(dry[i]);
-                        output[2 * i] += ear_l[i] + rl;
-                        output[2 * i + 1] += ear_r[i] + rr;
+                        bus_l[i] += rl;
+                        bus_r[i] += rr;
+                        output[2 * i] += ear_l[i];
+                        output[2 * i + 1] += ear_r[i];
                     }
                 } else {
                     dsp.refl.push_block(&dry[..n]);
@@ -1469,6 +1499,21 @@ impl BinauralRenderer {
                         pair[1] += ear_r[i];
                     }
                 }
+            }
+        }
+
+        // The reflections of every channel, high-passed once for the mix.
+        if reflections.enabled {
+            let [hp_l, hp_r] = &mut self.refl_hp;
+            for ((pair, &l), &r) in out
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(&self.refl_bus_l)
+                .zip(&self.refl_bus_r)
+            {
+                pair[0] += hp_l.process(l);
+                pair[1] += hp_r.process(r);
             }
         }
 
@@ -2094,6 +2139,102 @@ mod tests {
             "reflections produced no late energy: {}",
             tail(&wet)
         );
+    }
+
+    /// The reflections leave the bass to the direct sound (#891): summed
+    /// with it they were a comb whose first notches fell in the bass, 11 dB
+    /// down at 63 Hz in the default room. Up to 80 Hz, an octave under
+    /// [`reflections::HIGHPASS_HZ`], the render with reflections now stays
+    /// within 1.5 dB of the dry one at either ear, in every direction; above
+    /// the corner they are still there.
+    #[test]
+    fn reflections_leave_the_bass_to_the_direct_sound() {
+        const BLOCK: usize = 512;
+        const WARM: usize = 40;
+        const LEN: usize = 16_384;
+        let fs = 48_000.0;
+        let response = |pos: [f64; 3], params: &BinauralFrameParams| -> [Vec<f32>; 2] {
+            let mut r = BinauralRenderer::new(48_000);
+            let mut ears = [Vec::new(), Vec::new()];
+            let mut input = vec![0.0f32; BLOCK];
+            let mut out = vec![0.0f32; BLOCK * 2];
+            for block in 0..WARM + LEN / BLOCK {
+                input.fill(0.0);
+                if block == WARM {
+                    input[0] = 1.0;
+                }
+                out.fill(0.0);
+                r.render_frame(
+                    &input,
+                    1,
+                    BLOCK,
+                    params,
+                    &[pos],
+                    &[ChannelGain::flat(1.0)],
+                    &[],
+                    None,
+                    &mut out,
+                );
+                if block >= WARM {
+                    for pair in out.as_chunks::<2>().0 {
+                        ears[0].push(pair[0]);
+                        ears[1].push(pair[1]);
+                    }
+                }
+            }
+            ears
+        };
+        let magnitude_db = |x: &[f32], f: f64| {
+            let (mut c, mut s) = (0.0f64, 0.0f64);
+            for (i, &v) in x.iter().enumerate() {
+                let ph = std::f64::consts::TAU * f * i as f64 / fs;
+                c += v as f64 * ph.cos();
+                s += v as f64 * ph.sin();
+            }
+            10.0 * (c * c + s * s).log10()
+        };
+        let band_db = |x: &[f32], lo: f64, hi: f64| {
+            let n = 32;
+            let sum: f64 = (0..n)
+                .map(|k| lo * (hi / lo).powf(k as f64 / (n - 1) as f64))
+                .map(|f| 10f64.powf(magnitude_db(x, f) / 10.0))
+                .sum();
+            10.0 * (sum / n as f64).log10()
+        };
+        let wet_params = BinauralFrameParams {
+            reflections: BinauralReflections {
+                enabled: true,
+                ..Default::default()
+            },
+            ..dry_params()
+        };
+        for pos in [
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.7, 0.7, 0.0],
+            [0.0, 1.0, 1.0],
+        ] {
+            let dry = response(pos, &dry_params());
+            let wet = response(pos, &wet_params);
+            for ear in 0..2 {
+                for f in [30.0, 40.0, 50.0, 63.0, 80.0] {
+                    let diff = magnitude_db(&wet[ear], f) - magnitude_db(&dry[ear], f);
+                    assert!(
+                        diff.abs() < 1.5,
+                        "{pos:?} ear {ear} at {f} Hz: reflections move the bass by {diff:.2} dB"
+                    );
+                }
+                // The reflections alone, against the direct sound, above
+                // the corner: still there.
+                let refl: Vec<f32> = wet[ear].iter().zip(&dry[ear]).map(|(w, d)| w - d).collect();
+                let level = band_db(&refl, 1_000.0, 4_000.0) - band_db(&dry[ear], 1_000.0, 4_000.0);
+                assert!(
+                    level > -25.0,
+                    "{pos:?} ear {ear}: reflections at {level:.2} dB re the direct sound at 1-4 kHz"
+                );
+            }
+        }
     }
 
     /// The direct feed (the LFE) is delayed by the ITD lines' lookahead like
