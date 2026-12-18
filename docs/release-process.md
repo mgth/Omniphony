@@ -212,9 +212,9 @@ runners (prefer `auto`), and any step that only runs on a tag push. Never cap
   system's `libopus.so.0`.
 - After publishing, bump the asset names and release links in
   `docs/install/{linux,windows,macos}.md` on `main` (and the version pairing
-  stated at the top of each page) together with the README download badges:
-  the player badge at every `mpv-v*` release, the FEL badge only when a FEL
-  beta was cut.
+  stated at the top of each page) together with the README's player badge, at
+  every `mpv-v*` release. (The FEL badge went at 0.8.0, with the FEL beta:
+  the stable player plays the enhancement layer.)
   0.7.0 made the family bridges (`harletty_{dolby,dts,iamf}_bridge`,
   `docs/multi-bridge.md`) the pages' main text and kept the combined
   `harletty_bridge` as an "Upgrading from 0.6.0" note; drop that note at the
@@ -356,7 +356,7 @@ copy here and lives in its AUR clone only).
 | `omniphony-studio` | every `v*` release (template in `packaging/arch/omniphony-studio`, depends on `orender` and links its layouts). From 0.7.0 it builds the native Studio and `provides`/`replaces` `omniphony-studio-egui`; up to 0.6.0 it built the Tauri Studio |
 | `omniphony-studio-egui` | no longer bumped from 0.7.0: the native Studio's separate package (0.6.0 only), folded into `omniphony-studio`. Ask the AUR for a merge into `omniphony-studio` once that package ships 0.7.0 |
 | `mpv-omniphony` | when an `mpv-v*` bundle was cut: `_tag`, `_forktag` (the `MPV_FORK_STABLE_TAG` of `mpv-fork.env` at that tag: the package builds the fork's tag archive, nothing is patched), `depends=('orender>=X.Y.Z')` (the release-train couple) |
-| `mpv-omniphony-fel` | with mpv-omniphony; `_tag` names the mpv-omniphony tag (for `patches-libplacebo/` and the licence texts) and `_forktag` the fork's master-track tag at that tag (`MPV_FORK_MASTER_TAG`), whose archive replaces the mpv master snapshot plus `patches-master/` the package used up to 0.6.0; a build verified (`makepkg -fCd` itself, or `scripts/build-fel-local.sh`) |
+| `mpv-omniphony-fel` | no longer bumped from 0.8.0: the stable player, on mpv 0.42, plays the enhancement layer this package existed for. Ask the AUR for a merge into `mpv-omniphony` once that package ships 0.8.0 |
 | `harletty-bridge` | on its own line only (0.7.x, 0.8.x…) — never the stack number. Its recipe lives in `aur/harletty-bridge/` only, with no template in this repo. Its `_omniver` names the Omniphony source tag the bridge's path-deps (`bridge_api`/`spdif`/`sys`) are taken from: the current Studio `v*` tag, fetched as the `v<_omniver>` archive (directory `Omniphony-<_omniver>`) — not a `liborender-v*` tag, which the PKGBUILD used to fetch and which no longer exists past 0.4.3. From the bridge release with one library per codec family, it builds the `harletty-<family>-bridge` crates listed in `_families` (check them against that release's workspace) and installs `libharletty_{dolby,dts,iamf}_bridge.so`; pacman drops the old `libharletty_bridge.so` on upgrade, and `opus` is a dependency of the IAMF one |
 
 The templates in `packaging/arch/` are kept in step with the AUR clones (the
@@ -376,7 +376,8 @@ archive's checksum before the tag exists: after the push, copy each published
 PKGBUILD back over its template (one pull request per repository), so the
 templates are what the AUR builds.
 
-`mpv-omniphony-fel` pins libplacebo by commit (`_plcommit`). Move that pin
+For a rebuild of the retired package only: `mpv-omniphony-fel` pins
+libplacebo by commit (`_plcommit`). Move that pin
 only to a commit of libplacebo's own history that a build and a playback
 verified, never to the head of the local FEL work tree
 (`mpv-omniphony/fel-work/libplacebo`), which may hold uncommitted work: at
