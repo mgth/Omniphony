@@ -492,9 +492,9 @@ impl SpatialRenderer {
         }
         let topology = self.control.active_topology();
         // Before the first frame the requested mode is adopted outright, with
-        // no fade to keep: nothing to hold the virtual room's bands for.
-        self.speaker_stage.hold_virtual_room = self.has_rendered_frame
-            && self.active_output_mode == crate::live_params::OutputMode::SpeakerArray;
+        // no fade to keep: nothing to hold a band switch for.
+        self.speaker_stage.hold_band_switch = self.has_rendered_frame
+            && self.active_output_mode != self.control.live.read().binaural.output_mode;
         // Here, unlike a frame, the build may hold the caller.
         let synchronous = std::mem::replace(&mut self.speaker_stage.synchronous_builds, true);
         let refreshed = self
@@ -1008,7 +1008,7 @@ impl SpatialRenderer {
         );
 
         // ── 1. Load the current immutable render topology and keep band engines in sync ──
-        self.speaker_stage.hold_virtual_room = !binaural_active;
+        self.speaker_stage.hold_band_switch = requested_output_mode != self.active_output_mode;
         let topology_guard = self.control.active_topology();
         let topology = &*topology_guard;
         if self

@@ -4377,6 +4377,86 @@ fn the_virtual_rooms_bands_wait_for_the_speakers_fade_out() {
     }
 }
 
+/// Headphones → speakers on a layout with bass limits, FIR crossover, blocks
+/// shorter than the output-mode fade: the speakers' bands wait for the
+/// headphones' fade-out too. Installed mid-fade they would swap the fading
+/// cascade onto a fresh FIR bank, whose empty delay line steps the output
+/// to silence (a click in the headphones). The speakers then start on their
+/// own bands, with nothing to hold silent. Live and offline.
+#[test]
+fn the_speakers_bands_wait_for_the_headphones_fade_out() {
+    for synchronous in [false, true] {
+        let mut r = SpatialRenderer::new(test_support::spec(layout_from_80_hz())).unwrap();
+        r.set_synchronous_stage_builds(synchronous);
+        let speakers = r.speaker_stage.num_speakers;
+        {
+            let mut live = r.control.live.write();
+            live.options.crossover_type = crate::live_params::CrossoverType::Fir;
+            live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+            live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
+        }
+        r.prepare_speaker_stage().unwrap();
+        assert!(r.speaker_stage.virtual_room_bands_installed());
+        let event = vec![SpatialChannelEvent {
+            channel_idx: 0,
+            is_bed: false,
+            gain_db: Some(0.0),
+            ramp_length: Some(0),
+            size: Some([0.0, 0.0, 0.0]),
+            position: Some([-1.0, 1.0, 0.0]),
+            sample_pos: Some(0),
+            object_id: None,
+        }];
+        let mut phase = 0usize;
+        let mut block = || -> Vec<f32> {
+            (0..40)
+                .map(|_| {
+                    phase += 1;
+                    let t = phase as f32 / 48_000.0;
+                    let tau = 2.0 * std::f32::consts::PI;
+                    0.25 * ((tau * 50.0 * t).sin() + (tau * 300.0 * t).sin())
+                })
+                .collect()
+        };
+        for i in 0..30 {
+            let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
+            r.render_frame(&block(), 1, ev, Vec::new(), false).unwrap();
+        }
+        let answered = r.speaker_stage.worker_answered();
+        r.control.live.write().binaural.output_mode = crate::live_params::OutputMode::SpeakerArray;
+        let mut fade_frames = 0;
+        let first_speaker_frame = loop {
+            let out = r.render_frame(&block(), 1, &[], Vec::new(), false).unwrap();
+            if out.samples.len() != 40 * 2 {
+                break out.samples;
+            }
+            fade_frames += 1;
+            assert!(
+                r.speaker_stage.virtual_room_bands_installed(),
+                "the speaker bands landed in headphone fade-out frame {fade_frames} \
+                 (synchronous: {synchronous})"
+            );
+            assert!(out.samples.iter().any(|&s| s != 0.0));
+            if !synchronous && fade_frames == 1 {
+                // The speakers' set is ready before the fade is over.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while r.speaker_stage.worker_answered() <= answered {
+                    assert!(std::time::Instant::now() < deadline, "no answer");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            assert!(fade_frames < 100, "the fade never ended");
+        };
+        assert!(fade_frames >= 2, "blocks shorter than the fade");
+        assert_eq!(first_speaker_frame.len(), 40 * speakers);
+        assert!(
+            !r.speaker_stage.virtual_room_bands_installed(),
+            "the speakers start on their own bands (synchronous: {synchronous})"
+        );
+        assert_eq!(r.speaker_stage.render_bands.len(), 2);
+    }
+}
+
 /// Back on the speakers after the virtual room's single band, the crossover
 /// bank's filter memory comes with the speaker bands for the channels that
 /// were filtered before: it is not allocated on the render thread.
@@ -4419,7 +4499,7 @@ fn the_speaker_bands_come_with_filter_memory_after_the_virtual_room() {
         live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
     }
     // The stage alone: as if the output-mode fade had handed over already.
-    r.speaker_stage.hold_virtual_room = false;
+    r.speaker_stage.hold_band_switch = false;
     settle(&mut r, true);
     assert!(r.speaker_stage.crossover_filter_bank.is_none());
     r.control.live.write().binaural.output_mode = crate::live_params::OutputMode::SpeakerArray;
