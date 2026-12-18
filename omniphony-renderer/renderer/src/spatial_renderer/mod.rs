@@ -205,6 +205,15 @@ pub struct SpatialRenderer {
     /// installed bands are headphone-only: when they make way for the
     /// speaker layout's, the speakers fade in rather than start at full level.
     speaker_path_held: bool,
+    /// Whether last frame's installed bands were headphone-only, to spot the
+    /// frame the speaker layout's own bands replace them.
+    headphone_bands_were_installed: bool,
+    /// Samples the speaker path stays silent after the speaker layout's bands
+    /// replaced headphone-only ones: those have no crossover bank, so the
+    /// speaker set's starts empty, and an FIR bank outputs zeros for its
+    /// latency before the programme comes out of it at full level. Held
+    /// silent that long, the speakers then fade in from the bank's output.
+    speaker_warmup_samples: usize,
 
     /// Spread resolution for multi-table VBAP (0.0 = single table)
     spread_resolution: f32,
@@ -1042,16 +1051,21 @@ impl SpatialRenderer {
         // the wrong physical speakers (a full-range bus on a subwoofer
         // output), or bass below a speaker's `freq_low` would reach it, so
         // the speaker path stays silent until then.
-        let headphone_bands_installed = self.speaker_stage.virtual_room_bands_installed()
-            || self
+        let headphone_bands_installed = self.speaker_stage.headphone_bands_installed();
+        if self.headphone_bands_were_installed && !headphone_bands_installed {
+            self.speaker_warmup_samples = self
                 .speaker_stage
-                .installed_topology()
-                .is_some_and(|t| t.brir_layout);
+                .crossover_filter_bank
+                .as_ref()
+                .map_or(0, |bank| bank.latency_samples());
+        }
+        self.headphone_bands_were_installed = headphone_bands_installed;
+        let speaker_path_silent = headphone_bands_installed || self.speaker_warmup_samples > 0;
         // The output-mode fade-in has usually run its 5 ms on that silence
-        // already, so the speaker bands landing get one of their own — unless
+        // already, so the speakers get one of their own when it ends — unless
         // the user flipped back and the speakers are fading out again.
         if self.speaker_path_held
-            && !headphone_bands_installed
+            && !speaker_path_silent
             && self.mode_fade.as_ref().is_none_or(|fade| !fade.fading_out)
         {
             self.mode_fade = Some(OutputModeFade {
@@ -1060,7 +1074,7 @@ impl SpatialRenderer {
                 fading_out: false,
             });
         }
-        self.speaker_path_held = headphone_bands_installed && !binaural_active;
+        self.speaker_path_held = speaker_path_silent && !binaural_active;
 
         // BRIR source: track the file and options (one compare per frame;
         // the load itself runs on the stage's worker) and find out whether a
@@ -1845,7 +1859,8 @@ impl SpatialRenderer {
         };
         let test_active = test_active || measurement_active;
 
-        let (peak_sample, peak_speaker_idx) = if headphone_bands_installed {
+        let (peak_sample, peak_speaker_idx) = if speaker_path_silent {
+            self.speaker_warmup_samples = self.speaker_warmup_samples.saturating_sub(sample_length);
             output.fill(0.0);
             (0.0, 0)
         } else {

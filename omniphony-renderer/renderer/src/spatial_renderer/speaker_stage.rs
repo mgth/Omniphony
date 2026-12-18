@@ -1732,11 +1732,12 @@ impl SpeakerRenderStage {
         let synchronous = self.built.is_none() || self.synchronous_builds;
         let needed = current && self.built != Some(wanted);
         let mut publish = None;
-        // The set of the incoming mode, while the outgoing one fades out.
+        // The set of the incoming mode, while the outgoing one fades out:
+        // one that switches between headphone-only bands (the virtual
+        // room's, a BRIR set's loudspeakers') and the speakers'.
         let held = self.hold_band_switch
-            && self
-                .built
-                .is_some_and(|built| built.virtual_room != wanted.virtual_room);
+            && self.built.is_some()
+            && self.headphone_bands_installed() != (wanted.virtual_room || topology.brir_layout);
         let finished = if let Some(mut slot) = self.worker.try_finished() {
             if held
                 && needed
@@ -1869,6 +1870,13 @@ impl SpeakerRenderStage {
     /// lift the speakers' bass limits: never meant for physical speakers.
     pub(super) fn virtual_room_bands_installed(&self) -> bool {
         self.built.is_some_and(|key| key.virtual_room)
+    }
+
+    /// Whether the installed bands are only ever meant for the headphones:
+    /// the virtual room's, or a BRIR set's loudspeakers'.
+    pub(super) fn headphone_bands_installed(&self) -> bool {
+        self.virtual_room_bands_installed()
+            || self.installed_topology().is_some_and(|t| t.brir_layout)
     }
 
     /// Band sets the worker has answered so far, for tests to wait on.
