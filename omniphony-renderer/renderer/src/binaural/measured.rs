@@ -786,10 +786,24 @@ impl MeasuredHrirData {
                 positions.len()
             );
         }
-        let low = LowFrequencyExtension::of_set(sample_rate, &kept);
+        let low = if median > 0.0 && (median as f64) < LF_EXTEND_MIN_RADIUS_M {
+            log::info!(
+                "SOFA: measured at {median:.2} m, in the near field: its bass is kept as measured"
+            );
+            None
+        } else {
+            LowFrequencyExtension::of_set(sample_rate, &kept)
+        };
         Self::build(sample_rate, dirs, kept, low)
     }
 }
+
+/// Sets measured closer than this keep their bass as measured
+/// ([`LowFrequencyExtension`] assumes the far field). Below about half a
+/// metre a lateral source has an interaural level difference of several
+/// decibels even in the bass, which one common level would erase. The
+/// common public sets are measured at 0.76 m (3D3A) or farther.
+pub const LF_EXTEND_MIN_RADIUS_M: f64 = 0.5;
 
 /// Below this frequency the magnitude of a set loaded from a SOFA file is
 /// one level common to every direction and both ears
@@ -803,8 +817,11 @@ pub const LF_EXTEND_HI_HZ: f64 = 300.0;
 
 /// The low-frequency extension of a measured set (#891).
 ///
-/// Below a few hundred hertz the head is small against the wavelength: the
-/// response of either ear is the same from every direction, and flat. Most
+/// Below a few hundred hertz the head is small against the wavelength: in
+/// the far field the response of either ear is the same from every
+/// direction, and flat. (Not in the near field, where a lateral source
+/// keeps an interaural level difference down to the bass: a set measured
+/// closer than [`LF_EXTEND_MIN_RADIUS_M`] is left as it is.) Most
 /// measured sets do not show it. Their loudspeakers roll off in the bass, so
 /// the 3D3A set falls about 17 dB from 100 Hz down to 25 Hz, the ARI sets 15
 /// to 25 dB below 200 Hz, by a different amount in each direction. The
@@ -1936,6 +1953,29 @@ mod tests {
                     spread < 1.0,
                     "kernel {i} {ear} is not flat below 150 Hz: {levels:.2?} dB"
                 );
+            }
+        }
+    }
+
+    /// A set measured in the near field keeps its bass, and the level
+    /// difference between its ears, as measured.
+    #[test]
+    fn a_near_field_sofa_set_keeps_its_bass() {
+        let (positions, irs, _) = rolled_off_set();
+        let near: Vec<[f32; 3]> = positions.iter().map(|p| p.map(|c| c * 0.3 / 1.2)).collect();
+        let raw_dirs: Vec<(f32, f32)> = (0..irs.len()).map(|i| (i as f32, 0.0)).collect();
+        let raw = MeasuredHrirData::new(48_000, raw_dirs, irs.clone());
+        let d = MeasuredHrirData::from_sofa_measurements(48_000, &near, irs);
+        for ((l, r), (rl, rr)) in d.irs.iter().zip(&raw.irs) {
+            for (ir, reference) in [(l, rl), (r, rr)] {
+                for f in [25.0, 80.0, 200.0, 1000.0] {
+                    let got = db(magnitude_at(ir, f, 48_000.0));
+                    let want = db(magnitude_at(reference, f, 48_000.0));
+                    assert!(
+                        (got - want).abs() < 0.05,
+                        "{f} Hz: {got:.2} dB, measured {want:.2}"
+                    );
+                }
             }
         }
     }

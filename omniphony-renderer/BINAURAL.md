@@ -456,8 +456,12 @@ How it renders:
   nothing changes. A set whose authors already extended the bass (3D3A's
   `*_HRIRs_lfc.sofa`) stays within about 2 dB of its data. A set short of
   bass well above 300 Hz (ARI) is only partly mended: the band its level
-  is taken from is short too. The embedded KEMAR set is not touched; its
-  bass is flat and the same in every direction.
+  is taken from is short too. This assumes the far field, where the bass
+  of either ear is the same from every direction: a set measured closer
+  than 0.5 m keeps its bass as measured, since a lateral source that near
+  still has a level difference between the ears in the bass. The embedded
+  KEMAR set is not touched; its bass is flat and the same in every
+  direction.
 - **Head-tracking reaction latency under mpv**: rendered audio waits in mpv's
   output queue, so rotation is only audible once that queue drains. Set
   `audio-buffer=0.05` in `mpv.conf` (default is 0.2 s) to cut the dominant
