@@ -503,6 +503,10 @@ pub struct BinauralConfig {
     /// (default 60).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brir_tail_floor_db: Option<f32>,
+    /// Level of a BRIR's room against its direct sound in decibels, above
+    /// 150 Hz (default 0 = as measured; negative dries the room).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brir_room_level_db: Option<f32>,
     /// Head-tracking input wiring (SensorsOSC). Consumed from M2; stored now so
     /// the section round-trips.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -516,7 +520,8 @@ pub struct BinauralConfig {
     /// Distance low-pass on the direct path (air absorption). Default true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub air_absorption: Option<bool>,
-    /// Diffuse-field equalisation of the HRIR set. Default false.
+    /// Diffuse-field equalisation of the HRIR set. Default true
+    /// (`live_params::DEFAULT_DIFFUSE_FIELD_EQ`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diffuse_field_eq: Option<bool>,
     /// Read room coordinates on the listener's sphere on the direct path

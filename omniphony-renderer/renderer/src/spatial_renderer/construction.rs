@@ -564,6 +564,7 @@ impl SpatialRenderer {
             active_output_mode: initial_output_mode,
             mode_fade: None,
             has_rendered_frame: false,
+            speaker_path_held: false,
             mode_fade_samples: mode_fade_samples(sample_rate),
             spread_resolution,
             channel_routing: arc_swap::ArcSwap::new(std::sync::Arc::new(Vec::new())),
@@ -618,8 +619,10 @@ impl SpatialRenderer {
         sample_rate: u32,
     ) -> crate::binaural::BinauralRenderer {
         let status_control = Arc::clone(control);
+        let diffuse_field_eq = control.live.read().binaural.diffuse_field_eq;
         let mut stage = crate::binaural::BinauralRenderer::with_status_sink(
             sample_rate,
+            diffuse_field_eq,
             Arc::new(move |status| {
                 status_control.binaural_hrir_status.store(Arc::new(status));
                 status_control.bump_live_state();

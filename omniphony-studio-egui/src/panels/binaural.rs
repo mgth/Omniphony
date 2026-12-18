@@ -319,7 +319,7 @@ impl StudioSpike {
         if !full {
             return;
         }
-        let mut eq = flag(doc, &["diffuseFieldEq"], false);
+        let mut eq = flag(doc, &["diffuseFieldEq"], true);
         if widgets::switch_row_help(
             ui,
             t("binaural.diffuseFieldEq"),
@@ -604,6 +604,23 @@ impl StudioSpike {
             |v| format!("{v:.0} dB"),
         ) {
             cmd::control_brir_tail_floor(&self.host, floor);
+        }
+        // The registry carries the optimistic value until the echo.
+        let mut room =
+            self.host
+                .read()
+                .option_f64("brir_room_level_db")
+                .unwrap_or_else(|| number(doc, &["brir", "roomLevelDb"], 0.0)) as f32;
+        if widgets::value_slider_help(
+            ui,
+            t("binaural.brirRoomLevel"),
+            "help.binaural.brirRoomLevel",
+            &mut room,
+            -30.0..=6.0,
+            0.5,
+            |v| format!("{v:+.1} dB"),
+        ) {
+            cmd::control_brir_room_level(&self.host, room);
         }
     }
 

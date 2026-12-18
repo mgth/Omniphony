@@ -147,6 +147,16 @@ pub fn control_brir_max_length(state: &SharedState, seconds: f32) {
     );
 }
 
+pub fn control_brir_room_level(state: &SharedState, db: f32) {
+    // Level of the room against the direct sound, above 150 Hz (registry
+    // option `brir_room_level_db`; 0 dB = as measured).
+    super::engine::control_option(
+        state,
+        "brir_room_level_db".to_string(),
+        serde_json::json!(db.clamp(-30.0, 6.0)),
+    );
+}
+
 pub fn control_brir_tail_floor(state: &SharedState, db: f32) {
     // Decibels below a response's total energy at which its tail is cut.
     send_control(
