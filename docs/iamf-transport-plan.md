@@ -1,5 +1,8 @@
 # IAMF beyond the in-process path: raw OBU transport and an IEC 61937 encapsulation
 
+This page describes the private carrier. See [IAMF over HDMI](iamf-hdmi.md)
+for the separate AOMedia extended burst specification and offline trial.
+
 Status: **built; the audio machine is what is left**. Written 2026-10-07,
 implemented 2026-10-12 and 13. Built: the burst format (`spdif::burst`,
 `spdif::iamf`), the test framer (`orender wrap-iec61937`), the bridge's
@@ -9,7 +12,7 @@ patch sets of mpv-omniphony), and the receiver's carrier input (the sink's
 linear PCM, `sync_host::carrier`). Not done: everything that needs the audio
 machine and the real link (step 5 of "Order of work", with what to do there).
 
-## Problem
+## Original problem (before the private transport)
 
 IAMF reaches the engine one way only: in-process. mpv's `ad_orender`
 demuxes an `A_IAMF` track, hands the descriptor OBUs from `CodecPrivate` to
@@ -41,9 +44,8 @@ Two transports:
   stream is its time, and a synchronous link (netjack2, S/PDIF, HDMI) carries
   the clock with the bytes. Never recognised by third-party equipment.
 
-IAMF has no IEC 61937 data type assigned by the IEC as of this writing (MPEG-H
-and AC-4 got parts 13 and 14; nothing for IAMF). Transport B is a private
-extension and must be documented as such.
+Transport B uses a private code. AOMedia specifies an extended type with
+two extra preamble words and a different use of Pc bits 8–11.
 
 ## Inventory: what existed when this was written
 
@@ -477,14 +479,9 @@ Branch names: `feat/iec61937-iamf` (bridge, orender), `feat/iamf-forward`
 
 ## Open questions
 
-- The data type value, `0x1D`. IEC 61937-2 is at edition 3.1 (2021, amended
-  2026); its contents list some thirty formats, the last ones Auro-Cx, AVSA
-  and AVS3-P3, and no IAMF. Edition 3 also turned on an *extended* data type in
-  `Pe`, which is how more formats than five bits count are told apart. Its
-  table of values is not public and was not read: that `0x1B` to `0x1E` are
-  free is what this project could establish, not what the standard was seen
-  to say. The constant is stated once on each side (`spdif::burst`,
-  `bridge-family-iamf`, the mpv decoder) so it can move.
+- Keep `0x1D` private to paired endpoints. Its availability in the IEC
+  registry has not been established. Any change must keep the sender,
+  receiver and carrier detector in sync.
 - Bit-exactness of 16-bit words through float channels on the real link:
   exact on a local graph, through a sample-format conversion and through
   another node's ports; on the link itself, proven only by the link null

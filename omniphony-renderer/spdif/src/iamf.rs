@@ -6,6 +6,8 @@
 //! are descriptors, where a temporal unit ends, and the frame length and
 //! sample rate the codec config states. Decoding is the bridge's.
 
+pub mod hdmi;
+
 use std::ops::Range;
 
 use crate::burst::{BurstError, write_iamf_burst};
@@ -104,6 +106,21 @@ struct Obu {
     body: Range<usize>,
 }
 
+impl Obu {
+    fn codec_timing(&self, stream: &[u8]) -> Result<UnitTiming, IamfError> {
+        let mut body = &stream[self.body.clone()];
+        if self.flags & EXTENSION != 0 {
+            body = skip_extension(body).ok_or(IamfError::Malformed("extension header"))?;
+        }
+        unit_timing(body).ok_or(IamfError::Malformed("codec config"))
+    }
+}
+
+fn skip_extension(body: &[u8]) -> Option<&[u8]> {
+    let (size, len) = leb128(body)?;
+    body.get(len.checked_add(usize::try_from(size).ok()?)?..)
+}
+
 fn obus(stream: &[u8]) -> Result<Vec<Obu>, IamfError> {
     let mut out = Vec::new();
     let mut pos = 0;
@@ -142,8 +159,7 @@ fn substream(stream: &[u8], obu: &Obu) -> Result<u64, IamfError> {
         }
     }
     if obu.flags & EXTENSION != 0 {
-        let (size, len) = leb128(body).ok_or(malformed.clone())?;
-        body = body.get(len + size as usize..).ok_or(malformed.clone())?;
+        body = skip_extension(body).ok_or(malformed.clone())?;
     }
     leb128(body).map(|(id, _)| id).ok_or(malformed)
 }
@@ -226,16 +242,7 @@ impl IamfSequence {
                 OBU_SEQUENCE_HEADER => return Err(IamfError::SeveralSequences),
                 OBU_CODEC_CONFIG..=OBU_MIX_PRESENTATION if !in_data => {
                     if obu.obu_type == OBU_CODEC_CONFIG && timing.is_none() {
-                        let mut body = &stream[obu.body.clone()];
-                        if obu.flags & EXTENSION != 0 {
-                            let (size, len) =
-                                leb128(body).ok_or(IamfError::Malformed("extension header"))?;
-                            body = body
-                                .get(len + size as usize..)
-                                .ok_or(IamfError::Malformed("extension header"))?;
-                        }
-                        timing =
-                            Some(unit_timing(body).ok_or(IamfError::Malformed("codec config"))?);
+                        timing = Some(obu.codec_timing(stream)?);
                     }
                     descriptors.extend_from_slice(bytes);
                 }
@@ -581,5 +588,47 @@ mod tests {
         let stream = [descriptors(), frame(0, 1), copy, frame(0, 2)].concat();
         let sequence = IamfSequence::parse(&stream).unwrap();
         assert_eq!(sequence.units, [frame(0, 1), frame(0, 2)]);
+    }
+
+    #[test]
+    fn hdmi_checks_extended_and_unknown_configs() {
+        use super::hdmi::Mode;
+        let check = |config| {
+            let stream = [header(), config, frame(0, 1)].concat();
+            IamfSequence::parse(&stream)
+                .ok()
+                .and_then(|seq| Mode::for_sequence(&seq).ok())
+        };
+        let mut extended = opus_config();
+        extended[0] |= EXTENSION;
+        extended[1] += 2;
+        extended.splice(2..2, [1, 0]);
+        assert_eq!(check(extended.clone()), Some(Mode::Normal));
+        extended[2] = 100;
+        assert_eq!(check(extended), None);
+        let mut unknown = opus_config();
+        unknown[3..7].copy_from_slice(b"????");
+        assert_eq!(check(unknown), None);
+    }
+
+    #[test]
+    fn hdmi_sizes_for_seek_and_checks_every_config() {
+        use super::hdmi::Mode;
+        let parse =
+            |extra| IamfSequence::parse(&[descriptors(), extra, frame(0, 1)].concat()).unwrap();
+        let mut sequence = parse(vec![]);
+        assert_eq!(Mode::for_sequence(&sequence), Ok(Mode::Normal));
+        sequence.units.push(vec![0; 3819]);
+        assert_eq!(Mode::for_sequence(&sequence), Ok(Mode::Hbr2));
+        sequence.units.clear();
+        assert!(Mode::for_sequence(&sequence).is_err());
+        let mut long = opus_config();
+        long[7..9].copy_from_slice(&[0x80, 0x20]); // 4096
+        let mut wrong_rate = lpcm_config(0, 44_100);
+        wrong_rate.splice(7..8, [0xc0, 7]); // 960
+        wrong_rate[1] += 1;
+        for config in [long, wrong_rate] {
+            assert!(Mode::for_sequence(&parse(config)).is_err());
+        }
     }
 }
