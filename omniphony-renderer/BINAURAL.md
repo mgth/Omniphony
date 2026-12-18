@@ -14,7 +14,8 @@ position → rotate(head pose) → (azimuth, elevation, distance)
          → per-ear ITD delay → per-ear HRIR convolution   (authored level, no 1/d)
          → + 6 first-order shoebox reflections (per-ear delay incl. the image's
              ITD + ILD pan, level relative to the direct: d_source / d_image,
-             low-passed by the wall and by the air over the image path)
+             low-passed by the wall and by the air over the image path;
+             the reflections of every source then high-passed at 150 Hz)
          → + shared late-reverb tail (stereo FDN, send ∝ distance)
          → mix into [L, R]
 ```
@@ -116,7 +117,7 @@ smaller.
 | `head_tracking.format` | `auto` | `auto` / `quat` / `rotvec` / `euler` |
 | `head_tracking.source` | `osc` | `osc` (the address above), `nx` or `sony` (tracker hardware through the `omniphony-tracker` helper, which the engine starts while one of them is selected with the binaural output; OSC poses are then ignored). A value this build does not know is kept in the file until a source is chosen. Saved with the Save button, like every render setting |
 | `head_tracking.sony_port` | `4243` | UDP port of the Sony Head Tracker app (`sony` source); a stored value out of [1, 65535] is brought into it |
-| `reflections.enabled` | `false` | shoebox early reflections (externalization) |
+| `reflections.enabled` | `false` | shoebox early reflections (externalization). They leave the bass to the direct sound: their sum goes through a 150 Hz high-pass, without which each reflection, a copy of the direct sound a few milliseconds late, carved comb notches into the bass (11 dB at 63 Hz in the default room) |
 | `reflections.room_width_m` | `4.0` | room extent, x (clamped 1–20 m). The three extents are minimums: the room grows to contain the scene (see *Scale* below) |
 | `reflections.room_depth_m` | `5.0` | room extent, y |
 | `reflections.room_height_m` | `2.7` | room extent, z |
@@ -445,6 +446,23 @@ How it renders:
   shadow, no pinna colouration) — useful as an A/B reference.
   SOFA support is compiled into liborender and `orender` by default (`sofa`
   feature of each).
+- **Bass of a SOFA set**: most measured sets lose their bass in the data,
+  because the measurement loudspeakers roll off (3D3A falls about 17 dB
+  from 100 Hz down to 25 Hz, ARI 15 to 25 dB below 200 Hz), and the
+  128-tap kernels (at 48 kHz) would spread that slope up to about 250 Hz:
+  a high-pass on every source. When a set is loaded from a SOFA file, every
+  response is therefore given one bass level below 150 Hz, the same for
+  every direction and both ears (the set's mean over 150–300 Hz), and
+  fades back to its own magnitude between 150 and 300 Hz. Above 300 Hz
+  nothing changes. A set whose authors already extended the bass (3D3A's
+  `*_HRIRs_lfc.sofa`) stays within about 2 dB of its data. A set short of
+  bass well above 300 Hz (ARI) is only partly mended: the band its level
+  is taken from is short too. This assumes the far field, where the bass
+  of either ear is the same from every direction: a set measured closer
+  than 0.5 m keeps its bass as measured, since a lateral source that near
+  still has a level difference between the ears in the bass. The embedded
+  KEMAR set is not touched; its bass is flat and the same in every
+  direction.
 - **Head-tracking reaction latency under mpv**: rendered audio waits in mpv's
   output queue, so rotation is only audible once that queue drains. Set
   `audio-buffer=0.05` in `mpv.conf` (default is 0.2 s) to cut the dominant

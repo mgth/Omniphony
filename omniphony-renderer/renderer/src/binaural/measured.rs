@@ -141,6 +141,18 @@ impl MeasuredHrirData {
     /// doc); the measurement's own bulk delay, and any pre-alignment it was
     /// given, are discarded.
     pub fn new(sample_rate: u32, dirs: Vec<(f32, f32)>, irs: Vec<(Vec<f32>, Vec<f32>)>) -> Self {
+        Self::build(sample_rate, dirs, irs, None)
+    }
+
+    /// [`new`](Self::new), with the magnitude below
+    /// [`LF_EXTEND_HI_HZ`] reshaped by `low` before the minimum-phase
+    /// reconstruction (see [`LowFrequencyExtension`]).
+    fn build(
+        sample_rate: u32,
+        dirs: Vec<(f32, f32)>,
+        irs: Vec<(Vec<f32>, Vec<f32>)>,
+        low: Option<LowFrequencyExtension>,
+    ) -> Self {
         use rayon::prelude::*;
 
         let vecs: Vec<[f32; 3]> = dirs.iter().map(|&(az, el)| dir_vec(az, el)).collect();
@@ -157,7 +169,12 @@ impl MeasuredHrirData {
             irs.into_par_iter()
                 .map_init(
                     || MinPhase::new(len),
-                    |min_phase, (l, r)| (min_phase.run(&l), min_phase.run(&r)),
+                    |min_phase, (l, r)| {
+                        (
+                            min_phase.run_shaped(&l, low.as_ref()),
+                            min_phase.run_shaped(&r, low.as_ref()),
+                        )
+                    },
                 )
                 .collect()
         });
@@ -769,7 +786,108 @@ impl MeasuredHrirData {
                 positions.len()
             );
         }
-        Self::new(sample_rate, dirs, kept)
+        let low = if median > 0.0 && (median as f64) < LF_EXTEND_MIN_RADIUS_M {
+            log::info!(
+                "SOFA: measured at {median:.2} m, in the near field: its bass is kept as measured"
+            );
+            None
+        } else {
+            LowFrequencyExtension::of_set(sample_rate, &kept)
+        };
+        Self::build(sample_rate, dirs, kept, low)
+    }
+}
+
+/// Sets measured closer than this keep their bass as measured
+/// ([`LowFrequencyExtension`] assumes the far field). Below about half a
+/// metre a lateral source has an interaural level difference of several
+/// decibels even in the bass, which one common level would erase. The
+/// common public sets are measured at 0.76 m (3D3A) or farther.
+pub const LF_EXTEND_MIN_RADIUS_M: f64 = 0.5;
+
+/// Below this frequency the magnitude of a set loaded from a SOFA file is
+/// one level common to every direction and both ears
+/// ([`LowFrequencyExtension`]).
+pub const LF_EXTEND_LO_HZ: f64 = 150.0;
+
+/// Top of the band the common level is measured on and blended over: from
+/// here down to [`LF_EXTEND_LO_HZ`] each response fades from its own
+/// magnitude to the common level, linearly in decibels and in log frequency.
+pub const LF_EXTEND_HI_HZ: f64 = 300.0;
+
+/// The low-frequency extension of a measured set (#891).
+///
+/// Below a few hundred hertz the head is small against the wavelength: in
+/// the far field the response of either ear is the same from every
+/// direction, and flat. (Not in the near field, where a lateral source
+/// keeps an interaural level difference down to the bass: a set measured
+/// closer than [`LF_EXTEND_MIN_RADIUS_M`] is left as it is.) Most
+/// measured sets do not show it. Their loudspeakers roll off in the bass, so
+/// the 3D3A set falls about 17 dB from 100 Hz down to 25 Hz, the ARI sets 15
+/// to 25 dB below 200 Hz, by a different amount in each direction. The
+/// kernels are then cut to [`super::hrir::HRIR_SPAN_S`] (128 taps at
+/// 48 kHz), which cannot hold a slope that steep: the cut spreads it up the
+/// spectrum, and the 3D3A set lost another 3 to 4 dB from 80 to 250 Hz.
+/// The result was the "high-pass up to about 200 Hz" heard with every SOFA
+/// set.
+///
+/// So below [`LF_EXTEND_LO_HZ`] every response takes the set's mean level
+/// over [`LF_EXTEND_LO_HZ`]–[`LF_EXTEND_HI_HZ`] (the mean of the decibel
+/// levels of every response and ear there), and between the two it fades to
+/// its own magnitude. Above [`LF_EXTEND_HI_HZ`] nothing changes. The
+/// minimum-phase reconstruction then builds a response from that magnitude,
+/// and its flat bass survives the cut: a set whose authors already
+/// extended it (3D3A's `_lfc` files) renders within about 2 dB of its data,
+/// the smoothing the cut itself does there. The
+/// embedded KEMAR set is not touched: its data is flat below 300 Hz and the
+/// same in every direction.
+#[derive(Debug, Clone, Copy)]
+struct LowFrequencyExtension {
+    sample_rate: u32,
+    /// Natural log of the common magnitude, on the scale of an unnormalised
+    /// transform of [`MinPhase`]'s size for the set's response length.
+    level_ln: f64,
+}
+
+impl LowFrequencyExtension {
+    /// The extension of a set: its common level measured over the band.
+    /// `None` for an empty set, a rate whose band does not fit under
+    /// Nyquist, or one that is silent there.
+    fn of_set(sample_rate: u32, irs: &[(Vec<f32>, Vec<f32>)]) -> Option<Self> {
+        use rayon::prelude::*;
+
+        let len = irs.first().map_or(0, |(l, _)| l.len());
+        if len == 0 || LF_EXTEND_HI_HZ * 2.0 >= sample_rate as f64 {
+            return None;
+        }
+        let (sum, count) = crate::background_pool::install(|| {
+            irs.par_iter()
+                .map_init(
+                    || MinPhase::new(len),
+                    |min_phase, (l, r)| {
+                        let (a, n) = min_phase.band_log_sum(l, sample_rate);
+                        let (b, m) = min_phase.band_log_sum(r, sample_rate);
+                        (a + b, n + m)
+                    },
+                )
+                .reduce(|| (0.0, 0), |x, y| (x.0 + y.0, x.1 + y.1))
+        });
+        (count > 0 && sum.is_finite()).then(|| Self {
+            sample_rate,
+            level_ln: sum / count as f64,
+        })
+    }
+
+    /// Log magnitude at `f` (Hz) of a response whose own is `own_ln`.
+    fn shape(&self, f: f64, own_ln: f64) -> f64 {
+        if f >= LF_EXTEND_HI_HZ {
+            return own_ln;
+        }
+        if f <= LF_EXTEND_LO_HZ {
+            return self.level_ln;
+        }
+        let w = (f / LF_EXTEND_LO_HZ).ln() / (LF_EXTEND_HI_HZ / LF_EXTEND_LO_HZ).ln();
+        (1.0 - w) * self.level_ln + w * own_ln
     }
 }
 
@@ -1010,20 +1128,15 @@ impl MinPhase {
     /// Minimum-phase response of `ir`. Re-plans if `ir` is not the length this
     /// was built for, so a caller may size it from the first response alone.
     fn run(&mut self, ir: &[f32]) -> Vec<f32> {
-        let n = ir.len();
-        if n == 0 {
-            return Vec::new();
-        }
-        if n != self.n {
-            *self = Self::new(n);
-        }
-        let m = self.m;
-        let half = m / 2;
-        let scale = 1.0 / m as f64;
+        self.run_shaped(ir, None)
+    }
 
-        // Both transforms use their input buffer as scratch, so every buffer is
-        // written in full before it is read — never carried over from the
-        // previous response.
+    /// Forward transform of `ir`, zero-padded, into `cplx_a`. Re-plans if
+    /// `ir` is not the length this was built for.
+    fn transform(&mut self, ir: &[f32]) {
+        if ir.len() != self.n {
+            *self = Self::new(ir.len());
+        }
         self.real_a.fill(0.0);
         for (dst, &v) in self.real_a.iter_mut().zip(ir) {
             *dst = v as f64;
@@ -1031,6 +1144,45 @@ impl MinPhase {
         self.fft
             .process(&mut self.real_a, &mut self.cplx_a)
             .expect("forward FFT");
+    }
+
+    /// Sum of the natural-log magnitudes of `ir` over the bins from
+    /// [`LF_EXTEND_LO_HZ`] to [`LF_EXTEND_HI_HZ`], and how many there are,
+    /// for [`LowFrequencyExtension::of_set`]. A silent response adds nothing.
+    fn band_log_sum(&mut self, ir: &[f32], sample_rate: u32) -> (f64, usize) {
+        if ir.is_empty() {
+            return (0.0, 0);
+        }
+        self.transform(ir);
+        let bin_hz = sample_rate as f64 / self.m as f64;
+        let lo = (LF_EXTEND_LO_HZ / bin_hz).ceil() as usize;
+        let hi = ((LF_EXTEND_HI_HZ / bin_hz).floor() as usize).min(self.cplx_a.len() - 1);
+        let peak = self.cplx_a.iter().map(|c| c.norm()).fold(0.0f64, f64::max);
+        if peak <= 0.0 || lo > hi {
+            return (0.0, 0);
+        }
+        let floor = peak * MIN_PHASE_FLOOR;
+        let sum = self.cplx_a[lo..=hi]
+            .iter()
+            .map(|c| c.norm().max(floor).ln())
+            .sum();
+        (sum, hi - lo + 1)
+    }
+
+    /// [`run`](Self::run), with the log magnitude below
+    /// [`LF_EXTEND_HI_HZ`] reshaped by `low` before the reconstruction.
+    fn run_shaped(&mut self, ir: &[f32], low: Option<&LowFrequencyExtension>) -> Vec<f32> {
+        let n = ir.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        // Both transforms use their input buffer as scratch, so every buffer is
+        // written in full before it is read — never carried over from the
+        // previous response.
+        self.transform(ir);
+        let m = self.m;
+        let half = m / 2;
+        let scale = 1.0 / m as f64;
 
         let peak = self.cplx_a.iter().map(|c| c.norm()).fold(0.0f64, f64::max);
         if peak <= 0.0 {
@@ -1039,6 +1191,13 @@ impl MinPhase {
         let floor = peak * MIN_PHASE_FLOOR;
         for (dst, src) in self.cplx_b.iter_mut().zip(&self.cplx_a) {
             *dst = Complex::new(src.norm().max(floor).ln(), 0.0);
+        }
+        if let Some(low) = low {
+            let bin_hz = low.sample_rate as f64 / m as f64;
+            let top = ((LF_EXTEND_HI_HZ / bin_hz).ceil() as usize).min(half);
+            for (k, c) in self.cplx_b[..=top].iter_mut().enumerate() {
+                c.re = low.shape(k as f64 * bin_hz, c.re);
+            }
         }
         self.ifft
             .process(&mut self.cplx_b, &mut self.real_b)
@@ -1643,6 +1802,205 @@ mod tests {
             e >= lo * 0.99 && e <= hi * 1.01,
             "blend energy {e} outside source range [{lo}, {hi}]"
         );
+    }
+
+    /// Impulse response of a second-order Butterworth high-pass at `fc`
+    /// (bilinear), scaled by `gain`: a measurement whose loudspeaker rolls
+    /// off in the bass.
+    fn high_passed_impulse(fc: f64, gain: f32, len: usize) -> Vec<f32> {
+        let k = (std::f64::consts::PI * fc / 48_000.0).tan();
+        let norm = 1.0 / (1.0 + std::f64::consts::SQRT_2 * k + k * k);
+        let (b0, b1, b2) = (norm, -2.0 * norm, norm);
+        let a1 = 2.0 * (k * k - 1.0) * norm;
+        let a2 = (1.0 - std::f64::consts::SQRT_2 * k + k * k) * norm;
+        let (mut x1, mut x2, mut y1, mut y2) = (0.0f64, 0.0, 0.0, 0.0);
+        (0..len)
+            .map(|n| {
+                let x = if n == 0 { 1.0 } else { 0.0 };
+                let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+                (x2, x1, y2, y1) = (x1, x, y1, y);
+                (y * gain as f64) as f32
+            })
+            .collect()
+    }
+
+    /// Positions, responses and per-ear gains of [`rolled_off_set`].
+    type RolledOffSet = (Vec<[f32; 3]>, Vec<IrPair>, Vec<(f32, f32)>);
+
+    /// 26 directions around the listener at 1.2 m (SOFA Cartesian), each
+    /// pair high-passed at its own corner (60–180 Hz) with its own gain per
+    /// ear (0.7–1.0): the bass of a measured set, different everywhere.
+    fn rolled_off_set() -> RolledOffSet {
+        let mut positions = Vec::new();
+        for x in -1i32..=1 {
+            for y in -1i32..=1 {
+                for z in -1i32..=1 {
+                    if (x, y, z) == (0, 0, 0) {
+                        continue;
+                    }
+                    let v = [x as f32, y as f32, z as f32];
+                    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                    positions.push([1.2 * v[0] / n, 1.2 * v[1] / n, 1.2 * v[2] / n]);
+                }
+            }
+        }
+        let gains: Vec<(f32, f32)> = (0..positions.len())
+            .map(|i| {
+                (
+                    0.7 + 0.3 * (i % 4) as f32 / 3.0,
+                    1.0 - 0.3 * (i % 3) as f32 / 2.0,
+                )
+            })
+            .collect();
+        let irs = gains
+            .iter()
+            .enumerate()
+            .map(|(i, &(gl, gr))| {
+                let fc = 60.0 + 120.0 * (i % 5) as f64 / 4.0;
+                (
+                    high_passed_impulse(fc, gl, 1024),
+                    high_passed_impulse(fc * 1.2, gr, 1024),
+                )
+            })
+            .collect();
+        (positions, irs, gains)
+    }
+
+    fn db(x: f64) -> f64 {
+        20.0 * x.log10()
+    }
+
+    /// The invariant of #891: below 150 Hz every response of a set loaded
+    /// from a SOFA file has one level, the same for every direction and
+    /// both ears (the set's mean over 150-300 Hz), whatever roll-off its
+    /// measurement had; above 300 Hz each keeps its own. Checked on the minimum-phase responses, and on the
+    /// kernels the engine convolves, which are cut to 128 taps.
+    #[test]
+    fn a_sofa_set_has_one_flat_bass_level_in_every_direction() {
+        let (positions, irs, gains) = rolled_off_set();
+        let fs = 48_000.0;
+        // The common level: the mean decibel level of every response and
+        // ear over 150-300 Hz, where the steeper roll-offs already bite.
+        let band: Vec<f64> = (0..=30).map(|k| 150.0 + 5.0 * k as f64).collect();
+        let common = irs
+            .iter()
+            .flat_map(|(l, r)| [l, r])
+            .map(|ir| {
+                band.iter()
+                    .map(|&f| db(magnitude_at(ir, f, fs)))
+                    .sum::<f64>()
+            })
+            .sum::<f64>()
+            / (2 * irs.len() * band.len()) as f64;
+
+        // Without the extension the bass is what was measured: far down.
+        let raw_dirs: Vec<(f32, f32)> = (0..irs.len()).map(|i| (i as f32, 0.0)).collect();
+        let raw = MeasuredHrirData::new(48_000, raw_dirs, irs.clone());
+        let raw_25 = raw
+            .irs
+            .iter()
+            .flat_map(|(l, r)| [db(magnitude_at(l, 25.0, fs)), db(magnitude_at(r, 25.0, fs))])
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            raw_25 < common - 6.0,
+            "the test set has no roll-off: {raw_25:.1} dB"
+        );
+
+        let d = MeasuredHrirData::from_sofa_measurements(48_000, &positions, irs);
+        assert_eq!(d.len(), gains.len());
+        for (i, ((l, r), &(gl, gr))) in d.irs.iter().zip(&gains).enumerate() {
+            for (ear, ir, gain) in [("left", l, gl), ("right", r, gr)] {
+                for f in [25.0, 40.0, 80.0, 120.0] {
+                    let lvl = db(magnitude_at(ir, f, fs));
+                    assert!(
+                        (lvl - common).abs() < 0.5,
+                        "{i} {ear} at {f} Hz: {lvl:.2} dB, common level {common:.2} dB"
+                    );
+                }
+                for f in [500.0, 1000.0, 4000.0] {
+                    let lvl = db(magnitude_at(ir, f, fs));
+                    let own = db(gain as f64);
+                    assert!(
+                        (lvl - own).abs() < 0.3,
+                        "{i} {ear} at {f} Hz: {lvl:.2} dB, own level {own:.2} dB"
+                    );
+                }
+            }
+        }
+
+        // The kernels as convolved, cut to 128 taps: a cut that short cannot
+        // hold a step between 150 and 300 Hz, so the level each kernel
+        // settles on below 150 Hz is its own, smoothed; what it must not do
+        // is roll off. Without the extension the same responses lose 8 to
+        // 15 dB from 150 Hz down to 25 Hz.
+        let set = HrirSet::build(&d, 48_000, false);
+        let taps = crate::binaural::hrir::hrir_len(48_000);
+        let mut pair = HrirPair {
+            left: [0.0; HRIR_LEN],
+            right: [0.0; HRIR_LEN],
+        };
+        for (i, &(az, el)) in d.dirs.iter().enumerate() {
+            set.at(az, el, &mut pair);
+            for (ear, k) in [("left", &pair.left), ("right", &pair.right)] {
+                let k = &k[..taps];
+                let levels: Vec<f64> = [25.0, 40.0, 80.0, 150.0]
+                    .iter()
+                    .map(|&f| db(magnitude_at(k, f, fs)))
+                    .collect();
+                let spread = levels.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+                    - levels.iter().cloned().fold(f64::INFINITY, f64::min);
+                assert!(
+                    spread < 1.0,
+                    "kernel {i} {ear} is not flat below 150 Hz: {levels:.2?} dB"
+                );
+            }
+        }
+    }
+
+    /// A set measured in the near field keeps its bass, and the level
+    /// difference between its ears, as measured.
+    #[test]
+    fn a_near_field_sofa_set_keeps_its_bass() {
+        let (positions, irs, _) = rolled_off_set();
+        let near: Vec<[f32; 3]> = positions.iter().map(|p| p.map(|c| c * 0.3 / 1.2)).collect();
+        let raw_dirs: Vec<(f32, f32)> = (0..irs.len()).map(|i| (i as f32, 0.0)).collect();
+        let raw = MeasuredHrirData::new(48_000, raw_dirs, irs.clone());
+        let d = MeasuredHrirData::from_sofa_measurements(48_000, &near, irs);
+        for ((l, r), (rl, rr)) in d.irs.iter().zip(&raw.irs) {
+            for (ir, reference) in [(l, rl), (r, rr)] {
+                for f in [25.0, 80.0, 200.0, 1000.0] {
+                    let got = db(magnitude_at(ir, f, 48_000.0));
+                    let want = db(magnitude_at(reference, f, 48_000.0));
+                    assert!(
+                        (got - want).abs() < 0.05,
+                        "{f} Hz: {got:.2} dB, measured {want:.2}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A set whose bass is already flat and level everywhere is left as it
+    /// is, and nothing is extended for a set with nothing in it.
+    #[test]
+    fn a_flat_sofa_set_keeps_its_bass() {
+        let (positions, _, _) = rolled_off_set();
+        let flat = |g: f32| {
+            let mut v = vec![0.0f32; 1024];
+            v[0] = g;
+            v
+        };
+        let irs: Vec<IrPair> = positions.iter().map(|_| (flat(0.8), flat(0.8))).collect();
+        let d = MeasuredHrirData::from_sofa_measurements(48_000, &positions, irs);
+        for (l, r) in &d.irs {
+            for ir in [l, r] {
+                for f in [25.0, 100.0, 200.0, 1000.0] {
+                    let lvl = db(magnitude_at(ir, f, 48_000.0));
+                    assert!((lvl - db(0.8)).abs() < 0.05, "{f} Hz: {lvl:.3} dB");
+                }
+            }
+        }
+        assert!(LowFrequencyExtension::of_set(48_000, &[]).is_none());
     }
 
     /// SOFA Cartesian (x front, y left, z up) lands on the renderer's
