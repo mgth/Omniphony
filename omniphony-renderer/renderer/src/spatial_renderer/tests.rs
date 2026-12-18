@@ -2052,6 +2052,112 @@ fn cascaded_matches_direct_at_virtual_speaker_direction() {
     );
 }
 
+/// Third-octave band power (dB) of an interleaved stereo response, both ears
+/// summed, for each centre in `centres_hz`.
+fn stereo_band_levels_db(stereo: &[f32], sample_rate: u32, centres_hz: &[f64]) -> Vec<f64> {
+    let frames = stereo.len() / 2;
+    let len = frames.next_power_of_two();
+    let mut planner = realfft::RealFftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(len);
+    let mut power = vec![0.0f64; len / 2 + 1];
+    for ear in 0..2 {
+        let mut buf = fft.make_input_vec();
+        for (d, s) in buf.iter_mut().zip(stereo.as_chunks::<2>().0) {
+            *d = s[ear] as f64;
+        }
+        let mut spec = fft.make_output_vec();
+        fft.process(&mut buf, &mut spec).unwrap();
+        for (p, c) in power.iter_mut().zip(&spec) {
+            *p += c.norm_sqr();
+        }
+    }
+    let bin_hz = sample_rate as f64 / len as f64;
+    centres_hz
+        .iter()
+        .map(|&fc| {
+            let lo = ((fc / 2f64.powf(1.0 / 6.0)) / bin_hz).ceil() as usize;
+            let hi = ((fc * 2f64.powf(1.0 / 6.0)) / bin_hz).floor() as usize;
+            let sum: f64 = power[lo..=hi].iter().sum();
+            10.0 * (sum + 1e-30).log10()
+        })
+        .collect()
+}
+
+/// Headphones have no bass limit (#891): in the virtual room a speaker's
+/// `freq_low` must not cut the bass. With every speaker of the layout
+/// declared from 80 Hz up and the LFE not spatialized, the crossover's low
+/// band had no speaker — a coverage gap — and the cascade dropped it
+/// (−42 dB at 30 Hz). A source on a virtual speaker direction must render
+/// with the bass of the direct per-object path, the 1 kHz band as reference.
+#[test]
+fn cascade_keeps_the_bass_below_the_speakers_freq_low() {
+    const BLOCK: usize = 480;
+    const PRIME: usize = 10; // 100 ms: past the gain slew and HRIR fade-in
+    const TAIL: usize = 34; // ~340 ms of response after the impulse
+    // FL of 7.1.4: one-hot under realtime VBAP.
+    let pos = [-1.0, 1.0, 0.0];
+    let mut layout = SpeakerLayout::preset("7.1.4").unwrap();
+    for s in layout.speakers.iter_mut().filter(|s| s.spatialize) {
+        s.freq_low = Some(80.0);
+    }
+    let render = |cascaded: bool| -> Vec<f32> {
+        let mut r = SpatialRenderer::new(RendererSpec {
+            distance_model: DistanceModel::None,
+            room_ratio: [1.0, 1.0, 1.0],
+            room_ratio_rear: 1.0,
+            room_ratio_lower: 1.0,
+            initial_evaluation_mode: LiveEvaluationMode::Realtime,
+            ..test_support::spec(layout.clone())
+        })
+        .unwrap();
+        r.set_synchronous_stage_builds(true);
+        {
+            let mut live = r.control.live.write();
+            live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+            live.binaural.mode = if cascaded {
+                crate::live_params::BinauralMode::Cascaded
+            } else {
+                crate::live_params::BinauralMode::Direct
+            };
+        }
+        let event = vec![SpatialChannelEvent {
+            channel_idx: 0,
+            is_bed: false,
+            gain_db: Some(0.0),
+            ramp_length: Some(0),
+            size: Some([0.0, 0.0, 0.0]),
+            position: Some(pos),
+            sample_pos: Some(0),
+            object_id: None,
+        }];
+        let mut out = Vec::new();
+        for i in 0..PRIME + TAIL {
+            let mut pcm = vec![0.0f32; BLOCK];
+            if i == PRIME {
+                pcm[0] = 1.0;
+            }
+            let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
+            let f = r.render_frame(&pcm, 1, ev, Vec::new(), false).unwrap();
+            if i >= PRIME {
+                out.extend_from_slice(&f.samples);
+            }
+        }
+        out
+    };
+    const CENTRES: [f64; 6] = [31.5, 40.0, 50.0, 63.0, 80.0, 1000.0];
+    let direct = stereo_band_levels_db(&render(false), 48_000, &CENTRES);
+    let cascaded = stereo_band_levels_db(&render(true), 48_000, &CENTRES);
+    let reference = cascaded[5] - direct[5];
+    for (i, fc) in CENTRES[..5].iter().enumerate() {
+        let deviation = cascaded[i] - direct[i] - reference;
+        assert!(
+            deviation.abs() <= 1.5,
+            "cascade at {fc} Hz is {deviation:+.1} dB off the direct render \
+             (1 kHz-normalised); every band: direct {direct:.1?}, cascade {cascaded:.1?}"
+        );
+    }
+}
+
 /// Master gain must scale the cascaded output exactly like every other path
 /// (applied once, on the final stereo — never inside the virtual mix too).
 #[test]
@@ -4125,6 +4231,352 @@ fn the_speaker_path_is_silent_while_a_brir_sets_bands_are_installed() {
     assert!(
         out.samples.iter().all(|&s| s == 0.0),
         "no BRIR bus reaches a physical speaker"
+    );
+}
+
+/// The 7.1.4 layout with every spatializable speaker declared from 80 Hz
+/// up: the speaker room has a coverage gap below 80 Hz.
+fn layout_from_80_hz() -> SpeakerLayout {
+    let mut layout = SpeakerLayout::preset("7.1.4").unwrap();
+    for s in layout.speakers.iter_mut().filter(|s| s.spatialize) {
+        s.freq_low = Some(80.0);
+    }
+    layout
+}
+
+/// The virtual room's bands lift the speakers' bass limits, so they are
+/// headphone-only like a BRIR set's: on a switch to the speakers, until the
+/// speaker layout's own bands are installed, the speaker path is silent
+/// rather than sending bass below a speaker's `freq_low` to it. Then the
+/// speakers get their crossover back.
+#[test]
+fn the_speaker_path_is_silent_while_the_virtual_rooms_bands_are_installed() {
+    let mut r = SpatialRenderer::new(test_support::spec(layout_from_80_hz())).unwrap();
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
+    }
+    r.prepare_speaker_stage().unwrap();
+    assert!(r.speaker_stage.virtual_room_bands_installed());
+    assert_eq!(
+        r.speaker_stage.render_bands.len(),
+        2,
+        "the speakers' edges in the virtual room"
+    );
+    assert!(
+        r.speaker_stage
+            .render_bands
+            .iter()
+            .all(|b| !b.speaker_indices.is_empty()),
+        "no coverage gap in the virtual room"
+    );
+
+    r.control.live.write().binaural.output_mode = crate::live_params::OutputMode::SpeakerArray;
+    let pcm = vec![0.5f32; 40];
+    let event = vec![SpatialChannelEvent {
+        channel_idx: 0,
+        is_bed: false,
+        gain_db: Some(0.0),
+        ramp_length: Some(40),
+        size: Some([0.0, 0.0, 0.0]),
+        position: Some([1.0, 0.0, 0.0]),
+        sample_pos: Some(0),
+        object_id: None,
+    }];
+    let out = r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
+    assert!(!out.samples.is_empty());
+    assert!(
+        r.speaker_stage.virtual_room_bands_installed(),
+        "the speaker bands are built on the worker, not on the render thread"
+    );
+    assert!(
+        out.samples.iter().all(|&s| s == 0.0),
+        "no virtual-room band reaches a physical speaker"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let first = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the speaker bands never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let out = r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
+        if !r.speaker_stage.virtual_room_bands_installed() {
+            break out.samples;
+        }
+        assert!(out.samples.iter().all(|&s| s == 0.0));
+    };
+    assert_eq!(
+        r.speaker_stage.render_bands.len(),
+        2,
+        "the speakers keep their crossover, gap included"
+    );
+    // The object's gain slewed in behind the silence: the speakers fade in
+    // from it rather than start at that level.
+    let speakers = r.speaker_stage.num_speakers;
+    let frame_energy = |frame: &[f32]| frame.iter().map(|s| s * s).sum::<f32>();
+    let opening = frame_energy(&first[..speakers]);
+    let closing = frame_energy(&first[first.len() - speakers..]);
+    assert!(closing > 0.0, "the speakers play once their bands are back");
+    assert!(
+        opening <= closing * 1e-3,
+        "the speakers start at full level: {opening} vs {closing} at the block's end"
+    );
+}
+
+/// Speakers → headphones on a layout with bass limits, with blocks shorter
+/// than the output-mode fade: the virtual room's bands wait for the fade to
+/// hand over to the headphones. Installed mid-fade they would hold the
+/// speaker path silent and cut its fade-out short (a click on every
+/// speaker); the speakers must ramp down on their own bands instead. Live
+/// (the worker answers within the fade) and offline (synchronous builds).
+#[test]
+fn the_virtual_rooms_bands_wait_for_the_speakers_fade_out() {
+    for synchronous in [false, true] {
+        let mut r = SpatialRenderer::new(test_support::spec(layout_from_80_hz())).unwrap();
+        r.set_synchronous_stage_builds(synchronous);
+        let speakers = r.speaker_stage.num_speakers;
+        let event = vec![SpatialChannelEvent {
+            channel_idx: 0,
+            is_bed: false,
+            gain_db: Some(0.0),
+            ramp_length: Some(0),
+            size: Some([0.0, 0.0, 0.0]),
+            position: Some([1.0, 0.0, 0.0]),
+            sample_pos: Some(0),
+            object_id: None,
+        }];
+        // 300 Hz: above the speakers' 80 Hz, so they play it.
+        let mut phase = 0usize;
+        let mut block = || -> Vec<f32> {
+            (0..40)
+                .map(|_| {
+                    phase += 1;
+                    (2.0 * std::f32::consts::PI * 300.0 * phase as f32 / 48_000.0).sin() * 0.5
+                })
+                .collect()
+        };
+        for i in 0..30 {
+            let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
+            r.render_frame(&block(), 1, ev, Vec::new(), false).unwrap();
+        }
+        let answered = r.speaker_stage.worker_answered();
+        {
+            let mut live = r.control.live.write();
+            live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+            live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
+        }
+        let mut fade_frames = 0;
+        loop {
+            let out = r.render_frame(&block(), 1, &[], Vec::new(), false).unwrap();
+            if out.samples.len() != 40 * speakers {
+                break;
+            }
+            fade_frames += 1;
+            assert!(
+                out.samples.iter().any(|&s| s != 0.0),
+                "speaker fade-out frame {fade_frames} cut to silence (synchronous: {synchronous})"
+            );
+            assert!(!r.speaker_stage.virtual_room_bands_installed());
+            if !synchronous && fade_frames == 1 {
+                // The virtual room's set is ready before the fade is over.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while r.speaker_stage.worker_answered() <= answered {
+                    assert!(std::time::Instant::now() < deadline, "no answer");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            assert!(fade_frames < 100, "the fade never ended");
+        }
+        assert!(fade_frames >= 2, "blocks shorter than the fade");
+        assert!(
+            r.speaker_stage.virtual_room_bands_installed(),
+            "the headphones take the virtual room's bands as they take over \
+             (synchronous: {synchronous})"
+        );
+    }
+}
+
+/// Headphones → speakers on a layout with bass limits, FIR crossover, blocks
+/// shorter than the output-mode fade: the speakers' bands wait for the
+/// headphones' fade-out too, which would otherwise end on bands with the
+/// speakers' coverage gap. The speakers then start on their own bands, with
+/// nothing to hold silent, and on the bank the headphones ran: they play
+/// from their first frame. Live and offline.
+#[test]
+fn the_speakers_bands_wait_for_the_headphones_fade_out() {
+    for synchronous in [false, true] {
+        let mut r = SpatialRenderer::new(test_support::spec(layout_from_80_hz())).unwrap();
+        r.set_synchronous_stage_builds(synchronous);
+        let speakers = r.speaker_stage.num_speakers;
+        {
+            let mut live = r.control.live.write();
+            live.options.crossover_type = crate::live_params::CrossoverType::Fir;
+            live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+            live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
+        }
+        r.prepare_speaker_stage().unwrap();
+        assert!(r.speaker_stage.virtual_room_bands_installed());
+        let event = vec![SpatialChannelEvent {
+            channel_idx: 0,
+            is_bed: false,
+            gain_db: Some(0.0),
+            ramp_length: Some(0),
+            size: Some([0.0, 0.0, 0.0]),
+            position: Some([-1.0, 1.0, 0.0]),
+            sample_pos: Some(0),
+            object_id: None,
+        }];
+        let mut phase = 0usize;
+        let mut block = || -> Vec<f32> {
+            (0..40)
+                .map(|_| {
+                    phase += 1;
+                    let t = phase as f32 / 48_000.0;
+                    let tau = 2.0 * std::f32::consts::PI;
+                    0.25 * ((tau * 50.0 * t).sin() + (tau * 300.0 * t).sin())
+                })
+                .collect()
+        };
+        // Past the virtual room's FIR latency (4868 samples).
+        for i in 0..150 {
+            let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
+            r.render_frame(&block(), 1, ev, Vec::new(), false).unwrap();
+        }
+        let answered = r.speaker_stage.worker_answered();
+        r.control.live.write().binaural.output_mode = crate::live_params::OutputMode::SpeakerArray;
+        let mut fade_frames = 0;
+        let first_speaker_frame = loop {
+            let out = r.render_frame(&block(), 1, &[], Vec::new(), false).unwrap();
+            if out.samples.len() != 40 * 2 {
+                break out.samples;
+            }
+            fade_frames += 1;
+            assert!(
+                r.speaker_stage.virtual_room_bands_installed(),
+                "the speaker bands landed in headphone fade-out frame {fade_frames} \
+                 (synchronous: {synchronous})"
+            );
+            assert!(out.samples.iter().any(|&s| s != 0.0));
+            if !synchronous && fade_frames == 1 {
+                // The speakers' set is ready before the fade is over.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while r.speaker_stage.worker_answered() <= answered {
+                    assert!(std::time::Instant::now() < deadline, "no answer");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            assert!(fade_frames < 100, "the fade never ended");
+        };
+        assert!(fade_frames >= 2, "blocks shorter than the fade");
+        assert_eq!(first_speaker_frame.len(), 40 * speakers);
+        assert!(
+            !r.speaker_stage.virtual_room_bands_installed(),
+            "the speakers start on their own bands (synchronous: {synchronous})"
+        );
+        assert_eq!(r.speaker_stage.render_bands.len(), 2);
+        // On the bank the headphones ran: its filter memory is full, so the
+        // speakers fade in on the programme from their first frame.
+        assert!(
+            first_speaker_frame.iter().any(|&s| s != 0.0),
+            "the speakers' first frame is silent (synchronous: {synchronous})"
+        );
+    }
+}
+
+/// The virtual room keeps the speakers' band edges, so its bands come with
+/// the same crossover: across a speaker → headphone → speaker round trip the
+/// installed bank and every channel's filter memory stay the same ones. A
+/// fresh FIR bank would output nothing reliable for its latency (about
+/// 100 ms here), then the programme at once.
+#[test]
+fn the_crossover_keeps_its_filter_memory_across_a_switch() {
+    let mut r = SpatialRenderer::new(test_support::spec(layout_from_80_hz())).unwrap();
+    r.control.live.write().options.crossover_type = crate::live_params::CrossoverType::Fir;
+    let event = vec![SpatialChannelEvent {
+        channel_idx: 0,
+        is_bed: false,
+        gain_db: Some(0.0),
+        ramp_length: Some(40),
+        size: Some([0.0, 0.0, 0.0]),
+        position: Some([1.0, 0.0, 0.0]),
+        sample_pos: Some(0),
+        object_id: None,
+    }];
+    let pcm = vec![0.5f32; 40];
+    r.prepare_speaker_stage().unwrap();
+    r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
+    // The object's filter memory, by address: a fresh bank comes with fresh
+    // memory (the bank itself sits inline in the stage, so its own address
+    // says nothing).
+    let memory = |r: &SpatialRenderer| -> *const () {
+        match r.speaker_stage.crossover_filter_states[0].as_ref().unwrap() {
+            crate::crossover::CrossoverStates::Fir(state) => &**state as *const _ as *const (),
+            crate::crossover::CrossoverStates::Lr4(state) => state.as_ptr() as *const (),
+        }
+    };
+    let before = memory(&r);
+
+    let topology = r.control.active_topology();
+    let settle = |r: &mut SpatialRenderer, virtual_room: bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while r.speaker_stage.virtual_room_bands_installed() != virtual_room {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the bands never landed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            r.speaker_stage
+                .refresh_for_topology(&r.control, &topology)
+                .unwrap();
+        }
+    };
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
+    }
+    // The stage alone: as if the output-mode fade had handed over already.
+    r.speaker_stage.hold_band_switch = false;
+    settle(&mut r, true);
+    assert_eq!(
+        memory(&r),
+        before,
+        "the virtual room's bands brought a fresh bank"
+    );
+    r.control.live.write().binaural.output_mode = crate::live_params::OutputMode::SpeakerArray;
+    settle(&mut r, false);
+    assert_eq!(memory(&r), before, "the speaker bands brought a fresh bank");
+}
+
+/// A layout without bass limits renders the virtual room on the speaker
+/// bands, crossover included: a speaker↔headphone switch rebuilds nothing.
+#[test]
+fn a_layout_without_bass_limits_keeps_its_bands_across_a_switch() {
+    // A spatialized subwoofer up to 120 Hz under full-range mains: two
+    // bands, and no `freq_low` anywhere.
+    let mut layout = SpeakerLayout::preset("7.1.4").unwrap();
+    let lfe = layout.speakers.iter_mut().find(|s| !s.spatialize).unwrap();
+    lfe.spatialize = true;
+    lfe.freq_high = Some(120.0);
+    let mut r = SpatialRenderer::new(test_support::spec(layout)).unwrap();
+    r.set_synchronous_stage_builds(true);
+    r.prepare_speaker_stage().unwrap();
+    let builds = r.speaker_stage_builds;
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
+    }
+    r.render_frame(&[0.0; 40], 1, &[], Vec::new(), false)
+        .unwrap();
+    assert!(!r.speaker_stage.virtual_room_bands_installed());
+    assert_eq!(r.speaker_stage.render_bands.len(), 2);
+    assert_eq!(
+        r.speaker_stage_builds, builds,
+        "the switch rebuilt the bands"
     );
 }
 
