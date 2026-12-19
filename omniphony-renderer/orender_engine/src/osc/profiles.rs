@@ -291,6 +291,7 @@ pub(crate) fn handle_profile_message(
     // overlay (the outgoing profile's unsaved edits) goes with it. The others
     // leave those edits pending: the overlay gets the same bookkeeping, or a
     // handoff would bring the old profile list back.
+    let handoff_wanted = runtime_control::persist::live_handoff_wanted(control, &path);
     let written = if is_switch {
         runtime_control::persist::commit_config(&path, &config)
     } else {
@@ -332,6 +333,12 @@ pub(crate) fn handle_profile_message(
     };
     if !is_switch {
         control.set_profiles_info(config.profiles_info_running(&running));
+        // Bookkeeping that remakes a file removed under the host stores the
+        // profile list, not the running state: that is unsaved now.
+        if runtime_control::persist::write_ends_handoff(control, &path, handoff_wanted) {
+            control.mark_dirty();
+            broadcast_int(socket, clients, osc_contract::STATE_CONFIG_SAVED, 0);
+        }
     }
 
     if is_switch {
@@ -561,8 +568,17 @@ fn apply_switched_profile(
     clients: &Arc<OscClientRegistry>,
     gaintable_cache: &Arc<GaintableCache>,
 ) -> anyhow::Result<()> {
-    let Some(render) = config.render.as_ref() else {
-        return Ok(());
+    // A file with no section for its active profile (one that holds only
+    // global keys, say) runs that profile on the built-in defaults, as a
+    // start on it does: those are what the callers then call saved and name
+    // it for, not the outgoing profile's settings left in place.
+    let defaults;
+    let render = match config.render.as_ref() {
+        Some(render) => render,
+        None => {
+            defaults = renderer::config::RenderConfig::default();
+            &defaults
+        }
     };
     // Nothing changes for a section that would not run: the callers then keep
     // the running profile's name and leave the state unsaved.
@@ -570,7 +586,7 @@ fn apply_switched_profile(
 
     // Preflighted by the handler, so a load failure here is unexpected — but
     // still keep the current layout rather than half-applying.
-    let new_layout = match resolve_profile_layout(config.render.as_ref()) {
+    let new_layout = match resolve_profile_layout(Some(render)) {
         Ok(layout) => layout,
         Err(e) => {
             log::warn!("profile switch: layout resolution failed after preflight: {e}");
@@ -755,6 +771,95 @@ mod tests {
         assert_eq!(control.config_status().as_deref(), Some("loaded"));
 
         renderer::config::discard_live_sidecar(&path);
+    }
+
+    /// A file with no section for the profile it has active (global keys
+    /// alone) runs that profile on the built-in defaults: a resume or a
+    /// reload that adopts it under its name and calls it saved runs those,
+    /// not the outgoing profile's settings, so a later Save cannot write
+    /// those into it.
+    #[test]
+    fn adopting_a_profile_without_a_section_runs_the_defaults() {
+        let fresh = fixture_control();
+        let default_rate = fresh.meter_rate_hz();
+        let default_placement = fresh.live.read().options.surround_placement.clone();
+        for reload in [false, true] {
+            let dir = TempDir::new(&format!("orender-adopt-no-section-{reload}"));
+            let path = dir.join("config.yaml");
+            std::fs::write(
+                &path,
+                "active_profile: b
+osc_port: 9000
+",
+            )
+            .unwrap();
+            let control = fixture_control();
+            control.set_config_path(path.clone());
+            control.set_config_status(Some("loaded".into()));
+            control.set_profiles_info(renderer::live_params::ProfilesInfo {
+                active: "a".into(),
+                names: vec!["a".into()],
+            });
+            control.set_meter_rate_hz(17.0);
+            control.live.write().options.surround_placement =
+                renderer::live_params::SurroundPlacement::Back;
+            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+            let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+            let gaintable_cache = Arc::new(GaintableCache::new());
+
+            if reload {
+                reload_config_in_place(&control, None, &socket, &clients, &gaintable_cache);
+            } else {
+                adopt_handoff_live_state(&control, &socket, &clients, &gaintable_cache);
+            }
+
+            assert_eq!(control.profiles_info().active, "b", "reload: {reload}");
+            assert!(!control.config_dirty.load(Ordering::Relaxed));
+            assert_eq!(control.meter_rate_hz(), default_rate, "reload: {reload}");
+            assert_eq!(
+                control.live.read().options.surround_placement,
+                default_placement,
+                "reload: {reload}"
+            );
+            runtime_control::persist::save_live_config(&control, None).expect("save");
+            let b = Config::load(&path).unwrap().profile_render("b").cloned();
+            assert_ne!(
+                b.and_then(|b| b.meter_rate),
+                Some(17.0),
+                "the outgoing rate was saved into b (reload: {reload})"
+            );
+        }
+    }
+
+    /// Bookkeeping on a file removed under a clean host remakes it with the
+    /// profile list alone: the running state is not in it, so it is unsaved
+    /// from then on, and handed over at the quit rather than lost.
+    #[test]
+    fn bookkeeping_that_remakes_a_removed_file_leaves_the_state_unsaved() {
+        let dir = TempDir::new("orender-bookkeeping-remakes-file");
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, "render:\n  output_file: kept\n").unwrap();
+        let control = fixture_control();
+        control.set_config_path(path.clone());
+        control.set_config_status(Some("loaded".into()));
+        control.set_profiles_info(Config::load(&path).unwrap().profiles_info());
+        control.set_meter_rate_hz(17.0);
+        std::fs::remove_file(&path).unwrap();
+
+        run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["c"]);
+
+        assert!(path.exists(), "the operation made the file");
+        assert!(control.config_dirty.load(Ordering::Relaxed), "unsaved");
+        assert!(runtime_control::persist::live_handoff_wanted(
+            &control, &path
+        ));
+        let sidecar = renderer::config::live_sidecar_path(&path);
+        runtime_control::persist::save_live_config_to_path(&control, None, &path, &sidecar)
+            .unwrap();
+        let (handed, unsaved) = Config::load_or_default_with_live(&path);
+        assert!(unsaved);
+        assert_eq!(handed.render.and_then(|r| r.meter_rate), Some(17.0));
+        renderer::config::clear_live_overlay_cache(&path);
     }
 
     /// A config holding two profiles, "a" (active) and "b", both 7.1.4 with
