@@ -15,12 +15,12 @@ of mgth/Omniphony.)
 This crate has to stay as replaceable. egui is a choice, not a foundation: the
 day another toolkit serves the Studio better, moving should mean rewriting the
 drawing, not re-porting the behaviour. The port lost the boundary on the way in
-— panels send raw OSC, write the model and run timers from draw code — and
+— panels sent raw OSC, wrote the model and ran timers from draw code — and
 three of its regressions came from exactly that (#447). This document states
-the boundary; `tests/architecture.rs` enforces it; the refactor that restores
-it is planned in [`docs/studio-egui-boundary-plan.md`](../docs/studio-egui-boundary-plan.md).
+the boundary and `tests/architecture.rs` enforces it; how it was restored is
+recorded in [`docs/studio-egui-boundary-plan.md`](../docs/studio-egui-boundary-plan.md).
 
-## Two tiers
+## Three tiers
 
 | Tier | Where | Owns | Must not |
 |---|---|---|---|
@@ -75,10 +75,12 @@ The rule ids:
 | `frame-tick` | defining a `maintain_*` function |
 | `save-config` | saving the renderer's config (`request_save_config(…)`, `SaveAndSwitch`) anywhere but the Save button, the quit prompt and the profile-switch prompt — see [`docs/persistence-policy.md`](../docs/persistence-policy.md) |
 
-Two exemptions are written into the test with their reason: `main.rs` reads the
-CJK font and `render/head.rs` reads the head mesh, once, before the first
-frame. Native file *dialogs* are UI and allowed; reading or writing the file
-the user picked is I/O and belongs to the core.
+The `side-effect` rule has one exemption, written into the test with its
+reason: `src/main.rs` reads the CJK font once, before the first frame. The
+head mesh is not one: its loader is `scene/src/render/head.rs`, in the scene
+crate, which this scan does not cover. Native file *dialogs* are UI and
+allowed; reading or writing the file the user picked is I/O and belongs to the
+core.
 
 Not machine-checked, same rule:
 
@@ -98,19 +100,23 @@ Not machine-checked, same rule:
 ### A new control
 
 1. In `core/src/host/commands/<area>.rs`, write — or first look for — a typed
-   function: `pub fn set_head_radius(state: &SharedState, metres: f32)`. It
-   clamps, applies the optimistic value to the model through `state.inner`,
-   and sends with `send_control`. Apply what it *sent*, not what it was
-   given: a value the command rejected and the panel applied anyway reads as
-   accepted. A realtime control stamps `state.realtime_seq`, the counter panels
-   share through `StudioSpike::next_realtime_seq`. Some of the functions ported
-   from the Tauri host are still unused: check that the one you reuse still
-   sends what the panel sends today.
-2. The panel calls it: `crate::host::commands::binaural::set_head_radius(&self.host, v)`.
+   function, such as `pub fn control_master_gain(state: &SharedState, gain: f32)`
+   in `gain.rs`. It clamps, applies the optimistic value to the model through
+   `state.inner`, and sends with `send_control`. Apply what it *sent*, not
+   what it was given: a value the command rejected and the panel applied
+   anyway reads as accepted. A realtime control stamps its message from
+   `state.realtime_seq` inside the command, as the gain commands do: the
+   counter is private to the core, and a panel never numbers a message. Some
+   of the functions ported from the Tauri host are still unused: check that
+   the one you reuse still sends what the panel sends today.
+2. The panel calls it:
+   `crate::host::commands::gain::control_master_gain(&self.host, gain)`. A
+   control that already has its command reuses it: the head radius slider
+   calls `binaural::control_binaural_head_radius`.
 
-The address literal then lives only in the core. Once the renderer's
-`osc_contract` is shared (plan, phase 2) the core names it instead of spelling
-it.
+The address then lives only in the core, which names it from the shared
+contract crate (`../osc-contract`) rather than spelling it: declare a new
+address there first.
 
 ### Something that happens over time
 
