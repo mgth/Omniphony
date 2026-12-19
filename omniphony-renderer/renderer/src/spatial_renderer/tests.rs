@@ -6766,6 +6766,83 @@ fn the_band_gain_table_shows_the_published_distance_settings() {
     );
 }
 
+/// A band of one or two speakers has no triangle, but its engine renders it
+/// all the same, as `BandRenderer` builds it: with its distance attenuation
+/// and, with two speakers, the nearer one louder. The band gain table samples
+/// that engine as it does any other band's, so the Studio shows what the band
+/// renders, not a uniform fill. Realtime and precomputed alike.
+#[test]
+fn the_band_gain_table_samples_one_and_two_speaker_bands() {
+    use crate::options::RawOptionValue::Str;
+    for (evaluation, full_range) in [
+        LiveEvaluationMode::Realtime,
+        LiveEvaluationMode::PrecomputedCartesian,
+    ]
+    .into_iter()
+    .flat_map(|evaluation| {
+        [&["FL"][..], &["FL", "FR"][..]].map(|full_range| (evaluation, full_range))
+    }) {
+        let mut layout = SpeakerLayout::preset("7.1.4").unwrap();
+        for speaker in &mut layout.speakers {
+            if !full_range.contains(&speaker.name.as_str()) {
+                speaker.freq_low = Some(80.0);
+            }
+        }
+        let r = distance_test_renderer(evaluation, |spec| RendererSpec {
+            distance_model: DistanceModel::None,
+            speaker_layout: layout,
+            ..spec
+        });
+        let control = r.renderer_control();
+        // The lowest band's gains: the full-range speakers alone.
+        let low_band = |control: &RendererControl| -> Vec<f32> {
+            let table = control
+                .build_band_gaintable_full()
+                .expect("band gain table");
+            let band = table.bands.into_iter().next().expect("a band");
+            assert_eq!(
+                (band.low_hz, band.high_hz),
+                (0.0, 80.0),
+                "{evaluation:?} {full_range:?}: the band below every bass limit"
+            );
+            band.gains
+        };
+        let max_diff = |a: &[f32], b: &[f32]| {
+            assert_eq!(a.len(), b.len());
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let without_model = low_band(&control);
+        if full_range.len() == 2 {
+            // The table's rows are cells of every speaker: a row that is
+            // not the first one differs where the two speakers trade.
+            let speakers = control.active_topology().speaker_layout.speakers.len();
+            let first = &without_model[..speakers];
+            assert!(
+                without_model
+                    .chunks_exact(speakers)
+                    .any(|cell| max_diff(cell, first) > 1e-3),
+                "{evaluation:?} {full_range:?}: the band pans between its two speakers"
+            );
+        }
+        let spec = crate::options::find("vbap_distance_model").expect("declared option");
+        let batch = crate::options::apply_batch(&control, &[(spec, Str("linear"))]);
+        assert!(batch.results[0].is_some(), "linear is accepted");
+        let topology = control
+            .prepare_topology_rebuild()
+            .expect("rebuild plan")
+            .build_topology()
+            .expect("rebuild");
+        control.publish_topology(topology);
+        assert!(
+            max_diff(&low_band(&control), &without_model) > 1e-3,
+            "{evaluation:?} {full_range:?}: the band's distance attenuation shows"
+        );
+    }
+}
+
 /// A topology reuses the decorated model of the one it replaces only when
 /// that model was built with the plan's metrics: they are baked into it, and
 /// the topology records the plan's as its own (`RenderTopology::distance`).

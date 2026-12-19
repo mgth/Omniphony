@@ -2747,7 +2747,7 @@ impl SpeakerRenderStage {
         }
         // Every band shares the active evaluation mode, so they are all cartesian
         // or all polar. Try cartesian first; if any band has no cartesian view,
-        // fall through to the polar path. A band without an engine (< 3 speakers)
+        // fall through to the polar path. A band without an engine (no speakers)
         // has no precomputed table → no unified table (per-band path).
         let mut cartesian = Vec::with_capacity(render_bands.len());
         let mut all_cartesian = true;

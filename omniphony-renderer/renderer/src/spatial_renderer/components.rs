@@ -492,7 +492,7 @@ impl BandRenderer {
         })
     }
 
-    /// The prepared engine for this band, when it has one (≥3 speakers).
+    /// The prepared engine for this band, when it has one (any speaker).
     pub(super) fn engine(&self) -> Option<&Arc<PreparedRenderEngine>> {
         self.topology.as_ref().map(|t| &t.backend)
     }

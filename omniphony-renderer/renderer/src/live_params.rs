@@ -3354,8 +3354,9 @@ impl RendererControl {
 
     /// Build a band-aware speaker gain table and serialize it for transfer.
     ///
-    /// For each crossover band (`compute_bands`), builds the band-restricted VBAP
-    /// topology and samples it over the SAME cartesian grid as the full table,
+    /// For each crossover band (`compute_bands`), builds the band-restricted
+    /// topology as `BandRenderer` does, one or two speakers included, and
+    /// samples it over the SAME cartesian grid as the full table,
     /// scattering band-local gains into full speaker-index order. Layouts with no
     /// crossover yield a single band (= the full layout). The result is cached raw
     /// and serialized per speaker for transfer (see [`crate::band_gaintable`]).
@@ -3425,7 +3426,10 @@ impl RendererControl {
             let indices = band.speaker_indices.clone();
             let n = indices.len();
             let mut gains = vec![0.0f32; cell_count * speaker_count];
-            if n >= 3 {
+            // Every band with a speaker has an engine, as `BandRenderer`
+            // builds it: one or two speakers have no triangle, but their
+            // engine still attenuates with distance and pans between two.
+            if n > 0 {
                 let band_layout = crate::speaker_layout::SpeakerLayout {
                     radius_m: layout.radius_m,
                     speakers: indices
@@ -3463,15 +3467,6 @@ impl RendererControl {
                     let base = idx * speaker_count;
                     for (gi, &g) in cell.iter().enumerate() {
                         gains[base + indices[gi]] = g;
-                    }
-                }
-            } else if n > 0 {
-                // <3 speakers: no VBAP solution — uniform fill for the band's speakers.
-                let v = 1.0 / (n as f32).sqrt();
-                for idx in 0..cell_count {
-                    let base = idx * speaker_count;
-                    for &gi in &indices {
-                        gains[base + gi] = v;
                     }
                 }
             }
