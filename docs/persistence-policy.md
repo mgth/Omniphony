@@ -100,6 +100,20 @@ edits: a switch discards them unless it carries `"save"` (the full Save first,
 no switch if it fails), create copies the live state into the new profile
 only, rename and delete leave them pending.
 
+The room scale (`render.room_scale_m`, metres per ratio unit: the layout
+radius a room kept in ratios plays at) is render / engine state like the
+room itself. Only `--save-config` writes it, next to a room it keeps in ratio
+keys (a `--room-ratio` width other than 1, which the metres cannot hold), at
+the scale the file's room had. Every write of the whole live state (the Save,
+a save-and-switch, a profile created from the live state, the handoff
+sidecar) stores the room in metres instead, whose width is the scale, and
+drops the key; profile copies and renames carry it with the section.
+Whichever layout a section plays on is fitted to the scale it stores, in
+metres or in the key: the one it embeds, the host's, the 7.1.4 default at
+engine start and in the decoder-less runtime (a link plays there only as the
+CLI's `--speaker-layout`), and the profile's layout, linked or embedded, or the
+running one it keeps, on a profile switch, a reload and a standby resume.
+
 A config read differently than it is written — one from before
 `render.evaluation_grid`, migrated when the bridges load
 (`docs/multi-bridge.md`) — is marked unsaved and left as it is on disk: the

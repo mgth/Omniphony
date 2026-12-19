@@ -218,6 +218,15 @@ pub struct RenderConfig {
     pub room_height_m: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_lower_m: Option<f32>,
+    /// The room scale in metres per ratio unit (the layout radius), for a
+    /// room kept in the `room_ratio*` keys: a width other than 1, which the
+    /// metre fields cannot hold (their width is the scale). Whichever layout
+    /// the section plays on gets this radius
+    /// ([`RenderConfig::fit_layout_to_room`]). Ignored next to
+    /// `room_width_m`, which carries the scale itself; absent in a config
+    /// written before it existed, whose scale is its layout's own radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_scale_m: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_ratio: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1000,17 +1009,42 @@ impl RenderConfig {
     /// renderer-facing ratios + the layout radius from them so the rest of the
     /// pipeline keeps consuming `room_ratio` + `current_layout.radius_m`
     /// unchanged. Width is the reference: `radius = Width/2` (so width ratio is
-    /// always 1). A no-op when the metre fields are absent (legacy config).
+    /// always 1). A room kept in ratios with a scale of its own
+    /// (`room_scale_m`) keeps its ratios and gives the layout that scale. A
+    /// no-op when both are absent (legacy config).
     pub fn normalize_room_meters(&mut self) {
-        let Some(derived) = self.room_ratios_from_meters() else {
-            return;
-        };
-        self.room_ratio = Some(derived.ratio);
-        self.room_ratio_rear = Some(derived.rear);
-        self.room_ratio_lower = Some(derived.lower);
-        if let Some(layout) = self.current_layout.as_mut() {
-            layout.radius_m = derived.radius;
+        if let Some(derived) = self.room_ratios_from_meters() {
+            self.room_ratio = Some(derived.ratio);
+            self.room_ratio_rear = Some(derived.rear);
+            self.room_ratio_lower = Some(derived.lower);
         }
+        if let Some(scale) = self.room_scale()
+            && let Some(layout) = self.current_layout.as_mut()
+        {
+            layout.radius_m = scale;
+        }
+    }
+
+    /// Give `layout`, whichever this section plays on (its own, a file it
+    /// links, the host's, 7.1.4), the radius its room stands for
+    /// ([`Self::room_scale`]). Unchanged when the section stores no scale.
+    pub fn fit_layout_to_room(&self, layout: &mut crate::speaker_layout::SpeakerLayout) {
+        if let Some(scale) = self.room_scale() {
+            layout.radius_m = scale;
+        }
+    }
+
+    /// The room scale this section stores, in metres per ratio unit: half
+    /// the width of a room in metres, else `room_scale_m` (a room kept in
+    /// ratios). `None` when the section stores neither: its scale is then
+    /// the radius of the layout it plays on.
+    pub fn room_scale(&self) -> Option<f32> {
+        if let Some(derived) = self.room_ratios_from_meters() {
+            return Some(derived.radius);
+        }
+        self.room_scale_m
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .map(|scale| scale.max(MIN_ROOM_SCALE_M))
     }
 
     /// The ratio keys and layout radius the metre fields stand for, without
@@ -1018,7 +1052,7 @@ impl RenderConfig {
     /// room is not stored in metres.
     pub fn room_ratios_from_meters(&self) -> Option<RoomFromMeters> {
         let width_m = self.room_width_m?;
-        let radius = (width_m / 2.0).max(0.01);
+        let radius = (width_m / 2.0).max(MIN_ROOM_SCALE_M);
         let front = self.room_front_m.unwrap_or(2.0 * radius).max(0.0);
         let rear = self.room_rear_m.unwrap_or(radius).max(0.0);
         let height = self.room_height_m.unwrap_or(radius).max(0.0);
@@ -1031,6 +1065,10 @@ impl RenderConfig {
         })
     }
 }
+
+/// Floor of a stored room scale (half a room width in metres, or
+/// `room_scale_m`).
+const MIN_ROOM_SCALE_M: f32 = 0.01;
 
 /// The renderer-facing room derived from the metre fields
 /// ([`RenderConfig::room_ratios_from_meters`]).
@@ -2590,6 +2628,9 @@ render:
         discard_live_sidecar(&kept);
     }
 }
+
+#[cfg(test)]
+mod room_scale_tests;
 
 #[cfg(test)]
 mod profile_tests {
