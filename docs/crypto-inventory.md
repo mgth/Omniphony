@@ -47,11 +47,14 @@ UDP by design.
   AES-GCM has to go, ChaCha20-Poly1305 is one line away in both `provider`
   functions.
 - **P-384 for the identity.** The identity is a long-lived key: a client
-  pins it once and trusts it for years. No post-quantum signature can be
-  carried in a TLS certificate by the libraries we use yet, and a 256-bit
-  curve is not where a long-lived key should start. P-384 is a stopgap, to
-  be replaced by a hybrid ML-DSA identity when `rustls` and `rcgen` have
-  one; see "Changing an algorithm" for what that takes.
+  pins it once and trusts it for years. The libraries we use can carry a
+  post-quantum signature in a TLS certificate only on its own (`rcgen` 0.14
+  makes ML-DSA certificates and `rustls`' `aws-lc-rs` provider verifies
+  them), not as a hybrid with a classical one, and our rules want ML-DSA
+  only in a hybrid; a 256-bit curve is not where a long-lived key should
+  start either. P-384 is a stopgap, to be replaced by a hybrid ML-DSA
+  identity when `rustls` and `rcgen` have one; see "Changing an algorithm"
+  for what that takes.
 - **SHA-384** for the fingerprint, the token hashes, the certificate's
   signature and the handshake: no 256-bit digest anywhere in the listener.
 
@@ -110,7 +113,7 @@ part to revisit first.
 |---|---|---|
 | `rustls` 0.23 | TLS 1.3, both ends | `aws_lc_rs` provider named explicitly on every configuration; no process-wide default is installed |
 | `aws-lc-rs` 1 (`aws-lc-sys`) | key exchange, AEAD, signatures, digests, random | AWS-LC built from C at compile time: `cc` on the common targets, cmake otherwise; `prebuilt-nasm` so a Windows build needs no NASM |
-| `rcgen` 0.13 | the self-signed certificate | engine only (and Studio's tests) |
+| `rcgen` 0.14 | the self-signed certificate | engine only (and Studio's tests); 0.14 can also make ML-DSA keys and certificates with the `aws_lc_rs` feature we build it with, which nothing of ours uses (see the P-384 note above) |
 | `ureq` 2 | Studio's outgoing HTTPS client | takes the `rustls` configuration `host/https.rs` builds, never its own |
 | `webpki-roots` | the Mozilla roots Studio's HTTPS client checks servers against | bundled at build time |
 | `ring` 0.17 | none of ours | compiled into Studio only because `ureq`'s `tls` feature enables `rustls`' `ring` provider; no configuration of ours selects it |

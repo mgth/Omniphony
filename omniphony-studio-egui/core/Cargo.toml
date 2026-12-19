@@ -89,4 +89,4 @@ libc = "0.2"
 [dev-dependencies]
 # A self-signed certificate for the engine's side of `osc::secure`'s tests,
 # and a throwaway CA and server certificate for host::https's.
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
