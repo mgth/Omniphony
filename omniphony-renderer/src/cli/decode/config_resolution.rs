@@ -298,13 +298,19 @@ pub(super) fn effective_to_config(
     // (below). A file that stores no scale keeps its room in ratios alone:
     // its scale is the radius of the layout it plays on, as before.
     let file_scale = render.room_scale();
+    // A room length the file holds that is no length (infinite, not a
+    // number) was ignored at load: it is not written back.
+    let length = |metres: Option<f32>| metres.filter(|metres| metres.is_finite());
     let room_in_metres = (
-        render.room_width_m.take(),
-        render.room_front_m.take(),
-        render.room_rear_m.take(),
-        render.room_height_m.take(),
-        render.room_lower_m.take(),
+        length(render.room_width_m.take()),
+        length(render.room_front_m.take()),
+        length(render.room_rear_m.take()),
+        length(render.room_height_m.take()),
+        length(render.room_lower_m.take()),
     );
+    render.room_scale_m = render
+        .room_scale_m
+        .filter(|scale| scale.is_finite() && *scale > 0.0);
     let given = sources.option_values();
     let room_flag = given
         .iter()
@@ -330,7 +336,8 @@ pub(super) fn effective_to_config(
             render.room_lower_m,
         ) = room_in_metres;
     } else if let Some(scale) = file_scale {
-        let metres = |ratio: f32| Some((ratio * scale * 1e6).round() / 1e6);
+        // Bounded ratios at a bounded scale: finite lengths.
+        let metres = |ratio: f32| Some(renderer::config_fields::room::metres(ratio, scale));
         match renderer::config_fields::room::resolve(&render) {
             Ok(room) if (room.ratio[0] - 1.0).abs() <= 1e-6 => {
                 render.room_width_m = metres(room.ratio[0] * 2.0);
@@ -350,7 +357,7 @@ pub(super) fn effective_to_config(
             // measured in ratio units). Its scale is stored next to the
             // ratios, so the next start plays it on whichever layout it
             // resolves.
-            _ => render.room_scale_m = metres(1.0),
+            _ => render.room_scale_m = Some(scale),
         }
     }
     if render.room_ratio.as_deref() == Some(DEFAULT_ROOM_RATIO) {

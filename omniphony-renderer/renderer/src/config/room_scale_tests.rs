@@ -172,3 +172,222 @@ fn storing_the_room_in_metres_drops_the_scale_key() {
     assert_eq!(rc.room_height_m, Some(4.0));
     assert_eq!(rc.room_ratio, None);
 }
+
+/// A room scale is a finite length between the floor and the ceiling, and
+/// every room ratio a section is read with is finite and bounded, whatever a
+/// hand-edited file holds: a width or a scale that is no length (infinite,
+/// not a number) is ignored, one beyond the bounds is brought to them, an
+/// extent that is no length falls back to its default, and a ratio beyond
+/// the options' bound is lowered to it. So a save cannot write a room that
+/// is not finite.
+#[test]
+fn a_room_scale_is_a_finite_length_within_bounds() {
+    let dir = TempDir::new("orender-room-scale-bounds");
+    let path = dir.join("config.yaml");
+    let ceiling = MAX_ROOM_SCALE_M;
+    let max = crate::config_fields::room::MAX_RATIO;
+    // (room, scale, [width, length, height, rear, lower] it is read with)
+    let default_room = [1.0, 2.0, 1.0, 2.0, 0.5];
+    for (room, scale, ratios) in [
+        ("  room_width_m: .inf\n", None, default_room),
+        ("  room_width_m: -.inf\n", None, default_room),
+        ("  room_width_m: .nan\n", None, default_room),
+        (
+            "  room_width_m: .inf\n  room_scale_m: 2.0\n",
+            Some(2.0),
+            default_room,
+        ),
+        (
+            "  room_width_m: 3.0e38\n",
+            Some(ceiling),
+            [1.0, 2.0, 1.0, 1.0, 0.5],
+        ),
+        (
+            "  room_width_m: 8.0\n  room_front_m: .inf\n",
+            Some(4.0),
+            [1.0, 2.0, 1.0, 1.0, 0.5],
+        ),
+        (
+            "  room_width_m: 8.0\n  room_rear_m: .nan\n",
+            Some(4.0),
+            [1.0, 2.0, 1.0, 1.0, 0.5],
+        ),
+        (
+            "  room_width_m: 8.0\n  room_lower_m: 3.0e38\n",
+            Some(4.0),
+            [1.0, 2.0, 1.0, 1.0, max],
+        ),
+        (
+            "  room_width_m: 0.0\n  room_front_m: 3.0e38\n",
+            Some(0.01),
+            [1.0, max, 1.0, 1.0, 0.5],
+        ),
+        (
+            "  room_ratio: 1,3,1\n  room_scale_m: 1.0e33\n",
+            Some(ceiling),
+            [1.0, 3.0, 1.0, 3.0, 0.5],
+        ),
+        (
+            "  room_ratio: 1,3,1\n  room_scale_m: .inf\n",
+            None,
+            [1.0, 3.0, 1.0, 3.0, 0.5],
+        ),
+        (
+            "  room_ratio: 1,3,1\n  room_scale_m: .nan\n",
+            None,
+            [1.0, 3.0, 1.0, 3.0, 0.5],
+        ),
+        (
+            "  room_ratio: 1,1e30,1\n  room_ratio_rear: 1.0e6\n  \
+             room_ratio_lower: .inf\n  room_scale_m: 4.0\n",
+            Some(4.0),
+            [1.0, max, 1.0, max, 0.5],
+        ),
+    ] {
+        std::fs::write(
+            &path,
+            format!("render:\n{room}  current_layout:\n    radius_m: 2.5\n    speakers: []\n"),
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        let render = config.render.as_ref().unwrap();
+        assert_eq!(render.room_scale(), scale, "{room}");
+        let radius = render.current_layout.as_ref().unwrap().radius_m;
+        assert_eq!(radius, scale.unwrap_or(2.5), "{room}");
+        let resolved = crate::config_fields::room::resolve(render).unwrap();
+        let read = [
+            resolved.ratio[0],
+            resolved.ratio[1],
+            resolved.ratio[2],
+            resolved.rear,
+            resolved.lower,
+        ];
+        assert!(
+            read.iter().zip(ratios).all(|(a, b)| (a - b).abs() <= 1e-4),
+            "{room}: read {read:?}, expected {ratios:?}"
+        );
+        let mut fitted = layout(1.5);
+        render.fit_layout_to_room(&mut fitted);
+        assert_eq!(fitted.radius_m, scale.unwrap_or(1.5), "{room}");
+    }
+    // A ratio part under the floor is raised to it, as the geometry and the
+    // room options floor it; a centre blend that is no number reads as
+    // absent.
+    let room =
+        crate::config_fields::room::parse("1,0,-2", None, Some(f32::NAN), Some(f32::NAN)).unwrap();
+    assert_eq!(room.ratio, [1.0, 0.01, 0.01]);
+    assert_eq!(room.rear, 0.01);
+    assert_eq!(room.lower, crate::config_fields::room::DEFAULT_LOWER);
+    assert_eq!(
+        room.center_blend,
+        crate::config_fields::room::DEFAULT_CENTER_BLEND
+    );
+    // A room ratio that is no number is malformed, as text that is none is
+    // (a start or a profile switch on it is refused).
+    for ratio in ["1,inf,1", "1,-inf,1", "nan,2,1", "1,2,1e39"] {
+        assert!(
+            crate::config_fields::room::parse(ratio, None, None, None).is_err(),
+            "{ratio}"
+        );
+    }
+}
+
+/// The live writers (the Save, a profile created from the live state, the
+/// handoff) store the room in metres against the section's layout radius:
+/// within the bounds a room scale reads back in, in double precision, so
+/// every length is finite and the room reads back as the live state held it.
+#[test]
+fn the_live_save_writes_finite_lengths_that_read_back() {
+    use crate::live_params::LiveParams;
+    use crate::options::{OptionEnv, seed_live_from_config, store_live_to_config};
+    let env = OptionEnv::detached();
+    let max = crate::config_fields::room::MAX_RATIO;
+    for (what, mut render, radius) in [
+        (
+            "ratios beyond the bound at the ceiling scale",
+            RenderConfig {
+                room_ratio: Some("1,1e30,1".into()),
+                room_ratio_rear: Some(1.0e6),
+                room_scale_m: Some(1.0e33),
+                current_layout: Some(layout(1.0)),
+                ..Default::default()
+            },
+            MAX_ROOM_SCALE_M,
+        ),
+        (
+            "a layout far beyond the ceiling",
+            RenderConfig {
+                room_ratio: Some("1,100,1".into()),
+                current_layout: Some(layout(1.0e33)),
+                ..Default::default()
+            },
+            MAX_ROOM_SCALE_M,
+        ),
+        (
+            "a layout radius that is not a number",
+            RenderConfig {
+                room_ratio: Some("1,3,1".into()),
+                room_ratio_center_blend: Some(f32::NAN),
+                current_layout: Some(layout(f32::NAN)),
+                ..Default::default()
+            },
+            1.0,
+        ),
+        (
+            "a layout under the floor",
+            RenderConfig {
+                room_ratio: Some("1,3,1".into()),
+                current_layout: Some(layout(1.0e-9)),
+                ..Default::default()
+            },
+            MIN_ROOM_SCALE_M,
+        ),
+    ] {
+        render.normalize_room_meters();
+        let mut live = LiveParams::default();
+        seed_live_from_config(&mut live, &render, &env);
+        let played = crate::config_fields::room::resolve(&render).unwrap();
+        store_live_to_config(&mut render, &live, &env);
+        let lengths = [
+            render.room_width_m,
+            render.room_front_m,
+            render.room_height_m,
+            render.room_rear_m,
+            render.room_lower_m,
+            render.room_ratio_center_blend,
+        ];
+        assert!(
+            lengths.iter().all(|m| m.is_some_and(f32::is_finite)),
+            "{what}: {lengths:?}"
+        );
+        let width = played.ratio[0] * 2.0 * radius;
+        assert!(
+            (render.room_width_m.unwrap() - width).abs() <= 1e-3 * width,
+            "{what}: width {:?}, expected {width}",
+            render.room_width_m
+        );
+        let back: RenderConfig =
+            serde_yaml_ng::from_str(&serde_yaml_ng::to_string(&render).unwrap()).unwrap();
+        let mut back = back;
+        back.normalize_room_meters();
+        let read = crate::config_fields::room::resolve(&back).unwrap();
+        assert!(back.room_scale().is_some_and(f32::is_finite), "{what}");
+        let ratios = |room: &crate::config_fields::room::Room| {
+            [
+                room.ratio[1] / room.ratio[0],
+                room.ratio[2] / room.ratio[0],
+                room.rear / room.ratio[0],
+                room.lower / room.ratio[0],
+            ]
+        };
+        // Metres hold a width of 1, so compare the proportions; each is
+        // finite and within the bound.
+        for (a, b) in ratios(&read).iter().zip(ratios(&played)) {
+            assert!(a.is_finite() && *a <= max, "{what}: {read:?}");
+            assert!(
+                (a - b).abs() <= 1e-3 * b.max(1.0),
+                "{what}: {read:?} vs {played:?}"
+            );
+        }
+    }
+}

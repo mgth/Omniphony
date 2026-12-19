@@ -422,8 +422,12 @@ pub mod room {
     pub const DEFAULT_LOWER: f32 = 0.5;
     /// Front/rear depth-scale blend at the listener when the config sets none.
     pub const DEFAULT_CENTER_BLEND: f32 = 0.5;
-    /// Floor of the rear and lower ratios as read from a config.
+    /// Floor of every room ratio as read from a config.
     pub const MIN_RATIO: f32 = omniphony_geometry::f32::MIN_ROOM_RATIO;
+    /// Ceiling of every room ratio, as read from a config and as the room
+    /// options take it: far above any real room, so a typo cannot blow the
+    /// scene up, and a ratio times the room scale is always a finite length.
+    pub const MAX_RATIO: f32 = 100.0;
 
     /// A room as the renderer consumes it.
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -437,7 +441,10 @@ pub mod room {
 
     /// Read a room from its ratio representation: a `"w,l,h"` string and the
     /// optional rear / lower / centre-blend values. An absent rear follows the
-    /// length. `Err` names the malformed part of the string.
+    /// length. Every ratio is bounded to [`MIN_RATIO`, `MAX_RATIO`]; a rear or
+    /// lower or centre blend that is no number (infinite, not a number) reads
+    /// as absent. `Err`
+    /// names the malformed part of the string, an infinite part included.
     pub fn parse(
         ratio: &str,
         rear: Option<f32>,
@@ -454,14 +461,26 @@ pub mod room {
             parts[index]
                 .trim()
                 .parse::<f32>()
-                .map_err(|_| format!("Invalid room-ratio {name}: '{}'", parts[index]))
+                .ok()
+                .filter(|value| value.is_finite())
+                .map(|value| value.clamp(MIN_RATIO, MAX_RATIO))
+                .ok_or_else(|| format!("Invalid room-ratio {name}: '{}'", parts[index]))
         };
         let ratio = [axis(0, "width")?, axis(1, "length")?, axis(2, "height")?];
+        let bounded = |value: Option<f32>, default: f32| {
+            value
+                .filter(|value| value.is_finite())
+                .unwrap_or(default)
+                .clamp(MIN_RATIO, MAX_RATIO)
+        };
         Ok(Room {
             ratio,
-            rear: rear.unwrap_or(ratio[1]).max(MIN_RATIO),
-            lower: lower.unwrap_or(DEFAULT_LOWER).max(MIN_RATIO),
-            center_blend: center_blend.unwrap_or(DEFAULT_CENTER_BLEND).clamp(0.0, 1.0),
+            rear: bounded(rear, ratio[1]),
+            lower: bounded(lower, DEFAULT_LOWER),
+            center_blend: center_blend
+                .filter(|value| value.is_finite())
+                .unwrap_or(DEFAULT_CENTER_BLEND)
+                .clamp(0.0, 1.0),
         })
     }
 
@@ -491,12 +510,26 @@ pub mod room {
 
     /// The room scale the metres are written against: the radius of the
     /// layout stored in the same section (stored before the room, see
-    /// `runtime_control::persist`), 1 without one.
+    /// `runtime_control::persist`), 1 without one, within the bounds a room
+    /// scale reads back in (`RenderConfig::room_scale`).
     fn radius(cfg: &RenderConfig) -> f32 {
         cfg.current_layout
             .as_ref()
             .map(|layout| layout.radius_m)
+            .filter(|radius| !radius.is_nan())
             .unwrap_or(1.0)
+            .clamp(
+                crate::config::MIN_ROOM_SCALE_M,
+                crate::config::MAX_ROOM_SCALE_M,
+            )
+    }
+
+    /// `ratio` at `scale` metres per ratio unit, rounded to the micrometre
+    /// in double precision. A ratio within [`MAX_RATIO`] at a room scale
+    /// within its bounds is a finite length; the `--save-config` writer
+    /// and the live one both go through here.
+    pub fn metres(ratio: f32, scale: f32) -> f32 {
+        ((f64::from(ratio) * f64::from(scale) * 1e6).round() / 1e6) as f32
     }
 
     #[inline]
@@ -513,9 +546,9 @@ pub mod room {
     /// `room_height_m`.
     pub fn store_ratio(cfg: &mut RenderConfig, [w, l, h]: [f32; 3]) {
         let radius = radius(cfg);
-        cfg.room_width_m = Some(round6(w * radius * 2.0));
-        cfg.room_front_m = Some(round6(l * radius));
-        cfg.room_height_m = Some(round6(h * radius));
+        cfg.room_width_m = Some(metres(w * 2.0, radius));
+        cfg.room_front_m = Some(metres(l, radius));
+        cfg.room_height_m = Some(metres(h, radius));
         cfg.room_ratio = None;
         // The width in metres is the scale from here on.
         cfg.room_scale_m = None;
@@ -523,13 +556,13 @@ pub mod room {
 
     /// Store the rear ratio as `room_rear_m`.
     pub fn store_rear(cfg: &mut RenderConfig, rear: f32) {
-        cfg.room_rear_m = Some(round6(rear * radius(cfg)));
+        cfg.room_rear_m = Some(metres(rear, radius(cfg)));
         cfg.room_ratio_rear = None;
     }
 
     /// Store the lower ratio as `room_lower_m`.
     pub fn store_lower(cfg: &mut RenderConfig, lower: f32) {
-        cfg.room_lower_m = Some(round6(lower * radius(cfg)));
+        cfg.room_lower_m = Some(metres(lower, radius(cfg)));
         cfg.room_ratio_lower = None;
     }
 

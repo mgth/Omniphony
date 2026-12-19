@@ -665,12 +665,12 @@ const BINAURAL_LFE_GAIN_DB_KIND: OptionKind = OptionKind::Float {
 const ROOM_RATIO_KIND: OptionKind = OptionKind::FloatArray {
     len: 3,
     min: crate::config_fields::room::MIN_RATIO,
-    max: 100.0,
+    max: crate::config_fields::room::MAX_RATIO,
     step: 0.01,
 };
 const ROOM_EXTENT_KIND: OptionKind = OptionKind::Float {
     min: crate::config_fields::room::MIN_RATIO,
-    max: 100.0,
+    max: crate::config_fields::room::MAX_RATIO,
     step: 0.01,
 };
 const ROOM_CENTER_BLEND_KIND: OptionKind = OptionKind::Float {
@@ -1119,9 +1119,9 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
         config_store: |render, live, _env| {
             crate::config_fields::room::store_ratio(render, live.room_ratio)
         },
-        // Seeded as configured (not clamped), exactly as the renderer build
-        // reads it; only a client write is bounded. The same holds for the
-        // other room rows.
+        // Seeded as configured, exactly as the renderer build reads it
+        // (`config_fields::room::parse`, which bounds every ratio as a client
+        // write is bounded). The same holds for the other room rows.
         config_seed: |live, render, _env| {
             if let Some(room) = configured_room(render) {
                 live.room_ratio = room.ratio;

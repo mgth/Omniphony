@@ -1037,26 +1037,37 @@ impl RenderConfig {
     /// The room scale this section stores, in metres per ratio unit: half
     /// the width of a room in metres, else `room_scale_m` (a room kept in
     /// ratios). `None` when the section stores neither: its scale is then
-    /// the radius of the layout it plays on.
+    /// the radius of the layout it plays on. A finite length between
+    /// [`MIN_ROOM_SCALE_M`] and [`MAX_ROOM_SCALE_M`]: a width or a scale
+    /// that is no length (infinite, not a number, a scale of 0 or below) is
+    /// ignored, one beyond the bounds is brought to them.
     pub fn room_scale(&self) -> Option<f32> {
         if let Some(derived) = self.room_ratios_from_meters() {
             return Some(derived.radius);
         }
         self.room_scale_m
             .filter(|scale| scale.is_finite() && *scale > 0.0)
-            .map(|scale| scale.max(MIN_ROOM_SCALE_M))
+            .map(|scale| scale.clamp(MIN_ROOM_SCALE_M, MAX_ROOM_SCALE_M))
     }
 
     /// The ratio keys and layout radius the metre fields stand for, without
     /// writing them (see [`Self::normalize_room_meters`]). `None` when the
-    /// room is not stored in metres.
+    /// room is not stored in metres, or its width is no length (infinite,
+    /// not a number). An extent that is no length reads as absent; every
+    /// one is bounded, so the ratios are finite.
     pub fn room_ratios_from_meters(&self) -> Option<RoomFromMeters> {
-        let width_m = self.room_width_m?;
-        let radius = (width_m / 2.0).max(MIN_ROOM_SCALE_M);
-        let front = self.room_front_m.unwrap_or(2.0 * radius).max(0.0);
-        let rear = self.room_rear_m.unwrap_or(radius).max(0.0);
-        let height = self.room_height_m.unwrap_or(radius).max(0.0);
-        let lower = self.room_lower_m.unwrap_or(0.5 * radius).max(0.0);
+        let width_m = self.room_width_m.filter(|width| width.is_finite())?;
+        let radius = (width_m / 2.0).clamp(MIN_ROOM_SCALE_M, MAX_ROOM_SCALE_M);
+        let extent = |stored: Option<f32>, default: f32| {
+            stored
+                .filter(|metres| metres.is_finite())
+                .unwrap_or(default)
+                .clamp(0.0, MAX_ROOM_EXTENT_M)
+        };
+        let front = extent(self.room_front_m, 2.0 * radius);
+        let rear = extent(self.room_rear_m, radius);
+        let height = extent(self.room_height_m, radius);
+        let lower = extent(self.room_lower_m, 0.5 * radius);
         Some(RoomFromMeters {
             ratio: format!("1.0,{:.6},{:.6}", front / radius, height / radius),
             rear: (rear / radius).max(0.01),
@@ -1068,7 +1079,17 @@ impl RenderConfig {
 
 /// Floor of a stored room scale (half a room width in metres, or
 /// `room_scale_m`).
-const MIN_ROOM_SCALE_M: f32 = 0.01;
+pub(crate) const MIN_ROOM_SCALE_M: f32 = 0.01;
+
+/// Ceiling of a stored room scale: a room 2 km wide. Within it, a room
+/// ratio (at most `config_fields::room::MAX_RATIO`) times the scale is a
+/// finite length.
+pub(crate) const MAX_ROOM_SCALE_M: f32 = 1000.0;
+
+/// Ceiling of a room extent in metres: the largest room ratio at the
+/// largest scale, so a room saved in metres reads back as it played, and an
+/// extent over the floor of the scale stays finite.
+const MAX_ROOM_EXTENT_M: f32 = crate::config_fields::room::MAX_RATIO * MAX_ROOM_SCALE_M;
 
 /// The renderer-facing room derived from the metre fields
 /// ([`RenderConfig::room_ratios_from_meters`]).

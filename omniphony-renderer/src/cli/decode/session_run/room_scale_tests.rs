@@ -395,3 +395,160 @@ fn a_cli_save_without_a_room_flag_keeps_the_room_as_stored() {
         }
     }
 }
+
+/// A CLI save writes only finite room lengths, and the restart plays the
+/// room the run played, whatever a hand-edited file holds: a width or a
+/// scale that is no length (ignored at load, dropped by the save), a width
+/// or a scale beyond the ceiling (lowered to it), an extent that is no
+/// length, and a ratio key beyond the bound of the room ratios (read at
+/// it), saved in metres at up to the largest ratio at the largest scale.
+#[test]
+fn a_cli_save_never_writes_a_room_that_is_no_length() {
+    let files = files("orender-cli-room-no-length");
+    let rooms = [
+        (
+            "infinite width",
+            RenderConfig {
+                room_width_m: Some(f32::INFINITY),
+                room_front_m: Some(10.0),
+                ..Default::default()
+            },
+        ),
+        (
+            "width not a number",
+            RenderConfig {
+                room_width_m: Some(f32::NAN),
+                ..Default::default()
+            },
+        ),
+        (
+            "width beyond the ceiling",
+            RenderConfig {
+                room_width_m: Some(3.0e38),
+                ..Default::default()
+            },
+        ),
+        (
+            "infinite front",
+            RenderConfig {
+                room_width_m: Some(8.0),
+                room_front_m: Some(f32::INFINITY),
+                ..Default::default()
+            },
+        ),
+        (
+            "scale beyond the ceiling",
+            RenderConfig {
+                room_ratio: Some("2,3,1".into()),
+                room_scale_m: Some(1.0e33),
+                ..Default::default()
+            },
+        ),
+        (
+            "infinite scale",
+            RenderConfig {
+                room_ratio: Some("2,3,1".into()),
+                room_scale_m: Some(f32::INFINITY),
+                ..Default::default()
+            },
+        ),
+        (
+            "scale of 0",
+            RenderConfig {
+                room_ratio: Some("2,3,1".into()),
+                room_scale_m: Some(0.0),
+                ..Default::default()
+            },
+        ),
+        (
+            "8 m room",
+            RenderConfig {
+                room_width_m: Some(8.0),
+                ..Default::default()
+            },
+        ),
+        (
+            "rear ratio far beyond the bound",
+            RenderConfig {
+                room_ratio: Some("2,3,1".into()),
+                room_ratio_rear: Some(3.0e38),
+                room_scale_m: Some(4.0),
+                ..Default::default()
+            },
+        ),
+        (
+            "rear ratio beyond the bound",
+            RenderConfig {
+                room_ratio: Some("2,3,1".into()),
+                room_ratio_rear: Some(1.0e6),
+                room_scale_m: Some(4.0),
+                ..Default::default()
+            },
+        ),
+    ];
+    let flags: [&[&str]; 4] = [
+        &[],
+        &["--room-ratio", "1,3,1"],
+        &["--room-ratio", "2,3,1"],
+        &["--room-ratio", "1,100,1"],
+    ];
+    let close = |a: f32, b: f32| (a - b).abs() <= 1e-4 * a.abs().max(1.0);
+    let mut failed = Vec::new();
+    for (what, room) in &rooms {
+        for flag_args in flags {
+            for source in SOURCES {
+                let cell = format!("{what} × {flag_args:?} × {source}");
+                files.write(room.clone(), source);
+                let restarts = match files.save_and_restart(source, flag_args) {
+                    Ok(restarts) => restarts,
+                    Err(e) => {
+                        failed.push(format!("{cell}: save failed: {e:#}"));
+                        continue;
+                    }
+                };
+                let w = &restarts.written;
+                let lengths = [
+                    w.room_width_m,
+                    w.room_front_m,
+                    w.room_height_m,
+                    w.room_rear_m,
+                    w.room_lower_m,
+                    w.room_scale_m,
+                    w.room_ratio_rear,
+                    w.room_ratio_lower,
+                ];
+                if lengths.iter().flatten().any(|v| !v.is_finite())
+                    || w.room_scale_m.is_some_and(|scale| scale <= 0.0)
+                {
+                    failed.push(format!("{cell}: writes {lengths:?}"));
+                }
+                for (who, (ratios, radius)) in
+                    [("cli", restarts.cli), ("embedded", restarts.embedded)]
+                {
+                    let (run_ratios, run_radius) = restarts.run;
+                    // Without a scale, a host's layout at the start plays
+                    // at its own radius.
+                    let run_radius = if restarts.saved.room_scale().is_none()
+                        && source == "host at start"
+                        && who == "embedded"
+                    {
+                        HOST_RADIUS
+                    } else {
+                        run_radius
+                    };
+                    if !radius.is_finite()
+                        || ratios.iter().any(|r| !r.is_finite())
+                        || !close(radius, run_radius)
+                        || !ratios.iter().zip(run_ratios).all(|(a, b)| close(*a, b))
+                    {
+                        failed.push(format!(
+                            "{cell}: {who} plays {ratios:?} at {radius}, the run \
+                             {run_ratios:?} at {run_radius}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+}

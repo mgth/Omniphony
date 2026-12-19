@@ -113,6 +113,19 @@ metres or in the key: the one it embeds, the host's, the 7.1.4 default at
 engine start and in the decoder-less runtime (a link plays there only as the
 CLI's `--speaker-layout`), and the profile's layout, linked or embedded, or the
 running one it keeps, on a profile switch, a reload and a standby resume.
+Every value is read bounded, so no save writes a room that is not finite:
+the scale lies between 1 cm and 1 km (half a width that is infinite or not a
+number is ignored, one of 0 or below is raised to 1 cm; a `room_scale_m` that
+is no length or not above 0 is ignored, so the layout keeps its own radius),
+an extent in metres that is no length reads as absent and one beyond 100 km
+is lowered to it, and every room ratio lies within the bounds the room
+options take (0.01 to 100; a `room_ratio` part that is no number makes the
+config malformed, so a start or a profile switch on it is refused, as on any
+other malformed ratio; a rear, lower or centre blend that is no number reads
+as absent). The live writers store metres against the layout radius brought
+within the same bounds (a section without a scale on a layout wider than
+1 km reloads at 1 km), and `--save-config` drops a room length or scale the
+file held that is no length.
 
 A config read differently than it is written — one from before
 `render.evaluation_grid`, migrated when the bridges load
