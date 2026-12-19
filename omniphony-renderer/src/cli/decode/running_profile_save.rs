@@ -1,7 +1,7 @@
 //! `--save-config` over a live handoff (mgth/Omniphony#935): the handoff names
 //! the profile the previous instance ran, which the file may not have
 //! active, so the command line saves that profile, as the file's active one,
-//! and keeps the file's other profiles as the file has them.
+//! and keeps the file's other profiles, as the handoff carried them.
 
 use super::config_resolution::effective_to_config;
 use crate::cli::command::{Commands, ParsedCli};

@@ -44,6 +44,9 @@ pub fn save_live_config(
     let (mut config, running) = load_for_write(control, &path)?;
     write_inline_filters(control, &path, &running)?;
     store_live_into_render(control, host, config.profile_render_or_new(&running));
+    // The input plumbing saved is the machine's: where the file has another
+    // profile active, its `render` is where the next start reads it.
+    config.carry_plumbing_to_active(&running);
     // A deliberate save supersedes any pending live-handoff overlay.
     commit_config(&path, &config)?;
     control.mark_clean();
@@ -285,6 +288,9 @@ pub fn save_live_config_to_path(
 ) -> Result<()> {
     let mut config = renderer::config::Config::load_or_default(base_path);
     let running = running_profile_in(&mut config, base_path, control.running_profile());
+    // Only a profile the file holds is saved: one it lacks (deleted under
+    // the engine, or the file gone) lives in the handoff alone.
+    let held = base_path.exists() && config.has_profile(&running);
     config.seat_profile(&running);
     store_live_into_config(control, host, &mut config);
     // The next instance reads `config_status` from the file, which the user
@@ -293,7 +299,7 @@ pub fn save_live_config_to_path(
         control.config_status().as_deref() == Some(ConfigLoadStatus::ParseError.as_str());
     // A parse-error fallback runs on defaults, not on anything saved.
     config.live_saved =
-        !control.config_dirty.load(Ordering::Relaxed) && !config.live_from_parse_error;
+        !control.config_dirty.load(Ordering::Relaxed) && !config.live_from_parse_error && held;
     config.save_without_backup(out_path)?;
 
     Ok(())
@@ -1663,6 +1669,61 @@ mod tests {
                 // The mark never reaches the persistent file.
                 let file = std::fs::read_to_string(&path).unwrap();
                 assert!(!file.contains("live_saved"), "{file}");
+                renderer::config::clear_live_overlay_cache(&path);
+            }
+        }
+
+        /// A Save of a running profile the file does not have active writes
+        /// the machine's input plumbing into the file's `render` too, where
+        /// the next start, a reload and a switch read it: a later switch to
+        /// the saved profile keeps it.
+        #[test]
+        fn the_save_writes_the_machines_plumbing_where_a_start_reads_it() {
+            let (_dir, path) = two_profile_file("save-plumbing", "b", true);
+            let control = running(&path, "a");
+            control.set_input_path(Some("new.pipe".into()));
+            control.set_bridge_paths(vec!["new-bridge".into()]);
+
+            save_live_config(&control, None).expect("save");
+
+            let mut after = Config::load(&path).unwrap();
+            assert_eq!(after.active_profile_name(), "b");
+            let b = after.render.clone().unwrap();
+            assert_eq!(b.input_pipe.as_deref(), Some(Path::new("new.pipe")));
+            assert_eq!(b.bridges(), [PathBuf::from("new-bridge")]);
+            assert_eq!(own_key(&b).as_deref(), Some("of_b"), "b's own content");
+            assert_eq!(placement(&b), None, "b's own content");
+            assert_eq!(
+                after.profiles.get("b").and_then(|m| m.input_pipe.clone()),
+                Some(PathBuf::from("new.pipe")),
+                "the mirror follows"
+            );
+            after.switch_profile("a").unwrap();
+            let a = after.render.unwrap();
+            assert_eq!(a.input_pipe.as_deref(), Some(Path::new("new.pipe")));
+            assert_eq!(placement(&a), Some(SurroundPlacement::Back));
+        }
+
+        /// A clean host running a profile the file does not hold (deleted
+        /// under it, or the file gone) hands it over unsaved: it exists in
+        /// the handoff alone.
+        #[test]
+        fn a_handoff_of_a_profile_the_file_lacks_is_unsaved() {
+            for missing_file in [false, true] {
+                let (_dir, path) = two_profile_file(&format!("lacks-{missing_file}"), "b", false);
+                if missing_file {
+                    std::fs::remove_file(&path).unwrap();
+                }
+                let control = running(&path, "a");
+                control.mark_clean();
+                assert!(live_handoff_wanted(&control, &path));
+                let sidecar = live_sidecar_path(&path);
+
+                save_live_config_to_path(&control, None, &path, &sidecar).expect("handoff");
+
+                let (next, restored) = Config::load_or_default_with_live(&path);
+                assert_eq!(next.active_profile_name(), "a");
+                assert!(restored, "missing file: {missing_file}");
                 renderer::config::clear_live_overlay_cache(&path);
             }
         }

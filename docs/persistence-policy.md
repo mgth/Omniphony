@@ -129,7 +129,10 @@ runs, or by a profile operation that names them.
   saves, the same profile. A host with nothing unsaved hands over too when it
   runs another profile than the file's active one (`persist::live_handoff_wanted`),
   as after a Save of that profile: the sidecar is marked `live_saved` and the
-  next instance runs the profile clean. Past the sidecar's ten minutes, a
+  next instance runs the profile clean. A running profile the file no longer
+  holds (or a file gone) is handed over unsaved, since the sidecar is all
+  that has it; a host with nothing to hand over drops the overlay it
+  consumed, so a successor in the same process reads the file. Past the sidecar's ten minutes, a
   start reads the file's active profile again. The machine's input mode and
   live input are the file's active section's, carried over as a switch
   carries them; the pipe and bridge paths are the ones the host recorded. `--save-config` consuming such a handoff saves
@@ -150,12 +153,12 @@ runs, or by a profile operation that names them.
 
 What a Save keeps is therefore the running profile's content, not which
 profile the next start runs: a start reads the file's active profile, and a
-running profile saved under `profiles:` is there to switch to. The same goes
-for the machine-level input plumbing (`input_mode`, `input_pipe`,
-`live_input`, the bridge paths): saved into a profile the file does not have
-active, it is not what the next start reads, and a switch carries the file's
-`render` plumbing over its target (`docs/config-profiles.md`), as the next
-start would read it.
+running profile saved under `profiles:` is there to switch to. The
+machine-level input plumbing (`input_mode`, `input_pipe`, `live_input`, the
+bridge paths) is the machine's, not a profile's: a start, a reload and a
+switch read it from the file's `render` (`docs/config-profiles.md`), so a
+Save of a running profile the file does not have active writes it there too,
+the active profile's content otherwise left alone.
 
 A control no host seeded (no profiles view set) runs no profile of its own:
 its writes follow the file's active one. A file that names its active profile

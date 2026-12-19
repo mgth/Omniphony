@@ -239,7 +239,7 @@ pub(crate) fn handle_profile_message(
         // apart from it, or from what a new file starts from.
         let mut render = config
             .profile_render(&running)
-            .or(config.render.as_ref())
+            .or_else(|| config.profile_render(config.active_profile_name()))
             .cloned()
             .unwrap_or_else(|| config.clone().profile_render_or_new(&running).clone());
         // Without the host amend, as a switch-in re-seeds: host-owned fields
@@ -1690,18 +1690,30 @@ mod tests {
         /// defaults.
         #[test]
         fn a_create_without_the_running_profile_starts_from_the_files_section() {
-            let (_dir, path, control) = running_a_over_b("create-absent", false);
+            for render_less in [false, true] {
+                let (_dir, path, control) =
+                    running_a_over_b(&format!("create-absent-{render_less}"), false);
+                if render_less {
+                    let mut config = Config::load(&path).unwrap();
+                    config.render = None;
+                    config.save_without_backup(&path).unwrap();
+                }
 
-            run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["copy"]);
+                run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["copy"]);
 
-            let after = Config::load(&path).unwrap();
-            let copy = section(&after, "copy").expect("created");
-            assert_eq!(copy.output_file.as_deref(), Some("of_b"));
-            assert_eq!(
-                copy.options.surround_placement,
-                Some(SurroundPlacement::Back)
-            );
-            assert_eq!(running(&control), "a");
+                let after = Config::load(&path).unwrap();
+                let copy = section(&after, "copy").expect("created");
+                assert_eq!(
+                    copy.output_file.as_deref(),
+                    Some("of_b"),
+                    "render-less: {render_less}"
+                );
+                assert_eq!(
+                    copy.options.surround_placement,
+                    Some(SurroundPlacement::Back)
+                );
+                assert_eq!(running(&control), "a");
+            }
         }
 
         /// A view write lands in the running profile's section and leaves

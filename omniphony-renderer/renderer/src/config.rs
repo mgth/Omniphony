@@ -1355,6 +1355,23 @@ impl Config {
         self.active_profile = Some(name.to_string());
     }
 
+    /// Write the machine-level input plumbing of profile `from`'s section
+    /// ([`carry_input_plumbing`]) into the file's active `render`, where every
+    /// start, reload and switch reads the machine's plumbing from. For a Save
+    /// of a running profile the file does not have active: the plumbing it
+    /// saved is the machine's, not that profile's. Nothing changes when
+    /// `from` is the active profile or the file lacks it.
+    pub fn carry_plumbing_to_active(&mut self, from: &str) {
+        if self.active_profile_name() == from {
+            return;
+        }
+        let Some(plumbing) = self.profiles.get(from).cloned() else {
+            return;
+        };
+        carry_input_plumbing(&plumbing, self.active_render_mut());
+        self.sync_active_profile();
+    }
+
     /// Mirror the active profile: `render:` is authoritative for the active
     /// profile's content, so keep `profiles[active]` aligned with it. On a
     /// flat legacy file this materialises the implicit `"default"` profile.
