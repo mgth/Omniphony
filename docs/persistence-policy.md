@@ -42,7 +42,14 @@ stand:
   render state across an engine handoff (mpv track change, standby renderer
   resuming, a `/control/restart`) for up to ten minutes. It never touches
   `config.yaml`, and what it restores comes back unsaved. It is a relay, not a
-  save. The listener settings (`osc`, `osc_rx_port`, `osc_bind`,
+  save. The engine that gives its OSC port up writes it before the port is
+  released, once, with everything its listener accepted until then: whoever
+  takes the port reads it and owns the live state from there, so the
+  previous owner does not write it again when it is torn down later (a track
+  change creates the new engine before it destroys the old one), nor when it
+  stands by again or is torn down while standing by. A successor that could
+  not wait that long starts from the file, and the late sidecar is read by
+  the start after it. The listener settings (`osc`, `osc_rx_port`, `osc_bind`,
   `remote_control_port`, `remote_control_bind`) are not relayed: they are the
   machine's and always come from `config.yaml`, as across a profile switch, so
   an edit to them (closing remote control, moving a port) takes effect at the
