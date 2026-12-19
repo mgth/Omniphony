@@ -1,0 +1,222 @@
+# Windows: one pairing for the service and a player's engine (#1040)
+
+Design note. Decision taken on 2026-12-19: **option C**. The renderer
+service keeps the authenticated listener and relays to a player's
+engine. Nothing is shared between accounts.
+
+## The problem
+
+On Windows, every engine uses `%ProgramData%\omniphony` as its config
+directory: the renderer service (`NT SERVICE\omniphony-renderer`) and the
+engine a player embeds (the user's account). The engine's TLS identity
+(`remote-identity.pem`) and client registry (`remote-clients.json`) are
+private to the account that made them (`sys::private_file`: protected DACL
+`D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)`, and `open_private` refuses
+another account's file). Only one of the two engines can therefore run the
+authenticated listener. A remote Studio paired with one loses the engine
+when the standby handover gives the control ports to the other, which
+happens every time a player starts.
+
+An identity per account is not a fix: the Studio pins one certificate per
+address.
+
+## Options considered
+
+### A: share each file with the service and interactive users (rejected)
+
+The engine would create both files with Modify for the service SID and for
+`INTERACTIVE` (`S-1-5-4`), and accept any owner. This needs no installer
+change. But every account that logs on interactively would read the
+private key, and could pose as the engine to paired Studios on the
+network. That reverses the owner-only promise of `SECURITY.md` and
+`docs/crypto-inventory.md`.
+
+### B: an administrator-made credentials folder (rejected)
+
+The installer and Studio's "Install service" would create
+`%ProgramData%\omniphony\remote-control\`, owned by the administrators,
+with Modify for the service and for the installing account. The engine
+would trust the folder rather than each file's owner. Exposure is limited
+to the accounts an administrator names, but the key is still widened to a
+second account. It also needs a folder protocol (checks, migration,
+refusals) in the engine, the installer and Studio. The maintainer
+preferred to widen nothing.
+
+### C: the service keeps the listener and relays (chosen)
+
+The key and the registry stay private to one account. When the service
+yields the control ports to a player's engine, it keeps its authenticated
+listener and relays each admitted session to that engine over loopback.
+Loopback is already trusted. The rest of this note describes C.
+
+## Design
+
+### 1. A relayed session on the loopback stream
+
+A client of the loopback stream transport may say, in its **first**
+packet, that it carries a remote client's session:
+
+```
+/omniphony/relay/session <role: viewer|operator|admin> <name>
+```
+
+The engine's stream reader handles this before anything from that
+connection is queued for dispatch, and answers it first with
+`/omniphony/relay/session/ok <role> <session> <instance>`, `session`
+being its number for the connection and `instance` a number random to
+its process. From then on the connection has that
+role, for good, exactly as if the client had been admitted by the
+authenticated listener: the same `remote_policy::refusal`, the same
+`allow_absolute`, the same measurement and head-tracking gates. These are
+all keyed off `Peer::role()`. The packet is only honoured as the first
+one. `local` is not a role it can name. A loopback client is already
+`Role::Local`, so declaring a remote role can only lower its rights,
+never raise them. No credential crosses the relay: the service has
+already checked the token.
+
+The relay forwards nothing until it has read that answer with the role it
+asked for. An engine older than revision 15 does not know the address: it
+answers nothing and would go on treating the connection as local, so the
+relay ends the session instead.
+
+A remote client therefore gets through the relay exactly what the player's
+engine would give it directly, and no more. This is the engine's own
+check, in the engine that acts.
+
+### 2. The relay keeps its own checks
+
+The relay checks every packet before forwarding it, the way the
+dispatcher routes it:
+
+- `/omniphony/control/*` messages go through `remote_policy::refusal`
+  for the session's role, with the service's own `RendererControl`
+  (same config directory, same stores);
+- pairing addresses are refused (pairing is asked from the engine's
+  machine);
+- head-tracking packets and bundles are refused to a viewer;
+- an undecodable packet is refused.
+
+A refused packet is answered on the client's connection the way the
+engine answers it (`/omniphony/state/control_error <addr> not_allowed
+<reason>`), and is not forwarded. What passes is checked again by the
+player's engine (section 1). The two checks intersect, so the relay can
+only narrow what a client gets.
+
+### 3. The authenticated listener outlives standby
+
+Today the listener is part of the control listener's feeds. It stops at
+standby and is bound again, with both files re-read, at every resume. In
+C it belongs to the `OscSender` for its whole life: bound once, with one
+`RemoteAuth`. A route says where an admitted session goes:
+
+| State of the engine holding the listener | Route |
+|---|---|
+| listening (holds the control port) | local: served by this engine's dispatcher, as today |
+| standby (a player holds the port) | relay to `local_address(osc_bind):osc_rx_port`, the engine holding it now |
+| between the two, or shutting down | closed: admitted sessions are ended |
+
+Every change of route ends every open remote session, local or relayed,
+so that no session outlives the engine it was set up with. Clients
+reconnect, as they do today at each handover, and are routed afresh. A
+relayed session also ends when the player's engine closes its side (the
+player quits), and when it cannot be connected (nobody holds the port).
+Revoking a client ends its relayed sessions as well as its direct ones:
+the relay sends `/omniphony/relay/session/revoked <session> <instance>`
+on a new loopback connection of its own (only the engine with that
+instance acts on it: session numbers count per process), so the revocation does not wait behind
+what the session sent, and the player's engine drops what that session
+sent and has not handled yet, as it does for a revoked client of its own.
+
+Engine → client traffic is written straight to the TLS connection, with
+no queue in between. A slow client therefore slows the loopback
+connection, and the player's engine applies its own policy (drop
+telemetry, end the session on state) as it would for a direct client.
+
+### 4. The player's engine and the relay
+
+- The yield reply (`/omniphony/yield/resume_port <port>`) gains a second
+  argument: the port the yielder keeps relaying remote control on (`0`
+  or absent: none). Older engines read the first argument only.
+- An engine that took the control port from a relaying yielder does not
+  open an authenticated listener of its own. It could not bind the port,
+  and on Windows it could not read the files anyway.
+- Pairing requests (`/omniphony/pair/{begin,list,revoke}`) that reach
+  that engine are forwarded to the yielder's standby socket, off the
+  dispatcher thread, and its answer is sent back. `orender pair` and
+  Studio's pairing panel work unchanged while a film plays. The answer
+  carries the service's fingerprint and port, which are what the new
+  client must pin and reach.
+
+### 5. Windows: remote control is the service's
+
+- An engine that is not the service (`!sys::windows::running_as_service()`)
+  and finds the `omniphony-renderer` service installed never opens an
+  authenticated listener of its own. Opening one would make credentials
+  that diverge from the service's. Its pairing answer and its log say
+  why, and what to do:
+  - service running: "remote control is relayed by the renderer
+    service";
+  - service stopped: "remote control on this machine is the renderer
+    service's (omniphony-renderer), and it is not running: start it
+    (Studio, or `sc start omniphony-renderer`). It starts by hand unless
+    its start type is Automatic."
+- With no service installed, behaviour is today's: the player's engine
+  owns its files.
+- **Install** (installer `/SERVICE` and upgrades of a machine that has
+  the service; Studio's "Install service"): an existing
+  `remote-identity.pem` and `remote-clients.json` are handed to the
+  service account (`icacls /setowner "NT SERVICE\omniphony-renderer"`,
+  after the same link and hard-link refusals as the config grants). The
+  protected DACL names `OWNER RIGHTS`, so the new owner gets full access
+  and the previous one loses it. Pairings made with the player's engine
+  are kept.
+- **Removal** (Studio's "Uninstall service", the uninstaller): the files
+  are handed to the account that removes the service, so its player's
+  engine can read them again. If that cannot be done, the engine's
+  refusal names the file and says to delete it and pair again.
+
+### 6. Unix
+
+The relay (sections 1–4) is platform-neutral, and runs wherever an
+engine yields with remote control on. On Unix the two engines usually run
+under one account and could share the files directly, but one code path
+is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
+`sys::private_file` is unchanged on every platform.
+
+## Every way the relay can be in or out of step
+
+| Case | What happens | Covered by |
+|---|---|---|
+| Player starts (service yields) | Route becomes relay; open sessions end; reconnecting clients are relayed | PR 2 |
+| Player stops (resume sent) | Route becomes local; relayed sessions end; reconnecting clients are served locally | PR 2 |
+| Player crashes (no resume) | Relayed sessions end when the loopback connection drops; new ones fail to connect and end; the standby's port probe resumes the service | PR 2 |
+| Resume while the port is still held | The service stands by again: route stays relay | PR 2 |
+| Service stops while relaying | The listener closes with the process; the player's engine has no listener and says why (section 5) | PRs 2, 3 |
+| Service stops, player then starts | The player has no yielder; on Windows with the service installed it opens no listener, and says the service is not running | PR 3 |
+| Both engines at once: service plays, player has OSC off | The player never binds the ports, so there is no relay; remote clients control the service, as today | PR 2 (test) |
+| Both engines at once: service started while a player holds the port | The service fails to start, as today (`starting the OSC server`); the player says the service is not running | PR 3 (reason); starting in standby is a follow-up |
+| Revocation while relaying | Forwarded to the service; its sweep ends the relayed sessions | PRs 2, 3 |
+| Pairing while relaying | Forwarded to the service's standby socket | PR 3 |
+| Upgrade or install with files the player made | Handed to the service | PR 4 |
+| Service removed | Files handed back to the removing account | PR 4 |
+| A relay hello that is not the first packet, or on the authenticated listener | Ignored and not answered: the connection stays as it was | PR 1 |
+| A first relay hello naming `local`, an unknown role or no name | The connection ends, unanswered | PR 1 |
+| The player's engine is older than revision 15 | No answer to the hello: the relay ends the session, nothing forwarded | PR 2 |
+
+## Pull requests (stacked)
+
+1. Engine: the relayed session (section 1), with tests that a relayed
+   session's refusals are a direct session's, role by role. This note
+   is included.
+2. Engine: the listener outlives standby and relays (sections 2 and 3),
+   with end-to-end tests through two engines.
+3. Engine: the yield reply, no own listener behind a relay, pairing
+   forwarded, and the Windows "service installed" rule with its reasons
+   (sections 4 and 5).
+4. Installer and Studio: hand the files to the service at install and
+   back at removal; docs (`remote-control.md`, `SECURITY.md`,
+   `installer.md`, `crypto-inventory.md`).
+
+The service's start type is not changed (Manual by default): the docs
+say remote control needs it running. Changing it in the installer is
+the maintainer's call.
