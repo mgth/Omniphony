@@ -523,7 +523,9 @@ fn run_sink(
     let mut last_report = std::time::Instant::now();
     let mut level_restores = 0u64;
     loop {
-        mainloop.loop_().iterate(Duration::from_millis(50));
+        mainloop
+            .loop_()
+            .iterate(pipewire::loop_::Timeout::Finite(Duration::from_millis(50)));
         if last_report.elapsed() >= Duration::from_secs(5) {
             last_report = std::time::Instant::now();
             log::debug!(
