@@ -1360,10 +1360,13 @@ impl Config {
     /// start, reload and switch reads the machine's plumbing from. For a Save
     /// of a running profile the file does not have active: the plumbing it
     /// saved is the machine's, not that profile's. The input pipe and the
-    /// bridge paths are carried always (every host records them); the input
-    /// mode and the live input only with `host_fields`, when a host wrote
-    /// them into the saved section (`amend_saved_config`), since a host that
-    /// has none (the embedded one) leaves there what the file once held.
+    /// bridge paths are carried always (every host records them); with
+    /// `host_fields`, when a host wrote them into the saved section
+    /// (`amend_saved_config`), also the input mode and the live input's
+    /// node, description and carrier channels — what the command line's host
+    /// writes there, its other settings being the file's. A host that has no
+    /// input of its own (the embedded one) leaves there what the file once
+    /// held, so nothing more is carried from it.
     /// Nothing changes when `from` is the active profile or the file lacks
     /// it.
     pub fn carry_plumbing_to_active(&mut self, from: &str, host_fields: bool) {
@@ -1374,12 +1377,21 @@ impl Config {
             return;
         };
         let active = self.active_render_mut();
+        active.input_pipe = plumbing.input_pipe;
+        active.bridge_path = plumbing.bridge_path;
+        active.bridge_paths = plumbing.bridge_paths;
         if host_fields {
-            carry_input_plumbing(&plumbing, active);
-        } else {
-            active.input_pipe = plumbing.input_pipe;
-            active.bridge_path = plumbing.bridge_path;
-            active.bridge_paths = plumbing.bridge_paths;
+            active.input_mode = plumbing.input_mode;
+            match plumbing.extra.get("input_mode") {
+                Some(kept) => active.extra.insert("input_mode".into(), kept.clone()),
+                None => active.extra.shift_remove("input_mode"),
+            };
+            if let Some(saved) = plumbing.live_input {
+                let live_input = active.live_input.get_or_insert_with(Default::default);
+                live_input.node = saved.node;
+                live_input.description = saved.description;
+                live_input.carrier_channels = saved.carrier_channels;
+            }
         }
         self.sync_active_profile();
     }

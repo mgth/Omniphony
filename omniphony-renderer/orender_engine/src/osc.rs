@@ -2721,6 +2721,7 @@ mod handoff_running_profile {
 
             sender.write_live_handoff_sidecar();
 
+            assert!(!live_sidecar_path(&path).exists(), "nothing handed over");
             assert_eq!(
                 renderer::config::live_overlay_active(&path),
                 parse_error,

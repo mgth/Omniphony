@@ -1712,9 +1712,17 @@ mod tests {
             b.input_mode = Some(InputModeConfig::Pipewire);
             b.live_input = Some(LiveInputConfig {
                 node: Some("machine-node".into()),
+                channels: Some(8),
+                ..Default::default()
+            });
+            // A's stored copy of settings no host writes, stale.
+            file.profiles.get_mut("a").unwrap().live_input = Some(LiveInputConfig {
+                channels: Some(2),
                 ..Default::default()
             });
             file.save_without_backup(&path).unwrap();
+            let channels =
+                |render: &RenderConfig| render.live_input.as_ref().and_then(|l| l.channels);
             save_live_config(&running(&path, "a"), None).expect("save");
             let b = Config::load(&path).unwrap().render.unwrap();
             assert_eq!(b.input_mode, Some(InputModeConfig::Pipewire));
@@ -1724,6 +1732,7 @@ mod tests {
             let b = Config::load(&path).unwrap().render.unwrap();
             assert_eq!(b.input_mode, Some(InputModeConfig::Bridge));
             assert_eq!(node(&b).as_deref(), Some("host-node"));
+            assert_eq!(channels(&b), Some(8), "the machine's, no host writes it");
 
             let (_dir, path) = two_profile_file("save-plumbing", "b", true);
             let control = running(&path, "a");

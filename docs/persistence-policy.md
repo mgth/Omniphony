@@ -133,7 +133,9 @@ runs, or by a profile operation that names them.
   holds (or a file gone) is handed over unsaved, since the sidecar is all
   that has it; a host with nothing to hand over drops the overlay it
   consumed, so a successor in the same process reads the file (unless the
-  file fails to parse: the overlay is then the last state that ran). Past the sidecar's ten minutes, a
+  file fails to parse: the overlay is then the last state that ran, and a
+  successor in the process runs it until a Save or a Reload, even once the
+  file is fixed). Past the sidecar's ten minutes, a
   start reads the file's active profile again. The machine's input mode and
   live input are the file's active section's, carried over as a switch
   carries them; the pipe and bridge paths are the ones the host recorded. `--save-config` consuming such a handoff saves
@@ -160,9 +162,9 @@ bridge paths) is the machine's, not a profile's: a start, a reload and a
 switch read it from the file's `render` (`docs/config-profiles.md`), so a
 Save of a running profile the file does not have active writes it there too,
 the active profile's content otherwise left alone: the input pipe and the
-bridge paths always, the input mode and the live input when the saving host
-owns them (the command line's does, the embedded one has none and leaves
-the file's).
+bridge paths always, the input mode and the live input's node, description
+and carrier channels when the saving host owns them (the command line's
+does, the embedded one has none and leaves the file's).
 
 A control no host seeded (no profiles view set) runs no profile of its own:
 its writes follow the file's active one. A file that names its active profile
