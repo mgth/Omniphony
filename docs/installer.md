@@ -298,7 +298,14 @@ enabled, which the installer does not do.
   without `SeImpersonatePrivilege`, it is no more than that account. The
   installer and Studio's "Install service" both set it, and give the account
   write access to the config directory; a service that cannot be moved off
-  LocalSystem is removed. A per-machine upgrade moves a service it finds
+  LocalSystem is removed. Remote control is then the service's alone
+  (`remote-control.md`): both hand it the engine's remote-control identity
+  and paired clients (`orender hand-remote-files --to service`), and both
+  hand them back to the removing account before the service is deleted
+  (`--to me`), once it has stopped. A handover that fails is said and does
+  not fail the install or the removal. Studio runs it only from an
+  `orender.exe` under Program Files that only administrators can change:
+  run from a build folder, it says what to run instead. A per-machine upgrade moves a service it finds
   there whether or not `/SERVICE` is repeated, keeps its start type and its
   arguments, points it at the `orender.exe` it installs (the one Studio
   registered may be an earlier release's, in a folder the installer does

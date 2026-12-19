@@ -32,8 +32,8 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use runtime_control::remote_policy::Role;
 use serde_json::json;
 
-const IDENTITY_FILE: &str = "remote-identity.pem";
-const CLIENTS_FILE: &str = "remote-clients.json";
+use crate::pairing_client::{CLIENTS_FILE, IDENTITY_FILE};
+
 /// Where a client file this engine cannot read is moved, out of the way.
 const CLIENTS_UNREAD_FILE: &str = "remote-clients.unread.json";
 
@@ -158,10 +158,12 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// files are private to the account that made them, so on one machine one
 /// account serves remote control (`docs/remote-control.md`).
 const OTHER_ACCOUNT: &str = "The engine's identity and its paired clients are private to the \
-    account that first ran it with remote control on: an engine run by another account from \
-    the same config directory has no authenticated listener. Run it under that account, or \
-    give this one a config directory of its own (--config, or OMNIPHONY_CONFIG_DIR for an \
-    engine a player embeds)";
+    account that owns them: an engine run by another account from the same config directory \
+    has no authenticated listener. Run it under that account, or give this one a config \
+    directory of its own (--config, or OMNIPHONY_CONFIG_DIR for an engine a player embeds). \
+    On Windows the renderer service keeps remote control: installing it hands it these files, \
+    and removing it hands them back to the account removing it; to move them by hand, run \
+    `orender hand-remote-files --to service` (or `--to me`) as an administrator";
 
 /// Why a credential file was not read. `other_account`: it is another
 /// account's, and `message` already says what to do about that.

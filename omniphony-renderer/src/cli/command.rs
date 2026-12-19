@@ -136,6 +136,12 @@ pub enum Commands {
     /// and revoke the paired clients (needs `render.remote_control_port`)
     Pair(PairArgs),
 
+    /// Give the remote-control identity and paired clients to the renderer
+    /// service's account, or back to this one (Windows; the installer and
+    /// Studio run it, elevated, when they install or remove the service)
+    #[command(name = "hand-remote-files", hide = true)]
+    HandRemoteFiles(HandRemoteFilesArgs),
+
     /// Write an IAMF file as a private IEC 61937 burst stream (test tool).
     #[command(name = "wrap-iec61937", hide = true)]
     WrapIec61937(WrapIec61937Args),
@@ -185,6 +191,18 @@ pub struct PairArgs {
     /// `--osc-bind 127.0.0.2`)
     #[arg(long, value_name = "ADDR")]
     pub bind: Option<std::net::Ipv4Addr>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct HandRemoteFilesArgs {
+    /// `service`: the renderer service's account (`NT SERVICE\omniphony-renderer`),
+    /// which then alone reads them; `me`: the account running this
+    #[arg(long, value_name = "WHOM", value_parser = ["service", "me"])]
+    pub to: String,
+
+    /// The config directory they are in, when not the default one
+    #[arg(long, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Args)]

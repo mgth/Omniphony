@@ -564,8 +564,15 @@ fn windows_command_line_arg(arg: &str) -> String {
 /// itself, not its target. Every grant is made once the service exists, in
 /// one `icacls` per object: before, the users' grant on the directory let
 /// any of them replace it before the service's grant.
+///
+/// The engine's remote-control identity and paired clients, when an engine
+/// of another account made them there, are then handed to the service
+/// (`orender hand-remote-files`, which changes each on one handle, never
+/// through a link or a second name): with the service installed, remote
+/// control is the service's alone (`docs/remote-control.md`). Not the
+/// install's failure: the service runs without remote control, and says why.
 #[cfg(any(target_os = "windows", test))]
-fn windows_service_install_script(bin_path: &str) -> String {
+fn windows_service_install_script(bin_path: &str, orender: &str) -> String {
     let account = windows_service_account();
     let create = format!(
         "create {name} binPath= {bin} start= demand obj= {account} DisplayName= {display}",
@@ -600,6 +607,7 @@ fn windows_service_install_script(bin_path: &str) -> String {
          icacls $cfgFile /grant '*S-1-5-32-545:M' {file_grant} /L | Out-Null\r\n\
          if ($LASTEXITCODE -ne 0) {{ throw \"$cfgFile could not be granted to the service (icacls returned $LASTEXITCODE)\" }}\r\n\
          }}\r\n\
+         {hand}\
          exit 0\r\n\
          }} catch {{\r\n\
          Write-Error $_\r\n\
@@ -612,7 +620,130 @@ fn windows_service_install_script(bin_path: &str) -> String {
         privs = powershell_single_quote(WINDOWS_SERVICE_PRIVILEGES),
         grant = powershell_single_quote(&format!("{account}:(OI)(CI)M")),
         file_grant = powershell_single_quote(&format!("{account}:M")),
+        hand = hand_remote_files_script(
+            orender,
+            "--to service --dir $cfgDir",
+            "The remote-control files in $cfgDir were not all handed to the service: it has no remote control until they are removed and its clients paired again.",
+        ),
     )
+}
+
+/// The lines of an elevated script that run `orender hand-remote-files
+/// {args}`, warning with `failed` when it fails. Run as an administrator, so
+/// only an `orender.exe` installed for everyone: under `%ProgramFiles%`
+/// (resolved, no link on the way), and owned, with every folder up to
+/// Program Files, by SYSTEM, the administrators or TrustedInstaller, none
+/// of which lets another account write to, delete, re-permission or take
+/// it (an installer may open a folder of its own to users), nor has a
+/// conditional entry, which .NET does not list. Studio run from
+/// elsewhere (a build folder, a download) only says what to run, as an
+/// administrator, once it is installed.
+#[cfg(any(target_os = "windows", test))]
+fn hand_remote_files_script(orender: &str, args: &str, failed: &str) -> String {
+    format!(
+        "$orender = {orender}\r\n\
+         $trusted = $false\r\n\
+         try {{\r\n\
+         $resolved = (Get-Item -LiteralPath $orender -Force -ErrorAction Stop)\r\n\
+         $full = [IO.Path]::GetFullPath($resolved.FullName)\r\n\
+         $linked = $false\r\n\
+         $p = $resolved\r\n\
+         while ($p) {{\r\n\
+         if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ $linked = $true }}\r\n\
+         if ($p -is [IO.FileInfo]) {{ $p = $p.Directory }} else {{ $p = $p.Parent }}\r\n\
+         }}\r\n\
+         foreach ($root in @($env:ProgramFiles, ${{env:ProgramW6432}}) | Where-Object {{ $_ }}) {{\r\n\
+         $prefix = [IO.Path]::GetFullPath($root).TrimEnd('\\') + '\\'\r\n\
+         if (-not $linked -and $full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {{ $trusted = $true; $top = $prefix.TrimEnd('\\') }}\r\n\
+         }}\r\n\
+         if ($trusted) {{\r\n\
+         $admins = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')\r\n\
+         $write = 0x2 -bor 0x4 -bor 0x10 -bor 0x40 -bor 0x100 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000\r\n\
+         $p = $resolved\r\n\
+         while ($p -and $p.FullName.TrimEnd('\\').Length -ge $top.Length) {{\r\n\
+         $acl = Get-Acl -LiteralPath $p.FullName -ErrorAction Stop\r\n\
+         if ($acl.GetSecurityDescriptorSddlForm('Access') -match '\\((XA|ZA);') {{ $trusted = $false }}\r\n\
+         if ($admins -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) {{ $trusted = $false }}\r\n\
+         foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {{\r\n\
+         if ($rule.AccessControlType -ne 'Allow') {{ continue }}\r\n\
+         if ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) {{ continue }}\r\n\
+         if ($admins -contains $rule.IdentityReference.Value) {{ continue }}\r\n\
+         if ([int64]$rule.FileSystemRights -band $write) {{ $trusted = $false }}\r\n\
+         }}\r\n\
+         if ($p -is [IO.FileInfo]) {{ $p = $p.Directory }} else {{ $p = $p.Parent }}\r\n\
+         }}\r\n\
+         }}\r\n\
+         }} catch {{ $trusted = $false }}\r\n\
+         if ($trusted) {{\r\n\
+         & $full hand-remote-files {args}\r\n\
+         if ($LASTEXITCODE -ne 0) {{ Write-Warning \"{failed}\" }}\r\n\
+         }} else {{\r\n\
+         Write-Warning \"$orender is not in a folder under Program Files that only administrators can change, so it is not run as an administrator: run 'orender hand-remote-files {args}' from an installed Omniphony, as an administrator. {failed}\"\r\n\
+         }}\r\n",
+        orender = powershell_single_quote(orender),
+    )
+}
+
+/// The elevated script that removes the renderer service: stopped (and
+/// waited for), the engine's remote-control identity and paired clients
+/// handed back to the account removing it (`orender` is Studio's own
+/// renderer, which knows `hand-remote-files`; `None` when there is none,
+/// and they are left as they are), then deleted. One script, so one
+/// prompt. A handover that fails is said, not the removal's failure.
+#[cfg(any(target_os = "windows", test))]
+fn windows_service_uninstall_script(orender: Option<&str>) -> String {
+    // Only once the service has stopped: a running service could still
+    // rewrite the files it is losing. Waited for in any case (at most 30
+    // seconds): a service deleted while it stops stays marked for deletion,
+    // and installing it again fails until it has.
+    let hand_back = match orender {
+        Some(orender) => format!(
+            "if ($stopped) {{\r\n\
+             $cfgDir = Join-Path $env:ProgramData 'omniphony'\r\n\
+             {hand}\
+             }} else {{\r\n\
+             Write-Warning 'The service did not stop within 30 seconds: its remote-control files were not handed back. Remove them, then pair the clients again.'\r\n\
+             }}\r\n",
+            hand = hand_remote_files_script(
+                orender,
+                "--to me --dir $cfgDir",
+                "The remote-control files were not all handed back from the service: remove them, then pair the clients again.",
+            ),
+        ),
+        None => String::new(),
+    };
+    format!(
+        "try {{\r\n\
+         Stop-Service -Name {name} -NoWait -ErrorAction SilentlyContinue\r\n\
+         $stopped = $false\r\n\
+         try {{ $svc = Get-Service -Name {name} -ErrorAction Stop; $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30)); $stopped = $true }} catch {{ }}\r\n\
+         {hand_back}\
+         & sc.exe delete {name} | Out-Null\r\n\
+         if ($LASTEXITCODE -ne 0) {{ throw \"sc.exe delete returned $LASTEXITCODE\" }}\r\n\
+         exit 0\r\n\
+         }} catch {{\r\n\
+         Write-Error $_\r\n\
+         exit 1\r\n\
+         }}\r\n",
+        name = powershell_single_quote(ORENDER_SERVICE_NAME),
+    )
+}
+
+/// Run `script` in an elevated PowerShell (one prompt), passed encoded on
+/// its command line (`-EncodedCommand`: base64, nothing to mangle), not in a
+/// temporary file another process could swap before it runs.
+#[cfg(target_os = "windows")]
+fn run_elevated_script(script: &str, action: &str) -> Result<String, String> {
+    let command = format!(
+        "$p = Start-Process powershell \
+         -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',{}) \
+         -Verb RunAs -Wait -PassThru; \
+         if ($p) {{ exit $p.ExitCode }} else {{ exit 1 }}",
+        powershell_single_quote(&powershell_encoded_command(script)),
+    );
+    let mut ps_cmd = ProcessCommand::new("powershell");
+    ps_cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command]);
+    run_command(ps_cmd, action)
 }
 
 #[cfg(target_os = "windows")]
@@ -967,17 +1098,9 @@ pub fn install_orender_service(
         // failed. The script goes to the elevated PowerShell encoded on its
         // command line (`-EncodedCommand`: base64, nothing to mangle), not in
         // a temporary file another process could swap before it runs.
-        let script = windows_service_install_script(&bin_path);
-        let command = format!(
-            "$p = Start-Process powershell \
-             -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',{}) \
-             -Verb RunAs -Wait -PassThru; \
-             if ($p) {{ exit $p.ExitCode }} else {{ exit 1 }}",
-            powershell_single_quote(&powershell_encoded_command(&script)),
-        );
-        let mut ps_cmd = ProcessCommand::new("powershell");
-        ps_cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command]);
-        run_command(ps_cmd, "install service")?;
+        let script =
+            windows_service_install_script(&bin_path, &spec.orender_path.display().to_string());
+        run_elevated_script(&script, "install service")?;
 
         disable_autostart_for_service(&state);
         return Ok(serde_json::json!({
@@ -989,7 +1112,10 @@ pub fn install_orender_service(
     Err("service management is not supported on this platform".to_string())
 }
 
-pub fn uninstall_orender_service() -> Result<(), String> {
+pub fn uninstall_orender_service(app: &HostPaths) -> Result<(), String> {
+    // Windows only: the renderer that hands the remote-control files back.
+    #[cfg(not(target_os = "windows"))]
+    let _ = app;
     #[cfg(target_os = "linux")]
     {
         let service_name = linux_user_service_name();
@@ -1010,14 +1136,14 @@ pub fn uninstall_orender_service() -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        let _ = run_elevated_windows(
-            "sc.exe",
-            &["stop".to_string(), ORENDER_SERVICE_NAME.to_string()],
-            "uninstall service",
-        );
-        run_elevated_windows(
-            "sc.exe",
-            &["delete".to_string(), ORENDER_SERVICE_NAME.to_string()],
+        let orender = resolve_orender_binary(app, None)
+            .map(|path| path.display().to_string())
+            .map_err(|e| {
+                log::warn!("uninstall service: remote-control files left as they are: {e}")
+            })
+            .ok();
+        run_elevated_script(
+            &windows_service_uninstall_script(orender.as_deref()),
             "uninstall service",
         )?;
         return Ok(());
@@ -1354,13 +1480,73 @@ mod tests {
         assert_eq!(powershell_encoded_command("é"), "6QA=");
     }
 
+    /// Installing the service hands it the remote-control files (after the
+    /// grants, never the install's failure); removing it hands them back to
+    /// the account removing it, once it has stopped and before it goes, in
+    /// the one elevated script.
+    #[test]
+    fn the_windows_service_takes_the_remote_control_files_and_gives_them_back() {
+        let orender = r"C:\Program Files\Omniphony\orender.exe";
+        let install = windows_service_install_script(r#""C:\x\orender.exe" render"#, orender);
+        let hand = "& $full hand-remote-files --to service --dir $cfgDir";
+        assert!(
+            install.contains("$orender = 'C:\\Program Files\\Omniphony\\orender.exe'"),
+            "{install}"
+        );
+        let at = install.find(hand).expect(&install);
+        assert!(
+            at > install.rfind("icacls $cfgFile").unwrap(),
+            "after the grants"
+        );
+        assert!(at < install.find("exit 0").unwrap(), "{install}");
+        let after = &install[at..install.find("exit 0").unwrap()];
+        assert!(
+            after.contains("Write-Warning") && !after.contains("throw"),
+            "{after}"
+        );
+
+        let uninstall = windows_service_uninstall_script(Some(orender));
+        let stop = uninstall
+            .find("Stop-Service -Name 'omniphony-renderer' -NoWait")
+            .unwrap();
+        let back = uninstall
+            .find("& $full hand-remote-files --to me")
+            .expect(&uninstall);
+        let delete = uninstall
+            .find("& sc.exe delete 'omniphony-renderer'")
+            .unwrap();
+        assert!(stop < back && back < delete, "{uninstall}");
+        let waited = uninstall.find("WaitForStatus('Stopped'").unwrap();
+        assert!(stop < waited && waited < back, "{uninstall}");
+        // Run as an administrator only from under Program Files.
+        for script in [&install, &uninstall] {
+            let checked = script.find("$env:ProgramFiles").unwrap();
+            let run = script.find("& $full hand-remote-files").unwrap();
+            assert!(checked < run, "{script}");
+            let acl = script.find("Get-Acl").unwrap();
+            assert!(checked < acl && acl < run, "{script}");
+            assert!(script.contains("} else {\r\nWrite-Warning"), "{script}");
+        }
+        let without = windows_service_uninstall_script(None);
+        assert!(!without.contains("hand-remote-files"), "{without}");
+        // Deleted once stopped, with Studio's renderer or without.
+        let waited = without.find("WaitForStatus('Stopped'").expect(&without);
+        assert!(
+            waited < without.find("& sc.exe delete").unwrap(),
+            "{without}"
+        );
+        assert!(without.contains("& sc.exe delete 'omniphony-renderer'"));
+    }
+
     /// The service Studio installs runs on its own account, never
     /// LocalSystem, with no privilege to climb with, and is deleted when it
     /// cannot be moved there.
     #[test]
     fn the_windows_service_is_not_local_system() {
-        let script =
-            windows_service_install_script(r#""C:\Program Files\Omniphony\orender.exe" render"#);
+        let script = windows_service_install_script(
+            r#""C:\Program Files\Omniphony\orender.exe" render"#,
+            r"C:\Program Files\Omniphony\orender.exe",
+        );
         // Created on its account in one call, its command line verbatim.
         assert!(
             script.contains(

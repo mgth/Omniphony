@@ -625,6 +625,17 @@ Section "-Renderer service"
       ${If} $0 != 0
         !insertmacro Fail "The renderer service's account (${SERVICE_ACCOUNT}) could not be granted write access to $ConfigDir (icacls returned $0): the service cannot keep its config, its credentials or its uploads there. Fix the folder's permissions, then run this again."
       ${EndIf}
+      ; With the service installed, remote control is the service's alone
+      ; (docs/remote-control.md): the identity and the paired clients an
+      ; engine of another account made here become its own, pairings kept.
+      ; orender changes each file on one handle, never through a link or a
+      ; second name. Not fatal: the service runs, without remote control,
+      ; and says why.
+      nsExec::ExecToLog '"$INSTDIR\studio\orender.exe" hand-remote-files --to service --dir "$ConfigDir"'
+      Pop $1
+      ${If} $1 != 0
+        DetailPrint "The remote-control identity and paired clients in $ConfigDir could not all be handed to the renderer service (orender returned $1, said above): it has no remote control until they are removed and its clients paired again."
+      ${EndIf}
       ${If} $Service != ""
         ; Its account and privileges checked: now it may start on its own.
         nsExec::ExecToLog 'sc.exe config ${SERVICE_NAME} start= $Service'
@@ -789,6 +800,15 @@ Section "Uninstall"
     !insertmacro RefuseIfLocked "$INSTDIR\player\orender.dll"
     ${If} $Machine == "1"
     ${AndIf} $0 == "1"
+      ; The remote-control identity and paired clients go back to the
+      ; account removing the service, whose engines keep remote control
+      ; from now on. Said, not fatal: another account removes them and
+      ; pairs again.
+      nsExec::ExecToLog '"$INSTDIR\studio\orender.exe" hand-remote-files --to me --dir "$ConfigDir"'
+      Pop $1
+      ${If} $1 != 0
+        DetailPrint "The remote-control identity and paired clients in $ConfigDir could not all be handed back from the renderer service (orender returned $1, said above): remove them, then pair the clients again."
+      ${EndIf}
       nsExec::ExecToLog 'sc.exe delete ${SERVICE_NAME}'
       Pop $0
     ${EndIf}

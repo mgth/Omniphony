@@ -7,7 +7,10 @@
  * `--standin-start-delay <seconds>` on that command line it stays in
  * START_PENDING that long first, announcing the real renderer's wait hint.
  * With `--standin-fail-start` it stops at once with an error instead of
- * running, as a renderer that cannot open its device would. */
+ * running, as a renderer that cannot open its device would.
+ * `hand-remote-files` adds its arguments, as one line, to
+ * %ProgramData%\omniphony\standin-hand-remote-files.log, so the tests can
+ * tell that the installer called it, and how. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,6 +87,21 @@ int main(int argc, char **argv)
         puts("omniphony-renderer stand-in");
         puts("liborender ABI: 0.12");
         puts("bridge_api: 0.6.x");
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "hand-remote-files")) {
+        char log_path[MAX_PATH];
+        FILE *log;
+        int i;
+        snprintf(log_path, sizeof log_path, "%s\\omniphony\\standin-hand-remote-files.log",
+                 getenv("ProgramData"));
+        log = fopen(log_path, "a");
+        if (!log)
+            return 1;
+        for (i = 2; i < argc; i++)
+            fprintf(log, i > 2 ? " %s" : "%s", argv[i]);
+        fputc('\n', log);
+        fclose(log);
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "check-bridges")) {

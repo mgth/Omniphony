@@ -216,7 +216,24 @@ its config asks for, as on every other system; there, an engine started
 with its own `--config` in another directory (`OMNIPHONY_CONFIG_DIR` for an
 engine a player embeds) has its own identity and its own clients, paired
 separately. With the service installed, that engine opens no listener
-either.
+either. Installing the service (the
+installer, or Studio's *Install service*) hands the engine's identity and
+paired clients in the shared config directory to it, so clients paired
+before stay paired; removing it hands them back to the account that removes
+it. `orender hand-remote-files --to service` (or `--to me`), run as an
+administrator, does the same by hand. It refuses, and leaves as it is, a
+link, a file with a second name, a file in a folder reached through a link,
+and a file of another user's (only SYSTEM's, the administrators', the
+account running it, and, handing back, the service's are handed over).
+Studio runs it only from an `orender.exe` under Program Files that only
+administrators can change (the file and every folder up to Program Files);
+run from elsewhere, it says what to run instead. Files of a service that
+was removed some other way are still its account's, and can be handed
+back.
+Handing back waits up to 30 seconds for the service to stop, and is
+skipped, with a warning, when it does not. The administrator is the
+account the files go back to: one who approves the prompt for another
+user (over the shoulder) gets them, and that user pairs again.
 
 **Standby and the relay.** An engine that yields the control port to a
 player's embedded engine (`--osc-yield`, the standby handover) keeps its

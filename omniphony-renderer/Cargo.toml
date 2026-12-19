@@ -83,6 +83,7 @@ pipewire = { version = "0.9.2", features = ["v0_3_49"] }
 cpal = "0.15.3"
 windows-service = "0.8.1"
 windows = { version = "0.62", features = [
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

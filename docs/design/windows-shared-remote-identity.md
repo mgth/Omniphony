@@ -181,15 +181,36 @@ arguments.
 - **Install** (installer `/SERVICE` and upgrades of a machine that has
   the service; Studio's "Install service"): an existing
   `remote-identity.pem` and `remote-clients.json` are handed to the
-  service account (`icacls /setowner "NT SERVICE\omniphony-renderer"`,
-  after the same link and hard-link refusals as the config grants). The
-  protected DACL names `OWNER RIGHTS`, so the new owner gets full access
-  and the previous one loses it. Pairings made with the player's engine
-  are kept.
-- **Removal** (Studio's "Uninstall service", the uninstaller): the files
-  are handed to the account that removes the service, so its player's
-  engine can read them again. If that cannot be done, the engine's
-  refusal names the file and says to delete it and pair again.
+  service account by `orender hand-remote-files --to service`, which the
+  installer and Studio's elevated install script run after the config
+  grants. The protected DACL names `OWNER RIGHTS`, so the new owner gets
+  full access and the previous one loses it. Pairings made with the
+  player's engine are kept.
+- **Removal** (Studio's "Uninstall service", the uninstaller): once the
+  service has stopped (Studio waits up to 30 seconds, and skips the
+  handover with a warning past that) and before it is deleted, `orender
+  hand-remote-files --to me` hands the files to the account that removes
+  the service, so its player's engine can read them again. If that cannot
+  be done, the engine's refusal names the file, and says how to hand it
+  over or to delete it and pair again.
+- **Why in the engine, not `icacls /setowner`.** The config directory is
+  writable by every user, so a check of the name followed by `icacls`
+  on the name could be raced: a hard link to another file, or a link,
+  swapped in between, would give that file to the service, or to the
+  administrator removing it. `sys::private_file::hand_over` does it on one
+  handle opened without following a link (`FILE_FLAG_OPEN_REPARSE_POINT`),
+  shared for reading only, checked there (a regular file, one name), and
+  sets the owner and the protected DACL together on that handle
+  (`SetKernelObjectSecurity`), as the engine's reads already do. Its
+  folder is held open meanwhile, shared for reading and writing but not
+  for deleting, so it cannot be renamed; a folder that is a link, or whose
+  resolved path is not the one asked for (a link further up), is refused.
+  Only a file owned by SYSTEM, the administrators, the account running it
+  or (handing back) the service is handed over: a file another user put
+  there is not made the service's. Naming
+  the service's account as the owner takes the restore privilege, which
+  the elevated caller enables. A failure is said, never fatal to the
+  install or the removal.
 
 ### 6. Unix
 
@@ -221,6 +242,12 @@ is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
 | A client revoked just after its relayed session ended | The engine is still told (15 s), unless the port changed hands since; only the engine that numbered the session acts on the word, which names its instance (session numbers count per process) | PR 1, PR 2 |
 | Upgrade or install with files the player made | Handed to the service | PR 4 |
 | Service removed | Files handed back to the removing account | PR 4 |
+| Service removed by an administrator approving another user's prompt | The files go to that administrator; the user pairs again | PR 4 (documented) |
+| A credential file of another user's in the config directory | Refused, left as it is; the service says why | PR 4 |
+| The config folder, or a folder above it, swapped for a link during the handover | Refused: the folder is held open, not deletable, and its resolved path must be the one asked for | PR 4 |
+| Studio run from a folder users can write | Not run elevated; the warning names the command to run | PR 4 |
+| Service removed by hand, its files left behind | Handed back: the service's SID is made from its name, existing or not | PR 4 |
+| A path given with short (8.3) names | Not a link: both sides compared in their long form | PR 4 |
 | A relay hello that is not the first packet, or on the authenticated listener | Ignored and not answered: the connection stays as it was | PR 1 |
 | A first relay hello naming `local`, an unknown role or no name | The connection ends, unanswered | PR 1 |
 | The player's engine is older than revision 15 | No answer to the hello: the relay ends the session, nothing forwarded | PR 2 |
@@ -237,8 +264,9 @@ is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
    plays from this change on.
 3. Engine: the Windows "service installed" rule with its reasons
    (section 5).
-4. Installer and Studio: hand the files to the service at install and
-   back at removal; docs (`remote-control.md`, `SECURITY.md`,
+4. `sys::private_file::hand_over` and `orender hand-remote-files`; the
+   installer and Studio hand the files to the service at install and back
+   at removal; docs (`remote-control.md`, `SECURITY.md`,
    `installer.md`, `crypto-inventory.md`).
 
 The service's start type is not changed (Manual by default): the docs

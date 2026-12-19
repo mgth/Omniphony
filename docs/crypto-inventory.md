@@ -83,7 +83,14 @@ Nothing stored or exchanged fixes an algorithm or a size:
   file owned by another account (one a user left at that name before the
   engine wrote it) is never read: the listener stays off, or nobody is let
   in and nothing can be paired, until an administrator deletes it. A client
-  list that cannot be read is kept as it is, and blocks pairing too.
+  list that cannot be read is kept as it is, and blocks pairing too. On
+  Windows the two files change owner only when the renderer service is
+  installed (to its account) or removed (to the account removing it):
+  `orender hand-remote-files`, elevated, sets the owner and the protected
+  DACL together on one handle, after the same checks as a read, with the
+  folder held where it is, and only for a file of SYSTEM's, the
+  administrators', its own account's or the service's. No key is made,
+  read or copied for it.
 - `remote-clients.json` (engine) and `remote-engines.json` (Studio) carry a
   `version`. A file of another version, or one that does not read at all,
   is not guessed at: the engine lets nobody in, Studio asks to pair again,
