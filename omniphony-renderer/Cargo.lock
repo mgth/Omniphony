@@ -2387,7 +2387,7 @@ dependencies = [
 [[package]]
 name = "sofar"
 version = "0.4.1"
-source = "git+https://github.com/mgth/sofar?rev=471696c088978db597d2528bb407cfa82598ae17#471696c088978db597d2528bb407cfa82598ae17"
+source = "git+https://github.com/mgth/sofar?rev=f13b866272f2c7030a711c1e449b93c67b9cd549#f13b866272f2c7030a711c1e449b93c67b9cd549"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
