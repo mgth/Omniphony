@@ -942,6 +942,22 @@ impl Addresses {
         span: &std::ops::Range<usize>,
         names: &Names,
     ) -> BTreeSet<String> {
+        let mut out = self.spelled_in(scanned, span, names);
+        let literals = string_literals(scanned, span.clone());
+        for prefix in self.prefixes_in(scanned, span, names) {
+            out.extend(self.composed(&prefix, &literals));
+        }
+        out
+    }
+
+    /// The addresses a span names whole: by a name of `names`, or by a
+    /// literal spelling a known address. No composition.
+    fn spelled_in(
+        &self,
+        scanned: &Scanned,
+        span: &std::ops::Range<usize>,
+        names: &Names,
+    ) -> BTreeSet<String> {
         let code = &scanned.code[span.clone()];
         let mut out = BTreeSet::new();
         for (k, c) in code.char_indices() {
@@ -952,14 +968,10 @@ impl Addresses {
                 out.extend(values.iter().filter(|v| !v.ends_with('/')).cloned());
             }
         }
-        let literals = string_literals(scanned, span.clone());
-        for &(_, literal) in &literals {
+        for (_, literal) in string_literals(scanned, span.clone()) {
             if self.known.contains(literal) {
                 out.insert(literal.to_owned());
             }
-        }
-        for prefix in self.prefixes_in(scanned, span, names) {
-            out.extend(self.composed(&prefix, &literals));
         }
         out
     }
@@ -1004,6 +1016,18 @@ impl Addresses {
         }
         out
     }
+}
+
+/// The names a span of code calls (`name(`).
+fn called_in(code: &str) -> BTreeSet<&str> {
+    code.char_indices()
+        .filter(|&(k, c)| {
+            (c.is_ascii_alphabetic() || c == '_') && (k == 0 || !is_ident(code.as_bytes()[k - 1]))
+        })
+        .map(|(k, _)| (k, ident_at(code, k)))
+        .filter(|&(k, name)| code[k + name.len()..].trim_start().starts_with('('))
+        .map(|(_, name)| name)
+        .collect()
 }
 
 /// A format string without its `{…}` placeholders.
@@ -1163,10 +1187,33 @@ fn dedicated_addresses_named(
 ) -> Counts {
     let mut counts = Counts::new();
     let addresses = Addresses::new(constants, dedicated);
-    for (rel, scanned) in scanned_files(STUDIO_CORE) {
+    let files = scanned_files(STUDIO_CORE);
+    // The prefixes each function names, across the core: a helper taking
+    // the tail may live in another file than its callers.
+    let mut helper_prefixes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for scanned in files.values() {
+        let names = addresses.names_of(scanned);
+        for f in functions(scanned) {
+            let prefixes = addresses.prefixes_in(scanned, &f.body, &names);
+            helper_prefixes.entry(f.name).or_default().extend(prefixes);
+        }
+    }
+    for (rel, scanned) in files {
         let names = addresses.names_of(&scanned);
-        let n = addresses
-            .addresses_in(&scanned, &(0..scanned.code.len()), &names)
+        // Spelled anywhere; composed only within one function, where a
+        // prefix and a tail make one send (the same tail serves several
+        // prefixes across a file).
+        let mut found = addresses.spelled_in(&scanned, &(0..scanned.code.len()), &names);
+        for f in functions(&scanned) {
+            found.extend(addresses.addresses_in(&scanned, &f.body, &names));
+            let literals = string_literals(&scanned, f.body.clone());
+            for callee in called_in(&scanned.code[f.body.clone()]) {
+                for prefix in helper_prefixes.get(callee).into_iter().flatten() {
+                    found.extend(addresses.composed(prefix, &literals));
+                }
+            }
+        }
+        let n = found
             .iter()
             .filter(|addr| dedicated.contains_key(*addr))
             .count();
