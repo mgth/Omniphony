@@ -12,8 +12,15 @@
 //! (`SpeakerLayout::spatializable_positions_for_room` and
 //! `spatializable_radii_for_room`, the cascade's `bin_pos`): a cartesian
 //! entry is a fraction of the room and is warped with it; a polar entry
-//! states its direction and radius, read as they are, so its metres are its
-//! normalised radius times the scale.
+//! states its direction and its distance, which the renderer pans by
+//! unwarped, so its metres are its stated distance times the scale. (The
+//! renderer's hydrated position of a polar entry is clamped to the cube, a
+//! clamp that only its volumetric depth reads; the distance the user stated
+//! is the one the editor shows, edits and aligns delays on, so a value typed
+//! in reads back as typed.)
+//!
+//! A value that is not a finite number changes nothing: a field cannot move
+//! a speaker to NaN, or to the far wall by way of it.
 //!
 //! The functions take the room alone and read its own `scale_m`, so a panel
 //! that converts through them has no scale of its own to multiply by.
@@ -96,14 +103,10 @@ fn radius_at_distance_m(room: &RoomRatio, direction: [f64; 3], target_m: f64) ->
     0.5 * (lo + hi)
 }
 
-/// The normalised radius a polar speaker states for `metres`.
+/// The normalised distance a polar speaker states for `metres`: the exact
+/// inverse of its reading in [`speaker_distance_m`].
 fn polar_radius_for_metres(room: &RoomRatio, metres: f64) -> f64 {
-    let radius = metres / scale_of(room);
-    if radius.is_finite() {
-        radius.max(MIN_RADIUS)
-    } else {
-        MIN_RADIUS
-    }
+    (metres / scale_of(room)).max(MIN_RADIUS)
 }
 
 /// The speaker editor's cartesian metre row: where the speaker stands, on
@@ -127,6 +130,9 @@ pub fn speaker_axis_from_metres(
     metres: f64,
 ) -> f64 {
     let scale_m = scale_of(room);
+    if !metres.is_finite() {
+        return position(speaker)[axis];
+    }
     if !is_cartesian(speaker) {
         return (metres / scale_m).clamp(-1.0, 1.0);
     }
@@ -135,15 +141,14 @@ pub fn speaker_axis_from_metres(
     meters_to_adm(room, target, scale_m)[axis]
 }
 
-/// How far from the listener, in metres, the renderer places the speaker:
-/// the polar metre field, and the distance the delay tools align.
+/// How far from the listener, in metres, the speaker stands: a cartesian
+/// one where the room places it, a polar one at the distance it states.
+/// The polar metre field, and the distance the delay tools align.
 pub fn speaker_distance_m(room: &RoomRatio, speaker: &Speaker) -> f64 {
     if is_cartesian(speaker) {
         cartesian_distance_m(room, position(speaker))
     } else {
-        // The renderer's radius for a polar entry: the length of its
-        // hydrated position, which hydrating already clamped to the cube.
-        length(position(speaker)) * scale_of(room)
+        speaker.distance_m.max(MIN_RADIUS) * scale_of(room)
     }
 }
 
@@ -151,6 +156,9 @@ pub fn speaker_distance_m(room: &RoomRatio, speaker: &Speaker) -> f64 {
 /// and elevation, stands `metres` from the listener: what the polar metre
 /// field sends back as `distance`.
 pub fn speaker_radius_for_metres(room: &RoomRatio, speaker: &Speaker, metres: f64) -> f64 {
+    if !metres.is_finite() {
+        return speaker.distance_m;
+    }
     if !is_cartesian(speaker) {
         return polar_radius_for_metres(room, metres);
     }
@@ -355,14 +363,36 @@ mod tests {
             MIN_RADIUS,
             1e-12,
         );
-        // Stored past the cube, it is read where the renderer hydrates it.
+        // Stated past the cube, it is read at the distance it states, and
+        // that distance typed back is the one it keeps.
         let past = polar(30.0, 0.0, 1.5);
+        close(speaker_distance_m(&r, &past), 1.5 * SCALE_906, 1e-12);
         close(
-            speaker_distance_m(&r, &past),
-            length(clamp_cube(position(&past))) * SCALE_906,
+            speaker_radius_for_metres(&r, &past, 1.5 * SCALE_906),
+            1.5,
             1e-12,
         );
-        assert!(speaker_distance_m(&r, &past) < 1.5 * SCALE_906);
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_number_moves_nothing() {
+        let r = room_906();
+        let c = cartesian([-0.4, 0.3, -0.2]);
+        let p = polar(30.0, 10.0, 0.7);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for axis in 0..3 {
+                assert_eq!(
+                    speaker_axis_from_metres(&r, &c, axis, bad),
+                    position(&c)[axis]
+                );
+                assert_eq!(
+                    speaker_axis_from_metres(&r, &p, axis, bad),
+                    position(&p)[axis]
+                );
+            }
+            assert_eq!(speaker_radius_for_metres(&r, &c, bad), c.distance_m);
+            assert_eq!(speaker_radius_for_metres(&r, &p, bad), 0.7);
+        }
     }
 
     #[test]
@@ -492,6 +522,22 @@ mod tests {
         assert!(
             length(cross) < 1e-9,
             "{a:?} moved off its line to {second:?}"
+        );
+        // Polar speakers stated past the cube align on their stated
+        // distances too, and land on them.
+        let mut stated = vec![polar(30.0, 0.0, 1.5), polar(-30.0, 0.0, 1.0)];
+        stated[1].delay_ms = 0.5;
+        let placed_stated = speaker_positions_for_delays(&r, &stated);
+        let SpeakerPlacement::Polar(kept) = placed_stated[0] else {
+            panic!("{:?}", placed_stated[0]);
+        };
+        close(kept, 1.5, 1e-12);
+        let SpeakerPlacement::Polar(moved) = placed_stated[1] else {
+            panic!("{:?}", placed_stated[1]);
+        };
+        assert_eq!(
+            aligned_speaker_delays_ms(&r, &[polar(30.0, 0.0, 1.5), polar(-30.0, 0.0, moved)]),
+            vec![0.0, 0.5]
         );
         // A delay longer than the room puts a speaker at the minimum
         // radius, not behind the listener.

@@ -1877,6 +1877,35 @@ mod speaker_room_tests {
         assert_eq!(app.speaker_frame().scale_m, 3.0);
         assert_eq!(app.speaker_room(), app.room_ratio);
     }
+
+    /// A BRIR set's loudspeakers are measured in the room they were
+    /// measured in, when the renderer publishes it, and in the live room
+    /// when it does not.
+    #[test]
+    fn a_brir_sets_speakers_are_measured_in_their_measured_room() {
+        let mut app = AppState::new(Vec::new());
+        app.room_ratio = RoomRatio::unit(2.0);
+        app.brir_speakers = Some(Vec::new());
+        app.binaural = Some(serde_json::json!({
+            "outputMode": "binaural",
+            "mode": "cascaded",
+        }));
+        assert_eq!(app.speaker_room(), app.room_ratio);
+        app.binaural = Some(serde_json::json!({
+            "outputMode": "binaural",
+            "mode": "cascaded",
+            "brir": { "room": {
+                "ratio": {
+                    "width": 1.0, "length": 1.4, "height": 0.8, "rear": 0.7,
+                    "lower": 0.5, "centerBlend": 0.5, "scaleM": 2.5,
+                },
+                "boxM": [[-2.5, -1.75, -1.25], [2.5, 3.5, 2.0]],
+            }},
+        }));
+        let room = app.speaker_room();
+        assert_eq!((room.length, room.scale_m), (1.4, 2.5));
+        assert_eq!(app.speaker_room(), app.brir_room().unwrap().ratio);
+    }
 }
 
 #[cfg(test)]

@@ -790,9 +790,9 @@ impl StudioSpike {
                 live.app.vbap_polar.position_interpolation.unwrap_or(true),
                 live.app.object_size_intervals,
                 // What the cube spans in metres on each half-axis, through
-                // the room's ratios: a normalised step is not the same length
-                // on every axis.
-                crate::host::room_metres::cube_spans_m(&live.app.room_ratio),
+                // the ratios of the room the gains are built in: a normalised
+                // step is not the same length on every axis.
+                crate::host::room_metres::cube_spans_m(&live.app.speaker_room()),
                 live.app.evaluation_grid.clone(),
                 live.app.evaluation_grid_bridge.clone(),
                 // The file the hinting bridge was loaded from.
