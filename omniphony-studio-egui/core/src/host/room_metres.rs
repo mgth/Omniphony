@@ -13,11 +13,12 @@
 //! `spatializable_radii_for_room`, the cascade's `bin_pos`): a cartesian
 //! entry is a fraction of the room and is warped with it; a polar entry
 //! states its direction and its distance, which the renderer pans by
-//! unwarped, so its metres are its stated distance times the scale. (The
-//! renderer's hydrated position of a polar entry is clamped to the cube, a
-//! clamp that only its volumetric depth reads; the distance the user stated
-//! is the one the editor shows, edits and aligns delays on, so a value typed
-//! in reads back as typed.)
+//! unwarped, so its metres are its stated distance times the scale, as
+//! before #906. (The renderer hydrates a polar entry's position clamped to
+//! the cube, and its virtual-room stages read that point, so an entry stated
+//! past the cube is heard nearer, and possibly at another angle, than it
+//! states. The editor shows, edits and aligns delays on the stated distance,
+//! so a value typed in reads back as typed.)
 //!
 //! A value that is not a finite number changes nothing: a field cannot move
 //! a speaker to NaN, or to the far wall by way of it.
@@ -72,10 +73,12 @@ fn cartesian_distance_m(room: &RoomRatio, adm: [f64; 3]) -> f64 {
 /// The depth warp is a cubic with no closed-form inverse, so the distance
 /// is bisected along the line. It grows monotonically where `map_depth`
 /// does, which is while the slope at the listener is at most four times
-/// each half's own ratio; beyond that, in a room much shallower on one side
-/// than its blend implies, the distance has a dip of millimetres and the
-/// bisection lands on one of the positions at that distance, as
-/// `inverse_map_depth` does. It runs on an edit, never per frame.
+/// each half's own ratio. Beyond that, in a room far shallower on one side
+/// than its blend implies, the warp rises and dips (by centimetres, and in
+/// the most extreme rooms past the wall's own value): the bisection lands
+/// on one of the positions at the distance, and a distance at or past the
+/// wall's is held at the wall even where a nearer position reaches it, as
+/// `inverse_map_depth` holds a depth. It runs on an edit, never per frame.
 fn radius_at_distance_m(room: &RoomRatio, direction: [f64; 3], target_m: f64) -> f64 {
     let norm = length(direction);
     if !norm.is_finite() || norm <= 1e-9 || !target_m.is_finite() {
