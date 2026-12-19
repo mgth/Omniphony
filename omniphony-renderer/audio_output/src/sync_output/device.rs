@@ -589,11 +589,11 @@ mod imp {
     /// with the ASIO driver an output is playing on.
     ///
     /// While a stream holds an ASIO driver loaded, cpal 0.18 stops listing
-    /// at the first other driver (0.15 skipped each of them): the list is
-    /// empty unless the open driver sorts first, and an empty ASIO list
-    /// falls back to WASAPI. The open driver is added back, which gives
-    /// what 0.15 listed then: that driver alone. Not once its stream has
-    /// failed: the device's return is then told by the list.
+    /// at the first other driver (0.15 skipped it and went on): the list is
+    /// empty unless the open driver sorts first, and an empty ASIO list falls
+    /// back to WASAPI. The drivers are then read from the registry, and the
+    /// open one is added back. Not once its stream has failed: the device's
+    /// return is then told by the list.
     fn device_names(host: &cpal::Host) -> Option<Vec<String>> {
         let names = host
             .output_devices()
@@ -605,6 +605,22 @@ mod imp {
             .as_ref()
             .filter(|open| open.host == host.id() && !open.failed.load(Ordering::Relaxed))
             .map(|open| open.name.as_str());
+        // cpal cannot list the other ASIO drivers while one is loaded (with
+        // 0.15 it could): their names come from the registry then, which
+        // loads none. Those cpal would have skipped (no output, or failing
+        // to load) are listed too; opening one says why it cannot play.
+        #[cfg(target_os = "windows")]
+        let names = if playing.is_some() {
+            let mut all = asio_sys::Asio::new().driver_names();
+            for name in names {
+                if !all.contains(&name) {
+                    all.push(name);
+                }
+            }
+            all
+        } else {
+            names
+        };
         Some(super::with_open_device(names, playing))
     }
 

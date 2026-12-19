@@ -266,6 +266,7 @@ name = "audio_output"
 version = "0.8.0"
 dependencies = [
  "anyhow",
+ "asio-sys",
  "audio_rt",
  "audio_sync",
  "cpal",
