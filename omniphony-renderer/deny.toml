@@ -45,6 +45,7 @@ skip = [
     { crate = "serde_spanned@0.6.9", reason = "follows toml 0.8" },
     { crate = "winnow@0.7.15", reason = "toml 0.8" },
     { crate = "vergen-lib@0.1.6", reason = "vergen-gitcl 1.x and vergen 9.x depend on different vergen-lib generations" },
+    { crate = "mach2@0.4.3", reason = "audio_thread_priority's macOS code: cpal's realtime feature is on for Windows only, so no build compiles it; cpal's CoreAudio host is on 0.6" },
 ]
 
 [sources]
@@ -54,7 +55,8 @@ unknown-git = "deny"
 # upstream 0.4.1 plus chunked 4-d datasets, row reads and walk bounds, issues
 # #219 and #1032). Drop it here when the patch goes. The `cpal` fork carries
 # asio-sys (cpal's ASIO host), patched to zero the output buffer halves after
-# ASIOCreateBuffers.
+# ASIOCreateBuffers, refuse buffer size changes, keep the callback flag on a
+# repeated buffer index and decline overload notifications.
 allow-git = ["https://github.com/mgth/sofar", "https://github.com/mgth/cpal"]
 
 [licenses]

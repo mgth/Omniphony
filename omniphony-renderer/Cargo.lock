@@ -198,7 +198,7 @@ dependencies = [
 [[package]]
 name = "asio-sys"
 version = "0.4.0"
-source = "git+https://github.com/mgth/cpal?rev=c7bb77d6761d3083b29519bd8f82c41468534e83#c7bb77d6761d3083b29519bd8f82c41468534e83"
+source = "git+https://github.com/mgth/cpal?rev=201dba4e7bd6a8b9163d069fc6867ea93fd0c738#201dba4e7bd6a8b9163d069fc6867ea93fd0c738"
 dependencies = [
  "bindgen 0.72.1",
  "cc",
@@ -284,6 +284,19 @@ version = "0.8.0"
 [[package]]
 name = "audio_sync"
 version = "0.8.0"
+
+[[package]]
+name = "audio_thread_priority"
+version = "0.35.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b1b4a0adbf971420cca66a75361a1190f34a6762d66361e5cde03dda35d1ed3"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "log",
+ "mach2 0.4.3",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "audioadapter"
@@ -653,14 +666,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6f02e8d0327b42d3e2e4ab2119af397344eb9fc54a34bf0ddeaa1277af8681f1"
 dependencies = [
  "alsa",
+ "alsa-sys",
  "asio-sys",
+ "audio_thread_priority",
  "block2",
  "coreaudio-rs",
  "dasp_sample",
  "jni",
  "js-sys",
  "libc",
- "mach2",
+ "mach2 0.6.0",
  "ndk",
  "ndk-context",
  "num-derive",
@@ -1409,6 +1424,15 @@ checksum = "b3a8e7962a5368d5f264d045a5a255e90f9aa3fc1941ae15a8d2940d42cac671"
 dependencies = [
  "cc",
  "which",
+]
+
+[[package]]
+name = "mach2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d640282b302c0bb0a2a8e0233ead9035e3bed871f0b7e81fe4a1ec829765db44"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

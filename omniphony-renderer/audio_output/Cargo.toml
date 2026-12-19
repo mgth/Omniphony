@@ -31,9 +31,14 @@ cpal = { workspace = true, optional = true }
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
-# Windows: ASIO is always compiled in (no cargo feature gates it).
+# Windows: ASIO is always compiled in (no cargo feature gates it). `realtime`
+# registers the WASAPI output thread with MMCSS ("Audio" task; time-critical
+# priority if that is refused): cpal 0.18 raises it only with this feature
+# (0.15 asked for time-critical priority with a thread id where Windows takes
+# a handle, which likely never took). ASIO calls back on the driver's own
+# thread.
 [target.'cfg(windows)'.dependencies]
-cpal = { workspace = true, features = ["asio"] }
+cpal = { workspace = true, features = ["asio", "realtime"] }
 # cpal's own ASIO bindings (patched to the fork at the workspace root): the
 # driver names from the registry, which cpal cannot list while one plays.
 asio-sys = "0.4"

@@ -243,7 +243,13 @@ pipewire = []
 # (build-windows). It also refuses kAsioBufferSizeChange, which cpal 0.18
 # accepts without reallocating the halves (a driver that grows its buffer
 # would be written past their end), and hands cpal the SDK's fallback, a
-# reset request, instead. Drop once an upstream release carries both.
+# reset request, instead. A driver that calls back twice for the same half
+# (Focusrite USB ASIO, ReaRoute) gets the same callback flag for both, where
+# toggling it on every call stopped cpal 0.18 clearing the halves (each
+# period added onto the last one played there); and kAsioOverload is
+# declined, not dispatched (a lock and an allocation on the driver's thread,
+# every late cycle, for an Xrun Omniphony ignores). Drop once an upstream
+# release carries all of these.
 [patch.crates-io]
-asio-sys = { git = "https://github.com/mgth/cpal", rev = "c7bb77d6761d3083b29519bd8f82c41468534e83" }
+asio-sys = { git = "https://github.com/mgth/cpal", rev = "201dba4e7bd6a8b9163d069fc6867ea93fd0c738" }
 sofar = { git = "https://github.com/mgth/sofar", rev = "f13b866272f2c7030a711c1e449b93c67b9cd549" }

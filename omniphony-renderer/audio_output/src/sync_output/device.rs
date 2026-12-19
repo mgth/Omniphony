@@ -514,7 +514,7 @@ mod imp {
     use super::SyncOutputConfig;
     use crate::host_choice::too_few_channels_message;
     use crate::sync_output::core::OutputCore;
-    use crate::sync_output::cpal_adapter::{CpalSyncOutput, StreamWatch};
+    use crate::sync_output::cpal_adapter::{CpalSyncOutput, StreamWatch, fill_silence, playable};
 
     /// One thread at a time opens a host and walks its devices: the engine
     /// thread opens outputs while the control thread lists the devices for a
@@ -786,14 +786,16 @@ mod imp {
         pub min_rate: u32,
         pub max_rate: u32,
         pub f32: bool,
+        /// The sample format's resolution.
+        pub bits: u32,
     }
 
     /// The offer to open and the rate to open it at, for `channels` at
     /// `rate`: among the offers wide enough, the rate asked for when one
     /// has it, else the device's own (`default_rate`) when one has that,
     /// else the nearest one the first of them has; then the narrowest
-    /// offer at that rate, in `f32` when there is a choice. `None` when no
-    /// offer is wide enough.
+    /// offer at that rate, in `f32` when there is a choice, else in the
+    /// finest resolution. `None` when no offer is wide enough.
     pub(super) fn choose_offer(
         offers: &[Offer],
         channels: u32,
@@ -815,7 +817,7 @@ mod imp {
             .iter()
             .enumerate()
             .filter(|(_, o)| wide(o) && has(o, rate))
-            .min_by_key(|(_, o)| (o.channels, !o.f32))
+            .min_by_key(|(_, o)| (o.channels, !o.f32, std::cmp::Reverse(o.bits)))
             .map(|(index, _)| (index, rate))
     }
 
@@ -839,8 +841,24 @@ mod imp {
         };
         let device_name = device_name(&device).unwrap_or_default();
         let host_id = host.id();
-        let ranges: Vec<cpal::SupportedStreamConfigRange> =
+        let offered: Vec<cpal::SupportedStreamConfigRange> =
             device.supported_output_configs()?.collect();
+        // Only formats the adapter plays (DSD is not PCM): a device whose
+        // other ranges are wide enough is played in those.
+        let ranges: Vec<_> = offered
+            .iter()
+            .filter(|r| playable(r.sample_format()))
+            .cloned()
+            .collect();
+        if ranges.is_empty() && !offered.is_empty() {
+            return Err(anyhow!(
+                "{name} device '{device_name}' offers no PCM format: {:?}",
+                offered
+                    .iter()
+                    .map(|r| r.sample_format())
+                    .collect::<Vec<_>>()
+            ));
+        }
         let offers: Vec<Offer> = ranges
             .iter()
             .map(|r| Offer {
@@ -848,6 +866,7 @@ mod imp {
                 min_rate: r.min_sample_rate(),
                 max_rate: r.max_sample_rate(),
                 f32: r.sample_format() == cpal::SampleFormat::F32,
+                bits: r.sample_format().bits_per_sample(),
             })
             .collect();
         let default_rate = device.default_output_config().ok().map(|c| c.sample_rate());
@@ -914,17 +933,7 @@ mod imp {
         config: cpal::StreamConfig,
         format: cpal::SampleFormat,
     ) -> Result<(), cpal::Error> {
-        let silent = move |data: &mut cpal::Data, _: &cpal::OutputCallbackInfo| {
-            // All-zero bytes are silence in every signed and float format;
-            // an unsigned one is mid-scale, written as such.
-            if format == cpal::SampleFormat::U16
-                && let Some(samples) = data.as_slice_mut::<u16>()
-            {
-                samples.fill(u16::MAX / 2 + 1);
-                return;
-            }
-            data.bytes_mut().fill(0);
-        };
+        let silent = move |data: &mut cpal::Data, _: &cpal::OutputCallbackInfo| fill_silence(data);
         let probe = device.build_output_stream_raw(config, format, silent, |_| {}, None)?;
         drop(probe);
         Ok(())
@@ -959,7 +968,25 @@ mod imp {
                 min_rate,
                 max_rate,
                 f32,
+                bits: if f32 { 32 } else { 16 },
             }
+        }
+
+        /// With no `f32` offer, the finest integer one, whatever the order
+        /// the device lists them in (an 8-bit one is playable too).
+        #[test]
+        fn without_f32_the_finest_resolution_is_chosen() {
+            let at = |bits| Offer {
+                bits,
+                ..offer(8, 48_000, 48_000, false)
+            };
+            let offers = [at(8), at(16), at(24), at(32)];
+            assert_eq!(choose_offer(&offers, 8, 48_000, None), Some((3, 48_000)));
+            let offers = [at(24), at(8), at(16)];
+            assert_eq!(choose_offer(&offers, 8, 48_000, None), Some((0, 48_000)));
+            // A float offer still comes first.
+            let offers = [at(32), offer(8, 48_000, 48_000, true)];
+            assert_eq!(choose_offer(&offers, 8, 48_000, None), Some((1, 48_000)));
         }
 
         /// The rate asked for when the device has it, on the narrowest
