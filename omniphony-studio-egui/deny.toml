@@ -21,8 +21,8 @@ all-features = true
 
 [advisories]
 # RUSTSEC-2026-0370/0371/0372 (`zvariant`, `zvariant_derive`, `zbus_names`
-# unmaintained) come in through rfd's portal backend and accesskit_unix, so
-# "workspace" does not report them; they are tracked in #1033.
+# unmaintained) come in through accesskit_unix (rfd 0.18 no longer uses
+# zbus), so "workspace" does not report them; they are tracked in #1033.
 unmaintained = "workspace"
 
 [bans]
@@ -48,7 +48,6 @@ skip = [
     { crate = "objc2-foundation@0.2.2", reason = "follows objc2 0.5" },
     { crate = "objc2-app-kit@0.2.2", reason = "follows objc2 0.5" },
     { crate = "block2@0.5.1", reason = "follows objc2 0.5" },
-    { crate = "pollster@0.4.0", reason = "rfd 0.16; eframe is on 1.0" },
     { crate = "miniz_oxide@0.8.9", reason = "png; flate2 is on 0.9" },
     { crate = "hashbrown@0.15.5", reason = "petgraph (naga)" },
     { crate = "hashbrown@0.16.1", reason = "gpu-allocator (wgpu)" },
@@ -57,13 +56,9 @@ skip = [
     { crate = "nom@7.1.3", reason = "rosc; tree_magic_mini (wl-clipboard-rs) is on 8" },
     { crate = "syn@3.0.5", reason = "serde_derive, clap_derive, thiserror 2, zbus and zerovec among others; slightly more proc macros are still on 2" },
     { crate = "getrandom@0.3.4", reason = "ahash and rand_core; tempfile is on 0.4" },
-    # Older generations beside 0.61 (eframe, egui-winit, zbus, polling, the
+    # An older generation beside 0.61 (eframe, egui-winit, zbus, polling, the
     # core), the main one.
     { crate = "windows-sys@0.52.0", reason = "winit 0.30, rustix 0.38 (winit) and memory-stats" },
-    { crate = "windows-sys@0.60.2", reason = "rfd 0.16, socket2, anstyle" },
-    { crate = "windows-targets@0.53.5", reason = "follows windows-sys 0.60 (rfd)" },
-    { crate = "windows_x86_64_msvc@0.53.1", reason = "follows windows-targets 0.53" },
-    { crate = "windows_x86_64_gnu@0.53.1", reason = "follows windows-targets 0.53" },
 ]
 
 [sources]
