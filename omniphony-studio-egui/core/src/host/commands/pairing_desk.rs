@@ -1,0 +1,1495 @@
+//! Pairing another machine with the engine on this one, from Studio (#1048):
+//! what `orender pair` does in a terminal (`docs/remote-control.md`, part B).
+//!
+//! The engine Studio is connected to answers when it is on this machine
+//! (`remote::target_on_this_machine`). Its answers are kept here, for the
+//! engine that gave them: once Studio is connected to another engine, or
+//! the same one restarted, they are dropped.
+//!
+//! The code `begin` answers is a one-time credential for ten minutes. It is
+//! held in memory while it lasts, to show, and nowhere else: never logged,
+//! never in the prefs or `config.yaml`, never in a file. It is dropped when
+//! it expires, when the device it was for has paired, when it is withdrawn
+//! or its name revoked, and when Studio connects to another engine.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::SharedState;
+use crate::host::services::Tick;
+use crate::osc::pairing_desk::{self as wire, Answer, Request};
+pub use crate::osc::pairing_desk::{Client, Failure, ListenerOff};
+
+/// What a paired client may do, the engine's three remote roles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Viewer,
+    Operator,
+    Admin,
+}
+
+impl Role {
+    pub const ALL: [Role; 3] = [Role::Viewer, Role::Operator, Role::Admin];
+
+    /// The word the engine takes, and an i18n key's tail.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Viewer => "viewer",
+            Role::Operator => "operator",
+            Role::Admin => "admin",
+        }
+    }
+}
+
+/// Which engine pairs: on Windows the service and a player's engine take the
+/// control port in turn, and each keeps its own pairings (#1040).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineKind {
+    /// The renderer run by the operating system's service manager.
+    Service,
+    /// The engine a player (mpv) runs inside itself.
+    Player,
+    /// A renderer started on its own: by Studio, a terminal or a script.
+    Standalone,
+}
+
+/// The authenticated listener, as the engine last said.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Listener {
+    /// Not asked yet.
+    #[default]
+    Unknown,
+    /// Running: pairing works.
+    On,
+    /// Off: the engine's reason, and which way when it said (the config
+    /// gives it no address, or it failed to open).
+    Off {
+        why: String,
+        how: Option<ListenerOff>,
+    },
+}
+
+/// Why the last request came to nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    /// The engine said no, or could not be reached.
+    Failed(Failure),
+    /// The engine accepted a `begin` and gave no usable code.
+    NoCode,
+    /// The engine that answered is not the one asked: another took the
+    /// control port in between. Its answer is dropped.
+    EngineChanged,
+    /// Studio could not start the request (too much under way already).
+    NotStarted,
+}
+
+/// The engine the answers below are from: where Studio reaches it, and the
+/// instance it is there (a restart is another engine, which knows none of
+/// the codes the last one gave).
+type EngineKey = (SocketAddr, Option<i32>);
+
+/// A code the engine gave, while it lasts.
+#[derive(Clone)]
+struct Issued {
+    name: String,
+    role: Role,
+    code: String,
+    /// The link that carries the code, and its QR code: made once.
+    link: String,
+    qr: Option<Arc<Qr>>,
+    expires: Instant,
+    /// No device was paired under the name when the code was asked for: the
+    /// list shows the name once the device has used the code, and revoking
+    /// the name withdraws the code without unpairing anyone else. Pairing a
+    /// paired name again is neither: the code replaces that device's key
+    /// once used.
+    new_name: bool,
+}
+
+/// While a code for a new name is out and the section is on screen, the
+/// list is asked this often, so the device shows as paired once it has.
+/// Each request is a connection the engine logs: not more often, and not
+/// behind a folded section.
+const FOLLOW_EVERY: Duration = Duration::from_secs(5);
+
+/// How long a [`want_follow`] lasts: the section redraws each second while
+/// it shows a code.
+const FOLLOW_WANTED: Duration = Duration::from_secs(2);
+
+/// The longest a code is shown, whatever the engine says: its codes last ten
+/// minutes, and a bigger number is not one of its answers.
+const CODE_LIFETIME_MAX: Duration = Duration::from_secs(3600);
+
+/// What the desk knows. Shared with the jobs that ask the engine.
+#[derive(Default)]
+pub(crate) struct Desk {
+    engine: Option<EngineKey>,
+    listener: Listener,
+    service: Option<bool>,
+    clients: Vec<Client>,
+    addresses: Vec<Ipv4Addr>,
+    issued: Option<Issued>,
+    /// The device that used the last code, to say so.
+    paired: Option<String>,
+    error: Option<Problem>,
+    /// What the section asked is under way.
+    busy: bool,
+    /// The list is being followed, for the [`Desk::generation`] it names.
+    following: Option<u64>,
+    /// Counts what the section asked and every move to another engine: an
+    /// answer to an older request than the last is dropped.
+    generation: u64,
+    next_follow: Option<Instant>,
+    /// Until when the section showing the code is on screen ([`want_follow`]).
+    follow_wanted_until: Option<Instant>,
+    /// Something changed that whoever draws should see.
+    changed: bool,
+}
+
+pub(crate) type SharedDesk = Arc<Mutex<Desk>>;
+
+/// The desk, even after a job panicked holding it: what it holds stays
+/// consistent field by field, and a section that stops drawing is worse.
+fn lock(desk: &SharedDesk) -> std::sync::MutexGuard<'_, Desk> {
+    desk.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The engine Studio is connected to, when it is on this machine, and
+/// whether it is a player's (its capabilities say `embedded`).
+fn current_engine(state: &SharedState) -> Option<(EngineKey, bool)> {
+    if state.stats.connection_state() != crate::osc::ConnectionState::Connected {
+        return None;
+    }
+    let target = (*state.stats.target.lock().unwrap())?;
+    if !super::remote::target_on_this_machine(state, target) {
+        return None;
+    }
+    let live = state.read();
+    let embedded = live
+        .app
+        .producer_capabilities
+        .as_ref()
+        .and_then(|caps| caps.get("variant"))
+        .and_then(serde_json::Value::as_str)
+        == Some("embedded");
+    Some(((target, live.app.producer_epoch), embedded))
+}
+
+/// What the pairing section shows.
+#[derive(Default)]
+pub struct Snapshot {
+    /// Studio is connected to an engine on this machine: pairing applies.
+    pub local: bool,
+    /// The engine has not been asked yet (or Studio has moved to another).
+    pub stale: bool,
+    /// What the section asked is under way.
+    pub busy: bool,
+    pub engine: Option<EngineKind>,
+    pub listener: Listener,
+    pub clients: Vec<Client>,
+    /// This machine's LAN addresses, the likely one first.
+    pub addresses: Vec<Ipv4Addr>,
+    pub code: Option<CodeView>,
+    /// The device that just used its code.
+    pub paired: Option<String>,
+    /// Why the last request came to nothing.
+    pub error: Option<Problem>,
+}
+
+/// A code to show, and the link that carries it. A credential: the view
+/// drops it with the snapshot, and its `Debug` leaves it out.
+#[derive(Clone)]
+pub struct CodeView {
+    pub name: String,
+    pub role: Role,
+    pub code: String,
+    pub link: String,
+    /// The link as a QR code, for a phone or a tablet to scan; `None` if
+    /// it could not be made (a link too long for one).
+    pub qr: Option<Arc<Qr>>,
+    pub remaining: Duration,
+    /// The name was free: [`Action::Withdraw`] takes the code back without
+    /// unpairing anyone. Otherwise the code is for a name already paired,
+    /// and replaces that device's key once used.
+    pub withdrawable: bool,
+}
+
+/// A QR code's modules, row by row, dark or light: what a panel draws, with
+/// a light margin of [`Qr::QUIET`] modules around it. It encodes a
+/// credential: its `Debug` says only its size.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Qr {
+    width: usize,
+    dark: Vec<bool>,
+}
+
+impl Qr {
+    /// The light margin a reader needs around the code, in modules.
+    pub const QUIET: usize = 4;
+
+    /// `text` as a QR code, at the medium error correction level: a phone
+    /// reads it off a screen at an angle, and a link fits in a small one.
+    pub fn of(text: &str) -> Option<Self> {
+        let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M)
+            .ok()?;
+        Some(Self {
+            width: code.width(),
+            dark: code
+                .to_colors()
+                .into_iter()
+                .map(|colour| colour == qrcode::Color::Dark)
+                .collect(),
+        })
+    }
+
+    /// Modules on a side, without the margin.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Whether the module at column `x`, row `y` is dark.
+    pub fn dark(&self, x: usize, y: usize) -> bool {
+        x < self.width && y < self.width && self.dark[y * self.width + x]
+    }
+}
+
+impl std::fmt::Debug for Qr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Qr")
+            .field("width", &self.width)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for CodeView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodeView")
+            .field("name", &self.name)
+            .field("role", &self.role)
+            .field("remaining", &self.remaining)
+            .field("withdrawable", &self.withdrawable)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Snapshot {
+    pub fn read(state: &SharedState, now: Instant) -> Self {
+        let Some((current, embedded)) = current_engine(state) else {
+            return Self::default();
+        };
+        let desk = lock(&state.pairing_desk);
+        if desk.engine != Some(current) {
+            return Self {
+                local: true,
+                stale: true,
+                busy: desk.busy,
+                engine: engine_kind(None, embedded),
+                ..Self::default()
+            };
+        }
+        let code = desk
+            .issued
+            .as_ref()
+            .filter(|issued| issued.expires > now)
+            .map(|issued| CodeView {
+                name: issued.name.clone(),
+                role: issued.role,
+                code: issued.code.clone(),
+                link: issued.link.clone(),
+                qr: issued.qr.clone(),
+                remaining: issued.expires - now,
+                withdrawable: issued.new_name,
+            });
+        Self {
+            local: true,
+            stale: false,
+            busy: desk.busy,
+            engine: engine_kind(desk.service, embedded),
+            listener: desk.listener.clone(),
+            clients: desk.clients.clone(),
+            addresses: desk.addresses.clone(),
+            code,
+            paired: desk.paired.clone(),
+            error: desk.error.clone(),
+        }
+    }
+}
+
+/// The engine's own word first (`service`), then what its capabilities say
+/// (a player's engine is `embedded`). An engine before the word that is not
+/// a player's may be either a service or a standalone run: not said.
+fn engine_kind(service: Option<bool>, embedded: bool) -> Option<EngineKind> {
+    match service {
+        Some(true) => Some(EngineKind::Service),
+        _ if embedded => Some(EngineKind::Player),
+        Some(false) => Some(EngineKind::Standalone),
+        None => None,
+    }
+}
+
+/// What the section asks for.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Ask the engine for its paired devices, and this machine for its
+    /// addresses.
+    Refresh,
+    /// A code for a device `name` as `role`, its link naming `host`.
+    Begin {
+        name: String,
+        role: Role,
+        host: Ipv4Addr,
+    },
+    /// Forget a paired device, and end its connections.
+    Revoke { name: String },
+    /// Take back the code shown, for a name no device was paired under:
+    /// the engine forgets it.
+    Withdraw,
+    /// Stop showing the code. The engine keeps it until it expires.
+    Dismiss,
+}
+
+impl std::fmt::Debug for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Action::Refresh => f.write_str("Refresh"),
+            Action::Begin { name, role, host } => f
+                .debug_struct("Begin")
+                .field("name", name)
+                .field("role", role)
+                .field("host", host)
+                .finish(),
+            Action::Revoke { name } => f.debug_struct("Revoke").field("name", name).finish(),
+            Action::Withdraw => f.write_str("Withdraw"),
+            Action::Dismiss => f.write_str("Dismiss"),
+        }
+    }
+}
+
+/// Act on what the section asked. Nothing is asked of an engine that is not
+/// on this machine, nor while something the section asked is under way;
+/// `false` then, and the section keeps what it was about to do.
+pub fn apply(state: &SharedState, action: Action) -> bool {
+    let Some((engine, _)) = current_engine(state) else {
+        return false;
+    };
+    let mut desk = lock(&state.pairing_desk);
+    if desk.engine != Some(engine) {
+        // Only asking the list moves the desk to another engine. Anything
+        // else was clicked on what the section showed of the last one: a
+        // name revoked there must not be revoked here.
+        if desk.engine.is_some() && action != Action::Refresh {
+            return false;
+        }
+        desk.reset(Some(engine));
+    }
+    match action {
+        Action::Dismiss => {
+            desk.issued = None;
+            desk.next_follow = None;
+            desk.changed = true;
+            drop(desk);
+            (state.waker)();
+            true
+        }
+        _ if desk.busy => false,
+        Action::Refresh => start(state, &mut desk, engine, Job::Refresh),
+        Action::Begin { name, role, host } => {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return false;
+            }
+            start(
+                state,
+                &mut desk,
+                engine,
+                Job::Begin {
+                    name,
+                    role,
+                    host: host.to_string(),
+                },
+            )
+        }
+        Action::Revoke { name } => start(state, &mut desk, engine, Job::Revoke { name }),
+        Action::Withdraw => {
+            let Some(name) = desk
+                .issued
+                .as_ref()
+                .filter(|issued| issued.new_name)
+                .map(|issued| issued.name.clone())
+            else {
+                return false;
+            };
+            start(state, &mut desk, engine, Job::Withdraw { name })
+        }
+    }
+}
+
+/// What a job asks the engine.
+enum Job {
+    /// The list, and this machine's addresses.
+    Refresh,
+    /// The list first, to know whether the name is free, then a code.
+    Begin {
+        name: String,
+        role: Role,
+        host: String,
+    },
+    Revoke {
+        name: String,
+    },
+    /// The list first: a device that has used the code since is paired,
+    /// and revoking its name would unpair it. Otherwise revoke the name,
+    /// which only a waiting code held when the list answered. A device that
+    /// pairs within that one loopback round trip is unpaired: closing that
+    /// needs an engine request that withdraws a waiting code alone.
+    Withdraw {
+        name: String,
+    },
+    /// The list, to see whether the device has used its code.
+    Follow,
+}
+
+/// Whose answer a job brings: what the section asked, or the follow-up.
+#[derive(Clone, Copy)]
+enum Ticket {
+    Asked(u64),
+    Follow(u64),
+}
+
+/// Clears the desk's record of a job when the job ends, answered or not
+/// (a job that panics must not leave the section waiting).
+struct Done {
+    desk: SharedDesk,
+    ticket: Ticket,
+}
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        let mut desk = lock(&self.desk);
+        match self.ticket {
+            Ticket::Asked(generation) if desk.generation == generation && desk.busy => {
+                desk.busy = false;
+                desk.changed = true;
+            }
+            Ticket::Follow(generation) if desk.following == Some(generation) => {
+                desk.following = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn start(state: &SharedState, desk: &mut Desk, engine: EngineKey, job: Job) -> bool {
+    let ticket = if matches!(job, Job::Follow) {
+        desk.following = Some(desk.generation);
+        Ticket::Follow(desk.generation)
+    } else {
+        desk.generation += 1;
+        desk.busy = true;
+        desk.error = None;
+        desk.changed = true;
+        Ticket::Asked(desk.generation)
+    };
+    let shared = state.pairing_desk.clone();
+    let wake = state.waker.clone();
+    let started = state.jobs_start(move || {
+        let _done = Done {
+            desk: shared.clone(),
+            ticket,
+        };
+        run(&shared, engine, ticket, job);
+        drop(_done);
+        wake();
+    });
+    match started {
+        Ok(()) => true,
+        Err(_) => {
+            match ticket {
+                Ticket::Asked(_) => {
+                    desk.busy = false;
+                    desk.error = Some(Problem::NotStarted);
+                }
+                // The next follow-up tries again.
+                Ticket::Follow(_) => desk.following = None,
+            }
+            false
+        }
+    }
+}
+
+/// The job's work: ask, then settle each answer as it comes. The network
+/// and the QR code are done without the desk's lock.
+fn run(shared: &SharedDesk, engine: EngineKey, ticket: Ticket, job: Job) {
+    let target = engine.0;
+    let settle = |request: &Request, answer: Result<Answer, Failure>, made: Option<Made>| {
+        lock(shared).settle(engine, ticket, request, answer, made, Instant::now())
+    };
+    match job {
+        Job::Refresh => {
+            let answer = wire::ask(target, &Request::List);
+            let addresses = lan_addresses();
+            let mut desk = lock(shared);
+            if desk.settle(engine, ticket, &Request::List, answer, None, Instant::now()) {
+                desk.addresses = addresses;
+            }
+        }
+        Job::Follow => {
+            settle(&Request::List, wire::ask(target, &Request::List), None);
+        }
+        Job::Revoke { name } => {
+            let request = Request::Revoke { name };
+            settle(&request, wire::ask(target, &request), None);
+        }
+        Job::Withdraw { name } => {
+            let list = wire::ask(target, &Request::List);
+            let paired_since = list.as_ref().ok().and_then(|answer| {
+                let clients = answer.clients.as_ref()?;
+                Some(clients.iter().any(|client| client.name == name))
+            });
+            // Settling the list shows the device as paired when it is.
+            if !settle(&Request::List, list, None) || paired_since != Some(false) {
+                return;
+            }
+            let request = Request::Revoke { name };
+            settle(&request, wire::ask(target, &request), None);
+        }
+        Job::Begin { name, role, host } => {
+            let list = wire::ask(target, &Request::List);
+            // Whether a device is paired under the name now, not when the
+            // list was last asked.
+            let new_name = match &list {
+                Ok(answer) => answer
+                    .clients
+                    .as_ref()
+                    .is_some_and(|clients| !clients.iter().any(|client| client.name == name)),
+                Err(_) => false,
+            };
+            if !settle(&Request::List, list, None) {
+                return;
+            }
+            let request = Request::Begin {
+                name: name.clone(),
+                role: role.as_str().to_string(),
+            };
+            let answer = wire::ask(target, &request);
+            let made = answer.as_ref().ok().and_then(|answer| {
+                let link = wire::link(
+                    &host,
+                    answer.port?,
+                    answer.fingerprint.as_deref()?,
+                    answer.code.as_deref()?,
+                );
+                let qr = Qr::of(&link).map(Arc::new);
+                Some(Made {
+                    name,
+                    role,
+                    link,
+                    qr,
+                    new_name,
+                })
+            });
+            settle(&request, answer, made);
+        }
+    }
+}
+
+/// What a `begin` answer is shown with, made before the desk is locked.
+struct Made {
+    name: String,
+    role: Role,
+    link: String,
+    qr: Option<Arc<Qr>>,
+    new_name: bool,
+}
+
+impl Desk {
+    /// Forget everything, for `engine`. The generation moves on, so what
+    /// was under way for the last engine is dropped when it answers.
+    fn reset(&mut self, engine: Option<EngineKey>) {
+        *self = Desk {
+            engine,
+            generation: self.generation + 1,
+            changed: true,
+            ..Desk::default()
+        };
+    }
+
+    /// Take an answer to `request` from `engine`. An answer for an engine
+    /// the desk has moved away from, to a request older than the last the
+    /// section made, or from another engine instance than the one asked, is
+    /// dropped. `true` if the answer was taken and was not a refusal.
+    fn settle(
+        &mut self,
+        engine: EngineKey,
+        ticket: Ticket,
+        request: &Request,
+        answer: Result<Answer, Failure>,
+        made: Option<Made>,
+        now: Instant,
+    ) -> bool {
+        if self.engine != Some(engine) {
+            return false;
+        }
+        let generation = match ticket {
+            Ticket::Asked(generation) | Ticket::Follow(generation) => generation,
+        };
+        if generation != self.generation {
+            return false;
+        }
+        self.changed = true;
+        if let (Some(answered), Some(asked)) = (wire::instance(&answer), engine.1)
+            && answered != asked
+        {
+            // Another engine took the control port since Studio last heard
+            // from this one: what it said is not this one's.
+            if matches!(ticket, Ticket::Asked(_)) {
+                self.error = Some(Problem::EngineChanged);
+            }
+            return false;
+        }
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(Failure::Refused {
+                why,
+                listener,
+                instance,
+            }) if matches!(request, Request::List)
+                // An engine before the word says so only of its listener;
+                // one that says, says when it is.
+                && (listener.is_some() || instance.is_none()) =>
+            {
+                // Pairing does not work here: say why, and drop the rest.
+                self.listener = Listener::Off { why, how: listener };
+                self.clients.clear();
+                self.issued = None;
+                self.next_follow = None;
+                return false;
+            }
+            Err(failure) => {
+                if matches!(ticket, Ticket::Asked(_)) {
+                    self.error = Some(Problem::Failed(failure));
+                }
+                return false;
+            }
+        };
+        if let Some(clients) = answer.clients {
+            self.clients = clients;
+        }
+        match request {
+            Request::List => {
+                self.listener = Listener::On;
+                if answer.service.is_some() {
+                    self.service = answer.service;
+                }
+                let used = self.issued.as_ref().is_some_and(|issued| {
+                    issued.new_name && self.clients.iter().any(|c| c.name == issued.name)
+                });
+                if used {
+                    self.paired = self.issued.take().map(|issued| issued.name);
+                    self.next_follow = None;
+                }
+            }
+            Request::Begin { .. } => {
+                let expires = answer
+                    .expires_seconds
+                    .map(|seconds| Duration::from_secs(seconds).min(CODE_LIFETIME_MAX))
+                    .and_then(|lifetime| now.checked_add(lifetime));
+                match (made, answer.code, expires) {
+                    (Some(made), Some(code), Some(expires)) => {
+                        self.listener = Listener::On;
+                        self.paired = None;
+                        self.next_follow = made.new_name.then_some(now + FOLLOW_EVERY);
+                        self.issued = Some(Issued {
+                            name: made.name,
+                            role: made.role,
+                            code,
+                            link: made.link,
+                            qr: made.qr,
+                            expires,
+                            new_name: made.new_name,
+                        });
+                    }
+                    _ => {
+                        self.error = Some(Problem::NoCode);
+                        return false;
+                    }
+                }
+            }
+            Request::Revoke { name } => {
+                // Revoking a name withdraws its pending code too.
+                if self
+                    .issued
+                    .as_ref()
+                    .is_some_and(|issued| &issued.name == name)
+                {
+                    self.issued = None;
+                    self.next_follow = None;
+                }
+                if self.paired.as_ref() == Some(name) {
+                    self.paired = None;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// The service's pass: drop a code once it expires, and everything once
+/// Studio is connected to another engine (a moment without one keeps it:
+/// the same engine may be back); while a code for a new name is out and on
+/// screen, follow the list.
+pub fn tick(state: &SharedState, now: Instant) -> Tick {
+    // Pairing never asked for: nothing to look at, on every wake.
+    {
+        let mut desk = lock(&state.pairing_desk);
+        if desk.engine.is_none() && desk.issued.is_none() {
+            return Tick {
+                changed: std::mem::take(&mut desk.changed),
+                next: None,
+            };
+        }
+    }
+    let current = current_engine(state).map(|(engine, _)| engine);
+    let connected = state.stats.connection_state() == crate::osc::ConnectionState::Connected;
+    let mut desk = lock(&state.pairing_desk);
+    let mut changed = std::mem::take(&mut desk.changed);
+    if desk.engine.is_some() && desk.engine != current && connected {
+        desk.reset(None);
+        desk.changed = false;
+        changed = true;
+    }
+    if desk
+        .issued
+        .as_ref()
+        .is_some_and(|issued| issued.expires <= now)
+    {
+        desk.issued = None;
+        desk.next_follow = None;
+        changed = true;
+    }
+    if let (Some(engine), Some(follow)) = (desk.engine, desk.next_follow)
+        && follow <= now
+        && desk.issued.is_some()
+        && current == Some(engine)
+    {
+        desk.next_follow = Some(now + FOLLOW_EVERY);
+        let wanted = desk.follow_wanted_until.is_some_and(|until| until > now);
+        if wanted && !desk.busy && desk.following.is_none() {
+            start(state, &mut desk, engine, Job::Follow);
+        }
+    }
+    let next = [
+        desk.issued.as_ref().map(|issued| issued.expires),
+        desk.next_follow,
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    Tick { changed, next }
+}
+
+/// The section showing the code is on screen: follow the list for a moment.
+/// The UI says so each time it draws the code; folded or closed, it stops.
+pub fn want_follow(state: &SharedState, now: Instant) {
+    lock(&state.pairing_desk).follow_wanted_until = Some(now + FOLLOW_WANTED);
+}
+
+/// This machine's IPv4 addresses another machine could reach: not loopback,
+/// not link-local. The one the default route leaves from first, which is the
+/// LAN address in most homes; the private ranges next.
+fn lan_addresses() -> Vec<Ipv4Addr> {
+    let mut addresses: Vec<Ipv4Addr> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|interface| match interface.ip() {
+            IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() => {
+                Some(ip)
+            }
+            _ => None,
+        })
+        .collect();
+    addresses.sort();
+    addresses.dedup();
+    rank(&mut addresses, routed_address());
+    addresses
+}
+
+/// The address this machine would send from to the rest of the network: a
+/// datagram socket connected (nothing is sent) to a documentation address,
+/// which the default route covers.
+fn routed_address() -> Option<Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
+}
+
+/// The routed address first, then the private ranges, the rest after.
+fn rank(addresses: &mut [Ipv4Addr], routed: Option<Ipv4Addr>) {
+    addresses.sort_by_key(|ip| (Some(*ip) != routed, !ip.is_private()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::commands::tests::state;
+    use crate::osc_contract;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::atomic::Ordering;
+
+    /// A state connected to an engine at `target`, instance `epoch`.
+    fn connected(target: SocketAddr, epoch: i32) -> SharedState {
+        let state = state();
+        *state.stats.target.lock().unwrap() = Some(target);
+        state.stats.registered.store(true, Ordering::Relaxed);
+        state.inner.lock().unwrap().app.producer_epoch = Some(epoch);
+        state
+    }
+
+    /// An engine on loopback answering each request with the next reply, as
+    /// many as there are, and handing back what it was asked.
+    fn fake_engine(replies: Vec<String>) -> (SocketAddr, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        // A request that never comes ends the engine, not the test run: the
+        // test then fails on what was asked.
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let handle = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for reply in replies {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() > deadline {
+                                return asked;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                let packet = osc_contract::stream::read_frame(&mut stream, 1 << 16)
+                    .unwrap()
+                    .unwrap();
+                if let rosc::OscPacket::Message(message) =
+                    rosc::decoder::decode_udp(&packet).unwrap().1
+                {
+                    asked.push(message.addr);
+                }
+                let packet = rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {
+                    addr: osc_contract::PAIR_REPLY.into(),
+                    args: vec![rosc::OscType::String(reply)],
+                }))
+                .unwrap();
+                stream
+                    .write_all(&osc_contract::stream::frame(&packet).unwrap())
+                    .unwrap();
+            }
+            asked
+        });
+        (addr, handle)
+    }
+
+    /// Wait for what is under way to be answered.
+    fn settled(state: &SharedState) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while {
+            let desk = lock(&state.pairing_desk);
+            desk.busy || desk.following.is_some()
+        } {
+            assert!(Instant::now() < deadline, "no answer");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    const CODE: &str = "QWER-TYUI-OPAS";
+
+    /// The list with these names, from engine instance `instance`.
+    fn list_reply(names: &[&str], instance: i32) -> String {
+        let clients: Vec<String> = names
+            .iter()
+            .map(|name| format!(r#"{{"name":"{name}","role":"operator"}}"#))
+            .collect();
+        format!(
+            r#"{{"ok":true,"clients":[{}],"instance":{instance}}}"#,
+            clients.join(",")
+        )
+    }
+
+    fn begin_reply() -> String {
+        format!(
+            r#"{{"ok":true,"code":"{CODE}","expiresSeconds":600,"fingerprint":"sha384:ab","port":9443}}"#
+        )
+    }
+
+    fn begin(name: &str) -> Action {
+        Action::Begin {
+            name: name.into(),
+            role: Role::Operator,
+            host: Ipv4Addr::new(192, 168, 1, 20),
+        }
+    }
+
+    #[test]
+    fn a_code_is_shown_with_its_link_and_dropped_once_it_expires() {
+        let (addr, engine) = fake_engine(vec![list_reply(&[], 7), begin_reply()]);
+        let state = connected(addr, 7);
+        let now = Instant::now();
+        assert!(apply(&state, begin("tablet")));
+        settled(&state);
+        // The list first: whether the name is free is asked, not assumed.
+        assert_eq!(
+            engine.join().unwrap(),
+            [osc_contract::PAIR_LIST, osc_contract::PAIR_BEGIN]
+        );
+
+        let shown = Snapshot::read(&state, Instant::now());
+        let code = shown.code.expect("the code");
+        assert_eq!(code.code, CODE);
+        assert_eq!(code.role, Role::Operator);
+        assert_eq!(
+            code.link,
+            format!("omniphony://192.168.1.20:9443/?fp=sha384:ab&code={CODE}")
+        );
+        // What a phone scans is the link, and nothing else.
+        let qr = code.qr.as_ref().expect("the QR code");
+        assert_eq!(read_qr(qr), code.link);
+        assert!(!format!("{qr:?}").contains("true"));
+        assert!(code.remaining <= Duration::from_secs(600));
+        assert!(code.remaining > Duration::from_secs(590));
+        assert!(code.withdrawable);
+        assert_eq!(shown.listener, Listener::On);
+
+        // The service drops it when it expires, and says when that is.
+        let expires = state
+            .pairing_desk
+            .lock()
+            .unwrap()
+            .issued
+            .as_ref()
+            .unwrap()
+            .expires;
+        assert_eq!(
+            tick(&state, now).next.map(|next| next <= expires),
+            Some(true)
+        );
+        let late = expires + Duration::from_millis(1);
+        assert!(tick(&state, late).changed);
+        assert!(Snapshot::read(&state, late).code.is_none());
+        assert!(lock(&state.pairing_desk).issued.is_none());
+    }
+
+    /// An engine whose listener is off: the section shows its reason, and
+    /// nothing else from that engine.
+    #[test]
+    fn an_engine_that_refuses_says_why() {
+        let reason =
+            "the authenticated listener is off: set render.remote_control_port in config.yaml";
+        let (addr, engine) = fake_engine(vec![format!(
+            r#"{{"ok":false,"error":"{reason}","listener":"unconfigured","instance":1}}"#
+        )]);
+        let state = connected(addr, 1);
+        assert!(apply(&state, Action::Refresh));
+        settled(&state);
+        engine.join().unwrap();
+        let shown = Snapshot::read(&state, Instant::now());
+        assert_eq!(
+            shown.listener,
+            Listener::Off {
+                why: reason.into(),
+                how: Some(ListenerOff::Unconfigured)
+            }
+        );
+        assert!(shown.clients.is_empty());
+        assert!(
+            shown.error.is_none(),
+            "a listener that is off is not an error"
+        );
+        assert!(!shown.stale);
+
+        // An engine before the word: a refused list is its listener.
+        let (addr, engine) = fake_engine(vec![format!(r#"{{"ok":false,"error":"{reason}"}}"#)]);
+        let state = connected(addr, 1);
+        assert!(apply(&state, Action::Refresh));
+        settled(&state);
+        engine.join().unwrap();
+        assert_eq!(
+            Snapshot::read(&state, Instant::now()).listener,
+            Listener::Off {
+                why: reason.into(),
+                how: None
+            }
+        );
+
+        // An engine that says, and refuses the list for something else: an
+        // error, not its listener.
+        let (addr, engine) = fake_engine(vec![
+            r#"{"ok":false,"error":"pairing is asked from the engine's own machine","instance":1}"#
+                .into(),
+        ]);
+        let state = connected(addr, 1);
+        assert!(apply(&state, Action::Refresh));
+        settled(&state);
+        engine.join().unwrap();
+        let shown = Snapshot::read(&state, Instant::now());
+        assert_eq!(shown.listener, Listener::Unknown);
+        assert!(matches!(
+            shown.error,
+            Some(Problem::Failed(Failure::Refused { listener: None, .. }))
+        ));
+
+        // A refused code is the engine's words too, and not its listener.
+        let (addr, engine) = fake_engine(vec![
+            list_reply(&[], 1),
+            r#"{"ok":false,"error":"a client name is 1 to 64 characters","instance":1}"#.into(),
+        ]);
+        let state = connected(addr, 1);
+        assert!(apply(&state, begin("x")));
+        settled(&state);
+        engine.join().unwrap();
+        let shown = Snapshot::read(&state, Instant::now());
+        assert_eq!(
+            shown.error,
+            Some(Problem::Failed(Failure::Refused {
+                why: "a client name is 1 to 64 characters".into(),
+                listener: None,
+                instance: Some(1),
+            }))
+        );
+        assert!(shown.code.is_none());
+        assert_eq!(shown.listener, Listener::On);
+    }
+
+    #[test]
+    fn the_list_names_the_engine_and_a_revocation_withdraws_the_code() {
+        let list = r#"{"ok":true,"clients":[{"name":"phone","role":"viewer"}],"port":9443,"fingerprint":"sha384:ab","service":true}"#;
+        let (addr, engine) = fake_engine(vec![
+            list.into(),
+            list.into(),
+            begin_reply(),
+            r#"{"ok":true,"clients":[{"name":"phone","role":"viewer"}]}"#.into(),
+        ]);
+        let state = connected(addr, 3);
+        assert!(apply(&state, Action::Refresh));
+        settled(&state);
+        let shown = Snapshot::read(&state, Instant::now());
+        assert_eq!(shown.engine, Some(EngineKind::Service));
+        assert_eq!(shown.clients.len(), 1);
+
+        assert!(apply(&state, begin("tablet")));
+        settled(&state);
+        assert!(Snapshot::read(&state, Instant::now()).code.is_some());
+        assert!(apply(
+            &state,
+            Action::Revoke {
+                name: "tablet".into()
+            }
+        ));
+        settled(&state);
+        assert!(Snapshot::read(&state, Instant::now()).code.is_none());
+        assert_eq!(
+            engine.join().unwrap(),
+            [
+                osc_contract::PAIR_LIST,
+                osc_contract::PAIR_LIST,
+                osc_contract::PAIR_BEGIN,
+                osc_contract::PAIR_REVOKE
+            ]
+        );
+    }
+
+    /// While a code is out the list is followed; once it shows the new
+    /// device, the code is gone and the section says it paired.
+    #[test]
+    fn a_device_that_used_its_code_shows_as_paired() {
+        let (addr, engine) = fake_engine(vec![
+            list_reply(&[], 3),
+            begin_reply(),
+            list_reply(&["tablet"], 3),
+        ]);
+        let state = connected(addr, 3);
+        apply(&state, begin("tablet"));
+        settled(&state);
+        // Not due yet: nothing asked.
+        tick(&state, Instant::now());
+        assert!(lock(&state.pairing_desk).following.is_none());
+        assert!(Snapshot::read(&state, Instant::now()).code.is_some());
+        let tick_at = Instant::now() + FOLLOW_EVERY + Duration::from_millis(1);
+        // Not on screen: nothing asked.
+        tick(&state, tick_at);
+        assert!(lock(&state.pairing_desk).following.is_none());
+        let tick_at = tick_at + FOLLOW_EVERY;
+        want_follow(&state, tick_at);
+        tick(&state, tick_at);
+        settled(&state);
+        engine.join().unwrap();
+        let shown = Snapshot::read(&state, Instant::now());
+        assert!(shown.code.is_none());
+        assert_eq!(shown.paired.as_deref(), Some("tablet"));
+        assert!(
+            !shown.busy,
+            "the follow-up is not something the section asked"
+        );
+    }
+
+    /// Another engine (or the same one restarted) never shows what this
+    /// one said, and the code goes with it.
+    #[test]
+    fn leaving_the_engine_drops_the_code() {
+        let (addr, engine) = fake_engine(vec![list_reply(&[], 3), begin_reply()]);
+        let state = connected(addr, 3);
+        apply(&state, begin("tablet"));
+        settled(&state);
+        engine.join().unwrap();
+        state.inner.lock().unwrap().app.producer_epoch = Some(4);
+        let shown = Snapshot::read(&state, Instant::now());
+        assert!(shown.code.is_none() && shown.stale);
+        assert!(tick(&state, Instant::now()).changed);
+        assert!(lock(&state.pairing_desk).issued.is_none());
+    }
+
+    /// A moment without an engine is not leaving it: the same engine back,
+    /// the code is still its code.
+    #[test]
+    fn a_moment_without_the_engine_keeps_the_code() {
+        let (addr, engine) = fake_engine(vec![list_reply(&[], 3), begin_reply()]);
+        let state = connected(addr, 3);
+        apply(&state, begin("tablet"));
+        settled(&state);
+        engine.join().unwrap();
+        state.stats.registered.store(false, Ordering::Relaxed);
+        tick(&state, Instant::now());
+        assert!(!Snapshot::read(&state, Instant::now()).local);
+        state.stats.registered.store(true, Ordering::Relaxed);
+        tick(&state, Instant::now());
+        assert!(Snapshot::read(&state, Instant::now()).code.is_some());
+    }
+
+    /// A code for a free name can be taken back: the engine is asked to
+    /// forget the name, which no device holds. One for a paired name is
+    /// not: that would unpair the device.
+    #[test]
+    fn a_code_for_a_free_name_can_be_withdrawn() {
+        let (addr, engine) = fake_engine(vec![
+            list_reply(&["phone"], 3),
+            begin_reply(),
+            list_reply(&["phone"], 3),
+            list_reply(&["phone"], 3),
+            list_reply(&["phone"], 3),
+            begin_reply(),
+        ]);
+        let state = connected(addr, 3);
+        apply(&state, begin("tablet"));
+        settled(&state);
+        assert!(apply(&state, Action::Withdraw));
+        settled(&state);
+        assert!(Snapshot::read(&state, Instant::now()).code.is_none());
+
+        apply(&state, begin("phone"));
+        settled(&state);
+        let code = Snapshot::read(&state, Instant::now()).code.unwrap();
+        assert!(!code.withdrawable);
+        assert!(!apply(&state, Action::Withdraw), "nothing asked");
+        // Nothing to follow for it: the name is listed already.
+        assert!(lock(&state.pairing_desk).next_follow.is_none());
+        let asked = engine.join().unwrap();
+        assert_eq!(
+            asked,
+            [
+                osc_contract::PAIR_LIST,
+                osc_contract::PAIR_BEGIN,
+                osc_contract::PAIR_LIST,
+                osc_contract::PAIR_REVOKE,
+                osc_contract::PAIR_LIST,
+                osc_contract::PAIR_BEGIN,
+            ]
+        );
+    }
+
+    /// The device used the code while nobody watched: withdrawing it then
+    /// shows the device as paired, and does not unpair it.
+    #[test]
+    fn withdrawing_a_used_code_unpairs_nobody() {
+        let (addr, engine) = fake_engine(vec![
+            list_reply(&[], 3),
+            begin_reply(),
+            list_reply(&["tablet"], 3),
+        ]);
+        let state = connected(addr, 3);
+        apply(&state, begin("tablet"));
+        settled(&state);
+        assert!(apply(&state, Action::Withdraw));
+        settled(&state);
+        let shown = Snapshot::read(&state, Instant::now());
+        assert!(shown.code.is_none());
+        assert_eq!(shown.paired.as_deref(), Some("tablet"));
+        // Nothing else was asked: a revocation would have found no engine.
+        assert_eq!(shown.error, None);
+        assert_eq!(
+            engine.join().unwrap(),
+            [
+                osc_contract::PAIR_LIST,
+                osc_contract::PAIR_BEGIN,
+                osc_contract::PAIR_LIST
+            ],
+            "no revocation"
+        );
+    }
+
+    /// Hiding or withdrawing what the section showed of an engine Studio
+    /// has left does nothing, and does not move the desk to the new one.
+    #[test]
+    fn a_click_for_the_engine_just_left_does_nothing() {
+        let (addr, engine) = fake_engine(vec![list_reply(&[], 3), begin_reply()]);
+        let state = connected(addr, 3);
+        apply(&state, begin("tablet"));
+        settled(&state);
+        engine.join().unwrap();
+        state.inner.lock().unwrap().app.producer_epoch = Some(4);
+        assert!(!apply(&state, Action::Withdraw));
+        assert!(!apply(&state, Action::Dismiss));
+        // A name listed by the last engine is not revoked on this one, nor
+        // a code asked of it.
+        assert!(!apply(
+            &state,
+            Action::Revoke {
+                name: "tablet".into()
+            }
+        ));
+        assert!(!apply(&state, begin("phone")));
+        assert!(Snapshot::read(&state, Instant::now()).stale);
+    }
+
+    /// The engine that answers is not the one asked (another took the port
+    /// in between): what it says is dropped, and the section says why.
+    #[test]
+    fn an_answer_from_another_engine_is_dropped() {
+        let (addr, engine) = fake_engine(vec![list_reply(&[], 8)]);
+        let state = connected(addr, 3);
+        apply(&state, begin("tablet"));
+        settled(&state);
+        engine.join().unwrap();
+        let shown = Snapshot::read(&state, Instant::now());
+        assert!(shown.code.is_none());
+        assert_eq!(shown.error, Some(Problem::EngineChanged));
+        assert_eq!(shown.listener, Listener::Unknown);
+    }
+
+    /// An engine's number is not trusted to fit an `Instant`, and an
+    /// answer to a request the section has moved past is dropped.
+    #[test]
+    fn a_wild_lifetime_or_a_late_answer_changes_nothing_it_should_not() {
+        let (addr, engine) = fake_engine(vec![
+            list_reply(&[], 3),
+            format!(
+                r#"{{"ok":true,"code":"{CODE}","expiresSeconds":{},"fingerprint":"sha384:ab","port":9443}}"#,
+                u64::MAX
+            ),
+        ]);
+        let state = connected(addr, 3);
+        apply(&state, begin("tablet"));
+        settled(&state);
+        engine.join().unwrap();
+        let code = Snapshot::read(&state, Instant::now()).code.unwrap();
+        assert!(code.remaining <= CODE_LIFETIME_MAX);
+
+        let engine_key = lock(&state.pairing_desk).engine.unwrap();
+        let mut desk = lock(&state.pairing_desk);
+        let old = Ticket::Asked(desk.generation - 1);
+        assert!(!desk.settle(
+            engine_key,
+            old,
+            &Request::Revoke {
+                name: "tablet".into()
+            },
+            Ok(Answer::default()),
+            None,
+            Instant::now(),
+        ));
+        assert!(desk.issued.is_some(), "a late revocation withdraws nothing");
+    }
+
+    /// A job that ends without settling (it panicked) does not leave the
+    /// section waiting.
+    #[test]
+    fn a_job_that_dies_frees_the_section() {
+        let state = connected(SocketAddr::from((Ipv4Addr::LOCALHOST, 9)), 3);
+        let mut desk = lock(&state.pairing_desk);
+        desk.reset(current_engine(&state).map(|(engine, _)| engine));
+        desk.generation += 1;
+        desk.busy = true;
+        let generation = desk.generation;
+        drop(desk);
+        let job = std::thread::spawn({
+            let shared = state.pairing_desk.clone();
+            move || {
+                let _done = Done {
+                    desk: shared,
+                    ticket: Ticket::Asked(generation),
+                };
+                panic!("the job dies");
+            }
+        });
+        assert!(job.join().is_err());
+        assert!(!lock(&state.pairing_desk).busy);
+        assert!(Snapshot::read(&state, Instant::now()).local);
+    }
+
+    /// An engine on another machine, or none, is not asked anything.
+    #[test]
+    fn only_an_engine_on_this_machine_is_asked() {
+        let state = connected(SocketAddr::from(([192, 168, 1, 30], 9000)), 1);
+        assert!(!apply(&state, Action::Refresh));
+        assert!(!Snapshot::read(&state, Instant::now()).local);
+        let state = connected(SocketAddr::from((Ipv4Addr::LOCALHOST, 9000)), 1);
+        state.stats.registered.store(false, Ordering::Relaxed);
+        assert!(!apply(&state, Action::Refresh));
+    }
+
+    /// The code is a credential: whatever Studio logs while it is asked
+    /// for, shown and dropped never carries it, and neither does what a
+    /// view of it prints.
+    #[test]
+    fn the_code_is_never_logged() {
+        let records = capture_logs();
+        log::info!("pairing-desk capture probe");
+        assert!(
+            records
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("capture probe")),
+            "the capture logger is installed"
+        );
+        let (addr, engine) = fake_engine(vec![
+            list_reply(&[], 9),
+            begin_reply(),
+            r#"{"ok":false,"error":"nope"}"#.into(),
+        ]);
+        let state = connected(addr, 9);
+        apply(&state, begin("tablet"));
+        settled(&state);
+        let shown = Snapshot::read(&state, Instant::now());
+        let view = shown.code.clone().unwrap();
+        apply(&state, Action::Refresh);
+        settled(&state);
+        engine.join().unwrap();
+        apply(&state, Action::Dismiss);
+        tick(&state, Instant::now() + Duration::from_secs(601));
+
+        assert!(!format!("{view:?}").contains(CODE));
+        let studio_log: Vec<String> = state
+            .read()
+            .log
+            .iter()
+            .map(|entry| format!("{entry:?}"))
+            .collect();
+        assert!(
+            !studio_log.iter().any(|line| line.contains("QWER")),
+            "{studio_log:?}"
+        );
+        let logged = records.lock().unwrap();
+        assert!(
+            !logged.iter().any(|line| line.contains("QWER")),
+            "{logged:?}"
+        );
+    }
+
+    /// Every record `log` is given, from any test in this process.
+    fn capture_logs() -> Arc<Mutex<Vec<String>>> {
+        static RECORDS: std::sync::OnceLock<Arc<Mutex<Vec<String>>>> = std::sync::OnceLock::new();
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record) {
+                // Every later test logs here too: keep only what this test
+                // looks for, not the whole run.
+                let line = format!("{}", record.args());
+                if line.contains("QWER") || line.contains("capture probe") {
+                    self.0.lock().unwrap().push(line);
+                }
+            }
+            fn flush(&self) {}
+        }
+        RECORDS
+            .get_or_init(|| {
+                let records = Arc::new(Mutex::new(Vec::new()));
+                if log::set_logger(Box::leak(Box::new(Capture(records.clone())))).is_ok() {
+                    log::set_max_level(log::LevelFilter::Trace);
+                }
+                records
+            })
+            .clone()
+    }
+
+    #[test]
+    fn the_routed_address_comes_first_then_the_private_ones() {
+        let mut addresses = vec![
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(172, 17, 0, 1),
+            Ipv4Addr::new(192, 168, 1, 20),
+        ];
+        rank(&mut addresses, Some(Ipv4Addr::new(192, 168, 1, 20)));
+        assert_eq!(
+            addresses,
+            [
+                Ipv4Addr::new(192, 168, 1, 20),
+                Ipv4Addr::new(172, 17, 0, 1),
+                Ipv4Addr::new(100, 64, 0, 1)
+            ]
+        );
+        assert!(!lan_addresses().iter().any(|ip| ip.is_loopback()));
+    }
+
+    /// Decode `qr` as a phone would see it: drawn with its quiet margin,
+    /// a few pixels to a module.
+    fn read_qr(qr: &Qr) -> String {
+        let scale = 4;
+        let side = (qr.width() + 2 * Qr::QUIET) * scale;
+        let mut image = rqrr::PreparedImage::prepare_from_greyscale(side, side, |x, y| {
+            let module = |p: usize| (p / scale).checked_sub(Qr::QUIET);
+            match (module(x), module(y)) {
+                (Some(mx), Some(my)) if qr.dark(mx, my) => 0,
+                _ => 255,
+            }
+        });
+        let grids = image.detect_grids();
+        assert_eq!(grids.len(), 1, "one code");
+        grids[0].decode().expect("a readable code").1
+    }
+
+    #[test]
+    fn a_long_link_still_makes_a_code() {
+        let link = wire::link(
+            "192.168.100.200",
+            65535,
+            &format!("sha512:{}", "ab".repeat(64)),
+            "ABCD-EFGH-JKLM",
+        );
+        let qr = Qr::of(&link).expect("a code");
+        assert_eq!(read_qr(&qr), link);
+        assert!(!qr.dark(qr.width(), 0), "outside the code is light");
+    }
+
+    #[test]
+    fn which_engine_pairs() {
+        assert_eq!(engine_kind(Some(true), false), Some(EngineKind::Service));
+        assert_eq!(engine_kind(Some(false), true), Some(EngineKind::Player));
+        assert_eq!(engine_kind(None, true), Some(EngineKind::Player));
+        assert_eq!(
+            engine_kind(Some(false), false),
+            Some(EngineKind::Standalone)
+        );
+        assert_eq!(engine_kind(None, false), None);
+    }
+}
