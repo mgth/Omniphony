@@ -587,9 +587,10 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
 /// Taken before a write that stores only part of the running state (a
 /// targeted view write, a profile's bookkeeping), for
 /// [`write_ends_handoff`]: whether the host's state needs a handoff because
-/// the file it ran on is gone. Such a write changes neither the running
-/// profile nor the one the file has active, so a file it remakes is the one
-/// way it ends a handoff; a file that is there is not read for this.
+/// the file it ran on is gone. Such a write leaves the running profile and
+/// the one the file has active as they were, or renames both alike, so a
+/// file it remakes is the one way it ends a handoff; a file that is there is
+/// not read for this.
 pub fn handoff_before_partial_write(control: &RendererControl, path: &Path) -> bool {
     !path.exists() && live_handoff_wanted(control, path)
 }
@@ -600,8 +601,8 @@ pub fn handoff_before_partial_write(control: &RendererControl, path: &Path) -> b
 /// removed under the host, as the running profile's with the written fields
 /// alone, is such a write: the next start would run that file and drop the
 /// rest. What the write did not store is then unsaved, until a Save writes
-/// it or a switch replaces it; the caller marks it so, and its quit hands it
-/// over.
+/// it or a switch replaces it; the caller marks it so, and the host hands it
+/// over as it leaves the port (a quit, a yield).
 pub fn write_ends_handoff(control: &RendererControl, path: &Path, handoff_wanted: bool) -> bool {
     handoff_wanted && !live_handoff_wanted(control, path)
 }

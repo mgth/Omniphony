@@ -593,7 +593,9 @@ fn apply_switched_profile(
     // A file with no section for its active profile (one that holds only
     // global keys, say) runs that profile on the built-in defaults, as a
     // start on it does: those are what the callers then call saved and name
-    // it for, not the outgoing profile's settings left in place.
+    // it for, not the outgoing profile's settings left in place. Its layout
+    // is the exception, as for any section that names none: the running one
+    // is kept (`resolve_profile_layout`).
     let defaults;
     let render = match config.render.as_ref() {
         Some(render) => render,
@@ -826,6 +828,8 @@ osc_port: 9000
             control.set_meter_rate_hz(17.0);
             control.live.write().options.surround_placement =
                 renderer::live_params::SurroundPlacement::Back;
+            let running_layout = SpeakerLayout::preset("9.1.6").unwrap();
+            control.with_editable_layout(|l| *l = running_layout.clone());
             let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
             let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
             let gaintable_cache = Arc::new(GaintableCache::new());
@@ -842,6 +846,12 @@ osc_port: 9000
             assert_eq!(
                 control.live.read().options.surround_placement,
                 default_placement,
+                "reload: {reload}"
+            );
+            // Like a section that names no layout, it keeps the running one.
+            assert_eq!(
+                control.editable_layout().speaker_names(),
+                running_layout.speaker_names(),
                 "reload: {reload}"
             );
             runtime_control::persist::save_live_config(&control, None).expect("save");

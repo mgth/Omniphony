@@ -149,7 +149,8 @@ runs, or by a profile operation that names them.
   sidecar is all that has it, also when the profile went missing after the
   sidecar was written; over a file that fails to parse, the sidecar is taken
   as it was written (that file is refused until a Reload anyway). A file removed under a host that ran on it
-  is handed over too, whatever profile it ran; a host that started without a
+  is handed over too, whatever profile it ran, by a host that still holds
+  its port (one standing by handed over as it yielded, above); a host that started without a
   file hands over only what is unsaved, until a Save makes the file. A host with nothing to hand over drops the overlay it
   consumed, so a successor in the same process reads the file (unless the
   file fails to parse: the overlay is then the last state that ran, and a
@@ -165,7 +166,8 @@ runs, or by a profile operation that names them.
   profile, the value stays in the live state, which is marked unsaved, and
   the Save writes it. One that remakes a file removed under the host, as a
   profile operation's bookkeeping can, stores only part of the running
-  state: the rest is then unsaved, and handed over at the quit. A pending
+  state: the rest is then unsaved, and handed over as the host leaves the
+  port. A pending
   sidecar is amended only when it is that
   profile's: another profile's is not written at all, nor is one past its
   ten minutes, so its age, which decides whether it is still restored, stays
@@ -198,8 +200,10 @@ without a `render:` section is read, at every load, as that profile's
 `profiles` entry in `render`: a start, a reload, a handoff and the command
 line all run and write that entry. A file with no section at all for its
 active profile (global keys alone) runs it on the built-in defaults, a resume
-from standby and a Reload included, as a start does; a missing or broken file,
-whose defaults are a fallback, leaves the running settings as they are.
+from standby and a Reload included, as a start does, except for the layout:
+like a section that names none, it keeps the running one. The defaults a
+missing or broken file falls back to change no running setting on a resume or
+a Reload; the next start runs that fallback.
 
 A section that would not run (a layout file that does not load, for a switch;
 a room or a distance model a build refuses, for a switch, a resume from
