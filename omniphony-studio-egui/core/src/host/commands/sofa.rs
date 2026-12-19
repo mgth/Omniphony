@@ -130,7 +130,8 @@ pub fn browse(path: &str) -> Result<Vec<SofaEntry>, String> {
         .get(&url)
         .call()
         .map_err(|e| format!("fetch {url}: {e}"))?
-        .into_string()
+        .into_body()
+        .read_to_string()
         .map_err(|e| format!("read {url}: {e}"))?;
     Ok(parse_index(&body))
 }
@@ -548,7 +549,11 @@ pub fn download(
         .get(&url)
         .call()
         .map_err(|e| format!("fetch {url}: {e}"))?;
-    let total: Option<u64> = resp.header("Content-Length").and_then(|v| v.parse().ok());
+    let total: Option<u64> = resp
+        .headers()
+        .get("Content-Length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok());
 
     // Cached copy with the expected size → reuse, no network transfer.
     if let (Some(expected), Ok(meta)) = (total, std::fs::metadata(&dest))
@@ -558,7 +563,8 @@ pub fn download(
         return Ok(dest);
     }
 
-    let mut reader = resp.into_reader();
+    // Unbounded, unlike `read_to_string` (10 MB): a SOFA file can be larger.
+    let mut reader = resp.into_body().into_reader();
     let tmp = dest.with_extension("part");
     let mut file =
         std::fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
