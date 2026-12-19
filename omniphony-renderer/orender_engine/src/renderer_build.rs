@@ -753,6 +753,19 @@ pub fn seed_host_state(control: &RendererControl, seed: &HostStateSeed<'_>) {
     seed_runtime_state_from_render_config(control, seed.render_cfg);
 }
 
+/// The checks a render section has to pass before it replaces a running
+/// engine's ([`apply_render_config_live`]): a malformed room or distance
+/// model fails it, as it fails a build. A switch, a resume and a reload run
+/// them before they change anything, so a section that would fail is refused
+/// whole rather than half-applied under its name.
+pub fn check_render_config(render_cfg: &RenderConfig) -> Result<()> {
+    let params = SpatialRendererParams::from_render_config(Some(render_cfg));
+    parse_room_ratio(&params)?;
+    DistanceModel::from_str(&params.vbap_distance_model)
+        .map_err(|e| anyhow!("Invalid distance model: {}", e))?;
+    Ok(())
+}
+
 /// Re-apply a render config to a RUNNING engine — the live profile switch
 /// (docs/config-profiles.md). Covers the construction-path seeding minus what
 /// needs a new renderer instance (input plumbing, output device, bridge):
@@ -763,13 +776,8 @@ pub fn apply_render_config_live(
     control: &RendererControl,
     render_cfg: &RenderConfig,
 ) -> Result<()> {
+    check_render_config(render_cfg)?;
     let params = SpatialRendererParams::from_render_config(Some(render_cfg));
-    // A malformed room or distance model fails the switch, as it fails a
-    // build; both are declared options, reset and seeded with the others
-    // below.
-    parse_room_ratio(&params)?;
-    DistanceModel::from_str(&params.vbap_distance_model)
-        .map_err(|e| anyhow!("Invalid distance model: {}", e))?;
     {
         let mut live = control.live.write();
         // Absent-means-default first: the shared seeds below only assign the

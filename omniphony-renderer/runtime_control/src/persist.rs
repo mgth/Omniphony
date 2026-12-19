@@ -50,6 +50,12 @@ pub fn save_live_config(
     // A deliberate save supersedes any pending live-handoff overlay.
     commit_config(&path, &config)?;
     control.mark_clean();
+    // A host that started without a file has one now, holding this state:
+    // it is no longer running on the defaults of a missing file
+    // ([`live_handoff_wanted`] keys on it).
+    if control.config_status().as_deref() == Some(ConfigLoadStatus::Missing.as_str()) {
+        control.set_config_status(Some(ConfigLoadStatus::Loaded.as_str().into()));
+    }
 
     Ok(SaveLiveConfigResult {
         path,
@@ -309,14 +315,23 @@ pub fn save_live_config_to_path(
 /// ([`save_live_config_to_path`]): when it holds unsaved changes, and when it
 /// runs another profile than the one the file has active, which the next
 /// instance would otherwise run instead (docs/persistence-policy.md, "Which
-/// profile a write lands in"). A state running on the built-in defaults of
-/// a file that failed to parse hands over only what is unsaved.
+/// profile a write lands in"), and when the file it started on is gone,
+/// which leaves its state nowhere else. A state running on the built-in
+/// defaults of a file that failed to parse, or of a file that was missing
+/// from the start, hands over only what is unsaved.
 pub fn live_handoff_wanted(control: &RendererControl, config_path: &Path) -> bool {
     if control.config_dirty.load(Ordering::Relaxed) {
         return true;
     }
-    if control.config_status().as_deref() == Some(ConfigLoadStatus::ParseError.as_str()) {
+    let status = control.config_status();
+    if status.as_deref() == Some(ConfigLoadStatus::ParseError.as_str()) {
         return false;
+    }
+    // Removed under a host that ran on it: told apart from a host that never
+    // had one by the status it published, which a Save that makes the file
+    // updates.
+    if !config_path.exists() {
+        return status.as_deref() != Some(ConfigLoadStatus::Missing.as_str());
     }
     control.running_profile().is_some_and(|running| {
         renderer::config::Config::load_or_default(config_path).active_profile_name() != running
@@ -612,12 +627,13 @@ pub fn persist_render_fields_to_path(
     }
     renderer::config::amend_live_overlay(path, |overlay| {
         // An overlay is one profile's unsaved state, in its `render`.
-        if profile
+        let ours = profile
             .as_deref()
-            .is_none_or(|name| overlay.active_profile_name() == name)
-        {
+            .is_none_or(|name| overlay.active_profile_name() == name);
+        if ours {
             store(overlay.render.get_or_insert_with(Default::default));
         }
+        ours
     });
     placed
 }
@@ -1828,7 +1844,13 @@ mod tests {
             file.render = None;
             file.save_without_backup(&path).unwrap();
             let before = Config::load(&path).unwrap();
-            assert!(before.render.is_none());
+            assert!(
+                !std::fs::read_to_string(&path)
+                    .unwrap()
+                    .lines()
+                    .any(|l| l.starts_with("render:")),
+                "no render in the file"
+            );
             let b = yaml(before.profiles.get("b").cloned());
             let control = running(&path, "a");
             let sidecar = live_sidecar_path(&path);
@@ -1849,6 +1871,223 @@ mod tests {
             );
             let a = after.profile_render("a").unwrap();
             assert_eq!(placement(a), Some(SurroundPlacement::Back));
+        }
+    }
+
+    /// mgth/Omniphony#1083, review round 1: a restored handoff read against
+    /// the file as it is now, a file removed under a host, and a targeted
+    /// write next to another profile's handoff.
+    mod handoff_against_the_file {
+        use super::*;
+        use renderer::config::{
+            Config, clear_live_overlay_cache, live_overlay_unsaved, live_sidecar_path,
+        };
+        use renderer::live_params::ProfilesInfo;
+
+        /// `config.yaml` active on `b`, with `a` beside it, each section
+        /// naming itself in its output file, plus a top-level key this build
+        /// does not model.
+        fn a_beside_b(tag: &str) -> (renderer::test_support::TempDir, PathBuf) {
+            let (dir, path) = temp_config_path(&format!("against-file-{tag}"));
+            std::fs::write(
+                &path,
+                "top_level_future: kept\nactive_profile: b\nrender:\n  output_file: of_b\nprofiles:\n  a:\n    output_file: of_a\n",
+            )
+            .unwrap();
+            Config::load(&path).unwrap().save(&path).unwrap();
+            let _ = std::fs::remove_file(renderer::config::backup_path(&path));
+            (dir, path)
+        }
+
+        /// A clean host running `profile` of the file at `path`, which it
+        /// loaded.
+        fn clean_running(path: &Path, profile: &str) -> Arc<RendererControl> {
+            let control = crate::test_support::fixture_control();
+            control.set_config_path(path.to_path_buf());
+            control.set_config_status(Some(ConfigLoadStatus::Loaded.as_str().into()));
+            control.set_profiles_info(ProfilesInfo {
+                active: profile.to_string(),
+                names: vec!["a".into(), "b".into()],
+            });
+            control
+        }
+
+        fn hand_over(control: &Arc<RendererControl>, path: &Path) {
+            save_live_config_to_path(control, None, path, &live_sidecar_path(path))
+                .expect("handoff");
+        }
+
+        fn edit(path: &Path, change: impl FnOnce(&mut Config)) {
+            let mut config = Config::load(path).unwrap();
+            change(&mut config);
+            config.save(path).unwrap();
+        }
+
+        fn output(config: &Config, name: &str) -> Option<String> {
+            config
+                .profile_render(name)
+                .and_then(|r| r.output_file.clone())
+        }
+
+        /// A clean handoff carries which profile ran, not a copy of the
+        /// file: what the user changed in the file since (another profile
+        /// edited, one added) is what the next instance runs and what its
+        /// command line's `--save-config` writes back.
+        #[test]
+        fn a_clean_handoff_runs_the_file_as_it_is_now() {
+            let (_dir, path) = a_beside_b("now");
+            hand_over(&clean_running(&path, "a"), &path);
+            edit(&path, |config| {
+                config.profiles.get_mut("b").unwrap().output_file = Some("of_b2".into());
+                config.render.as_mut().unwrap().output_file = Some("of_b2".into());
+                config.create_profile("c").unwrap();
+                config.profiles.get_mut("a").unwrap().output_file = Some("of_a2".into());
+            });
+
+            for pass in ["consumed", "cached"] {
+                let (config, unsaved) = Config::load_or_default_with_live(&path);
+                assert!(!unsaved, "{pass}");
+                assert_eq!(config.active_profile_name(), "a", "{pass}");
+                assert_eq!(output(&config, "a").as_deref(), Some("of_a2"), "{pass}");
+                assert_eq!(output(&config, "b").as_deref(), Some("of_b2"), "{pass}");
+                assert!(config.has_profile("c"), "{pass}");
+                assert!(config.extra.contains_key("top_level_future"), "{pass}");
+                assert!(!live_overlay_unsaved(&path), "{pass}");
+            }
+            clear_live_overlay_cache(&path);
+        }
+
+        /// A clean handoff of a profile the file has lost since (deleted,
+        /// or the file gone) is the only copy of it: restored unsaved, at
+        /// every read.
+        #[test]
+        fn a_clean_handoff_of_a_profile_the_file_lost_is_unsaved() {
+            for gone in ["profile", "file"] {
+                let (_dir, path) = a_beside_b(&format!("lost-{gone}"));
+                hand_over(&clean_running(&path, "a"), &path);
+                if gone == "profile" {
+                    edit(&path, |config| {
+                        config.profiles.remove("a");
+                    });
+                } else {
+                    std::fs::remove_file(&path).unwrap();
+                }
+
+                for pass in ["consumed", "cached"] {
+                    let (config, unsaved) = Config::load_or_default_with_live(&path);
+                    assert!(unsaved, "{gone} {pass}");
+                    assert_eq!(config.active_profile_name(), "a", "{gone} {pass}");
+                    assert_eq!(
+                        output(&config, "a").as_deref(),
+                        Some("of_a"),
+                        "{gone} {pass}"
+                    );
+                    assert!(live_overlay_unsaved(&path), "{gone} {pass}");
+                }
+                clear_live_overlay_cache(&path);
+            }
+        }
+
+        /// A file removed under a clean host that ran on it, the implicit
+        /// `default` profile included, leaves the state nowhere else: it is
+        /// handed over, unsaved. A host that started without a file has
+        /// nothing to hand over, until a Save makes one.
+        #[test]
+        fn a_file_removed_under_a_clean_host_is_handed_over() {
+            let (_dir, path) = temp_config_path("removed");
+            std::fs::write(&path, "render:\n  output_file: kept\n").unwrap();
+            let control = clean_running(&path, "default");
+            assert!(!live_handoff_wanted(&control, &path), "the file runs it");
+
+            std::fs::remove_file(&path).unwrap();
+            assert!(live_handoff_wanted(&control, &path), "removed under it");
+            hand_over(&control, &path);
+            let (config, unsaved) = Config::load_or_default_with_live(&path);
+            assert!(unsaved);
+            assert_eq!(config.active_profile_name(), "default");
+            clear_live_overlay_cache(&path);
+
+            let control = clean_running(&path, "default");
+            control.set_config_status(Some(ConfigLoadStatus::Missing.as_str().into()));
+            assert!(!live_handoff_wanted(&control, &path), "never had one");
+            save_live_config(&control, None).expect("save makes the file");
+            assert_eq!(
+                control.config_status().as_deref(),
+                Some(ConfigLoadStatus::Loaded.as_str())
+            );
+            std::fs::remove_file(&path).unwrap();
+            assert!(
+                live_handoff_wanted(&control, &path),
+                "the saved one removed"
+            );
+        }
+
+        /// A file that names its active profile without a `render:` section
+        /// runs, saves and hands over that profile's entry, its own keys
+        /// included.
+        #[test]
+        fn a_render_less_active_profile_is_read_as_its_entry() {
+            let (_dir, path) = temp_config_path("render-less");
+            let text =
+                "active_profile: a\nprofiles:\n  a:\n    output_file: of_a\n    future_key: of_a\n";
+            std::fs::write(&path, text).unwrap();
+            let loaded = Config::load(&path).unwrap();
+            let render = loaded.render.clone().expect("the entry, read as render");
+            assert_eq!(render.output_file.as_deref(), Some("of_a"));
+            assert!(render.extra.contains_key("future_key"));
+
+            let control = clean_running(&path, "a");
+            control.live.write().options.surround_placement =
+                renderer::live_params::SurroundPlacement::Back;
+            control.mark_dirty();
+            hand_over(&control, &path);
+            let handed = Config::load(&live_sidecar_path(&path))
+                .unwrap()
+                .render
+                .unwrap();
+            assert_eq!(handed.output_file.as_deref(), Some("of_a"), "handoff");
+            assert!(handed.extra.contains_key("future_key"), "handoff");
+            renderer::config::discard_live_sidecar(&path);
+
+            save_live_config(&control, None).expect("save");
+            let saved = Config::load(&path).unwrap();
+            let a = saved.profile_render("a").unwrap();
+            assert_eq!(a.output_file.as_deref(), Some("of_a"), "save");
+            assert!(a.extra.contains_key("future_key"), "save");
+        }
+
+        /// A targeted write for one profile leaves another profile's handoff
+        /// as it was, its age included: an expired one stays expired.
+        #[test]
+        fn a_targeted_write_leaves_another_profiles_handoff_alone() {
+            let (_dir, path) = a_beside_b("targeted");
+            let control = clean_running(&path, "b");
+            control.mark_dirty();
+            hand_over(&control, &path);
+            let sidecar = live_sidecar_path(&path);
+            let expired = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+            std::fs::File::options()
+                .write(true)
+                .open(&sidecar)
+                .unwrap()
+                .set_modified(expired)
+                .unwrap();
+            let before = std::fs::read(&sidecar).unwrap();
+
+            assert!(persist_render_fields_to_path(&path, Some("a"), |render| {
+                render.output_file = Some("written".into());
+            }));
+
+            assert_eq!(std::fs::read(&sidecar).unwrap(), before);
+            assert_eq!(
+                std::fs::metadata(&sidecar).unwrap().modified().unwrap(),
+                expired,
+                "the expired handoff was rewritten"
+            );
+            let (config, unsaved) = Config::load_or_default_with_live(&path);
+            assert!(!unsaved, "expired, not restored");
+            assert_eq!(config.active_profile_name(), "b");
+            clear_live_overlay_cache(&path);
         }
     }
 }
