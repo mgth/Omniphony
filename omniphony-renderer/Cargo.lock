@@ -249,8 +249,14 @@ name = "audio_input"
 version = "0.8.0"
 dependencies = [
  "anyhow",
+ "audio_output",
+ "audio_rt",
+ "libc",
+ "log",
  "pipewire",
  "serde",
+ "spdif",
+ "sys",
 ]
 
 [[package]]
