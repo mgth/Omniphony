@@ -41,6 +41,15 @@ pub struct Config {
     /// from a sidecar, so this never reaches the persistent file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub live_from_parse_error: bool,
+    /// Set only in a live-handoff sidecar written from a state with nothing
+    /// unsaved, by an engine that ran another profile than the one the file
+    /// has active: the sidecar carries which profile runs, so the next
+    /// instance runs it too, and is restored clean
+    /// ([`Config::load_or_default_with_live`] reports it as not restored).
+    /// Never written to the persistent file, like
+    /// [`Config::live_from_parse_error`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live_saved: bool,
     /// Captures any top-level key not modelled above so a load → mutate
     /// → save round-trip preserves it verbatim. Without this, every
     /// embedder of the engine that triggers `persist::save_live_config`
@@ -1275,9 +1284,12 @@ impl Config {
     /// Profile `name`'s section of this file: `render` for the active one,
     /// its `profiles` entry for another. `None` when the file has no such
     /// profile, or names the active one without a `render`.
+    ///
+    /// The file's active profile named without a `render` is its `profiles`
+    /// entry, if it has one (a file edited by hand).
     pub fn profile_render(&self, name: &str) -> Option<&RenderConfig> {
         if self.active_profile_name() == name {
-            self.render.as_ref()
+            self.render.as_ref().or_else(|| self.profiles.get(name))
         } else {
             self.profiles.get(name)
         }
@@ -1290,7 +1302,7 @@ impl Config {
     /// a section, made if the file has none yet.
     pub fn profile_render_mut(&mut self, name: &str) -> Option<&mut RenderConfig> {
         if self.active_profile_name() == name {
-            Some(self.render.get_or_insert_with(Default::default))
+            Some(self.active_render_mut())
         } else {
             self.profiles.get_mut(name)
         }
@@ -1302,25 +1314,43 @@ impl Config {
     /// active profile, which is another setup.
     pub fn profile_render_or_new(&mut self, name: &str) -> &mut RenderConfig {
         if self.active_profile_name() == name {
-            return self.render.get_or_insert_with(Default::default);
+            return self.active_render_mut();
         }
         self.profiles
             .entry(name.to_string())
             .or_insert_with(|| Self::for_new_file().render.unwrap_or_default())
     }
 
+    /// The active profile's `render`, made from its `profiles` entry when
+    /// the file names it without one ([`Config::profile_render`]), else
+    /// from the defaults.
+    fn active_render_mut(&mut self) -> &mut RenderConfig {
+        if self.render.is_none() {
+            self.render = Some(
+                self.profiles
+                    .get(self.active_profile_name())
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+        }
+        self.render.get_or_insert_with(Default::default)
+    }
+
     /// Turn this file, in memory, into what a host running profile `name`
     /// hands over (the live-handoff sidecar): `render` is `name`'s section
     /// ([`Config::profile_render_or_new`]) and `active_profile` names it,
     /// while the profile the file has active stays as its `profiles` entry.
-    /// Nothing changes when the file already has `name` active.
+    /// The machine-level input plumbing is the file's, carried over as a
+    /// switch carries it ([`carry_input_plumbing`]): it is not the
+    /// profile's. Nothing changes when the file already has `name` active.
     pub fn seat_profile(&mut self, name: &str) {
         if self.active_profile_name() == name {
             return;
         }
-        self.render.get_or_insert_with(Default::default);
+        let machine = self.active_render_mut().clone();
         self.sync_active_profile();
-        let render = self.profile_render_or_new(name).clone();
+        let mut render = self.profile_render_or_new(name).clone();
+        carry_input_plumbing(&machine, &mut render);
         self.render = Some(render);
         self.active_profile = Some(name.to_string());
     }
@@ -1354,6 +1384,9 @@ impl Config {
             anyhow::bail!("profile name is empty");
         }
         if name == self.active_profile_name() {
+            // A file that names its active profile without a `render:`
+            // section runs that profile's `profiles` entry.
+            self.active_render_mut();
             return Ok(());
         }
         if !self.profiles.contains_key(name) {
@@ -1367,17 +1400,7 @@ impl Config {
             anyhow::bail!("unknown profile '{name}'");
         };
         if let Some(outgoing) = self.render.as_ref() {
-            incoming.input_mode = outgoing.input_mode.clone();
-            // An input mode only a newer build knows is kept in `extra`
-            // (`live_input` carries its own along).
-            match outgoing.extra.get("input_mode") {
-                Some(kept) => incoming.extra.insert("input_mode".into(), kept.clone()),
-                None => incoming.extra.shift_remove("input_mode"),
-            };
-            incoming.input_pipe = outgoing.input_pipe.clone();
-            incoming.live_input = outgoing.live_input.clone();
-            incoming.bridge_path = outgoing.bridge_path.clone();
-            incoming.bridge_paths = outgoing.bridge_paths.clone();
+            carry_input_plumbing(outgoing, &mut incoming);
         }
         // Who may reach the engine is the machine's too: a profile saved
         // before these were set must not close the authenticated listener,
@@ -1459,8 +1482,10 @@ impl Config {
 
     /// [`Config::load_or_default`] plus consume-once handling of the live
     /// handoff sidecar (see [`live_sidecar_path`]). Returns the config and
-    /// whether it came from a sidecar — callers should then mark the live
-    /// state dirty, since a restored overlay is by definition unsaved.
+    /// whether it came from a sidecar with unsaved state — callers should
+    /// then mark the live state dirty. A sidecar that only carries which
+    /// profile ran ([`Config::live_saved`]) is applied and reported as not
+    /// restored: what it holds is saved.
     ///
     /// The first call that finds a fresh sidecar parses it, deletes the file
     /// and caches the result for the rest of the process, so the several
@@ -1496,21 +1521,28 @@ impl Config {
             if let Some(mut cfg) = parsed {
                 cfg.take_listener_settings_from(&Self::load_or_default(path));
                 log::info!(
-                    "restored live state from {} (unsaved until an explicit save)",
-                    sidecar.display()
+                    "restored live state from {} ({})",
+                    sidecar.display(),
+                    if cfg.live_saved {
+                        "saved: it carries the profile that ran"
+                    } else {
+                        "unsaved until an explicit save"
+                    }
                 );
                 LIVE_OVERLAY
                     .lock()
                     .unwrap()
                     .insert(path.to_path_buf(), cfg.clone());
-                return (cfg, true);
+                let unsaved = !cfg.live_saved;
+                return (cfg, unsaved);
             }
         }
         let base = Self::load_or_default(path);
         if let Some(cfg) = LIVE_OVERLAY.lock().unwrap().get(path) {
             let mut cfg = cfg.clone();
             cfg.take_listener_settings_from(&base);
-            return (cfg, true);
+            let unsaved = !cfg.live_saved;
+            return (cfg, unsaved);
         }
         (base, false)
     }
@@ -1759,6 +1791,34 @@ static LIVE_OVERLAY: Mutex<BTreeMap<PathBuf, Config>> = Mutex::new(BTreeMap::new
 /// no disk access). Hosts use this to mark the restored state as unsaved.
 pub fn live_overlay_active(config_path: &Path) -> bool {
     LIVE_OVERLAY.lock().unwrap().contains_key(config_path)
+}
+
+/// Whether a consumed live overlay with unsaved state is active for
+/// `config_path`: [`live_overlay_active`], less an overlay that only carries
+/// which profile ran ([`Config::live_saved`]).
+pub fn live_overlay_unsaved(config_path: &Path) -> bool {
+    LIVE_OVERLAY
+        .lock()
+        .unwrap()
+        .get(config_path)
+        .is_some_and(|cfg| !cfg.live_saved)
+}
+
+/// Carry the machine-level input plumbing (`input_mode`, `input_pipe`,
+/// `live_input`, the bridge paths) from `from` into `to`: it belongs to the
+/// machine, not to a profile (docs/config-profiles.md).
+fn carry_input_plumbing(from: &RenderConfig, to: &mut RenderConfig) {
+    to.input_mode = from.input_mode.clone();
+    // An input mode only a newer build knows is kept in `extra`
+    // (`live_input` carries its own along).
+    match from.extra.get("input_mode") {
+        Some(kept) => to.extra.insert("input_mode".into(), kept.clone()),
+        None => to.extra.shift_remove("input_mode"),
+    };
+    to.input_pipe = from.input_pipe.clone();
+    to.live_input = from.live_input.clone();
+    to.bridge_path = from.bridge_path.clone();
+    to.bridge_paths = from.bridge_paths.clone();
 }
 
 /// The profile a host started on `config_path` runs: the handed-over

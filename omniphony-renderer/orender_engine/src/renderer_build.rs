@@ -722,8 +722,9 @@ pub fn seed_host_state(control: &RendererControl, seed: &HostStateSeed<'_>) {
     );
     record_input_path(control, seed.render_cfg);
     if let Some(path) = seed.config_path {
-        // State restored from a live-handoff sidecar is by definition unsaved.
-        if renderer::config::live_overlay_active(path) {
+        // State restored from a live-handoff sidecar is unsaved, unless the
+        // sidecar only carried which profile ran (`Config::live_saved`).
+        if renderer::config::live_overlay_unsaved(path) {
             control.mark_dirty();
         }
         control.set_config_path(path.to_path_buf());

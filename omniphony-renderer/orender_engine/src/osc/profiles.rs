@@ -233,15 +233,18 @@ pub(crate) fn handle_profile_message(
         return true;
     }
     let created_from_live = if addr == osc_contract::CONTROL_PROFILE_CREATE {
-        // From the running profile's section (what a new file starts from
-        // when the file lacks it), as the Save would write it.
-        let mut render = {
-            let mut base = config.clone();
-            base.profile_render_or_new(&running).clone()
-        };
+        // From the running profile's section, as the Save would write it;
+        // while the file lacks that profile (a handed-over one no Save has
+        // made yet), from the file's active section, as before profiles ran
+        // apart from it, or from what a new file starts from.
+        let mut render = config
+            .profile_render(&running)
+            .or(config.render.as_ref())
+            .cloned()
+            .unwrap_or_else(|| config.clone().profile_render_or_new(&running).clone());
         // Without the host amend, as a switch-in re-seeds: host-owned fields
         // (output device, live input, resampling, latency) only take effect
-        // at engine start, so the new profile keeps the file's.
+        // at engine start, so the new profile keeps its base's.
         runtime_control::persist::store_live_into_render(control, None, &mut render);
         // What the user hears includes the measured filters no Save has
         // written yet: the new profile gets files of its own, and the
@@ -1598,6 +1601,141 @@ mod tests {
             assert_eq!(running(&control), "a");
             assert_eq!(control.profiles_info().names, ["a", "b", "c"]);
             renderer::config::discard_live_sidecar(&path);
+        }
+
+        /// A clean handoff (a Save of the running profile over a file still
+        /// active on another) brings that profile up saved: a host restoring
+        /// it, and a standby resume adopting it, run it clean.
+        #[test]
+        fn a_clean_handoff_runs_its_profile_saved() {
+            let (_dir, path, control) = running_a_over_b("clean-handoff", true);
+            runtime_control::persist::save_live_config(&control, None).expect("save");
+            let sidecar = renderer::config::live_sidecar_path(&path);
+            let hand_over = || {
+                assert!(runtime_control::persist::live_handoff_wanted(
+                    &control, &path
+                ));
+                runtime_control::persist::save_live_config_to_path(&control, None, &path, &sidecar)
+                    .expect("handoff");
+            };
+
+            hand_over();
+            let host = fixture_control();
+            let (config, _) = Config::load_or_default_with_live(&path);
+            crate::renderer_build::seed_host_state(
+                &host,
+                &crate::renderer_build::HostStateSeed {
+                    config_path: Some(&path),
+                    render_cfg: config.render.as_ref(),
+                    requested_bridge_paths: &[],
+                    cadence_defaults_hz: (10.0, 10.0),
+                },
+            );
+            assert_eq!(running(&host), "a");
+            assert!(!dirty(&host), "a host restoring it");
+            renderer::config::clear_live_overlay_cache(&path);
+
+            hand_over();
+            let resumed = fixture_control();
+            resumed.set_config_path(path.clone());
+            resumed.mark_dirty();
+            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+            let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+            adopt_handoff_live_state(
+                &resumed,
+                &socket,
+                &clients,
+                &Arc::new(GaintableCache::new()),
+            );
+            assert_eq!(running(&resumed), "a");
+            assert!(!dirty(&resumed), "a standby resume adopting it");
+            assert_eq!(
+                resumed.live.read().options.surround_placement,
+                SurroundPlacement::Back
+            );
+            renderer::config::clear_live_overlay_cache(&path);
+        }
+
+        /// A file that names its active profile without a `render:` section
+        /// is switched to as that profile's `profiles` entry: its state runs
+        /// and the file gets it as `render`.
+        #[test]
+        fn a_switch_to_a_render_less_active_profile_runs_its_entry() {
+            let (_dir, path, control) = running_a_over_b("switch-render-less", true);
+            let mut config = Config::load(&path).unwrap();
+            config.render = None;
+            config.save_without_backup(&path).unwrap();
+            assert!(Config::load(&path).unwrap().render.is_none());
+
+            run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
+
+            assert_eq!(running(&control), "b");
+            assert_eq!(
+                control.live.read().options.surround_placement,
+                SurroundPlacement::Side,
+                "b's state runs"
+            );
+            assert!(!dirty(&control));
+            let after = Config::load(&path).unwrap();
+            assert_eq!(output(&after, "b").as_deref(), Some("of_b"));
+            assert_eq!(
+                after.render.and_then(|r| r.output_file).as_deref(),
+                Some("of_b")
+            );
+        }
+
+        /// While the file lacks the running profile, a create copies the
+        /// live state over the file's active section, the fields the live
+        /// state does not hold (host-owned ones) included, not over the
+        /// defaults.
+        #[test]
+        fn a_create_without_the_running_profile_starts_from_the_files_section() {
+            let (_dir, path, control) = running_a_over_b("create-absent", false);
+
+            run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["copy"]);
+
+            let after = Config::load(&path).unwrap();
+            let copy = section(&after, "copy").expect("created");
+            assert_eq!(copy.output_file.as_deref(), Some("of_b"));
+            assert_eq!(
+                copy.options.surround_placement,
+                Some(SurroundPlacement::Back)
+            );
+            assert_eq!(running(&control), "a");
+        }
+
+        /// A view write lands in the running profile's section and leaves
+        /// the config clean; while the file lacks that profile, the write
+        /// waits for the Save and the live state is unsaved until then.
+        #[test]
+        fn a_view_write_the_file_has_no_section_for_is_unsaved() {
+            for with_a in [true, false] {
+                let (_dir, path, control) =
+                    running_a_over_b(&format!("view-write-{with_a}"), with_a);
+                control.mark_clean();
+                let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+                crate::osc::dispatch::handle_control_message(
+                    &OscMessage {
+                        addr: osc_contract::CONTROL_METERING_RATE_HZ.into(),
+                        args: vec![OscType::Float(7.0)],
+                    },
+                    &crate::osc::peer::Peer::Udp(client.local_addr().unwrap()),
+                    &control,
+                    None,
+                    &mut crate::osc::dispatch::RealtimeSeqState::default(),
+                    &mut crate::osc::hrtf_upload::HrtfUpload::default(),
+                    &mut runtime_control::file_upload::FileUpload::default(),
+                    &Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+                    &Arc::new(OscClientRegistry::new(Duration::from_secs(5))),
+                    &Arc::new(GaintableCache::new()),
+                );
+
+                assert_eq!(dirty(&control), !with_a, "file has a: {with_a}");
+                let written =
+                    section(&Config::load(&path).unwrap(), "a").and_then(|a| a.meter_rate);
+                assert_eq!(written, with_a.then_some(7.0));
+            }
         }
     }
 }

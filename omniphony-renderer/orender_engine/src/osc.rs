@@ -1280,14 +1280,15 @@ impl OscSender {
         let Some(control) = self.control.as_ref() else {
             return;
         };
-        // Only unsaved changes are worth handing over; a clean state would just
-        // make the successor flag a phantom "unsaved" diff.
-        if !control.config_dirty.load(Ordering::Relaxed) {
-            return;
-        }
         let Some(path) = control.config_path.lock().as_ref().cloned() else {
             return;
         };
+        // Unsaved changes are worth handing over, and so is which profile
+        // runs when the file has another one active; a clean state of the
+        // file's own profile would hand over nothing.
+        if !runtime_control::persist::live_handoff_wanted(control, &path) {
+            return;
+        }
         let sidecar = renderer::config::live_sidecar_path(&path);
         match runtime_control::persist::save_live_config_to_path(
             control,
@@ -2618,5 +2619,62 @@ mod send_size_tests {
         let mut buf = vec![0u8; 70_000];
         let len = receiver.recv(&mut buf).expect("the datagram arrives");
         assert_eq!(len, MAX_STATE_DATAGRAM);
+    }
+}
+
+#[cfg(test)]
+mod handoff_running_profile {
+    use super::*;
+    use renderer::config::{Config, live_sidecar_path};
+    use renderer::live_params::ProfilesInfo;
+
+    /// A departing host hands its state over when it holds unsaved changes,
+    /// and also when it runs another profile than the one the file has
+    /// active, which the next instance would otherwise run instead; a clean
+    /// host of the file's own profile hands over nothing.
+    #[test]
+    fn a_departing_host_hands_over_the_profile_it_runs() {
+        let dir = renderer::test_support::TempDir::new("orender-handoff-running-profile");
+        let path = dir.join("config.yaml");
+        let mut file = Config {
+            active_profile: Some("b".into()),
+            render: Some(Default::default()),
+            ..Default::default()
+        };
+        file.profiles.insert("a".into(), Default::default());
+        file.save(&path).unwrap();
+        let sidecar = live_sidecar_path(&path);
+        for (running, dirty, handed_over) in
+            [("a", false, true), ("b", false, false), ("b", true, true)]
+        {
+            let control = renderer::test_support::fixture_control();
+            control.set_config_path(path.clone());
+            control.set_profiles_info(ProfilesInfo {
+                active: running.into(),
+                names: vec!["a".into(), "b".into()],
+            });
+            if dirty {
+                control.mark_dirty();
+            }
+            let mut sender = test_support::test_sender();
+            sender.attach_renderer_control(control);
+
+            sender.write_live_handoff_sidecar();
+
+            assert_eq!(
+                sidecar.exists(),
+                handed_over,
+                "running {running}, dirty {dirty}"
+            );
+            if handed_over {
+                let handed = Config::load(&sidecar).unwrap();
+                assert_eq!(handed.active_profile_name(), running);
+                assert_eq!(handed.live_saved, !dirty);
+            }
+            // Its drop hands over again, as a host's quit does.
+            drop(sender);
+            renderer::config::discard_live_sidecar(&path);
+            renderer::config::clear_live_overlay_cache(&path);
+        }
     }
 }

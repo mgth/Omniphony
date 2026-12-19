@@ -698,8 +698,13 @@ impl Engine {
         let t_total = std::time::Instant::now();
         let loaded_cfg = config;
         // Client-visible profiles view (active name + list), applied to the
-        // control below once it exists; see docs/config-profiles.md.
-        let profiles_info = loaded_cfg.as_ref().map(Config::profiles_info);
+        // control below once it exists; see docs/config-profiles.md. The
+        // names are the file's, which every profile operation acts on; the
+        // active one is the profile this host runs, the handed-over state's
+        // when it restored one.
+        let profiles_info = loaded_cfg
+            .as_ref()
+            .map(|loaded| host_profiles_info(config_yaml_path, loaded));
         let mut render_cfg = loaded_cfg.and_then(|c| c.render);
 
         let layout = if let Some(p) = speaker_layout_path {
@@ -1907,5 +1912,50 @@ impl Drop for DecodeWorker {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+/// The profiles view a host started on `loaded` publishes: the names of the
+/// file at `config_yaml_path`, which every profile operation acts on, with
+/// the profile `loaded` runs (a handed-over state's) as the active one.
+fn host_profiles_info(
+    config_yaml_path: Option<&Path>,
+    loaded: &Config,
+) -> renderer::live_params::ProfilesInfo {
+    match config_yaml_path {
+        Some(path) => {
+            Config::load_or_default(path).profiles_info_running(loaded.active_profile_name())
+        }
+        None => loaded.profiles_info(),
+    }
+}
+
+#[cfg(test)]
+mod running_profile_names {
+    use super::*;
+
+    /// A host started on a handed-over state lists the file's profiles, not
+    /// the handoff's copy of them, and runs the handed-over one.
+    #[test]
+    fn a_host_lists_the_files_profiles_and_runs_the_handed_over_one() {
+        let dir = renderer::test_support::TempDir::new("orender-host-profiles-info");
+        let path = dir.join("config.yaml");
+        let mut file = Config {
+            active_profile: Some("b".into()),
+            render: Some(Default::default()),
+            ..Default::default()
+        };
+        file.profiles.insert("a".into(), Default::default());
+        file.profiles.insert("new".into(), Default::default());
+        file.save(&path).unwrap();
+        let mut handed = Config::load(&path).unwrap();
+        handed.profiles.remove("new");
+        handed.seat_profile("a");
+
+        let info = host_profiles_info(Some(&path), &handed);
+
+        assert_eq!(info.active, "a");
+        assert_eq!(info.names, ["a", "b", "new"]);
+        assert_eq!(host_profiles_info(None, &handed).active, "a");
     }
 }

@@ -42,7 +42,9 @@ stand:
   render state across an engine handoff (mpv track change, standby renderer
   resuming, a `/control/restart`) for up to ten minutes. It never touches
   `config.yaml`, and what it restores comes back unsaved. It is a relay, not a
-  save. The listener settings (`osc`, `osc_rx_port`, `osc_bind`,
+  save. A host with nothing unsaved writes one only to carry which profile it
+  runs, when the file has another active (below); that one is marked
+  `live_saved` and its state comes back saved. The listener settings (`osc`, `osc_rx_port`, `osc_bind`,
   `remote_control_port`, `remote_control_bind`) are not relayed: they are the
   machine's and always come from `config.yaml`, as across a profile switch, so
   an edit to them (closing remote control, moving a port) takes effect at the
@@ -124,16 +126,24 @@ runs, or by a profile operation that names them.
   `/control/restart`) is the running profile's: it names that profile active
   and holds the live state over that profile's section, with the file's own
   active profile kept as a `profiles` entry, so the next instance runs, and
-  saves, the same profile. `--save-config` consuming such a handoff saves
+  saves, the same profile. A host with nothing unsaved hands over too when it
+  runs another profile than the file's active one (`persist::live_handoff_wanted`),
+  as after a Save of that profile: the sidecar is marked `live_saved` and the
+  next instance runs the profile clean. Past the sidecar's ten minutes, a
+  start reads the file's active profile again. The machine's input mode and
+  live input are the file's active section's, carried over as a switch
+  carries them; the pipe and bridge paths are the ones the host recorded. `--save-config` consuming such a handoff saves
   that profile, as the file's active one: the command line saves the
   configuration it resolved.
 - **A targeted view write** (recenter, calibration, the cadences) goes to the
   running profile's section, and never makes one: where the file has no such
-  profile, the value stays in the live state and the Save writes it. A
-  pending sidecar is amended only when it is that profile's.
+  profile, the value stays in the live state, which is marked unsaved, and
+  the Save writes it. A pending sidecar is amended only when it is that
+  profile's.
 - **Profile operations** are about the running profile: switching to it is
   the no-op, the profile the file has active is a target like any other,
-  create copies the live state over the running profile's section, a rename
+  create copies the live state over the running profile's section (over the
+  file's active section while the file lacks the running profile), a rename
   of the running profile keeps it running under the new name, and it cannot
   be deleted, nor can another profile be created under, or renamed to, its
   name, also where the file does not have it yet.
@@ -148,7 +158,9 @@ active, it is not what the next start reads, and a switch carries the file's
 start would read it.
 
 A control no host seeded (no profiles view set) runs no profile of its own:
-its writes follow the file's active one. Any write realigns the `profiles`
+its writes follow the file's active one. A file that names its active profile
+without a `render:` section runs that profile's `profiles` entry, which every
+write keeps. Any write realigns the `profiles`
 mirror of the file's active profile with its `render`, as before.
 
 A config read differently than it is written — one from before

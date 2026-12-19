@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use anyhow::{Result, anyhow, bail};
 use renderer::config::{ConfigLoadStatus, RenderConfig};
@@ -41,7 +42,7 @@ pub fn save_live_config(
 
     refuse_live_state_from_defaults(control, &path)?;
     let (mut config, running) = load_for_write(control, &path)?;
-    write_inline_filters(control, &path)?;
+    write_inline_filters(control, &path, &running)?;
     store_live_into_render(control, host, config.profile_render_or_new(&running));
     // A deliberate save supersedes any pending live-handoff overlay.
     commit_config(&path, &config)?;
@@ -54,24 +55,28 @@ pub fn save_live_config(
 }
 
 /// Directory, next to the config file, where a Save writes the inline
-/// correction filters of the active profile.
+/// correction filters of the profile it saves.
 pub const INLINE_FILTER_DIR: &str = "room-correction";
 
 /// Write every unsaved inline correction filter (`LiveParams::inline_filters`,
 /// a measurement client's upload) as a mono float WAV file under
-/// `room-correction/<profile>/` next to the config file at `config_path`
+/// `room-correction/<profile>/` (the profile the Save writes, the running
+/// one) next to the config file at `config_path`
 /// ([`write_inline_filter_files`]), point its speaker's `correction_filter`
 /// at it, and drop the inline filter: the speaker then plays the file, the
 /// same taps. Only the Save does this (docs/persistence-policy.md): inline
 /// filters are render state. An inline filter whose speaker no longer exists
 /// (renamed or removed) is dropped without a file. Fails before touching the
 /// layout if a file cannot be written.
-pub fn write_inline_filters(control: &RendererControl, config_path: &Path) -> Result<()> {
+pub fn write_inline_filters(
+    control: &RendererControl,
+    config_path: &Path,
+    profile: &str,
+) -> Result<()> {
     if control.live.read().inline_filters.is_empty() {
         return Ok(());
     }
-    let profile = control.profiles_info().active;
-    let written = write_inline_filter_files(control, config_path, &profile)?;
+    let written = write_inline_filter_files(control, config_path, profile)?;
     control.with_editable_layout(|layout| {
         for speaker in &mut layout.speakers {
             if let Some((_, file)) = written.iter().find(|(name, _)| *name == speaker.name) {
@@ -268,7 +273,10 @@ fn refuse_live_state_from_defaults(control: &RendererControl, path: &Path) -> Re
 /// profile active and its `render` is the live state over that profile's
 /// section of the base, whichever profile the base has active (kept as its
 /// `profiles` entry), so that the next instance runs, and saves, the profile
-/// this one ran ([`renderer::config::Config::seat_profile`]).
+/// this one ran ([`renderer::config::Config::seat_profile`]). A sidecar
+/// written from a state with nothing unsaved ([`live_handoff_wanted`]) is
+/// marked so ([`renderer::config::Config::live_saved`]): the next instance
+/// runs that profile and starts clean.
 pub fn save_live_config_to_path(
     control: &Arc<RendererControl>,
     host: Option<&dyn HostControlHandler>,
@@ -283,9 +291,30 @@ pub fn save_live_config_to_path(
     // may have fixed meanwhile: tell it this state is still the fallback.
     config.live_from_parse_error =
         control.config_status().as_deref() == Some(ConfigLoadStatus::ParseError.as_str());
+    // A parse-error fallback runs on defaults, not on anything saved.
+    config.live_saved =
+        !control.config_dirty.load(Ordering::Relaxed) && !config.live_from_parse_error;
     config.save_without_backup(out_path)?;
 
     Ok(())
+}
+
+/// Whether a host leaving `config_path` should hand its live state over
+/// ([`save_live_config_to_path`]): when it holds unsaved changes, and when it
+/// runs another profile than the one the file has active, which the next
+/// instance would otherwise run instead (docs/persistence-policy.md, "Which
+/// profile a write lands in"). A state running on the built-in defaults of
+/// a file that failed to parse hands over only what is unsaved.
+pub fn live_handoff_wanted(control: &RendererControl, config_path: &Path) -> bool {
+    if control.config_dirty.load(Ordering::Relaxed) {
+        return true;
+    }
+    if control.config_status().as_deref() == Some(ConfigLoadStatus::ParseError.as_str()) {
+        return false;
+    }
+    control.running_profile().is_some_and(|running| {
+        renderer::config::Config::load_or_default(config_path).active_profile_name() != running
+    })
 }
 
 /// Serialize the current live state into `config.render` (creating the render
@@ -493,15 +522,20 @@ fn non_identity_quat(pose: renderer::binaural::HeadPose) -> Option<[f32; 4]> {
 /// Perform targeted write-backs against the control's config file, if it has
 /// one. Best-effort: a failure is logged, never raised — the live change has
 /// already been applied, and the explicit Save still covers it.
-pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) {
+///
+/// Returns `false` when the file has no section for the running profile, so
+/// the fields wait for the Save that makes it
+/// ([`persist_render_fields_to_path`]): the caller then marks the live state
+/// unsaved, or the change would be lost on a clean quit.
+pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
     if ops.is_empty() {
-        return;
+        return true;
     }
     let Some(path) = control.config_path() else {
-        return;
+        return true;
     };
     let running = control.running_profile();
-    persist_render_fields_to_path(&path, running.as_deref(), |render| {
+    let placed = persist_render_fields_to_path(&path, running.as_deref(), |render| {
         let live = control.live.read();
         for op in ops {
             match op.store {
@@ -511,7 +545,10 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) {
         }
     });
     let what: Vec<&str> = ops.iter().map(|op| op.what).collect();
-    log::debug!("persisted {} to {}", what.join(", "), path.display());
+    if placed {
+        log::debug!("persisted {} to {}", what.join(", "), path.display());
+    }
+    placed
 }
 
 /// Targeted config write: load the existing config, let `store` set *only*
@@ -525,7 +562,9 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) {
 /// `profiles` entry. A file that has no such profile is left as it is — the
 /// value stays in the live state, and the Save, which makes the profile,
 /// writes it — while a file that does not exist is made, as that profile's.
-/// A pending overlay is amended only when it is that profile's.
+/// A pending overlay is amended only when it is that profile's. Returns
+/// `false` when the fields wait for the Save that way, and `true` otherwise
+/// (a failed write is logged, as before).
 ///
 /// The same fields are written into a pending live-handoff overlay, if there
 /// is one, rather than discarding it: the overlay holds the *other* edits the
@@ -536,8 +575,9 @@ pub fn persist_render_fields_to_path(
     path: &Path,
     running: Option<&str>,
     store: impl Fn(&mut RenderConfig),
-) {
+) -> bool {
     let loaded = renderer::config::Config::load_for_update(path);
+    let mut placed = true;
     // The profile written, in the file and in a pending overlay alike; only
     // an unseeded write over a file that does not load names none.
     let profile = running.map(str::to_string).or_else(|| {
@@ -553,6 +593,7 @@ pub fn persist_render_fields_to_path(
                 "{} has no profile '{name}': the live change waits for the Save",
                 path.display()
             );
+            placed = false;
             return Ok(());
         };
         store(render);
@@ -572,6 +613,7 @@ pub fn persist_render_fields_to_path(
             store(overlay.render.get_or_insert_with(Default::default));
         }
     });
+    placed
 }
 
 #[cfg(test)]
@@ -1453,7 +1495,7 @@ mod tests {
                     let control = running(&path, "a");
                     targeted_writes(&control);
 
-                    persist_ops(&control, &[op]);
+                    assert!(persist_ops(&control, &[op]), "{} placed", op.what);
 
                     let after = assert_b_untouched(&path, &before);
                     let a = section(&after, "a").unwrap();
@@ -1477,7 +1519,11 @@ mod tests {
                 let control = running(&path, "a");
                 targeted_writes(&control);
 
-                persist_ops(&control, &[op]);
+                assert!(
+                    !persist_ops(&control, &[op]),
+                    "{} waits: the caller marks it unsaved",
+                    op.what
+                );
                 assert_eq!(std::fs::read(&path).unwrap(), file, "{}", op.what);
 
                 save_live_config(&control, None).expect("save");
@@ -1513,6 +1559,180 @@ mod tests {
                 }
                 renderer::config::discard_live_sidecar(&path);
             }
+        }
+
+        /// The inline filters a Save writes go under the directory of the
+        /// profile it saves: the running one, or the file's active one for a
+        /// control no host seeded.
+        #[test]
+        fn the_save_writes_inline_filters_for_the_profile_it_saves() {
+            use renderer::output_correction::FilterSamples;
+            for (seeded, saved, other) in [(true, "a", "b"), (false, "b", "a")] {
+                let (_dir, path) = two_profile_file(&format!("inline-{seeded}"), "b", true);
+                let control = if seeded {
+                    running(&path, "a")
+                } else {
+                    let control = crate::test_support::fixture_control();
+                    control.set_config_path(path.clone());
+                    control
+                };
+                let name = control.editable_layout().speakers[1].name.clone();
+                let samples = Arc::new(FilterSamples::new(48_000, vec![0.5; 64], 48_000).unwrap());
+                {
+                    let mut live = control.live.write();
+                    let mut inline = std::collections::BTreeMap::new();
+                    inline.insert(name.clone(), Arc::clone(&samples));
+                    live.inline_filters = Arc::new(inline);
+                }
+
+                save_live_config(&control, None).expect("save");
+
+                let filter = control.editable_layout().speakers[1]
+                    .correction_filter
+                    .clone()
+                    .expect("the speaker plays the written file");
+                let dir = path.parent().unwrap().join(INLINE_FILTER_DIR);
+                assert_eq!(
+                    Path::new(&filter).parent(),
+                    Some(dir.join(saved).as_path()),
+                    "{filter}"
+                );
+                assert!(!dir.join(other).exists());
+            }
+        }
+
+        /// Whether the departing host hands over: unsaved changes always;
+        /// a clean state when it runs another profile than the file's
+        /// active one, and not otherwise; never a clean state running on
+        /// the defaults of a file that failed to parse.
+        #[test]
+        fn a_clean_host_hands_over_only_a_profile_the_file_does_not_run() {
+            let (_dir, path) = two_profile_file("wanted", "b", true);
+            for (profile, dirty, status, wanted) in [
+                ("a", false, None, true),
+                ("b", false, None, false),
+                ("b", true, None, true),
+                ("a", false, Some(ConfigLoadStatus::ParseError), false),
+                ("a", true, Some(ConfigLoadStatus::ParseError), true),
+            ] {
+                let control = running(&path, profile);
+                if !dirty {
+                    control.mark_clean();
+                }
+                if let Some(status) = status {
+                    control.set_config_status(Some(status.as_str().into()));
+                }
+                assert_eq!(
+                    live_handoff_wanted(&control, &path),
+                    wanted,
+                    "running {profile}, dirty {dirty}, {status:?}"
+                );
+            }
+            let unseeded = crate::test_support::fixture_control();
+            unseeded.set_config_path(path.clone());
+            assert!(!live_handoff_wanted(&unseeded, &path), "unseeded, clean");
+        }
+
+        /// After a Save of `a` over a file still active on `b`, nothing is
+        /// unsaved, yet the next instance must run `a`: the clean handoff
+        /// carries it, marked saved, and its successor starts on `a` clean.
+        /// A dirty one stays unsaved.
+        #[test]
+        fn a_clean_handoff_runs_the_profile_saved_and_clean() {
+            for dirty in [false, true] {
+                let (_dir, path) = two_profile_file(&format!("clean-handoff-{dirty}"), "b", true);
+                let control = running(&path, "a");
+                save_live_config(&control, None).expect("save");
+                if dirty {
+                    control.mark_dirty();
+                }
+                let sidecar = live_sidecar_path(&path);
+
+                save_live_config_to_path(&control, None, &path, &sidecar).expect("handoff");
+                let (next, restored) = Config::load_or_default_with_live(&path);
+
+                assert_eq!(next.active_profile_name(), "a", "dirty {dirty}");
+                assert_eq!(
+                    next.render.as_ref().and_then(placement),
+                    Some(SurroundPlacement::Back)
+                );
+                assert_eq!(restored, dirty, "unsaved only when it was");
+                let (_, restored_again) = Config::load_or_default_with_live(&path);
+                assert_eq!(restored_again, dirty, "the overlay consumed earlier");
+                assert_eq!(renderer::config::live_overlay_unsaved(&path), dirty);
+                // The mark never reaches the persistent file.
+                let file = std::fs::read_to_string(&path).unwrap();
+                assert!(!file.contains("live_saved"), "{file}");
+                renderer::config::clear_live_overlay_cache(&path);
+            }
+        }
+
+        /// The handoff carries the machine's input mode and live input from
+        /// the file's active section, as a switch does, not the running
+        /// profile's; the pipe and bridges are the ones the host recorded.
+        #[test]
+        fn the_handoff_keeps_the_machines_input_plumbing() {
+            use renderer::config::{InputModeConfig, LiveInputConfig};
+            let (_dir, path) = two_profile_file("plumbing", "b", true);
+            let mut file = Config::load(&path).unwrap();
+            let b = file.render.as_mut().unwrap();
+            b.input_mode = Some(InputModeConfig::Pipewire);
+            b.live_input = Some(LiveInputConfig {
+                node: Some("machine-node".into()),
+                ..Default::default()
+            });
+            let a = file.profiles.get_mut("a").unwrap();
+            a.input_mode = Some(InputModeConfig::Bridge);
+            file.save_without_backup(&path).unwrap();
+            let control = running(&path, "a");
+            control.set_input_path(Some("machine.pipe".into()));
+            let sidecar = live_sidecar_path(&path);
+
+            save_live_config_to_path(&control, None, &path, &sidecar).expect("handoff");
+
+            let handed = Config::load(&sidecar).unwrap();
+            let a = handed.render.as_ref().unwrap();
+            assert_eq!(a.input_mode, Some(InputModeConfig::Pipewire));
+            assert_eq!(
+                a.live_input.as_ref().and_then(|l| l.node.as_deref()),
+                Some("machine-node")
+            );
+            assert_eq!(a.input_pipe.as_deref(), Some(Path::new("machine.pipe")));
+            assert_eq!(own_key(a).as_deref(), Some("of_a"));
+            renderer::config::discard_live_sidecar(&path);
+        }
+
+        /// A file that names its active profile without a `render:` section
+        /// keeps that profile's `profiles` entry through a Save and a
+        /// handoff of another running profile.
+        #[test]
+        fn a_render_less_active_profile_keeps_its_entry() {
+            let (_dir, path) = two_profile_file("render-less", "b", true);
+            let mut file = Config::load(&path).unwrap();
+            file.render = None;
+            file.save_without_backup(&path).unwrap();
+            let before = Config::load(&path).unwrap();
+            assert!(before.render.is_none());
+            let b = yaml(before.profiles.get("b").cloned());
+            let control = running(&path, "a");
+            let sidecar = live_sidecar_path(&path);
+
+            save_live_config_to_path(&control, None, &path, &sidecar).expect("handoff");
+            let handed = Config::load(&sidecar).unwrap();
+            assert_eq!(handed.active_profile_name(), "a");
+            assert_eq!(yaml(handed.profiles.get("b").cloned()), b, "handoff");
+            renderer::config::discard_live_sidecar(&path);
+
+            save_live_config(&control, None).expect("save");
+            let after = Config::load(&path).unwrap();
+            assert_eq!(after.active_profile_name(), "b");
+            assert_eq!(
+                own_key(after.profile_render("b").expect("b kept")).as_deref(),
+                Some("of_b"),
+                "save"
+            );
+            let a = after.profile_render("a").unwrap();
+            assert_eq!(placement(a), Some(SurroundPlacement::Back));
         }
     }
 }
