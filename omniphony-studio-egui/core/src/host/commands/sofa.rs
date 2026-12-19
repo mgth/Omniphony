@@ -149,17 +149,69 @@ pub struct SofaMeta {
     /// since replaced by one of another length (a download of a newer
     /// version) is read again.
     pub file_len: u64,
+    /// The licence's class when `license` keeps only its start
+    /// ([`MAX_ATTRIBUTE_BYTES`]): that of the whole text, whose terms can be
+    /// in the part cut, unless only the part kept warns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut_license_class: Option<LicenseClass>,
+}
+
+impl SofaMeta {
+    /// The licence's [`license_class`], kept from its whole text when
+    /// [`Self::license`] keeps only its start ([`Self::cut_license_class`]).
+    pub fn license_class(&self) -> LicenseClass {
+        self.cut_license_class
+            .unwrap_or_else(|| license_class(&self.license))
+    }
+}
+
+/// What a `GLOBAL:License` attribute lets one do with a set, as the browser
+/// sorts it ([`license_class`]). A code, kept in the sidecar: the browser
+/// words it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LicenseClass {
+    /// No licence given.
+    Missing,
+    /// A licence that says there is none.
+    NoLicense,
+    /// Non-commercial, share alike (CC BY-NC-SA).
+    NonCommercialShareAlike,
+    /// Non-commercial (CC BY-NC, or a licence that says so).
+    NonCommercial,
+    /// CC0 or public domain.
+    PublicDomain,
+    /// CC BY-SA.
+    ShareAlike,
+    /// CC BY, as a link to it or its short name.
+    Attribution,
+    /// MIT.
+    Mit,
+    /// Anything else, shown as it is written (shortened to fit a row).
+    Other,
+}
+
+impl LicenseClass {
+    /// Whether the set may not simply be shipped: a restriction, or no
+    /// licence to go by.
+    pub fn warns(self) -> bool {
+        matches!(
+            self,
+            Self::Missing | Self::NoLicense | Self::NonCommercialShareAlike | Self::NonCommercial
+        )
+    }
 }
 
 /// How the attributes are read now. A sidecar written by an older reading is
 /// read again: one that found nothing (a room set, before the browser read
 /// them; any set it refused) would otherwise show no licence line for good.
-/// Raise it when a change of the reading can find attributes it missed.
+/// Raise it when a change of the reading can find attributes it missed, or
+/// when [`license_class`] changes the class of a licence: a cut one keeps
+/// the class it was given ([`SofaMeta::cut_license_class`]).
 const META_VERSION: u32 = 1;
 
-/// The most of each attribute kept, in bytes. JSON escapes a control
-/// character to six bytes, so three fields of this size always fit the
-/// sidecar's 64 KiB ([`crate::bounded_file::FileKind::SofaMeta`]): a longer
+/// The most of each attribute kept, in bytes, its closing `…` included.
+/// JSON escapes a control character to six bytes, so three fields of this
+/// size always fit the sidecar's 64 KiB ([`crate::bounded_file::FileKind::SofaMeta`]): a longer
 /// sidecar would be refused at every listing and the set read whole again.
 const MAX_ATTRIBUTE_BYTES: usize = 2048;
 
@@ -209,15 +261,22 @@ fn file_meta_with(path: &Path, read: impl Fn(&[u8]) -> Option<SofaMeta>) -> Sofa
         .ok()
         .flatten()
         .unwrap_or_default();
-    for value in [&mut meta.license, &mut meta.author, &mut meta.organization] {
-        if value.len() > MAX_ATTRIBUTE_BYTES {
-            let end = (0..=MAX_ATTRIBUTE_BYTES)
-                .rev()
-                .find(|&i| value.is_char_boundary(i))
-                .unwrap_or(0);
-            value.truncate(end);
+    // A licence that is cut keeps a class: that of its whole text, whose
+    // restrictions can come after the part kept. Unless only the part kept
+    // warns: a permissive word further on (a note that the licence text
+    // itself is in the public domain, say) would take its warning away.
+    let whole = (meta.license.len() > MAX_ATTRIBUTE_BYTES).then(|| license_class(&meta.license));
+    let cut = fit_attribute(&mut meta.license);
+    meta.cut_license_class = whole.filter(|_| cut).map(|whole| {
+        let kept = license_class(&meta.license);
+        if kept.warns() && !whole.warns() {
+            kept
+        } else {
+            whole
         }
-    }
+    });
+    fit_attribute(&mut meta.author);
+    fit_attribute(&mut meta.organization);
     meta.version = META_VERSION;
     meta.file_len = bytes.len() as u64;
     if let Ok(bytes) = serde_json::to_vec(&meta)
@@ -227,6 +286,33 @@ fn file_meta_with(path: &Path, read: impl Fn(&[u8]) -> Option<SofaMeta>) -> Sofa
         log::warn!("SOFA metadata not cached: {e}");
     }
     meta
+}
+
+/// Fit an attribute in [`MAX_ATTRIBUTE_BYTES`]: one too long loses its
+/// padding, then what still does not fit, its end marked with a `…`.
+/// Whether any of its text was cut.
+fn fit_attribute(value: &mut String) -> bool {
+    if value.len() <= MAX_ATTRIBUTE_BYTES {
+        return false;
+    }
+    // In place, and the buffer given back: a licence can be most of a
+    // file of up to a gigabyte, and the listing keeps what is read.
+    value.truncate(value.trim_end().len());
+    let padding = value.len() - value.trim_start().len();
+    value.drain(..padding);
+    if value.len() <= MAX_ATTRIBUTE_BYTES {
+        value.shrink_to_fit();
+        return false;
+    }
+    let room = MAX_ATTRIBUTE_BYTES - '…'.len_utf8();
+    let end = (0..=room)
+        .rev()
+        .find(|&i| value.is_char_boundary(i))
+        .unwrap_or(0);
+    value.truncate(end);
+    value.push('…');
+    value.shrink_to_fit();
+    true
 }
 
 /// The licensing attributes of the SOFA file in `bytes`, read from its root
@@ -270,6 +356,41 @@ fn global_attributes(bytes: &[u8]) -> Option<SofaMeta> {
         organization: get("Organization"),
         ..SofaMeta::default()
     })
+}
+
+/// The [`LicenseClass`] of a `GLOBAL:License` attribute. SOFA files embed
+/// anything from a short identifier to the full licence paragraph; the
+/// common cases are recognised by their wording, the rest is
+/// [`LicenseClass::Other`].
+pub fn license_class(raw: &str) -> LicenseClass {
+    let t = raw.trim();
+    if t.is_empty() {
+        return LicenseClass::Missing;
+    }
+    let l = t.to_ascii_lowercase();
+    let has = |xs: &[&str]| xs.iter().all(|x| l.contains(x));
+    if has(&["cc0"]) || has(&["public domain"]) {
+        return LicenseClass::PublicDomain;
+    }
+    if has(&["by-nc-sa"]) || has(&["nc-sa"]) {
+        return LicenseClass::NonCommercialShareAlike;
+    }
+    if has(&["by-nc"]) || has(&["non-commercial"]) {
+        return LicenseClass::NonCommercial;
+    }
+    if has(&["by-sa"]) {
+        return LicenseClass::ShareAlike;
+    }
+    if has(&["creativecommons", "/by/"]) || l.starts_with("cc by") || l == "cc-by" {
+        return LicenseClass::Attribution;
+    }
+    if has(&["mit license"]) || l == "mit" {
+        return LicenseClass::Mit;
+    }
+    if has(&["no license"]) {
+        return LicenseClass::NoLicense;
+    }
+    LicenseClass::Other
 }
 
 /// List the already-downloaded `.sofa` files in the cache directory. This is
@@ -1530,12 +1651,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let set = dir.path().join("set.sofa");
         std::fs::write(&set, b"read by the closure").unwrap();
-        // A two-byte character straddling the limit, then control characters.
-        let long = format!(
-            "{}é{}",
-            "a".repeat(MAX_ATTRIBUTE_BYTES - 1),
-            "\u{1}".repeat(70_000)
-        );
+        // A two-byte character straddling the room left for the `…`, then
+        // control characters.
+        let room = MAX_ATTRIBUTE_BYTES - '…'.len_utf8();
+        let long = format!("{}é{}", "a".repeat(room - 1), "\u{1}".repeat(70_000));
         let meta = file_meta_with(&set, |_| {
             Some(SofaMeta {
                 license: long.clone(),
@@ -1544,8 +1663,10 @@ mod tests {
                 ..SofaMeta::default()
             })
         });
-        assert_eq!(meta.license, "a".repeat(MAX_ATTRIBUTE_BYTES - 1));
+        // Cut before the two-byte character that would end past the room.
+        assert_eq!(meta.license, format!("{}…", "a".repeat(room - 1)));
         assert_eq!(meta.author.len(), MAX_ATTRIBUTE_BYTES);
+        assert!(meta.author.ends_with('…'));
         let sidecar = std::fs::read(set.with_extension("sofa.meta.json")).unwrap();
         let max = crate::bounded_file::FileKind::SofaMeta.max_bytes();
         assert!(sidecar.len() as u64 <= max, "{} B", sidecar.len());
@@ -1553,6 +1674,165 @@ mod tests {
         let again = file_meta_with(&set, |_| Some(read_again()));
         assert_eq!(again.license, meta.license);
         assert_eq!(again.organization, meta.organization);
+    }
+
+    /// A licence longer than what is kept of it is classified whole: a
+    /// restriction past the cut still warns, at the first reading and at
+    /// every listing the sidecar answers. One that is not cut is classified
+    /// from its text, and its sidecar holds no class.
+    #[test]
+    fn a_cut_licence_keeps_the_class_of_its_whole_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = dir.path().join("set.sofa");
+        std::fs::write(&set, b"read by the closure").unwrap();
+        let long = format!(
+            "{} Non-commercial use only.",
+            "These measurements are provided as they are. ".repeat(48)
+        );
+        assert!(long.len() > MAX_ATTRIBUTE_BYTES);
+        let meta = file_meta_with(&set, |_| {
+            Some(SofaMeta {
+                license: long.clone(),
+                ..SofaMeta::default()
+            })
+        });
+        assert!(!meta.license.contains("commercial"), "the cut kept the end");
+        assert_eq!(license_class(&meta.license), LicenseClass::Other);
+        assert_eq!(meta.license_class(), LicenseClass::NonCommercial);
+        let again = file_meta_with(&set, |_| Some(read_again()));
+        assert_eq!(again.license, meta.license);
+        assert_eq!(again.license_class(), LicenseClass::NonCommercial);
+
+        let short = dir.path().join("short.sofa");
+        std::fs::write(&short, b"read by the closure").unwrap();
+        let meta = file_meta_with(&short, |_| {
+            Some(SofaMeta {
+                license: "CC BY 4.0".into(),
+                ..SofaMeta::default()
+            })
+        });
+        assert_eq!(meta.cut_license_class, None);
+        assert_eq!(meta.license_class(), LicenseClass::Attribution);
+        let sidecar = std::fs::read_to_string(short.with_extension("sofa.meta.json")).unwrap();
+        assert!(!sidecar.contains("cut_license_class"), "{sidecar}");
+        // No licence at all, a set that could not be read included, warns.
+        assert_eq!(SofaMeta::default().license_class(), LicenseClass::Missing);
+        assert!(LicenseClass::Missing.warns());
+    }
+
+    /// A cut licence whose part kept warns keeps its warning when a word
+    /// further on would classify the whole text as free (a note that the
+    /// licence text itself is in the public domain); when both warn, the
+    /// whole text's class is kept. Padding is dropped before anything is
+    /// cut, and only from a value too long to keep.
+    #[test]
+    fn a_cut_licence_keeps_a_warning_either_part_gives() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = dir.path().join("set.sofa");
+        std::fs::write(&set, b"read by the closure").unwrap();
+        let long = format!(
+            "Licensed under CC BY-NC-SA 4.0. {} This legal code is dedicated to the \
+             public domain under CC0.",
+            "Section text. ".repeat(200)
+        );
+        assert_eq!(license_class(&long), LicenseClass::PublicDomain);
+        let meta = file_meta_with(&set, |_| {
+            Some(SofaMeta {
+                license: long.clone(),
+                ..SofaMeta::default()
+            })
+        });
+        assert!(meta.license.ends_with('…'));
+        assert_eq!(meta.license_class(), LicenseClass::NonCommercialShareAlike);
+        let again = file_meta_with(&set, |_| Some(read_again()));
+        assert_eq!(again.license_class(), LicenseClass::NonCommercialShareAlike);
+
+        // Padding is not text: a short licence padded past the limit is
+        // kept whole, and classified from its text.
+        let padded = dir.path().join("padded.sofa");
+        std::fs::write(&padded, b"read by the closure").unwrap();
+        let meta = file_meta_with(&padded, |_| {
+            Some(SofaMeta {
+                license: format!("{}CC BY 4.0{}", " ".repeat(3000), " ".repeat(3000)),
+                organization: format!("Lab{}", "\n".repeat(3000)),
+                ..SofaMeta::default()
+            })
+        });
+        assert_eq!(meta.license, "CC BY 4.0");
+        assert_eq!(meta.organization, "Lab");
+        assert_eq!(meta.cut_license_class, None);
+        assert_eq!(meta.license_class(), LicenseClass::Attribution);
+
+        // A value that fits is kept as it is, padding included, up to the
+        // limit itself.
+        let short = dir.path().join("short.sofa");
+        std::fs::write(&short, b"read by the closure").unwrap();
+        let meta = file_meta_with(&short, |_| {
+            Some(SofaMeta {
+                license: " CC0 ".into(),
+                author: format!(" {} ", "a".repeat(MAX_ATTRIBUTE_BYTES - 2)),
+                organization: "  Lab  ".into(),
+                ..SofaMeta::default()
+            })
+        });
+        assert_eq!(
+            (
+                meta.license.as_str(),
+                meta.author.as_str(),
+                meta.organization.as_str()
+            ),
+            (
+                " CC0 ",
+                format!(" {} ", "a".repeat(MAX_ATTRIBUTE_BYTES - 2)).as_str(),
+                "  Lab  "
+            )
+        );
+
+        // Both parts warn: the whole text's class, the more precise one.
+        let both = dir.path().join("both.sofa");
+        std::fs::write(&both, b"read by the closure").unwrap();
+        let meta = file_meta_with(&both, |_| {
+            Some(SofaMeta {
+                license: format!(
+                    "CC BY-NC 4.0. {} Derivatives: by-nc-sa.",
+                    "Terms. ".repeat(400)
+                ),
+                ..SofaMeta::default()
+            })
+        });
+        assert_eq!(license_class(&meta.license), LicenseClass::NonCommercial);
+        assert_eq!(meta.license_class(), LicenseClass::NonCommercialShareAlike);
+    }
+
+    /// The classifier's job is to say "you may not ship this" at a glance: the
+    /// non-commercial variants and a missing licence are the warnings, the
+    /// permissive ones are not.
+    #[test]
+    fn non_commercial_and_missing_licences_warn() {
+        use LicenseClass::*;
+        for (licence, class) in [
+            ("CC BY-NC-SA 4.0", NonCommercialShareAlike),
+            ("Creative Commons non-commercial", NonCommercial),
+            ("CC BY-NC 4.0", NonCommercial),
+            ("  ", Missing),
+            ("No license", NoLicense),
+            ("CC0", PublicDomain),
+            ("Public domain", PublicDomain),
+            ("CC BY-SA 4.0", ShareAlike),
+            ("https://creativecommons.org/licenses/by/4.0/", Attribution),
+            ("CC BY 4.0", Attribution),
+            ("cc-by", Attribution),
+            ("MIT", Mit),
+            ("Ask the lab", Other),
+        ] {
+            assert_eq!(license_class(licence), class, "{licence}");
+        }
+        for warns in [Missing, NoLicense, NonCommercialShareAlike, NonCommercial] {
+            assert!(warns.warns(), "{warns:?}");
+        }
+        for free in [PublicDomain, ShareAlike, Attribution, Mit, Other] {
+            assert!(!free.warns(), "{free:?}");
+        }
     }
 
     #[test]
