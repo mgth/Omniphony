@@ -953,6 +953,105 @@ fn a_relay_revokes_the_session_it_carries() {
     drop(bench);
 }
 
+/// What a relayed session sent whole, and the engine read and queued, is
+/// dropped when the session is revoked before it is dispatched: revoked,
+/// not merely closed (a closed connection's queue is still dispatched).
+#[test]
+fn a_relay_revocation_drops_what_the_session_queued() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("relay-revoked-queued");
+    let before = bench.control.live.read().master_gain;
+    let (mut relayed, session) = bench.relayed_session("admin", "tablet");
+
+    let hold = DispatchHold::new(session as u64);
+    relayed.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.0625)]);
+    hold.reached();
+    bench.revoke_relayed(revocation(session));
+    drop(hold);
+
+    assert!(relayed.is_disconnected(), "the session ended");
+    // Dispatched in order: once the local client's sync is answered, the
+    // held packet has been dealt with.
+    bench.local.send(osc_contract::SYNC, vec![OscType::Int(7)]);
+    bench
+        .local
+        .until(osc_contract::SYNC_ACK)
+        .expect("the dispatcher goes on");
+    assert_eq!(bench.control.live.read().master_gain, before);
+    drop(bench);
+}
+
+/// Stream connections whose packets the dispatcher stops at, each with
+/// whether it has: see [`DispatchHold`].
+static DISPATCH_HOLDS: std::sync::Mutex<Vec<(u64, bool)>> = std::sync::Mutex::new(Vec::new());
+static DISPATCH_HELD: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Called by the dispatcher with each packet it is about to dispatch: one
+/// from a held connection waits, in the dispatcher's hands, until the hold
+/// is dropped (or ten seconds, so a failed test does not wedge the others).
+pub(super) fn dispatch_hold_point(from: &super::peer::Peer) {
+    let super::peer::Peer::Tcp(peer) = from else {
+        return;
+    };
+    let id = peer.id();
+    let mut holds = DISPATCH_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(hold) = holds.iter_mut().find(|(held, _)| *held == id) else {
+        return;
+    };
+    hold.1 = true;
+    DISPATCH_HELD.notify_all();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while holds.iter().any(|(held, _)| *held == id) {
+        let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return;
+        };
+        holds = DISPATCH_HELD
+            .wait_timeout(holds, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
+/// The dispatcher stops before the next packet of stream connection `id`
+/// (a relayed session's number) until this is dropped.
+struct DispatchHold(u64);
+
+impl DispatchHold {
+    fn new(id: u64) -> Self {
+        DISPATCH_HOLDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, false));
+        Self(id)
+    }
+
+    /// Wait until the dispatcher holds a packet of the connection: read
+    /// whole, queued, and not dispatched.
+    fn reached(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut holds = DISPATCH_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        while !holds.iter().any(|&(held, at)| held == self.0 && at) {
+            let left = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("the dispatcher reaches the held connection's packet");
+            holds = DISPATCH_HELD
+                .wait_timeout(holds, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+impl Drop for DispatchHold {
+    fn drop(&mut self) {
+        DISPATCH_HOLDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(held, _)| held != self.0);
+        DISPATCH_HELD.notify_all();
+    }
+}
+
 /// The word is only taken as the first packet of a local connection, and
 /// only ends a relayed session: said by a relayed session, later on a
 /// connection, or naming another kind of connection, it changes nothing.
