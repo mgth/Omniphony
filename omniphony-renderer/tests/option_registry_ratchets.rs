@@ -44,7 +44,10 @@
 //! tripwires, not proofs: cross-checked against the registry itself where
 //! they can be, so that a scan that stops seeing what it counts fails
 //! instead of passing, and read by the reviewer of any change that lowers a
-//! count.
+//! count. An address is composed from a prefix and a literal tail within one
+//! function, or across one call (a helper taking or returning the tail), or
+//! for the count with a file-level table; a tail made by a local
+//! `macro_rules!` or held in a variable across functions is not seen.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -1191,10 +1194,18 @@ fn dedicated_addresses_named(
     // The prefixes each function names, across the core: a helper taking
     // the tail may live in another file than its callers.
     let mut helper_prefixes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // The literals each function spells, for a caller that names the
+    // prefix and takes the tail from it (`axis_tail(axis)`).
+    let mut helper_literals: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for scanned in files.values() {
         let names = addresses.names_of(scanned);
         for f in functions(scanned) {
             let prefixes = addresses.prefixes_in(scanned, &f.body, &names);
+            helper_literals.entry(f.name.clone()).or_default().extend(
+                string_literals(scanned, f.body.clone())
+                    .into_iter()
+                    .map(|(_, literal)| literal.to_owned()),
+            );
             helper_prefixes.entry(f.name).or_default().extend(prefixes);
         }
     }
@@ -1204,13 +1215,32 @@ fn dedicated_addresses_named(
         // prefix and a tail make one send (the same tail serves several
         // prefixes across a file).
         let mut found = addresses.spelled_in(&scanned, &(0..scanned.code.len()), &names);
-        for f in functions(&scanned) {
+        let functions = functions(&scanned);
+        // The literals outside every function: a file-level tail table.
+        let file_level: Vec<(usize, &str)> = string_literals(&scanned, 0..scanned.code.len())
+            .into_iter()
+            .filter(|(at, _)| !functions.iter().any(|f| f.body.contains(at)))
+            .collect();
+        for f in &functions {
             found.extend(addresses.addresses_in(&scanned, &f.body, &names));
             let literals = string_literals(&scanned, f.body.clone());
-            for callee in called_in(&scanned.code[f.body.clone()]) {
-                for prefix in helper_prefixes.get(callee).into_iter().flatten() {
+            let callees = called_in(&scanned.code[f.body.clone()]);
+            // A callee's prefix with this function's tail.
+            for callee in &callees {
+                for prefix in helper_prefixes.get(*callee).into_iter().flatten() {
                     found.extend(addresses.composed(prefix, &literals));
                 }
+            }
+            // This function's prefix with a callee's tail, or a file-level
+            // one.
+            let mut tails: Vec<(usize, &str)> = file_level.clone();
+            for callee in &callees {
+                for literal in helper_literals.get(*callee).into_iter().flatten() {
+                    tails.push((0, literal.as_str()));
+                }
+            }
+            for prefix in addresses.prefixes_in(&scanned, &f.body, &names) {
+                found.extend(addresses.composed(&prefix, &tails));
             }
         }
         let n = found
@@ -2021,8 +2051,12 @@ fn core_writes(
             ));
         }
     }
-    // A prefix a callee names, with a tail its caller spells:
-    // `diffuse("threshold")` with `fn diffuse(tail: &str)` composing it.
+    // A prefix a callee names, with a tail its caller spells
+    // (`diffuse("threshold")` with `fn diffuse(tail: &str)` composing it),
+    // and a prefix the function names with a tail a callee returns
+    // (`axis_tail(axis)`). A file-level tail table counts (see
+    // `dedicated_addresses_named`) but is not followed here: every sender of
+    // the file would seem to write every tail. Its sender fails closed.
     for (name, callees) in &calls {
         let spelled: Vec<(usize, &str)> = literals
             .get(name)
@@ -2030,12 +2064,26 @@ fn core_writes(
             .flatten()
             .map(|literal| (0, literal.as_str()))
             .collect();
-        for prefix in callees
+        let tails: Vec<(usize, &str)> = callees
+            .iter()
+            .filter_map(|callee| literals.get(callee))
+            .flatten()
+            .map(|literal| (0, literal.as_str()))
+            .collect();
+        let pairs = callees
             .iter()
             .filter_map(|callee| prefixes.get(callee))
             .flatten()
-        {
-            for address in addresses.composed(prefix, &spelled) {
+            .map(|prefix| (prefix, &spelled))
+            .chain(
+                prefixes
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .map(|prefix| (prefix, &tails)),
+            );
+        for (prefix, tails) in pairs {
+            for address in addresses.composed(prefix, tails) {
                 if let Some(key) = dedicated.get(&address) {
                     direct
                         .get_mut(name)
