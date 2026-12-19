@@ -1791,7 +1791,6 @@ pub struct VbapModelRebuildParams {
     pub spread_resolution: f32,
     pub distance_max: f32,
     pub allow_negative_z: bool,
-    pub distance_model: crate::spatial_vbap::DistanceModel,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1892,6 +1891,12 @@ pub struct RenderTopology {
     /// ([`OutputWarp::for_output`]). The live room for the editable layout,
     /// the measured room for a BRIR set's loudspeakers (`brir_layout`).
     pub room: RoomRatios,
+    /// The distance model this topology's objects are attenuated by: the one
+    /// its plan built the gain model and sampled its tables with. The
+    /// realtime path puts it on every render request, so a live change
+    /// reaches the gains with the topology that carries it, together with
+    /// the distance metric baked into that topology's model.
+    pub distance_model: crate::spatial_vbap::DistanceModel,
     /// The measured room `room` was derived from, while `brir_layout`: the
     /// box in metres and whether it is the file's or an estimate, for the
     /// state. `None` on the editable layout.
@@ -1905,7 +1910,11 @@ pub struct RenderTopology {
 }
 
 impl RenderTopology {
-    pub fn new(backend: Arc<PreparedRenderEngine>, speaker_layout: SpeakerLayout) -> Result<Self> {
+    pub fn new(
+        backend: Arc<PreparedRenderEngine>,
+        speaker_layout: SpeakerLayout,
+        distance_model: crate::spatial_vbap::DistanceModel,
+    ) -> Result<Self> {
         let num_speakers = speaker_layout.num_speakers();
         let (_, spatializable_mapping) = speaker_layout.spatializable_positions();
         let num_spatializable = spatializable_mapping.len();
@@ -1946,6 +1955,7 @@ impl RenderTopology {
             // Every construction records the room it placed the speakers
             // in (`with_room`); the cube until then.
             room: RoomRatios::UNIT,
+            distance_model,
             measured_room: None,
             grid: None,
             grid_generation: std::sync::atomic::AtomicU64::new(0),

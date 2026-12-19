@@ -98,6 +98,10 @@ struct LiveSnapshot<'a> {
     distance_diffuse_threshold: f32,
     distance_diffuse_curve: f32,
     diffuse_mirror_axes: crate::spatial_vbap::MirrorAxes,
+    /// The published topology's distance model, for the same reason as the
+    /// room: a live change lands with the rebuild that carries it
+    /// ([`RenderTopology::distance_model`]).
+    distance_model: DistanceModel,
 }
 
 /// "Mute static objects" in a block: every input channel that is not moving
@@ -251,9 +255,6 @@ pub struct SpatialRenderer {
 
     /// Sample rate for ramp time calculations
     sample_rate: u32,
-
-    /// Distance attenuation model
-    distance_model: DistanceModel,
 
     /// Enable detailed logging of object positions (ramping and movement)
     log_object_positions: bool,
@@ -656,7 +657,7 @@ impl SpatialRenderer {
             distance_diffuse_threshold: live.distance_diffuse_threshold,
             distance_diffuse_curve: live.distance_diffuse_curve,
             diffuse_mirror_axes: live.diffuse_mirror_axes,
-            distance_model: self.distance_model,
+            distance_model: live.distance_model,
         })
     }
 
@@ -1254,6 +1255,7 @@ impl SpatialRenderer {
                 distance_diffuse_threshold: g.distance_diffuse_threshold,
                 distance_diffuse_curve: g.distance_diffuse_curve,
                 diffuse_mirror_axes: g.distance_diffuse_mirror_axes,
+                distance_model: topology.distance_model,
             }
         };
         self.speaker_stage

@@ -250,6 +250,7 @@ impl SpatialRenderer {
                 },
             )),
             speaker_layout,
+            distance_model,
         )?
         // The initial live backend (`backend_id: "vbap"` below) at generation 0,
         // so an evaluation-only rebuild can re-wrap this model.
@@ -344,7 +345,6 @@ impl SpatialRenderer {
                     el_res_deg,
                     spread_resolution,
                     distance_max,
-                    distance_model,
                     allow_negative_z,
                 }),
             }),
@@ -354,7 +354,6 @@ impl SpatialRenderer {
             num_speakers,
             spread_resolution,
             sample_rate,
-            distance_model,
             log_object_positions,
             control,
         )?)
@@ -527,7 +526,6 @@ impl SpatialRenderer {
         num_speakers: usize,
         spread_resolution: f32,
         sample_rate: u32,
-        distance_model: DistanceModel,
         log_object_positions: bool,
         control: Arc<RendererControl>,
     ) -> Result<Self> {
@@ -579,7 +577,6 @@ impl SpatialRenderer {
             static_mute: None,
             far_event_warned: false,
             sample_rate,
-            distance_model,
             log_object_positions,
             loudness_gain: std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()),
             auto_gain_triggered: std::sync::atomic::AtomicBool::new(false),

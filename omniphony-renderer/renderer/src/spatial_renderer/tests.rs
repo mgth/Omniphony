@@ -6327,3 +6327,254 @@ fn speaker_output_builds_no_hrir_set_when_prepared() {
     r.prepare_speaker_stage().unwrap();
     assert_eq!(r.binaural.grid_generation(), generation);
 }
+
+/// Set a live option through the registry and land the rebuild it asks for
+/// the way the OSC dispatcher does: a topology change bumps the geometry
+/// generation, then the recompute builds and publishes the topology.
+fn set_option_and_rebuild(
+    control: &RendererControl,
+    key: &str,
+    value: crate::options::RawOptionValue<'_>,
+) {
+    let spec = crate::options::find(key).expect("declared option");
+    let batch = crate::options::apply_batch(control, &[(spec, value)]);
+    assert!(batch.results[0].is_some(), "{key} = {value:?} is accepted");
+    match batch.rebuild {
+        crate::options::Rebuild::None => return,
+        crate::options::Rebuild::Topology => control.bump_geometry_generation(),
+        crate::options::Rebuild::Evaluation => {}
+    }
+    let topology = control
+        .prepare_topology_rebuild()
+        .expect("rebuild plan")
+        .build_topology_reusing(Some(&control.active_topology()))
+        .expect("rebuild");
+    control.publish_topology(topology);
+}
+
+/// A 7.1.4 renderer in a unit room for the distance tests, on `evaluation`,
+/// building its bands on the render thread; `spec` adjusts the rest.
+fn distance_test_renderer(
+    evaluation: LiveEvaluationMode,
+    spec: impl FnOnce(RendererSpec) -> RendererSpec,
+) -> SpatialRenderer {
+    let mut r = SpatialRenderer::new(spec(RendererSpec {
+        room_ratio: [1.0, 1.0, 1.0],
+        room_ratio_rear: 1.0,
+        room_ratio_lower: 1.0,
+        initial_evaluation_mode: evaluation,
+        ..test_support::spec(SpeakerLayout::preset("7.1.4").unwrap())
+    }))
+    .unwrap();
+    r.set_synchronous_stage_builds(true);
+    if evaluation == LiveEvaluationMode::Realtime {
+        // As a host does when its config asks for it.
+        let control = r.renderer_control();
+        control.live.write().set_evaluation_mode(evaluation);
+        let topology = control
+            .prepare_topology_rebuild()
+            .expect("rebuild plan")
+            .build_topology()
+            .unwrap();
+        control.publish_topology(topology);
+    }
+    r
+}
+
+/// The last block of a quarter of a second of a steady signal on channel 0,
+/// past the gain slew: `position`, when given, is sent on the first block,
+/// and the object holds still after it.
+fn steady_block(r: &mut SpatialRenderer, position: Option<[f64; 3]>) -> Vec<f32> {
+    const BLOCK: usize = 480;
+    let pcm = vec![0.5f32; BLOCK];
+    let event = position.map(|position| SpatialChannelEvent {
+        channel_idx: 0,
+        is_bed: false,
+        gain_db: Some(0.0),
+        ramp_length: Some(0),
+        size: Some([0.0; 3]),
+        position: Some(position),
+        sample_pos: Some(0),
+        object_id: None,
+    });
+    let mut last = Vec::new();
+    for block in 0..48_000 / 4 / BLOCK {
+        let events = match &event {
+            Some(event) if block == 0 => std::slice::from_ref(event),
+            _ => &[],
+        };
+        last = r
+            .render_frame(&pcm, 1, events, Vec::new(), false)
+            .unwrap()
+            .samples;
+    }
+    last
+}
+
+/// How close a level ratio must come to the one a model gives: a table
+/// interpolates between its nodes, the realtime path does not. What the
+/// tests below compare stands 0.025 apart or more.
+fn level_tolerance(evaluation: LiveEvaluationMode) -> f64 {
+    if evaluation == LiveEvaluationMode::Realtime {
+        1e-4
+    } else {
+        5e-3
+    }
+}
+
+/// A distance model changed live is the one the objects are attenuated by,
+/// in every evaluation mode: the realtime path took it from the renderer's
+/// construction and kept it (#1063), while the precomputed tables were
+/// re-sampled with the new one. The object holds still across the changes,
+/// so nothing but the published topology tells the renderer.
+#[test]
+fn a_live_distance_model_change_reaches_the_rendered_gains() {
+    use crate::options::RawOptionValue::Str;
+    use crate::spatial_vbap::calculate_distance_attenuation;
+    // Straight ahead at half the distance to the front wall: in a unit room
+    // the distance the models read is 0.5.
+    let position = [0.0, 0.5, 0.0];
+    let attenuation = |model| f64::from(calculate_distance_attenuation(0.5, model));
+    for evaluation in [
+        LiveEvaluationMode::Realtime,
+        LiveEvaluationMode::PrecomputedCartesian,
+    ] {
+        let mut r = distance_test_renderer(evaluation, |spec| RendererSpec {
+            distance_model: DistanceModel::Linear,
+            ..spec
+        });
+        let control = r.renderer_control();
+        // Every topology records the model, the one a renderer is built
+        // with included, though only the realtime path reads it.
+        assert_eq!(
+            control.active_topology().distance_model,
+            DistanceModel::Linear,
+            "{evaluation:?}"
+        );
+        let level = |r: &mut SpatialRenderer, position| energy(&steady_block(r, position)).sqrt();
+        let started = level(&mut r, Some(position));
+        set_option_and_rebuild(&control, "vbap_distance_model", Str("none"));
+        let unattenuated = level(&mut r, None);
+        assert!(unattenuated > 1.0, "{evaluation:?}: the object is heard");
+        let mut levels = vec![("linear at start-up", DistanceModel::Linear, started)];
+        for (name, model) in [
+            ("linear", DistanceModel::Linear),
+            ("quadratic", DistanceModel::Quadratic),
+            ("inverse-square", DistanceModel::InverseSquare),
+            ("none", DistanceModel::None),
+        ] {
+            set_option_and_rebuild(&control, "vbap_distance_model", Str(name));
+            levels.push((name, model, level(&mut r, None)));
+        }
+        for (name, model, level) in levels {
+            let ratio = level / unattenuated;
+            let expected = attenuation(model);
+            assert!(
+                (ratio - expected).abs() < level_tolerance(evaluation),
+                "{evaluation:?}, {name}: level ratio {ratio}, expected {expected}"
+            );
+        }
+    }
+}
+
+/// The metric the distance model measures with, changed live, is the one
+/// the objects are attenuated by: it is baked into the gain model, which a
+/// topology change must rebuild rather than reuse.
+#[test]
+fn a_live_distance_metric_change_reaches_the_rendered_gains() {
+    use crate::options::RawOptionValue::Str;
+    // 0.559 away for the sphere, 0.5 for the cube. Off the diagonal, where
+    // the cube's distance has a kink a table would interpolate across.
+    let position = [0.5, 0.25, 0.0];
+    let linear = |distance: f64| 1.0 / (1.0 + distance);
+    for evaluation in [
+        LiveEvaluationMode::Realtime,
+        LiveEvaluationMode::PrecomputedCartesian,
+    ] {
+        let mut r = distance_test_renderer(evaluation, |spec| RendererSpec {
+            distance_model: DistanceModel::Linear,
+            ..spec
+        });
+        let control = r.renderer_control();
+        let level = |r: &mut SpatialRenderer, position| energy(&steady_block(r, position)).sqrt();
+        let spherical = level(&mut r, Some(position));
+        set_option_and_rebuild(&control, "distance_model_metric", Str("chebyshev"));
+        let chebyshev = level(&mut r, None);
+        set_option_and_rebuild(&control, "vbap_distance_model", Str("none"));
+        let unattenuated = level(&mut r, None);
+        for (name, level, expected) in [
+            ("spherical", spherical, linear(0.3125f64.sqrt())),
+            ("chebyshev", chebyshev, linear(0.5)),
+        ] {
+            let ratio = level / unattenuated;
+            assert!(
+                (ratio - expected).abs() < level_tolerance(evaluation),
+                "{evaluation:?}, {name}: level ratio {ratio}, expected {expected}"
+            );
+        }
+    }
+}
+
+/// The distance diffuse set live renders as it does when the renderer is
+/// built with it: no part of it is kept from the construction.
+#[test]
+fn a_live_distance_diffuse_change_renders_as_if_configured_at_start_up() {
+    use crate::options::RawOptionValue::{Bool, Number};
+    // Inside the threshold, off the axes: the mirrored blend is heard.
+    let position = [0.2, 0.3, 0.0];
+    let (threshold, curve) = (0.8, 2.0);
+    for evaluation in [
+        LiveEvaluationMode::Realtime,
+        LiveEvaluationMode::PrecomputedCartesian,
+    ] {
+        let mut live = distance_test_renderer(evaluation, |spec| spec);
+        let control = live.renderer_control();
+        let dry = steady_block(&mut live, Some(position));
+        set_option_and_rebuild(&control, "distance_diffuse", Bool(true));
+        set_option_and_rebuild(&control, "distance_diffuse_threshold", Number(threshold));
+        set_option_and_rebuild(&control, "distance_diffuse_curve", Number(curve));
+        let changed = steady_block(&mut live, None);
+
+        let configured = |enabled: bool, threshold: f64, curve: f64| {
+            let mut r = distance_test_renderer(evaluation, |spec| RendererSpec {
+                distance_diffuse: enabled,
+                distance_diffuse_threshold: threshold as f32,
+                distance_diffuse_curve: curve as f32,
+                ..spec
+            });
+            steady_block(&mut r, Some(position))
+        };
+        let expected = configured(true, threshold, curve);
+
+        let max_diff = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        // Each setting is heard on its own, or the comparison would not
+        // tell whether it was taken.
+        let defaults = test_support::spec(SpeakerLayout::preset("7.1.4").unwrap());
+        for (setting, other) in [
+            ("enabled", dry),
+            (
+                "threshold",
+                configured(true, f64::from(defaults.distance_diffuse_threshold), curve),
+            ),
+            (
+                "curve",
+                configured(true, threshold, f64::from(defaults.distance_diffuse_curve)),
+            ),
+        ] {
+            assert!(
+                max_diff(&other, &expected) > 1e-3,
+                "{evaluation:?}: the diffuse {setting} must change the render"
+            );
+        }
+        assert!(
+            max_diff(&changed, &expected) < 1e-5,
+            "{evaluation:?}: set live, the diffuse renders as configured: max diff {}",
+            max_diff(&changed, &expected)
+        );
+    }
+}

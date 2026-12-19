@@ -492,10 +492,14 @@ impl TopologyBuildPlan {
         } else {
             wrap_unsampled_engine(model, effective_mode)
         };
-        let mut topology = RenderTopology::new(Arc::new(engine), self.layout.clone())?
-            .with_model_origin(self.geometry_generation, &self.backend_id)
-            .with_room(self.room)
-            .with_grid(self.grid, self.grid_generation);
+        let mut topology = RenderTopology::new(
+            Arc::new(engine),
+            self.layout.clone(),
+            self.evaluation_build_config.request_template.distance_model,
+        )?
+        .with_model_origin(self.geometry_generation, &self.backend_id)
+        .with_room(self.room)
+        .with_grid(self.grid, self.grid_generation);
         topology.brir_layout = self.brir_layout;
         topology.measured_room = self.measured_room.clone();
         smoke_test_engine(
@@ -1875,7 +1879,6 @@ mod tests {
                     spread_resolution: 0.25,
                     distance_max: 1.0,
                     allow_negative_z: true,
-                    distance_model: DistanceModel::default(),
                 }),
             }),
             registry: &registry,
@@ -2124,7 +2127,6 @@ mod tests {
                     spread_resolution: 0.25,
                     distance_max: 1.0,
                     allow_negative_z: true,
-                    distance_model: DistanceModel::default(),
                 }),
             }),
             registry: &registry,
