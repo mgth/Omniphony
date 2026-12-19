@@ -257,6 +257,8 @@ impl SpatialRenderer {
         // The room the speakers were placed in above, which the objects
         // pan in.
         .with_room(room)
+        // The distance model the gain model above was decorated for.
+        .with_distance_model(distance_model)
         // The grid the live params below describe, so a grid request can
         // take this topology back as it is (`crate::evaluation_grid`).
         .with_grid(
@@ -354,7 +356,6 @@ impl SpatialRenderer {
             num_speakers,
             spread_resolution,
             sample_rate,
-            distance_model,
             log_object_positions,
             control,
         )?)
@@ -527,7 +528,6 @@ impl SpatialRenderer {
         num_speakers: usize,
         spread_resolution: f32,
         sample_rate: u32,
-        distance_model: DistanceModel,
         log_object_positions: bool,
         control: Arc<RendererControl>,
     ) -> Result<Self> {
@@ -579,7 +579,6 @@ impl SpatialRenderer {
             static_mute: None,
             far_event_warned: false,
             sample_rate,
-            distance_model,
             log_object_positions,
             loudness_gain: std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()),
             auto_gain_triggered: std::sync::atomic::AtomicBool::new(false),

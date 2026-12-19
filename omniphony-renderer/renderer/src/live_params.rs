@@ -1892,6 +1892,12 @@ pub struct RenderTopology {
     /// ([`OutputWarp::for_output`]). The live room for the editable layout,
     /// the measured room for a BRIR set's loudspeakers (`brir_layout`).
     pub room: RoomRatios,
+    /// The distance model this topology's objects are attenuated by: the one
+    /// its plan built the gain model and sampled its tables with. The
+    /// realtime path puts it on every render request, so a live change
+    /// reaches the gains with the topology that carries it, together with
+    /// the distance metric baked into that topology's model.
+    pub distance_model: crate::spatial_vbap::DistanceModel,
     /// The measured room `room` was derived from, while `brir_layout`: the
     /// box in metres and whether it is the file's or an estimate, for the
     /// state. `None` on the editable layout.
@@ -1946,6 +1952,8 @@ impl RenderTopology {
             // Every construction records the room it placed the speakers
             // in (`with_room`); the cube until then.
             room: RoomRatios::UNIT,
+            // Recorded the same way (`with_distance_model`); none until then.
+            distance_model: crate::spatial_vbap::DistanceModel::None,
             measured_room: None,
             grid: None,
             grid_generation: std::sync::atomic::AtomicU64::new(0),
@@ -1956,6 +1964,13 @@ impl RenderTopology {
     /// objects pan in (chaining helper; see [`Self::room`]).
     pub fn with_room(mut self, room: RoomRatios) -> Self {
         self.room = room;
+        self
+    }
+
+    /// Record the distance model this topology's objects are attenuated by
+    /// (chaining helper; see [`Self::distance_model`]).
+    pub fn with_distance_model(mut self, model: crate::spatial_vbap::DistanceModel) -> Self {
+        self.distance_model = model;
         self
     }
 

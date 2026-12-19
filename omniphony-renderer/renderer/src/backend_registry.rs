@@ -495,6 +495,7 @@ impl TopologyBuildPlan {
         let mut topology = RenderTopology::new(Arc::new(engine), self.layout.clone())?
             .with_model_origin(self.geometry_generation, &self.backend_id)
             .with_room(self.room)
+            .with_distance_model(self.evaluation_build_config.request_template.distance_model)
             .with_grid(self.grid, self.grid_generation);
         topology.brir_layout = self.brir_layout;
         topology.measured_room = self.measured_room.clone();
