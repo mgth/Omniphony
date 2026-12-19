@@ -190,7 +190,8 @@ from is offered first); then the code, the link with a Copy button, its QR
 code for a phone or a tablet, and the time it has left; and the paired
 clients, each with Revoke. A code for a name no device holds can be
 withdrawn; one for a paired name replaces that device once used, and is
-taken back only by revoking the name.
+taken back only by revoking the name. On Windows the Start menu's
+*Omniphony - pair a device* opens Studio on that section (`--pair-device`).
 It sends the same `/omniphony/pair/begin`, `list` and `revoke` as
 `orender pair`, over its own loopback connection, asks the list before each
 code, and names the engine it pairs with: the Windows service, a player's
