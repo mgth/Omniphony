@@ -561,10 +561,12 @@ fn non_identity_quat(pose: renderer::binaural::HeadPose) -> Option<[f32; 4]> {
 /// one. Best-effort: a failure is logged, never raised — the live change has
 /// already been applied, and the explicit Save still covers it.
 ///
-/// Returns `false` when the file has no section for the running profile, so
-/// the fields wait for the Save that makes it
-/// ([`persist_render_fields_to_path`]): the caller then marks the live state
-/// unsaved, or the change would be lost on a clean quit.
+/// Returns `false` when the change is not saved by this write, and the
+/// caller then marks the live state unsaved, or it would be lost on a clean
+/// quit: when the file has no section for the running profile, so the fields
+/// wait for the Save that makes it ([`persist_render_fields_to_path`]), and
+/// when the write ends a handoff the rest of the state still needed
+/// ([`write_ends_handoff`]).
 pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
     if ops.is_empty() {
         return true;
@@ -573,6 +575,7 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
         return true;
     };
     let running = control.running_profile();
+    let handoff_wanted = handoff_before_partial_write(control, &path);
     let placed = persist_render_fields_to_path(&path, running.as_deref(), |render| {
         let live = control.live.read();
         for op in ops {
@@ -587,7 +590,30 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
         note_config_written(control);
         log::debug!("persisted {} to {}", what.join(", "), path.display());
     }
-    placed
+    placed && !write_ends_handoff(control, &path, handoff_wanted)
+}
+
+/// Taken before a write that stores only part of the running state (a
+/// targeted view write, a profile's bookkeeping), for
+/// [`write_ends_handoff`]: whether the host's state needs a handoff because
+/// the file it ran on is gone. Such a write leaves the running profile and
+/// the one the file has active as they were, or renames both alike, so a
+/// file it remakes is the one way it ends a handoff; a file that is there is
+/// not read for this.
+pub fn handoff_before_partial_write(control: &RendererControl, path: &Path) -> bool {
+    !path.exists() && live_handoff_wanted(control, path)
+}
+
+/// Whether a write that stores only part of the running state has just
+/// ended the handoff that state needed: `handoff_wanted` is
+/// [`handoff_before_partial_write`] from before the write. Remaking a file
+/// removed under the host, as the running profile's with the written fields
+/// alone, is such a write: the next start would run that file and drop the
+/// rest. What the write did not store is then unsaved, until a Save writes
+/// it or a switch replaces it; the caller marks it so, and the host hands it
+/// over as it leaves the port (a quit, a yield).
+pub fn write_ends_handoff(control: &RendererControl, path: &Path, handoff_wanted: bool) -> bool {
+    handoff_wanted && !live_handoff_wanted(control, path)
 }
 
 /// Targeted config write: load the existing config, let `store` set *only*
@@ -2138,6 +2164,43 @@ mod tests {
                 Some(ConfigLoadStatus::Loaded.as_str()),
                 "view write"
             );
+        }
+
+        /// A view write that remakes a file removed under a clean host that
+        /// ran on it stores its own fields alone: the rest of the running
+        /// state is not in that file, so the write does not count as saved
+        /// (the caller marks the state unsaved), and the quit hands it over.
+        /// A view write that ends nothing is saved as before.
+        #[test]
+        fn a_view_write_that_remakes_a_removed_file_leaves_the_rest_unsaved() {
+            let (_dir, path) = temp_config_path("remade");
+            std::fs::write(&path, "render:\n  output_file: kept\n").unwrap();
+            let control = clean_running(&path, "default");
+            control.set_meter_rate_hz(7.0);
+            assert!(
+                persist_ops(&control, &[PersistOp::METER_RATE]),
+                "ends nothing"
+            );
+
+            std::fs::remove_file(&path).unwrap();
+            control.set_meter_rate_hz(17.0);
+            control.set_diag_rate_hz(3.0);
+            assert!(
+                !persist_ops(&control, &[PersistOp::DIAG_RATE]),
+                "the write left the rest unsaved"
+            );
+            let remade = Config::load(&path).expect("the write made the file");
+            assert_eq!(remade.render.as_ref().and_then(|r| r.meter_rate), None);
+            // As the OSC dispatch does with a write that is not saved.
+            control.mark_dirty();
+            assert!(live_handoff_wanted(&control, &path));
+            hand_over(&control, &path);
+            let (handed, unsaved) = Config::load_or_default_with_live(&path);
+            assert!(unsaved);
+            let render = handed.render.unwrap();
+            assert_eq!(render.meter_rate, Some(17.0));
+            assert_eq!(render.diag_rate, Some(3.0));
+            clear_live_overlay_cache(&path);
         }
 
         /// A file that names its active profile without a `render:` section

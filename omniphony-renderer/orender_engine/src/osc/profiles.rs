@@ -291,6 +291,7 @@ pub(crate) fn handle_profile_message(
     // overlay (the outgoing profile's unsaved edits) goes with it. The others
     // leave those edits pending: the overlay gets the same bookkeeping, or a
     // handoff would bring the old profile list back.
+    let handoff_wanted = runtime_control::persist::handoff_before_partial_write(control, &path);
     let written = if is_switch {
         runtime_control::persist::commit_config(&path, &config)
     } else {
@@ -332,10 +333,18 @@ pub(crate) fn handle_profile_message(
     };
     if !is_switch {
         control.set_profiles_info(config.profiles_info_running(&running));
+        // Bookkeeping that remakes a file removed under the host stores the
+        // profile list, not the running state: that is unsaved now.
+        if runtime_control::persist::write_ends_handoff(control, &path, handoff_wanted) {
+            control.mark_dirty();
+            broadcast_int(socket, clients, osc_contract::STATE_CONFIG_SAVED, 0);
+        }
     }
 
     if is_switch {
-        if let Err(e) = apply_switched_profile(&config, control, socket, clients, gaintable_cache) {
+        if let Err(e) =
+            apply_switched_profile(&config, true, control, socket, clients, gaintable_cache)
+        {
             // Preflighted above, so not expected: the live state is still the
             // one it was, not the file's, and is not marked as saved.
             let message = format!("profile switch '{name}' not applied: {e}");
@@ -454,7 +463,14 @@ pub(crate) fn adopt_handoff_live_state(
     // A section that would not run changes nothing ([`apply_switched_profile`]
     // checks it first): it is not adopted under its name, and this instance
     // keeps what it ran, its save flag included.
-    if let Err(e) = apply_switched_profile(&config, control, socket, clients, gaintable_cache) {
+    if let Err(e) = apply_switched_profile(
+        &config,
+        status.read_a_file(),
+        control,
+        socket,
+        clients,
+        gaintable_cache,
+    ) {
         log::error!("standby resume: the handed-over state was not adopted: {e}");
         broadcast_string(
             socket,
@@ -520,7 +536,14 @@ pub(crate) fn reload_config_in_place(
     // A file whose section would not run changes nothing, the pending
     // handoff included ([`apply_switched_profile`] checks it first): the
     // reload is refused and the live state stays.
-    if let Err(e) = apply_switched_profile(&config, control, socket, clients, gaintable_cache) {
+    if let Err(e) = apply_switched_profile(
+        &config,
+        status.read_a_file(),
+        control,
+        socket,
+        clients,
+        gaintable_cache,
+    ) {
         let message = format!("reload refused: {e}");
         log::error!("OSC reload_config: {message}");
         broadcast_string(
@@ -554,16 +577,37 @@ pub(crate) fn reload_config_in_place(
 /// construction seeds, and kick the background topology rebuild. Audio keeps
 /// playing on the previous topology until the rebuilt one is published; a
 /// rebuild failure surfaces through the standard recompute_error broadcast.
+///
+/// `from_file`: whether `config` is a file's, read as it is. A file with no
+/// section for its active profile then runs that profile on the defaults;
+/// the defaults a missing or broken file falls back to leave the running
+/// settings (a command line's included) as they are.
 fn apply_switched_profile(
     config: &renderer::config::Config,
+    from_file: bool,
     control: &Arc<RendererControl>,
     socket: &Arc<UdpSocket>,
     clients: &Arc<OscClientRegistry>,
     gaintable_cache: &Arc<GaintableCache>,
 ) -> anyhow::Result<()> {
+    // A file with no section for its active profile (one that holds only
+    // global keys, say) runs that profile on the built-in defaults, as a
+    // start on it does: those are what the callers then call saved and name
+    // it for, not the outgoing profile's settings left in place. Its layout
+    // is the exception, as for any section that names none: the running one
+    // is kept (`resolve_profile_layout`).
+    let defaults;
+    let render = match config.render.as_ref() {
+        Some(render) => Some(render),
+        None if from_file => {
+            defaults = renderer::config::RenderConfig::default();
+            Some(&defaults)
+        }
+        None => None,
+    };
     // Nothing changes for a section that would not run: the callers then keep
     // the running profile's name and leave the state unsaved.
-    if let Some(render) = config.render.as_ref() {
+    if let Some(render) = render {
         crate::renderer_build::check_render_config(render)?;
     }
 
@@ -574,7 +618,7 @@ fn apply_switched_profile(
     // (`SubstituteLayout`). A section without a layout of its own keeps the
     // one playing, which stands in for the host's own file where that did
     // not load; a layout that loads is the section's again.
-    let (new_layout, substitute) = match resolve_profile_layout(config.render.as_ref()) {
+    let (new_layout, substitute) = match resolve_profile_layout(render) {
         Ok(Some(layout)) => (Some(layout), None),
         Ok(None) => (
             None,
@@ -587,17 +631,14 @@ fn apply_switched_profile(
             (
                 None,
                 Some(renderer::live_params::SubstituteLayout {
-                    link: config
-                        .render
-                        .as_ref()
-                        .and_then(|r| r.speaker_layout.clone()),
+                    link: render.and_then(|r| r.speaker_layout.clone()),
                     reason: e.to_string(),
                 }),
             )
         }
     };
     control.set_layout_substitute(substitute);
-    let Some(render) = config.render.as_ref() else {
+    let Some(render) = render else {
         return Ok(());
     };
     if let Some(layout) = new_layout {
@@ -778,6 +819,114 @@ mod tests {
         assert_eq!(control.config_status().as_deref(), Some("loaded"));
 
         renderer::config::discard_live_sidecar(&path);
+    }
+
+    /// A file with no section for the profile it has active (global keys
+    /// alone) runs that profile on the built-in defaults: a resume or a
+    /// reload that adopts it under its name and calls it saved runs those,
+    /// not the outgoing profile's settings, so a later Save cannot write
+    /// those into it.
+    #[test]
+    fn adopting_a_profile_without_a_section_runs_the_defaults() {
+        let fresh = fixture_control();
+        let default_rate = fresh.meter_rate_hz();
+        let default_placement = fresh.live.read().options.surround_placement;
+        for reload in [false, true] {
+            let dir = TempDir::new(&format!("orender-adopt-no-section-{reload}"));
+            let path = dir.join("config.yaml");
+            std::fs::write(
+                &path,
+                "active_profile: b
+osc_port: 9000
+",
+            )
+            .unwrap();
+            let control = fixture_control();
+            control.set_config_path(path.clone());
+            control.set_config_status(Some("loaded".into()));
+            control.set_profiles_info(renderer::live_params::ProfilesInfo {
+                active: "a".into(),
+                names: vec!["a".into()],
+            });
+            control.set_meter_rate_hz(17.0);
+            control.live.write().options.surround_placement =
+                renderer::live_params::SurroundPlacement::Back;
+            let running_layout = SpeakerLayout::preset("9.1.6").unwrap();
+            control.with_editable_layout(|l| *l = running_layout.clone());
+            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+            let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+            let gaintable_cache = Arc::new(GaintableCache::new());
+
+            if reload {
+                reload_config_in_place(&control, None, &socket, &clients, &gaintable_cache);
+            } else {
+                adopt_handoff_live_state(&control, &socket, &clients, &gaintable_cache);
+            }
+
+            assert_eq!(control.profiles_info().active, "b", "reload: {reload}");
+            assert!(!control.config_dirty.load(Ordering::Relaxed));
+            assert_eq!(control.meter_rate_hz(), default_rate, "reload: {reload}");
+            assert_eq!(
+                control.live.read().options.surround_placement,
+                default_placement,
+                "reload: {reload}"
+            );
+            // Like a section that names no layout, it keeps the running one.
+            assert_eq!(
+                control.editable_layout().speaker_names(),
+                running_layout.speaker_names(),
+                "reload: {reload}"
+            );
+            runtime_control::persist::save_live_config(&control, None).expect("save");
+            let b = Config::load(&path).unwrap().profile_render("b").cloned();
+            assert_ne!(
+                b.and_then(|b| b.meter_rate),
+                Some(17.0),
+                "the outgoing rate was saved into b (reload: {reload})"
+            );
+
+            // No file to read: the defaults it falls back to leave the
+            // running settings (a command line's) as they are.
+            std::fs::remove_file(&path).unwrap();
+            control.set_meter_rate_hz(17.0);
+            if reload {
+                reload_config_in_place(&control, None, &socket, &clients, &gaintable_cache);
+            } else {
+                adopt_handoff_live_state(&control, &socket, &clients, &gaintable_cache);
+            }
+            assert_eq!(control.meter_rate_hz(), 17.0, "no file (reload: {reload})");
+        }
+    }
+
+    /// Bookkeeping on a file removed under a clean host remakes it with the
+    /// profile list alone: the running state is not in it, so it is unsaved
+    /// from then on, and handed over at the quit rather than lost.
+    #[test]
+    fn bookkeeping_that_remakes_a_removed_file_leaves_the_state_unsaved() {
+        let dir = TempDir::new("orender-bookkeeping-remakes-file");
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, "render:\n  output_file: kept\n").unwrap();
+        let control = fixture_control();
+        control.set_config_path(path.clone());
+        control.set_config_status(Some("loaded".into()));
+        control.set_profiles_info(Config::load(&path).unwrap().profiles_info());
+        control.set_meter_rate_hz(17.0);
+        std::fs::remove_file(&path).unwrap();
+
+        run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["c"]);
+
+        assert!(path.exists(), "the operation made the file");
+        assert!(control.config_dirty.load(Ordering::Relaxed), "unsaved");
+        assert!(runtime_control::persist::live_handoff_wanted(
+            &control, &path
+        ));
+        let sidecar = renderer::config::live_sidecar_path(&path);
+        runtime_control::persist::save_live_config_to_path(&control, None, &path, &sidecar)
+            .unwrap();
+        let (handed, unsaved) = Config::load_or_default_with_live(&path);
+        assert!(unsaved);
+        assert_eq!(handed.render.and_then(|r| r.meter_rate), Some(17.0));
+        renderer::config::clear_live_overlay_cache(&path);
     }
 
     /// A config holding two profiles, "a" (active) and "b", both 7.1.4 with

@@ -44,11 +44,21 @@ stand:
   `config.yaml`, and what it restores comes back unsaved. It is a relay, not a
   save. A host with nothing unsaved writes one only to carry which profile it
   runs, when the file has another active (below); that one is marked
-  `live_saved` and its state comes back saved. The listener settings (`osc`, `osc_rx_port`, `osc_bind`,
-  `remote_control_port`, `remote_control_bind`) are not relayed: they are the
-  machine's and always come from `config.yaml`, as across a profile switch, so
-  an edit to them (closing remote control, moving a port) takes effect at the
-  first restart.
+  `live_saved` and its state comes back saved. The engine that gives its OSC
+  port up writes it before the port is released, once, with everything its
+  listener accepted until then: whoever takes the port reads it and owns the
+  live state from there, so the previous owner does not write it again when it
+  is torn down later (a track change creates the new engine before it destroys
+  the old one), nor when it stands by again or is torn down while standing by.
+  That early write is for a successor that asks for the same port; one that
+  binds another port, or reads its configuration before it binds, gets the
+  write the departing engine makes at its teardown. A successor that could not
+  wait that long reads without the handoff, and the late sidecar is consumed
+  by a later read (whether to drop or adopt it instead: #1098). The listener
+  settings (`osc`, `osc_rx_port`, `osc_bind`, `remote_control_port`,
+  `remote_control_bind`) are not relayed: they are the machine's and always
+  come from `config.yaml`, as across a profile switch, so an edit to them
+  (closing remote control, moving a port) takes effect at the first restart.
 - **A config file created by a write records `render.osc: true`.** With no
   config file, the engine embedded in a player runs with OSC on, so Studio can
   find it; a file without the key means off. Every write starts from
@@ -139,7 +149,8 @@ runs, or by a profile operation that names them.
   sidecar is all that has it, also when the profile went missing after the
   sidecar was written; over a file that fails to parse, the sidecar is taken
   as it was written (that file is refused until a Reload anyway). A file removed under a host that ran on it
-  is handed over too, whatever profile it ran; a host that started without a
+  is handed over too, whatever profile it ran, by a host that still holds
+  its port (one standing by handed over as it yielded, above); a host that started without a
   file hands over only what is unsaved, until a Save makes the file. A host with nothing to hand over drops the overlay it
   consumed, so a successor in the same process reads the file (unless the
   file fails to parse: the overlay is then the last state that ran, and a
@@ -153,7 +164,11 @@ runs, or by a profile operation that names them.
 - **A targeted view write** (recenter, calibration, the cadences) goes to the
   running profile's section, and never makes one: where the file has no such
   profile, the value stays in the live state, which is marked unsaved, and
-  the Save writes it. A pending sidecar is amended only when it is that
+  the Save writes it. One that remakes a file removed under the host, as a
+  profile operation's bookkeeping can, stores only part of the running
+  state: the rest is then unsaved, and handed over as the host leaves the
+  port. A pending
+  sidecar is amended only when it is that
   profile's: another profile's is not written at all, nor is one past its
   ten minutes, so its age, which decides whether it is still restored, stays
   its own.
@@ -183,7 +198,12 @@ A control no host seeded (no profiles view set) runs no profile of its own:
 its writes follow the file's active one. A file that names its active profile
 without a `render:` section is read, at every load, as that profile's
 `profiles` entry in `render`: a start, a reload, a handoff and the command
-line all run and write that entry.
+line all run and write that entry. A file with no section at all for its
+active profile (global keys alone) runs it on the built-in defaults, a resume
+from standby and a Reload included, as a start does, except for the layout:
+like a section that names none, it keeps the running one. The defaults a
+missing or broken file falls back to change no running setting on a resume or
+a Reload; the next start runs that fallback.
 
 A section that would not run (a layout file that does not load, for a switch;
 a room or a distance model a build refuses, for a switch, a resume from

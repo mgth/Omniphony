@@ -1071,6 +1071,16 @@ pub enum ConfigLoadStatus {
 }
 
 impl ConfigLoadStatus {
+    /// Whether the state came from a file read as it is (loaded, or a newer
+    /// build's read as far as this one understands it), not from the
+    /// defaults a missing or broken file falls back to.
+    pub fn read_a_file(self) -> bool {
+        matches!(
+            self,
+            ConfigLoadStatus::Loaded | ConfigLoadStatus::NewerSchema
+        )
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             ConfigLoadStatus::Loaded => "loaded",
