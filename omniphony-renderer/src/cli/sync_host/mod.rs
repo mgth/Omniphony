@@ -195,8 +195,12 @@ struct OutputWatch {
     next_poll: Instant,
     /// The device was seen missing since the output stopped: its return is
     /// what reopens the output. One that was there all along failed for
-    /// another reason, which opening it again would only repeat.
+    /// another reason, which opening it again would only repeat; except one
+    /// that failed to open again after asking for its stream to be rebuilt
+    /// (`Epoch::reopen_failed`), which is taken as if it had been missing.
     seen_absent: bool,
+    /// That retry was set up.
+    retry_armed: bool,
 }
 
 /// Whether the device an output is asked on is among `devices` (the names a
@@ -242,7 +246,18 @@ struct Device {
     device_rate: u32,
     /// Included in the device's reported demand, in source frames.
     lookahead: f64,
+    /// The device asked for its stream to be built again too often: the
+    /// stream is kept as it is, as with cpal 0.15, which never asked.
+    keeps_invalidated: bool,
 }
+
+/// How many times a device may have its stream built again in
+/// [`INVALIDATION_WINDOW`] before the stream is kept as it is: a device that
+/// asks again after each rebuild (an externally clocked interface that keeps
+/// reverting its rate) would otherwise have it rebuilt, its ring flushed and
+/// the servo restarted, every half second.
+const INVALIDATION_REOPENS: usize = 3;
+const INVALIDATION_WINDOW: Duration = Duration::from_secs(30);
 
 /// The file the run writes. One for the run, shared by its epochs: a capture
 /// holds every stream of the run, and a regular file opened again would
@@ -348,9 +363,16 @@ struct Epoch {
     /// The device's ring and stream, once a block has said what to open it
     /// for; always `None` when the output is a file.
     device: Option<Device>,
-    /// The device could not be opened: not tried again for this epoch (the
+    /// The device could not be opened, or its stream failed and was released
+    /// ([`Self::release_failed_output`]): not tried again for this epoch (the
     /// host opens another epoch when the device is there again).
     device_failed: bool,
+    /// The device asked for its stream to be built again and could not be
+    /// opened then (a driver still reconfiguring): the host tries again
+    /// once it lists the device, without waiting to see it gone first.
+    reopen_failed: bool,
+    /// The next open follows [`Self::follow_invalidation`].
+    reopening_after_invalidation: bool,
     /// The file the run writes, when the output is one.
     file: Option<FileOut>,
     /// The stream's rate, once a block has been rendered: what its frames
@@ -817,6 +839,10 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
     let mut stream_ended = false;
     // The output is not playing: its device is watched for.
     let mut output_watch: Option<OutputWatch> = None;
+    // When an output's stream was last built again at its device's request
+    // (`Epoch::follow_invalidation`), the latest last. Kept across epochs:
+    // the retry after a failed reopen opens a new one.
+    let mut invalidation_reopens: Vec<Instant> = Vec::new();
 
     // The path the run was given is the input path a client is shown and a
     // Save writes.
@@ -940,6 +966,9 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
                 file_out = FileState::for_output(&wanted.output);
             }
             settings = wanted;
+            // Another output: the old one's requests to be rebuilt are not
+            // counted against it.
+            invalidation_reopens.clear();
             if let Some(mut ep) = epoch.take() {
                 close_epoch(&mut telemetry, &mut ep);
             }
@@ -958,6 +987,7 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
         capture.set_paced(source.device_paced(settings.source_clock));
         if let Some(ep) = epoch.as_mut() {
             ep.follow_mapping(engine.output_channel_mapping());
+            ep.follow_invalidation(&mut invalidation_reopens);
             ep.pump_pending(&mut engine);
             ep.finish_when_played(telemetry.held_target_ms());
         }
@@ -1085,6 +1115,7 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
         }
         if let Some(ep) = epoch.as_mut().filter(|ep| ep.ending_at.is_none()) {
             ep.report_output(&controls, &settings);
+            ep.release_failed_output();
         }
         // An output that is not playing is opened again when its device is
         // back: the epoch is closed, and the stream's next chunk opens one.
@@ -1096,10 +1127,21 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
             output_watch = None;
         } else {
             let now = Instant::now();
+            // A device that could not be opened again after asking for its
+            // stream to be rebuilt was there all along: it is tried once
+            // more, a poll later (time for its driver to settle), if it is
+            // listed then. The epoch that retry opens is an ordinary one.
+            let reopen_failed = epoch.as_ref().is_some_and(Epoch::reopen_failed);
             let watch = output_watch.get_or_insert(OutputWatch {
                 next_poll: now,
                 seen_absent: false,
+                retry_armed: false,
             });
+            if reopen_failed && !watch.retry_armed {
+                watch.retry_armed = true;
+                watch.seen_absent = true;
+                watch.next_poll = now + OUTPUT_POLL;
+            }
             if now >= watch.next_poll {
                 watch.next_poll = now + OUTPUT_POLL;
                 let target = settings.output_target.as_deref();
@@ -1261,6 +1303,8 @@ impl Epoch {
             kind,
             device: None,
             device_failed: false,
+            reopen_failed: false,
+            reopening_after_invalidation: false,
             file,
             stream_rate: None,
             tap: Arc::new(SourceTap::new()),
@@ -1319,6 +1363,7 @@ impl Epoch {
             );
         }
         self.close_device();
+        let after_invalidation = std::mem::take(&mut self.reopening_after_invalidation);
         if self.stream_rate.is_some_and(|rate| rate != format.rate) {
             // Another rate with no new stream announced: what was counted
             // was in the old rate's frames. The count starts over at the
@@ -1337,6 +1382,7 @@ impl Epoch {
                 log::error!("sync host: opening the output: {e:#}");
                 ctx.env.controls.failed(format!("{e:#}"));
                 self.device_failed = true;
+                self.reopen_failed = after_invalidation;
             }
         }
     }
@@ -1474,6 +1520,60 @@ impl Epoch {
             log::info!("sync host: output channel mapping changed, output reopened");
             self.close_device();
         }
+    }
+
+    /// A stream the device asked to have built again (an ASIO reset or
+    /// resync request, a rate changed on the device, the default endpoint
+    /// changed) is closed, and the next block opens the device again; up to
+    /// [`INVALIDATION_REOPENS`] times in [`INVALIDATION_WINDOW`], after which
+    /// the stream is kept as it is.
+    fn follow_invalidation(&mut self, reopens: &mut Vec<Instant>) {
+        let Some(device) = self
+            .device
+            .as_mut()
+            .filter(|d| !d.keeps_invalidated && d.output.invalidated())
+        else {
+            return;
+        };
+        let now = Instant::now();
+        reopens.retain(|at| now.duration_since(*at) < INVALIDATION_WINDOW);
+        if reopens.len() >= INVALIDATION_REOPENS {
+            log::warn!(
+                "sync host: the output device asked {} times in {} s for its stream to be \
+                 built again: the stream is kept as it is",
+                INVALIDATION_REOPENS + 1,
+                INVALIDATION_WINDOW.as_secs()
+            );
+            device.keeps_invalidated = true;
+            return;
+        }
+        reopens.push(now);
+        log::info!("sync host: output stream invalidated by its device, output reopened");
+        self.close_device();
+        self.reopening_after_invalidation = true;
+    }
+
+    /// A failed stream that holds its device loaded (ASIO: one driver per
+    /// process) is dropped once the clients were told, the epoch staying
+    /// lost: alive, it would keep the host from listing the drivers, so the
+    /// device could be seen neither gone nor back.
+    fn release_failed_output(&mut self) {
+        if self.output_report == OutputReport::Missing
+            && self
+                .device
+                .as_ref()
+                .is_some_and(|d| d.output.holds_device() && !d.output.is_streaming())
+        {
+            log::info!("sync host: output stream failed, its device released");
+            self.close_device();
+            self.device_failed = true;
+        }
+    }
+
+    /// The device asked for its stream to be built again and could not be
+    /// opened then.
+    fn reopen_failed(&self) -> bool {
+        self.reopen_failed
     }
 
     fn wait_for_room(&self) {
@@ -1710,6 +1810,7 @@ fn start_device(
             mapping,
             device_rate,
             lookahead,
+            keeps_invalidated: false,
         },
         pace_limit,
     ))

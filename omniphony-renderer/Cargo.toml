@@ -80,7 +80,7 @@ vergen-gitcl = { version = "1.0.8", default-features = false, features = ["build
 # Feature level v0_3_49: what cargo's feature unification made effective for
 # every member anyway (audio_output needs it).
 pipewire = { version = "0.10.1", features = ["v0_3_49"] }
-cpal = "0.15.3"
+cpal = "0.18.2"
 windows-service = "0.8.1"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
@@ -232,13 +232,18 @@ pipewire = []
 # builds too, each chunk-index node read once, one level below its parent.
 # Drop once an upstream release carries all of the above.
 #
-# asio-sys (cpal's ASIO host on Windows): 0.2.6 never clears the two output
-# buffer halves after ASIOCreateBuffers. JackRouter allocates them
-# uninitialised and plays the never-written half on the first cycle, a loud
-# burst of garbage (up to 3.3e38 and NaNs) at every stream start. The fork's
-# fix/asio-zero-output-buffers-0.2.6 (0.2.6 + the fix) zeroes both halves of
-# every PCM output channel; its mock-driver test of the first period runs in
-# CI (build-windows). Drop once an upstream release carries it.
+# asio-sys (cpal's ASIO host on Windows): no release up to 0.4.0 (nor
+# upstream's stable-0.18 as of 2026-12-19) clears the two output buffer
+# halves after ASIOCreateBuffers, and cpal 0.18 silences only the half it is
+# about to fill. JackRouter allocates them uninitialised and plays the
+# never-written half on the first cycle, a loud burst of garbage (up to
+# 3.3e38 and NaNs) at every stream start (#910). The fork's omniphony/0.18
+# (cpal 0.18.2 / asio-sys 0.4.0 + the fix) zeroes both halves of every PCM
+# output channel; its mock-driver test of the first period runs in CI
+# (build-windows). It also refuses kAsioBufferSizeChange, which cpal 0.18
+# accepts without reallocating the halves (a driver that grows its buffer
+# would be written past their end), and hands cpal the SDK's fallback, a
+# reset request, instead. Drop once an upstream release carries both.
 [patch.crates-io]
-asio-sys = { git = "https://github.com/mgth/cpal", rev = "75ee82ee903d79bce93c72aec8bf914cc87ae9ca" }
+asio-sys = { git = "https://github.com/mgth/cpal", rev = "c7bb77d6761d3083b29519bd8f82c41468534e83" }
 sofar = { git = "https://github.com/mgth/sofar", rev = "f13b866272f2c7030a711c1e449b93c67b9cd549" }

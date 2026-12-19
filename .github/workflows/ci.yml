@@ -833,10 +833,12 @@ jobs:
       # The asio-sys the workspace pins ([patch.crates-io], the mgth/cpal
       # fork) must clear both output buffer halves before the first ASIO
       # cycle, or a driver that does not (JackRouter) plays garbage at every
-      # stream start. Its test drives a mock driver from the stub bindings
-      # (DOCS_RS), so it needs no SDK or device; it fails on stock 0.2.6. Own
-      # target dir: the stub build must not replace the SDK-built crate.
-      - name: Test the pinned asio-sys clears the first output period (Windows x64)
+      # stream start; and refuse kAsioBufferSizeChange, which cpal accepts
+      # without reallocating those halves. Its tests drive a mock driver from
+      # the stub bindings (DOCS_RS), so they need no SDK or device; they fail
+      # on stock 0.4.0. Own target dir: the stub build must not replace the
+      # SDK-built crate.
+      - name: Test the pinned asio-sys fixes (first output period, buffer size changes) (Windows x64)
         if: ${{ !cancelled() }}
         working-directory: omniphony-renderer
         shell: bash
