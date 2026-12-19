@@ -250,6 +250,7 @@ impl SpatialRenderer {
                 },
             )),
             speaker_layout,
+            distance_model,
         )?
         // The initial live backend (`backend_id: "vbap"` below) at generation 0,
         // so an evaluation-only rebuild can re-wrap this model.
@@ -257,8 +258,6 @@ impl SpatialRenderer {
         // The room the speakers were placed in above, which the objects
         // pan in.
         .with_room(room)
-        // The distance model the gain model above was decorated for.
-        .with_distance_model(distance_model)
         // The grid the live params below describe, so a grid request can
         // take this topology back as it is (`crate::evaluation_grid`).
         .with_grid(
@@ -346,7 +345,6 @@ impl SpatialRenderer {
                     el_res_deg,
                     spread_resolution,
                     distance_max,
-                    distance_model,
                     allow_negative_z,
                 }),
             }),

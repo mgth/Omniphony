@@ -1791,7 +1791,6 @@ pub struct VbapModelRebuildParams {
     pub spread_resolution: f32,
     pub distance_max: f32,
     pub allow_negative_z: bool,
-    pub distance_model: crate::spatial_vbap::DistanceModel,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1911,7 +1910,11 @@ pub struct RenderTopology {
 }
 
 impl RenderTopology {
-    pub fn new(backend: Arc<PreparedRenderEngine>, speaker_layout: SpeakerLayout) -> Result<Self> {
+    pub fn new(
+        backend: Arc<PreparedRenderEngine>,
+        speaker_layout: SpeakerLayout,
+        distance_model: crate::spatial_vbap::DistanceModel,
+    ) -> Result<Self> {
         let num_speakers = speaker_layout.num_speakers();
         let (_, spatializable_mapping) = speaker_layout.spatializable_positions();
         let num_spatializable = spatializable_mapping.len();
@@ -1952,8 +1955,7 @@ impl RenderTopology {
             // Every construction records the room it placed the speakers
             // in (`with_room`); the cube until then.
             room: RoomRatios::UNIT,
-            // Recorded the same way (`with_distance_model`); none until then.
-            distance_model: crate::spatial_vbap::DistanceModel::None,
+            distance_model,
             measured_room: None,
             grid: None,
             grid_generation: std::sync::atomic::AtomicU64::new(0),
@@ -1964,13 +1966,6 @@ impl RenderTopology {
     /// objects pan in (chaining helper; see [`Self::room`]).
     pub fn with_room(mut self, room: RoomRatios) -> Self {
         self.room = room;
-        self
-    }
-
-    /// Record the distance model this topology's objects are attenuated by
-    /// (chaining helper; see [`Self::distance_model`]).
-    pub fn with_distance_model(mut self, model: crate::spatial_vbap::DistanceModel) -> Self {
-        self.distance_model = model;
         self
     }
 
