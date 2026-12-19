@@ -32,7 +32,6 @@ unmaintained = "workspace"
 multiple-versions = "deny"
 wildcards = 'allow'
 skip = [
-    { crate = "windows-sys", reason = "windows-service 0.7 is on 0.52, the rest of the graph on 0.61" },
     { crate = "bindgen@0.70.1", reason = "the renderer's build script; asio-sys, coreaudio-sys and the PipeWire -sys crates are on 0.72" },
     { crate = "rustc-hash@1.1.0", reason = "follows bindgen 0.70" },
     { crate = "shlex@1.3.0", reason = "bindgen (both); cc is on 2.0" },
