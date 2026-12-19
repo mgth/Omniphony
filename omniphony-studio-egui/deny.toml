@@ -21,8 +21,8 @@ all-features = true
 
 [advisories]
 # RUSTSEC-2026-0370/0371/0372 (`zvariant`, `zvariant_derive`, `zbus_names`
-# unmaintained) come in through rfd's portal backend and accesskit_unix, so
-# "workspace" does not report them; they are tracked in #1033.
+# unmaintained) come in through accesskit_unix (rfd 0.18 no longer uses
+# zbus), so "workspace" does not report them; they are tracked in #1033.
 unmaintained = "workspace"
 
 [bans]
@@ -48,7 +48,6 @@ skip = [
     { crate = "objc2-foundation@0.2.2", reason = "follows objc2 0.5" },
     { crate = "objc2-app-kit@0.2.2", reason = "follows objc2 0.5" },
     { crate = "block2@0.5.1", reason = "follows objc2 0.5" },
-    { crate = "pollster@0.4.0", reason = "rfd 0.16; eframe is on 1.0" },
     { crate = "miniz_oxide@0.8.9", reason = "png; flate2 is on 0.9" },
     { crate = "hashbrown@0.15.5", reason = "petgraph (naga)" },
     { crate = "hashbrown@0.16.1", reason = "gpu-allocator (wgpu)" },
@@ -65,10 +64,6 @@ skip = [
     # (winit 0.30) is on it too.
     { crate = "windows-sys@0.52.0", reason = "winit 0.30, ring (ureq 2), arboard, rustix 1, tempfile" },
     { crate = "windows-sys@0.59.0", reason = "the core and rustix 0.38 (winit 0.30)" },
-    { crate = "windows-sys@0.60.2", reason = "rfd 0.16, socket2, anstyle" },
-    { crate = "windows-targets@0.53.5", reason = "follows windows-sys 0.60 (rfd)" },
-    { crate = "windows_x86_64_msvc@0.53.1", reason = "follows windows-targets 0.53" },
-    { crate = "windows_x86_64_gnu@0.53.1", reason = "follows windows-targets 0.53" },
 ]
 
 [sources]
