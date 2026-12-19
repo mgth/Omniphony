@@ -464,6 +464,9 @@ Section "Start menu shortcuts" SecShortcuts
   ; A shortcut starts in the output folder of the moment.
   SetOutPath "$INSTDIR\studio"
   CreateShortCut "$SMPROGRAMS\${PRODUCT}\Omniphony Studio.lnk" "$INSTDIR\studio\omniphony-studio-egui.exe"
+  ; Studio opened on its Pair a device section (#1048), for a listener who
+  ; would not look for it.
+  CreateShortCut "$SMPROGRAMS\${PRODUCT}\Omniphony - pair a device.lnk" "$INSTDIR\studio\omniphony-studio-egui.exe" "--pair-device"
   ; The player's own default decoders are left alone: this entry asks for
   ; Omniphony's.
   SetOutPath "$INSTDIR\player"
@@ -794,6 +797,7 @@ Section "Uninstall"
     ${EndIf}
     Delete "$SMSTARTUP\${STARTUP_LINK}"
     Delete "$SMPROGRAMS\${PRODUCT}\Omniphony Studio.lnk"
+    Delete "$SMPROGRAMS\${PRODUCT}\Omniphony - pair a device.lnk"
     Delete "$SMPROGRAMS\${PRODUCT}\mpv-omniphony.lnk"
     Delete "$SMPROGRAMS\${PRODUCT}\Uninstall Omniphony.lnk"
     RMDir "$SMPROGRAMS\${PRODUCT}"

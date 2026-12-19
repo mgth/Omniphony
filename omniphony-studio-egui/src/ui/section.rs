@@ -122,7 +122,8 @@ fn open_request_id(section: &str) -> egui::Id {
 }
 
 /// Ask a section to open on its next frame, from outside its panel (the
-/// viewport's badge): the widget takes the request when it draws.
+/// viewport's badge): the widget takes the request when it draws, and
+/// scrolls its header into view.
 pub fn request_open(ctx: &egui::Context, section_id: &str) {
     ctx.data_mut(|d| d.insert_temp(open_request_id(section_id), true));
     ctx.request_repaint();
@@ -246,11 +247,11 @@ impl<'a> Section<'a> {
             id,
             saved.unwrap_or(default_open),
         );
-        if ui
+        let requested = ui
             .ctx()
             .data_mut(|d| d.remove_temp::<bool>(open_request_id(section_id)))
-            .is_some()
-        {
+            .is_some();
+        if requested {
             state.set_open(true);
         }
         ui.add_space(theme::PANEL_GAP);
@@ -363,6 +364,10 @@ impl<'a> Section<'a> {
         );
         ui.ctx()
             .data_mut(|d| d.insert_temp(row_id(section_id), header.response.rect));
+        // Opened from elsewhere: brought into view, at the top of its panel.
+        if requested {
+            header.response.scroll_to_me(Some(egui::Align::TOP));
+        }
         if header.inner.clicked() || header.response.clicked() {
             state.toggle(ui);
             let open = state.is_open();

@@ -3,7 +3,8 @@
 //! part B).
 //!
 //! Shown while Studio is connected to an engine on this machine, the only
-//! one that takes these requests. The core asks the engine and holds what it
+//! one that takes these requests (and, launched to pair a device, before:
+//! to say what is missing). The core asks the engine and holds what it
 //! answered (`host::commands::pairing_desk`); this panel draws a snapshot
 //! and returns at most one intent. Nothing here is remembered: the name being
 //! typed is view state, and the code lives in the core while it lasts.
@@ -32,6 +33,9 @@ pub struct PairingPanel {
     host: Option<Ipv4Addr>,
     /// A revocation asked for and not confirmed yet.
     revoke_confirm: Option<String>,
+    /// Studio was launched to pair a device (`--pair-device`): the section
+    /// shows even without an engine on this machine, to say so.
+    launched_for: bool,
 }
 
 impl Default for PairingPanel {
@@ -43,6 +47,17 @@ impl Default for PairingPanel {
             role: cmd::Role::Operator,
             host: None,
             revoke_confirm: None,
+            launched_for: false,
+        }
+    }
+}
+
+impl PairingPanel {
+    /// The panel of a Studio launched to pair a device, or not.
+    pub fn launched_to_pair(launched_for: bool) -> Self {
+        Self {
+            launched_for,
+            ..Self::default()
         }
     }
 }
@@ -51,7 +66,7 @@ impl StudioSpike {
     pub(crate) fn pairing_section(&mut self, ui: &mut Ui) {
         let now = Instant::now();
         let snapshot = cmd::Snapshot::read(&self.host, now);
-        if !snapshot.local {
+        if !snapshot.local && !self.pairing.launched_for {
             return;
         }
         let shown = Section::new(SECTION_ID, "pairing.title")
@@ -118,6 +133,11 @@ impl PairingPanel {
     /// Draw from a snapshot and return at most one intent.
     pub fn show(&mut self, ui: &mut Ui, snapshot: &cmd::Snapshot) -> Option<cmd::Action> {
         let mut action = None;
+        if !snapshot.local {
+            // Launched to pair, and no engine on this machine (yet).
+            widgets::note(ui, t("pairing.notLocal"));
+            return None;
+        }
         // Opened, or Studio moved to another engine: ask this one.
         if snapshot.stale && !snapshot.busy {
             action = Some(cmd::Action::Refresh);
@@ -620,6 +640,17 @@ mod tests {
             code.withdrawable = false;
         }
         assert_eq!(frame(&mut panel, &shown), None);
+    }
+
+    /// Launched to pair with no engine on this machine: the section says so
+    /// and asks nothing; otherwise it does not show.
+    #[test]
+    fn launched_to_pair_without_an_engine_asks_nothing() {
+        let mut panel = PairingPanel::launched_to_pair(true);
+        let (intent, text) = drawn(&mut panel, &cmd::Snapshot::default());
+        assert_eq!(intent, None);
+        assert!(text.contains(t("pairing.notLocal")), "{text}");
+        assert!(!text.contains(t("pairing.asking")), "{text}");
     }
 
     /// No address in the config: what to set, in the reader's language.
