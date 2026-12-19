@@ -2,35 +2,80 @@
 //! requests `orender pair` sends, sent by Studio instead
 //! (`docs/remote-control.md`, part B).
 //!
-//! The engine answers `/omniphony/pair/{begin,list,revoke}` only to a client
-//! on its own machine, and only while its authenticated listener runs; when
-//! it does not, its refusal says why. Each request opens its own loopback
-//! connection to the engine's stream transport on the control port, as
-//! `orender pair` does, and reads the one answer addressed to it: the
-//! listener's link, datagrams or stream, never carries a code.
+//! The engine answers `/omniphony/pair/{begin,list,revoke,withdraw}` only
+//! to a client on its own machine, and only while its authenticated
+//! listener runs; when it does not, its refusal says why. Each exchange
+//! opens its own loopback connection to the engine's stream transport on
+//! the control port, as `orender pair` does, and reads the answers
+//! addressed to it: [`ask`] sends one request, [`ask_of`] the list and
+//! then the request, on the one connection, to prove which engine acts.
+//! The listener's link, datagrams or stream, never carries a code.
 //!
 //! What `begin` answers is a one-time credential for ten minutes. Nothing
 //! here logs it, and [`Answer`]'s `Debug` leaves it out.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use rosc::{OscMessage, OscPacket, OscType};
 
 use crate::osc_contract;
-use crate::osc_contract::stream::{frame, read_frame};
+use crate::osc_contract::stream::frame;
 
-/// What to ask the engine.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What to ask the engine. A request that changes something names the
+/// engine instance it is meant for (its heartbeat epoch, when Studio knows
+/// it): another instance refuses it, so nothing is changed on an engine that
+/// took the control port after the one Studio read.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Request {
     /// A one-time code for a new client `name`, as `role` (`viewer`,
     /// `operator` or `admin`).
-    Begin { name: String, role: String },
+    Begin {
+        name: String,
+        role: String,
+        instance: Option<i32>,
+    },
     /// The paired clients.
     List,
     /// Forget the client `name`, and end its connections.
-    Revoke { name: String },
+    Revoke { name: String, instance: Option<i32> },
+    /// Take back the waiting `code` for `name`, and nothing else: a device
+    /// paired under the name stays. A credential: never logged.
+    Withdraw {
+        name: String,
+        code: String,
+        instance: Option<i32>,
+    },
+}
+
+impl std::fmt::Debug for Request {
+    /// Everything but a code.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Request::Begin {
+                name,
+                role,
+                instance,
+            } => f
+                .debug_struct("Begin")
+                .field("name", name)
+                .field("role", role)
+                .field("instance", instance)
+                .finish(),
+            Request::List => f.write_str("List"),
+            Request::Revoke { name, instance } => f
+                .debug_struct("Revoke")
+                .field("name", name)
+                .field("instance", instance)
+                .finish(),
+            Request::Withdraw { name, instance, .. } => f
+                .debug_struct("Withdraw")
+                .field("name", name)
+                .field("instance", instance)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// A paired client, as the engine lists it.
@@ -61,6 +106,9 @@ pub struct Answer {
     /// The engine instance that answered (its heartbeat epoch); `None` from
     /// an engine before it said.
     pub instance: Option<i32>,
+    /// After [`Request::Withdraw`]: whether the code was still waiting. Not:
+    /// it was used, expired or replaced meanwhile.
+    pub withdrawn: Option<bool>,
 }
 
 impl std::fmt::Debug for Answer {
@@ -74,6 +122,7 @@ impl std::fmt::Debug for Answer {
             .field("clients", &self.clients)
             .field("service", &self.service)
             .field("instance", &self.instance)
+            .field("withdrawn", &self.withdrawn)
             .finish()
     }
 }
@@ -102,6 +151,10 @@ pub enum Failure {
     Broken(String),
     /// The engine closed the connection, or sent everything but an answer.
     NoAnswer,
+    /// The engine on the connection is not the instance the request was
+    /// meant for (the one it names, `None` if it did not say): nothing was
+    /// asked of it.
+    OtherEngine(Option<i32>),
     /// The answer is not what the contract says.
     Malformed,
 }
@@ -138,8 +191,9 @@ pub fn instance(result: &Result<Answer, Failure>) -> Option<i32> {
 
 /// An answer is small; anything bigger on the connection is not for us.
 const REPLY_MAX: usize = 256 * 1024;
-/// A loopback engine answers at once; this only bounds a stuck one: each
-/// step, and the whole exchange.
+/// A loopback engine answers at once; this only bounds a stuck one: the
+/// whole exchange, connecting, writing and reading, however the engine
+/// spreads what it sends.
 const PATIENCE: Duration = Duration::from_secs(5);
 /// Packets the engine may send before the answer (a stream client is a
 /// client like any other); past this many, it is not answering.
@@ -149,53 +203,161 @@ const PACKETS_MAX: usize = 4096;
 /// whose stream transport takes the request. Blocks on the network: call it
 /// from a job.
 pub fn ask(target: SocketAddr, request: &Request) -> Result<Answer, Failure> {
+    let (mut stream, mut wire) = connect(target)?;
+    exchange(&mut stream, &mut wire, request)
+}
+
+/// [`ask`], of engine instance `instance` alone: on one connection, the
+/// list first, and `request` only if the engine that answers it is that
+/// instance. A connection is to one process: an engine that took the port
+/// since, or one too old to say its instance (and to refuse a request meant
+/// for another), is asked nothing more ([`Failure::OtherEngine`]).
+pub fn ask_of(target: SocketAddr, instance: i32, request: &Request) -> Result<Answer, Failure> {
+    let (mut stream, mut wire) = connect(target)?;
+    let list = exchange(&mut stream, &mut wire, &Request::List);
+    match self::instance(&list) {
+        Some(answered) if answered == instance => exchange(&mut stream, &mut wire, request),
+        answered => match list {
+            // Not an answer at all: why, rather than another engine.
+            Err(failure @ (Failure::NoAnswer | Failure::Broken(_) | Failure::Malformed)) => {
+                Err(failure)
+            }
+            _ => Err(Failure::OtherEngine(answered)),
+        },
+    }
+}
+
+/// A connection to the engine at `target`, an address on this machine, and
+/// the time the exchange has.
+fn connect(target: SocketAddr) -> Result<(TcpStream, Deadline), Failure> {
     if !target.ip().is_loopback() {
         return Err(Failure::NotHere);
     }
-    let text = |text: &str| OscType::String(text.to_string());
-    let (addr, args) = match request {
-        Request::Begin { name, role } => (osc_contract::PAIR_BEGIN, vec![text(name), text(role)]),
-        Request::List => (osc_contract::PAIR_LIST, Vec::new()),
-        Request::Revoke { name } => (osc_contract::PAIR_REVOKE, vec![text(name)]),
+    let wire = Deadline {
+        at: Instant::now() + PATIENCE,
     };
-    let deadline = Instant::now() + PATIENCE;
-    let unreachable = |e: std::io::Error| Failure::Broken(e.to_string());
-    let mut stream = TcpStream::connect_timeout(&target, PATIENCE)
+    let stream = TcpStream::connect_timeout(&target, PATIENCE)
         .map_err(|e| Failure::NoEngine(e.to_string()))?;
-    // Connecting took some of the time: writing and reading share the rest.
-    let left = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|left| !left.is_zero())
-        .ok_or(Failure::NoAnswer)?;
-    stream.set_write_timeout(Some(left)).map_err(unreachable)?;
+    Ok((stream, wire))
+}
+
+/// Send `request` and read its answer, in the time `wire` has left.
+fn exchange(
+    stream: &mut TcpStream,
+    wire: &mut Deadline,
+    request: &Request,
+) -> Result<Answer, Failure> {
+    let text = |text: &str| OscType::String(text.to_string());
+    let meant_for = |instance: &Option<i32>| instance.map(OscType::Int);
+    let (addr, args) = match request {
+        Request::Begin {
+            name,
+            role,
+            instance,
+        } => (
+            osc_contract::PAIR_BEGIN,
+            [Some(text(name)), Some(text(role)), meant_for(instance)].to_vec(),
+        ),
+        Request::List => (osc_contract::PAIR_LIST, Vec::new()),
+        Request::Revoke { name, instance } => (
+            osc_contract::PAIR_REVOKE,
+            [Some(text(name)), meant_for(instance)].to_vec(),
+        ),
+        Request::Withdraw {
+            name,
+            code,
+            instance,
+        } => (
+            osc_contract::PAIR_WITHDRAW,
+            [Some(text(name)), Some(text(code)), meant_for(instance)].to_vec(),
+        ),
+    };
+    let args = args.into_iter().flatten().collect();
     let packet = rosc::encoder::encode(&OscPacket::Message(OscMessage {
         addr: addr.to_string(),
         args,
     }))
     .map_err(|_| Failure::Malformed)?;
-    stream
-        .write_all(&frame(&packet).map_err(unreachable)?)
-        .map_err(unreachable)?;
+    let framed = frame(&packet).map_err(|e| Failure::Broken(e.to_string()))?;
+    wire.write(stream, &framed)?;
     for _ in 0..PACKETS_MAX {
         // Whatever else the engine sends, the answer comes in time or not
         // at all: a process that only talks does not hold a job.
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-            .ok_or(Failure::NoAnswer)?;
-        stream.set_read_timeout(Some(left)).map_err(unreachable)?;
-        let packet = read_frame(&mut stream, REPLY_MAX)
-            .map_err(|e| match e.kind() {
-                // Out of time: the engine did not answer.
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => Failure::NoAnswer,
-                _ => unreachable(e),
-            })?
-            .ok_or(Failure::NoAnswer)?;
+        let mut size = [0u8; 4];
+        wire.read(stream, &mut size)?;
+        let size = u32::from_be_bytes(size) as usize;
+        if size > REPLY_MAX {
+            return Err(Failure::Broken(format!(
+                "a {size}-byte packet, over the {REPLY_MAX}-byte limit"
+            )));
+        }
+        let mut packet = vec![0u8; size];
+        wire.read(stream, &mut packet)?;
         if let Some(json) = reply_json(&packet) {
             return parse(&json);
         }
     }
     Err(Failure::NoAnswer)
+}
+
+/// The time one exchange has, shared by every read and write: each waits
+/// only for what is left, so a peer that sends a byte at a time, or takes
+/// each byte slowly, gets no more than the whole.
+struct Deadline {
+    at: Instant,
+}
+
+impl Deadline {
+    /// What is left, or `NoAnswer` once nothing is.
+    fn left(&self) -> Result<Duration, Failure> {
+        self.at
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(Failure::NoAnswer)
+    }
+
+    /// Out of time is no answer; anything else, a broken connection.
+    fn failed(e: std::io::Error) -> Failure {
+        match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => Failure::NoAnswer,
+            _ => Failure::Broken(e.to_string()),
+        }
+    }
+
+    /// Fill `buf`, in as many reads as the peer needs, each waiting only for
+    /// what is left. An end of stream first is no answer.
+    fn read(&mut self, stream: &mut TcpStream, buf: &mut [u8]) -> Result<(), Failure> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            stream
+                .set_read_timeout(Some(self.left()?))
+                .map_err(Self::failed)?;
+            match stream.read(&mut buf[filled..]) {
+                Ok(0) => return Err(Failure::NoAnswer),
+                Ok(read) => filled += read,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(Self::failed(e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Write all of `bytes`, each write waiting only for what is left.
+    fn write(&mut self, stream: &mut TcpStream, bytes: &[u8]) -> Result<(), Failure> {
+        let mut written = 0;
+        while written < bytes.len() {
+            stream
+                .set_write_timeout(Some(self.left()?))
+                .map_err(Self::failed)?;
+            match stream.write(&bytes[written..]) {
+                Ok(0) => return Err(Failure::Broken("the engine closed the connection".into())),
+                Ok(sent) => written += sent,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(Self::failed(e)),
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The JSON of a `/omniphony/pair/reply`, or `None` for any other packet.
@@ -256,6 +418,7 @@ pub(crate) fn parse(json: &str) -> Result<Answer, Failure> {
         }),
         service: value["service"].as_bool(),
         instance,
+        withdrawn: value["withdrawn"].as_bool(),
     })
 }
 
@@ -273,6 +436,7 @@ pub fn link(host: &str, port: u16, fingerprint: &str, code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::osc_contract::stream::read_frame;
     use std::net::{Ipv4Addr, TcpListener};
 
     /// An engine on loopback that answers the first request with `reply`,
@@ -315,6 +479,37 @@ mod tests {
         }
     }
 
+    /// A request meant for one instance goes only to it: another one, or
+    /// an engine that does not say, is asked nothing more, and an engine
+    /// that does not answer the list is said not to.
+    #[test]
+    fn a_request_goes_only_to_the_instance_it_is_meant_for() {
+        let revoke = Request::Revoke {
+            name: "tablet".into(),
+            instance: Some(7),
+        };
+        for (reply, answered) in [
+            (r#"{"ok":true,"clients":[],"instance":4}"#, Some(4)),
+            (r#"{"ok":true,"clients":[]}"#, None),
+        ] {
+            let (addr, engine) = fake_engine(reply, 0);
+            assert_eq!(
+                ask_of(addr, 7, &revoke).unwrap_err(),
+                Failure::OtherEngine(answered)
+            );
+            assert_eq!(engine.join().unwrap().addr, osc_contract::PAIR_LIST);
+        }
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let engine = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_frame(&mut stream, REPLY_MAX);
+        });
+        assert_eq!(ask_of(addr, 7, &revoke).unwrap_err(), Failure::NoAnswer);
+        engine.join().unwrap();
+    }
+
     #[test]
     fn a_code_is_asked_for_by_name_and_role() {
         let (addr, engine) = fake_engine(
@@ -326,6 +521,7 @@ mod tests {
             &Request::Begin {
                 name: "tablet".into(),
                 role: "operator".into(),
+                instance: Some(7),
             },
         )
         .unwrap();
@@ -335,6 +531,8 @@ mod tests {
             (text(&asked, 0), text(&asked, 1)),
             ("tablet".into(), "operator".into())
         );
+        // Meant for the engine Studio read: another instance refuses it.
+        assert_eq!(asked.args.get(2), Some(&OscType::Int(7)));
         assert_eq!(answer.code.as_deref(), Some("ABCD-EFGH-JKLM"));
         assert_eq!(answer.expires_seconds, Some(600));
         assert_eq!(answer.port, Some(9443));
@@ -369,13 +567,43 @@ mod tests {
             addr,
             &Request::Revoke {
                 name: "tablet".into(),
+                instance: None,
             },
         )
         .unwrap();
         let asked = engine.join().unwrap();
         assert_eq!(asked.addr, osc_contract::PAIR_REVOKE);
         assert_eq!(text(&asked, 0), "tablet");
+        // An instance Studio does not know is not made up.
+        assert_eq!(asked.args.len(), 1);
         assert_eq!(answer.clients, Some(Vec::new()));
+    }
+
+    /// A withdrawal names the code it takes back and the engine it is meant
+    /// for, and hears whether the code was still waiting; its `Debug` form
+    /// leaves the code out.
+    #[test]
+    fn a_withdrawal_names_its_code_and_hears_whether_it_waited() {
+        let (addr, engine) = fake_engine(
+            r#"{"ok":true,"withdrawn":false,"clients":[{"name":"tablet","role":"viewer"}]}"#,
+            0,
+        );
+        let request = Request::Withdraw {
+            name: "tablet".into(),
+            code: "QWER-TYUI-OPAS".into(),
+            instance: Some(7),
+        };
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("QWER"), "{shown}");
+        let answer = ask(addr, &request).unwrap();
+        let asked = engine.join().unwrap();
+        assert_eq!(asked.addr, osc_contract::PAIR_WITHDRAW);
+        assert_eq!(
+            (text(&asked, 0), text(&asked, 1)),
+            ("tablet".into(), "QWER-TYUI-OPAS".into())
+        );
+        assert_eq!(asked.args.get(2), Some(&OscType::Int(7)));
+        assert_eq!(answer.withdrawn, Some(false));
     }
 
     /// An engine whose listener is off says why, and which way; Studio
@@ -484,6 +712,31 @@ mod tests {
             // out on, and far fewer than the packet limit before the deadline.
             while stream.write_all(&framed).is_ok() {
                 std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let asked = Instant::now();
+        assert_eq!(ask(addr, &Request::List), Err(Failure::NoAnswer));
+        assert!(asked.elapsed() < PATIENCE * 2, "{:?}", asked.elapsed());
+    }
+
+    /// A process that sends its packet a byte at a time, each in time for
+    /// a read, is given up on when the exchange's time is out: the wait is
+    /// for the whole, not for each byte.
+    #[test]
+    fn a_trickling_port_is_given_up_on_in_time() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_frame(&mut stream, REPLY_MAX).unwrap();
+            // A 200-byte packet announced, then a byte every 200 ms: 40 s.
+            let mut framed = 200u32.to_be_bytes().to_vec();
+            framed.extend([0u8; 200]);
+            for byte in framed {
+                if stream.write_all(&[byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
             }
         });
         let asked = Instant::now();

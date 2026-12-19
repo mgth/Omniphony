@@ -836,6 +836,30 @@ impl RemoteAuth {
         state.clients = candidate;
         Ok(true)
     }
+
+    /// Take back the waiting code `code` for `name`, and nothing else: a
+    /// client already paired under the name stays, and so does a code that
+    /// replaced this one. False when no such code waits (used, expired,
+    /// replaced or never given). Checked and done under one lock, so a code
+    /// used meanwhile is either used or withdrawn, never both.
+    pub(crate) fn withdraw_code(&self, name: &str, code: &str) -> bool {
+        let Some(name) = valid_name(name) else {
+            return false;
+        };
+        let code = normalise_code(code);
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        state.pending.retain(|pending| pending.expires > now);
+        let Some(index) = state
+            .pending
+            .iter()
+            .position(|pending| pending.name == name && same(&pending.code, &code))
+        else {
+            return false;
+        };
+        state.pending.remove(index);
+        true
+    }
 }
 
 #[cfg(test)]

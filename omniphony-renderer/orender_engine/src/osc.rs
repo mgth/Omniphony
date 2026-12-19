@@ -1180,6 +1180,7 @@ impl OscSender {
                                         osc_contract::PAIR_BEGIN
                                             | osc_contract::PAIR_LIST
                                             | osc_contract::PAIR_REVOKE
+                                            | osc_contract::PAIR_WITHDRAW
                                     ) =>
                                 {
                                     let reply = pairing_reply(
@@ -1790,7 +1791,26 @@ fn pairing_reply(
     desk: Result<&inbound::PairingDesk, &ListenerOff>,
     instance_epoch: i32,
 ) -> serde_json::Value {
-    let mut reply = pairing_answer(msg, role, desk);
+    // A request that names the instance it was meant for (an integer last
+    // argument) is refused by any other: a client that read one engine's
+    // list never revokes or withdraws on the engine that took the port
+    // since, however late its request arrives.
+    let meant_for = match msg.args.last() {
+        Some(rosc::OscType::Int(instance)) => Some(*instance),
+        _ => None,
+    };
+    let mut reply = match meant_for {
+        Some(meant_for)
+            if meant_for != instance_epoch
+                && role == runtime_control::remote_policy::Role::Local =>
+        {
+            serde_json::json!({
+                "ok": false,
+                "error": "another engine answers on this port now: nothing was changed",
+            })
+        }
+        _ => pairing_answer(msg, role, desk),
+    };
     reply["instance"] = serde_json::json!(instance_epoch);
     reply
 }
@@ -1844,6 +1864,13 @@ fn pairing_answer(
                 Err(error) => refuse(&error),
             }
         }
+        // The waiting code itself, never a paired client: what a code for a
+        // name already paired would replace stays.
+        osc_contract::PAIR_WITHDRAW => json!({
+            "ok": true,
+            "withdrawn": desk.auth.withdraw_code(&text(0), &text(1)),
+            "clients": clients(),
+        }),
         osc_contract::PAIR_REVOKE => match desk.revoke(&text(0)) {
             Ok(true) => json!({ "ok": true, "clients": clients() }),
             Ok(false) => refuse("no such client"),

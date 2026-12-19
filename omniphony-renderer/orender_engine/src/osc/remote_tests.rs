@@ -362,6 +362,128 @@ fn a_paired_administrator_controls_the_engine_but_never_its_bridges() {
     drop(bench);
 }
 
+/// A waiting code is taken back by naming it, and nothing else goes with
+/// it: not a code for the name made since, not a client paired under the
+/// name, and not one that used the code first.
+#[test]
+fn withdrawing_a_code_takes_back_that_code_alone() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("withdraw");
+    let begin = |bench: &mut Bench, name: &str| {
+        let reply = bench.ask(osc_contract::PAIR_BEGIN, vec![s(name), s("viewer")]);
+        assert_eq!(reply["ok"], true, "{reply}");
+        let port = reply["port"].as_u64().unwrap() as u16;
+        let fingerprint = reply["fingerprint"].as_str().unwrap().to_string();
+        (
+            reply["code"].as_str().unwrap().to_string(),
+            port,
+            fingerprint,
+        )
+    };
+    let withdraw = |bench: &mut Bench, name: &str, code: &str| {
+        let reply = bench.ask(osc_contract::PAIR_WITHDRAW, vec![s(name), s(code)]);
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply
+    };
+    let names = |reply: &serde_json::Value| -> Vec<String> {
+        reply["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|client| client["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // A code replaced by a newer one for the name is not waiting; the newer
+    // one is, and nothing else is.
+    let (first, port, fingerprint) = begin(&mut bench, "tablet");
+    let (second, ..) = begin(&mut bench, "tablet");
+    assert_eq!(withdraw(&mut bench, "tablet", &first)["withdrawn"], false);
+    assert_eq!(withdraw(&mut bench, "phone", &second)["withdrawn"], false);
+    assert_eq!(withdraw(&mut bench, "tablet", &second)["withdrawn"], true);
+    let mut late = tls_connect(port, &fingerprint);
+    late.send(osc_contract::PAIR, vec![s(&second)]);
+    assert_eq!(
+        late.next().map(|m| m.addr),
+        Some(osc_contract::AUTH_REFUSED.to_string()),
+        "a withdrawn code pairs nobody"
+    );
+
+    // A code for a paired name, withdrawn: the client stays, connected.
+    let (mut phone, ..) = bench.pair("phone", "viewer");
+    let (again, ..) = begin(&mut bench, "phone");
+    let reply = withdraw(&mut bench, "phone", &again);
+    assert_eq!(reply["withdrawn"], true, "{reply}");
+    assert_eq!(names(&reply), ["phone"]);
+    assert!(refusals(&mut phone).is_empty(), "the phone is still in");
+
+    // A code used first: it no longer waits, and the client it paired stays.
+    let (used, ..) = begin(&mut bench, "laptop");
+    let mut laptop = tls_connect(port, &fingerprint);
+    laptop.send(osc_contract::PAIR, vec![s(&used)]);
+    assert_eq!(
+        laptop.next().map(|m| m.addr),
+        Some(osc_contract::PAIR_TOKEN.to_string())
+    );
+    assert_eq!(
+        laptop.next().map(|m| m.addr),
+        Some(osc_contract::AUTH_OK.to_string())
+    );
+    let reply = withdraw(&mut bench, "laptop", &used);
+    assert_eq!(reply["withdrawn"], false, "{reply}");
+    assert!(names(&reply).contains(&"laptop".to_string()), "{reply}");
+    assert!(refusals(&mut laptop).is_empty(), "the laptop is still in");
+    drop(bench);
+}
+
+/// A request meant for another engine instance (one that took the control
+/// port after the one a client read) is refused and changes nothing; one
+/// meant for this instance, or naming none, is carried out.
+#[test]
+fn a_request_meant_for_another_instance_changes_nothing() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("instance");
+    let instance = bench._sender.instance_epoch;
+    let other = OscType::Int(instance.wrapping_add(1));
+    let (mut tablet, ..) = bench.pair("tablet", "viewer");
+    let reply = bench.ask(osc_contract::PAIR_REVOKE, vec![s("tablet"), other.clone()]);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["instance"], instance, "{reply}");
+    let reply = bench.ask(
+        osc_contract::PAIR_BEGIN,
+        vec![s("phone"), s("viewer"), other],
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply.get("code").is_none(), "{reply}");
+    assert!(refusals(&mut tablet).is_empty(), "the tablet is still in");
+    let reply = bench.ask(
+        osc_contract::PAIR_REVOKE,
+        vec![s("tablet"), OscType::Int(instance)],
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(
+        tablet.is_disconnected(),
+        "revoked on the engine it was meant for"
+    );
+
+    // A withdrawal meant for another instance leaves the code waiting.
+    let reply = bench.ask(osc_contract::PAIR_BEGIN, vec![s("phone"), s("viewer")]);
+    let code = reply["code"].as_str().unwrap().to_string();
+    let other = OscType::Int(instance.wrapping_add(1));
+    let reply = bench.ask(
+        osc_contract::PAIR_WITHDRAW,
+        vec![s("phone"), s(&code), other.clone()],
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    // The instance is the last argument: an integer before it is not.
+    let reply = bench.ask(
+        osc_contract::PAIR_WITHDRAW,
+        vec![s("phone"), s(&code), other, OscType::Int(instance)],
+    );
+    assert_eq!(reply["withdrawn"], true, "the code still waited: {reply}");
+    drop(bench);
+}
+
 /// Pairing a name again replaces the client it named: the admin
 /// connection still open under that name ends, its token stops working, and
 /// the new client has only the role it was paired with now.

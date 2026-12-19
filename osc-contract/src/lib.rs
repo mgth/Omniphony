@@ -61,7 +61,7 @@ pub mod stream;
 /// a change to arguments only is for the author to remember.
 ///
 /// An engine that predates this advertises none, which a client reads as 0.
-pub const CONTRACT_REVISION: u32 = 14;
+pub const CONTRACT_REVISION: u32 = 15;
 
 /// Versioned local TCP measurement requests; one JSON string. See docs/measurement-protocol.md.
 pub const CONTROL_MEASUREMENT: &str = "/omniphony/control/measurement";
@@ -491,6 +491,11 @@ pub const CONTROL_MUTE_STATIC_OBJECTS: &str = "/omniphony/control/mute_static_ob
 /// `unknown_address`, so a client offers it only from this one.
 pub const MUTE_STATIC_OBJECTS_SINCE_REVISION: u32 = 14;
 
+/// The first [`CONTRACT_REVISION`] that knows [`PAIR_WITHDRAW`] and checks
+/// the instance a pairing request names: an older engine has no way to take
+/// back a code alone, so a client offers it only from this one.
+pub const PAIR_WITHDRAW_SINCE_REVISION: u32 = 15;
+
 // Families the engine matches by prefix and then by tail, rather than as whole
 // addresses. Naming the prefix is what both sides can share: the engine strips
 // it, a client appends to it, and neither spells the half the other relies on.
@@ -708,16 +713,21 @@ pub const PAIR: &str = "/omniphony/pair";
 pub const PAIR_TOKEN: &str = "/omniphony/pair/token";
 /// From a client on the engine's machine only. `begin [name s, role s]` asks
 /// for a one-time code; `list` for the paired clients; `revoke [name s]`
-/// forgets one. Each is answered to its sender alone on [`PAIR_REPLY`]
+/// forgets one; `withdraw [name s, code s]` takes back a waiting code and
+/// nothing else. Each is answered to its sender alone on [`PAIR_REPLY`]
 /// `[json s]`: `{ok, error?, code?, expiresSeconds?, fingerprint?, port?,
-/// clients?: [{name, role}], service?, listener?, instance?}`. `instance`
-/// (every answer) is the engine's heartbeat epoch; `service` (the answer to
-/// `list`) whether it runs as the Windows service; `listener` (a refusal
-/// because the authenticated listener is off) `unconfigured` (the config
-/// gives it no address) or `failed` (it could not open).
+/// clients?: [{name, role}], service?, listener?, instance?, withdrawn?}`.
+/// `instance` (every answer) is the engine's heartbeat epoch; `service` (the
+/// answer to `list`) whether it runs as the Windows service; `listener` (a
+/// refusal because the authenticated listener is off) `unconfigured` (the
+/// config gives it no address) or `failed` (it could not open); `withdrawn`
+/// whether the code was still waiting. A request may end with `[instance
+/// i]`, the epoch it is meant for: another instance refuses it. `withdraw`,
+/// that argument and the keys after `clients` came in revision 15.
 pub const PAIR_BEGIN: &str = "/omniphony/pair/begin";
 pub const PAIR_LIST: &str = "/omniphony/pair/list";
 pub const PAIR_REVOKE: &str = "/omniphony/pair/revoke";
+pub const PAIR_WITHDRAW: &str = "/omniphony/pair/withdraw";
 pub const PAIR_REPLY: &str = "/omniphony/pair/reply";
 pub const HEARTBEAT: &str = "/omniphony/heartbeat";
 /// Reply to a registered client's [`HEARTBEAT`]: args `[instance_epoch (int),
@@ -1045,6 +1055,7 @@ pub const ALL_SESSION: &[&str] = &[
     PAIR_REPLY,
     PAIR_REVOKE,
     PAIR_TOKEN,
+    PAIR_WITHDRAW,
     PLAYOUT_BLOCK,
     PLAYOUT_HEARD,
     REGISTER,
@@ -1317,7 +1328,7 @@ mod tests {
     /// `(revision, fingerprint)`. Change both together, and only together with
     /// a bump: a new fingerprint under the old revision tells clients nothing
     /// changed when it did.
-    const PINNED_ADDRESS_SET: (u32, u64) = (14, 0x3d876384f4cf9fb2);
+    const PINNED_ADDRESS_SET: (u32, u64) = (15, 0x5ce5f3b011db36c2);
 
     /// FNV-1a over the sorted catalogue, so the fingerprint follows the set
     /// and not the order the lists happen to be written in.

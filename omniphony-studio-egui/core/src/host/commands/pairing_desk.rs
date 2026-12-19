@@ -10,7 +10,9 @@
 //! held in memory while it lasts, to show, and nowhere else: never logged,
 //! never in the prefs or `config.yaml`, never in a file. It is dropped when
 //! it expires, when the device it was for has paired, when it is withdrawn
-//! or its name revoked, and when Studio connects to another engine.
+//! or its name revoked, and when Studio connects to another engine. A
+//! withdrawal sends it back to the engine that gave it, over loopback, to
+//! name the code taken back.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -77,6 +79,9 @@ pub enum Problem {
     Failed(Failure),
     /// The engine accepted a `begin` and gave no usable code.
     NoCode,
+    /// A withdrawn code no longer waited: it was used, replaced by a newer
+    /// one, or had expired. Whoever held it may be paired.
+    CodeGone,
     /// The engine that answered is not the one asked: another took the
     /// control port in between. Its answer is dropped.
     EngineChanged,
@@ -89,6 +94,21 @@ pub enum Problem {
 /// the codes the last one gave).
 type EngineKey = (SocketAddr, Option<i32>);
 
+/// The engine what a [`Snapshot`] shows is from. An action that changes
+/// something carries it: clicked on one engine's list, it is never carried
+/// out on another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineId(EngineKey);
+
+impl EngineId {
+    /// An engine no connection is to, for a view drawn in a test: an action
+    /// that names it is never carried out.
+    #[doc(hidden)]
+    pub fn unmatched() -> Self {
+        Self((SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), None))
+    }
+}
+
 /// A code the engine gave, while it lasts.
 #[derive(Clone)]
 struct Issued {
@@ -100,10 +120,9 @@ struct Issued {
     qr: Option<Arc<Qr>>,
     expires: Instant,
     /// No device was paired under the name when the code was asked for: the
-    /// list shows the name once the device has used the code, and revoking
-    /// the name withdraws the code without unpairing anyone else. Pairing a
-    /// paired name again is neither: the code replaces that device's key
-    /// once used.
+    /// list shows the name once the device has used the code, which is
+    /// followed. A code for a paired name replaces that device's key once
+    /// used, and the list cannot show when.
     new_name: bool,
 }
 
@@ -143,6 +162,9 @@ pub(crate) struct Desk {
     next_follow: Option<Instant>,
     /// Until when the section showing the code is on screen ([`want_follow`]).
     follow_wanted_until: Option<Instant>,
+    /// The engine says its instance in every answer (contract revision 15
+    /// on): one that does not is another engine.
+    checks_instance: bool,
     /// Something changed that whoever draws should see.
     changed: bool,
 }
@@ -156,9 +178,19 @@ fn lock(desk: &SharedDesk) -> std::sync::MutexGuard<'_, Desk> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The engine Studio is connected to, when it is on this machine, and
-/// whether it is a player's (its capabilities say `embedded`).
-fn current_engine(state: &SharedState) -> Option<(EngineKey, bool)> {
+/// The engine Studio is connected to, on this machine.
+struct Current {
+    key: EngineKey,
+    /// A player's engine (its capabilities say `embedded`).
+    embedded: bool,
+    /// Contract revision 15 on: it says its instance in every answer,
+    /// refuses a request meant for another, and takes back a code alone
+    /// (`withdraw`).
+    checks_instance: bool,
+}
+
+/// The engine Studio is connected to, when it is on this machine.
+fn current_engine(state: &SharedState) -> Option<Current> {
     if state.stats.connection_state() != crate::osc::ConnectionState::Connected {
         return None;
     }
@@ -174,7 +206,15 @@ fn current_engine(state: &SharedState) -> Option<(EngineKey, bool)> {
         .and_then(|caps| caps.get("variant"))
         .and_then(serde_json::Value::as_str)
         == Some("embedded");
-    Some(((target, live.app.producer_epoch), embedded))
+    let checks_instance = live
+        .app
+        .engine_contract_revision()
+        .is_some_and(|revision| revision >= crate::osc_contract::PAIR_WITHDRAW_SINCE_REVISION);
+    Some(Current {
+        key: (target, live.app.producer_epoch),
+        embedded,
+        checks_instance,
+    })
 }
 
 /// What the pairing section shows.
@@ -187,6 +227,9 @@ pub struct Snapshot {
     /// What the section asked is under way.
     pub busy: bool,
     pub engine: Option<EngineKind>,
+    /// The engine all this is from, for an action to name; `None` while
+    /// stale.
+    pub shown_for: Option<EngineId>,
     pub listener: Listener,
     pub clients: Vec<Client>,
     /// This machine's LAN addresses, the likely one first.
@@ -210,10 +253,12 @@ pub struct CodeView {
     /// it could not be made (a link too long for one).
     pub qr: Option<Arc<Qr>>,
     pub remaining: Duration,
-    /// The name was free: [`Action::Withdraw`] takes the code back without
-    /// unpairing anyone. Otherwise the code is for a name already paired,
-    /// and replaces that device's key once used.
+    /// The engine takes back a code alone ([`Action::Withdraw`]): an older
+    /// one keeps it until it is used or expires.
     pub withdrawable: bool,
+    /// The name was paired when the code was asked for: once used, the code
+    /// replaces that device's key.
+    pub replaces: bool,
 }
 
 /// A QR code's modules, row by row, dark or light: what a panel draws, with
@@ -270,22 +315,23 @@ impl std::fmt::Debug for CodeView {
             .field("role", &self.role)
             .field("remaining", &self.remaining)
             .field("withdrawable", &self.withdrawable)
+            .field("replaces", &self.replaces)
             .finish_non_exhaustive()
     }
 }
 
 impl Snapshot {
     pub fn read(state: &SharedState, now: Instant) -> Self {
-        let Some((current, embedded)) = current_engine(state) else {
+        let Some(current) = current_engine(state) else {
             return Self::default();
         };
         let desk = lock(&state.pairing_desk);
-        if desk.engine != Some(current) {
+        if desk.engine != Some(current.key) {
             return Self {
                 local: true,
                 stale: true,
                 busy: desk.busy,
-                engine: engine_kind(None, embedded),
+                engine: engine_kind(None, current.embedded),
                 ..Self::default()
             };
         }
@@ -300,13 +346,15 @@ impl Snapshot {
                 link: issued.link.clone(),
                 qr: issued.qr.clone(),
                 remaining: issued.expires - now,
-                withdrawable: issued.new_name,
+                withdrawable: current.checks_instance,
+                replaces: !issued.new_name,
             });
         Self {
             local: true,
             stale: false,
             busy: desk.busy,
-            engine: engine_kind(desk.service, embedded),
+            engine: engine_kind(desk.service, current.embedded),
+            shown_for: Some(EngineId(current.key)),
             listener: desk.listener.clone(),
             clients: desk.clients.clone(),
             addresses: desk.addresses.clone(),
@@ -335,17 +383,19 @@ pub enum Action {
     /// Ask the engine for its paired devices, and this machine for its
     /// addresses.
     Refresh,
-    /// A code for a device `name` as `role`, its link naming `host`.
+    /// A code for a device `name` as `role`, its link naming `host`, from
+    /// the engine `on`.
     Begin {
+        on: EngineId,
         name: String,
         role: Role,
         host: Ipv4Addr,
     },
-    /// Forget a paired device, and end its connections.
-    Revoke { name: String },
-    /// Take back the code shown, for a name no device was paired under:
-    /// the engine forgets it.
-    Withdraw,
+    /// Forget a paired device of the engine `on`, and end its connections.
+    Revoke { on: EngineId, name: String },
+    /// Take back the code shown, which the engine `on` gave: it forgets
+    /// that code, and nothing else.
+    Withdraw { on: EngineId },
     /// Stop showing the code. The engine keeps it until it expires.
     Dismiss,
 }
@@ -354,14 +404,24 @@ impl std::fmt::Debug for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Action::Refresh => f.write_str("Refresh"),
-            Action::Begin { name, role, host } => f
+            Action::Begin {
+                on,
+                name,
+                role,
+                host,
+            } => f
                 .debug_struct("Begin")
+                .field("on", on)
                 .field("name", name)
                 .field("role", role)
                 .field("host", host)
                 .finish(),
-            Action::Revoke { name } => f.debug_struct("Revoke").field("name", name).finish(),
-            Action::Withdraw => f.write_str("Withdraw"),
+            Action::Revoke { on, name } => f
+                .debug_struct("Revoke")
+                .field("on", on)
+                .field("name", name)
+                .finish(),
+            Action::Withdraw { on } => f.debug_struct("Withdraw").field("on", on).finish(),
             Action::Dismiss => f.write_str("Dismiss"),
         }
     }
@@ -371,18 +431,26 @@ impl std::fmt::Debug for Action {
 /// on this machine, nor while something the section asked is under way;
 /// `false` then, and the section keeps what it was about to do.
 pub fn apply(state: &SharedState, action: Action) -> bool {
-    let Some((engine, _)) = current_engine(state) else {
+    let Some(current) = current_engine(state) else {
         return false;
     };
+    let engine = current.key;
     let mut desk = lock(&state.pairing_desk);
     if desk.engine != Some(engine) {
         // Only asking the list moves the desk to another engine. Anything
-        // else was clicked on what the section showed of the last one: a
-        // name revoked there must not be revoked here.
-        if desk.engine.is_some() && action != Action::Refresh {
+        // else was clicked on what the section showed of an earlier one.
+        if action != Action::Refresh {
             return false;
         }
         desk.reset(Some(engine));
+    }
+    desk.checks_instance = current.checks_instance;
+    // Clicked on another engine's list, however the desk has moved since:
+    // a name revoked there must not be revoked here.
+    if let Action::Begin { on, .. } | Action::Revoke { on, .. } | Action::Withdraw { on } = &action
+        && on.0 != engine
+    {
+        return false;
     }
     match action {
         Action::Dismiss => {
@@ -395,7 +463,9 @@ pub fn apply(state: &SharedState, action: Action) -> bool {
         }
         _ if desk.busy => false,
         Action::Refresh => start(state, &mut desk, engine, Job::Refresh),
-        Action::Begin { name, role, host } => {
+        Action::Begin {
+            name, role, host, ..
+        } => {
             let name = name.trim().to_string();
             if name.is_empty() {
                 return false;
@@ -411,17 +481,17 @@ pub fn apply(state: &SharedState, action: Action) -> bool {
                 },
             )
         }
-        Action::Revoke { name } => start(state, &mut desk, engine, Job::Revoke { name }),
-        Action::Withdraw => {
-            let Some(name) = desk
+        Action::Revoke { name, .. } => start(state, &mut desk, engine, Job::Revoke { name }),
+        Action::Withdraw { .. } => {
+            let Some((name, code)) = desk
                 .issued
                 .as_ref()
-                .filter(|issued| issued.new_name)
-                .map(|issued| issued.name.clone())
+                .filter(|_| current.checks_instance)
+                .map(|issued| (issued.name.clone(), issued.code.clone()))
             else {
                 return false;
             };
-            start(state, &mut desk, engine, Job::Withdraw { name })
+            start(state, &mut desk, engine, Job::Withdraw { name, code })
         }
     }
 }
@@ -439,13 +509,12 @@ enum Job {
     Revoke {
         name: String,
     },
-    /// The list first: a device that has used the code since is paired,
-    /// and revoking its name would unpair it. Otherwise revoke the name,
-    /// which only a waiting code held when the list answered. A device that
-    /// pairs within that one loopback round trip is unpaired: closing that
-    /// needs an engine request that withdraws a waiting code alone.
+    /// That code, and nothing else: the engine checks and drops it at
+    /// once, so a device that used it is left paired. A credential, held
+    /// by the job until it is sent.
     Withdraw {
         name: String,
+        code: String,
     },
     /// The list, to see whether the device has used its code.
     Follow,
@@ -494,12 +563,13 @@ fn start(state: &SharedState, desk: &mut Desk, engine: EngineKey, job: Job) -> b
     };
     let shared = state.pairing_desk.clone();
     let wake = state.waker.clone();
+    let checks_instance = desk.checks_instance;
     let started = state.jobs_start(move || {
         let _done = Done {
             desk: shared.clone(),
             ticket,
         };
-        run(&shared, engine, ticket, job);
+        run(&shared, engine, checks_instance, ticket, job);
         drop(_done);
         wake();
     });
@@ -521,8 +591,8 @@ fn start(state: &SharedState, desk: &mut Desk, engine: EngineKey, job: Job) -> b
 
 /// The job's work: ask, then settle each answer as it comes. The network
 /// and the QR code are done without the desk's lock.
-fn run(shared: &SharedDesk, engine: EngineKey, ticket: Ticket, job: Job) {
-    let target = engine.0;
+fn run(shared: &SharedDesk, engine: EngineKey, checks_instance: bool, ticket: Ticket, job: Job) {
+    let (target, instance) = engine;
     let settle = |request: &Request, answer: Result<Answer, Failure>, made: Option<Made>| {
         lock(shared).settle(engine, ticket, request, answer, made, Instant::now())
     };
@@ -539,21 +609,30 @@ fn run(shared: &SharedDesk, engine: EngineKey, ticket: Ticket, job: Job) {
             settle(&Request::List, wire::ask(target, &Request::List), None);
         }
         Job::Revoke { name } => {
-            let request = Request::Revoke { name };
-            settle(&request, wire::ask(target, &request), None);
+            let request = Request::Revoke { name, instance };
+            // Revoking cannot be taken back: asked of the instance whose list
+            // the section showed, proven on the connection that carries it.
+            // An engine before revision 15 cannot say; Studio's own check
+            // (the instance it heard last) is all there is.
+            let answer = match instance.filter(|_| checks_instance) {
+                Some(instance) => wire::ask_of(target, instance, &request),
+                None => wire::ask(target, &request),
+            };
+            settle(&request, answer, None);
         }
-        Job::Withdraw { name } => {
-            let list = wire::ask(target, &Request::List);
-            let paired_since = list.as_ref().ok().and_then(|answer| {
-                let clients = answer.clients.as_ref()?;
-                Some(clients.iter().any(|client| client.name == name))
-            });
-            // Settling the list shows the device as paired when it is.
-            if !settle(&Request::List, list, None) || paired_since != Some(false) {
-                return;
-            }
-            let request = Request::Revoke { name };
-            settle(&request, wire::ask(target, &request), None);
+        Job::Withdraw { name, code } => {
+            let request = Request::Withdraw {
+                name,
+                code,
+                instance,
+            };
+            // The code goes only to the instance whose list the section
+            // showed, proven on the connection that carries it.
+            let answer = match instance.filter(|_| checks_instance) {
+                Some(instance) => wire::ask_of(target, instance, &request),
+                None => wire::ask(target, &request),
+            };
+            settle(&request, answer, None);
         }
         Job::Begin { name, role, host } => {
             let list = wire::ask(target, &Request::List);
@@ -572,6 +651,7 @@ fn run(shared: &SharedDesk, engine: EngineKey, ticket: Ticket, job: Job) {
             let request = Request::Begin {
                 name: name.clone(),
                 role: role.as_str().to_string(),
+                instance,
             };
             let answer = wire::ask(target, &request);
             let made = answer.as_ref().ok().and_then(|answer| {
@@ -639,6 +719,17 @@ impl Desk {
             return false;
         }
         self.changed = true;
+        // An engine that says its instance always says it: an answer that
+        // does not is from another engine, an older one that took the port.
+        let unsaid = self.checks_instance
+            && matches!(answer, Ok(_) | Err(Failure::Refused { .. }))
+            && wire::instance(&answer).is_none();
+        if unsaid || matches!(answer, Err(Failure::OtherEngine(_))) {
+            if matches!(ticket, Ticket::Asked(_)) {
+                self.error = Some(Problem::EngineChanged);
+            }
+            return false;
+        }
         if let (Some(answered), Some(asked)) = (wire::instance(&answer), engine.1)
             && answered != asked
         {
@@ -717,7 +808,29 @@ impl Desk {
                     }
                 }
             }
-            Request::Revoke { name } => {
+            Request::Withdraw { name, code, .. } => {
+                let was_shown = self
+                    .issued
+                    .as_ref()
+                    .is_some_and(|issued| &issued.name == name && &issued.code == code);
+                if was_shown {
+                    let issued = self.issued.take();
+                    self.next_follow = None;
+                    // Not waiting any more, and the name is listed: the device
+                    // used it first, and stays paired.
+                    let used = answer.withdrawn == Some(false)
+                        && self.clients.iter().any(|client| &client.name == name);
+                    if used && issued.is_some_and(|issued| issued.new_name) {
+                        self.paired = Some(name.clone());
+                    } else if answer.withdrawn == Some(false) {
+                        // Used under a paired name (whose device it replaced),
+                        // replaced by another code, or expired: not taken
+                        // back, and the section says so.
+                        self.error = Some(Problem::CodeGone);
+                    }
+                }
+            }
+            Request::Revoke { name, .. } => {
                 // Revoking a name withdraws its pending code too.
                 if self
                     .issued
@@ -751,7 +864,7 @@ pub fn tick(state: &SharedState, now: Instant) -> Tick {
             };
         }
     }
-    let current = current_engine(state).map(|(engine, _)| engine);
+    let current = current_engine(state).map(|current| current.key);
     let connected = state.stats.connection_state() == crate::osc::ConnectionState::Connected;
     let mut desk = lock(&state.pairing_desk);
     let mut changed = std::mem::take(&mut desk.changed);
@@ -780,9 +893,12 @@ pub fn tick(state: &SharedState, now: Instant) -> Tick {
             start(state, &mut desk, engine, Job::Follow);
         }
     }
+    // A follow-up waits for this engine: without it, its time passing
+    // wakes nobody, and it is taken when the engine is back.
     let next = [
         desk.issued.as_ref().map(|issued| issued.expires),
-        desk.next_follow,
+        desk.next_follow
+            .filter(|_| desk.engine.is_some() && desk.engine == current),
     ]
     .into_iter()
     .flatten()
@@ -842,17 +958,37 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::Ordering;
 
-    /// A state connected to an engine at `target`, instance `epoch`.
+    /// A state connected to an engine at `target`, instance `epoch`, of
+    /// this contract revision.
     fn connected(target: SocketAddr, epoch: i32) -> SharedState {
         let state = state();
         *state.stats.target.lock().unwrap() = Some(target);
         state.stats.registered.store(true, Ordering::Relaxed);
-        state.inner.lock().unwrap().app.producer_epoch = Some(epoch);
+        let mut live = state.inner.lock().unwrap();
+        live.app.producer_epoch = Some(epoch);
+        live.app.producer_capabilities = Some(serde_json::json!({
+            "contractRevision": osc_contract::CONTRACT_REVISION
+        }));
+        drop(live);
         state
     }
 
+    /// The engine Studio is connected to, as a section that has read its
+    /// list names it (the desk is moved there without asking anything).
+    fn shown(state: &SharedState) -> EngineId {
+        let key = current_engine(state).expect("an engine").key;
+        let mut desk = lock(&state.pairing_desk);
+        if desk.engine != Some(key) {
+            desk.reset(Some(key));
+        }
+        EngineId(key)
+    }
+
     /// An engine on loopback answering each request with the next reply, as
-    /// many as there are, and handing back what it was asked.
+    /// many as there are, several on one connection if asked, and handing
+    /// back what it was asked: each address, after `& ` when it came on the
+    /// connection of the request before, with `@` and the instance it was
+    /// meant for when it named one.
     fn fake_engine(replies: Vec<String>) -> (SocketAddr, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -861,8 +997,10 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let handle = std::thread::spawn(move || {
+            // One entry per request, so at most as many as there are replies.
             let mut asked = Vec::new();
-            for reply in replies {
+            let mut replies = replies.into_iter().peekable();
+            while replies.peek().is_some() {
                 let mut stream = loop {
                     match listener.accept() {
                         Ok((stream, _)) => break stream,
@@ -876,22 +1014,41 @@ mod tests {
                     }
                 };
                 stream.set_nonblocking(false).unwrap();
-                let packet = osc_contract::stream::read_frame(&mut stream, 1 << 16)
-                    .unwrap()
-                    .unwrap();
-                if let rosc::OscPacket::Message(message) =
-                    rosc::decoder::decode_udp(&packet).unwrap().1
+                // Every request on the connection, until the client is done;
+                // one after the first is marked `& `.
+                let mut first = true;
+                while let Ok(Some(packet)) = osc_contract::stream::read_frame(&mut stream, 1 << 16)
                 {
-                    asked.push(message.addr);
+                    let Some(reply) = replies.next() else {
+                        return asked;
+                    };
+                    if let rosc::OscPacket::Message(message) =
+                        rosc::decoder::decode_udp(&packet).unwrap().1
+                    {
+                        let meant_for = message.args.iter().find_map(|arg| match arg {
+                            rosc::OscType::Int(instance) => Some(*instance),
+                            _ => None,
+                        });
+                        let addr = match meant_for {
+                            Some(instance) => format!("{}@{instance}", message.addr),
+                            None => message.addr,
+                        };
+                        asked.push(if first { addr } else { format!("& {addr}") });
+                        first = false;
+                    }
+                    let packet =
+                        rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {
+                            addr: osc_contract::PAIR_REPLY.into(),
+                            args: vec![rosc::OscType::String(reply)],
+                        }))
+                        .unwrap();
+                    if stream
+                        .write_all(&osc_contract::stream::frame(&packet).unwrap())
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-                let packet = rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {
-                    addr: osc_contract::PAIR_REPLY.into(),
-                    args: vec![rosc::OscType::String(reply)],
-                }))
-                .unwrap();
-                stream
-                    .write_all(&osc_contract::stream::frame(&packet).unwrap())
-                    .unwrap();
             }
             asked
         });
@@ -924,31 +1081,50 @@ mod tests {
         )
     }
 
-    fn begin_reply() -> String {
+    fn begin_reply(instance: i32) -> String {
         format!(
-            r#"{{"ok":true,"code":"{CODE}","expiresSeconds":600,"fingerprint":"sha384:ab","port":9443}}"#
+            r#"{{"ok":true,"code":"{CODE}","expiresSeconds":600,"fingerprint":"sha384:ab","port":9443,"instance":{instance}}}"#
         )
     }
 
-    fn begin(name: &str) -> Action {
+    /// The state's engine is from before contract revision 15.
+    fn older(state: &SharedState) {
+        state.inner.lock().unwrap().app.producer_capabilities = Some(serde_json::json!({
+            "contractRevision": osc_contract::PAIR_WITHDRAW_SINCE_REVISION - 1
+        }));
+    }
+
+    /// A code for `name`, asked of the engine the section shows.
+    fn begin(state: &SharedState, name: &str) -> Action {
         Action::Begin {
+            on: shown(state),
             name: name.into(),
             role: Role::Operator,
             host: Ipv4Addr::new(192, 168, 1, 20),
         }
     }
 
+    /// `address` meant for engine instance `instance`, as the fake engine
+    /// writes it down.
+    fn meant(address: &str, instance: i32) -> String {
+        format!("{address}@{instance}")
+    }
+
     #[test]
     fn a_code_is_shown_with_its_link_and_dropped_once_it_expires() {
-        let (addr, engine) = fake_engine(vec![list_reply(&[], 7), begin_reply()]);
+        let (addr, engine) = fake_engine(vec![list_reply(&[], 7), begin_reply(7)]);
         let state = connected(addr, 7);
         let now = Instant::now();
-        assert!(apply(&state, begin("tablet")));
+        assert!(apply(&state, begin(&state, "tablet")));
         settled(&state);
         // The list first: whether the name is free is asked, not assumed.
+        // The code is asked of the engine read, and of no other.
         assert_eq!(
             engine.join().unwrap(),
-            [osc_contract::PAIR_LIST, osc_contract::PAIR_BEGIN]
+            [
+                osc_contract::PAIR_LIST.to_string(),
+                meant(osc_contract::PAIR_BEGIN, 7)
+            ]
         );
 
         let shown = Snapshot::read(&state, Instant::now());
@@ -1018,6 +1194,7 @@ mod tests {
         // An engine before the word: a refused list is its listener.
         let (addr, engine) = fake_engine(vec![format!(r#"{{"ok":false,"error":"{reason}"}}"#)]);
         let state = connected(addr, 1);
+        older(&state);
         assert!(apply(&state, Action::Refresh));
         settled(&state);
         engine.join().unwrap();
@@ -1052,7 +1229,7 @@ mod tests {
             r#"{"ok":false,"error":"a client name is 1 to 64 characters","instance":1}"#.into(),
         ]);
         let state = connected(addr, 1);
-        assert!(apply(&state, begin("x")));
+        assert!(apply(&state, begin(&state, "x")));
         settled(&state);
         engine.join().unwrap();
         let shown = Snapshot::read(&state, Instant::now());
@@ -1070,12 +1247,13 @@ mod tests {
 
     #[test]
     fn the_list_names_the_engine_and_a_revocation_withdraws_the_code() {
-        let list = r#"{"ok":true,"clients":[{"name":"phone","role":"viewer"}],"port":9443,"fingerprint":"sha384:ab","service":true}"#;
+        let list = r#"{"ok":true,"clients":[{"name":"phone","role":"viewer"}],"port":9443,"fingerprint":"sha384:ab","service":true,"instance":3}"#;
         let (addr, engine) = fake_engine(vec![
             list.into(),
             list.into(),
-            begin_reply(),
-            r#"{"ok":true,"clients":[{"name":"phone","role":"viewer"}]}"#.into(),
+            begin_reply(3),
+            list.into(),
+            r#"{"ok":true,"clients":[{"name":"phone","role":"viewer"}],"instance":3}"#.into(),
         ]);
         let state = connected(addr, 3);
         assert!(apply(&state, Action::Refresh));
@@ -1084,12 +1262,14 @@ mod tests {
         assert_eq!(shown.engine, Some(EngineKind::Service));
         assert_eq!(shown.clients.len(), 1);
 
-        assert!(apply(&state, begin("tablet")));
+        assert!(apply(&state, begin(&state, "tablet")));
         settled(&state);
-        assert!(Snapshot::read(&state, Instant::now()).code.is_some());
+        let shown = Snapshot::read(&state, Instant::now());
+        assert!(shown.code.is_some());
         assert!(apply(
             &state,
             Action::Revoke {
+                on: shown.shown_for.unwrap(),
                 name: "tablet".into()
             }
         ));
@@ -1098,10 +1278,12 @@ mod tests {
         assert_eq!(
             engine.join().unwrap(),
             [
-                osc_contract::PAIR_LIST,
-                osc_contract::PAIR_LIST,
-                osc_contract::PAIR_BEGIN,
-                osc_contract::PAIR_REVOKE
+                osc_contract::PAIR_LIST.to_string(),
+                osc_contract::PAIR_LIST.to_string(),
+                meant(osc_contract::PAIR_BEGIN, 3),
+                // The instance proven on the connection that revokes.
+                osc_contract::PAIR_LIST.to_string(),
+                format!("& {}", meant(osc_contract::PAIR_REVOKE, 3))
             ]
         );
     }
@@ -1112,11 +1294,11 @@ mod tests {
     fn a_device_that_used_its_code_shows_as_paired() {
         let (addr, engine) = fake_engine(vec![
             list_reply(&[], 3),
-            begin_reply(),
+            begin_reply(3),
             list_reply(&["tablet"], 3),
         ]);
         let state = connected(addr, 3);
-        apply(&state, begin("tablet"));
+        apply(&state, begin(&state, "tablet"));
         settled(&state);
         // Not due yet: nothing asked.
         tick(&state, Instant::now());
@@ -1144,9 +1326,9 @@ mod tests {
     /// one said, and the code goes with it.
     #[test]
     fn leaving_the_engine_drops_the_code() {
-        let (addr, engine) = fake_engine(vec![list_reply(&[], 3), begin_reply()]);
+        let (addr, engine) = fake_engine(vec![list_reply(&[], 3), begin_reply(3)]);
         let state = connected(addr, 3);
-        apply(&state, begin("tablet"));
+        apply(&state, begin(&state, "tablet"));
         settled(&state);
         engine.join().unwrap();
         state.inner.lock().unwrap().app.producer_epoch = Some(4);
@@ -1160,112 +1342,270 @@ mod tests {
     /// the code is still its code.
     #[test]
     fn a_moment_without_the_engine_keeps_the_code() {
-        let (addr, engine) = fake_engine(vec![list_reply(&[], 3), begin_reply()]);
+        let (addr, engine) = fake_engine(vec![list_reply(&[], 3), begin_reply(3)]);
         let state = connected(addr, 3);
-        apply(&state, begin("tablet"));
+        apply(&state, begin(&state, "tablet"));
         settled(&state);
         engine.join().unwrap();
+        let expires = lock(&state.pairing_desk).issued.as_ref().unwrap().expires;
         state.stats.registered.store(false, Ordering::Relaxed);
-        tick(&state, Instant::now());
+        // Long past the follow-up: without the engine it waits, and the
+        // service is not woken for it again and again.
+        let late = Instant::now() + FOLLOW_EVERY * 3;
+        assert_eq!(tick(&state, late).next, Some(expires));
         assert!(!Snapshot::read(&state, Instant::now()).local);
         state.stats.registered.store(true, Ordering::Relaxed);
         tick(&state, Instant::now());
         assert!(Snapshot::read(&state, Instant::now()).code.is_some());
     }
 
-    /// A code for a free name can be taken back: the engine is asked to
-    /// forget the name, which no device holds. One for a paired name is
-    /// not: that would unpair the device.
+    /// The engine's answer to a withdrawal: whether the code still waited,
+    /// and the list.
+    fn withdraw_reply(withdrawn: bool, names: &[&str], instance: i32) -> String {
+        list_reply(names, instance).replacen(
+            r#"{"ok":true,"#,
+            &format!(r#"{{"ok":true,"withdrawn":{withdrawn},"#),
+            1,
+        )
+    }
+
+    /// A code is taken back by naming it: for a free name, and for a name
+    /// already paired, whose device stays paired. Nothing is revoked.
     #[test]
-    fn a_code_for_a_free_name_can_be_withdrawn() {
+    fn a_code_is_withdrawn_by_naming_it() {
         let (addr, engine) = fake_engine(vec![
             list_reply(&["phone"], 3),
-            begin_reply(),
+            begin_reply(3),
             list_reply(&["phone"], 3),
+            withdraw_reply(true, &["phone"], 3),
             list_reply(&["phone"], 3),
+            begin_reply(3),
             list_reply(&["phone"], 3),
-            begin_reply(),
+            withdraw_reply(true, &["phone"], 3),
         ]);
         let state = connected(addr, 3);
-        apply(&state, begin("tablet"));
+        apply(&state, begin(&state, "tablet"));
         settled(&state);
-        assert!(apply(&state, Action::Withdraw));
+        let on = shown(&state);
+        assert!(apply(&state, Action::Withdraw { on }));
         settled(&state);
-        assert!(Snapshot::read(&state, Instant::now()).code.is_none());
+        let after = Snapshot::read(&state, Instant::now());
+        assert!(after.code.is_none());
+        assert_eq!(after.paired, None);
 
-        apply(&state, begin("phone"));
+        apply(&state, begin(&state, "phone"));
         settled(&state);
         let code = Snapshot::read(&state, Instant::now()).code.unwrap();
-        assert!(!code.withdrawable);
-        assert!(!apply(&state, Action::Withdraw), "nothing asked");
+        assert!(code.withdrawable && code.replaces);
         // Nothing to follow for it: the name is listed already.
         assert!(lock(&state.pairing_desk).next_follow.is_none());
-        let asked = engine.join().unwrap();
+        assert!(apply(&state, Action::Withdraw { on }));
+        settled(&state);
+        let after = Snapshot::read(&state, Instant::now());
+        assert!(after.code.is_none());
+        assert_eq!(after.clients.len(), 1, "the paired phone stays");
         assert_eq!(
-            asked,
+            engine.join().unwrap(),
             [
-                osc_contract::PAIR_LIST,
-                osc_contract::PAIR_BEGIN,
-                osc_contract::PAIR_LIST,
-                osc_contract::PAIR_REVOKE,
-                osc_contract::PAIR_LIST,
-                osc_contract::PAIR_BEGIN,
+                osc_contract::PAIR_LIST.to_string(),
+                meant(osc_contract::PAIR_BEGIN, 3),
+                osc_contract::PAIR_LIST.to_string(),
+                format!("& {}", meant(osc_contract::PAIR_WITHDRAW, 3)),
+                osc_contract::PAIR_LIST.to_string(),
+                meant(osc_contract::PAIR_BEGIN, 3),
+                osc_contract::PAIR_LIST.to_string(),
+                format!("& {}", meant(osc_contract::PAIR_WITHDRAW, 3)),
             ]
         );
     }
 
-    /// The device used the code while nobody watched: withdrawing it then
-    /// shows the device as paired, and does not unpair it.
+    /// The device used the code first: the engine says it no longer
+    /// waited, and the section shows the device as paired.
     #[test]
     fn withdrawing_a_used_code_unpairs_nobody() {
         let (addr, engine) = fake_engine(vec![
             list_reply(&[], 3),
-            begin_reply(),
+            begin_reply(3),
             list_reply(&["tablet"], 3),
+            withdraw_reply(false, &["tablet"], 3),
         ]);
         let state = connected(addr, 3);
-        apply(&state, begin("tablet"));
+        apply(&state, begin(&state, "tablet"));
         settled(&state);
-        assert!(apply(&state, Action::Withdraw));
+        assert!(apply(&state, Action::Withdraw { on: shown(&state) }));
         settled(&state);
         let shown = Snapshot::read(&state, Instant::now());
         assert!(shown.code.is_none());
         assert_eq!(shown.paired.as_deref(), Some("tablet"));
-        // Nothing else was asked: a revocation would have found no engine.
         assert_eq!(shown.error, None);
         assert_eq!(
             engine.join().unwrap(),
             [
-                osc_contract::PAIR_LIST,
-                osc_contract::PAIR_BEGIN,
-                osc_contract::PAIR_LIST
+                osc_contract::PAIR_LIST.to_string(),
+                meant(osc_contract::PAIR_BEGIN, 3),
+                osc_contract::PAIR_LIST.to_string(),
+                format!("& {}", meant(osc_contract::PAIR_WITHDRAW, 3)),
             ],
             "no revocation"
         );
     }
 
-    /// Hiding or withdrawing what the section showed of an engine Studio
-    /// has left does nothing, and does not move the desk to the new one.
+    /// An engine before `withdraw` cannot take back a code alone: the
+    /// section offers nothing, and nothing is asked.
     #[test]
-    fn a_click_for_the_engine_just_left_does_nothing() {
-        let (addr, engine) = fake_engine(vec![list_reply(&[], 3), begin_reply()]);
+    fn an_older_engine_is_not_asked_to_withdraw() {
+        let (addr, engine) = fake_engine(vec![list_reply(&[], 3), begin_reply(3)]);
         let state = connected(addr, 3);
-        apply(&state, begin("tablet"));
+        older(&state);
+        apply(&state, begin(&state, "tablet"));
+        settled(&state);
+        let code = Snapshot::read(&state, Instant::now()).code.unwrap();
+        assert!(!code.withdrawable);
+        assert!(!apply(&state, Action::Withdraw { on: shown(&state) }));
+        assert_eq!(engine.join().unwrap().len(), 2, "nothing more asked");
+    }
+
+    /// A code that no longer waited when it was withdrawn (here, used under
+    /// a name already paired, whose device it replaced) is not said to be
+    /// taken back: the section says it was gone.
+    #[test]
+    fn a_code_gone_before_its_withdrawal_is_said_to_be() {
+        let (addr, engine) = fake_engine(vec![
+            list_reply(&["phone"], 3),
+            begin_reply(3),
+            list_reply(&["phone"], 3),
+            withdraw_reply(false, &["phone"], 3),
+        ]);
+        let state = connected(addr, 3);
+        apply(&state, begin(&state, "phone"));
+        settled(&state);
+        assert!(apply(&state, Action::Withdraw { on: shown(&state) }));
         settled(&state);
         engine.join().unwrap();
+        let after = Snapshot::read(&state, Instant::now());
+        assert!(after.code.is_none());
+        assert_eq!(after.paired, None);
+        assert_eq!(after.error, Some(Problem::CodeGone));
+    }
+
+    /// An engine of revision 15 says its instance in every answer: one that
+    /// does not, an older engine that took the port, is another engine, and
+    /// what it says is dropped.
+    #[test]
+    fn an_answer_that_does_not_say_its_instance_is_another_engines() {
+        let (addr, engine) = fake_engine(vec![r#"{"ok":true,"clients":[]}"#.into()]);
+        let state = connected(addr, 3);
+        assert!(apply(&state, Action::Refresh));
+        settled(&state);
+        engine.join().unwrap();
+        let shown = Snapshot::read(&state, Instant::now());
+        assert_eq!(shown.error, Some(Problem::EngineChanged));
+        assert_eq!(shown.listener, Listener::Unknown);
+
+        // An engine before revision 15 never says it: its answer is its own.
+        let (addr, engine) = fake_engine(vec![r#"{"ok":true,"clients":[]}"#.into()]);
+        let state = connected(addr, 3);
+        older(&state);
+        assert!(apply(&state, Action::Refresh));
+        settled(&state);
+        engine.join().unwrap();
+        assert_eq!(
+            Snapshot::read(&state, Instant::now()).listener,
+            Listener::On
+        );
+    }
+
+    /// A revocation goes only to the instance whose list the section showed,
+    /// proven on the connection that carries it: another instance there, or
+    /// one that cannot say (an older engine, which would not refuse it), is
+    /// asked nothing more.
+    #[test]
+    fn a_revocation_reaches_only_the_engine_shown() {
+        for list in [
+            list_reply(&["tablet"], 4),
+            r#"{"ok":true,"clients":[]}"#.into(),
+        ] {
+            let (addr, engine) = fake_engine(vec![list_reply(&["tablet"], 3), list]);
+            let state = connected(addr, 3);
+            assert!(apply(&state, Action::Refresh));
+            settled(&state);
+            let on = Snapshot::read(&state, Instant::now()).shown_for.unwrap();
+            assert!(apply(
+                &state,
+                Action::Revoke {
+                    on,
+                    name: "tablet".into()
+                }
+            ));
+            settled(&state);
+            assert_eq!(
+                engine.join().unwrap(),
+                [osc_contract::PAIR_LIST, osc_contract::PAIR_LIST],
+                "no revocation"
+            );
+            let shown = Snapshot::read(&state, Instant::now());
+            assert_eq!(shown.error, Some(Problem::EngineChanged));
+            assert_eq!(shown.clients.len(), 1, "the list read before stays");
+        }
+
+        // The engine refuses a request meant for another instance: said so.
+        let (addr, engine) = fake_engine(vec![
+            list_reply(&[], 3),
+            r#"{"ok":false,"error":"another engine answers on this port now","instance":4}"#.into(),
+        ]);
+        let state = connected(addr, 3);
+        apply(&state, begin(&state, "tablet"));
+        settled(&state);
+        engine.join().unwrap();
+        let shown = Snapshot::read(&state, Instant::now());
+        assert_eq!(shown.error, Some(Problem::EngineChanged));
+        assert!(shown.code.is_none());
+    }
+
+    /// What the section showed of an engine Studio has left is never acted
+    /// on: not before the desk notices, not once the service has dropped
+    /// it, and not once the section has read the new engine's list.
+    #[test]
+    fn a_click_for_the_engine_just_left_does_nothing() {
+        let (addr, engine) = fake_engine(vec![list_reply(&[], 3), begin_reply(3)]);
+        let state = connected(addr, 3);
+        apply(&state, begin(&state, "tablet"));
+        settled(&state);
+        engine.join().unwrap();
+        let old = Snapshot::read(&state, Instant::now()).shown_for.unwrap();
+        let clicks = || {
+            [
+                Action::Withdraw { on: old },
+                Action::Revoke {
+                    on: old,
+                    name: "tablet".into(),
+                },
+                Action::Begin {
+                    on: old,
+                    name: "phone".into(),
+                    role: Role::Viewer,
+                    host: Ipv4Addr::new(192, 168, 1, 20),
+                },
+            ]
+        };
         state.inner.lock().unwrap().app.producer_epoch = Some(4);
-        assert!(!apply(&state, Action::Withdraw));
+        for click in clicks() {
+            assert!(!apply(&state, click.clone()), "{click:?}");
+        }
         assert!(!apply(&state, Action::Dismiss));
-        // A name listed by the last engine is not revoked on this one, nor
-        // a code asked of it.
-        assert!(!apply(
-            &state,
-            Action::Revoke {
-                name: "tablet".into()
-            }
-        ));
-        assert!(!apply(&state, begin("phone")));
         assert!(Snapshot::read(&state, Instant::now()).stale);
+        // The service has dropped the last engine's answers.
+        tick(&state, Instant::now());
+        assert_eq!(lock(&state.pairing_desk).engine, None);
+        for click in clicks() {
+            assert!(!apply(&state, click.clone()), "{click:?}");
+        }
+        // The desk is at the new engine.
+        shown(&state);
+        for click in clicks() {
+            assert!(!apply(&state, click.clone()), "{click:?}");
+        }
+        assert!(!lock(&state.pairing_desk).busy, "nothing was asked");
     }
 
     /// The engine that answers is not the one asked (another took the port
@@ -1274,7 +1614,7 @@ mod tests {
     fn an_answer_from_another_engine_is_dropped() {
         let (addr, engine) = fake_engine(vec![list_reply(&[], 8)]);
         let state = connected(addr, 3);
-        apply(&state, begin("tablet"));
+        apply(&state, begin(&state, "tablet"));
         settled(&state);
         engine.join().unwrap();
         let shown = Snapshot::read(&state, Instant::now());
@@ -1290,12 +1630,12 @@ mod tests {
         let (addr, engine) = fake_engine(vec![
             list_reply(&[], 3),
             format!(
-                r#"{{"ok":true,"code":"{CODE}","expiresSeconds":{},"fingerprint":"sha384:ab","port":9443}}"#,
+                r#"{{"ok":true,"code":"{CODE}","expiresSeconds":{},"fingerprint":"sha384:ab","port":9443,"instance":3}}"#,
                 u64::MAX
             ),
         ]);
         let state = connected(addr, 3);
-        apply(&state, begin("tablet"));
+        apply(&state, begin(&state, "tablet"));
         settled(&state);
         engine.join().unwrap();
         let code = Snapshot::read(&state, Instant::now()).code.unwrap();
@@ -1308,7 +1648,8 @@ mod tests {
             engine_key,
             old,
             &Request::Revoke {
-                name: "tablet".into()
+                name: "tablet".into(),
+                instance: Some(3),
             },
             Ok(Answer::default()),
             None,
@@ -1323,7 +1664,7 @@ mod tests {
     fn a_job_that_dies_frees_the_section() {
         let state = connected(SocketAddr::from((Ipv4Addr::LOCALHOST, 9)), 3);
         let mut desk = lock(&state.pairing_desk);
-        desk.reset(current_engine(&state).map(|(engine, _)| engine));
+        desk.reset(current_engine(&state).map(|current| current.key));
         desk.generation += 1;
         desk.busy = true;
         let generation = desk.generation;
@@ -1371,14 +1712,24 @@ mod tests {
         );
         let (addr, engine) = fake_engine(vec![
             list_reply(&[], 9),
-            begin_reply(),
-            r#"{"ok":false,"error":"nope"}"#.into(),
+            begin_reply(9),
+            list_reply(&[], 9),
+            withdraw_reply(true, &[], 9),
+            r#"{"ok":false,"error":"nope","instance":9}"#.into(),
         ]);
         let state = connected(addr, 9);
-        apply(&state, begin("tablet"));
+        apply(&state, begin(&state, "tablet"));
         settled(&state);
         let shown = Snapshot::read(&state, Instant::now());
         let view = shown.code.clone().unwrap();
+        // Sent back to the engine to name it, and to nothing else.
+        assert!(apply(
+            &state,
+            Action::Withdraw {
+                on: shown.shown_for.unwrap()
+            }
+        ));
+        settled(&state);
         apply(&state, Action::Refresh);
         settled(&state);
         engine.join().unwrap();

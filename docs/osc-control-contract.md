@@ -1050,24 +1050,33 @@ that could not be is answered `{ok: false, error}` and changes nothing. A newer
 code for a name replaces the one still pending, and revoking a name withdraws
 its pending code. A client on the
 engine's own machine manages the pairings on the loopback transports:
-`/omniphony/pair/begin [name s, role s]`, `/omniphony/pair/list` and
-`/omniphony/pair/revoke [name s]`, each answered to its sender alone on
-`/omniphony/pair/reply [json s]` (`{ok, error?, code?, expiresSeconds?,
-fingerprint?, port?, clients?: [{name, role}], service?, listener?,
-instance?}`). From any other client they are answered `{ok: false}`. Three
-keys came after revision 14 without a revision of their own: they only add
-to an answer, and a client reads their absence as an older engine.
-`instance` is the engine's heartbeat epoch, in every answer: a client that
-asked one engine tells its answer from that of an engine that took the
-control port since. The answer to `list` says, in `service`, whether the
-engine runs as the Windows service (`false` elsewhere), so Studio can name
-the engine it pairs others with. A refusal because the authenticated
-listener is off says why in `error` and, in `listener`, whether the config
-gives it no address (`unconfigured`: `render.remote_control_port` is not
-set, or `render.remote_control_bind` is not an IPv4 address) or it `failed`
-to open. `fingerprint` is the digest of the engine's certificate with the
-name of its algorithm, `sha384:<hex>`; a client checks it with the digest it
-names (`sha384` or `sha512`) and refuses one it does not know.
+`/omniphony/pair/begin [name s, role s]`, `/omniphony/pair/list`,
+`/omniphony/pair/revoke [name s]` and
+`/omniphony/pair/withdraw [name s, code s]`, each answered to its sender alone
+on `/omniphony/pair/reply [json s]` (`{ok, error?, code?, expiresSeconds?,
+fingerprint?, port?, clients?: [{name, role}], service?, listener?, instance?,
+withdrawn?}`). From any other client they are answered `{ok: false}`. Contract
+revision 15 adds `withdraw`, the `instance` argument below and the keys
+`service`, `listener`, `instance` and `withdrawn`: an older engine answers
+without them, ignores the argument, and does not know `withdraw`. `instance`
+is the engine's heartbeat epoch, in every answer: a client that asked one
+engine tells its answer from that of an engine that took the control port
+since. A request may also end with `[instance i]`, the epoch it is meant for:
+any other instance refuses it and changes nothing, so a client that read one
+engine's list never revokes a name on the engine that took the port after it.
+`withdraw` takes back the waiting code it names for that name, and nothing
+else: a client paired under the name stays, and so does a newer code that
+replaced it. Its answer says in `withdrawn` whether the code was still
+waiting, with the list; checked and done at once, so a code used meanwhile is
+either used or withdrawn. The answer to `list` says, in `service`, whether the
+engine runs as the Windows service (`false` elsewhere), so Studio can name the
+engine it pairs others with. A refusal because the authenticated listener is
+off says why in `error` and, in `listener`, whether the config gives it no
+address (`unconfigured`: `render.remote_control_port` is not set, or
+`render.remote_control_bind` is not an IPv4 address) or it `failed` to open.
+`fingerprint` is the digest of the engine's certificate with the name of its
+algorithm, `sha384:<hex>`; a client checks it with the digest it names
+(`sha384` or `sha512`) and refuses one it does not know.
 
 ## Address index
 
@@ -1320,7 +1329,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 
 </details>
 
-<details><summary>Session and streams (24)</summary>
+<details><summary>Session and streams (25)</summary>
 
 - `/omniphony/auth`
 - `/omniphony/auth/ok`
@@ -1338,6 +1347,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/pair/reply`
 - `/omniphony/pair/revoke`
 - `/omniphony/pair/token`
+- `/omniphony/pair/withdraw`
 - `/omniphony/playout/block`
 - `/omniphony/playout/heard`
 - `/omniphony/register`
