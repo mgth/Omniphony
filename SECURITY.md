@@ -52,7 +52,9 @@ What the project protects, so a report can say which promise it breaks:
   to the player's engine over loopback; that engine holds each relayed
   session to its client's role, and the relay checks each packet as well.
   The TLS session ends at the relay: the loopback control port it relays to
-  is this machine's, as it is for every local program. The design, roles and threat model are in
+  is this machine's, as it is for every local program. On Windows with the
+  renderer service installed, only the service opens the listener: remote
+  control needs the service running. The design, roles and threat model are in
   `docs/remote-control.md`. A paired client getting past its role or out of
   the Lua sandbox, or anyone getting in without a pairing, is a
   vulnerability.

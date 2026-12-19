@@ -200,10 +200,23 @@ service and a player's embedded engine both use `%ProgramData%\omniphony`:
 whichever ran first with `remote_control_port` set owns the files, and the
 other has no listener of its own. While a player plays, the service, standing
 by, keeps its listener and relays its clients to the player's engine (*Standby
-and the relay* below): remote control is the service's throughout. An engine
-started with its own `--config` in another directory (`OMNIPHONY_CONFIG_DIR`
-for an engine a player embeds) has its own identity and its own clients,
-paired separately.
+and the relay* below): remote control is the service's throughout.
+
+**On Windows, remote control needs the renderer service running.** With the
+service (`omniphony-renderer`) installed, an engine that is not the service
+(a player's, or one Studio starts) never opens an authenticated listener of
+its own, whatever its config says: it would make an identity and a registry
+apart from the service's. Its log and its answer to `orender pair` say why:
+the service is not running (start it from Studio, or `sc start
+omniphony-renderer`: it starts only by hand unless its start type is
+Automatic), or it runs without relaying to that engine (it has no
+`render.remote_control_port`, or that engine did not take the control port
+over from it). Without the service installed, an engine opens the listener
+its config asks for, as on every other system; there, an engine started
+with its own `--config` in another directory (`OMNIPHONY_CONFIG_DIR` for an
+engine a player embeds) has its own identity and its own clients, paired
+separately. With the service installed, that engine opens no listener
+either.
 
 **Standby and the relay.** An engine that yields the control port to a
 player's embedded engine (`--osc-yield`, the standby handover) keeps its

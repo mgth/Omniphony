@@ -196,6 +196,19 @@ fn send_resume_to_standby() {
 /// listen for `/omniphony/control/resume`. Both sides live in this crate.
 pub(crate) const STANDBY_RESUME_REPLY: &str = osc_contract::YIELD_RESUME_PORT;
 
+/// The renderer service as this machine has it. Not asked in tests, which
+/// play every role themselves and must not depend on whether the machine
+/// running them has the service installed: [`keeper::keeper`]'s own tests
+/// cover each answer.
+#[cfg(not(test))]
+fn machine_renderer_service() -> sys::RendererService {
+    sys::renderer_service()
+}
+#[cfg(test)]
+fn machine_renderer_service() -> sys::RendererService {
+    sys::RendererService::NotInstalled
+}
+
 /// Dynamic resume socket allocated by the yield handler when this instance is
 /// asked to stand by, until the render loop's standby path takes it to
 /// listen for `CONTROL_RESUME`: from then on it is that engine's own
@@ -848,7 +861,12 @@ impl OscSender {
             .map(Arc::clone);
         let keeper = match running {
             Some(_) => keeper::Keeper::Itself,
-            None => keeper::keeper(relayed_by(), self.remote_control.is_some()),
+            None => keeper::keeper(
+                relayed_by(),
+                sys::is_renderer_service(),
+                machine_renderer_service,
+                self.remote_control.is_some(),
+            ),
         };
         let remote_listener = match (&keeper, running, self.remote_control) {
             (keeper::Keeper::Itself, Some(front), _) => {
@@ -894,7 +912,12 @@ impl OscSender {
                 }
                 Pairing::Forward { standby }
             }
-            (None, keeper::Keeper::Nobody(reason)) => Pairing::Off(reason),
+            (None, keeper::Keeper::Nobody(reason)) => {
+                if self.remote_control.is_some() {
+                    log::warn!("remote control: no authenticated listener: {reason}");
+                }
+                Pairing::Off(reason)
+            }
             (None, keeper::Keeper::Itself) => {
                 Pairing::Off("the authenticated listener is off".to_string())
             }

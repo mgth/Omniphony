@@ -166,12 +166,16 @@ arguments.
   authenticated listener of its own. Opening one would make credentials
   that diverge from the service's. Its pairing answer and its log say
   why, and what to do:
-  - service running: "remote control is relayed by the renderer
-    service";
-  - service stopped: "remote control on this machine is the renderer
-    service's (omniphony-renderer), and it is not running: start it
-    (Studio, or `sc start omniphony-renderer`). It starts by hand unless
-    its start type is Automatic."
+  every reason starts "remote control on this machine is the renderer
+  service's (omniphony-renderer), and needs it running", then:
+  - service stopped: start it (from Studio, or `sc start
+    omniphony-renderer`); it starts only by hand unless its start type is
+    Automatic;
+  - service running but not relaying to this engine: it has no
+    `render.remote_control_port` (set it and restart the service), or
+    this engine did not take the control port over from it;
+  - the service manager could not be asked: the log says why, and the
+    engine stays off (fail closed).
 - With no service installed, behaviour is today's: the player's engine
   owns its files.
 - **Install** (installer `/SERVICE` and upgrades of a machine that has
