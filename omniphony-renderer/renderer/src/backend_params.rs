@@ -191,9 +191,10 @@ impl ParamSpec {
     }
 }
 
-/// Control type and bounds for a [`ParamSpec`]. Tagged so the UI gets a discriminator.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+/// Control type and bounds for a [`ParamSpec`]. Published as a
+/// [`SchemaKind`](crate::options::SchemaKind), the kind shape it shares with
+/// the option registry: tagged by `type`, so the UI gets a discriminator.
+#[derive(Debug, Clone)]
 pub enum ParamKind {
     Float {
         min: f32,
@@ -221,8 +222,8 @@ pub enum ParamKind {
     File {
         /// Whether the UI offers an editor for this file.
         editable: bool,
-        /// Optional editor language hint (e.g. `"lua"`).
-        #[serde(skip_serializing_if = "Option::is_none")]
+        /// Optional editor language hint (e.g. `"lua"`); published only when
+        /// set.
         language: Option<&'static str>,
         /// Extensions the Browse picker restricts to (e.g. `["lua"]`).
         extensions: Vec<&'static str>,
@@ -234,6 +235,50 @@ pub enum ParamKind {
 pub struct ParamOption {
     pub value: String,
     pub label: String,
+}
+
+impl ParamKind {
+    /// This kind as published ([`SchemaKind`](crate::options::SchemaKind)).
+    pub fn schema(&self) -> crate::options::SchemaKind<'_> {
+        use crate::options::{SchemaChoice, SchemaKind};
+        match self {
+            Self::Float { min, max, step } => SchemaKind::Float {
+                min: *min,
+                max: *max,
+                step: *step,
+            },
+            Self::Int { min, max } => SchemaKind::Int {
+                min: *min,
+                max: *max,
+            },
+            Self::Bool => SchemaKind::Bool,
+            Self::Enum { options } => SchemaKind::Enum {
+                options: options
+                    .iter()
+                    .map(|option| SchemaChoice {
+                        value: &option.value,
+                        label: Some(&option.label),
+                    })
+                    .collect(),
+            },
+            Self::Path => SchemaKind::Path,
+            Self::File {
+                editable,
+                language,
+                extensions,
+            } => SchemaKind::File {
+                editable: *editable,
+                language: *language,
+                extensions,
+            },
+        }
+    }
+}
+
+impl serde::Serialize for ParamKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.schema().serialize(serializer)
+    }
 }
 
 /// A concrete parameter value. Untagged so it serialises to a bare JSON scalar
@@ -372,6 +417,67 @@ mod tests {
             Some(ParamValue::Text("a".into()))
         );
         assert_eq!(choice.coerce(&ParamValue::Text("b".into())), None);
+    }
+
+    #[test]
+    fn every_param_kind_serialises_as_published() {
+        // The plugin listings (`available_backends`, `/state/object_generators`,
+        // `/state/phantom`) publish these bytes: a float as an f32 is spelled,
+        // fields in this order, `language` only when set.
+        let cases = [
+            (
+                ParamKind::Float {
+                    min: 0.1,
+                    max: 2.5,
+                    step: 0.05,
+                },
+                r#"{"type":"float","min":0.1,"max":2.5,"step":0.05}"#,
+            ),
+            (
+                ParamKind::Int { min: -3, max: 64 },
+                r#"{"type":"int","min":-3,"max":64}"#,
+            ),
+            (ParamKind::Bool, r#"{"type":"bool"}"#),
+            (
+                ParamKind::Enum {
+                    options: vec![
+                        ParamOption {
+                            value: "a".into(),
+                            label: "Choice A".into(),
+                        },
+                        ParamOption {
+                            value: "b".into(),
+                            label: String::new(),
+                        },
+                    ],
+                },
+                r#"{"type":"enum","options":[{"value":"a","label":"Choice A"},{"value":"b","label":""}]}"#,
+            ),
+            (
+                ParamKind::Enum { options: vec![] },
+                r#"{"type":"enum","options":[]}"#,
+            ),
+            (ParamKind::Path, r#"{"type":"path"}"#),
+            (
+                ParamKind::File {
+                    editable: false,
+                    language: None,
+                    extensions: vec![],
+                },
+                r#"{"type":"file","editable":false,"extensions":[]}"#,
+            ),
+            (
+                ParamKind::File {
+                    editable: true,
+                    language: Some("lua"),
+                    extensions: vec!["lua", "txt"],
+                },
+                r#"{"type":"file","editable":true,"language":"lua","extensions":["lua","txt"]}"#,
+            ),
+        ];
+        for (kind, published) in cases {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), published);
+        }
     }
 
     #[test]
