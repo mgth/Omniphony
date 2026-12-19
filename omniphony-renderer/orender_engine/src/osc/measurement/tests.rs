@@ -1859,8 +1859,28 @@ mod stand_in_layout {
             },
             Instant::now(),
         );
-        assert!(matches!(reply, Reply::Snapshot { .. }), "{reply:?}");
+        let Reply::Snapshot { snapshot: after } = reply else {
+            panic!("{reply:?}")
+        };
         assert_eq!(control.layout_substitute(), None);
+
+        // The same values again are no edit.
+        control.set_layout_substitute(Some(SubstituteLayout {
+            link: Some("room.yaml".into()),
+            reason: "did not load".into(),
+        }));
+        let reply = command(
+            &mut service,
+            &owner,
+            3,
+            Command::SetOutputs {
+                expected_revision: after.revision.clone(),
+                settings: vec![setting(1.5)],
+            },
+            Instant::now(),
+        );
+        assert!(matches!(reply, Reply::Snapshot { .. }), "{reply:?}");
+        assert!(control.layout_substitute().is_some(), "unchanged: no edit");
     }
 
     #[test]

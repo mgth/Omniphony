@@ -707,12 +707,12 @@ impl Engine {
             .map(|loaded| host_profiles_info(config_yaml_path, loaded));
         let mut render_cfg = loaded_cfg.and_then(|c| c.render);
 
-        let layout = if let Some(p) = speaker_layout_path {
-            SpeakerLayout::from_file(p)?
-        } else if let Some(l) = render_cfg.as_ref().and_then(|c| c.current_layout.clone()) {
-            l
-        } else {
-            SpeakerLayout::preset("7.1.4")?
+        // The host's own file, else the section's layout as a profile switch
+        // reads it; a link that does not load leaves a stand-in, never saved
+        // in its place (mgth/Omniphony#965).
+        let (layout, layout_substitute) = match speaker_layout_path {
+            Some(p) => (SpeakerLayout::from_file(p)?, None),
+            None => crate::degraded::section_start_layout(render_cfg.as_ref())?,
         };
 
         // Resolve the bridges with the shared strict policy (identical for
@@ -786,6 +786,7 @@ impl Engine {
         // Seed monitoring cadences from config (renderer is the source of
         // truth); embedded default is 10 Hz.
         let control = renderer.renderer_control();
+        control.set_layout_substitute(layout_substitute);
         // Propagate config_path + bridge_path so that the OSC SaveConfig
         // command can persist the live state (CLI bootstrap does this in
         // cli/decode/bootstrap.rs; any embedder of this engine — FFI,

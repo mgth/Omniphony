@@ -428,14 +428,20 @@ impl Service {
             }
             indices.push(output.index);
         }
+        let mut calibrated = false;
         for (setting, index) in settings.iter().zip(indices) {
             let params = live.speakers.entry(index as usize).or_default();
-            params.gain = renderer::live_params::speaker_gain_linear(setting.gain_db);
+            let gain = renderer::live_params::speaker_gain_linear(setting.gain_db);
+            calibrated |= params.gain != gain || params.delay_ms != setting.delay_ms;
+            params.gain = gain;
             params.delay_ms = setting.delay_ms;
         }
         drop(live);
-        // Speakers calibrated on a stand-in layout: the user's own now.
-        control.adopt_layout_in_use();
+        // Speakers calibrated on a stand-in layout: the user's own now (a
+        // value sent unchanged is no edit).
+        if calibrated {
+            control.adopt_layout_in_use();
+        }
         control.mark_speaker_params_dirty();
         control.config_dirty.store(true, Ordering::Release);
         control.bump_live_state();

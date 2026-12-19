@@ -131,17 +131,21 @@ the previous layout.
    geometry refresh off the topology-identity check. No crossfade — a layout
    change is discontinuous by nature, exactly like today's layout edits.
 
-**Stand-in layout.** Only the decoder-less runtime (`orender_engine::degraded`)
-comes up on a layout a real start refuses: it exists to report an error, so a
-layout file that does not load is skipped and the section's own layout plays,
-else 7.1.4. That 7.1.4, shown for a file that did not load over a section that
-embeds no layout, is a stand-in, not configuration
+**Stand-in layout.** A start reads the host's own layout file if it has one
+(the command line passes the section's `speaker_layout` link as that file),
+else the section as a switch reads it: its embedded layout, else its link,
+else 7.1.4. A start does not refuse a link that does not load: the embedded
+host (mpv) comes up on 7.1.4 rather than not at all, and the decoder-less
+runtime (`orender_engine::degraded`), which exists to report an error, does
+the same for the host's own file. That 7.1.4, shown for a file that did not
+load over a section that embeds no layout, is a stand-in, not configuration
 (`renderer::live_params::SubstituteLayout`); the section's own layout playing
 instead is that section's, saved as ever. While a stand-in is in use, a Save,
 a save-and-switch, a profile created from the live state and the handoff to
 the next instance write the section's `speaker_layout` link as the runtime
-found it and no embedded layout, never the stand-in (the room is still
-written in metres, as it plays).
+found it and no embedded layout, never the stand-in. The room's size is still
+written in metres, but a linked layout keeps its own file's radius when it
+loads, so a radius changed on the stand-in does not carry over.
 
 It ends when a configured layout loads (a switch to a profile with a layout of
 its own, the next start) or when the user makes the layout shown theirs:

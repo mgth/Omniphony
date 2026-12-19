@@ -227,7 +227,9 @@ struct ResolvedLayout {
 /// and the host's normal start reports the layout error once a bridge loads.
 /// The 7.1.4 shown for a file that did not load over a section that embeds
 /// no layout stands in for it (`SubstituteLayout`); a section's own layout
-/// playing instead is that section's, saved as ever.
+/// playing instead is that section's, saved as ever. Without an explicit
+/// file, the section's layout is read as an embedded start reads it
+/// ([`section_start_layout`]).
 fn resolve_layout(
     explicit: Option<&Path>,
     render_cfg: Option<&RenderConfig>,
@@ -258,19 +260,54 @@ fn resolve_layout(
     let host_unavailable = failure
         .clone()
         .filter(|_| explicit.map(Path::to_path_buf) != link);
-    match render_cfg.and_then(|c| c.current_layout.clone()) {
-        Some(layout) => Ok(ResolvedLayout {
-            layout,
-            substitute: None,
-            host_unavailable,
-        }),
-        None => Ok(ResolvedLayout {
-            layout: SpeakerLayout::preset("7.1.4")?,
-            substitute: failure
-                .map(|reason| renderer::live_params::SubstituteLayout { link, reason }),
-            host_unavailable,
-        }),
+    let (layout, substitute) = section_start_layout(render_cfg)?;
+    // A section with no layout at all shows 7.1.4 in place of the host's
+    // file; one that has a layout plays it, or stands in for its link.
+    let bare = render_cfg.is_none_or(|c| c.current_layout.is_none() && c.speaker_layout.is_none());
+    let substitute = substitute.or_else(|| {
+        failure
+            .filter(|_| bare)
+            .map(|reason| renderer::live_params::SubstituteLayout { link: None, reason })
+    });
+    Ok(ResolvedLayout {
+        layout,
+        substitute,
+        host_unavailable,
+    })
+}
+
+/// The layout a section configures, for a host start without a layout file
+/// of its own (the embedded host, mpv, passes none): its embedded layout,
+/// else its `speaker_layout` link, else 7.1.4, as a profile switch reads a
+/// section. A link that does not load is not fatal — the embedded host
+/// comes up rather than not at all — and the 7.1.4 shown then stands in for
+/// it (`SubstituteLayout`), so no Save writes it over the link.
+pub(crate) fn section_start_layout(
+    render_cfg: Option<&RenderConfig>,
+) -> Result<(
+    SpeakerLayout,
+    Option<renderer::live_params::SubstituteLayout>,
+)> {
+    if let Some(layout) = render_cfg.and_then(|c| c.current_layout.clone()) {
+        return Ok((layout, None));
     }
+    if let Some(link) = render_cfg.and_then(|c| c.speaker_layout.clone()) {
+        match SpeakerLayout::from_file(&link) {
+            Ok(layout) => return Ok((layout, None)),
+            Err(e) => {
+                let reason = format!("speaker layout '{}' did not load: {e:#}", link.display());
+                log::warn!("{reason}; 7.1.4 stands in for it, and is not saved in its place");
+                return Ok((
+                    SpeakerLayout::preset("7.1.4")?,
+                    Some(renderer::live_params::SubstituteLayout {
+                        link: Some(link),
+                        reason,
+                    }),
+                ));
+            }
+        }
+    }
+    Ok((SpeakerLayout::preset("7.1.4")?, None))
 }
 
 /// Upper bound of the bridge error text carried in the live state. abi_stable

@@ -493,10 +493,6 @@ fn apply_switched_profile(
     clients: &Arc<OscClientRegistry>,
     gaintable_cache: &Arc<GaintableCache>,
 ) {
-    let Some(render) = config.render.as_ref() else {
-        return;
-    };
-
     // Preflighted by the handler, so a load failure here is unexpected — but
     // still keep the current layout rather than half-applying. A reload and a
     // resume are not preflighted: the layout kept then stands in for the
@@ -517,13 +513,19 @@ fn apply_switched_profile(
             (
                 None,
                 Some(renderer::live_params::SubstituteLayout {
-                    link: render.speaker_layout.clone(),
+                    link: config
+                        .render
+                        .as_ref()
+                        .and_then(|r| r.speaker_layout.clone()),
                     reason: e.to_string(),
                 }),
             )
         }
     };
     control.set_layout_substitute(substitute);
+    let Some(render) = config.render.as_ref() else {
+        return;
+    };
     if let Some(layout) = new_layout {
         // Per-speaker live params follow the layout: re-seed the delays the
         // same way construction does (shared helper), dropping the previous
@@ -2126,6 +2128,79 @@ mod tests {
 
         fn running(control: &RendererControl) -> String {
             control.profiles_info().active
+        }
+
+        /// The embedded host (mpv) passes no layout file of its own: its
+        /// start reads the section's link, as a profile switch does. One
+        /// that does not load leaves a stand-in, saved as the link; one that
+        /// loads plays. The same reading serves its real engine start
+        /// (`Engine::from_host`).
+        #[test]
+        fn an_embedded_start_reads_the_sections_link() {
+            let dir = TempDir::new("orender-stand-in-embedded-path");
+            let link = missing(&dir, "room.yaml");
+            let (_d, path, runtime) = runtime_on("embedded-missing", linked(&link), None);
+            let control = runtime.control();
+            assert_eq!(control.editable_layout().speakers.len(), 12);
+            assert_eq!(
+                control.layout_substitute().map(|s| s.link),
+                Some(Some(link.clone()))
+            );
+            assert_eq!(control.host_layout_unavailable(), None);
+            save(&control);
+            assert_eq!(layout_of(&path, "default"), (Some(link.clone()), 0));
+
+            SpeakerLayout::preset("5.1")
+                .unwrap()
+                .save_to_file(&link)
+                .unwrap();
+            let (_d, _path, runtime) = runtime_on("embedded-present", linked(&link), None);
+            assert_eq!(
+                runtime.control().editable_layout().speakers.len(),
+                6,
+                "the link plays"
+            );
+            assert_eq!(runtime.control().layout_substitute(), None);
+
+            let section = |render: RenderConfig| {
+                crate::degraded::section_start_layout(Some(&render))
+                    .map(|(layout, substitute)| (layout.speakers.len(), substitute.is_some()))
+                    .unwrap()
+            };
+            assert_eq!(section(linked(&link)), (6, false));
+            assert_eq!(section(linked(&missing(&dir, "gone.yaml"))), (12, true));
+            let mut both = linked(&missing(&dir, "gone.yaml"));
+            both.current_layout = Some(SpeakerLayout::preset("stereo").unwrap());
+            assert_eq!(section(both), (3, false), "the embedded layout wins");
+            assert_eq!(section(RenderConfig::default()), (12, false));
+            assert_eq!(
+                crate::degraded::section_start_layout(None)
+                    .map(|(l, s)| (l.speakers.len(), s.is_some()))
+                    .unwrap(),
+                (12, false)
+            );
+        }
+
+        /// A reload of a file with no `render:` section brings no layout of
+        /// its own: a stand-in for the previous link is not kept.
+        #[test]
+        fn a_reload_without_a_section_drops_the_mark() {
+            let dir = TempDir::new("orender-stand-in-bare-reload-path");
+            let link = missing(&dir, "room.yaml");
+            let (_d, path, runtime) = runtime_on("bare-reload", linked(&link), Some(link));
+            let control = runtime.control();
+            assert!(control.layout_substitute().is_some());
+            std::fs::write(&path, "active_profile: default\n").unwrap();
+            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+            let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+            reload_config_in_place(
+                &control,
+                None,
+                &socket,
+                &clients,
+                &Arc::new(GaintableCache::new()),
+            );
+            assert_eq!(control.layout_substitute(), None);
         }
     }
 }
