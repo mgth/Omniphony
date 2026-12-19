@@ -36,7 +36,7 @@ pub struct Config {
     /// running on the defaults it fell back to because `config.yaml` failed
     /// to parse. The state it carries is still those defaults, whatever the
     /// file holds by the time the next instance restores it, so that instance
-    /// keeps `config_status = parse_error` (see [`boot_load_status`]) and
+    /// keeps `config_status = parse_error` (see [`live_load_status`]) and
     /// refuses to Save until a reload. A Save starts from `config.yaml`, never
     /// from a sidecar, so this never reaches the persistent file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1830,7 +1830,9 @@ pub fn live_sidecar_path(config_path: &Path) -> PathBuf {
 static LIVE_OVERLAY: Mutex<BTreeMap<PathBuf, Config>> = Mutex::new(BTreeMap::new());
 
 /// Whether a consumed live overlay is active for `config_path` (cache only,
-/// no disk access). Hosts use this to mark the restored state as unsaved.
+/// no disk access). Not for a host deciding what it runs: the cache can change
+/// after its read, so a host takes the unsaved mark from the `restored` flag
+/// its own [`Config::load_or_default_with_live`] returned.
 pub fn live_overlay_active(config_path: &Path) -> bool {
     LIVE_OVERLAY.lock().unwrap().contains_key(config_path)
 }
@@ -1923,23 +1925,13 @@ fn carry_input_plumbing(from: &RenderConfig, to: &mut RenderConfig) {
     to.bridge_paths = from.bridge_paths.clone();
 }
 
-/// The profile a host started on `config_path` runs: the handed-over
-/// state's while a live-handoff overlay is active, the file's otherwise
-/// (its implicit `default` when it is missing or fails to parse).
-pub fn running_profile_name(config_path: &Path) -> String {
-    if let Some(cfg) = LIVE_OVERLAY.lock().unwrap().get(config_path) {
-        return cfg.active_profile_name().to_string();
-    }
-    Config::load_or_default(config_path)
-        .active_profile_name()
-        .to_string()
-}
-
-/// The `config_status` a host booting on `config_path` publishes: the file's
-/// own [`Config::load_status`], unless the live state it restored from a
-/// handoff sidecar was the parse-error fallback of the previous instance
-/// ([`Config::live_from_parse_error`]). Call it after the sidecar was consumed
-/// ([`Config::load_or_default_with_live`]).
+/// The `config_status` of the live state this process cached for
+/// `config_path`: the file's own [`Config::load_status`], unless the state it
+/// restored from a handoff sidecar was the parse-error fallback of the
+/// previous instance ([`Config::live_from_parse_error`]). Call it after the
+/// sidecar was consumed ([`Config::load_or_default_with_live`]). A host
+/// publishing the status of what it runs uses [`live_load_status`] with its
+/// own read instead: the cache can change after that read.
 pub fn boot_load_status(config_path: &Path) -> ConfigLoadStatus {
     let overlay = LIVE_OVERLAY.lock().unwrap().get(config_path).cloned();
     match overlay {

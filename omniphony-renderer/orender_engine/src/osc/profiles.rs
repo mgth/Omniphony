@@ -469,11 +469,9 @@ pub(crate) fn adopt_handoff_live_state(
         return;
     }
     // The adopted state is the profile this instance runs from now on, the
-    // handed-over one's when it came with a handoff.
-    control.set_profiles_info(
-        renderer::config::Config::load_or_default(&path)
-            .profiles_info_running(config.active_profile_name()),
-    );
+    // handed-over one's when it came with a handoff: the config's own view,
+    // as a start publishes it (a handoff is restored over the file).
+    control.set_profiles_info(config.profiles_info());
     control.set_config_status(Some(status.as_str().into()));
     if restored {
         // Sidecar state only ever lived in that file, so it is unsaved by
@@ -1677,12 +1675,13 @@ mod tests {
             let (_dir, path, _) = running_a_over_b("seed", true);
             let seeded = |path: &std::path::Path| {
                 let control = fixture_control();
-                let (config, _) = Config::load_or_default_with_live(path);
+                let (config, live_restored) = Config::load_or_default_with_live(path);
                 crate::renderer_build::seed_host_state(
                     &control,
                     &crate::renderer_build::HostStateSeed {
                         config_path: Some(path),
-                        render_cfg: config.render.as_ref(),
+                        config: Some(&config),
+                        live_restored,
                         requested_bridge_paths: &[],
                         cadence_defaults_hz: (10.0, 10.0),
                     },
@@ -1719,12 +1718,13 @@ mod tests {
 
             hand_over();
             let host = fixture_control();
-            let (config, _) = Config::load_or_default_with_live(&path);
+            let (config, live_restored) = Config::load_or_default_with_live(&path);
             crate::renderer_build::seed_host_state(
                 &host,
                 &crate::renderer_build::HostStateSeed {
                     config_path: Some(&path),
-                    render_cfg: config.render.as_ref(),
+                    config: Some(&config),
+                    live_restored,
                     requested_bridge_paths: &[],
                     cadence_defaults_hz: (10.0, 10.0),
                 },
@@ -2045,7 +2045,8 @@ mod tests {
             let loaded = Config::load(&path).unwrap();
             let runtime = crate::NoBridgeRuntime::build(crate::NoBridgeSetup::embedded(
                 Some(path.clone()),
-                loaded.render,
+                Some(loaded),
+                false,
                 explicit,
                 vec![],
                 48_000,
@@ -2441,6 +2442,117 @@ mod tests {
                 &Arc::new(GaintableCache::new()),
             );
             assert_eq!(control.layout_substitute(), None);
+        }
+    }
+
+    /// The decoder-less fallback of an embedded start that made another
+    /// instance yield (mgth/Omniphony#967): the instance ran profile `a`,
+    /// unsaved, over a file active on `b`, and handed it over; the start
+    /// failed on the bridge. The fallback runs `a`'s handed-over state under
+    /// `a`'s name, and everything it writes lands in `a`: a Save, the handoff
+    /// its teardown writes, the Save of a save-and-switch.
+    mod a_fallback_after_a_yield {
+        use super::*;
+
+        /// A small grid, so the renderer builds fast, and a bridge that is
+        /// not there, named by the config.
+        const GRID: &str = "  bridge_path: /nonexistent/libnone_bridge.so\n  evaluation_cartesian_x_size: 9\n  evaluation_cartesian_y_size: 9\n  evaluation_cartesian_z_size: 5\n";
+
+        fn section(gain_db: f32) -> String {
+            format!("{GRID}  master_gain: {gain_db:?}\n")
+        }
+
+        /// `active` at `gain_db` in `render`, `other` at `other_db` under
+        /// `profiles`.
+        fn file(active: &str, gain_db: f32, other: &str, other_db: f32) -> String {
+            let nested: String = section(other_db)
+                .lines()
+                .map(|line| format!("  {line}\n"))
+                .collect();
+            format!(
+                "active_profile: {active}\nrender:\n{}profiles:\n  {other}:\n{nested}",
+                section(gain_db)
+            )
+        }
+
+        fn gain_of(path: &std::path::Path, name: &str) -> Option<f32> {
+            Config::load(path)
+                .unwrap()
+                .profile_render(name)
+                .and_then(|render| render.master_gain)
+        }
+
+        fn close(found: Option<f32>, want: f32) -> bool {
+            found.is_some_and(|db| (db - want).abs() < 0.01)
+        }
+
+        #[test]
+        fn it_runs_and_writes_the_handed_over_profile() {
+            let dir = TempDir::new("orender-fallback-after-yield-writes");
+            let path = dir.join("config.yaml");
+            std::fs::write(&path, file("b", -3.0, "a", -6.0)).unwrap();
+            let sidecar = renderer::config::live_sidecar_path(&path);
+            std::fs::write(&sidecar, file("a", -9.0, "b", -3.0)).unwrap();
+
+            let error = match crate::Engine::from_paths(Some(&path), None, &[], None, 48_000) {
+                Ok(_) => panic!("the start was expected to fail"),
+                Err(e) => format!("{e:#}"),
+            };
+            let runtime = crate::degraded::NoBridgeRuntime::build(
+                crate::degraded::NoBridgeSetup::embedded_after_failed_start(
+                    Some(path.clone()),
+                    None,
+                    Vec::new(),
+                    48_000,
+                    error,
+                    None,
+                ),
+            )
+            .expect("no-bridge runtime");
+            let control = runtime.control();
+            assert_eq!(control.profiles_info().active, "a", "under a's name");
+            assert_eq!(control.profiles_info().names, ["a", "b"]);
+            assert!(control.config_dirty.load(Ordering::Relaxed), "unsaved");
+
+            // A Save writes a's section, the handed-over state; b and the
+            // file's active profile stay as they were.
+            runtime_control::persist::save_live_config(&control, None).expect("save");
+            assert!(
+                close(gain_of(&path, "a"), -9.0),
+                "{:?}",
+                gain_of(&path, "a")
+            );
+            assert!(close(gain_of(&path, "b"), -3.0));
+            assert_eq!(Config::load(&path).unwrap().active_profile_name(), "b");
+
+            // An edit since; the teardown's handoff carries it, as a's.
+            runtime_control::osc::set_master_gain(&control, 10f32.powf(-12.0 / 20.0));
+            control.mark_dirty();
+            assert!(runtime_control::persist::live_handoff_wanted(
+                &control, &path
+            ));
+            runtime_control::persist::save_live_config_to_path(&control, None, &path, &sidecar)
+                .expect("teardown handoff");
+            let handed = Config::load(&sidecar).unwrap();
+            assert_eq!(handed.active_profile_name(), "a");
+            assert!(close(handed.render.and_then(|r| r.master_gain), -12.0));
+            renderer::config::discard_live_sidecar(&path);
+
+            // Save-and-switch saves the edit into a, then runs b.
+            let errors = run(
+                &control,
+                osc_contract::CONTROL_PROFILE_SWITCH,
+                &["b", "save"],
+            );
+            assert!(errors.iter().all(String::is_empty), "{errors:?}");
+            assert!(
+                close(gain_of(&path, "a"), -12.0),
+                "{:?}",
+                gain_of(&path, "a")
+            );
+            assert!(close(gain_of(&path, "b"), -3.0));
+            assert_eq!(control.profiles_info().active, "b");
+            drop(runtime);
         }
     }
 }
