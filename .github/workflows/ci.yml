@@ -57,7 +57,7 @@ jobs:
     # Not on a draft, and under another name then (see the top of this file).
     name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'build-and-test (draft, not run)' || 'build-and-test' }}
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    # Ubuntu 24.04: its stock PipeWire (1.0) satisfies pipewire-rs 0.9
+    # Ubuntu 24.04: its stock PipeWire (1.0) satisfies pipewire-rs 0.10
     # (>= 0.3.65), so the gate needs nothing from Launchpad. On 22.04 it
     # needed the pipewire-upstream PPA, and every Launchpad outage blocked
     # every PR (2026-10-21: 503 on each attempt for hours). The release build
@@ -199,7 +199,7 @@ jobs:
           done
           installed="$(dpkg-query -W -f='${Version}' libpipewire-0.3-dev)"
           if ! dpkg --compare-versions "$installed" ge 0.3.65; then
-            echo "libpipewire-0.3-dev $installed installed; pipewire-rs 0.9 needs >= 0.3.65" >&2
+            echo "libpipewire-0.3-dev $installed installed; pipewire-rs 0.10 needs >= 0.3.65" >&2
             exit 1
           fi
           echo "libpipewire-0.3-dev $installed"
@@ -854,7 +854,7 @@ jobs:
     # helper it starts: the native Studio is not shipped for Linux arm64.
     #
     # Ubuntu 24.04, like the x64 job, because its stock PipeWire (1.0)
-    # already satisfies pipewire-rs 0.9 (>= 0.3.65), so no PPA is needed.
+    # already satisfies pipewire-rs 0.10 (>= 0.3.65), so no PPA is needed.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
@@ -1002,7 +1002,7 @@ jobs:
     #
     # Ubuntu 24.04, like build-and-test: clippy compiles the PipeWire -sys
     # build scripts, and 24.04's stock PipeWire (1.0) already satisfies
-    # pipewire-rs 0.9, so this job needs no PPA.
+    # pipewire-rs 0.10, so this job needs no PPA.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
