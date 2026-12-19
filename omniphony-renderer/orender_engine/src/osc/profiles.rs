@@ -2554,5 +2554,60 @@ mod tests {
             assert_eq!(control.profiles_info().active, "b");
             drop(runtime);
         }
+
+        /// mgth/Omniphony#965 and #967 together: the handed-over profile
+        /// links a layout file that does not load. The fallback's stand-in
+        /// is marked against that profile's link, and a Save writes the link
+        /// into that profile, never the stand-in nor another profile's.
+        #[test]
+        fn its_stand_in_layout_is_the_handed_over_profiles() {
+            let dir = TempDir::new("orender-fallback-after-yield-stand-in");
+            let path = dir.join("config.yaml");
+            std::fs::write(&path, file("b", -3.0, "a", -6.0)).unwrap();
+            let gone = dir.join("gone-layout.yaml");
+            let sidecar = renderer::config::live_sidecar_path(&path);
+            std::fs::write(
+                &sidecar,
+                file("a", -9.0, "b", -3.0).replacen(
+                    "render:\n",
+                    &format!("render:\n  speaker_layout: {}\n", gone.display()),
+                    1,
+                ),
+            )
+            .unwrap();
+
+            let error = match crate::Engine::from_paths(Some(&path), None, &[], None, 48_000) {
+                Ok(_) => panic!("the start was expected to fail"),
+                Err(e) => format!("{e:#}"),
+            };
+            let runtime = crate::degraded::NoBridgeRuntime::build(
+                crate::degraded::NoBridgeSetup::embedded_after_failed_start(
+                    Some(path.clone()),
+                    None,
+                    Vec::new(),
+                    48_000,
+                    error,
+                    None,
+                ),
+            )
+            .expect("no-bridge runtime");
+            let control = runtime.control();
+            assert_eq!(control.profiles_info().active, "a");
+            let stand_in = control.layout_substitute().expect("a stand-in");
+            assert_eq!(stand_in.link.as_deref(), Some(gone.as_path()));
+
+            runtime_control::persist::save_live_config(&control, None).expect("save");
+            let saved = Config::load(&path).unwrap();
+            let a = saved.profile_render("a").expect("a's section");
+            assert_eq!(a.speaker_layout.as_deref(), Some(gone.as_path()));
+            assert!(a.current_layout.is_none(), "not the stand-in");
+            let b = saved.profile_render("b").expect("b's section");
+            assert!(
+                b.speaker_layout.is_none() && b.current_layout.is_none(),
+                "b untouched"
+            );
+            assert_eq!(saved.active_profile_name(), "b");
+            drop(runtime);
+        }
     }
 }
