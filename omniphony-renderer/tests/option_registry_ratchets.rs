@@ -33,14 +33,18 @@
 //! A third test holds the Studio's sliders to the published schema: a widget
 //! that writes a numeric registry option and spells its range as literals
 //! must spell the schema's range ([`studio_widget_ranges_follow_the_schema`]).
-//! The ranges that already differ are listed in [`KNOWN_DRIFT`], a list that
-//! can only shrink: which side is right is a behaviour decision, not this
-//! test's.
+//! The ranges that already differ are listed in [`KNOWN_DRIFT`]: which side
+//! is right is a behaviour decision, not this test's. The exceptions it
+//! allows are counted like the rest, against this file (`known-drift`,
+//! `unchecked-ui-row`, `extra-ui-site`), so that they only shrink.
 //!
 //! The scans are lexical, not a parse: comments and test-only items
-//! (`#[cfg(test)]`, `#[cfg(all(test, …))]`, and the files of out-of-line
-//! test modules) are skipped. They are tripwires, cross-checked against the registry itself so
-//! that a scan that stops seeing what it counts fails instead of passing.
+//! (`#[cfg(test)]` or `#[cfg(all(…, test, …))]` items, fields and variants,
+//! and the files of out-of-line test modules) are skipped. They are
+//! tripwires, not proofs: cross-checked against the registry itself where
+//! they can be, so that a scan that stops seeing what it counts fails
+//! instead of passing, and read by the reviewer of any change that lowers a
+//! count.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -53,6 +57,14 @@ const UPDATE_VAR: &str = "UPDATE_OPTION_REGISTRY_BASELINE";
 
 const HAND_WIRED_ROW: &str = "hand-wired-row";
 const DEDICATED_ADDRESS: &str = "dedicated-address";
+/// The exceptions [`studio_widget_ranges_follow_the_schema`] allows, which
+/// only shrink: entries of [`KNOWN_DRIFT`], `unchecked` rows of
+/// [`UI_ROWS`], and places beyond the first in [`UI_SITES`].
+const KNOWN_DRIFT_RULE: &str = "known-drift";
+const UNCHECKED_UI_ROW: &str = "unchecked-ui-row";
+const EXTRA_UI_SITE: &str = "extra-ui-site";
+/// Where those exceptions are written.
+const THIS_FILE: &str = "omniphony-renderer/tests/option_registry_ratchets.rs";
 
 /// Addresses that set a registry option without being its alias: the
 /// option's row cannot list them, because they take another shape. Each is
@@ -76,7 +88,7 @@ struct Scanned {
     /// String literals kept as written.
     text: String,
     /// The out-of-line modules it declares under a test-only `cfg`.
-    test_modules: Vec<String>,
+    test_modules: Vec<TestModule>,
 }
 
 fn is_ident(c: u8) -> bool {
@@ -282,48 +294,177 @@ fn statement_end(code: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-/// The attributes that keep an item out of every build but the tests'.
-/// `cfg(any(test, …))` is not one: the item builds outside the tests too.
-const TEST_ONLY: [&str; 2] = ["#[cfg(test)]", "#[cfg(all(test,"];
+/// Whether an attribute (its text inside `#[…]`, spaces removed) keeps its
+/// item out of every build but the tests': `cfg(test)`, or a `cfg(all(…))`
+/// one of whose terms is `test`. `cfg(any(test, …))` is not: the item builds
+/// outside the tests too.
+fn test_only(attr: &str) -> bool {
+    if attr == "cfg(test)" {
+        return true;
+    }
+    let Some(terms) = attr
+        .strip_prefix("cfg(all(")
+        .and_then(|rest| rest.strip_suffix("))"))
+    else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut term = String::new();
+    for c in terms.chars().chain(std::iter::once(',')) {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if term == "test" {
+                    return true;
+                }
+                term.clear();
+                continue;
+            }
+            _ => {}
+        }
+        term.push(c);
+    }
+    false
+}
 
-/// Blank every item under a test-only `cfg`, and return the out-of-line
-/// test modules it declares (`mod tests;`), whose files are skipped too.
-fn blank_test_items(scanned: &mut Scanned) -> Vec<String> {
+/// The keywords that open an item (as opposed to a field, a variant or an
+/// expression).
+const ITEM_KEYWORDS: &[&str] = &[
+    "fn",
+    "mod",
+    "impl",
+    "struct",
+    "enum",
+    "union",
+    "const",
+    "static",
+    "use",
+    "type",
+    "trait",
+    "unsafe",
+    "async",
+    "extern",
+    "macro_rules",
+    "let",
+];
+
+/// Where a field or a variant that starts at `from` ends: the first `,`, or
+/// the `}` closing its container, outside parentheses, brackets and angle
+/// brackets.
+fn field_end(code: &[u8], from: usize) -> usize {
+    let mut depth = 0usize;
+    let mut k = from;
+    while k < code.len() {
+        match code[k] {
+            b'-' | b'=' if code.get(k + 1) == Some(&b'>') => k += 1,
+            b'(' | b'[' | b'<' | b'{' => depth += 1,
+            b')' | b']' | b'>' => depth = depth.saturating_sub(1),
+            b'}' if depth == 0 => return k,
+            b'}' => depth -= 1,
+            b',' | b';' if depth == 0 => return k + 1,
+            _ => {}
+        }
+        k += 1;
+    }
+    code.len()
+}
+
+/// An out-of-line test module a file declares: its name, or the file its
+/// `#[path]` names (relative to the declaring file's directory).
+enum TestModule {
+    Named(String),
+    Path(String),
+}
+
+/// Blank every item, field or variant under a test-only `cfg`
+/// ([`test_only`]), and return the out-of-line test modules it declares
+/// (`mod tests;`), whose files are skipped too.
+fn blank_test_items(scanned: &mut Scanned) -> Vec<TestModule> {
     let mut modules = Vec::new();
-    for attr in TEST_ONLY {
-        let mut from = 0;
-        while let Some(at) = scanned.code[from..].find(attr).map(|p| from + p) {
-            let code = scanned.code.as_bytes();
-            // Past the attribute's closing bracket.
-            let after = at
-                + code[at..]
-                    .iter()
-                    .position(|&c| c == b']')
-                    .expect("an attribute ends")
-                + 1;
-            let end = match item_end(code, after) {
-                Some(k) if code[k] == b'{' => closing_brace(code, k) + 1,
-                Some(k) => {
-                    let item = scanned.code[after..k].trim();
-                    if let Some(name) = item
-                        .strip_prefix("pub(crate) mod ")
-                        .or_else(|| item.strip_prefix("pub mod "))
-                        .or_else(|| item.strip_prefix("mod "))
-                    {
-                        modules.push(name.trim().to_owned());
+    let mut from = 0;
+    while let Some(at) = scanned.code[from..].find("#[").map(|p| from + p) {
+        let code = scanned.code.as_bytes();
+        let close = |open: usize| {
+            let mut depth = 0usize;
+            for (k, &c) in code.iter().enumerate().skip(open) {
+                match c {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return k;
+                        }
                     }
-                    k + 1
+                    _ => {}
+                }
+            }
+            code.len() - 1
+        };
+        let attr_end = close(at + 1);
+        let attr: String = scanned.code[at + 2..attr_end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if !test_only(&attr) {
+            from = attr_end + 1;
+            continue;
+        }
+        // Past the other attributes, noting a `#[path = "…"]`.
+        let mut k = attr_end + 1;
+        let mut path = None;
+        loop {
+            let rest = &scanned.code[k..];
+            k += rest.len() - rest.trim_start().len();
+            if !scanned.code[k..].starts_with("#[") {
+                break;
+            }
+            let end = close(k + 1);
+            let text: String = scanned.code[k + 2..end]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if text.starts_with("path=") {
+                path = scanned.text[k..end].split('"').nth(1).map(str::to_owned);
+            }
+            k = end + 1;
+        }
+        // Past the visibility.
+        let rest = &scanned.code[k..];
+        if let Some(after) = rest.strip_prefix("pub") {
+            k += 3;
+            if after.trim_start().starts_with('(') {
+                k += after.find(')').map_or(0, |p| p + 1);
+            }
+        }
+        let rest = &scanned.code[k..];
+        k += rest.len() - rest.trim_start().len();
+        let word = ident_at(&scanned.code, k);
+        let end = if ITEM_KEYWORDS.contains(&word) {
+            match item_end(code, k) {
+                Some(e) if code[e] == b'{' => closing_brace(code, e) + 1,
+                Some(e) => {
+                    if word == "mod" {
+                        let name = scanned.code[k + 3..e].trim().to_owned();
+                        modules.push(match path.take() {
+                            Some(path) => TestModule::Path(path),
+                            None => TestModule::Named(name),
+                        });
+                    }
+                    e + 1
                 }
                 None => code.len(),
-            };
-            let blanked: String = scanned.code[at..end]
-                .bytes()
-                .map(|c| blank_byte(c) as char)
-                .collect();
-            scanned.code.replace_range(at..end, &blanked);
-            scanned.text.replace_range(at..end, &blanked);
-            from = end;
-        }
+            }
+        } else {
+            field_end(code, k)
+        };
+        let blanked: String = scanned.code[at..end]
+            .bytes()
+            .map(|c| blank_byte(c) as char)
+            .collect();
+        scanned.code.replace_range(at..end, &blanked);
+        scanned.text.replace_range(at..end, &blanked);
+        from = end;
     }
     modules
 }
@@ -530,8 +671,13 @@ fn scanned_files(dir: &str) -> BTreeMap<String, Scanned> {
             format!("{dir}/{stem}")
         };
         for module in &file.test_modules {
-            skipped.push(format!("{base}/{module}.rs"));
-            skipped.push(format!("{base}/{module}/"));
+            match module {
+                TestModule::Named(name) => {
+                    skipped.push(format!("{base}/{name}.rs"));
+                    skipped.push(format!("{base}/{name}/"));
+                }
+                TestModule::Path(path) => skipped.push(format!("{dir}/{path}")),
+            }
         }
     }
     scanned.retain(|rel, _| {
@@ -654,57 +800,161 @@ fn dedicated_addresses(constants: &BTreeMap<String, String>) -> BTreeMap<String,
     out
 }
 
-/// The addresses a span of code names: each contract constant it names
-/// (`osc_contract::NAME`, an imported `NAME`, a local constant set to one),
-/// each string literal spelling one, and each
-/// `format!("{}tail", osc_contract::PREFIX)` it builds.
-fn addresses_in(
-    scanned: &Scanned,
-    body: &std::ops::Range<usize>,
-    constants: &BTreeMap<String, String>,
-) -> BTreeSet<String> {
-    let code = &scanned.code[body.clone()];
-    let mut out = BTreeSet::new();
-    for (k, c) in code.char_indices() {
-        if !(c.is_ascii_uppercase() && (k == 0 || !is_ident(code.as_bytes()[k - 1]))) {
-            continue;
-        }
-        if let Some(value) = constants.get(ident_at(code, k)) {
-            out.insert(value.clone());
+/// The names that stand for addresses in one file, each with the addresses
+/// it stands for: the contract's constants, the file's own `const` and
+/// `static` items built from them (a constant, a table), and the names
+/// `use … as` gives them.
+type Names = BTreeMap<String, BTreeSet<String>>;
+
+/// What the address scans know: the names of the contract and every full
+/// address worth recognizing when spelled as a literal.
+struct Addresses {
+    contract: Names,
+    /// The contract's values and every dedicated address (a prefixed
+    /// alias's included).
+    known: BTreeSet<String>,
+}
+
+impl Addresses {
+    fn new(constants: &BTreeMap<String, String>, dedicated: &BTreeMap<String, &str>) -> Self {
+        Self {
+            contract: constants
+                .iter()
+                .map(|(name, value)| (name.clone(), BTreeSet::from([value.clone()])))
+                .collect(),
+            known: constants
+                .values()
+                .cloned()
+                .chain(dedicated.keys().cloned())
+                .collect(),
         }
     }
-    let values: BTreeSet<&str> = constants.values().map(String::as_str).collect();
-    for (_, literal) in string_literals(scanned, body.clone()) {
-        if values.contains(literal) {
-            out.insert(literal.to_owned());
+
+    /// The names of one file: the contract's, then its own file-level items
+    /// and renames, in source order.
+    fn names_of(&self, scanned: &Scanned) -> Names {
+        let mut names = self.contract.clone();
+        let bodies: Vec<std::ops::Range<usize>> =
+            functions(scanned).into_iter().map(|f| f.body).collect();
+        let code = &scanned.code;
+        let mut items: Vec<usize> = word_positions(code, "const")
+            .chain(word_positions(code, "static"))
+            .chain(word_positions(code, "as"))
+            .filter(|at| !bodies.iter().any(|body| body.contains(at)))
+            .collect();
+        items.sort_unstable();
+        for at in items {
+            if code[at..].starts_with("as") {
+                // `NAME as ALIAS`.
+                let before = code[..at].trim_end();
+                let start = before
+                    .bytes()
+                    .rposition(|c| !is_ident(c))
+                    .map_or(0, |p| p + 1);
+                let after = code[at + 2..].trim_start();
+                let alias = ident_at(after, 0);
+                if let Some(values) = names.get(&before[start..]).cloned()
+                    && !alias.is_empty()
+                {
+                    names.insert(alias.to_owned(), values);
+                }
+                continue;
+            }
+            let keyword = ident_at(code, at).len();
+            let rest = &code[at + keyword..];
+            let name_at = at + keyword + (rest.len() - rest.trim_start().len());
+            let name = ident_at(code, name_at);
+            let Some(end) = statement_end(code.as_bytes(), name_at) else {
+                continue;
+            };
+            let values = self.addresses_in(scanned, &(name_at + name.len()..end), &names);
+            if !values.is_empty() {
+                names.insert(name.to_owned(), values);
+            }
         }
+        names
     }
-    for (k, _) in code.match_indices("format!(") {
-        let open = body.start + k + "format!(".len();
-        let Some((quote, tail)) = string_literals(scanned, open..body.end).into_iter().next()
-        else {
-            continue;
-        };
-        if !scanned.code[open..quote].trim().is_empty() {
-            continue;
+
+    /// The addresses a span of code names: each name of `names` it uses
+    /// (bare or by a path), each string literal spelling a known address,
+    /// and each address it composes from a prefix and a literal tail in one
+    /// statement (`format!("{}tail", PREFIX)`, `format!("{PREFIX}tail")`,
+    /// `PREFIX.to_owned() + "tail"`).
+    fn addresses_in(
+        &self,
+        scanned: &Scanned,
+        span: &std::ops::Range<usize>,
+        names: &Names,
+    ) -> BTreeSet<String> {
+        let code = &scanned.code[span.clone()];
+        let bytes = scanned.code.as_bytes();
+        let mut out = BTreeSet::new();
+        // Each prefix named, with where it is named.
+        let mut prefixes: Vec<(usize, &str)> = Vec::new();
+        for (k, c) in code.char_indices() {
+            if !(c.is_ascii_alphabetic() || c == '_') || (k > 0 && is_ident(code.as_bytes()[k - 1]))
+            {
+                continue;
+            }
+            if let Some(values) = names.get(ident_at(code, k)) {
+                for value in values {
+                    if value.ends_with('/') {
+                        prefixes.push((span.start + k, value));
+                    } else {
+                        out.insert(value.clone());
+                    }
+                }
+            }
         }
-        let Some(tail) = tail.strip_prefix("{}") else {
-            continue;
-        };
-        let after = &scanned.code[quote + tail.len() + 4..body.end];
-        let after = after.trim_start();
-        let Some(path) = after
-            .strip_prefix(',')
-            .map(str::trim_start)
-            .and_then(|a| a.strip_prefix("osc_contract::"))
-        else {
-            continue;
-        };
-        let name = ident_at(path, 0);
-        if path[name.len()..].trim_start().starts_with(')')
-            && let Some(prefix) = constants.get(name)
-        {
-            out.insert(format!("{prefix}{tail}"));
+        let literals = string_literals(scanned, span.clone());
+        for &(at, literal) in &literals {
+            if self.known.contains(literal) {
+                out.insert(literal.to_owned());
+            }
+            // A prefix captured inline: `"{PREFIX}tail"`.
+            for (open, _) in literal.match_indices('{') {
+                let name = ident_at(literal, open + 1);
+                if let Some(values) = names.get(name)
+                    && literal[open + 1 + name.len()..].starts_with('}')
+                {
+                    for value in values.iter().filter(|v| v.ends_with('/')) {
+                        prefixes.push((at, value));
+                    }
+                }
+            }
+        }
+        for (at, prefix) in prefixes {
+            // The statement around the prefix.
+            let start = bytes[span.start..at]
+                .iter()
+                .rposition(|&c| matches!(c, b';' | b'{' | b'}'))
+                .map_or(span.start, |p| span.start + p);
+            let end = statement_end(bytes, at).map_or(span.end, |e| e.min(span.end));
+            for &(lit_at, literal) in &literals {
+                if lit_at < start || lit_at > end {
+                    continue;
+                }
+                let tail = strip_placeholders(literal);
+                let address = format!("{prefix}{tail}");
+                if self.known.contains(&address) {
+                    out.insert(address);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A format string without its `{…}` placeholders.
+fn strip_placeholders(literal: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for c in literal.chars() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(c),
+            _ => {}
         }
     }
     out
@@ -775,8 +1025,8 @@ fn rows_in(rel: &str, scanned: &Scanned, ty: &str) -> Vec<String> {
         }
         let open = at + code[at..].find('{').expect("checked above");
         let close = closing_brace(code.as_bytes(), open);
-        let key_at = code[open..close]
-            .find("key:")
+        let key_at = word_positions(&code[open..close], "key")
+            .find(|&k| code[open + k + 3..].trim_start().starts_with(':'))
             .unwrap_or_else(|| panic!("{rel}: a {ty} literal without a key"));
         let key = string_literals(scanned, open + key_at..close)
             .first()
@@ -851,8 +1101,11 @@ fn dedicated_addresses_named(
     dedicated: &BTreeMap<String, &'static str>,
 ) -> Counts {
     let mut counts = Counts::new();
+    let addresses = Addresses::new(constants, dedicated);
     for (rel, scanned) in scanned_files(STUDIO_CORE) {
-        let n = addresses_in(&scanned, &(0..scanned.code.len()), constants)
+        let names = addresses.names_of(&scanned);
+        let n = addresses
+            .addresses_in(&scanned, &(0..scanned.code.len()), &names)
             .iter()
             .filter(|addr| dedicated.contains_key(*addr))
             .count();
@@ -896,7 +1149,13 @@ fn render_baseline(counts: &Counts) -> String {
          #\n\
          # Totals:\n",
     );
-    for rule in [HAND_WIRED_ROW, DEDICATED_ADDRESS] {
+    for rule in [
+        HAND_WIRED_ROW,
+        DEDICATED_ADDRESS,
+        KNOWN_DRIFT_RULE,
+        UNCHECKED_UI_ROW,
+        EXTRA_UI_SITE,
+    ] {
         let total: usize = counts
             .iter()
             .filter(|((r, _), _)| r == rule)
@@ -948,6 +1207,20 @@ fn option_registry_ratchet() {
     let dedicated = dedicated_addresses(&constants);
     let (mut counts, _) = hand_wired_rows();
     counts.extend(dedicated_addresses_named(&constants, &dedicated));
+    let unchecked = UI_ROWS
+        .iter()
+        .filter(|row| matches!(row.bounds, Bounds::Unchecked(_)))
+        .count();
+    let extra_sites: usize = UI_SITES.iter().map(|(_, _, n)| n.saturating_sub(1)).sum();
+    for (rule, n) in [
+        (KNOWN_DRIFT_RULE, KNOWN_DRIFT.len()),
+        (UNCHECKED_UI_ROW, unchecked),
+        (EXTRA_UI_SITE, extra_sites),
+    ] {
+        if n > 0 {
+            counts.insert((rule.to_owned(), THIS_FILE.to_owned()), n);
+        }
+    }
 
     let baseline_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(BASELINE);
     let update = std::env::var(UPDATE_VAR).ok();
@@ -991,6 +1264,8 @@ fn option_registry_ratchet() {
              - {DEDICATED_ADDRESS}: send the option through \
              `engine::control_option` (/omniphony/control/option) instead of its \
              dedicated address.\n\
+             - {KNOWN_DRIFT_RULE}, {UNCHECKED_UI_ROW}, {EXTRA_UI_SITE}: give the Studio \
+             widget the schema's range, and a row of its own, rather than another exception.\n\
              Do not raise the baseline to get a change through.",
             grew.join("\n")
         );
@@ -1043,10 +1318,13 @@ enum Bounds {
     /// bound alone is held to the schema.
     Upper { anchor: &'static str, unit: Unit },
     /// A range the core hands the widget, written `(a, b)` just after
-    /// `anchor`, text found once in `file` (under `omniphony-studio-egui/`).
+    /// `anchor`, text found once in `file` (under `omniphony-studio-egui/`);
+    /// the widget's file must spell each of `uses` (how it takes that
+    /// range).
     Pair {
         file: &'static str,
         anchor: &'static str,
+        uses: &'static [&'static str],
     },
     /// No literal range to hold to the schema, for the reason given.
     Unchecked(&'static str),
@@ -1099,6 +1377,7 @@ const fn pair(
     key: &'static str,
     core_file: &'static str,
     anchor: &'static str,
+    uses: &'static [&'static str],
 ) -> UiRow {
     UiRow {
         file,
@@ -1106,6 +1385,7 @@ const fn pair(
         bounds: Bounds::Pair {
             file: core_file,
             anchor,
+            uses,
         },
     }
 }
@@ -1122,12 +1402,26 @@ const fn unchecked(file: &'static str, key: &'static str, why: &'static str) -> 
 /// belongs to another widget.
 const WIDGET_REACH: usize = 800;
 
+/// The calls that build a Studio widget: one between a range and an anchor
+/// means the range is another widget's.
+const WIDGET_CONSTRUCTORS: &[&str] = &[
+    "value_slider_help(",
+    "slider_line_help(",
+    "Slider::new(",
+    "DragValue::new(",
+    "number_field(",
+    "stepped(",
+    "bounded_combo(",
+];
+
 /// The integer fields of the evaluation grids: `grid_field` bounds them by
 /// `floor..=u32::MAX`, its callers passing the floor.
 const GRID_FIELD: &str = "send(&self.host, value.max(floor) as i32)";
 
 /// The sync settings' ranges, which `SyncSetting::range` hands the widget.
 const SYNC_SETTINGS: &str = "core/src/host/commands/resampling.rs";
+/// How the sync settings' widget takes that range.
+const SYNC_WIDGET: &[&str] = &["let (min, max) = setting.range();", ".range(min..=max)"];
 
 /// Every place the Studio UI writes a numeric registry option. The test
 /// finds these places itself ([`ui_writes`]) and fails on one this table
@@ -1149,12 +1443,14 @@ const UI_ROWS: &[UiRow] = &[
         "loop_bandwidth_hz",
         SYNC_SETTINGS,
         "Self::LoopBandwidthHz => (",
+        SYNC_WIDGET,
     ),
     pair(
         "panels/latency.rs",
         "realign_threshold_ms",
         SYNC_SETTINGS,
         "Self::RealignThresholdMs => (",
+        SYNC_WIDGET,
     ),
     unchecked(
         "panels/room.rs",
@@ -1436,8 +1732,12 @@ const STUDIO_COMMANDS: &str = "omniphony-studio-egui/core/src/host";
 enum KeySource {
     /// An argument: the keys its callers name are the ones it writes.
     Caller,
-    /// Elsewhere (a method the scan does not follow): these keys.
-    Keys(&'static [&'static str]),
+    /// A method of a type in the same directory (`SyncSetting::key`): the
+    /// registry keys it spells.
+    Method {
+        ty: &'static str,
+        method: &'static str,
+    },
 }
 
 /// The core functions that send the generic address naming no key. Any
@@ -1446,10 +1746,12 @@ enum KeySource {
 const KEYS_ELSEWHERE: &[(&str, KeySource)] = &[
     // The generic command itself.
     ("control_option", KeySource::Caller),
-    // `SyncSetting::key()`.
     (
         "set_sync_setting",
-        KeySource::Keys(&["loop_bandwidth_hz", "realign_threshold_ms"]),
+        KeySource::Method {
+            ty: "SyncSetting",
+            method: "key",
+        },
     ),
 ];
 
@@ -1495,14 +1797,16 @@ fn core_writes(
             }
         }
     }
+    let addresses = Addresses::new(constants, dedicated);
     let mut direct: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (rel, scanned) in &files {
+        let names = addresses.names_of(scanned);
         for f in functions(scanned) {
             let mut written = BTreeSet::new();
             let mut named = BTreeSet::new();
             let mut sends_generic = false;
-            for addr in addresses_in(scanned, &f.body, constants) {
+            for addr in addresses.addresses_in(scanned, &f.body, &names) {
                 if let Some(key) = dedicated.get(&addr) {
                     written.insert((*key).to_owned());
                 }
@@ -1543,8 +1847,16 @@ fn core_writes(
             let forwards = called.iter().any(|name| forwarders.contains(name.as_str()));
             if sends_generic || forwards {
                 match elsewhere.get(f.name.as_str()) {
-                    Some(KeySource::Keys(listed)) => {
-                        written.extend(listed.iter().map(|key| (*key).to_owned()));
+                    Some(&KeySource::Method { ty, method }) => {
+                        let spelled = method_keys(&files, ty, method, keys);
+                        if spelled.is_empty() {
+                            problems.push(format!(
+                                "KEYS_ELSEWHERE: `{ty}::{method}`, where `{}` takes its keys, \
+                                 spells no registry key in {STUDIO_COMMANDS}",
+                                f.name
+                            ));
+                        }
+                        written.extend(spelled);
                     }
                     Some(KeySource::Caller) => {}
                     None if named.is_empty() => problems.push(format!(
@@ -1590,35 +1902,135 @@ fn core_writes(
     (writes, problems)
 }
 
-/// Every `(file, key)` where the Studio UI writes or names a numeric
-/// registry option: it names a core function that writes it (`module::fn`,
-/// called or passed), or the key itself.
-fn ui_writes(
-    core: &BTreeMap<String, BTreeSet<String>>,
-    numeric: &BTreeSet<String>,
-) -> BTreeSet<(String, String)> {
+/// The registry keys the method `ty::method` spells, in any `impl ty` block
+/// of `files`.
+fn method_keys(
+    files: &BTreeMap<String, Scanned>,
+    ty: &str,
+    method: &str,
+    keys: &BTreeSet<String>,
+) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    for (rel, scanned) in scanned_files(STUDIO_UI) {
-        let file = rel
-            .strip_prefix(&format!("{STUDIO_UI}/"))
-            .expect("under the UI crate")
-            .to_owned();
-        for (k, _) in scanned.code.match_indices("::") {
-            let name = ident_at(&scanned.code, k + 2);
-            if let Some(keys) = core.get(name) {
-                for key in keys.intersection(numeric) {
-                    out.insert((file.clone(), key.clone()));
-                }
+    for scanned in files.values() {
+        let code = &scanned.code;
+        for at in word_positions(code, "impl") {
+            let rest = code[at + 4..].trim_start();
+            if ident_at(rest, 0) != ty || !rest[ty.len()..].trim_start().starts_with('{') {
+                continue;
             }
-        }
-        for (_, literal) in string_literals(&scanned, 0..scanned.code.len()) {
-            if numeric.contains(literal) {
-                out.insert((file.clone(), literal.to_owned()));
+            let open = at + code[at..].find('{').expect("checked above");
+            let block = open..closing_brace(code.as_bytes(), open);
+            for f in functions(scanned) {
+                if f.name == method && block.contains(&f.body.start) {
+                    for (_, literal) in string_literals(scanned, f.body.clone()) {
+                        if keys.contains(literal) {
+                            out.insert(literal.to_owned());
+                        }
+                    }
+                }
             }
         }
     }
     out
 }
+
+/// How many places of each UI file write or name each numeric registry
+/// option: a reference to a core function that writes it (`module::fn`,
+/// called or passed, or the bare name a `use` brought in), or the key
+/// itself.
+fn ui_writes(
+    core: &BTreeMap<String, BTreeSet<String>>,
+    numeric: &BTreeSet<String>,
+) -> BTreeMap<(String, String), usize> {
+    let mut out = BTreeMap::new();
+    for (rel, scanned) in scanned_files(STUDIO_UI) {
+        let file = rel
+            .strip_prefix(&format!("{STUDIO_UI}/"))
+            .expect("under the UI crate")
+            .to_owned();
+        let code = &scanned.code;
+        let uses: Vec<std::ops::Range<usize>> = word_positions(code, "use")
+            .filter_map(|at| Some(at..statement_end(code.as_bytes(), at)?))
+            .collect();
+        let in_use = |at: usize| uses.iter().any(|span| span.contains(&at));
+        // The core writers a `use` names, to follow by their bare names.
+        let imported: BTreeSet<&str> = uses
+            .iter()
+            .flat_map(|span| {
+                (span.start..span.end)
+                    .filter(|&k| is_ident(code.as_bytes()[k]) && !is_ident(code.as_bytes()[k - 1]))
+                    .map(|k| ident_at(code, k))
+            })
+            .filter(|name| core.contains_key(*name))
+            .collect();
+        let mut site = |key: &String| {
+            *out.entry((file.clone(), key.clone())).or_insert(0) += 1;
+        };
+        for (k, c) in code.char_indices() {
+            if !(c.is_ascii_alphabetic() || c == '_') || is_ident(code.as_bytes()[k - 1]) {
+                continue;
+            }
+            let name = ident_at(code, k);
+            let qualified = code[..k].ends_with("::");
+            if in_use(k) || !(qualified || imported.contains(name)) {
+                continue;
+            }
+            if let Some(keys) = core.get(name) {
+                keys.intersection(numeric).for_each(&mut site);
+            }
+        }
+        for (at, literal) in string_literals(&scanned, 0..code.len()) {
+            if numeric.contains(literal) && !READS.contains(&enclosing_call(code, at)) {
+                site(&literal.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// The calls that read an option by its key: a key passed to one is no
+/// write.
+const READS: &[&str] = &[
+    "option_f64",
+    "option_i64",
+    "option_u64",
+    "option_bool",
+    "option_str",
+    "get",
+    "supports_realtime",
+];
+
+/// The name of the call whose parentheses hold `at`, if any.
+fn enclosing_call(code: &str, at: usize) -> &str {
+    let bytes = code.as_bytes();
+    let mut depth = 0usize;
+    for k in (0..at).rev() {
+        match bytes[k] {
+            b')' | b']' | b'}' => depth += 1,
+            b'[' | b'{' if depth == 0 => return "",
+            b'(' if depth == 0 => {
+                let name_end = code[..k].trim_end().len();
+                let start = bytes[..name_end]
+                    .iter()
+                    .rposition(|&c| !is_ident(c))
+                    .map_or(0, |p| p + 1);
+                return &code[start..name_end];
+            }
+            b'(' | b'[' | b'{' => depth -= 1,
+            b';' if depth == 0 => return "",
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// The `(file, key)` pairs written from more than one place, and from how
+/// many: the test fails when another place appears, a widget it would not
+/// see.
+const UI_SITES: &[(&str, &str, usize)] = &[
+    // A switch that sets or clears it, then the channel count's field.
+    ("panels/audio_input.rs", "live_input_carrier_channels", 2),
+];
 
 /// The range a row's widget spans, in the option's unit: `(None, max)` for
 /// an [`Bounds::Upper`] row.
@@ -1644,7 +2056,19 @@ fn read_bounds(
     let (anchor, unit, upper_only) = match row.bounds {
         Bounds::Widget { anchor, unit } => (anchor, unit, false),
         Bounds::Upper { anchor, unit } => (anchor, unit, true),
-        Bounds::Pair { file, anchor } => {
+        Bounds::Pair { file, anchor, uses } => {
+            let ui = format!("{STUDIO_UI}/{}", row.file);
+            let ui_text = files
+                .get(&ui)
+                .map(|scanned| scanned.text.as_str())
+                .unwrap_or_default();
+            if let Some(missing) = uses.iter().find(|text| !ui_text.contains(**text)) {
+                return Err(format!(
+                    "{ui}: `{}`'s widget no longer spells {missing:?}: it may not take \
+                     the range {file} hands it",
+                    row.key
+                ));
+            }
             let path = repo_root().join("omniphony-studio-egui").join(file);
             let source = std::fs::read_to_string(&path)
                 .map_err(|e| format!("reading {}: {e}", path.display()))?;
@@ -1688,6 +2112,21 @@ fn read_bounds(
             row.key
         )
     };
+    let op = from
+        + scanned.code[from..at]
+            .rfind("..=")
+            .expect("last_range found one");
+    if let Some(other) = WIDGET_CONSTRUCTORS
+        .iter()
+        .find(|name| scanned.code[op..at].contains(**name))
+    {
+        return Err(format!(
+            "{path}: the last range before {anchor:?} belongs to another widget (a \
+             `{other}` lies between): `{}`'s own range is not written `a..=b`; \
+             write the schema's bounds, or make the row `unchecked` and say why",
+            row.key
+        ));
+    }
     let hi = hi.ok_or_else(|| not_literal(&hi_text))?;
     let lo = match (lo, upper_only) {
         (_, true) => None,
@@ -1713,7 +2152,32 @@ fn studio_widget_ranges_follow_the_schema() {
         .map(|(key, _)| key.clone())
         .collect();
     let (core, mut problems) = core_writes(&constants, &dedicated, &keys);
-    let found = ui_writes(&core, &numeric);
+    let sites = ui_writes(&core, &numeric);
+    let found: BTreeSet<(String, String)> = sites.keys().cloned().collect();
+    let expected_sites: BTreeMap<(String, String), usize> = UI_SITES
+        .iter()
+        .map(|(file, key, n)| (((*file).to_owned(), (*key).to_owned()), *n))
+        .collect();
+    for ((file, key), n) in &sites {
+        let expected = expected_sites
+            .get(&(file.clone(), key.clone()))
+            .copied()
+            .unwrap_or(1);
+        if *n != expected {
+            problems.push(format!(
+                "{STUDIO_UI}/{file} writes or names `{key}` in {n} places, UI_SITES expects \
+                 {expected}: a new place is a widget whose range is not checked; give it a \
+                 row of its own (or record the count in UI_SITES)"
+            ));
+        }
+    }
+    for (file, key) in expected_sites.keys() {
+        if !found.contains(&(file.clone(), key.clone())) {
+            problems.push(format!(
+                "UI_SITES lists `{key}` in {file}, which no longer writes it"
+            ));
+        }
+    }
     assert!(
         found.len() >= 20,
         "found only {} places where the Studio UI writes a numeric option: the scan broke",
@@ -1789,6 +2253,12 @@ fn studio_widget_ranges_follow_the_schema() {
         .iter()
         .map(|(file, key, range)| (((*file).to_owned(), (*key).to_owned()), *range))
         .collect();
+    if known.len() != KNOWN_DRIFT.len() {
+        problems.push("KNOWN_DRIFT lists an entry twice".to_owned());
+    }
+    if expected_sites.len() != UI_SITES.len() {
+        problems.push("UI_SITES lists an entry twice".to_owned());
+    }
     for ((file, key), [lo, hi, min, max]) in &drift {
         match known.get(&(file.clone(), key.clone())) {
             Some([klo, khi]) if same(*klo, *lo) && same(*khi, *hi) => {}

@@ -9,6 +9,9 @@
 # Totals:
 #   hand-wired-row              76
 #   dedicated-address           73
+#   known-drift                 18
+#   unchecked-ui-row            5
+#   extra-ui-site               1
 #
 # rule                        file   count
 dedicated-address             omniphony-studio-egui/core/src/host/commands/audio.rs 5
@@ -19,5 +22,8 @@ dedicated-address             omniphony-studio-egui/core/src/host/commands/input
 dedicated-address             omniphony-studio-egui/core/src/host/commands/render.rs 23
 dedicated-address             omniphony-studio-egui/core/src/host/commands/resampling.rs 1
 dedicated-address             omniphony-studio-egui/core/src/host/commands/speakers.rs 4
+extra-ui-site                 omniphony-renderer/tests/option_registry_ratchets.rs 1
 hand-wired-row                omniphony-renderer/host_audio/src/options.rs 13
 hand-wired-row                omniphony-renderer/renderer/src/options.rs 63
+known-drift                   omniphony-renderer/tests/option_registry_ratchets.rs 18
+unchecked-ui-row              omniphony-renderer/tests/option_registry_ratchets.rs 5
