@@ -1719,7 +1719,7 @@ mod degraded_reporter_tests {
 
     /// The decoder-less fallback of a start that made another instance yield
     /// runs the state that instance handed over (mgth/Omniphony#967). The
-    /// file has profile `b` active at -3 dB; the instance holding the port
+    /// file has profile `b` active at -3 dB and `a` at -6 dB; the instance holding the port
     /// runs profile `a` at -9 dB, unsaved, and hands it over as it yields;
     /// the bridge then fails to load. The fallback must name `a` and run
     /// -9 dB, marked unsaved: not name one profile over the file's settings
@@ -1745,10 +1745,9 @@ mod degraded_reporter_tests {
                 bridge_path.display()
             )
         };
-        // `active` runs at `gain`; `other`, listed under `profiles`, at the
-        // other gain.
-        let profiles = |active: &str, other: &str, gain: f32| {
-            let other_gain = if gain == -3.0 { -9.0 } else { -3.0 };
+        // `active` runs at `gain`; `other`, listed under `profiles`, at
+        // `other_gain`.
+        let profiles = |active: &str, gain: f32, other: &str, other_gain: f32| {
             let nested: String = section(other_gain)
                 .lines()
                 .map(|line| format!("  {line}\n"))
@@ -1758,7 +1757,9 @@ mod degraded_reporter_tests {
                 section(gain)
             )
         };
-        std::fs::write(&config_path, profiles("b", "a", -3.0)).expect("write config");
+        // The file's own `a` is at -6 dB: neither the file's `b` nor the
+        // handed-over state.
+        std::fs::write(&config_path, profiles("b", -3.0, "a", -6.0)).expect("write config");
 
         // The instance that holds the port: on the yield request it hands
         // its state over, then frees the port.
@@ -1771,7 +1772,7 @@ mod degraded_reporter_tests {
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
         let sidecar = dir.0.join("config.live.yaml");
-        let handed_over = profiles("a", "b", -9.0);
+        let handed_over = profiles("a", -9.0, "b", -3.0);
         let yielded = std::thread::spawn(move || {
             let mut buf = [0u8; 256];
             holder.recv_from(&mut buf).expect("a yield request");

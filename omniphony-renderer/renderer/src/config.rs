@@ -1925,18 +1925,6 @@ fn carry_input_plumbing(from: &RenderConfig, to: &mut RenderConfig) {
     to.bridge_paths = from.bridge_paths.clone();
 }
 
-/// The profile a host started on `config_path` runs: the handed-over
-/// state's while a live-handoff overlay is active, the file's otherwise
-/// (its implicit `default` when it is missing or fails to parse).
-pub fn running_profile_name(config_path: &Path) -> String {
-    if let Some(cfg) = LIVE_OVERLAY.lock().unwrap().get(config_path) {
-        return cfg.active_profile_name().to_string();
-    }
-    Config::load_or_default(config_path)
-        .active_profile_name()
-        .to_string()
-}
-
 /// The `config_status` of the live state this process cached for
 /// `config_path`: the file's own [`Config::load_status`], unless the state it
 /// restored from a handoff sidecar was the parse-error fallback of the

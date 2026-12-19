@@ -55,7 +55,9 @@ pub struct NoBridgeSetup {
     /// view and its load status are all read from it ([`seed_host_state`]),
     /// never from a second look at the path.
     pub config: Option<Config>,
-    /// `config` came from a live handoff: what runs is unsaved.
+    /// `config` carries the unsaved state of a live handoff (a clean
+    /// handoff, which only says which profile ran, does not): what runs is
+    /// unsaved.
     pub live_restored: bool,
     /// Renderer construction params, resolved from `config`'s render section
     /// by the host (the CLI folds its flags in).

@@ -20,7 +20,8 @@ struct ResolvedRun {
     /// The config file as this run loaded it (live-handoff sidecar included):
     /// the base `--save-config` writes the flags over.
     config: renderer::config::Config,
-    /// A live-handoff sidecar came with it: what runs is unsaved.
+    /// It carries the unsaved state of a live handoff (a clean handoff, which
+    /// only says which profile ran, does not): what runs is unsaved.
     live_restored: bool,
     /// The render section this run uses: the file with the CLI flags applied.
     render_cfg: renderer::config::RenderConfig,

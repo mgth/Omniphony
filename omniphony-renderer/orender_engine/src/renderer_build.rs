@@ -699,7 +699,9 @@ pub struct HostStateSeed<'a> {
     /// the load status, as for [`crate::engine::Engine::from_host`]. `None` is
     /// a host on the built-in defaults.
     pub config: Option<&'a renderer::config::Config>,
-    /// `config` came from a live handoff: what runs is unsaved.
+    /// `config` carries the unsaved state of a live handoff (a clean
+    /// handoff, which only says which profile ran, does not): what runs is
+    /// unsaved.
     pub live_restored: bool,
     /// The bridge paths the host itself was asked for (CLI flags, the C
     /// config's field); the config's own come from `config`.

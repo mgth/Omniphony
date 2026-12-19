@@ -657,7 +657,8 @@ impl Engine {
     /// itself and resolved its own overrides into it (the standalone
     /// renderer's command-line flags): `config` is used as given instead of
     /// being read from `config_yaml_path`, which stays the file Save writes
-    /// to. `live_restored`: the config came with a live-handoff sidecar, so
+    /// to. `live_restored`: the config carries the unsaved state of a live
+    /// handoff (a clean one, which only says which profile ran, does not), so
     /// what runs is unsaved.
     pub fn from_config(
         config_yaml_path: Option<&Path>,

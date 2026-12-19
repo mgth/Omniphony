@@ -469,11 +469,9 @@ pub(crate) fn adopt_handoff_live_state(
         return;
     }
     // The adopted state is the profile this instance runs from now on, the
-    // handed-over one's when it came with a handoff.
-    control.set_profiles_info(
-        renderer::config::Config::load_or_default(&path)
-            .profiles_info_running(config.active_profile_name()),
-    );
+    // handed-over one's when it came with a handoff: the config's own view,
+    // as a start publishes it (a handoff is restored over the file).
+    control.set_profiles_info(config.profiles_info());
     control.set_config_status(Some(status.as_str().into()));
     if restored {
         // Sidecar state only ever lived in that file, so it is unsaved by
