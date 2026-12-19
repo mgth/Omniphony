@@ -493,4 +493,3 @@ A usable bridge plugin must:
 - [orender_engine/src/bridge_loader.rs](orender_engine/src/bridge_loader.rs)
 - [orender_engine/src/decode_step.rs](orender_engine/src/decode_step.rs)
 - [src/cli/decode/session_run.rs](src/cli/decode/session_run.rs)
-- [src/cli/decode/decoder_thread.rs](src/cli/decode/decoder_thread.rs)

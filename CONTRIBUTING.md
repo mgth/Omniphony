@@ -23,16 +23,26 @@ live and where the realtime contract matters.
 omniphony-renderer/          Cargo workspace (the engine)
   renderer/                  VBAP engine, layouts, backend traits & registry,
                              the backend-conformance harness, runtime config
-  audio_output/              PipeWire / ASIO output + adaptive-resampling servo
+  audio_output/              PipeWire / ASIO output
+  audio_sync/, audio_rt/     output clock synchronisation and realtime primitives
   audio_input/               live PipeWire capture
   orender_engine/            engine glue: bridge loading, decode loop, OSC
   runtime_control/           shared control/state types and OSC plumbing
   bridge_api/                versioned ABI for external format bridges
   spdif/                     IEC61937 / S/PDIF parsing
+  orender_ffi/               the C ABI (liborender) embedding hosts link
+  host_audio/                OSC control of the standalone host's audio input and output
+  reference_bridge/          a WAV/PCM bridge with no codec, for the tests and the demo
+  dsp_fixtures/              scenes, signals and analysis shared by the DSP tests
   example_backend/           reference backend — copy this to start your own
+  script_backend/            render backends written in Lua (script-backends/)
 omniphony-studio-egui/       Omniphony Studio (its own Cargo workspace)
-docs/                        design notes and deep-dive guides
+omniphony-tracker/           head-tracker helper the engine supervises
+osc-contract/                the OSC address catalogue shared by engine and Studio
+docs/                        guides, contracts and design notes (docs/README.md)
 ```
+
+`omniphony-renderer/Cargo.toml` lists every crate of the engine workspace.
 
 ## Building & testing
 
@@ -66,14 +76,11 @@ bundling is separate. It also gates:
   `rust-version`.
 - **pinned actions**: every third-party action is referenced by commit SHA.
 
-Before opening a PR, make sure `cargo fmt --all -- --check`, `cargo build`, and
-`cargo test` all pass locally.
-
 ## Adding a render backend
 
 This is the headline extension point, and it is designed to be cheap: adding a
 backend costs **one new file and one registration line** — no edits to any
-central enum, `match`, serde bridge, or Studio JavaScript. A buggy contributor
+central enum, `match`, serde bridge, or Studio code. A buggy contributor
 backend is rejected at build time and can never crash the audio thread.
 
 A backend is two small traits, both implementable from **your own crate** using
@@ -171,9 +178,14 @@ native Studio's architecture test.
 - **Performance matters in realtime paths.** Prefer designs that minimize
   per-frame and per-sample allocations, repeated recomputation, and branchy
   special cases in hot loops. Assume constrained hardware as a long-term target.
-- **Keep it formatted.** Run `cargo fmt --all` before committing.
-- **Branch names**: use generic, descriptive names (e.g. `fix/spdif-parser`,
+- **Keep it formatted.** Run `cargo fmt --all` before committing, in the
+  workspace you changed.
+- **Branch names**: a kind prefix (`feat/`, `fix/`, `docs/`, `ci/`, `chore/`)
+  and a generic, descriptive name (e.g. `fix/spdif-parser`,
   `feat/my-backend`).
+
+Coding agents get the same rules, in short form, from
+[`AGENTS.md`](AGENTS.md).
 
 ## Writing tests
 
@@ -252,9 +264,15 @@ for the full contract, the wide matrix, and how deferred thresholds are tracked.
 
 ## Pull requests
 
-- Target `main`.
+- Target `main`, from a branch: nothing is pushed to `main` directly.
 - Keep PRs focused; describe what changed and why.
-- Make sure the three CI commands (fmt check, build, test) pass locally first.
+- Make sure the format check, the build and the tests pass locally first, in
+  each workspace you changed (the Studio's commands are in its
+  [contributor guide](omniphony-studio-egui/CONTRIBUTING.md)).
+- CI does not run on a draft; it starts when the pull request is marked ready
+  for review. `main` also requires a review that follows the contract in
+  [`AGENTS.md`](AGENTS.md) ("Review guidelines"); "For pull request authors"
+  there says how to answer its findings.
 - **Changed a `Cargo.toml`? Commit the regenerated `Cargo.lock` with it.** CI
   builds with `--locked`, so it fails rather than resolving a dependency the
   repository has not recorded. Each workspace has its own lock:
