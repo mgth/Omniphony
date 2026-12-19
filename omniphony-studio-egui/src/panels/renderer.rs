@@ -760,7 +760,7 @@ impl StudioSpike {
             allow_neg_z,
             interpolation,
             intervals,
-            meters_per_unit,
+            spans_m,
             grid_source,
             bridge_grid,
             bridge_name,
@@ -789,8 +789,10 @@ impl StudioSpike {
                 live.app.vbap_allow_negative_z,
                 live.app.vbap_polar.position_interpolation.unwrap_or(true),
                 live.app.object_size_intervals,
-                // Room scale: metres per scene unit, from the renderer's room domain.
-                live.app.room_ratio.scale_m.max(0.001),
+                // What the cube spans in metres on each half-axis, through
+                // the room's ratios: a normalised step is not the same length
+                // on every axis.
+                crate::host::room_metres::cube_spans_m(&live.app.room_ratio),
                 live.app.evaluation_grid.clone(),
                 live.app.evaluation_grid_bridge.clone(),
                 // The file the hinting bridge was loaded from.
@@ -899,7 +901,7 @@ impl StudioSpike {
                     }
                 }
                 if show_cartesian {
-                    self.cartesian_grid(ui, &cartesian, allow_neg_z, meters_per_unit, !follows);
+                    self.cartesian_grid(ui, &cartesian, allow_neg_z, spans_m, !follows);
                 }
                 if show_polar {
                     self.polar_grid(ui, &polar, allow_neg_z);
@@ -966,7 +968,7 @@ impl StudioSpike {
         ui: &mut Ui,
         cartesian: &crate::model::app_state::VbapCartesian,
         allow_neg_z: Option<bool>,
-        meters_per_unit: f64,
+        spans_m: [f64; 4],
         editable: bool,
     ) {
         help::label(
@@ -1016,29 +1018,24 @@ impl StudioSpike {
         ui.horizontal(|ui| {
             step_label(
                 ui,
-                cartesian
-                    .x_size
-                    .map(|n| 2.0 / n as f64 * meters_per_unit * 1000.0),
+                cartesian.x_size.map(|n| spans_m[0] / n as f64 * 1000.0),
+                "mm",
+            );
+            // The mean step: the depth warp makes Y's cells uneven.
+            step_label(
+                ui,
+                cartesian.y_size.map(|n| spans_m[1] / n as f64 * 1000.0),
                 "mm",
             );
             step_label(
                 ui,
-                cartesian
-                    .y_size
-                    .map(|n| 2.0 / n as f64 * meters_per_unit * 1000.0),
-                "mm",
-            );
-            step_label(
-                ui,
-                cartesian
-                    .z_size
-                    .map(|n| 1.0 / n as f64 * meters_per_unit * 1000.0),
+                cartesian.z_size.map(|n| spans_m[2] / n as f64 * 1000.0),
                 "mm",
             );
             let z_neg = cartesian
                 .z_neg_size
                 .filter(|n| *n > 0 && allow_neg_z != Some(false))
-                .map(|n| 1.0 / n as f64 * meters_per_unit * 1000.0);
+                .map(|n| spans_m[3] / n as f64 * 1000.0);
             step_label(ui, z_neg, "mm");
         });
     }

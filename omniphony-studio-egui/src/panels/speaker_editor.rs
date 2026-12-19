@@ -10,8 +10,13 @@ use egui::{RichText, Ui};
 
 use crate::app::StudioSpike;
 use crate::host::commands::{gain, speakers};
+use crate::host::room_metres::{
+    aligned_speaker_delays_ms, speaker_axis_from_metres, speaker_distance_m, speaker_metres,
+    speaker_positions_for_delays, speaker_radius_for_metres,
+};
 use crate::host::services::speaker_test;
 use crate::i18n::t;
+use crate::model::app_state::RoomRatio;
 use crate::model::layouts::Speaker;
 use crate::ui::group::Group;
 use crate::ui::widgets::{CoordCell, CoordRow};
@@ -59,8 +64,6 @@ const TEST_ISOLATIONS: &[(&str, &str)] = &[
     ("test_only_solo", "speaker.testIsolation.solo"),
 ];
 
-/// `SPEED_OF_SOUND_M_S` of the web's delay tools.
-const SPEED_OF_SOUND_M_S: f64 = 343.0;
 /// `DEFAULT_SAMPLE_RATE_HZ`: the web converts delays to samples at 48 kHz,
 /// whatever the output runs at, and the two readouts have to agree.
 const DELAY_SAMPLE_RATE_HZ: f64 = 48_000.0;
@@ -92,40 +95,13 @@ impl DelayTool {
     }
 }
 
-/// `computeAndApplySpeakerDelays`: the delay, in ms rounded to the µs, that
-/// aligns each speaker at `distances_m` with the farthest one.
-fn aligned_delays_ms(distances_m: &[f64]) -> Vec<f64> {
-    let farthest = distances_m.iter().copied().fold(0.0, f64::max);
-    distances_m
-        .iter()
-        .map(|d| {
-            let ms = ((farthest - d) / SPEED_OF_SOUND_M_S * 1000.0).max(0.0);
-            (ms * 1000.0).round() / 1000.0
-        })
-        .collect()
-}
-
-/// `adjustSpeakerDistancesFromDelays`: the distance, in room units, each
-/// speaker should sit at so that its delay is the path it is short of the
-/// farthest speaker. Never closer than 0.01.
-fn distances_from_delays(distances_m: &[f64], delays_ms: &[f64], scale_m: f64) -> Vec<f64> {
-    let reference = distances_m.iter().copied().fold(0.01, f64::max);
-    delays_ms
-        .iter()
-        .map(|delay| {
-            let shortfall = delay.max(0.0) / 1000.0 * SPEED_OF_SOUND_M_S;
-            ((reference - shortfall) / scale_m).max(0.01)
-        })
-        .collect()
-}
-
 impl StudioSpike {
     /// Shown only while a speaker is selected, like the web editor.
     pub(crate) fn speaker_editor(&mut self, ui: &mut Ui) {
         let Some(index) = self.selection.speaker else {
             return;
         };
-        let (speaker, count, frozen, scale_m) = {
+        let (speaker, count, frozen, room) = {
             let live = self.host.read();
             let speakers = live.selected_speakers();
             let Some(speaker) = speakers.get(index).cloned() else {
@@ -135,7 +111,9 @@ impl StudioSpike {
                 speaker,
                 speakers.len(),
                 live.app.speakers_read_only(),
-                live.app.room_ratio.scale_m.max(0.001),
+                // The frame the scene draws the speakers in, so a metre in
+                // the editor is a metre between the drawn speakers.
+                live.app.speaker_frame(),
             )
         };
         // A section's header, with the row this editor is on at its right
@@ -148,7 +126,7 @@ impl StudioSpike {
             return; // the captured index no longer identifies this speaker
         }
         match self.speaker_tab {
-            SpeakerTab::Edit => self.speaker_edit_tab(ui, index, &speaker, scale_m, frozen),
+            SpeakerTab::Edit => self.speaker_edit_tab(ui, index, &speaker, &room, frozen),
             SpeakerTab::Test => self.speaker_test_tab(ui, index),
         }
     }
@@ -203,7 +181,7 @@ impl StudioSpike {
         ui: &mut Ui,
         index: usize,
         speaker: &Speaker,
-        scale_m: f64,
+        room: &RoomRatio,
         frozen: bool,
     ) {
         let id = index as i32;
@@ -238,8 +216,8 @@ impl StudioSpike {
 
             // Coordinates: the mode in the bar; in the inset the table — the
             // web editor's two rows, normalised and metres, metres being the
-            // normalised value times the room scale, so only one of the pair
-            // is ever sent — and the 3D edit toggle.
+            // normalised value through the room's warp, so only one of the
+            // pair is ever sent — and the 3D edit toggle.
             let mode = if speaker.coord_mode == "polar" {
                 CoordMode::Polar
             } else {
@@ -266,8 +244,8 @@ impl StudioSpike {
                         CoordMode::Polar => EditMode::Polar,
                     };
                     self.coord_table_with_gizmo(ui, edit_mode, frozen, |this, ui| match mode {
-                        CoordMode::Cartesian => this.cartesian_table(ui, id, speaker, scale_m),
-                        CoordMode::Polar => this.polar_table(ui, id, speaker, scale_m),
+                        CoordMode::Cartesian => this.cartesian_table(ui, id, speaker, room),
+                        CoordMode::Polar => this.polar_table(ui, id, speaker, room),
                     });
                 });
             if chosen != mode {
@@ -559,9 +537,10 @@ impl StudioSpike {
         }
     }
 
-    fn cartesian_table(&mut self, ui: &mut Ui, id: i32, speaker: &Speaker, scale_m: f64) {
+    fn cartesian_table(&mut self, ui: &mut Ui, id: i32, speaker: &Speaker, room: &RoomRatio) {
         const KEYS: [&str; 3] = ["x", "y", "z"];
         let adm = [speaker.x, speaker.y, speaker.z];
+        let meters = speaker_metres(room, speaker);
         let mut rows = [
             CoordRow {
                 label: t("speaker.normalizedCoords"),
@@ -571,22 +550,28 @@ impl StudioSpike {
             CoordRow {
                 label: t("speaker.metersCoords"),
                 help: Some("help.speaker.positionMeters".into()),
-                cells: adm.map(|v| CoordCell::field((v * scale_m) as f32, 0.01, 2)),
+                cells: meters.map(|v| CoordCell::field(v as f32, 0.01, 2)),
             },
         ];
         match widgets::coord_table(ui, ("speaker-cartesian", id), ["X", "Y", "Z"], &mut rows) {
             Some((0, axis, value)) => {
                 self.edit_speaker(id, KEYS[axis], serde_json::json!(value.clamp(-1.0, 1.0)));
             }
+            // Only the edited axis is sent: the warp is separable, so the two
+            // others are what they were.
             Some((_, axis, metres)) => {
-                let normalised = (f64::from(metres) / scale_m).clamp(-1.0, 1.0);
+                let normalised = speaker_axis_from_metres(room, speaker, axis, f64::from(metres))
+                    .clamp(-1.0, 1.0);
                 self.edit_speaker(id, KEYS[axis], serde_json::json!(normalised));
             }
             None => {}
         }
     }
 
-    fn polar_table(&mut self, ui: &mut Ui, id: i32, speaker: &Speaker, scale_m: f64) {
+    fn polar_table(&mut self, ui: &mut Ui, id: i32, speaker: &Speaker, room: &RoomRatio) {
+        // How far the speaker stands, where the scene draws it: its room
+        // position's length, not its normalised radius times the scale.
+        let distance_m = speaker_distance_m(room, speaker);
         let mut rows = [
             CoordRow {
                 label: t("speaker.normalizedCoords"),
@@ -604,8 +589,7 @@ impl StudioSpike {
                 cells: [
                     CoordCell::Empty,
                     CoordCell::Empty,
-                    CoordCell::field((speaker.distance_m * scale_m) as f32, 0.01, 2)
-                        .in_range(0.01..=f32::MAX),
+                    CoordCell::field(distance_m as f32, 0.01, 2).in_range(0.01..=f32::MAX),
                 ],
             },
         ];
@@ -617,8 +601,10 @@ impl StudioSpike {
             Some((0, _, distance)) => {
                 self.edit_speaker(id, "distance", serde_json::json!(distance.max(0.01)));
             }
+            // The radius along the speaker's own angles at which its room
+            // position is that many metres away.
             Some((_, _, metres)) => {
-                let normalised = (f64::from(metres) / scale_m).max(0.01);
+                let normalised = speaker_radius_for_metres(room, speaker, f64::from(metres));
                 self.edit_speaker(id, "distance", serde_json::json!(normalised));
             }
             None => {}
@@ -856,24 +842,21 @@ impl StudioSpike {
     }
 
     fn run_delay_tool(&mut self, tool: DelayTool) {
-        let (speakers, frozen, scale_m) = {
+        let (speakers, frozen, room) = {
             let live = self.host.read();
             (
                 live.selected_speakers().to_vec(),
                 live.app.speakers_read_only(),
-                live.app.room_ratio.scale_m.max(0.01),
+                live.app.speaker_frame(),
             )
         };
         if frozen || speakers.is_empty() {
             return;
         }
-        let distances_m: Vec<f64> = speakers
-            .iter()
-            .map(|s| s.distance_m.max(0.0) * scale_m)
-            .collect();
+        // Both tools measure each speaker where it stands in the room.
         match tool {
             DelayTool::CalcDelays => {
-                let edits: Vec<serde_json::Value> = aligned_delays_ms(&distances_m)
+                let edits: Vec<serde_json::Value> = aligned_speaker_delays_ms(&room, &speakers)
                     .into_iter()
                     .enumerate()
                     .map(|(id, delay_ms)| serde_json::json!({ "id": id, "delayMs": delay_ms }))
@@ -884,27 +867,18 @@ impl StudioSpike {
                 );
             }
             DelayTool::DelayToDistance => {
-                let delays: Vec<f64> = speakers.iter().map(|s| s.delay_ms).collect();
-                let targets = distances_from_delays(&distances_m, &delays, scale_m);
-                // Along each speaker's own direction: its position scaled to
-                // the new distance, one layout edit for the lot.
-                let edits: Vec<serde_json::Value> = speakers
-                    .iter()
-                    .zip(targets)
+                // Along each speaker's own direction: its position moved to
+                // the new distance in the room, one layout edit for the lot.
+                let edits: Vec<serde_json::Value> = speaker_positions_for_delays(&room, &speakers)
+                    .into_iter()
                     .enumerate()
-                    .map(|(id, (s, target))| {
-                        let norm = (s.x * s.x + s.y * s.y + s.z * s.z).sqrt();
-                        let dir = if norm > 1e-6 {
-                            [s.x / norm, s.y / norm, s.z / norm]
-                        } else {
-                            [1.0, 0.0, 0.0]
-                        };
+                    .map(|(id, at)| {
                         serde_json::json!({
                             "id": id,
                             "coordMode": "cartesian",
-                            "x": dir[0] * target,
-                            "y": dir[1] * target,
-                            "z": dir[2] * target,
+                            "x": at[0],
+                            "y": at[1],
+                            "z": at[2],
                         })
                     })
                     .collect();
@@ -981,31 +955,4 @@ fn select_row(
         });
     });
     (chosen != current).then_some(chosen)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{aligned_delays_ms, distances_from_delays};
-
-    #[test]
-    fn nearer_speakers_wait_for_the_farthest() {
-        // 3.43 m of path is 10 ms of sound.
-        let delays = aligned_delays_ms(&[3.43, 0.0, 1.715]);
-        assert_eq!(delays, vec![0.0, 10.0, 5.0]);
-    }
-
-    #[test]
-    fn delays_move_speakers_back_to_the_distance_they_stand_for() {
-        let distances_m = [3.43, 3.43];
-        // Scale 2 m per unit: the reference 3.43 m is 1.715 units.
-        let targets = distances_from_delays(&distances_m, &[0.0, 5.0], 2.0);
-        assert!((targets[0] - 1.715).abs() < 1e-9);
-        assert!((targets[1] - 0.8575).abs() < 1e-9);
-        // Round trip: the delays computed from the new distances are the
-        // delays that were asked for.
-        let back = aligned_delays_ms(&targets.iter().map(|t| t * 2.0).collect::<Vec<_>>());
-        assert_eq!(back, vec![0.0, 5.0]);
-        // A delay longer than the room is clamped, not negative.
-        assert_eq!(distances_from_delays(&[1.0], &[1000.0], 1.0), vec![0.01]);
-    }
 }
