@@ -349,17 +349,19 @@ const ITEM_KEYWORDS: &[&str] = &[
     "let",
 ];
 
-/// Where a field or a variant that starts at `from` ends: the first `,`, or
-/// the `}` closing its container, outside parentheses, brackets and angle
-/// brackets.
-fn field_end(code: &[u8], from: usize) -> usize {
+/// Where a field, a variant or a statement that starts at `from` ends: the
+/// first `,` or `;`, or the `}` closing its container, outside parentheses,
+/// brackets, braces and, with `angle` (a field's type), angle brackets.
+fn field_end(code: &[u8], from: usize, angle: bool) -> usize {
     let mut depth = 0usize;
     let mut k = from;
     while k < code.len() {
         match code[k] {
             b'-' | b'=' if code.get(k + 1) == Some(&b'>') => k += 1,
-            b'(' | b'[' | b'<' | b'{' => depth += 1,
-            b')' | b']' | b'>' => depth = depth.saturating_sub(1),
+            b'<' if angle => depth += 1,
+            b'>' if angle => depth = depth.saturating_sub(1),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
             b'}' if depth == 0 => return k,
             b'}' => depth -= 1,
             b',' | b';' if depth == 0 => return k + 1,
@@ -382,6 +384,7 @@ enum TestModule {
 /// (`mod tests;`), whose files are skipped too.
 fn blank_test_items(scanned: &mut Scanned) -> Vec<TestModule> {
     let mut modules = Vec::new();
+    let mut pending_path: Option<(usize, Option<String>)> = None;
     let mut from = 0;
     while let Some(at) = scanned.code[from..].find("#[").map(|p| from + p) {
         let code = scanned.code.as_bytes();
@@ -402,17 +405,33 @@ fn blank_test_items(scanned: &mut Scanned) -> Vec<TestModule> {
             code.len() - 1
         };
         let attr_end = close(at + 1);
+        if attr_end < at + 2 {
+            break;
+        }
         let attr: String = scanned.code[at + 2..attr_end]
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect();
+        let path_of = |start: usize, end: usize| {
+            scanned.text[start..end]
+                .split('"')
+                .nth(1)
+                .map(str::to_owned)
+        };
         if !test_only(&attr) {
+            // A `#[path]` before the `cfg` belongs to the same item.
+            if attr.starts_with("path=") {
+                pending_path = Some((attr_end + 1, path_of(at, attr_end)));
+            }
             from = attr_end + 1;
             continue;
         }
         // Past the other attributes, noting a `#[path = "…"]`.
         let mut k = attr_end + 1;
-        let mut path = None;
+        let mut path = pending_path
+            .take()
+            .filter(|(end, _)| scanned.code[*end..at].trim().is_empty())
+            .and_then(|(_, path)| path);
         loop {
             let rest = &scanned.code[k..];
             k += rest.len() - rest.trim_start().len();
@@ -425,7 +444,7 @@ fn blank_test_items(scanned: &mut Scanned) -> Vec<TestModule> {
                 .filter(|c| !c.is_whitespace())
                 .collect();
             if text.starts_with("path=") {
-                path = scanned.text[k..end].split('"').nth(1).map(str::to_owned);
+                path = path_of(k, end);
             }
             k = end + 1;
         }
@@ -456,7 +475,13 @@ fn blank_test_items(scanned: &mut Scanned) -> Vec<TestModule> {
                 None => code.len(),
             }
         } else {
-            field_end(code, k)
+            // A field is `name: Type<…>`; anything else is an expression,
+            // where `<` compares.
+            let field = scanned.code[k + word.len()..].trim_start().starts_with(':')
+                && !scanned.code[k + word.len()..]
+                    .trim_start()
+                    .starts_with("::");
+            field_end(code, k, field)
         };
         let blanked: String = scanned.code[at..end]
             .bytes()
@@ -676,7 +701,7 @@ fn scanned_files(dir: &str) -> BTreeMap<String, Scanned> {
                     skipped.push(format!("{base}/{name}.rs"));
                     skipped.push(format!("{base}/{name}/"));
                 }
-                TestModule::Path(path) => skipped.push(format!("{dir}/{path}")),
+                TestModule::Path(path) => skipped.push(normalized(&format!("{dir}/{path}"))),
             }
         }
     }
@@ -686,6 +711,21 @@ fn scanned_files(dir: &str) -> BTreeMap<String, Scanned> {
             .any(|skip| rel == skip || (skip.ends_with('/') && rel.starts_with(skip.as_str())))
     });
     scanned
+}
+
+/// A `/`-separated path with its `.` and `..` segments resolved.
+fn normalized(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "." | "" => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
 }
 
 // ── The registry, as the wire knows it ──────────────────────────────────
@@ -860,10 +900,25 @@ impl Addresses {
                 }
                 continue;
             }
+            // An item: `const NAME: …` or `static NAME: …`, not a lifetime
+            // (`'static`), a pointer (`*const T`), a const generic
+            // (`<const N: usize>`) or a `const fn`.
+            if code[..at]
+                .trim_end()
+                .ends_with(['\'', '*', '<', ',', '&', '('])
+            {
+                continue;
+            }
             let keyword = ident_at(code, at).len();
             let rest = &code[at + keyword..];
             let name_at = at + keyword + (rest.len() - rest.trim_start().len());
             let name = ident_at(code, name_at);
+            if name.is_empty()
+                || name == "fn"
+                || !code[name_at + name.len()..].trim_start().starts_with(':')
+            {
+                continue;
+            }
             let Some(end) = statement_end(code.as_bytes(), name_at) else {
                 continue;
             };
@@ -877,9 +932,10 @@ impl Addresses {
 
     /// The addresses a span of code names: each name of `names` it uses
     /// (bare or by a path), each string literal spelling a known address,
-    /// and each address it composes from a prefix and a literal tail in one
-    /// statement (`format!("{}tail", PREFIX)`, `format!("{PREFIX}tail")`,
-    /// `PREFIX.to_owned() + "tail"`).
+    /// and each address it composes from a prefix it names and a literal
+    /// tail in the same span (`format!("{}tail", PREFIX)`,
+    /// `format!("{PREFIX}tail")`, `PREFIX.to_owned() + "tail"`, a helper
+    /// taking the tail).
     fn addresses_in(
         &self,
         scanned: &Scanned,
@@ -887,57 +943,62 @@ impl Addresses {
         names: &Names,
     ) -> BTreeSet<String> {
         let code = &scanned.code[span.clone()];
-        let bytes = scanned.code.as_bytes();
         let mut out = BTreeSet::new();
-        // Each prefix named, with where it is named.
-        let mut prefixes: Vec<(usize, &str)> = Vec::new();
         for (k, c) in code.char_indices() {
-            if !(c.is_ascii_alphabetic() || c == '_') || (k > 0 && is_ident(code.as_bytes()[k - 1]))
+            if (c.is_ascii_alphabetic() || c == '_')
+                && (k == 0 || !is_ident(code.as_bytes()[k - 1]))
+                && let Some(values) = names.get(ident_at(code, k))
             {
-                continue;
-            }
-            if let Some(values) = names.get(ident_at(code, k)) {
-                for value in values {
-                    if value.ends_with('/') {
-                        prefixes.push((span.start + k, value));
-                    } else {
-                        out.insert(value.clone());
-                    }
-                }
+                out.extend(values.iter().filter(|v| !v.ends_with('/')).cloned());
             }
         }
         let literals = string_literals(scanned, span.clone());
-        for &(at, literal) in &literals {
+        for &(_, literal) in &literals {
             if self.known.contains(literal) {
                 out.insert(literal.to_owned());
             }
-            // A prefix captured inline: `"{PREFIX}tail"`.
+        }
+        for prefix in self.prefixes_in(scanned, span, names) {
+            out.extend(self.composed(&prefix, &literals));
+        }
+        out
+    }
+
+    /// The known addresses `prefix` makes with a literal tail among
+    /// `literals` (a format string's placeholders dropped).
+    fn composed(&self, prefix: &str, literals: &[(usize, &str)]) -> BTreeSet<String> {
+        literals
+            .iter()
+            .map(|(_, literal)| format!("{prefix}{}", strip_placeholders(literal)))
+            .filter(|address| self.known.contains(address))
+            .collect()
+    }
+
+    /// The prefixes a span of code names (bare, by a path, or captured
+    /// inline in a format string).
+    fn prefixes_in(
+        &self,
+        scanned: &Scanned,
+        span: &std::ops::Range<usize>,
+        names: &Names,
+    ) -> BTreeSet<String> {
+        let code = &scanned.code[span.clone()];
+        let mut out = BTreeSet::new();
+        for (k, c) in code.char_indices() {
+            if (c.is_ascii_alphabetic() || c == '_')
+                && (k == 0 || !is_ident(code.as_bytes()[k - 1]))
+                && let Some(values) = names.get(ident_at(code, k))
+            {
+                out.extend(values.iter().filter(|v| v.ends_with('/')).cloned());
+            }
+        }
+        for (_, literal) in string_literals(scanned, span.clone()) {
             for (open, _) in literal.match_indices('{') {
                 let name = ident_at(literal, open + 1);
                 if let Some(values) = names.get(name)
                     && literal[open + 1 + name.len()..].starts_with('}')
                 {
-                    for value in values.iter().filter(|v| v.ends_with('/')) {
-                        prefixes.push((at, value));
-                    }
-                }
-            }
-        }
-        for (at, prefix) in prefixes {
-            // The statement around the prefix.
-            let start = bytes[span.start..at]
-                .iter()
-                .rposition(|&c| matches!(c, b';' | b'{' | b'}'))
-                .map_or(span.start, |p| span.start + p);
-            let end = statement_end(bytes, at).map_or(span.end, |e| e.min(span.end));
-            for &(lit_at, literal) in &literals {
-                if lit_at < start || lit_at > end {
-                    continue;
-                }
-                let tail = strip_placeholders(literal);
-                let address = format!("{prefix}{tail}");
-                if self.known.contains(&address) {
-                    out.insert(address);
+                    out.extend(values.iter().filter(|v| v.ends_with('/')).cloned());
                 }
             }
         }
@@ -1402,17 +1463,30 @@ const fn unchecked(file: &'static str, key: &'static str, why: &'static str) -> 
 /// belongs to another widget.
 const WIDGET_REACH: usize = 800;
 
-/// The calls that build a Studio widget: one between a range and an anchor
-/// means the range is another widget's.
-const WIDGET_CONSTRUCTORS: &[&str] = &[
-    "value_slider_help(",
-    "slider_line_help(",
-    "Slider::new(",
-    "DragValue::new(",
-    "number_field(",
-    "stepped(",
-    "bounded_combo(",
-];
+/// The calls that build a Studio widget, besides any call whose name holds
+/// `slider` or ends in `_field`: one between a range and an anchor means the
+/// range is another widget's.
+const WIDGET_CONSTRUCTORS: &[&str] = &["new", "stepped", "bounded_combo"];
+
+/// The first call in `code` that builds a widget ([`WIDGET_CONSTRUCTORS`]),
+/// if any. `new` counts after `Slider::` or `DragValue::` only.
+fn widget_call(code: &str) -> Option<&str> {
+    code.char_indices().find_map(|(k, c)| {
+        if !(c.is_ascii_alphabetic() || c == '_') || (k > 0 && is_ident(code.as_bytes()[k - 1])) {
+            return None;
+        }
+        let name = ident_at(code, k);
+        if !code[k + name.len()..].starts_with('(') {
+            return None;
+        }
+        let builds = name.contains("slider")
+            || name.ends_with("_field")
+            || (name == "new"
+                && (code[..k].ends_with("Slider::") || code[..k].ends_with("DragValue::")))
+            || (name != "new" && WIDGET_CONSTRUCTORS.contains(&name));
+        builds.then_some(name)
+    })
+}
 
 /// The integer fields of the evaluation grids: `grid_field` bounds them by
 /// `floor..=u32::MAX`, its callers passing the floor.
@@ -1800,9 +1874,24 @@ fn core_writes(
     let addresses = Addresses::new(constants, dedicated);
     let mut direct: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // What a helper taking the tail needs: the prefixes each function
+    // names, and the literals each spells.
+    let mut prefixes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut literals: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (rel, scanned) in &files {
         let names = addresses.names_of(scanned);
         for f in functions(scanned) {
+            if !f.method {
+                prefixes
+                    .entry(f.name.clone())
+                    .or_default()
+                    .extend(addresses.prefixes_in(scanned, &f.body, &names));
+                literals.entry(f.name.clone()).or_default().extend(
+                    string_literals(scanned, f.body.clone())
+                        .into_iter()
+                        .map(|(_, literal)| literal.to_owned()),
+                );
+            }
             let mut written = BTreeSet::new();
             let mut named = BTreeSet::new();
             let mut sends_generic = false;
@@ -1848,7 +1937,14 @@ fn core_writes(
             if sends_generic || forwards {
                 match elsewhere.get(f.name.as_str()) {
                     Some(&KeySource::Method { ty, method }) => {
-                        let spelled = method_keys(&files, ty, method, keys);
+                        let (spelled, unread) = method_keys(&files, ty, method, keys, &key_consts);
+                        if unread > 0 {
+                            problems.push(format!(
+                                "KEYS_ELSEWHERE: {unread} arm(s) of `{ty}::{method}`, where `{}` \
+                                 takes its keys, return neither a key literal nor a key constant",
+                                f.name
+                            ));
+                        }
                         if spelled.is_empty() {
                             problems.push(format!(
                                 "KEYS_ELSEWHERE: `{ty}::{method}`, where `{}` takes its keys, \
@@ -1878,6 +1974,30 @@ fn core_writes(
             ));
         }
     }
+    // A prefix a callee names, with a tail its caller spells:
+    // `diffuse("threshold")` with `fn diffuse(tail: &str)` composing it.
+    for (name, callees) in &calls {
+        let spelled: Vec<(usize, &str)> = literals
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|literal| (0, literal.as_str()))
+            .collect();
+        for prefix in callees
+            .iter()
+            .filter_map(|callee| prefixes.get(callee))
+            .flatten()
+        {
+            for address in addresses.composed(prefix, &spelled) {
+                if let Some(key) = dedicated.get(&address) {
+                    direct
+                        .get_mut(name)
+                        .expect("listed")
+                        .insert((*key).to_owned());
+                }
+            }
+        }
+    }
     // Through the core functions each one calls, to a fixed point.
     let mut writes = direct;
     loop {
@@ -1902,15 +2022,20 @@ fn core_writes(
     (writes, problems)
 }
 
-/// The registry keys the method `ty::method` spells, in any `impl ty` block
-/// of `files`.
+/// The registry keys the method `ty::method` returns, in any `impl ty`
+/// block of `files`: each arm of its `match` (or its body) a key literal or
+/// a `&str` constant holding one ([`core_writes`]'s `key_consts`). The
+/// second value counts the arms it could not read, each a key it may write
+/// unseen.
 fn method_keys(
     files: &BTreeMap<String, Scanned>,
     ty: &str,
     method: &str,
     keys: &BTreeSet<String>,
-) -> BTreeSet<String> {
+    key_consts: &BTreeMap<String, String>,
+) -> (BTreeSet<String>, usize) {
     let mut out = BTreeSet::new();
+    let mut unread = 0;
     for scanned in files.values() {
         let code = &scanned.code;
         for at in word_positions(code, "impl") {
@@ -1922,16 +2047,38 @@ fn method_keys(
             let block = open..closing_brace(code.as_bytes(), open);
             for f in functions(scanned) {
                 if f.name == method && block.contains(&f.body.start) {
-                    for (_, literal) in string_literals(scanned, f.body.clone()) {
-                        if keys.contains(literal) {
-                            out.insert(literal.to_owned());
+                    let body = &code[f.body.clone()];
+                    let arms: Vec<usize> = body
+                        .match_indices("=>")
+                        .map(|(k, _)| f.body.start + k + 2)
+                        .collect();
+                    let arms = if arms.is_empty() {
+                        vec![f.body.start + 1]
+                    } else {
+                        arms
+                    };
+                    for start in arms {
+                        let end = start + field_end(&code.as_bytes()[start..f.body.end], 0, false);
+                        let value = code[start..end].trim().trim_end_matches(',').trim();
+                        let literal = string_literals(scanned, start..end)
+                            .into_iter()
+                            .map(|(_, l)| l)
+                            .find(|l| keys.contains(*l));
+                        match (literal, key_consts.get(value)) {
+                            (Some(literal), _) => {
+                                out.insert(literal.to_owned());
+                            }
+                            (None, Some(key)) => {
+                                out.insert(key.clone());
+                            }
+                            (None, None) => unread += 1,
                         }
                     }
                 }
             }
         }
     }
-    out
+    (out, unread)
 }
 
 /// How many places of each UI file write or name each numeric registry
@@ -1942,6 +2089,13 @@ fn ui_writes(
     core: &BTreeMap<String, BTreeSet<String>>,
     numeric: &BTreeSet<String>,
 ) -> BTreeMap<(String, String), usize> {
+    // The command modules (`render`, `binaural`, …) and their parent.
+    let modules: BTreeSet<String> = scanned_files(STUDIO_COMMANDS)
+        .keys()
+        .filter_map(|rel| rel.rsplit_once('/'))
+        .map(|(_, file)| file.trim_end_matches(".rs").to_owned())
+        .chain(["commands".to_owned()])
+        .collect();
     let mut out = BTreeMap::new();
     for (rel, scanned) in scanned_files(STUDIO_UI) {
         let file = rel
@@ -1958,23 +2112,63 @@ fn ui_writes(
             .iter()
             .flat_map(|span| {
                 (span.start..span.end)
-                    .filter(|&k| is_ident(code.as_bytes()[k]) && !is_ident(code.as_bytes()[k - 1]))
+                    .filter(|&k| {
+                        is_ident(code.as_bytes()[k])
+                            && (k == 0 || !is_ident(code.as_bytes()[k - 1]))
+                    })
                     .map(|k| ident_at(code, k))
             })
             .filter(|name| core.contains_key(*name))
             .collect();
+        // `use …::writer as alias;`, and `use …::render::*;` (a command
+        // module's glob brings every writer in).
+        let mut aliases: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut glob = false;
+        for span in &uses {
+            let text = &code[span.clone()];
+            for (k, _) in text.match_indices(" as ") {
+                let before = text[..k].trim_end();
+                let start = before
+                    .bytes()
+                    .rposition(|c| !is_ident(c))
+                    .map_or(0, |p| p + 1);
+                let alias = ident_at(text[k + 4..].trim_start(), 0);
+                let original = &before[start..];
+                if core.contains_key(original) && !alias.is_empty() {
+                    let at = span.start
+                        + k
+                        + 4
+                        + (text[k + 4..].len() - text[k + 4..].trim_start().len());
+                    aliases.insert(
+                        &code[at..at + alias.len()],
+                        &code[span.start + start..span.start + k],
+                    );
+                }
+            }
+            for (k, _) in text.match_indices("::*") {
+                let before = &text[..k];
+                let start = before
+                    .bytes()
+                    .rposition(|c| !is_ident(c))
+                    .map_or(0, |p| p + 1);
+                glob |= modules.contains(&before[start..]);
+            }
+        }
         let mut site = |key: &String| {
             *out.entry((file.clone(), key.clone())).or_insert(0) += 1;
         };
         for (k, c) in code.char_indices() {
-            if !(c.is_ascii_alphabetic() || c == '_') || is_ident(code.as_bytes()[k - 1]) {
+            if !(c.is_ascii_alphabetic() || c == '_') || (k > 0 && is_ident(code.as_bytes()[k - 1]))
+            {
                 continue;
             }
             let name = ident_at(code, k);
             let qualified = code[..k].ends_with("::");
-            if in_use(k) || !(qualified || imported.contains(name)) {
+            let bare = imported.contains(name) || aliases.contains_key(name) || glob;
+            if in_use(k) || !(qualified || bare) {
                 continue;
             }
+            let name = aliases.get(name).copied().unwrap_or(name);
             if let Some(keys) = core.get(name) {
                 keys.intersection(numeric).for_each(&mut site);
             }
@@ -2057,6 +2251,13 @@ fn read_bounds(
         Bounds::Widget { anchor, unit } => (anchor, unit, false),
         Bounds::Upper { anchor, unit } => (anchor, unit, true),
         Bounds::Pair { file, anchor, uses } => {
+            if uses.is_empty() || !file.starts_with("core/src/host/") {
+                return Err(format!(
+                    "UI_ROWS: the `pair` row of `{}` must name how the widget takes its \
+                     range (`uses`) and a file of the core's commands (core/src/host/)",
+                    row.key
+                ));
+            }
             let ui = format!("{STUDIO_UI}/{}", row.file);
             let ui_text = files
                 .get(&ui)
@@ -2116,10 +2317,7 @@ fn read_bounds(
         + scanned.code[from..at]
             .rfind("..=")
             .expect("last_range found one");
-    if let Some(other) = WIDGET_CONSTRUCTORS
-        .iter()
-        .find(|name| scanned.code[op..at].contains(**name))
-    {
+    if let Some(other) = widget_call(&scanned.code[op..at]) {
         return Err(format!(
             "{path}: the last range before {anchor:?} belongs to another widget (a \
              `{other}` lies between): `{}`'s own range is not written `a..=b`; \
@@ -2165,9 +2363,10 @@ fn studio_widget_ranges_follow_the_schema() {
             .unwrap_or(1);
         if *n != expected {
             problems.push(format!(
-                "{STUDIO_UI}/{file} writes or names `{key}` in {n} places, UI_SITES expects \
-                 {expected}: a new place is a widget whose range is not checked; give it a \
-                 row of its own (or record the count in UI_SITES)"
+                "{STUDIO_UI}/{file} writes `{key}` from {n} places, UI_SITES expects \
+                 {expected}: a place beyond the row's is a widget (or a reset) whose range \
+                 this test does not check. Prefer one place; another is an exception \
+                 (UI_SITES, counted as extra-ui-site), which only shrinks"
             ));
         }
     }
@@ -2195,10 +2394,33 @@ fn studio_widget_ranges_follow_the_schema() {
              or an `unchecked` row saying why it has no literal range"
         ));
     }
+    let files = scanned_files(STUDIO_UI);
     for (file, key) in listed.difference(&found) {
-        problems.push(format!(
-            "UI_ROWS lists `{key}` in {STUDIO_UI}/{file}, which no longer writes it: remove the row"
-        ));
+        let row = UI_ROWS
+            .iter()
+            .find(|row| row.file == file && row.key == key)
+            .expect("listed");
+        let text = files
+            .get(&format!("{STUDIO_UI}/{file}"))
+            .map_or("", |scanned| scanned.text.as_str());
+        // The anchor still there: the widget is, and the scan lost it.
+        let still = match row.bounds {
+            Bounds::Widget { anchor, .. } | Bounds::Upper { anchor, .. } => text.contains(anchor),
+            Bounds::Pair { uses, .. } => uses.iter().all(|u| text.contains(*u)),
+            Bounds::Unchecked(_) => false,
+        };
+        problems.push(if still {
+            format!(
+                "{STUDIO_UI}/{file}: the scan no longer sees `{key}` written, yet the row's \
+                 anchor is still there: teach tests/option_registry_ratchets.rs how the \
+                 widget now writes (do not remove the row)"
+            )
+        } else {
+            format!(
+                "UI_ROWS lists `{key}` in {STUDIO_UI}/{file}, which no longer writes it: \
+                 remove the row"
+            )
+        });
     }
 
     let mut seen = BTreeSet::new();
@@ -2208,7 +2430,6 @@ fn studio_widget_ranges_follow_the_schema() {
         }
     }
 
-    let files = scanned_files(STUDIO_UI);
     let mut drift = BTreeMap::new();
     // Rows whose widget could not be read: their drift is unknown, not gone.
     let mut unread = BTreeSet::new();
@@ -2255,6 +2476,14 @@ fn studio_widget_ranges_follow_the_schema() {
         .collect();
     if known.len() != KNOWN_DRIFT.len() {
         problems.push("KNOWN_DRIFT lists an entry twice".to_owned());
+    }
+    for (file, key) in known.keys() {
+        if !listed.contains(&(file.clone(), key.clone())) {
+            problems.push(format!(
+                "KNOWN_DRIFT lists `{key}` in {file}, which UI_ROWS does not: a drift is \
+                 recorded against a row; it goes when the widget takes the schema's range"
+            ));
+        }
     }
     if expected_sites.len() != UI_SITES.len() {
         problems.push("UI_SITES lists an entry twice".to_owned());
