@@ -327,14 +327,6 @@ impl ShutdownHandle {
         RELOAD_REQUESTED.load(Ordering::Relaxed)
     }
 
-    /// Returns the Windows shutdown event handle if signal handling has already
-    /// been installed, or `0` otherwise.
-    #[cfg(windows)]
-    #[inline]
-    pub(crate) fn current_shutdown_event() -> isize {
-        SHUTDOWN_EVENT_HANDLE.load(Ordering::Relaxed)
-    }
-
     /// Clear the reload flag after the reload has been handled.
     #[inline]
     pub fn clear_reload() {
@@ -361,8 +353,8 @@ impl ShutdownHandle {
         RESTART_KEEPS_LIVE.load(Ordering::Relaxed)
     }
 
-    /// Return a platform-agnostic shutdown signal suitable for passing to
-    /// interrupt-aware I/O helpers such as `InputReader::process_chunks_with_shutdown`.
+    /// Return a platform-agnostic shutdown signal, for interrupt-aware I/O
+    /// that waits on it beside its own descriptor or handle.
     pub fn shutdown_signal(&self) -> crate::ShutdownSignal {
         crate::ShutdownSignal {
             #[cfg(unix)]
