@@ -1,20 +1,34 @@
 //! cpal adapter for the [`OutputCore`] (ASIO on Windows, CoreAudio on macOS).
 //!
-//! cpal 0.15/0.17 hands the callback neither the driver's sample position nor
-//! its own latency figures (spike S2 §3–4), so this adapter builds the timing
-//! from what it can see:
+//! cpal 0.18 does not hand the callback the driver's sample position (spike
+//! S2 §3–4), so this adapter builds the timing from what it can see:
 //!
 //! - **time**: the reference clock read at callback entry. Its jitter is the
 //!   callback's scheduling jitter; the device DLL's 0.01 Hz bandwidth filters
 //!   it (S2: the estimate still holds with 1 ms-quantised timestamps).
 //! - **position**: the frames handed to the device so far. An xrun the driver
 //!   swallows shifts it, which the DLL sees as a phase step and absorbs.
-//! - **heard delay**: `playback − callback` from cpal's timestamp. On both
-//!   hosts that is one buffer, not the device's real latency; the remainder is
-//!   a constant the latency target absorbs.
+//! - **heard delay**: one buffer, the cycle's frames at the stream's rate,
+//!   as cpal 0.15's `playback − callback` was on every host; the device's
+//!   real latency is a constant the latency target absorbs. cpal 0.18's
+//!   timestamp adds the driver's reported output latency (ASIO), the
+//!   stream's padding and latency (WASAPI) or the device's buffer depth,
+//!   safety offset and latency (CoreAudio). Feeding
+//!   that to the servo moves its floor by the same amount, above the target
+//!   on a device that reports a long latency, so it waits for hardware
+//!   checks before it is used.
+//!
+//! cpal 0.18 also reports through the error callback events that do not stop
+//! the stream (an xrun, possibly every cycle and from the device thread; a
+//! default-device reroute; a refused realtime promotion) and one that asks
+//! for the stream to be built again (`StreamInvalidated`: an ASIO reset or
+//! resync request, a rate change on the device, a WASAPI default endpoint
+//! change). The first are not
+//! failures; the second sets [`StreamWatch::invalidated`] for the owner to
+//! reopen the output; anything else sets [`StreamWatch::failed`].
 //!
 //! Forwarding ASIO's `samplePosition`/`systemTime` and CoreAudio's
-//! `mSampleTime`/`mHostTime` and latencies needs a small cpal patch; it is a
+//! `mSampleTime`/`mHostTime` needs a small cpal patch; it is a
 //! Phase 3 follow-up that has to be verified on Windows and macOS hardware.
 //!
 //! The stream is opened in the device's own sample format; anything but
@@ -34,6 +48,17 @@ use super::core::{DeviceTiming, OutputCore};
 /// Largest device cycle the converting path sizes its scratch for (frames).
 pub const MAX_CYCLE_FRAMES: usize = 8192;
 
+/// What a stream's error callback tells its owner.
+#[derive(Clone, Default)]
+pub struct StreamWatch {
+    /// The stream stopped for good: a device that went away, a backend
+    /// error, a cycle larger than the converting path takes.
+    pub failed: Arc<AtomicBool>,
+    /// The stream must be built again on the same device (cpal's
+    /// `StreamInvalidated`).
+    pub invalidated: Arc<AtomicBool>,
+}
+
 /// A running cpal stream. Dropping it stops the stream.
 pub struct CpalSyncOutput {
     stream: cpal::Stream,
@@ -43,36 +68,40 @@ impl CpalSyncOutput {
     /// Open `device` with `config` in `format` and start calling `core`.
     pub fn start(
         device: &cpal::Device,
-        config: &cpal::StreamConfig,
+        config: cpal::StreamConfig,
         format: cpal::SampleFormat,
         core: OutputCore,
     ) -> Result<Self> {
-        Self::start_watched(
-            device,
-            config,
-            format,
-            core,
-            Arc::new(AtomicBool::new(false)),
-        )
+        Self::start_watched(device, config, format, core, StreamWatch::default())
     }
 
-    /// [`start`](Self::start), with `failed` set when the stream reports an
-    /// error (a device that went away): cpal has no other word for it.
+    /// [`start`](Self::start), with `watch` told what the stream's error
+    /// callback reports.
     pub fn start_watched(
         device: &cpal::Device,
-        config: &cpal::StreamConfig,
+        config: cpal::StreamConfig,
         format: cpal::SampleFormat,
         core: OutputCore,
-        failed: Arc<AtomicBool>,
+        watch: StreamWatch,
     ) -> Result<Self> {
         let channels = config.channels as usize;
-        let rate = config.sample_rate.0 as f64;
+        let rate = f64::from(config.sample_rate);
         let stream = match format {
-            cpal::SampleFormat::F32 => build::<f32>(device, config, core, channels, rate, failed)?,
-            cpal::SampleFormat::I32 => build::<i32>(device, config, core, channels, rate, failed)?,
-            cpal::SampleFormat::I16 => build::<i16>(device, config, core, channels, rate, failed)?,
-            cpal::SampleFormat::U16 => build::<u16>(device, config, core, channels, rate, failed)?,
-            cpal::SampleFormat::F64 => build::<f64>(device, config, core, channels, rate, failed)?,
+            cpal::SampleFormat::F32 => {
+                build::<f32>(device, config, core, channels, rate, watch.clone())?
+            }
+            cpal::SampleFormat::I32 => {
+                build::<i32>(device, config, core, channels, rate, watch.clone())?
+            }
+            cpal::SampleFormat::I16 => {
+                build::<i16>(device, config, core, channels, rate, watch.clone())?
+            }
+            cpal::SampleFormat::U16 => {
+                build::<u16>(device, config, core, channels, rate, watch.clone())?
+            }
+            cpal::SampleFormat::F64 => {
+                build::<f64>(device, config, core, channels, rate, watch.clone())?
+            }
             other => return Err(anyhow!("unsupported output sample format {other:?}")),
         };
         stream.play()?;
@@ -101,18 +130,13 @@ struct Callback {
 }
 
 impl Callback {
-    fn cycle(&mut self, buf: &mut [f32], info: &cpal::OutputCallbackInfo) {
+    fn cycle(&mut self, buf: &mut [f32]) {
         let frames = buf.len() / self.channels.max(1);
-        let ts = info.timestamp();
-        let heard_delay_s = ts
-            .playback
-            .duration_since(&ts.callback)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(frames as f64 / self.rate);
         let timing = DeviceTiming {
             t_s: reference_now_s(),
             position_frames: self.position as f64,
-            heard_delay_s,
+            // One buffer (see the module doc), not cpal's timestamp.
+            heard_delay_s: frames as f64 / self.rate,
         };
         self.core.process(timing, buf, self.channels);
         self.position += frames as u64;
@@ -128,11 +152,11 @@ impl Callback {
 
 fn build<T>(
     device: &cpal::Device,
-    config: &cpal::StreamConfig,
+    config: cpal::StreamConfig,
     core: OutputCore,
     channels: usize,
     rate: f64,
-    failed: Arc<AtomicBool>,
+    watch: StreamWatch,
 ) -> Result<cpal::Stream>
 where
     T: cpal::SizedSample + cpal::FromSample<f32> + 'static,
@@ -142,16 +166,34 @@ where
         channels,
         rate,
         position: 0,
-        failed: Arc::clone(&failed),
+        failed: Arc::clone(&watch.failed),
     };
-    let err_fn = move |err| {
-        log::error!("output stream error: {err}");
-        failed.store(true, Ordering::Relaxed);
+    let err_fn = move |err: cpal::Error| match err.kind() {
+        // Reported from the device thread, as often as every cycle, and the
+        // stream keeps playing: not a log line, and not a failure (the DLL
+        // absorbs the phase step, as it did when cpal 0.15 kept xruns to
+        // itself).
+        cpal::ErrorKind::Xrun => {}
+        // The stream keeps playing.
+        cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied => {
+            log::warn!("output stream: {err}");
+        }
+        // The device is still there but the stream no longer matches it: an
+        // ASIO reset or resync request, a rate changed under the stream. The
+        // owner builds it again.
+        cpal::ErrorKind::StreamInvalidated => {
+            log::warn!("output stream invalidated: {err}");
+            watch.invalidated.store(true, Ordering::Relaxed);
+        }
+        _ => {
+            log::error!("output stream error: {err}");
+            watch.failed.store(true, Ordering::Relaxed);
+        }
     };
     let stream = if T::FORMAT == cpal::SampleFormat::F32 {
         device.build_output_stream(
             config,
-            move |data: &mut [f32], info: &cpal::OutputCallbackInfo| cb.cycle(data, info),
+            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| cb.cycle(data),
             err_fn,
             None,
         )?
@@ -159,14 +201,14 @@ where
         let mut scratch = vec![0.0f32; MAX_CYCLE_FRAMES * channels.max(1)];
         device.build_output_stream(
             config,
-            move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                 if data.len() > scratch.len() {
                     cb.silence_oversize(data.len() / channels.max(1));
                     data.fill(T::from_sample(0.0f32));
                     return;
                 }
                 let buf = &mut scratch[..data.len()];
-                cb.cycle(buf, info);
+                cb.cycle(buf);
                 for (out, &s) in data.iter_mut().zip(buf.iter()) {
                     *out = T::from_sample(s);
                 }
