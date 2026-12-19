@@ -1069,7 +1069,9 @@ impl RenderConfig {
         let height = extent(self.room_height_m, radius);
         let lower = extent(self.room_lower_m, 0.5 * radius);
         Some(RoomFromMeters {
-            ratio: format!("1.0,{:.6},{:.6}", front / radius, height / radius),
+            // Shortest exact form, so a room saved in metres reads back as
+            // it was saved.
+            ratio: format!("1.0,{},{}", front / radius, height / radius),
             rear: (rear / radius).max(0.01),
             lower: (lower / radius).max(0.01),
             radius,
@@ -1095,8 +1097,8 @@ const MAX_ROOM_EXTENT_M: f32 = crate::config_fields::room::MAX_RATIO * MAX_ROOM_
 /// ([`RenderConfig::room_ratios_from_meters`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoomFromMeters {
-    /// The `room_ratio` string (`"1.0,length,height"`, six decimals — the
-    /// width is the reference).
+    /// The `room_ratio` string (`"1.0,length,height"`, each in its shortest
+    /// exact form — the width is the reference).
     pub ratio: String,
     pub rear: f32,
     pub lower: f32,
@@ -1939,7 +1941,7 @@ mod tests {
         rc.normalize_room_meters();
         // radius = Width / 2 = 2, so width ratio = 1 and the others = m / radius.
         assert_eq!(rc.current_layout.as_ref().unwrap().radius_m, 2.0);
-        assert_eq!(rc.room_ratio.as_deref(), Some("1.0,2.000000,1.000000"));
+        assert_eq!(rc.room_ratio.as_deref(), Some("1.0,2,1"));
         assert_eq!(rc.room_ratio_rear, Some(1.0));
         assert_eq!(rc.room_ratio_lower, Some(0.5));
     }

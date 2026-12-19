@@ -508,15 +508,17 @@ pub mod room {
         )
     }
 
-    /// The room scale the metres are written against: the radius of the
+    /// The room scale the room is written against: the radius of the
     /// layout stored in the same section (stored before the room, see
-    /// `runtime_control::persist`), 1 without one, within the bounds a room
-    /// scale reads back in (`RenderConfig::room_scale`).
+    /// `runtime_control::persist`), else the scale the section stores, 1
+    /// without either, within the bounds a room scale reads back in
+    /// (`RenderConfig::room_scale`).
     fn radius(cfg: &RenderConfig) -> f32 {
         cfg.current_layout
             .as_ref()
             .map(|layout| layout.radius_m)
             .filter(|radius| !radius.is_nan())
+            .or_else(|| cfg.room_scale())
             .unwrap_or(1.0)
             .clamp(
                 crate::config::MIN_ROOM_SCALE_M,
@@ -537,33 +539,69 @@ pub mod room {
         (v * 1_000_000.0).round() / 1_000_000.0
     }
 
-    // Stored in metres: width is the reference and the room scale is
-    // Width/2 = the layout radius, so metres = ratio × radius (× 2 for the
-    // width). Each store drops its legacy ratio key; `Config::load` re-derives
-    // the ratios from the metres.
-
-    /// Store `[width, length, height]` as `room_width_m` / `room_front_m` /
-    /// `room_height_m`.
-    pub fn store_ratio(cfg: &mut RenderConfig, [w, l, h]: [f32; 3]) {
+    /// Store the room a live state holds (`[width, length, height]`, rear,
+    /// lower), whole, once: `room_ratio`'s row writes it, and the rear and
+    /// lower rows write nothing of their own (a second write would be made
+    /// against the scale the first one stored).
+    ///
+    /// In metres when the room reads back as it is: width is the reference
+    /// and the room scale is width/2, so metres = ratio × the layout radius
+    /// (× 2 for the width), the ratio keys and `room_scale_m` are dropped, and
+    /// `Config::load` re-derives the ratios. That load re-bases a room on its
+    /// width: the scale becomes the width ratio times the radius and every
+    /// other ratio is divided by the width ratio. When the scale or one of
+    /// those ratios would leave the bounds it is read within (a room 0.5 wide
+    /// and 60 long, re-based to 120, say), the room is stored as it is
+    /// instead: its ratio keys next to `room_scale_m` at the layout radius,
+    /// and no metres. Metres are rounded to the micrometre ([`metres`]), so
+    /// a room a few centimetres across reads back within that rounding.
+    ///
+    /// Each value is brought within [`MIN_RATIO`, `MAX_RATIO`] first, one
+    /// that is no number falling back to its default, as the live state
+    /// always holds them: either form then reads back.
+    pub fn store(cfg: &mut RenderConfig, [w, l, h]: [f32; 3], rear: f32, lower: f32) {
+        let bounded = |value: f32, default: f32| {
+            if value.is_finite() { value } else { default }.clamp(MIN_RATIO, MAX_RATIO)
+        };
+        let [w, l, h] = [bounded(w, 1.0), bounded(l, 2.0), bounded(h, 1.0)];
+        let [rear, lower] = [bounded(rear, l), bounded(lower, DEFAULT_LOWER)];
         let radius = radius(cfg);
-        cfg.room_width_m = Some(metres(w * 2.0, radius));
-        cfg.room_front_m = Some(metres(l, radius));
-        cfg.room_height_m = Some(metres(h, radius));
-        cfg.room_ratio = None;
-        // The width in metres is the scale from here on.
-        cfg.room_scale_m = None;
+        if reloads_in_metres(radius, w, [l, h, rear, lower]) {
+            cfg.room_width_m = Some(metres(w * 2.0, radius));
+            cfg.room_front_m = Some(metres(l, radius));
+            cfg.room_height_m = Some(metres(h, radius));
+            cfg.room_rear_m = Some(metres(rear, radius));
+            cfg.room_lower_m = Some(metres(lower, radius));
+            cfg.room_ratio = None;
+            cfg.room_ratio_rear = None;
+            cfg.room_ratio_lower = None;
+            // The width in metres is the scale from here on.
+            cfg.room_scale_m = None;
+        } else {
+            cfg.room_ratio = Some(format!("{w},{l},{h}"));
+            cfg.room_ratio_rear = Some(rear);
+            cfg.room_ratio_lower = Some(lower);
+            cfg.room_scale_m = Some(radius);
+            cfg.room_width_m = None;
+            cfg.room_front_m = None;
+            cfg.room_height_m = None;
+            cfg.room_rear_m = None;
+            cfg.room_lower_m = None;
+        }
     }
 
-    /// Store the rear ratio as `room_rear_m`.
-    pub fn store_rear(cfg: &mut RenderConfig, rear: f32) {
-        cfg.room_rear_m = Some(metres(rear, radius(cfg)));
-        cfg.room_ratio_rear = None;
-    }
-
-    /// Store the lower ratio as `room_lower_m`.
-    pub fn store_lower(cfg: &mut RenderConfig, lower: f32) {
-        cfg.room_lower_m = Some(metres(lower, radius(cfg)));
-        cfg.room_ratio_lower = None;
+    /// Whether a room stored in metres at `radius` loads back as it is: the
+    /// re-based scale (`width × radius`) within the room-scale bounds and
+    /// every other extent over the width within [`MIN_RATIO`, `MAX_RATIO`].
+    fn reloads_in_metres(radius: f32, width: f32, extents: [f32; 4]) -> bool {
+        let scale = f64::from(width) * f64::from(radius);
+        let scales =
+            f64::from(crate::config::MIN_ROOM_SCALE_M)..=f64::from(crate::config::MAX_ROOM_SCALE_M);
+        let ratios = f64::from(MIN_RATIO)..=f64::from(MAX_RATIO);
+        scales.contains(&scale)
+            && extents
+                .iter()
+                .all(|&extent| ratios.contains(&(f64::from(extent) / f64::from(width))))
     }
 
     /// Store the centre blend (always written, the default included).

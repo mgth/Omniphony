@@ -368,8 +368,11 @@ The schema entry of a grouped option carries its group:
 `"group": {"key", "mode", "effect", "i18nKey"}` — enough for Studio to draw a
 generic group header or, for a `Staged` group, an Apply button.
 
-The room keeps its file representation: `config_fields::room` writes metres
-against the layout radius (`store_ratio` / `store_rear` / `store_lower`) and
+The room keeps its file representation: `config_fields::room::store` writes
+the whole room once, from `room_ratio`'s row (the rear and lower rows store
+nothing of their own), in metres against the layout radius, or in its ratio
+keys next to `room_scale_m` when a load would not read the metres back within
+the bounds (see `docs/persistence-policy.md`), and `config_fields::room`
 reads ratios back through `room::resolve`, the single reading shared by the
 renderer build, the live seed and the profile switch — so the dependent
 default (an absent rear follows the length) lives in one place. The scale

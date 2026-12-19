@@ -92,7 +92,7 @@ fn a_config_without_a_room_scale_loads_as_before() {
         ),
         (
             "  room_width_m: 8.0\n  room_front_m: 12.0\n",
-            Some("1.0,3.000000,1.000000"),
+            Some("1.0,3,1"),
             Some(1.0),
             Some(0.5),
             4.0,
@@ -165,7 +165,7 @@ fn storing_the_room_in_metres_drops_the_scale_key() {
         current_layout: Some(layout(4.0)),
         ..Default::default()
     };
-    crate::config_fields::room::store_ratio(&mut rc, [2.0, 3.0, 1.0]);
+    crate::config_fields::room::store(&mut rc, [2.0, 3.0, 1.0], 3.0, 0.5);
     assert_eq!(rc.room_scale_m, None);
     assert_eq!(rc.room_width_m, Some(16.0));
     assert_eq!(rc.room_front_m, Some(12.0));
@@ -389,5 +389,226 @@ fn the_live_save_writes_finite_lengths_that_read_back() {
                 "{what}: {read:?} vs {played:?}"
             );
         }
+    }
+}
+
+/// A live Save (and a profile created from the live state, the handoff)
+/// stores the room in metres when it reads back as it is, else in ratios
+/// next to `room_scale_m`. Every room the room options can set (each ratio
+/// within [`MIN_RATIO`, `MAX_RATIO`]) reloads at the size it was saved at,
+/// seeds the live state with that room, and saves again to the same file:
+/// the width ratio and each extent at either bound, and the two rooms a
+/// metre save re-based out of the bounds (0.5,60,1 and 2,3,0.01).
+#[test]
+fn a_live_save_of_any_room_the_controls_set_reloads_at_its_size() {
+    use crate::config_fields::room::{MAX_RATIO, MIN_RATIO, resolve};
+    use crate::live_params::LiveParams;
+    use crate::options::{OptionEnv, seed_live_from_config, store_live_to_config};
+    let env = OptionEnv::detached();
+    let dir = TempDir::new("orender-room-rebase");
+    let path = dir.join("config.yaml");
+    let reload = |render: &RenderConfig| {
+        let yaml = serde_yaml_ng::to_string(render).unwrap();
+        let section: String = yaml.lines().map(|line| format!("  {line}\n")).collect();
+        std::fs::write(&path, format!("render:\n{section}")).unwrap();
+        Config::load(&path).unwrap().render.unwrap()
+    };
+    let room_keys = |render: &RenderConfig| {
+        (
+            [
+                render.room_width_m,
+                render.room_front_m,
+                render.room_height_m,
+                render.room_rear_m,
+                render.room_lower_m,
+                render.room_ratio_rear,
+                render.room_ratio_lower,
+                render.room_scale_m,
+            ],
+            render.room_ratio.clone(),
+        )
+    };
+    // Metres are rounded to the micrometre: within that, or 1e-5 of the
+    // value.
+    let close_m = |a: f32, b: f32| (a - b).abs() <= 1e-5 * b.abs() + 1e-6;
+    // Ratios read from a reload, compared at its scale.
+    let close = |a: f32, b: f32| (a - b).abs() <= 1e-5 * b.abs().max(1e-3);
+    // [length, height, rear, lower]
+    let extents = [
+        [MAX_RATIO, MIN_RATIO, MAX_RATIO, MIN_RATIO],
+        [MIN_RATIO, MAX_RATIO, MIN_RATIO, MAX_RATIO],
+        [60.0, 1.0, 60.0, 0.5],
+        [3.0, 0.01, 3.0, 0.5],
+        [2.0, 1.0, 2.0, 0.5],
+        [1.0 / 3.0, 0.01234, 1.0 / 3.0, 0.01234],
+    ];
+    let mut in_ratios = 0;
+    // The layout radius, or `None` for a section that embeds no layout (it
+    // plays on a link or the host's, fitted to the room saved before: 7 m
+    // wide, a scale of 3.5).
+    let layouts = [
+        Some(MIN_ROOM_SCALE_M),
+        Some(1.0),
+        Some(10.0),
+        Some(MAX_ROOM_SCALE_M),
+        None,
+    ];
+    for embedded in layouts {
+        let radius = embedded.unwrap_or(3.5);
+        for width in [MIN_RATIO, 0.5, 1.0, 2.0, MAX_RATIO] {
+            for [length, height, rear, lower] in extents {
+                let what = format!(
+                    "radius {radius}, room {width},{length},{height}, rear {rear}, lower {lower}"
+                );
+                // A room saved before, in both forms at once: the save
+                // replaces every key.
+                let mut render = RenderConfig {
+                    room_width_m: Some(7.0),
+                    room_front_m: Some(9.0),
+                    room_height_m: Some(3.0),
+                    room_rear_m: Some(4.0),
+                    room_lower_m: Some(1.0),
+                    room_ratio: Some("3,3,3".into()),
+                    room_ratio_rear: Some(3.0),
+                    room_ratio_lower: Some(3.0),
+                    room_scale_m: Some(5.0),
+                    current_layout: embedded.map(layout),
+                    ..Default::default()
+                };
+                let live = LiveParams {
+                    room_ratio: [width, length, height],
+                    room_ratio_rear: rear,
+                    room_ratio_lower: lower,
+                    ..Default::default()
+                };
+                store_live_to_config(&mut render, &live, &env);
+                in_ratios += usize::from(render.room_ratio.is_some());
+                // One form, nothing left of the other.
+                let metres = [
+                    render.room_width_m,
+                    render.room_front_m,
+                    render.room_height_m,
+                    render.room_rear_m,
+                    render.room_lower_m,
+                ];
+                let ratios = [
+                    render.room_ratio_rear,
+                    render.room_ratio_lower,
+                    render.room_scale_m,
+                ];
+                let (kept, dropped) = if render.room_ratio.is_some() {
+                    (ratios.to_vec(), metres.to_vec())
+                } else {
+                    (metres.to_vec(), ratios.to_vec())
+                };
+                assert!(
+                    kept.iter().all(Option::is_some) && dropped.iter().all(Option::is_none),
+                    "{what}: metres {metres:?}, ratios {:?} {ratios:?}",
+                    render.room_ratio
+                );
+                let mut back = reload(&render);
+                let scale = back.room_scale().unwrap();
+                let room = resolve(&back).unwrap();
+                let played = [
+                    room.ratio[0] * 2.0 * scale,
+                    room.ratio[1] * scale,
+                    room.ratio[2] * scale,
+                    room.rear * scale,
+                    room.lower * scale,
+                ];
+                let saved = [
+                    width * 2.0 * radius,
+                    length * radius,
+                    height * radius,
+                    rear * radius,
+                    lower * radius,
+                ];
+                assert!(
+                    played.iter().zip(saved).all(|(&a, b)| close_m(a, b)),
+                    "{what}: reloads at {played:?}, saved at {saved:?}"
+                );
+                // The live state seeds with that room (the options clamp a
+                // seed to their bounds), and a second save writes it back.
+                let mut seeded = LiveParams::default();
+                seed_live_from_config(&mut seeded, &back, &env);
+                let seeded_room = [
+                    seeded.room_ratio[0],
+                    seeded.room_ratio[1],
+                    seeded.room_ratio[2],
+                    seeded.room_ratio_rear,
+                    seeded.room_ratio_lower,
+                ];
+                let read = [
+                    room.ratio[0],
+                    room.ratio[1],
+                    room.ratio[2],
+                    room.rear,
+                    room.lower,
+                ];
+                assert!(
+                    seeded_room.iter().zip(read).all(|(&a, b)| close(a, b)),
+                    "{what}: seeds {seeded_room:?}, plays {read:?}"
+                );
+                let first = room_keys(&render);
+                store_live_to_config(&mut back, &seeded, &env);
+                let (again, again_ratio) = room_keys(&back);
+                assert_eq!(again_ratio, first.1, "{what}: a second save");
+                assert!(
+                    again.iter().zip(first.0).all(|(a, b)| match (a, b) {
+                        (Some(a), Some(b)) => close(*a, b),
+                        (a, b) => a.is_none() && b.is_none(),
+                    }),
+                    "{what}: a second save writes {again:?}, the first {:?}",
+                    first.0
+                );
+            }
+        }
+    }
+    // Both forms are exercised.
+    assert!(in_ratios > 0 && in_ratios < layouts.len() * 5 * extents.len());
+}
+
+/// The room writer brings what it is given within the options' bounds, one
+/// value that is no number falling back to its default, so either form it
+/// writes reads back (a ratio key that is no number would make the config
+/// malformed).
+#[test]
+fn the_room_writer_stores_only_a_room_that_reads_back() {
+    use crate::config_fields::room::{MAX_RATIO, MIN_RATIO, resolve, store};
+    for (ratio, rear, lower) in [
+        ([f32::NAN, 60.0, 1.0], 60.0, 0.5),
+        ([0.5, f32::INFINITY, 1.0], f32::NAN, 0.5),
+        ([0.5, 60.0, -f32::INFINITY], 60.0, f32::NAN),
+        ([1.0e9, 1.0e-9, 1.0], 1.0e9, 1.0e-9),
+    ] {
+        let mut render = RenderConfig {
+            current_layout: Some(layout(1.0)),
+            ..Default::default()
+        };
+        store(&mut render, ratio, rear, lower);
+        let lengths = [
+            render.room_width_m,
+            render.room_front_m,
+            render.room_height_m,
+            render.room_rear_m,
+            render.room_lower_m,
+        ];
+        assert!(
+            lengths.iter().flatten().all(|m| m.is_finite()),
+            "{ratio:?}: {lengths:?}"
+        );
+        let room = resolve(&render).unwrap_or_else(|err| panic!("{ratio:?}: {err}"));
+        let read = [
+            room.ratio[0],
+            room.ratio[1],
+            room.ratio[2],
+            room.rear,
+            room.lower,
+        ];
+        assert!(
+            read.iter()
+                .all(|r| r.is_finite() && *r >= MIN_RATIO && *r <= MAX_RATIO * MAX_RATIO),
+            "{ratio:?}: {read:?}"
+        );
     }
 }

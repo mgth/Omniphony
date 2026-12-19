@@ -102,12 +102,18 @@ only, rename and delete leave them pending.
 
 The room scale (`render.room_scale_m`, metres per ratio unit: the layout
 radius a room kept in ratios plays at) is render / engine state like the
-room itself. Only `--save-config` writes it, next to a room it keeps in ratio
+room itself. `--save-config` writes it next to a room it keeps in ratio
 keys (a `--room-ratio` width other than 1, which the metres cannot hold), at
 the scale the file's room had. Every write of the whole live state (the Save,
 a save-and-switch, a profile created from the live state, the handoff
 sidecar) stores the room in metres instead, whose width is the scale, and
-drops the key; profile copies and renames carry it with the section.
+drops the key, unless the next load would not read that room back: a load
+takes the width as the reference, so it multiplies the scale by the width
+ratio and divides every other ratio by it, and when the scale would leave
+1 cm–1 km or a ratio 0.01–100 (a room 0.5 wide and 60 long, say), the room
+is written in its ratio keys next to `room_scale_m` at the layout radius
+instead, and reloads as it was. Profile copies and renames carry the key
+with the section.
 Whichever layout a section plays on is fitted to the scale it stores, in
 metres or in the key: the one it embeds, the host's, the 7.1.4 default at
 engine start and in the decoder-less runtime (a link plays there only as the
@@ -122,9 +128,10 @@ is lowered to it, and every room ratio lies within the bounds the room
 options take (0.01 to 100; a `room_ratio` part that is no number makes the
 config malformed, so a start or a profile switch on it is refused, as on any
 other malformed ratio; a rear, lower or centre blend that is no number reads
-as absent). The live writers store metres against the layout radius brought
-within the same bounds (a section without a scale on a layout wider than
-1 km reloads at 1 km), and `--save-config` drops a room length or scale the
+as absent). The live writers store the room, in metres rounded to the
+micrometre or in ratios, against the layout radius brought within the same
+bounds (a section without a scale on a layout wider than 1 km reloads at
+1 km), and `--save-config` drops a room length or scale the
 file held that is no length.
 
 A config read differently than it is written — one from before

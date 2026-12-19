@@ -1098,7 +1098,8 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     // ── Room ────────────────────────────────────────────────────────────
     //
     // The room group: the proportions every position is scaled by before
-    // panning. The file stores them in metres (`config_fields::room`); the
+    // panning. The file stores them in metres, or in ratios next to their
+    // scale when the metres would not read back (`config_fields::room`); the
     // dedicated addresses stay as aliases and the snapshot's `roomRatio`
     // block is still emitted.
     OptionSpec {
@@ -1116,8 +1117,15 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
             Some(format!("{},{},{}", ratio[0], ratio[1], ratio[2]))
         },
         get_json: |live| live.room_ratio.as_slice().into(),
+        // The whole room, rear and lower included: written against the
+        // scale the section stores, so once.
         config_store: |render, live, _env| {
-            crate::config_fields::room::store_ratio(render, live.room_ratio)
+            crate::config_fields::room::store(
+                render,
+                live.room_ratio,
+                live.room_ratio_rear,
+                live.room_ratio_lower,
+            )
         },
         // Seeded as configured, exactly as the renderer build reads it
         // (`config_fields::room::parse`, which bounds every ratio as a client
@@ -1143,9 +1151,8 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
             Some(format!("{v}"))
         },
         get_json: |live| live.room_ratio_rear.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::room::store_rear(render, live.room_ratio_rear)
-        },
+        // Stored with the whole room by `room_ratio`'s row.
+        config_store: |_render, _live, _env| {},
         // An absent rear follows the configured length (`room::parse`).
         config_seed: |live, render, _env| {
             if let Some(room) = configured_room(render) {
@@ -1168,9 +1175,8 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
             Some(format!("{v}"))
         },
         get_json: |live| live.room_ratio_lower.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::room::store_lower(render, live.room_ratio_lower)
-        },
+        // Stored with the whole room by `room_ratio`'s row.
+        config_store: |_render, _live, _env| {},
         config_seed: |live, render, _env| {
             if let Some(room) = configured_room(render) {
                 live.room_ratio_lower = room.lower;
@@ -3458,9 +3464,10 @@ pub fn store_client_values(
 }
 
 /// A room value given on its own is pinned as its ratio key, not stored as a
-/// save writes it. A save stores the room in metres against the layout
-/// radius, width being the reference, so a width other than 1 is folded into
-/// the radius when the file is loaded again; a launch never reloads, and the
+/// save writes it. A save stores the room against the layout radius, in
+/// metres when they read back (width being the reference, so a width other
+/// than 1 is folded into the radius when the file is loaded again), else in
+/// ratios next to `room_scale_m`; a launch never reloads, and the
 /// renderer build reads the ratio keys (which win over the metres in a loaded
 /// config, `config_fields::room::resolve`). `false` for any other key.
 fn pin_room_ratio(render: &mut RenderConfig, live: &LiveParams, key: &str) -> bool {
