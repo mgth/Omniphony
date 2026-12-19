@@ -159,11 +159,16 @@ pub(crate) fn handle_profile_message(
             broadcast_profiles_state(control, socket, clients);
             return true;
         }
-        // Preflight the target's layout BEFORE committing anything: a profile
-        // whose layout file went missing must fail the switch outright, not
-        // half-apply its params on the previous layout while reporting
-        // success.
-        if let Err(e) = resolve_profile_layout(config.profile_render(&name)) {
+        // Preflight the target BEFORE committing anything: a profile whose
+        // layout file went missing, or whose room or distance model would not
+        // run, must fail the switch outright, not half-apply its params on
+        // the previous state while reporting success.
+        // As the switch reads it: a room given in metres replaces its ratio.
+        let mut incoming = config.profile_render(&name).cloned();
+        if let Some(section) = incoming.as_mut() {
+            section.normalize_room_meters();
+        }
+        if let Err(e) = check_incoming(incoming.as_ref()) {
             let message = format!("profile switch '{name}' refused: {e}");
             log::warn!("OSC {addr}: {message}");
             broadcast_string(
@@ -290,13 +295,18 @@ pub(crate) fn handle_profile_message(
         runtime_control::persist::commit_config(&path, &config)
     } else {
         config.save(&path).map(|()| {
-            renderer::config::amend_live_overlay(&path, |overlay| {
-                if let Err(e) = operation(overlay) {
+            renderer::config::amend_live_overlay(&path, |overlay| match operation(overlay) {
+                Ok(()) => true,
+                Err(e) => {
                     log::warn!("OSC {addr} '{name}': not applied to the handoff overlay: {e}");
+                    false
                 }
             });
         })
     };
+    if written.is_ok() {
+        runtime_control::persist::note_config_written(control);
+    }
     if let Err(e) = written {
         let message = format!("profile operation failed to save config: {e}");
         log::error!("OSC {addr} '{name}': {message}");
@@ -320,11 +330,28 @@ pub(crate) fn handle_profile_message(
     } else {
         running
     };
-    control.set_profiles_info(config.profiles_info_running(&running));
+    if !is_switch {
+        control.set_profiles_info(config.profiles_info_running(&running));
+    }
 
     if is_switch {
-        apply_switched_profile(&config, control, socket, clients, gaintable_cache);
+        if let Err(e) = apply_switched_profile(&config, control, socket, clients, gaintable_cache) {
+            // Preflighted above, so not expected: the live state is still the
+            // one it was, not the file's, and is not marked as saved.
+            let message = format!("profile switch '{name}' not applied: {e}");
+            log::error!("OSC {addr}: {message}");
+            broadcast_string(
+                socket,
+                clients,
+                osc_contract::STATE_CONFIG_SAVE_ERROR,
+                &message,
+            );
+            control.mark_dirty();
+            broadcast_profiles_state(control, socket, clients);
+            return true;
+        }
         // The live state is now the switched-in profile, as its file says.
+        control.set_profiles_info(config.profiles_info_running(&running));
         control.mark_clean();
         // That file parsed, so the live state is no longer the parse-error
         // fallback, and a Save may write it again.
@@ -348,6 +375,19 @@ pub(crate) fn handle_profile_message(
 /// layout at all means "keep the current one" (`Ok(None)`). Errors instead of
 /// falling back so the switch handler can refuse a profile whose layout file
 /// is gone rather than half-applying its params on the previous layout.
+/// Everything a section switched in has to pass before the switch commits
+/// anything: its layout ([`resolve_profile_layout`]) and its render settings
+/// ([`crate::renderer_build::check_render_config`]). A resume and a reload,
+/// which adopt the state they find, check the render settings only
+/// ([`apply_switched_profile`]).
+fn check_incoming(render: Option<&renderer::config::RenderConfig>) -> anyhow::Result<()> {
+    resolve_profile_layout(render)?;
+    if let Some(render) = render {
+        crate::renderer_build::check_render_config(render)?;
+    }
+    Ok(())
+}
+
 fn resolve_profile_layout(
     render: Option<&renderer::config::RenderConfig>,
 ) -> anyhow::Result<Option<renderer::speaker_layout::SpeakerLayout>> {
@@ -411,13 +451,29 @@ pub(crate) fn adopt_handoff_live_state(
     // the file this instance once failed to parse may since load: the status
     // the Save refusal keys on follows the state, as at boot.
     let status = renderer::config::live_load_status(&path, &config, restored);
+    // A section that would not run changes nothing ([`apply_switched_profile`]
+    // checks it first): it is not adopted under its name, and this instance
+    // keeps what it ran, its save flag included.
+    if let Err(e) = apply_switched_profile(&config, control, socket, clients, gaintable_cache) {
+        log::error!("standby resume: the handed-over state was not adopted: {e}");
+        broadcast_string(
+            socket,
+            clients,
+            osc_contract::STATE_CONFIG_SAVE_ERROR,
+            &format!("standby resume: the handed-over state was not adopted: {e}"),
+        );
+        // Dropped, not kept as this process's overlay: it never ran here, and
+        // a later restart of this process would otherwise run it.
+        renderer::config::clear_live_overlay_cache(&path);
+        control.bump_live_state();
+        return;
+    }
     // The adopted state is the profile this instance runs from now on, the
     // handed-over one's when it came with a handoff.
     control.set_profiles_info(
         renderer::config::Config::load_or_default(&path)
             .profiles_info_running(config.active_profile_name()),
     );
-    apply_switched_profile(&config, control, socket, clients, gaintable_cache);
     control.set_config_status(Some(status.as_str().into()));
     if restored {
         // Sidecar state only ever lived in that file, so it is unsaved by
@@ -462,10 +518,24 @@ pub(crate) fn reload_config_in_place(
         log::warn!("OSC reload_config: no config path available");
         return;
     };
-    renderer::config::discard_live_sidecar(&path);
     let (config, status) = renderer::config::Config::load_or_default_with_status(&path);
+    // A file whose section would not run changes nothing, the pending
+    // handoff included ([`apply_switched_profile`] checks it first): the
+    // reload is refused and the live state stays.
+    if let Err(e) = apply_switched_profile(&config, control, socket, clients, gaintable_cache) {
+        let message = format!("reload refused: {e}");
+        log::error!("OSC reload_config: {message}");
+        broadcast_string(
+            socket,
+            clients,
+            osc_contract::STATE_CONFIG_SAVE_ERROR,
+            &message,
+        );
+        broadcast_profiles_state(control, socket, clients);
+        return;
+    }
+    renderer::config::discard_live_sidecar(&path);
     control.set_profiles_info(config.profiles_info());
-    apply_switched_profile(&config, control, socket, clients, gaintable_cache);
     // The live state now is the file: nothing left to save. A file the user
     // fixed lifts the parse-error refusal on Save; one still broken keeps it.
     control.mark_clean();
@@ -492,7 +562,13 @@ fn apply_switched_profile(
     socket: &Arc<UdpSocket>,
     clients: &Arc<OscClientRegistry>,
     gaintable_cache: &Arc<GaintableCache>,
-) {
+) -> anyhow::Result<()> {
+    // Nothing changes for a section that would not run: the callers then keep
+    // the running profile's name and leave the state unsaved.
+    if let Some(render) = config.render.as_ref() {
+        crate::renderer_build::check_render_config(render)?;
+    }
+
     // Preflighted by the handler, so a load failure here is unexpected — but
     // still keep the current layout rather than half-applying. A reload and a
     // resume are not preflighted: the layout kept then stands in for the
@@ -524,7 +600,7 @@ fn apply_switched_profile(
     };
     control.set_layout_substitute(substitute);
     let Some(render) = config.render.as_ref() else {
-        return;
+        return Ok(());
     };
     if let Some(layout) = new_layout {
         // Per-speaker live params follow the layout: re-seed the delays the
@@ -550,6 +626,7 @@ fn apply_switched_profile(
         }
     }
 
+    // Checked above, so it does not fail on what it checks.
     if let Err(e) = crate::renderer_build::apply_render_config_live(control, render) {
         log::warn!("profile switch: live re-seed failed: {e}");
     }
@@ -560,6 +637,7 @@ fn apply_switched_profile(
     control.bump_options_epoch();
     control.bump_geometry_generation();
     trigger_layout_recompute(control, socket, clients, gaintable_cache);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1676,6 +1754,162 @@ mod tests {
             renderer::config::clear_live_overlay_cache(&path);
         }
 
+        /// mgth/Omniphony#1083, review round 1: a section that would not run
+        /// (here a distance model no build knows) is refused whole by a
+        /// switch, a resume and a reload: the running profile, its live
+        /// state, the save flag and the file stay as they were.
+        mod a_section_that_would_not_run {
+            use super::*;
+
+            fn break_b(path: &std::path::Path) {
+                let mut config = Config::load(path).unwrap();
+                config.render.as_mut().unwrap().vbap_distance_model = Some("bogus".into());
+                config.save(path).unwrap();
+            }
+
+            fn placement(control: &RendererControl) -> SurroundPlacement {
+                control.live.read().options.surround_placement
+            }
+
+            #[test]
+            fn a_switch_to_it_is_refused_before_anything_changes() {
+                for unsaved in [true, false] {
+                    let (_dir, path, control) =
+                        running_a_over_b(&format!("bad-switch-{unsaved}"), true);
+                    break_b(&path);
+                    if !unsaved {
+                        control.mark_clean();
+                    }
+                    let before = std::fs::read(&path).unwrap();
+
+                    let errors = run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
+
+                    assert!(errors.iter().any(|e| e.contains("refused")), "{errors:?}");
+                    assert_eq!(running(&control), "a");
+                    assert_eq!(dirty(&control), unsaved);
+                    assert_eq!(placement(&control), SurroundPlacement::Back);
+                    assert_eq!(std::fs::read(&path).unwrap(), before, "file committed");
+                }
+            }
+
+            /// A handoff it cannot run (from a build that can) is not
+            /// adopted, and this host keeps its state and its save flag. It
+            /// is not put back on disk either: the next Reload or restart of
+            /// this very process would consume it.
+            #[test]
+            fn a_resume_does_not_adopt_it() {
+                for unsaved in [true, false] {
+                    let (_dir, path, control) =
+                        running_a_over_b(&format!("bad-resume-{unsaved}"), true);
+                    break_b(&path);
+                    if !unsaved {
+                        control.mark_clean();
+                    }
+                    let sidecar = renderer::config::live_sidecar_path(&path);
+                    std::fs::write(
+                        &sidecar,
+                        "active_profile: b\nrender:\n  vbap_distance_model: bogus\n  output_file: handed\n",
+                    )
+                    .unwrap();
+                    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+                    let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+
+                    adopt_handoff_live_state(
+                        &control,
+                        &socket,
+                        &clients,
+                        &Arc::new(GaintableCache::new()),
+                    );
+
+                    assert_eq!(running(&control), "a");
+                    assert_eq!(placement(&control), SurroundPlacement::Back);
+                    assert_eq!(dirty(&control), unsaved);
+                    assert!(!sidecar.exists(), "not written back");
+                    assert!(
+                        !renderer::config::live_overlay_active(&path),
+                        "not kept for this process's next start"
+                    );
+                    renderer::config::discard_live_sidecar(&path);
+                }
+            }
+
+            /// A room given in metres is read as the switch reads it: its
+            /// ratio, whatever the file says, is the one the metres make.
+            #[test]
+            fn a_room_in_metres_is_checked_as_the_switch_reads_it() {
+                let (_dir, path, control) = running_a_over_b("metres", true);
+                let mut config = Config::load(&path).unwrap();
+                config.profiles.insert("b".into(), {
+                    let mut b = config.render.clone().unwrap();
+                    b.room_ratio = Some("not,a,ratio".into());
+                    b.room_width_m = Some(4.0);
+                    b
+                });
+                config.render = None;
+                config.active_profile = Some("c".into());
+                config.render = config.profiles.get("c").cloned();
+                config.save(&path).unwrap();
+                let stored = Config::load(&path)
+                    .unwrap()
+                    .profiles
+                    .get("b")
+                    .cloned()
+                    .unwrap();
+                assert!(
+                    crate::renderer_build::check_render_config(&stored).is_err(),
+                    "the stored ratio alone would not run"
+                );
+
+                let errors = run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
+
+                assert!(errors.iter().all(String::is_empty), "{errors:?}");
+                assert_eq!(running(&control), "b");
+            }
+
+            /// A profile operation that makes a missing file leaves its
+            /// host no longer on the defaults of a missing file.
+            #[test]
+            fn a_profile_operation_that_makes_the_file_updates_its_status() {
+                let dir = TempDir::new("orender-profile-op-makes-file");
+                let path = dir.join("config.yaml");
+                let control = fixture_control();
+                control.set_config_path(path.clone());
+                control.set_config_status(Some(ConfigLoadStatus::Missing.as_str().into()));
+
+                run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["x"]);
+
+                assert!(path.exists());
+                assert_eq!(
+                    control.config_status().as_deref(),
+                    Some(ConfigLoadStatus::Loaded.as_str())
+                );
+            }
+
+            #[test]
+            fn a_reload_of_it_is_refused() {
+                let (_dir, path, control) = running_a_over_b("bad-reload", true);
+                break_b(&path);
+                let sidecar = renderer::config::live_sidecar_path(&path);
+                std::fs::write(&sidecar, "active_profile: a\n").unwrap();
+                let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+                let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+
+                reload_config_in_place(
+                    &control,
+                    None,
+                    &socket,
+                    &clients,
+                    &Arc::new(GaintableCache::new()),
+                );
+
+                assert_eq!(running(&control), "a");
+                assert_eq!(placement(&control), SurroundPlacement::Back);
+                assert!(dirty(&control));
+                assert!(sidecar.exists(), "the pending handoff stays");
+                let _ = std::fs::remove_file(&sidecar);
+            }
+        }
+
         /// A file that names its active profile without a `render:` section
         /// is switched to as that profile's `profiles` entry: its state runs
         /// and the file gets it as `render`.
@@ -1685,7 +1919,13 @@ mod tests {
             let mut config = Config::load(&path).unwrap();
             config.render = None;
             config.save_without_backup(&path).unwrap();
-            assert!(Config::load(&path).unwrap().render.is_none());
+            assert!(
+                !std::fs::read_to_string(&path)
+                    .unwrap()
+                    .lines()
+                    .any(|l| l.starts_with("render:")),
+                "no render in the file"
+            );
 
             run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
 

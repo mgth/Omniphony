@@ -1095,10 +1095,23 @@ impl Config {
         // A regular file within a bound far above any config.
         let content = crate::bounded_read::read_to_string(path, 64 << 20)?;
         let mut config: Self = serde_yaml_ng::from_str(&content)?;
+        config.resolve_active_render();
         if let Some(render) = config.render.as_mut() {
             render.normalize_room_meters();
         }
         Ok(config)
+    }
+
+    /// A file that names its active profile without a `render:` section (one
+    /// edited by hand) runs that profile's `profiles` entry: every load reads
+    /// it into `render`, so a start, a reload, a handoff and the command
+    /// line's own fold all run, and write back, the same section.
+    fn resolve_active_render(&mut self) {
+        if self.render.is_none()
+            && let Some(entry) = self.profiles.get(self.active_profile_name())
+        {
+            self.render = Some(entry.clone());
+        }
     }
 
     /// Read `path` once: `Ok(None)` when there is no file, an error when it is
@@ -1381,11 +1394,11 @@ impl Config {
         active.bridge_path = plumbing.bridge_path;
         active.bridge_paths = plumbing.bridge_paths;
         if host_fields {
+            // The mode the host runs, over the file's own: an input mode only
+            // a newer build knows, kept in the file's `extra`, stays unless
+            // the host chose another (the precedence every save applies), and
+            // one kept in `from`'s section is that section's, not the host's.
             active.input_mode = plumbing.input_mode;
-            match plumbing.extra.get("input_mode") {
-                Some(kept) => active.extra.insert("input_mode".into(), kept.clone()),
-                None => active.extra.shift_remove("input_mode"),
-            };
             if let Some(saved) = plumbing.live_input {
                 let live_input = active.live_input.get_or_insert_with(Default::default);
                 live_input.node = saved.node;
@@ -1544,48 +1557,36 @@ impl Config {
         // destroy→create cycle) must win over the older cached overlay.
         let sidecar = live_sidecar_path(path);
         if sidecar.exists() {
-            let fresh = std::fs::metadata(&sidecar)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|mtime| mtime.elapsed().ok())
-                .map(|age| age < ttl)
-                // Unreadable or future mtime: assume fresh rather than drop
-                // a handoff over filesystem clock noise.
-                .unwrap_or(true);
-            let parsed = if fresh {
+            let parsed = if sidecar_fresh(&sidecar, ttl) {
                 Self::load(&sidecar).ok()
             } else {
                 None
             };
             // Consume-once: the file goes away whether applied, stale or corrupt.
             let _ = std::fs::remove_file(&sidecar);
-            if let Some(mut cfg) = parsed {
-                cfg.take_listener_settings_from(&Self::load_or_default(path));
-                log::info!(
-                    "restored live state from {} ({})",
-                    sidecar.display(),
-                    if cfg.live_saved {
-                        "saved: it carries the profile that ran"
-                    } else {
-                        "unsaved until an explicit save"
-                    }
-                );
+            if let Some(cfg) = parsed {
                 LIVE_OVERLAY
                     .lock()
                     .unwrap()
                     .insert(path.to_path_buf(), cfg.clone());
-                let unsaved = !cfg.live_saved;
+                let (cfg, unsaved) = restore_overlay(&cfg, path);
+                log::info!(
+                    "restored live state from {} ({})",
+                    sidecar.display(),
+                    if unsaved {
+                        "unsaved until an explicit save"
+                    } else {
+                        "saved: it carries the profile that ran"
+                    }
+                );
                 return (cfg, unsaved);
             }
         }
-        let base = Self::load_or_default(path);
-        if let Some(cfg) = LIVE_OVERLAY.lock().unwrap().get(path) {
-            let mut cfg = cfg.clone();
-            cfg.take_listener_settings_from(&base);
-            let unsaved = !cfg.live_saved;
-            return (cfg, unsaved);
+        let overlay = LIVE_OVERLAY.lock().unwrap().get(path).cloned();
+        match overlay {
+            Some(overlay) => restore_overlay(&overlay, path),
+            None => (Self::load_or_default(path), false),
         }
-        (base, false)
     }
 
     /// The settings of how and where the engine listens and answers, from
@@ -1838,11 +1839,71 @@ pub fn live_overlay_active(config_path: &Path) -> bool {
 /// `config_path`: [`live_overlay_active`], less an overlay that only carries
 /// which profile ran ([`Config::live_saved`]).
 pub fn live_overlay_unsaved(config_path: &Path) -> bool {
-    LIVE_OVERLAY
-        .lock()
-        .unwrap()
-        .get(config_path)
-        .is_some_and(|cfg| !cfg.live_saved)
+    let overlay = LIVE_OVERLAY.lock().unwrap().get(config_path).cloned();
+    overlay.is_some_and(|overlay| restore_overlay(&overlay, config_path).1)
+}
+
+/// Whether the sidecar at `sidecar` is younger than `ttl`, as a start that
+/// finds it decides whether to restore it. An unreadable or future mtime
+/// counts as fresh rather than drop a handoff over filesystem clock noise.
+fn sidecar_fresh(sidecar: &Path, ttl: Duration) -> bool {
+    std::fs::metadata(sidecar)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mtime| mtime.elapsed().ok())
+        .map(|age| age < ttl)
+        .unwrap_or(true)
+}
+
+/// The live state a host on `config_path` runs from a handed-over `overlay`,
+/// and whether it is unsaved, against the file as it is now.
+///
+/// An overlay is one profile's state, the one that ran (its `render`), and
+/// which profile that was: the rest of the file is the file's, as it is now,
+/// never the copy taken when the previous host left — its other profiles, a
+/// profile the user added, every top-level key ([`Config::seat_profile`]).
+/// One that only carried which profile ran ([`Config::live_saved`]) is the
+/// file itself with that profile running, saved, its room read as a load
+/// reads the active section's ([`RenderConfig::normalize_room_meters`]); one
+/// with unsaved state runs that `render` whole, the input plumbing it ran
+/// with included, unsaved, and so does a saved one whose profile the file no
+/// longer has (deleted since, or the file gone): the overlay is all that
+/// holds it.
+/// Over a file that fails to parse the overlay is taken whole, as it was
+/// written (that file is refused until a Reload anyway). Either way the
+/// machine's listener settings are the file's
+/// ([`Config::take_listener_settings_from`]).
+fn restore_overlay(overlay: &Config, config_path: &Path) -> (Config, bool) {
+    let name = overlay.active_profile_name();
+    match Config::load_if_present(config_path) {
+        Ok(Some(base)) => {
+            let unsaved = !(overlay.live_saved && base.has_profile(name));
+            let mut cfg = base.clone();
+            cfg.seat_profile(name);
+            if unsaved && let Some(render) = &overlay.render {
+                cfg.render = Some(render.clone());
+            } else if let Some(render) = cfg.render.as_mut() {
+                // A `profiles` entry, which a load does not normalize.
+                render.normalize_room_meters();
+            }
+            cfg.live_from_parse_error = overlay.live_from_parse_error;
+            cfg.take_listener_settings_from(&base);
+            (cfg, unsaved)
+        }
+        Ok(None) => {
+            let mut cfg = overlay.clone();
+            cfg.live_saved = false;
+            cfg.take_listener_settings_from(&Config::default());
+            (cfg, true)
+        }
+        Err(_) => {
+            let mut cfg = overlay.clone();
+            let unsaved = !cfg.live_saved;
+            cfg.live_saved = false;
+            cfg.take_listener_settings_from(&Config::default());
+            (cfg, unsaved)
+        }
+    }
 }
 
 /// Carry the machine-level input plumbing (`input_mode`, `input_pipe`,
@@ -1915,17 +1976,24 @@ pub fn clear_live_overlay_cache(config_path: &Path) {
 /// consumed one this process caches and a sidecar still waiting on disk — so
 /// the pending unsaved state carries the written value instead of the stale
 /// one it was taken with. Everything else in the overlay is left alone.
-pub fn amend_live_overlay(config_path: &Path, amend: impl Fn(&mut Config)) {
+/// `amend` reports whether it changed anything: a sidecar it leaves as it was
+/// is not written again, so its age, which decides whether the next instance
+/// still restores it, stays its own.
+pub fn amend_live_overlay(config_path: &Path, amend: impl Fn(&mut Config) -> bool) {
     if let Some(cfg) = LIVE_OVERLAY.lock().unwrap().get_mut(config_path) {
         amend(cfg);
     }
     let sidecar = live_sidecar_path(config_path);
-    if !sidecar.exists() {
+    // An expired one is left to expire: amending it would make it fresh, and
+    // the next start would restore it.
+    if !sidecar.exists() || !sidecar_fresh(&sidecar, LIVE_SIDECAR_TTL) {
         return;
     }
     match Config::load(&sidecar) {
         Ok(mut cfg) => {
-            amend(&mut cfg);
+            if !amend(&mut cfg) {
+                return;
+            }
             if let Err(e) = cfg.save_without_backup(&sidecar) {
                 log::warn!("failed to amend {}: {e}", sidecar.display());
             }
@@ -2270,6 +2338,47 @@ render:
         (&["live_input", "lfe_mode"], "bass_shaker"),
         (&["placement", "generic", "mode"], "hemisphere"),
     ];
+
+    /// mgth/Omniphony#1083, review round 1: the input mode a Save of
+    /// another profile carries to the file's active section is the host's
+    /// choice over that section's own, an input mode only a newer build
+    /// knows included (the precedence every save applies).
+    #[test]
+    fn the_carried_input_mode_keeps_the_active_sections_unknown_mode() {
+        // (file's active b, running a as the host left it, the mode b saves)
+        let cases = [
+            ("carrier_pigeon", "pipe_bridge", "carrier_pigeon"),
+            ("carrier_pigeon", "pipewire", "pipewire"),
+            ("pipe_bridge", "carrier_pigeon", "pipe_bridge"),
+            ("pipewire", "carrier_pigeon", "pipe_bridge"),
+        ];
+        for (b, a, saved) in cases {
+            let text = format!(
+                "active_profile: b\nrender:\n  input_mode: {b}\nprofiles:\n  a:\n    input_mode: {a}\n"
+            );
+            let mut config: Config = serde_yaml_ng::from_str(&text).unwrap();
+            // The command line's host writes the mode it runs, a known one,
+            // into the section it saves.
+            let host_mode = if a == "pipewire" {
+                InputModeConfig::Pipewire
+            } else {
+                InputModeConfig::Bridge
+            };
+            config.profiles.get_mut("a").unwrap().input_mode = Some(host_mode);
+            config.carry_plumbing_to_active("a", true);
+            let out = serde_yaml_ng::to_string(&config).unwrap();
+            let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&out).unwrap();
+            let mode = |section: &serde_yaml_ng::Value| {
+                section
+                    .get("input_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("pipe_bridge")
+                    .to_string()
+            };
+            assert_eq!(mode(&value["render"]), saved, "b {b}, a {a}: {out}");
+            assert_eq!(mode(&value["profiles"]["b"]), saved, "b {b}, a {a}: {out}");
+        }
+    }
 
     #[test]
     fn an_unknown_enum_value_falls_back_without_failing_the_file() {
