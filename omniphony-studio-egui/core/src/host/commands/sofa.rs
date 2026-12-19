@@ -228,16 +228,36 @@ pub struct LocalSofa {
 /// is still read whole, hundreds of MB for a room set, so the result is cached
 /// in a JSON sidecar (`<file>.meta.json`) written next to the .sofa. The
 /// sidecar answers while its reading is current ([`META_VERSION`]) and the
-/// file has the length it was read at; a file replaced by another of the
-/// very same length is not noticed.
+/// file has the length it was read at; a file replaced outside the Studio by
+/// another of the very same length is not noticed.
 pub fn file_meta(path: &Path) -> SofaMeta {
     file_meta_with(path, global_attributes)
+}
+
+/// Where [`file_meta`] keeps what it read of the set at `path`. Whatever
+/// writes or removes a set in the cache drops this sidecar ([`forget_meta`]):
+/// the sidecar is trusted while the length matches, and a set replaced by
+/// another of the same length would otherwise show the old one's licence.
+fn sidecar_path(path: &Path) -> PathBuf {
+    path.with_extension("sofa.meta.json")
+}
+
+/// The set at `path` in the cache was written anew or removed: what was read
+/// of the one before is forgotten, and a set there now is read again at the
+/// next listing.
+fn forget_meta(path: &Path) {
+    let sidecar = sidecar_path(path);
+    if let Err(e) = std::fs::remove_file(&sidecar)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("stale SOFA metadata kept at {}: {e}", sidecar.display());
+    }
 }
 
 /// [`file_meta`], with the attributes read from the file's bytes by `read`.
 fn file_meta_with(path: &Path, read: impl Fn(&[u8]) -> Option<SofaMeta>) -> SofaMeta {
     use crate::bounded_file::{self, FileKind};
-    let sidecar = path.with_extension("sofa.meta.json");
+    let sidecar = sidecar_path(path);
     let file_len = std::fs::metadata(path).map(|m| m.len()).ok();
     if let Ok(bytes) = bounded_file::read(&sidecar, FileKind::SofaMeta)
         && let Ok(meta) = serde_json::from_slice::<SofaMeta>(&bytes)
@@ -451,7 +471,7 @@ pub fn delete_local(dir: &Path, paths: &[PathBuf]) -> Result<(), String> {
             return Err(format!("not a .sofa file: {}", path.display()));
         }
         std::fs::remove_file(path).map_err(|e| format!("delete {}: {e}", path.display()))?;
-        let _ = std::fs::remove_file(path.with_extension("sofa.meta.json"));
+        forget_meta(path);
     }
     Ok(())
 }
@@ -471,7 +491,7 @@ pub fn import_local(dir: &Path, src: &Path) -> Result<PathBuf, String> {
     // A regular file of at most the SOFA limit, as every file the user names
     // (`bounded_file`): a FIFO is refused rather than waited on.
     crate::bounded_file::copy(src, crate::bounded_file::FileKind::Sofa, &dest)?;
-    let _ = std::fs::remove_file(dest.with_extension("sofa.meta.json"));
+    forget_meta(&dest);
     Ok(dest)
 }
 
@@ -791,8 +811,17 @@ pub fn download(
         }
     }
     progress(done, total);
-    std::fs::rename(&tmp, &dest).map_err(|e| format!("finalize {}: {e}", dest.display()))?;
+    finish_download(&tmp, &dest)?;
     Ok(dest)
+}
+
+/// Put a finished download in its place in the cache. A server that sends no
+/// Content-Length skips the cached-copy check above, so this can replace a
+/// set already there, of the same length as well.
+fn finish_download(tmp: &Path, dest: &Path) -> Result<(), String> {
+    std::fs::rename(tmp, dest).map_err(|e| format!("finalize {}: {e}", dest.display()))?;
+    forget_meta(dest);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1621,6 +1650,40 @@ mod tests {
             license: "read again".into(),
             ..SofaMeta::default()
         }
+    }
+
+    /// A set put in the cache over another of the same length, by a download
+    /// or an import, shows its own attributes and not those its sidecar kept
+    /// of the set before: the sidecar is only checked against the length.
+    #[test]
+    fn a_set_replaced_by_one_of_the_same_length_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |bytes: &[u8]| {
+            Some(SofaMeta {
+                license: String::from_utf8_lossy(bytes).into_owned(),
+                ..SofaMeta::default()
+            })
+        };
+        let set = dir.path().join("set.sofa");
+        std::fs::write(&set, b"licence A").unwrap();
+        assert_eq!(file_meta_with(&set, read).license, "licence A");
+
+        let part = set.with_extension("part");
+        std::fs::write(&part, b"licence B").unwrap();
+        finish_download(&part, &set).unwrap();
+        assert_eq!(file_meta_with(&set, read).license, "licence B");
+
+        let picked = tempfile::tempdir().unwrap();
+        let src = picked.path().join("set.sofa");
+        std::fs::write(&src, b"licence C").unwrap();
+        assert_eq!(import_local(dir.path(), &src).unwrap(), set);
+        assert_eq!(file_meta_with(&set, read).license, "licence C");
+
+        // And the cached copy, untouched, keeps answering from its sidecar.
+        assert_eq!(
+            file_meta_with(&set, |_| Some(read_again())).license,
+            "licence C"
+        );
     }
 
     /// A file that is not read leaves no sidecar: what kept it from being
