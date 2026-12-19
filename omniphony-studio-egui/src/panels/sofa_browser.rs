@@ -701,8 +701,8 @@ impl StudioSpike {
             };
             let result = sofa::download(&dir, &job_remote, &download.cancel, progress)
                 // The licence is read here, on the same thread, because a
-                // fresh download has no sidecar yet and parsing is the slow
-                // part of the whole operation.
+                // fresh download has no sidecar yet and reading it means
+                // reading the whole file from disk.
                 .map(|path| {
                     let meta = sofa::file_meta(&path);
                     (path, meta)
