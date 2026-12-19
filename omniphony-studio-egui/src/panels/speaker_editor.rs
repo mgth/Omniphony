@@ -11,8 +11,8 @@ use egui::{RichText, Ui};
 use crate::app::StudioSpike;
 use crate::host::commands::{gain, speakers};
 use crate::host::room_metres::{
-    aligned_speaker_delays_ms, speaker_axis_from_metres, speaker_distance_m, speaker_metres,
-    speaker_positions_for_delays, speaker_radius_for_metres,
+    SpeakerPlacement, aligned_speaker_delays_ms, speaker_axis_from_metres, speaker_distance_m,
+    speaker_metres, speaker_positions_for_delays, speaker_radius_for_metres,
 };
 use crate::host::services::speaker_test;
 use crate::i18n::t;
@@ -111,9 +111,9 @@ impl StudioSpike {
                 speaker,
                 speakers.len(),
                 live.app.speakers_read_only(),
-                // The frame the scene draws the speakers in, so a metre in
-                // the editor is a metre between the drawn speakers.
-                live.app.speaker_frame(),
+                // The room the layout plays in: its metres are that room's,
+                // on the headphone paths too.
+                live.app.speaker_room(),
             )
         };
         // A section's header, with the row this editor is on at its right
@@ -215,9 +215,9 @@ impl StudioSpike {
             }
 
             // Coordinates: the mode in the bar; in the inset the table — the
-            // web editor's two rows, normalised and metres, metres being the
-            // normalised value through the room's warp, so only one of the
-            // pair is ever sent — and the 3D edit toggle.
+            // web editor's two rows, normalised and metres, metres being
+            // where the renderer places the normalised value in the room, so
+            // only one of the pair is ever sent — and the 3D edit toggle.
             let mode = if speaker.coord_mode == "polar" {
                 CoordMode::Polar
             } else {
@@ -557,8 +557,8 @@ impl StudioSpike {
             Some((0, axis, value)) => {
                 self.edit_speaker(id, KEYS[axis], serde_json::json!(value.clamp(-1.0, 1.0)));
             }
-            // Only the edited axis is sent: the warp is separable, so the two
-            // others are what they were.
+            // Only the edited axis is sent: the room's warp is separable, so
+            // the two others are what they were.
             Some((_, axis, metres)) => {
                 let normalised = speaker_axis_from_metres(room, speaker, axis, f64::from(metres))
                     .clamp(-1.0, 1.0);
@@ -569,8 +569,7 @@ impl StudioSpike {
     }
 
     fn polar_table(&mut self, ui: &mut Ui, id: i32, speaker: &Speaker, room: &RoomRatio) {
-        // How far the speaker stands, where the scene draws it: its room
-        // position's length, not its normalised radius times the scale.
+        // How far the renderer places the speaker, by its mode.
         let distance_m = speaker_distance_m(room, speaker);
         let mut rows = [
             CoordRow {
@@ -601,8 +600,8 @@ impl StudioSpike {
             Some((0, _, distance)) => {
                 self.edit_speaker(id, "distance", serde_json::json!(distance.max(0.01)));
             }
-            // The radius along the speaker's own angles at which its room
-            // position is that many metres away.
+            // The radius at the speaker's own angles at which it stands that
+            // many metres away.
             Some((_, _, metres)) => {
                 let normalised = speaker_radius_for_metres(room, speaker, f64::from(metres));
                 self.edit_speaker(id, "distance", serde_json::json!(normalised));
@@ -847,7 +846,7 @@ impl StudioSpike {
             (
                 live.selected_speakers().to_vec(),
                 live.app.speakers_read_only(),
-                live.app.speaker_frame(),
+                live.app.speaker_room(),
             )
         };
         if frozen || speakers.is_empty() {
@@ -867,19 +866,23 @@ impl StudioSpike {
                 );
             }
             DelayTool::DelayToDistance => {
-                // Along each speaker's own direction: its position moved to
-                // the new distance in the room, one layout edit for the lot.
+                // Each speaker moved to its new distance in the room, in its
+                // own mode, one layout edit for the lot.
                 let edits: Vec<serde_json::Value> = speaker_positions_for_delays(&room, &speakers)
                     .into_iter()
                     .enumerate()
-                    .map(|(id, at)| {
-                        serde_json::json!({
+                    .map(|(id, placement)| match placement {
+                        SpeakerPlacement::Cartesian(at) => serde_json::json!({
                             "id": id,
                             "coordMode": "cartesian",
                             "x": at[0],
                             "y": at[1],
                             "z": at[2],
-                        })
+                        }),
+                        SpeakerPlacement::Polar(distance) => serde_json::json!({
+                            "id": id,
+                            "distance": distance,
+                        }),
                     })
                     .collect();
                 speakers::apply_layout_document(

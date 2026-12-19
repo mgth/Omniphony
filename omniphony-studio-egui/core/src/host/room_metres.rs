@@ -1,4 +1,4 @@
-//! Positions and lengths in metres, through the room's warp.
+//! Positions and lengths in metres, as the renderer places them in the room.
 //!
 //! A metre in the room is not a normalised unit times `scale_m`: the room
 //! scales each half-axis by its own ratio (front, rear, height, lower) and
@@ -7,6 +7,13 @@
 //! readout or field in metres goes through [`adm_to_meters`] /
 //! [`meters_to_adm`], or through a function here built on them, never through
 //! `adm * scale_m` (#906).
+//!
+//! A speaker is placed by its coordinate mode, as the renderer places it
+//! (`SpeakerLayout::spatializable_positions_for_room` and
+//! `spatializable_radii_for_room`, the cascade's `bin_pos`): a cartesian
+//! entry is a fraction of the room and is warped with it; a polar entry
+//! states its direction and radius, read as they are, so its metres are its
+//! normalised radius times the scale.
 //!
 //! The functions take the room alone and read its own `scale_m`, so a panel
 //! that converts through them has no scale of its own to multiply by.
@@ -38,20 +45,30 @@ fn position(speaker: &Speaker) -> [f64; 3] {
     [speaker.x, speaker.y, speaker.z]
 }
 
-/// How far from the listener, in metres, a point at `adm` stands: the
-/// length of its room position, which is where the scene draws it.
-fn distance_m(room: &RoomRatio, adm: [f64; 3]) -> f64 {
+/// Whether the renderer warps the speaker with the room: a cartesian entry
+/// only (the renderer's `coord_mode.eq_ignore_ascii_case("cartesian")`).
+fn is_cartesian(speaker: &Speaker) -> bool {
+    speaker.coord_mode.eq_ignore_ascii_case("cartesian")
+}
+
+/// Where a cartesian speaker at `adm` stands, in metres from the listener.
+fn cartesian_distance_m(room: &RoomRatio, adm: [f64; 3]) -> f64 {
     length(adm_to_meters(room, clamp_cube(adm), scale_of(room)))
 }
 
-/// The normalised radius along `direction` at which a point stands
-/// `target_m` from the listener: the inverse of [`distance_m`] on that line.
-/// The radius is held between the renderer's minimum and the wall of the
-/// normalised cube, past which the position no longer moves.
+/// The normalised radius along `direction` at which a cartesian speaker
+/// stands `target_m` from the listener: the inverse of
+/// [`cartesian_distance_m`] on that line, held between the renderer's
+/// minimum and the wall of the normalised cube, past which the position no
+/// longer moves.
 ///
-/// The warp bends the depth axis, so there is no closed form; the distance
-/// grows monotonically along the line and is bisected. It runs on an edit,
-/// never per frame.
+/// The depth warp is a cubic with no closed-form inverse, so the distance
+/// is bisected along the line. It grows monotonically where `map_depth`
+/// does, which is while the slope at the listener is at most four times
+/// each half's own ratio; beyond that, in a room much shallower on one side
+/// than its blend implies, the distance has a dip of millimetres and the
+/// bisection lands on one of the positions at that distance, as
+/// `inverse_map_depth` does. It runs on an edit, never per frame.
 fn radius_at_distance_m(room: &RoomRatio, direction: [f64; 3], target_m: f64) -> f64 {
     let norm = length(direction);
     if !norm.is_finite() || norm <= 1e-9 || !target_m.is_finite() {
@@ -60,7 +77,7 @@ fn radius_at_distance_m(room: &RoomRatio, direction: [f64; 3], target_m: f64) ->
     let unit = direction.map(|v| v / norm);
     let reach = unit.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
     let wall = 1.0 / reach;
-    let at = |r: f64| distance_m(room, unit.map(|v| v * r));
+    let at = |r: f64| cartesian_distance_m(room, unit.map(|v| v * r));
     if target_m >= at(wall) {
         return wall;
     }
@@ -79,23 +96,24 @@ fn radius_at_distance_m(room: &RoomRatio, direction: [f64; 3], target_m: f64) ->
     0.5 * (lo + hi)
 }
 
-/// The normalised position along `adm`'s own line at which a point stands
-/// `target_m` from the listener. A point at the origin has no line, and is
-/// moved along +X as the web's tool did.
-fn position_at_distance_m(room: &RoomRatio, adm: [f64; 3], target_m: f64) -> [f64; 3] {
-    let norm = length(adm);
-    let unit = if norm > 1e-6 {
-        adm.map(|v| v / norm)
+/// The normalised radius a polar speaker states for `metres`.
+fn polar_radius_for_metres(room: &RoomRatio, metres: f64) -> f64 {
+    let radius = metres / scale_of(room);
+    if radius.is_finite() {
+        radius.max(MIN_RADIUS)
     } else {
-        [1.0, 0.0, 0.0]
-    };
-    let radius = radius_at_distance_m(room, unit, target_m);
-    unit.map(|v| v * radius)
+        MIN_RADIUS
+    }
 }
 
-/// The speaker editor's cartesian metre row: the speaker's room position.
+/// The speaker editor's cartesian metre row: where the speaker stands, on
+/// each axis.
 pub fn speaker_metres(room: &RoomRatio, speaker: &Speaker) -> [f64; 3] {
-    adm_to_meters(room, position(speaker), scale_of(room))
+    if is_cartesian(speaker) {
+        adm_to_meters(room, position(speaker), scale_of(room))
+    } else {
+        position(speaker).map(|v| v * scale_of(room))
+    }
 }
 
 /// The normalised value of one axis of `speaker` once that axis reads
@@ -109,28 +127,41 @@ pub fn speaker_axis_from_metres(
     metres: f64,
 ) -> f64 {
     let scale_m = scale_of(room);
+    if !is_cartesian(speaker) {
+        return (metres / scale_m).clamp(-1.0, 1.0);
+    }
     let mut target = adm_to_meters(room, position(speaker), scale_m);
     target[axis] = metres;
     meters_to_adm(room, target, scale_m)[axis]
 }
 
-/// How far from the listener, in metres, the speaker stands: the polar
-/// metre field, and the distance the delay tools align.
+/// How far from the listener, in metres, the renderer places the speaker:
+/// the polar metre field, and the distance the delay tools align.
 pub fn speaker_distance_m(room: &RoomRatio, speaker: &Speaker) -> f64 {
-    distance_m(room, position(speaker))
+    if is_cartesian(speaker) {
+        cartesian_distance_m(room, position(speaker))
+    } else {
+        // The renderer's radius for a polar entry: the length of its
+        // hydrated position, which hydrating already clamped to the cube.
+        length(position(speaker)) * scale_of(room)
+    }
 }
 
 /// The normalised polar distance at which the speaker, at its own azimuth
 /// and elevation, stands `metres` from the listener: what the polar metre
 /// field sends back as `distance`.
 pub fn speaker_radius_for_metres(room: &RoomRatio, speaker: &Speaker, metres: f64) -> f64 {
+    if !is_cartesian(speaker) {
+        return polar_radius_for_metres(room, metres);
+    }
     let (x, y, z) =
         omniphony_geometry::f64::from_spherical(speaker.azimuth_deg, speaker.elevation_deg, 1.0);
     radius_at_distance_m(room, [x, y, z], metres)
 }
 
 /// `computeAndApplySpeakerDelays`: the delay, in ms rounded to the µs, that
-/// aligns each speaker with the farthest one, by its distance in the room.
+/// aligns each speaker with the farthest one, by where the renderer places
+/// it.
 pub fn aligned_speaker_delays_ms(room: &RoomRatio, speakers: &[Speaker]) -> Vec<f64> {
     let distances: Vec<f64> = speakers
         .iter()
@@ -139,11 +170,26 @@ pub fn aligned_speaker_delays_ms(room: &RoomRatio, speakers: &[Speaker]) -> Vec<
     aligned_delays_ms(&distances)
 }
 
-/// `adjustSpeakerDistancesFromDelays`: where each speaker should stand,
-/// along its own line, for its delay to be the path it is short of the
-/// farthest speaker. Never nearer than the renderer's minimum, never past
-/// the wall of the normalised cube.
-pub fn speaker_positions_for_delays(room: &RoomRatio, speakers: &[Speaker]) -> Vec<[f64; 3]> {
+/// Where the delay → distance tool moves a speaker, in its own mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SpeakerPlacement {
+    /// A cartesian speaker's new normalised position.
+    Cartesian([f64; 3]),
+    /// A polar speaker's new normalised distance, at its own angles.
+    Polar(f64),
+}
+
+/// `adjustSpeakerDistancesFromDelays`: where each speaker should stand for
+/// its delay to be the path it is short of the farthest speaker. A
+/// cartesian speaker moves along its normalised line (so its direction in a
+/// warped room may turn slightly, as before), held between the renderer's
+/// minimum and the wall of the cube; a polar speaker keeps its mode and its
+/// angles, and only its distance changes, since turning it cartesian would
+/// have the renderer start warping it.
+pub fn speaker_positions_for_delays(
+    room: &RoomRatio,
+    speakers: &[Speaker],
+) -> Vec<SpeakerPlacement> {
     let reference = speakers
         .iter()
         .map(|s| speaker_distance_m(room, s))
@@ -152,7 +198,21 @@ pub fn speaker_positions_for_delays(room: &RoomRatio, speakers: &[Speaker]) -> V
         .iter()
         .map(|s| {
             let shortfall = s.delay_ms.max(0.0) / 1000.0 * SPEED_OF_SOUND_M_S;
-            position_at_distance_m(room, position(s), reference - shortfall)
+            let target = reference - shortfall;
+            if !is_cartesian(s) {
+                return SpeakerPlacement::Polar(polar_radius_for_metres(room, target));
+            }
+            let adm = position(s);
+            let norm = length(adm);
+            // A speaker at the origin has no line, and is moved along +X as
+            // the web's tool did.
+            let unit = if norm > 1e-6 {
+                adm.map(|v| v / norm)
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            let radius = radius_at_distance_m(room, unit, target);
+            SpeakerPlacement::Cartesian(unit.map(|v| v * radius))
         })
         .collect()
 }
@@ -183,27 +243,25 @@ pub fn cube_spans_m(room: &RoomRatio) -> [f64; 4] {
 mod tests {
     use super::*;
 
+    const SCALE_906: f64 = 1.98;
+
     /// The room of #906: 3.96 m wide, 2.30 m to the front wall, 1.28 m to
     /// the rear, 2.00 m up, 1.07 m down; the scale is the half-width.
     fn room_906() -> RoomRatio {
-        let scale_m = 1.98;
         RoomRatio {
             width: 1.0,
-            length: 2.30 / scale_m,
-            height: 2.00 / scale_m,
-            rear: 1.28 / scale_m,
-            lower: 1.07 / scale_m,
+            length: 2.30 / SCALE_906,
+            height: 2.00 / SCALE_906,
+            rear: 1.28 / SCALE_906,
+            lower: 1.07 / SCALE_906,
             center_blend: 0.5,
-            scale_m,
+            scale_m: SCALE_906,
             sphere: false,
             direct: false,
         }
     }
 
-    /// A speaker at `adm`, its polar form derived as the renderer derives it.
-    fn speaker(adm: [f64; 3]) -> Speaker {
-        let (az, el, dist) =
-            omniphony_geometry::f64::hydrate_from_cartesian(adm[0], adm[1], adm[2]);
+    fn speaker_json(adm: [f64; 3], az: f64, el: f64, dist: f64, mode: &str) -> Speaker {
         serde_json::from_value(serde_json::json!({
             "id": "S",
             "x": adm[0],
@@ -212,8 +270,23 @@ mod tests {
             "azimuthDeg": az,
             "elevationDeg": el,
             "distanceM": dist,
+            "coordMode": mode,
         }))
         .unwrap()
+    }
+
+    /// A cartesian speaker at `adm`, its polar form derived as the renderer
+    /// derives it from a cartesian edit.
+    fn cartesian(adm: [f64; 3]) -> Speaker {
+        let (az, el, dist) =
+            omniphony_geometry::f64::hydrate_from_cartesian(adm[0], adm[1], adm[2]);
+        speaker_json(adm, az, el, dist, "cartesian")
+    }
+
+    /// A polar speaker, its position hydrated as the renderer hydrates it.
+    fn polar(az: f64, el: f64, dist: f64) -> Speaker {
+        let (x, y, z) = omniphony_geometry::f64::hydrate_from_spherical(az, el, dist);
+        speaker_json([x, y, z], az, el, dist, "polar")
     }
 
     fn close(got: f64, want: f64, tol: f64) {
@@ -225,14 +298,14 @@ mod tests {
     #[test]
     fn the_906_front_left_speaker_reads_its_room_distances() {
         let r = room_906();
-        let fl = speaker(FL_906);
+        let fl = cartesian(FL_906);
         let m = speaker_metres(&r, &fl);
         close(m[0], -1.20, 1e-6);
         // `adm * scale_m` gave 1.98 m: the front wall is 2.30 m away.
         close(m[1], 2.30, 1e-9);
         close(m[2], 0.0, 1e-12);
         // A speaker on the floor of the lower half, at the rear wall.
-        let low_rear = speaker_metres(&r, &speaker([0.0, -1.0, -1.0]));
+        let low_rear = speaker_metres(&r, &cartesian([0.0, -1.0, -1.0]));
         close(low_rear[1], -1.28, 1e-9);
         close(low_rear[2], -1.07, 1e-9);
         close(
@@ -243,27 +316,84 @@ mod tests {
     }
 
     #[test]
+    fn a_cartesian_speaker_halfway_is_bent_by_the_depth_warp() {
+        // The cubic of `map_depth`, written out: through 0 and the front
+        // ratio, with the blended slope at the listener.
+        let r = room_906();
+        let center = r.rear + (r.length - r.rear) * r.center_blend;
+        let cubic = |t: f64| {
+            (center - r.length) * t * t * t + 2.0 * (r.length - center) * t * t + center * t
+        };
+        let m = speaker_metres(&r, &cartesian([0.0, 0.5, 0.0]));
+        close(m[1], cubic(0.5) * SCALE_906, 1e-9);
+        // Not the straight line from the listener to the wall.
+        assert!((m[1] - 0.5 * 2.30).abs() > 0.01, "{m:?}");
+    }
+
+    #[test]
+    fn a_polar_speaker_is_read_as_it_states_itself() {
+        // The renderer does not warp a polar entry: at distance 1 it stands
+        // 1.98 m away ahead and behind alike, whatever the walls.
+        let r = room_906();
+        for az in [0.0, 180.0, -30.0] {
+            close(
+                speaker_distance_m(&r, &polar(az, 0.0, 1.0)),
+                SCALE_906,
+                1e-9,
+            );
+        }
+        let ahead = polar(0.0, 0.0, 0.8);
+        close(speaker_metres(&r, &ahead)[1], 0.8 * SCALE_906, 1e-9);
+        // Typing its own distance back does not move it.
+        close(
+            speaker_radius_for_metres(&r, &ahead, 0.8 * SCALE_906),
+            0.8,
+            1e-12,
+        );
+        close(
+            speaker_radius_for_metres(&r, &ahead, 0.0),
+            MIN_RADIUS,
+            1e-12,
+        );
+        // Stored past the cube, it is read where the renderer hydrates it.
+        let past = polar(30.0, 0.0, 1.5);
+        close(
+            speaker_distance_m(&r, &past),
+            length(clamp_cube(position(&past))) * SCALE_906,
+            1e-12,
+        );
+        assert!(speaker_distance_m(&r, &past) < 1.5 * SCALE_906);
+    }
+
+    #[test]
     fn a_metre_typed_into_one_axis_comes_back_on_that_axis_alone() {
         let r = room_906();
-        let s = speaker([-0.4, 0.3, -0.2]);
+        let s = cartesian([-0.4, 0.3, -0.2]);
         for (axis, metres) in [(0, -0.9), (1, 1.70), (1, -1.0), (2, 1.5), (2, -0.6)] {
             let value = speaker_axis_from_metres(&r, &s, axis, metres);
             let mut moved = position(&s);
             moved[axis] = value;
-            close(speaker_metres(&r, &speaker(moved))[axis], metres, 1e-6);
+            close(speaker_metres(&r, &cartesian(moved))[axis], metres, 1e-6);
         }
         // 1.70 m to the front is not 1.70 / 1.98 normalised in this room.
         let y = speaker_axis_from_metres(&r, &s, 1, 1.70);
-        assert!((y - 1.70 / r.scale_m).abs() > 0.05, "y = {y}");
+        assert!((y - 1.70 / SCALE_906).abs() > 0.05, "y = {y}");
         // A position read and written back unchanged does not move.
         let at = position(&s);
         for (axis, m) in speaker_metres(&r, &s).into_iter().enumerate() {
             close(speaker_axis_from_metres(&r, &s, axis, m), at[axis], 1e-6);
         }
+        // A polar speaker's axes are its own, unwarped.
+        let p = polar(0.0, 0.0, 0.5);
+        close(
+            speaker_axis_from_metres(&r, &p, 1, 1.70),
+            1.70 / SCALE_906,
+            1e-12,
+        );
     }
 
     #[test]
-    fn a_polar_distance_in_metres_is_the_room_distance_at_those_angles() {
+    fn a_cartesian_distance_in_metres_lands_at_that_distance() {
         let r = room_906();
         for (adm, target) in [
             ([0.0, 1.0, 0.0], 1.5),
@@ -271,20 +401,16 @@ mod tests {
             ([0.3, -0.8, -0.4], 1.0),
             ([0.0, 0.0, 1.0], 1.2),
         ] {
-            let s = speaker(adm);
+            let s = cartesian(adm);
             let radius = speaker_radius_for_metres(&r, &s, target);
-            // Where the renderer puts a polar speaker at that radius.
-            let (x, y, z) = omniphony_geometry::f64::hydrate_from_spherical(
-                s.azimuth_deg,
-                s.elevation_deg,
-                radius,
-            );
-            close(speaker_distance_m(&r, &speaker([x, y, z])), target, 1e-6);
+            let (x, y, z) =
+                omniphony_geometry::f64::from_spherical(s.azimuth_deg, s.elevation_deg, radius);
+            close(speaker_distance_m(&r, &cartesian([x, y, z])), target, 1e-6);
         }
         // Straight ahead, 1.5 m is not 1.5 / 1.98 normalised.
-        let ahead = speaker([0.0, 1.0, 0.0]);
+        let ahead = cartesian([0.0, 1.0, 0.0]);
         let radius = speaker_radius_for_metres(&r, &ahead, 1.5);
-        assert!((radius - 1.5 / r.scale_m).abs() > 0.05, "{radius}");
+        assert!((radius - 1.5 / SCALE_906).abs() > 0.05, "{radius}");
         // Past the wall the speaker stops at it; never nearer than the minimum.
         close(speaker_radius_for_metres(&r, &ahead, 9.0), 1.0, 1e-12);
         close(
@@ -300,54 +426,92 @@ mod tests {
         assert_eq!(aligned_delays_ms(&[3.43, 0.0, 1.715]), vec![0.0, 10.0, 5.0]);
         // Aligned by where the speakers stand in the room: the front-left
         // speaker of #906 is 2.594 m away, a speaker straight ahead at the
-        // front wall 2.30 m, so 0.294 m of path, 0.857 ms. Read as the
+        // front wall 2.30 m, so 0.294 m of path, 0.858 ms. Read as the
         // normalised radius times the scale, it was 0.335 m, 0.977 ms.
+        let r = room_906();
         let delays =
-            aligned_speaker_delays_ms(&room_906(), &[speaker(FL_906), speaker([0.0, 1.0, 0.0])]);
+            aligned_speaker_delays_ms(&r, &[cartesian(FL_906), cartesian([0.0, 1.0, 0.0])]);
         assert_eq!(delays[0], 0.0);
         close(
             delays[1],
             ((1.2_f64 * 1.2 + 2.3 * 2.3).sqrt() - 2.3) / SPEED_OF_SOUND_M_S * 1000.0,
             1e-3,
         );
+        // Polar speakers all at distance 1 are all as far: no delay, front
+        // or back, whatever the walls.
+        let ring = [
+            polar(0.0, 0.0, 1.0),
+            polar(110.0, 0.0, 1.0),
+            polar(180.0, 0.0, 1.0),
+        ];
+        assert_eq!(aligned_speaker_delays_ms(&r, &ring), vec![0.0; 3]);
     }
 
     #[test]
     fn delays_move_speakers_back_to_the_distance_they_stand_for() {
         let r = room_906();
         // The second speaker is moved back, towards the front wall it can
-        // still reach along its own line.
-        let mut speakers = vec![speaker(FL_906), speaker([0.2, 0.9, 0.1])];
+        // still reach along its own line; the third is polar.
+        let mut speakers = vec![
+            cartesian(FL_906),
+            cartesian([0.2, 0.9, 0.1]),
+            polar(-110.0, 0.0, 0.9),
+        ];
         speakers[1].delay_ms = 1.0;
-        let positions = speaker_positions_for_delays(&r, &speakers);
+        speakers[2].delay_ms = 2.0;
+        let placed = speaker_positions_for_delays(&r, &speakers);
         // The farthest speaker stays where it is.
-        for (got, want) in positions[0].iter().zip(FL_906) {
+        let SpeakerPlacement::Cartesian(first) = placed[0] else {
+            panic!("{:?}", placed[0]);
+        };
+        for (got, want) in first.iter().zip(FL_906) {
             close(*got, want, 1e-9);
         }
+        let SpeakerPlacement::Cartesian(second) = placed[1] else {
+            panic!("{:?}", placed[1]);
+        };
+        // The polar speaker keeps its mode and its angles.
+        let SpeakerPlacement::Polar(third) = placed[2] else {
+            panic!("{:?}", placed[2]);
+        };
         // Round trip through the room: the delays computed from where the
         // speakers land are the delays that were asked for.
-        let landed: Vec<Speaker> = positions.iter().map(|p| speaker(*p)).collect();
-        assert_eq!(aligned_speaker_delays_ms(&r, &landed), vec![0.0, 1.0]);
-        // Along the speaker's own line.
-        let (a, b) = (position(&speakers[1]), positions[1]);
-        let cross = [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
+        let landed = [
+            cartesian(first),
+            cartesian(second),
+            polar(-110.0, 0.0, third),
         ];
-        assert!(length(cross) < 1e-9, "{a:?} moved off its line to {b:?}");
-        // A delay longer than the room puts the speaker at the minimum
+        assert_eq!(aligned_speaker_delays_ms(&r, &landed), vec![0.0, 1.0, 2.0]);
+        // Along the speaker's own line.
+        let a = position(&speakers[1]);
+        let cross = [
+            a[1] * second[2] - a[2] * second[1],
+            a[2] * second[0] - a[0] * second[2],
+            a[0] * second[1] - a[1] * second[0],
+        ];
+        assert!(
+            length(cross) < 1e-9,
+            "{a:?} moved off its line to {second:?}"
+        );
+        // A delay longer than the room puts a speaker at the minimum
         // radius, not behind the listener.
         speakers[1].delay_ms = 1000.0;
-        let near = speaker_positions_for_delays(&r, &speakers)[1];
+        speakers[2].delay_ms = 1000.0;
+        let placed = speaker_positions_for_delays(&r, &speakers);
+        let SpeakerPlacement::Cartesian(near) = placed[1] else {
+            panic!("{:?}", placed[1]);
+        };
         close(length(near), MIN_RADIUS, 1e-12);
         assert!(near[1] > 0.0, "{near:?}");
+        assert_eq!(placed[2], SpeakerPlacement::Polar(MIN_RADIUS));
         // A speaker with no delay is moved out to the farthest one's
         // 2.594 m; straight ahead the front wall is 2.30 m away, and it
         // stops there.
-        let ahead = vec![speaker(FL_906), speaker([0.0, 0.2, 0.0])];
-        let moved = speaker_positions_for_delays(&r, &ahead)[1];
-        close(moved[1], 1.0, 1e-12);
+        let ahead = [cartesian(FL_906), cartesian([0.0, 0.2, 0.0])];
+        assert_eq!(
+            speaker_positions_for_delays(&r, &ahead)[1],
+            SpeakerPlacement::Cartesian([0.0, 1.0, 0.0])
+        );
     }
 
     #[test]

@@ -1173,6 +1173,18 @@ impl AppState {
         }
     }
 
+    /// The room the selected speakers are rendered in, and so the one their
+    /// distances in metres are measured in: a BRIR set's loudspeakers stand
+    /// in its measured room when the renderer publishes it (`brir_room`),
+    /// any other layout in the live room. Unlike [`Self::speaker_frame`],
+    /// never the direct headphone path's unit cube: that is the frame the
+    /// reference layout is drawn in there, but the layout's metres and
+    /// delays are those of the room it plays in (#906).
+    pub fn speaker_room(&self) -> RoomRatio {
+        self.brir_room()
+            .map_or_else(|| self.room_ratio.clone(), |room| room.ratio)
+    }
+
     /// Whether the renderer reads positions on the listener's sphere
     /// (`binaural.sphereCoordinates`, #773): the option, on the direct
     /// headphone path, the one that reads a direction off a position (the
@@ -1840,6 +1852,31 @@ pub struct RenderBridge {
     pub families: Vec<String>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod speaker_room_tests {
+    use super::{AppState, RoomRatio};
+
+    /// On the direct headphone path the scene draws the speakers in the
+    /// binaural unit cube, but their metres are still the live room's.
+    #[test]
+    fn the_speakers_are_measured_in_the_live_room_on_every_path() {
+        let mut app = AppState::new(Vec::new());
+        app.room_ratio = RoomRatio {
+            length: 1.2,
+            rear: 0.6,
+            ..RoomRatio::unit(2.0)
+        };
+        assert_eq!(app.speaker_room(), app.room_ratio);
+        app.binaural = Some(serde_json::json!({
+            "outputMode": "binaural",
+            "mode": "direct",
+            "unitScaleM": 3.0,
+        }));
+        assert_eq!(app.speaker_frame().scale_m, 3.0);
+        assert_eq!(app.speaker_room(), app.room_ratio);
+    }
 }
 
 #[cfg(test)]
