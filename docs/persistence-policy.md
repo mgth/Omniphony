@@ -44,11 +44,21 @@ stand:
   `config.yaml`, and what it restores comes back unsaved. It is a relay, not a
   save. A host with nothing unsaved writes one only to carry which profile it
   runs, when the file has another active (below); that one is marked
-  `live_saved` and its state comes back saved. The listener settings (`osc`, `osc_rx_port`, `osc_bind`,
-  `remote_control_port`, `remote_control_bind`) are not relayed: they are the
-  machine's and always come from `config.yaml`, as across a profile switch, so
-  an edit to them (closing remote control, moving a port) takes effect at the
-  first restart.
+  `live_saved` and its state comes back saved. The engine that gives its OSC
+  port up writes it before the port is released, once, with everything its
+  listener accepted until then: whoever takes the port reads it and owns the
+  live state from there, so the previous owner does not write it again when it
+  is torn down later (a track change creates the new engine before it destroys
+  the old one), nor when it stands by again or is torn down while standing by.
+  That early write is for a successor that asks for the same port; one that
+  binds another port, or reads its configuration before it binds, gets the
+  write the departing engine makes at its teardown. A successor that could not
+  wait that long reads without the handoff, and the late sidecar is consumed
+  by a later read (whether to drop or adopt it instead: #1098). The listener
+  settings (`osc`, `osc_rx_port`, `osc_bind`, `remote_control_port`,
+  `remote_control_bind`) are not relayed: they are the machine's and always
+  come from `config.yaml`, as across a profile switch, so an edit to them
+  (closing remote control, moving a port) takes effect at the first restart.
 - **A config file created by a write records `render.osc: true`.** With no
   config file, the engine embedded in a player runs with OSC on, so Studio can
   find it; a file without the key means off. Every write starts from
