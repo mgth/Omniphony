@@ -472,10 +472,17 @@ mod pipe_tests {
 mod tests {
     use super::*;
 
+    /// A path as the C calls take it: its bytes, which need not be UTF-8.
+    #[cfg(unix)]
+    fn c_path(path: &Path) -> std::ffi::CString {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap()
+    }
+
     /// A FIFO for this user alone, as the engine makes its input.
     #[cfg(unix)]
     fn mkfifo(path: &Path) {
-        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let c = c_path(path);
         // SAFETY: valid NUL-terminated path.
         assert_eq!(
             unsafe { libc::mkfifo(c.as_ptr(), 0o600) },
@@ -577,6 +584,21 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A FIFO whose path is not UTF-8 (a temporary directory may be named
+    /// so) is made and checked like any other. Not on macOS, whose file
+    /// systems refuse such a name.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_fifo_path_need_not_be_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = scratch("bytes");
+        let fifo = dir.join(std::ffi::OsStr::from_bytes(b"in-\xff.pipe"));
+        mkfifo(&fifo);
+        let meta = std::fs::metadata(&fifo).unwrap();
+        check_input_fifo(&meta, &fifo).expect("this user's own FIFO");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A FIFO another account made at the input path is refused. Making one
     /// for another account takes root: elsewhere the case is skipped.
     #[cfg(unix)]
@@ -588,7 +610,7 @@ mod tests {
         let dir = scratch("foreign");
         let fifo = dir.join("in.pipe");
         mkfifo(&fifo);
-        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let c = c_path(&fifo);
         assert_eq!(unsafe { libc::chown(c.as_ptr(), 65534, 65534) }, 0);
         let meta = std::fs::metadata(&fifo).unwrap();
         let err = check_input_fifo(&meta, &fifo).expect_err("a foreign FIFO was taken");
