@@ -247,17 +247,31 @@ struct Device {
     /// Included in the device's reported demand, in source frames.
     lookahead: f64,
     /// The device asked for its stream to be built again too often: the
-    /// stream is kept as it is, as with cpal 0.15, which never asked.
-    keeps_invalidated: bool,
+    /// stream is kept as it is until [`INVALIDATION_WINDOW`] has room (said
+    /// once).
+    invalidation_deferred: bool,
 }
 
-/// How many times a device may have its stream built again in
-/// [`INVALIDATION_WINDOW`] before the stream is kept as it is: a device that
-/// asks again after each rebuild (an externally clocked interface that keeps
-/// reverting its rate) would otherwise have it rebuilt, its ring flushed and
-/// the servo restarted, every half second.
+/// How many times a device may have its stream built again in any
+/// [`INVALIDATION_WINDOW`]; a request past that waits, the stream kept as it
+/// is, until the oldest rebuild leaves the window. A device that asks again
+/// after each rebuild (an externally clocked interface that keeps reverting
+/// its rate) would otherwise have it rebuilt, its ring flushed and the servo
+/// restarted, every half second; one that asked a few times in a row (the
+/// default endpoint switched back and forth) is still followed, later.
 const INVALIDATION_REOPENS: usize = 3;
 const INVALIDATION_WINDOW: Duration = Duration::from_secs(30);
+
+/// Whether a request to build the stream again is followed `now`, given the
+/// earlier rebuilds in `reopens` (counted in when it is).
+fn invalidation_reopen_allowed(reopens: &mut Vec<Instant>, now: Instant) -> bool {
+    reopens.retain(|at| now.duration_since(*at) < INVALIDATION_WINDOW);
+    if reopens.len() >= INVALIDATION_REOPENS {
+        return false;
+    }
+    reopens.push(now);
+    true
+}
 
 /// The file the run writes. One for the run, shared by its epochs: a capture
 /// holds every stream of the run, and a regular file opened again would
@@ -1145,7 +1159,24 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
             if now >= watch.next_poll {
                 watch.next_poll = now + OUTPUT_POLL;
                 let target = settings.output_target.as_deref();
-                if !output_present(target, &controls::output_device_names()) {
+                let present = output_present(target, &controls::output_device_names());
+                if let Some(ep) = epoch.as_mut().filter(|ep| ep.holds_for_retry()) {
+                    // What a paced source rendered waited for this retry:
+                    // it plays on the device if it opens.
+                    if present {
+                        log::info!(
+                            "sync host: opening {} again for the audio held for it",
+                            target.unwrap_or("the output device")
+                        );
+                        ep.retry_held(&mut engine, &ctx);
+                        if !ep.output_lost() {
+                            output_watch = None;
+                        }
+                    } else {
+                        engine.recycle(ep.release_held());
+                        watch.seen_absent = true;
+                    }
+                } else if !present {
                     watch.seen_absent = true;
                 } else if watch.seen_absent {
                     log::info!(
@@ -1525,29 +1556,25 @@ impl Epoch {
     /// A stream the device asked to have built again (an ASIO reset or
     /// resync request, a rate changed on the device, the default endpoint
     /// changed) is closed, and the next block opens the device again; up to
-    /// [`INVALIDATION_REOPENS`] times in [`INVALIDATION_WINDOW`], after which
-    /// the stream is kept as it is.
+    /// [`INVALIDATION_REOPENS`] times in any [`INVALIDATION_WINDOW`]; past
+    /// that the stream is kept as it is until the window has room. A stream
+    /// whose callback stopped stays invalidated, so it is rebuilt then too.
     fn follow_invalidation(&mut self, reopens: &mut Vec<Instant>) {
-        let Some(device) = self
-            .device
-            .as_mut()
-            .filter(|d| !d.keeps_invalidated && d.output.invalidated())
-        else {
+        let Some(device) = self.device.as_mut().filter(|d| d.output.invalidated()) else {
             return;
         };
-        let now = Instant::now();
-        reopens.retain(|at| now.duration_since(*at) < INVALIDATION_WINDOW);
-        if reopens.len() >= INVALIDATION_REOPENS {
-            log::warn!(
-                "sync host: the output device asked {} times in {} s for its stream to be \
-                 built again: the stream is kept as it is",
-                INVALIDATION_REOPENS + 1,
-                INVALIDATION_WINDOW.as_secs()
-            );
-            device.keeps_invalidated = true;
+        if !invalidation_reopen_allowed(reopens, Instant::now()) {
+            if !device.invalidation_deferred {
+                device.invalidation_deferred = true;
+                log::warn!(
+                    "sync host: the output device asked {} times in {} s for its stream to be \
+                     built again: the stream is kept as it is for now",
+                    INVALIDATION_REOPENS + 1,
+                    INVALIDATION_WINDOW.as_secs()
+                );
+            }
             return;
         }
-        reopens.push(now);
         log::info!("sync host: output stream invalidated by its device, output reopened");
         self.close_device();
         self.reopening_after_invalidation = true;
@@ -1574,6 +1601,71 @@ impl Epoch {
     /// opened then.
     fn reopen_failed(&self) -> bool {
         self.reopen_failed
+    }
+
+    /// A paced source whose device asked for its stream to be built again
+    /// and could not be opened then: what it renders waits for the retry
+    /// (`Self::retry_held`), and the source with it, as the host takes
+    /// nothing more from it while blocks wait. A source on its own clock
+    /// cannot wait: what it renders meanwhile is dropped.
+    fn holds_for_retry(&self) -> bool {
+        self.paced && self.reopen_failed
+    }
+
+    /// A block there is no output for: held for the retry
+    /// ([`Self::holds_for_retry`]) when it is in the format of those held
+    /// already (the retry opens the device for one), else dropped and
+    /// handed back.
+    fn unplayable(&mut self, block: RenderedAudio) -> Option<RenderedAudio> {
+        let format = BlockFormat {
+            rate: block.sample_rate,
+            channels: block.n_channels as usize,
+        };
+        if self.holds_for_retry() && self.held_format().is_none_or(|held| held == format) {
+            self.pending.push_back((block, 0));
+            return None;
+        }
+        self.dropped_frames += block.n_frames as u64;
+        Some(block)
+    }
+
+    /// The format the blocks held for the retry are in: what it opens the
+    /// device for.
+    fn held_format(&self) -> Option<BlockFormat> {
+        self.pending.front().map(|(block, _)| BlockFormat {
+            rate: block.sample_rate,
+            channels: block.n_channels as usize,
+        })
+    }
+
+    /// The retry, in this epoch, of a device that could not be opened after
+    /// asking for its stream to be built again, now that it is listed: the
+    /// blocks held for it play on it. If it does not open, they are let go.
+    fn retry_held(&mut self, engine: &mut Engine, ctx: &PlayCtx<'_>) {
+        let Some(format) = self.held_format() else {
+            self.reopen_failed = false;
+            return;
+        };
+        self.device_failed = false;
+        self.reopen_failed = false;
+        self.open_device(engine, ctx, format);
+        if self.device.is_none() {
+            engine.recycle(self.release_held());
+        }
+    }
+
+    /// The blocks held for a retry that will not come (the device is not
+    /// listed, or did not open): dropped as for an output that is not
+    /// playing, and handed back. The source is read again.
+    fn release_held(&mut self) -> Vec<RenderedAudio> {
+        self.reopen_failed = false;
+        let held: Vec<(RenderedAudio, usize)> = self.pending.drain(..).collect();
+        held.into_iter()
+            .map(|(block, offset)| {
+                self.drop_unplayed((block.n_frames - offset) as u64);
+                block
+            })
+            .collect()
     }
 
     fn wait_for_room(&self) {
@@ -1810,7 +1902,7 @@ fn start_device(
             mapping,
             device_rate,
             lookahead,
-            keeps_invalidated: false,
+            invalidation_deferred: false,
         },
         pace_limit,
     ))
@@ -2606,8 +2698,9 @@ fn push_blocks(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>, blocks: V
         }
         let Some(device) = ep.device.as_mut().filter(|d| d.format == format) else {
             // No output to play it on (it could not be opened).
-            ep.dropped_frames += frames;
-            done.push(block);
+            if let Some(block) = ep.unplayable(block) {
+                done.push(block);
+            }
             continue;
         };
         if ep.paced {
@@ -2723,6 +2816,92 @@ mod tests {
             sample_pos: 0,
             input_pts_us: None,
         }
+    }
+
+    /// A device that keeps asking for its stream to be built again is
+    /// followed up to the limit, then waits, and is followed again as soon as
+    /// the oldest rebuild leaves the window: never kept on the old stream for
+    /// good (a stream whose callback stopped stays invalidated, so this
+    /// reaches it too).
+    #[test]
+    fn a_device_asking_too_often_is_followed_again_once_the_window_has_room() {
+        let start = Instant::now();
+        let secs = Duration::from_secs;
+        let mut reopens = Vec::new();
+        for i in 0..INVALIDATION_REOPENS as u64 {
+            assert!(invalidation_reopen_allowed(&mut reopens, start + secs(i)));
+        }
+        for later in [3, 10, 29] {
+            assert!(
+                !invalidation_reopen_allowed(&mut reopens, start + secs(later)),
+                "{later} s"
+            );
+        }
+        // The first rebuild leaves the window: the waiting request is
+        // followed, and counted in.
+        assert!(invalidation_reopen_allowed(
+            &mut reopens,
+            start + INVALIDATION_WINDOW
+        ));
+        assert!(!invalidation_reopen_allowed(
+            &mut reopens,
+            start + INVALIDATION_WINDOW
+        ));
+        assert!(invalidation_reopen_allowed(
+            &mut reopens,
+            start + INVALIDATION_WINDOW + secs(1)
+        ));
+    }
+
+    /// While a device that could not be opened again after asking for its
+    /// stream to be rebuilt waits for its retry, a paced source's blocks
+    /// wait with it (and the source, since nothing more is read while blocks
+    /// wait); a source on its own clock drops them, as before. Blocks held
+    /// for a retry that does not come are dropped as unplayed.
+    #[test]
+    fn a_paced_source_waits_for_the_retry_and_a_live_one_does_not() {
+        let mut paced = Epoch::new(EpochKind::Stream, None);
+        paced.paced = true;
+        paced.device_failed = true;
+        paced.reopen_failed = true;
+        assert!(paced.holds_for_retry());
+        assert!(paced.unplayable(block(256, 0.0)).is_none());
+        assert!(paced.unplayable(block(256, 256.0)).is_none());
+        assert_eq!(paced.pending.len(), 2);
+        assert_eq!(paced.dropped_frames, 0);
+        // Not in the held blocks' format: the device is opened for theirs.
+        let mono = RenderedAudio {
+            n_channels: 1,
+            samples: vec![0.0; 64],
+            n_frames: 64,
+            ..block(64, 0.0)
+        };
+        assert!(paced.unplayable(mono).is_some());
+        assert_eq!(paced.pending.len(), 2);
+        assert_eq!(paced.dropped_frames, 64);
+        // What the retry opens the device for.
+        assert_eq!(
+            paced.held_format(),
+            Some(BlockFormat {
+                rate: 48_000,
+                channels: 2
+            })
+        );
+        // The device is not listed at the retry: let go.
+        let released = paced.release_held();
+        assert_eq!(released.len(), 2);
+        assert!(paced.pending.is_empty());
+        assert_eq!(paced.dropped_frames, 64 + 512);
+        assert!(!paced.holds_for_retry());
+        assert!(paced.unplayable(block(256, 512.0)).is_some());
+
+        let mut live = Epoch::new(EpochKind::Stream, None);
+        live.device_failed = true;
+        live.reopen_failed = true;
+        assert!(!live.holds_for_retry());
+        assert!(live.unplayable(block(256, 0.0)).is_some());
+        assert_eq!(live.dropped_frames, 256);
+        assert!(live.pending.is_empty());
     }
 
     /// A paced source's blocks go into the ring up to the level it keeps
