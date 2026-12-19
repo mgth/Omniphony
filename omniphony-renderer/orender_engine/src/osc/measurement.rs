@@ -432,7 +432,10 @@ impl Service {
         for (setting, index) in settings.iter().zip(indices) {
             let params = live.speakers.entry(index as usize).or_default();
             let gain = renderer::live_params::speaker_gain_linear(setting.gain_db);
-            calibrated |= params.gain != gain || params.delay_ms != setting.delay_ms;
+            // Compared as the snapshot shows it: a gain read back in dB
+            // and sent again unchanged need not come back bit-identical.
+            calibrated |= (gain_db(params.gain) - setting.gain_db).abs() > 1e-3
+                || params.delay_ms != setting.delay_ms;
             params.gain = gain;
             params.delay_ms = setting.delay_ms;
         }

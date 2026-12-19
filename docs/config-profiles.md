@@ -134,10 +134,11 @@ the previous layout.
 **Stand-in layout.** A start reads the host's own layout file if it has one
 (the command line passes the section's `speaker_layout` link as that file),
 else the section as a switch reads it: its embedded layout, else its link,
-else 7.1.4. A start does not refuse a link that does not load: the embedded
-host (mpv) comes up on 7.1.4 rather than not at all, and the decoder-less
-runtime (`orender_engine::degraded`), which exists to report an error, does
-the same for the host's own file. That 7.1.4, shown for a file that did not
+else 7.1.4. A command-line start refuses a layout file that does not load.
+The embedded host (mpv), which passes no file of its own, comes up on 7.1.4
+when the section's link does not load, rather than not at all; the
+decoder-less runtime (`orender_engine::degraded`), which exists to report an
+error, does the same for any file that does not load. That 7.1.4, shown for a file that did not
 load over a section that embeds no layout, is a stand-in, not configuration
 (`renderer::live_params::SubstituteLayout`); the section's own layout playing
 instead is that section's, saved as ever. While a stand-in is in use, a Save,

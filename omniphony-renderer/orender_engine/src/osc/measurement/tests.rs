@@ -1864,7 +1864,7 @@ mod stand_in_layout {
         };
         assert_eq!(control.layout_substitute(), None);
 
-        // The same values again are no edit.
+        // The values the snapshot shows, sent back, are no edit.
         control.set_layout_substitute(Some(SubstituteLayout {
             link: Some("room.yaml".into()),
             reason: "did not load".into(),
@@ -1875,7 +1875,15 @@ mod stand_in_layout {
             3,
             Command::SetOutputs {
                 expected_revision: after.revision.clone(),
-                settings: vec![setting(1.5)],
+                settings: after
+                    .outputs
+                    .iter()
+                    .map(|o| OutputSetting {
+                        output_id: o.id.clone(),
+                        gain_db: o.gain_db,
+                        delay_ms: o.delay_ms,
+                    })
+                    .collect(),
             },
             Instant::now(),
         );
