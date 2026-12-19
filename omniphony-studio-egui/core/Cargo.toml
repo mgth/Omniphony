@@ -74,7 +74,7 @@ mgth-i18n = { git = "https://github.com/mgth/mgth-toolbox.git", rev = "1547da1c2
 # dependency, which is exactly how this went unnoticed — nothing built the core
 # for Windows until it became that host's dependency.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
@@ -91,4 +91,4 @@ libc = "0.2"
 [dev-dependencies]
 # A self-signed certificate for the engine's side of `osc::secure`'s tests,
 # and a throwaway CA and server certificate for host::https's.
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

@@ -129,7 +129,7 @@ pub fn narrow_legacy_fifo(file: &File, path: &Path) -> Result<bool> {
 fn create_named_pipe_server(pipe_name: &str) -> Result<isize> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE,
         OPEN_EXISTING,
@@ -155,7 +155,7 @@ fn create_named_pipe_server(pipe_name: &str) -> Result<isize> {
             None,
             OPEN_EXISTING,
             FILE_FLAG_OVERLAPPED, // overlapped mode for interruptible reads
-            HANDLE::default(),
+            None,
         )
     };
 
@@ -171,7 +171,8 @@ fn create_named_pipe_server(pipe_name: &str) -> Result<isize> {
         }
     };
 
-    Ok(handle.0)
+    // HANDLE wraps a pointer; callers keep handles as isize (see shutdown.rs).
+    Ok(handle.0 as isize)
 }
 
 /// The input pipe's security descriptor, in SDDL: a protected DACL giving
@@ -211,11 +212,12 @@ fn pipe_max_instances(service: bool) -> u32 {
 /// NUL-terminated), not connected yet.
 #[cfg(windows)]
 fn create_pipe_instance(wide_name: &[u16]) -> Result<windows::Win32::Foundation::HANDLE> {
-    use windows::Win32::Foundation::{BOOL, INVALID_HANDLE_VALUE};
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
     use windows::Win32::System::Pipes::{CreateNamedPipeW, NAMED_PIPE_MODE};
+    use windows::core::BOOL;
     use windows::core::PCWSTR;
 
     // dwOpenMode = PIPE_ACCESS_INBOUND (0x1) | FILE_FLAG_OVERLAPPED (0x40000000)
@@ -252,7 +254,9 @@ fn create_pipe_instance(wide_name: &[u16]) -> Result<windows::Win32::Foundation:
     impl Drop for LocalDescriptor {
         fn drop(&mut self) {
             unsafe {
-                windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(self.0.0));
+                windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+                    self.0.0,
+                )));
             }
         }
     }
@@ -333,7 +337,6 @@ impl NamedPipeSource {
     /// buffer. Writers can connect from then on.
     pub fn create(name: &str, chunk: usize) -> Result<Self> {
         use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Foundation::BOOL;
         use windows::Win32::System::Threading::CreateEventW;
 
         let wide: Vec<u16> = std::ffi::OsStr::new(name)
@@ -342,7 +345,7 @@ impl NamedPipeSource {
             .collect();
         let handle = create_pipe_instance(&wide)?;
         // Manual-reset: it stays signaled until the next operation starts.
-        let event = unsafe { CreateEventW(None, BOOL(1), BOOL(0), windows::core::PCWSTR::null()) }
+        let event = unsafe { CreateEventW(None, true, false, windows::core::PCWSTR::null()) }
             .map_err(|e| {
                 unsafe {
                     let _ = windows::Win32::Foundation::CloseHandle(handle);
@@ -384,7 +387,7 @@ impl NamedPipeSource {
     /// with `n > 0`, or `None` when nothing came (no writer yet, a writer
     /// that left, a writer that is silent).
     pub fn read(&mut self, out: &mut [u8], timeout_ms: u32) -> Option<usize> {
-        use windows::Win32::Foundation::{BOOL, GetLastError};
+        use windows::Win32::Foundation::GetLastError;
         use windows::Win32::Storage::FileSystem::ReadFile;
         use windows::Win32::System::IO::GetOverlappedResult;
         use windows::Win32::System::Pipes::ConnectNamedPipe;
@@ -429,12 +432,7 @@ impl NamedPipeSource {
                     let mut transferred = 0u32;
                     // SAFETY: the operation on `overlapped` has completed.
                     let done = unsafe {
-                        GetOverlappedResult(
-                            self.handle,
-                            &*self.overlapped,
-                            &mut transferred,
-                            BOOL(0),
-                        )
+                        GetOverlappedResult(self.handle, &*self.overlapped, &mut transferred, false)
                     };
                     let was_reading = self.state == PipeState::Reading;
                     match done {
@@ -493,7 +491,7 @@ impl NamedPipeSource {
 #[cfg(windows)]
 impl Drop for NamedPipeSource {
     fn drop(&mut self) {
-        use windows::Win32::Foundation::{BOOL, CloseHandle};
+        use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
         // SAFETY: our handles; a pending operation is cancelled and waited
         // for before the OVERLAPPED and the buffer it writes to are freed.
@@ -501,8 +499,7 @@ impl Drop for NamedPipeSource {
             if matches!(self.state, PipeState::Connecting | PipeState::Reading) {
                 let _ = CancelIoEx(self.handle, Some(&*self.overlapped));
                 let mut transferred = 0u32;
-                let _ =
-                    GetOverlappedResult(self.handle, &*self.overlapped, &mut transferred, BOOL(1));
+                let _ = GetOverlappedResult(self.handle, &*self.overlapped, &mut transferred, true);
             }
             let _ = CloseHandle(self.handle);
             let _ = CloseHandle(self.event);
@@ -578,7 +575,7 @@ mod pipe_tests {
 fn create_new_pipe_server_overlapped(
     wide_name: &[u16],
 ) -> Result<windows::Win32::Foundation::HANDLE> {
-    use windows::Win32::Foundation::{BOOL, GetLastError, HANDLE};
+    use windows::Win32::Foundation::{GetLastError, HANDLE};
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::Pipes::ConnectNamedPipe;
     use windows::Win32::System::Threading::{
@@ -594,12 +591,13 @@ fn create_new_pipe_server_overlapped(
     const ERROR_OPERATION_ABORTED: u32 = 995;
     const WAIT_OBJECT_0: u32 = 0x0000_0000;
 
-    let shutdown_event = HANDLE(crate::ShutdownHandle::current_shutdown_event());
+    let shutdown_event =
+        HANDLE(crate::ShutdownHandle::current_shutdown_event() as *mut std::ffi::c_void);
     let io_event = unsafe {
         CreateEventW(
             None,
-            BOOL(1), // manual-reset
-            BOOL(0), // not signaled
+            true,  // manual-reset
+            false, // not signaled
             windows::core::PCWSTR::null(),
         )
         .map_err(|e| anyhow::anyhow!("CreateEventW failed during pipe connect: {e}"))?
@@ -630,14 +628,14 @@ fn create_new_pipe_server_overlapped(
         }
 
         let handles = [io_event, shutdown_event];
-        let wait = unsafe { WaitForMultipleObjects(&handles, BOOL(0), INFINITE).0 };
+        let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE).0 };
         match wait {
             n if n == WAIT_OBJECT_0 => {}
             n if n == WAIT_OBJECT_0 + 1 => {
                 unsafe {
                     let _ = CancelIoEx(handle, Some(&overlapped));
                     let mut dummy = 0u32;
-                    let _ = GetOverlappedResult(handle, &overlapped, &mut dummy, BOOL(1));
+                    let _ = GetOverlappedResult(handle, &overlapped, &mut dummy, true);
                 }
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
@@ -653,7 +651,7 @@ fn create_new_pipe_server_overlapped(
         }
 
         let mut transferred = 0u32;
-        match unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, BOOL(0)) } {
+        match unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, false) } {
             Ok(()) => Ok(()),
             Err(_) => {
                 let err = unsafe { GetLastError().0 };
@@ -1071,7 +1069,7 @@ impl InputReader {
             return self.process_chunks(chunk_size, callback);
         };
 
-        use windows::Win32::Foundation::{BOOL, CloseHandle, GetLastError, HANDLE};
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
         use windows::Win32::Storage::FileSystem::ReadFile;
         use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
         use windows::Win32::System::Threading::{
@@ -1089,16 +1087,16 @@ impl InputReader {
         const WAIT_OBJECT_0: u32 = 0x0000_0000;
         const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 
-        let pipe_handle = HANDLE(raw_handle);
-        let sd_handle = HANDLE(shutdown_event);
+        let pipe_handle = HANDLE(raw_handle as *mut std::ffi::c_void);
+        let sd_handle = HANDLE(shutdown_event as *mut std::ffi::c_void);
 
         // Manual-reset event for I/O completion notification.
         // We reset it explicitly before each ReadFile call.
         let io_event = unsafe {
             CreateEventW(
                 None,
-                BOOL(1), // manual-reset
-                BOOL(0), // not signaled
+                true,  // manual-reset
+                false, // not signaled
                 windows::core::PCWSTR::null(),
             )
             .map_err(|e| anyhow::anyhow!("CreateEventW failed: {e}"))?
@@ -1147,7 +1145,7 @@ impl InputReader {
                 if last_err == ERROR_IO_PENDING {
                     // Async: wait for I/O completion OR shutdown signal.
                     let handles = [io_event, sd_handle];
-                    let wait = unsafe { WaitForMultipleObjects(&handles, BOOL(0), INFINITE).0 };
+                    let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE).0 };
 
                     match wait {
                         // io_event signaled — I/O completed.
@@ -1163,7 +1161,7 @@ impl InputReader {
                                     pipe_handle,
                                     &overlapped,
                                     &mut dummy,
-                                    BOOL(1), // bWait = TRUE
+                                    true, // bWait = TRUE
                                 );
                             }
                             break;
@@ -1179,7 +1177,7 @@ impl InputReader {
                 // Collect the transferred byte count.
                 let mut transferred = 0u32;
                 match unsafe {
-                    GetOverlappedResult(pipe_handle, &overlapped, &mut transferred, BOOL(0))
+                    GetOverlappedResult(pipe_handle, &overlapped, &mut transferred, false)
                 } {
                     Ok(()) => {}
                     Err(_) => {
@@ -1229,7 +1227,7 @@ impl Drop for InputReader {
             if h != 0 {
                 unsafe {
                     let _ = windows::Win32::Foundation::CloseHandle(
-                        windows::Win32::Foundation::HANDLE(h),
+                        windows::Win32::Foundation::HANDLE(h as *mut std::ffi::c_void),
                     );
                 }
             }
