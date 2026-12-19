@@ -16,6 +16,7 @@ pub mod json_store;
 pub mod mpv_bridge;
 pub mod peak_hold;
 pub mod process;
+pub mod room_metres;
 pub mod runtime;
 pub mod runtime_env;
 pub mod services;

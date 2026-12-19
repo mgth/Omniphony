@@ -56,7 +56,9 @@ fn main() -> anyhow::Result<()> {
             };
             let _node = core.create_object::<pw::node::Node>("adapter", &props)?;
             while !stop.load(Ordering::Relaxed) {
-                mainloop.loop_().iterate(Duration::from_millis(100));
+                mainloop
+                    .loop_()
+                    .iterate(pipewire::loop_::Timeout::Finite(Duration::from_millis(100)));
             }
             Ok(())
         })

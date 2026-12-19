@@ -77,7 +77,7 @@ resources = [
 [package.metadata.packager.deb]
 # What `orender` links (PipeWire) and what the Studio dlopens at runtime
 # (Vulkan through wgpu, Wayland or X11 through winit). PipeWire >= 0.3.65 is
-# pipewire-rs 0.9's floor; Ubuntu 22.04's own 0.3.48 is too old.
+# Omniphony's supported minimum; Ubuntu 22.04's own 0.3.48 is too old.
 depends = [
     "libpipewire-0.3-0 (>= 0.3.65)",
     # D-Bus: the head-tracker helper's Bluetooth source (BlueZ), and the file
