@@ -700,6 +700,14 @@ impl Engine {
         // Client-visible profiles view (active name + list), applied to the
         // control below once it exists; see docs/config-profiles.md.
         let profiles_info = loaded_cfg.as_ref().map(Config::profiles_info);
+        // Whether the config actually loaded, from the config this host runs
+        // and whether it came from a live handoff, as the decoder-less runtime
+        // takes it (`seed_host_state`): never a second look at the process's
+        // cached handoff, which can have changed since the host's read.
+        let load_status = config_yaml_path.map(|path| match loaded_cfg.as_ref() {
+            Some(cfg) => renderer::config::live_load_status(path, cfg, live_restored),
+            None => Config::load_status(path),
+        });
         let mut render_cfg = loaded_cfg.and_then(|c| c.render);
 
         let layout = if let Some(p) = speaker_layout_path {
@@ -797,7 +805,7 @@ impl Engine {
             // Surfaced in Studio's About to catch host config mismatches. A
             // restored sidecar that was the previous instance's fallback
             // keeps parse_error, whatever the file now holds.
-            let status = renderer::config::boot_load_status(path);
+            let status = load_status.unwrap_or_else(|| Config::load_status(path));
             match status {
                 renderer::config::ConfigLoadStatus::Loaded => {}
                 renderer::config::ConfigLoadStatus::NewerSchema => log::warn!(
