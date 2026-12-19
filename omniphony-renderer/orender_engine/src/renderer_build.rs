@@ -737,8 +737,13 @@ pub fn seed_host_state(control: &RendererControl, seed: &HostStateSeed<'_>) {
                 .to_string(),
         ));
         // Client-visible profiles view (active name + list); see
-        // docs/config-profiles.md.
-        control.set_profiles_info(renderer::config::Config::load_or_default(path).profiles_info());
+        // docs/config-profiles.md. The active one is the profile this host
+        // runs, the handed-over state's when it restored one, which every
+        // later write lands in.
+        control.set_profiles_info(
+            renderer::config::Config::load_or_default(path)
+                .profiles_info_running(&renderer::config::running_profile_name(path)),
+        );
     }
     // Declared before the seed, which falls back to it; a later profile
     // switch, which replays the same seed, falls back to it too.

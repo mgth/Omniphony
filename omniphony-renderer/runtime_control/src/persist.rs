@@ -22,6 +22,11 @@ fn round6(v: f32) -> f32 {
 /// the optional host handler (e.g. `host_audio::HostAudio`) appends its own
 /// fields (output device, live input, latency target and its loop) via
 /// [`HostControlHandler::amend_saved_config`] before the file is written.
+///
+/// The state is written under the profile the engine runs
+/// ([`load_for_write`]): into `render` when the file has that profile
+/// active, into its `profiles` entry otherwise (made if the file has none),
+/// and the file's active profile and its `render` are then left as they are.
 pub fn save_live_config(
     control: &Arc<RendererControl>,
     host: Option<&dyn HostControlHandler>,
@@ -35,9 +40,9 @@ pub fn save_live_config(
     };
 
     refuse_live_state_from_defaults(control, &path)?;
-    let mut config = renderer::config::Config::load_for_update(&path)?;
+    let (mut config, running) = load_for_write(control, &path)?;
     write_inline_filters(control, &path)?;
-    store_live_into_config(control, host, &mut config);
+    store_live_into_render(control, host, config.profile_render_or_new(&running));
     // A deliberate save supersedes any pending live-handoff overlay.
     commit_config(&path, &config)?;
     control.mark_clean();
@@ -197,6 +202,41 @@ fn file_stem(name: &str) -> String {
     }
 }
 
+/// Load `path` for a write by this engine ([`renderer::config::Config::load_for_update`])
+/// and name the profile the write lands in: the one the engine runs
+/// ([`RendererControl::running_profile`]), whichever profile the file has
+/// active (docs/persistence-policy.md, "Which profile a write lands in").
+pub fn load_for_write(
+    control: &RendererControl,
+    path: &Path,
+) -> Result<(renderer::config::Config, String)> {
+    let mut config = renderer::config::Config::load_for_update(path)?;
+    let running = running_profile_in(&mut config, path, control.running_profile());
+    Ok((config, running))
+}
+
+/// The profile a write by an engine running `running` lands in, `config`
+/// being what `path` holds now. A control no host seeded runs no profile of
+/// its own and follows the file's active one. A file that does not exist
+/// has no active profile of its own to leave alone: the file the write makes
+/// is the running profile's, active under its name, and not a `default`
+/// profile on built-in defaults with the running one beside it.
+fn running_profile_in(
+    config: &mut renderer::config::Config,
+    path: &Path,
+    running: Option<String>,
+) -> String {
+    match running {
+        Some(running) => {
+            if !path.exists() {
+                config.active_profile = Some(running.clone());
+            }
+            running
+        }
+        None => config.active_profile_name().to_string(),
+    }
+}
+
 /// Refuse to write the live state over `path` while it is the defaults the
 /// engine fell back to because the file failed to parse when it was loaded
 /// (`config_status = parse_error`). Parsing the file again at write time is
@@ -223,6 +263,12 @@ fn refuse_live_state_from_defaults(control: &RendererControl, path: &Path) -> Re
 /// persistent config. A base that fails to parse is read as defaults here:
 /// the sidecar then carries what the engine is actually running on, and
 /// `out_path` is never the base itself.
+///
+/// The sidecar is the running profile's ([`load_for_write`]): it names that
+/// profile active and its `render` is the live state over that profile's
+/// section of the base, whichever profile the base has active (kept as its
+/// `profiles` entry), so that the next instance runs, and saves, the profile
+/// this one ran ([`renderer::config::Config::seat_profile`]).
 pub fn save_live_config_to_path(
     control: &Arc<RendererControl>,
     host: Option<&dyn HostControlHandler>,
@@ -230,6 +276,8 @@ pub fn save_live_config_to_path(
     out_path: &std::path::Path,
 ) -> Result<()> {
     let mut config = renderer::config::Config::load_or_default(base_path);
+    let running = running_profile_in(&mut config, base_path, control.running_profile());
+    config.seat_profile(&running);
     store_live_into_config(control, host, &mut config);
     // The next instance reads `config_status` from the file, which the user
     // may have fixed meanwhile: tell it this state is still the fallback.
@@ -250,8 +298,23 @@ pub fn store_live_into_config(
     host: Option<&dyn HostControlHandler>,
     config: &mut renderer::config::Config,
 ) {
+    store_live_into_render(
+        control,
+        host,
+        config.render.get_or_insert_with(Default::default),
+    );
+}
+
+/// [`store_live_into_config`] into `render`, the section of the profile the
+/// live state is written to: the running profile's
+/// ([`renderer::config::Config::profile_render_or_new`]), which the file may
+/// keep under `profiles` rather than in `render`.
+pub fn store_live_into_render(
+    control: &Arc<RendererControl>,
+    host: Option<&dyn HostControlHandler>,
+    render: &mut RenderConfig,
+) {
     let live = control.live.read();
-    let render = config.render.get_or_insert_with(Default::default);
     render.set_bridges(&control.bridge_paths());
     render.input_pipe = control
         .input_path()
@@ -437,7 +500,8 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) {
     let Some(path) = control.config_path() else {
         return;
     };
-    persist_render_fields_to_path(&path, |render| {
+    let running = control.running_profile();
+    persist_render_fields_to_path(&path, running.as_deref(), |render| {
         let live = control.live.read();
         for op in ops {
             match op.store {
@@ -455,14 +519,43 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) {
 /// config's flattened `extra`) and save it. Best-effort; logs on error, and
 /// leaves a file that fails to parse untouched.
 ///
+/// `running` is the profile the writing engine runs
+/// ([`RendererControl::running_profile`]; `None` follows the file's active
+/// one): the fields go into that profile's section, `render` or its
+/// `profiles` entry. A file that has no such profile is left as it is — the
+/// value stays in the live state, and the Save, which makes the profile,
+/// writes it — while a file that does not exist is made, as that profile's.
+/// A pending overlay is amended only when it is that profile's.
+///
 /// The same fields are written into a pending live-handoff overlay, if there
 /// is one, rather than discarding it: the overlay holds the *other* edits the
 /// user has not saved yet, which a one-field write must neither commit nor
 /// throw away, and amending it keeps its stale copy of this field from
 /// reverting the write on the next boot.
-pub fn persist_render_fields_to_path(path: &Path, store: impl Fn(&mut RenderConfig)) {
-    let written = renderer::config::Config::load_for_update(path).and_then(|mut config| {
-        store(config.render.get_or_insert_with(Default::default));
+pub fn persist_render_fields_to_path(
+    path: &Path,
+    running: Option<&str>,
+    store: impl Fn(&mut RenderConfig),
+) {
+    let loaded = renderer::config::Config::load_for_update(path);
+    // The profile written, in the file and in a pending overlay alike; only
+    // an unseeded write over a file that does not load names none.
+    let profile = running.map(str::to_string).or_else(|| {
+        loaded
+            .as_ref()
+            .ok()
+            .map(|config| config.active_profile_name().to_string())
+    });
+    let written = loaded.and_then(|mut config| {
+        let name = running_profile_in(&mut config, path, running.map(str::to_string));
+        let Some(render) = config.profile_render_mut(&name) else {
+            log::debug!(
+                "{} has no profile '{name}': the live change waits for the Save",
+                path.display()
+            );
+            return Ok(());
+        };
+        store(render);
         // No `.bak`: a view write must not rotate away the file as it was
         // before the last Save, and it runs on the OSC thread.
         config.save_without_backup(path)
@@ -471,7 +564,13 @@ pub fn persist_render_fields_to_path(path: &Path, store: impl Fn(&mut RenderConf
         log::warn!("failed to persist a live change to {}: {e}", path.display());
     }
     renderer::config::amend_live_overlay(path, |overlay| {
-        store(overlay.render.get_or_insert_with(Default::default));
+        // An overlay is one profile's unsaved state, in its `render`.
+        if profile
+            .as_deref()
+            .is_none_or(|name| overlay.active_profile_name() == name)
+        {
+            store(overlay.render.get_or_insert_with(Default::default));
+        }
     });
 }
 
@@ -663,7 +762,7 @@ mod tests {
         assert!(err.to_string().contains("left untouched"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
 
-        persist_render_fields_to_path(&path, |render| render.output_file = Some("x".into()));
+        persist_render_fields_to_path(&path, None, |render| render.output_file = Some("x".into()));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
         assert!(!renderer::config::backup_path(&path).exists());
     }
@@ -809,7 +908,7 @@ mod tests {
             .err()
             .expect("save refused");
         assert!(err.to_string().contains("newer Omniphony"), "{err}");
-        persist_render_fields_to_path(&path, |render| render.output_file = Some("x".into()));
+        persist_render_fields_to_path(&path, None, |render| render.output_file = Some("x".into()));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
     }
 
@@ -830,7 +929,7 @@ mod tests {
             before_save
         );
 
-        persist_render_fields_to_path(&path, |render| render.output_file = Some("x".into()));
+        persist_render_fields_to_path(&path, None, |render| render.output_file = Some("x".into()));
         let saved = renderer::config::Config::load(&path).unwrap();
         assert_eq!(saved.render.unwrap().output_file.as_deref(), Some("x"));
         assert_eq!(
@@ -927,7 +1026,7 @@ mod tests {
         let sidecar = renderer::config::live_sidecar_path(&path);
         std::fs::write(&sidecar, "render:\n  crossover_type: fir\n").unwrap();
 
-        persist_render_fields_to_path(&path, |render| {
+        persist_render_fields_to_path(&path, None, |render| {
             renderer::options::store::surround_placement(render, SurroundPlacement::Back)
         });
 
@@ -1021,7 +1120,7 @@ mod tests {
         )
         .unwrap();
 
-        persist_render_fields_to_path(&path, |render| {
+        persist_render_fields_to_path(&path, None, |render| {
             renderer::options::store::surround_placement(render, SurroundPlacement::Side)
         });
 
@@ -1044,5 +1143,376 @@ mod tests {
             .and_then(|render| render.options.surround_placement)
             .unwrap_or(SurroundPlacement::Side);
         assert_eq!(placement, SurroundPlacement::Side);
+    }
+
+    /// A running engine writes the profile it runs, whichever profile the
+    /// file has active (docs/persistence-policy.md, "Which profile a write
+    /// lands in"; mgth/Omniphony#935): the Save, the handoff and every
+    /// targeted write, with the file active on another profile, without the
+    /// running one, and on the running one.
+    mod running_profile {
+        use super::*;
+        use renderer::config::{Config, live_sidecar_path};
+        use renderer::live_params::{ProfilesInfo, SurroundPlacement};
+
+        /// `config.yaml` with the profiles `a` and `b`, `active` the active
+        /// one, as a build that knows profiles leaves it (the active one
+        /// mirrored). Each section names itself in its output file and in a
+        /// key this build does not model; `with_a: false` leaves `a` out.
+        fn two_profile_file(
+            tag: &str,
+            active: &str,
+            with_a: bool,
+        ) -> (renderer::test_support::TempDir, PathBuf) {
+            let (dir, path) = temp_config_path(&format!("running-{tag}"));
+            let section = |name: &str, pad: &str| {
+                format!("{pad}output_file: of_{name}\n{pad}future_key: of_{name}\n")
+            };
+            let mut text = format!(
+                "top_level_future: kept\nactive_profile: {active}\nrender:\n{}profiles:\n",
+                section(active, "  ")
+            );
+            for name in ["a", "b"] {
+                if name != active && (name == "b" || with_a) {
+                    text.push_str(&format!("  {name}:\n{}", section(name, "    ")));
+                }
+            }
+            std::fs::write(&path, text).unwrap();
+            Config::load(&path).unwrap().save(&path).unwrap();
+            let _ = std::fs::remove_file(renderer::config::backup_path(&path));
+            (dir, path)
+        }
+
+        /// Profile `name`'s section as the file holds it: `render` for the
+        /// active one, its `profiles` entry otherwise.
+        fn section(config: &Config, name: &str) -> Option<RenderConfig> {
+            if config.active_profile_name() == name {
+                config.render.clone()
+            } else {
+                config.profiles.get(name).cloned()
+            }
+        }
+
+        fn yaml(render: Option<RenderConfig>) -> String {
+            serde_yaml_ng::to_string(&render.expect("section present")).unwrap()
+        }
+
+        /// The file still has the active profile it had, and profile `b` is
+        /// as it was: its section, its mirror, and the top-level key this
+        /// build does not model.
+        fn assert_b_untouched(path: &Path, before: &Config) -> Config {
+            let after = Config::load(path).expect("the file still parses");
+            assert_eq!(after.active_profile_name(), before.active_profile_name());
+            assert_eq!(
+                yaml(section(&after, "b")),
+                yaml(section(before, "b")),
+                "profile b changed"
+            );
+            assert_eq!(
+                yaml(after.profiles.get("b").cloned()),
+                yaml(before.profiles.get("b").cloned()),
+                "the mirror of profile b changed"
+            );
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(text.contains("top_level_future: kept"), "{text}");
+            after
+        }
+
+        /// A control running `profile` of the file at `path`, as a host
+        /// seeds it, with one unsaved edit: surround placement `back`.
+        fn running(path: &Path, profile: &str) -> Arc<RendererControl> {
+            let control = crate::test_support::fixture_control();
+            control.set_config_path(path.to_path_buf());
+            control.set_profiles_info(ProfilesInfo {
+                active: profile.to_string(),
+                names: vec!["a".into(), "b".into()],
+            });
+            control.live.write().options.surround_placement = SurroundPlacement::Back;
+            control.mark_dirty();
+            control
+        }
+
+        fn placement(render: &RenderConfig) -> Option<SurroundPlacement> {
+            render.options.surround_placement
+        }
+
+        fn own_key(render: &RenderConfig) -> Option<String> {
+            render
+                .extra
+                .get("future_key")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        }
+
+        /// Running `a` over a file active on `b`, the Save writes `a`'s
+        /// section, keeps `a`'s own keys, and leaves `b` and the file's
+        /// active profile alone.
+        #[test]
+        fn the_save_writes_the_running_profile_not_the_files_active_one() {
+            let (_dir, path) = two_profile_file("save", "b", true);
+            let before = Config::load(&path).unwrap();
+            let control = running(&path, "a");
+
+            save_live_config(&control, None).expect("save");
+
+            let after = assert_b_untouched(&path, &before);
+            let a = section(&after, "a").expect("a kept");
+            assert_eq!(placement(&a), Some(SurroundPlacement::Back));
+            assert_eq!(a.output_file.as_deref(), Some("of_a"));
+            assert_eq!(own_key(&a).as_deref(), Some("of_a"));
+            assert!(
+                !control
+                    .config_dirty
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
+        }
+
+        /// A running profile the file does not have is made by the Save,
+        /// from what a new file starts from and nothing of the file's
+        /// active profile.
+        #[test]
+        fn the_save_makes_a_running_profile_the_file_lacks() {
+            let (_dir, path) = two_profile_file("save-absent", "b", false);
+            let before = Config::load(&path).unwrap();
+            let control = running(&path, "a");
+
+            save_live_config(&control, None).expect("save");
+
+            let after = assert_b_untouched(&path, &before);
+            let a = section(&after, "a").expect("a made");
+            assert_eq!(placement(&a), Some(SurroundPlacement::Back));
+            assert_eq!(a.osc, Some(true), "a new file's OSC state");
+            assert_eq!(a.output_file, None, "nothing of b");
+            assert_eq!(own_key(&a), None, "nothing of b");
+        }
+
+        /// A file that does not exist (any more) is made as the running
+        /// profile's, by the Save and by a targeted write alike: active
+        /// under its name, not a `default` profile beside it.
+        #[test]
+        fn a_missing_file_is_made_as_the_running_profiles() {
+            for targeted in [false, true] {
+                let (_dir, path) = two_profile_file(&format!("missing-{targeted}"), "b", true);
+                std::fs::remove_file(&path).unwrap();
+                let control = running(&path, "a");
+                control.set_meter_rate_hz(7.0);
+
+                if targeted {
+                    persist_ops(&control, &[PersistOp::METER_RATE]);
+                } else {
+                    save_live_config(&control, None).expect("save");
+                }
+
+                let made = Config::load(&path).expect("file made");
+                assert_eq!(made.active_profile_name(), "a", "targeted: {targeted}");
+                assert_eq!(made.profile_names(), ["a"], "targeted: {targeted}");
+                let a = made.render.clone().unwrap();
+                assert_eq!(a.meter_rate, Some(7.0), "targeted: {targeted}");
+                assert_eq!(a.osc, Some(true), "a new file's OSC state");
+            }
+        }
+
+        /// With the running profile active in the file, the Save is what it
+        /// was: `render` and its mirror, `b` untouched.
+        #[test]
+        fn the_save_of_the_files_active_profile_is_unchanged() {
+            let (_dir, path) = two_profile_file("save-aligned", "a", true);
+            let before = Config::load(&path).unwrap();
+            let control = running(&path, "a");
+
+            save_live_config(&control, None).expect("save");
+
+            let after = assert_b_untouched(&path, &before);
+            assert_eq!(after.active_profile_name(), "a");
+            let render = after.render.clone().expect("render");
+            assert_eq!(placement(&render), Some(SurroundPlacement::Back));
+            assert_eq!(own_key(&render).as_deref(), Some("of_a"));
+            // The mirror is the same state (only `render` is normalised on
+            // load, so the two are compared by what the Save wrote).
+            let mirror = after.profiles.get("a").expect("mirror");
+            assert_eq!(placement(mirror), Some(SurroundPlacement::Back));
+            assert_eq!(own_key(mirror).as_deref(), Some("of_a"));
+        }
+
+        /// A control no host seeded runs no profile of its own: its Save
+        /// follows the file's active profile, as before.
+        #[test]
+        fn an_unseeded_save_follows_the_files_active_profile() {
+            let (_dir, path) = two_profile_file("save-unseeded", "b", true);
+            let control = crate::test_support::fixture_control();
+            control.set_config_path(path.clone());
+            control.live.write().options.surround_placement = SurroundPlacement::Back;
+
+            save_live_config(&control, None).expect("save");
+
+            let after = Config::load(&path).unwrap();
+            assert_eq!(after.active_profile_name(), "b");
+            let b = after.render.clone().expect("render");
+            assert_eq!(placement(&b), Some(SurroundPlacement::Back));
+            assert_eq!(own_key(&b).as_deref(), Some("of_b"));
+            let a = section(&after, "a").unwrap();
+            assert_eq!(placement(&a), None);
+        }
+
+        /// The handoff is the running profile's: it names `a` active, holds
+        /// the live state over `a`'s section, and keeps the file's `b` as a
+        /// profile, so the next instance runs, and saves, `a`. The file is
+        /// not touched.
+        #[test]
+        fn the_handoff_is_labelled_with_the_running_profile() {
+            for (tag, with_a) in [("handoff", true), ("handoff-absent", false)] {
+                let (_dir, path) = two_profile_file(tag, "b", with_a);
+                let file = std::fs::read(&path).unwrap();
+                let before = Config::load(&path).unwrap();
+                let control = running(&path, "a");
+                let sidecar = live_sidecar_path(&path);
+
+                save_live_config_to_path(&control, None, &path, &sidecar).expect("handoff");
+
+                assert_eq!(std::fs::read(&path).unwrap(), file, "{tag}");
+                let handed = Config::load(&sidecar).unwrap();
+                assert_eq!(handed.active_profile_name(), "a", "{tag}");
+                let a = handed.render.clone().expect("render");
+                assert_eq!(placement(&a), Some(SurroundPlacement::Back), "{tag}");
+                let expected = with_a.then(|| "of_a".to_string());
+                assert_eq!(own_key(&a), expected, "{tag}");
+                assert_eq!(
+                    yaml(handed.profiles.get("b").cloned()),
+                    yaml(section(&before, "b")),
+                    "{tag}: b is the file's"
+                );
+                renderer::config::discard_live_sidecar(&path);
+            }
+        }
+
+        /// The handoff of the file's active profile is what it was.
+        #[test]
+        fn the_handoff_of_the_files_active_profile_is_unchanged() {
+            let (_dir, path) = two_profile_file("handoff-aligned", "a", true);
+            let before = Config::load(&path).unwrap();
+            let control = running(&path, "a");
+            let sidecar = live_sidecar_path(&path);
+
+            save_live_config_to_path(&control, None, &path, &sidecar).expect("handoff");
+
+            let handed = Config::load(&sidecar).unwrap();
+            assert_eq!(handed.active_profile_name(), "a");
+            let render = handed.render.clone().unwrap();
+            assert_eq!(placement(&render), Some(SurroundPlacement::Back));
+            assert_eq!(own_key(&render).as_deref(), Some("of_a"));
+            assert_eq!(
+                yaml(handed.profiles.get("b").cloned()),
+                yaml(section(&before, "b"))
+            );
+            renderer::config::discard_live_sidecar(&path);
+        }
+
+        /// Whether a section holds what a targeted write wrote.
+        type Written = fn(&RenderConfig) -> bool;
+
+        /// Every targeted write, each with a value of its own in the live
+        /// state, and what it writes into a section.
+        fn targeted_writes(control: &RendererControl) -> Vec<(PersistOp, Written)> {
+            let pose = renderer::binaural::HeadPose::from_euler_deg(30.0, 0.0, 0.0);
+            {
+                let mut live = control.live.write();
+                live.binaural.tracking.reference = pose;
+                live.binaural.tracking.axes = pose;
+            }
+            control.set_meter_rate_hz(7.0);
+            control.set_diag_rate_hz(3.0);
+            fn ht(render: &RenderConfig) -> Option<&renderer::config::HeadTrackingConfig> {
+                render
+                    .binaural
+                    .as_ref()
+                    .and_then(|b| b.head_tracking.as_ref())
+            }
+            vec![
+                (PersistOp::HEAD_CENTER, |r| {
+                    ht(r).is_some_and(|h| h.reference_quat.is_some())
+                }),
+                (PersistOp::HEAD_AXES, |r| {
+                    ht(r).is_some_and(|h| h.axes_quat.is_some())
+                }),
+                (PersistOp::METER_RATE, |r| r.meter_rate == Some(7.0)),
+                (PersistOp::DIAG_RATE, |r| r.diag_rate == Some(3.0)),
+            ]
+        }
+
+        /// A recenter, a calibration step and the cadences go to the running
+        /// profile's section, and leave `b` alone; with the running profile
+        /// active in the file, they go to `render` as before.
+        #[test]
+        fn a_targeted_write_goes_to_the_running_profile() {
+            for active in ["b", "a"] {
+                let probe = crate::test_support::fixture_control();
+                for (op, written) in targeted_writes(&probe) {
+                    let (_dir, path) =
+                        two_profile_file(&format!("targeted-{active}-{}", op.what), active, true);
+                    let before = Config::load(&path).unwrap();
+                    let control = running(&path, "a");
+                    targeted_writes(&control);
+
+                    persist_ops(&control, &[op]);
+
+                    let after = assert_b_untouched(&path, &before);
+                    let a = section(&after, "a").unwrap();
+                    assert!(written(&a), "{} not in a (file on {active})", op.what);
+                    assert_eq!(own_key(&a).as_deref(), Some("of_a"));
+                    assert_eq!(placement(&a), None, "only the field: {}", op.what);
+                }
+            }
+        }
+
+        /// A file without the running profile is left as it is by a
+        /// targeted write: the value stays in the live state for the Save,
+        /// which makes the profile.
+        #[test]
+        fn a_targeted_write_waits_for_the_save_without_the_running_profile() {
+            let probe = crate::test_support::fixture_control();
+            for (op, written) in targeted_writes(&probe) {
+                let (_dir, path) =
+                    two_profile_file(&format!("targeted-absent-{}", op.what), "b", false);
+                let file = std::fs::read(&path).unwrap();
+                let control = running(&path, "a");
+                targeted_writes(&control);
+
+                persist_ops(&control, &[op]);
+                assert_eq!(std::fs::read(&path).unwrap(), file, "{}", op.what);
+
+                save_live_config(&control, None).expect("save");
+                let a = section(&Config::load(&path).unwrap(), "a").unwrap();
+                assert!(written(&a), "{} saved", op.what);
+            }
+        }
+
+        /// A pending handoff is one profile's unsaved state: a targeted
+        /// write amends it when it is the running profile's, never another
+        /// profile's.
+        #[test]
+        fn a_targeted_write_amends_only_the_running_profiles_handoff() {
+            for (handoff_of, amended) in [("a", true), ("b", false)] {
+                let (_dir, path) =
+                    two_profile_file(&format!("targeted-handoff-{handoff_of}"), "b", true);
+                let sidecar = live_sidecar_path(&path);
+                let mut handoff = Config::load(&path).unwrap();
+                handoff.active_profile = Some(handoff_of.to_string());
+                handoff.render = section(&handoff, handoff_of);
+                handoff.save_without_backup(&sidecar).unwrap();
+                let pending = std::fs::read(&sidecar).unwrap();
+                let control = running(&path, "a");
+                control.set_meter_rate_hz(7.0);
+
+                persist_ops(&control, &[PersistOp::METER_RATE]);
+
+                if amended {
+                    let handed = Config::load(&sidecar).unwrap();
+                    assert_eq!(handed.render.unwrap().meter_rate, Some(7.0));
+                } else {
+                    assert_eq!(std::fs::read(&sidecar).unwrap(), pending);
+                }
+                renderer::config::discard_live_sidecar(&path);
+            }
+        }
     }
 }

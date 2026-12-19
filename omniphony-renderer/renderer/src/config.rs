@@ -1257,6 +1257,74 @@ impl Config {
         }
     }
 
+    /// [`Config::profiles_info`] for a host running profile `running`, which
+    /// the file may not have active, or not have at all: the view names it
+    /// active, and lists it with the file's profiles.
+    pub fn profiles_info_running(&self, running: &str) -> crate::live_params::ProfilesInfo {
+        let mut names = self.profile_names();
+        if !names.iter().any(|n| n == running) {
+            names.push(running.to_string());
+            names.sort();
+        }
+        crate::live_params::ProfilesInfo {
+            active: running.to_string(),
+            names,
+        }
+    }
+
+    /// Profile `name`'s section of this file: `render` for the active one,
+    /// its `profiles` entry for another. `None` when the file has no such
+    /// profile, or names the active one without a `render`.
+    pub fn profile_render(&self, name: &str) -> Option<&RenderConfig> {
+        if self.active_profile_name() == name {
+            self.render.as_ref()
+        } else {
+            self.profiles.get(name)
+        }
+    }
+
+    /// [`Config::profile_render`] to write into, for a host running profile
+    /// `name` on this file: a live write lands in the profile the host runs,
+    /// which the file may not have active (docs/persistence-policy.md).
+    /// `None` when the file has no profile `name`; the active one always has
+    /// a section, made if the file has none yet.
+    pub fn profile_render_mut(&mut self, name: &str) -> Option<&mut RenderConfig> {
+        if self.active_profile_name() == name {
+            Some(self.render.get_or_insert_with(Default::default))
+        } else {
+            self.profiles.get_mut(name)
+        }
+    }
+
+    /// [`Config::profile_render_mut`] for a write of the whole live state
+    /// (the Save): a profile the file does not have is made, from what a new
+    /// file starts from ([`Config::for_new_file`]) and nothing of the file's
+    /// active profile, which is another setup.
+    pub fn profile_render_or_new(&mut self, name: &str) -> &mut RenderConfig {
+        if self.active_profile_name() == name {
+            return self.render.get_or_insert_with(Default::default);
+        }
+        self.profiles
+            .entry(name.to_string())
+            .or_insert_with(|| Self::for_new_file().render.unwrap_or_default())
+    }
+
+    /// Turn this file, in memory, into what a host running profile `name`
+    /// hands over (the live-handoff sidecar): `render` is `name`'s section
+    /// ([`Config::profile_render_or_new`]) and `active_profile` names it,
+    /// while the profile the file has active stays as its `profiles` entry.
+    /// Nothing changes when the file already has `name` active.
+    pub fn seat_profile(&mut self, name: &str) {
+        if self.active_profile_name() == name {
+            return;
+        }
+        self.render.get_or_insert_with(Default::default);
+        self.sync_active_profile();
+        let render = self.profile_render_or_new(name).clone();
+        self.render = Some(render);
+        self.active_profile = Some(name.to_string());
+    }
+
     /// Mirror the active profile: `render:` is authoritative for the active
     /// profile's content, so keep `profiles[active]` aligned with it. On a
     /// flat legacy file this materialises the implicit `"default"` profile.
@@ -1691,6 +1759,18 @@ static LIVE_OVERLAY: Mutex<BTreeMap<PathBuf, Config>> = Mutex::new(BTreeMap::new
 /// no disk access). Hosts use this to mark the restored state as unsaved.
 pub fn live_overlay_active(config_path: &Path) -> bool {
     LIVE_OVERLAY.lock().unwrap().contains_key(config_path)
+}
+
+/// The profile a host started on `config_path` runs: the handed-over
+/// state's while a live-handoff overlay is active, the file's otherwise
+/// (its implicit `default` when it is missing or fails to parse).
+pub fn running_profile_name(config_path: &Path) -> String {
+    if let Some(cfg) = LIVE_OVERLAY.lock().unwrap().get(config_path) {
+        return cfg.active_profile_name().to_string();
+    }
+    Config::load_or_default(config_path)
+        .active_profile_name()
+        .to_string()
 }
 
 /// The `config_status` a host booting on `config_path` publishes: the file's
