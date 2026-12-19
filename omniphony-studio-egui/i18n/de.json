@@ -230,6 +230,7 @@
   "pairing.revokeHover": "Dieses Gerät vergessen und seine Verbindungen beenden",
   "pairing.revokeConfirm": "Ja, widerrufen",
   "pairing.cancel": "Abbrechen",
+  "pairing.notLocal": "Studio ist mit keiner Engine auf diesem Rechner verbunden. Gekoppelt wird dort: Starten Sie den Renderer auf diesem Rechner oder verbinden Sie Studio mit ihm, dann bietet dieser Abschnitt einen Code an.",
   "pairing.withdraw": "Code zurückziehen",
   "pairing.withdrawHover": "Die Engine vergisst diesen Code: Niemand kann sich mehr damit koppeln",
   "pairing.doneHover": "Den Code nicht mehr anzeigen. Er bleibt gültig, bis er verwendet wird oder abläuft.",

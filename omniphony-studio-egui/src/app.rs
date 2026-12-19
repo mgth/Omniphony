@@ -376,6 +376,12 @@ impl StudioSpike {
         let mut layout = prefs.side_panels;
         layout.clamp_all(cc.egui_ctx.content_rect().width().max(800.0));
         prefs.side_panels = layout;
+        // Launched to pair a device: the panel that holds the section shows,
+        // for this launch. The prefs keep the panel as the user left it,
+        // unless they change it now.
+        if args.pair_device {
+            layout.left.collapsed = false;
+        }
         // The OSC form starts from the same file the Tauri Studio wrote, so a
         // user coming from it keeps pointing at the same renderer.
         let (osc_host, osc_port) = startup
@@ -394,6 +400,12 @@ impl StudioSpike {
         prefs.display.apply(&mut settings, &mut volume_settings);
         if args.no_trails {
             settings.trails.enabled = false;
+        }
+        // Asked for on this launch: the section takes the request when it
+        // first draws, once Studio reaches an engine on this machine.
+        let pair_device = args.pair_device;
+        if pair_device {
+            crate::ui::section::request_open(&cc.egui_ctx, crate::panels::pairing::SECTION_ID);
         }
         if object_field {
             volume_settings.object_field_enabled = true;
@@ -499,7 +511,7 @@ impl StudioSpike {
             file_picker: None,
             layout_transfer: Default::default(),
             profiles: Default::default(),
-            pairing: Default::default(),
+            pairing: crate::panels::pairing::PairingPanel::launched_to_pair(pair_device),
             delay_tool_confirm: None,
             placement_reset_confirm: None,
             object_test_playing: false,

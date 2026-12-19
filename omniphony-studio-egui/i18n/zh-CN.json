@@ -230,6 +230,7 @@
   "pairing.revokeHover": "忘记此设备并结束其连接",
   "pairing.revokeConfirm": "确认撤销",
   "pairing.cancel": "取消",
+  "pairing.notLocal": "Studio 未连接到本机上的引擎。配对需在引擎所在的机器上进行：在本机启动渲染器，或将 Studio 连接到它，本区域即可生成代码。",
   "pairing.withdraw": "撤回代码",
   "pairing.withdrawHover": "引擎将忘记此代码：任何人都无法再用它配对",
   "pairing.doneHover": "不再显示代码。代码在被使用或过期之前仍然有效。",
