@@ -582,13 +582,16 @@ impl StudioSpike {
                 ],
             },
             // Only the distance has a length: the angles are what they are.
+            // It has no floor of its own: the nearest a speaker stands is a
+            // radius, whose length in metres goes with the room, and the
+            // conversion holds what is typed to it.
             CoordRow {
                 label: t("speaker.metersCoords"),
                 help: Some("help.speaker.positionMeters".into()),
                 cells: [
                     CoordCell::Empty,
                     CoordCell::Empty,
-                    CoordCell::field(distance_m as f32, 0.01, 2).in_range(0.01..=f32::MAX),
+                    CoordCell::field(distance_m as f32, 0.01, 2),
                 ],
             },
         ];
