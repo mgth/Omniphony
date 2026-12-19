@@ -334,11 +334,15 @@ fn build_engine(cfg: &OrenderConfig) -> Result<Engine> {
         cfg.sample_rate
     };
 
-    // Load the shared config once: drives OSC settings (C override → config →
-    // defaults) and seeds the degraded reporter below. The `_with_live`
-    // variant keeps this pre-load consistent with `Engine::from_paths` when a
-    // live-handoff sidecar was already consumed in this process (the OSC
-    // fields themselves are never live-modified, so either source is correct).
+    // A first read of the shared config, for what has to be known before the
+    // OSC port is negotiated: the OSC settings (C override → config →
+    // defaults) and the bridges the config names. The `_with_live` variant
+    // keeps it consistent with `Engine::from_paths` when a live-handoff
+    // sidecar was already consumed in this process (the OSC fields
+    // themselves are never live-modified, so either source is correct). It
+    // is NOT the state this host ends up running: an instance that yields
+    // the port below hands its live state over after this read, so the
+    // engine and its decoder-less fallback both read the config again.
     let render_cfg = config_path
         .as_deref()
         .map(|p| orender_engine::Config::load_or_default_with_live(p).0)
@@ -392,12 +396,15 @@ fn build_engine(cfg: &OrenderConfig) -> Result<Engine> {
             // OSC reporter so Studio can show *why* spatial didn't engage —
             // Studio registers normally, so its address is known (no guessing).
             if let Some(opts) = osc_opts {
-                // The same inputs `Engine::from_paths` just used, so the
-                // banner comes with the state the engine would have shown.
+                // `embedded_after_failed_start` reads the config again, as
+                // `Engine::from_paths` just read it: after a yield it is the
+                // handed-over state, which the read before the negotiation
+                // (`render_cfg`) is not. The banner then comes with the
+                // settings, the unsaved mark and the profiles the engine
+                // would have shown, all from that one read.
                 start_degraded_reporter_global(
-                    NoBridgeSetup::embedded(
+                    NoBridgeSetup::embedded_after_failed_start(
                         config_path.clone(),
-                        render_cfg,
                         layout_path.map(PathBuf::from),
                         bridge_paths.clone(),
                         sample_rate,
@@ -1696,5 +1703,128 @@ mod degraded_reporter_tests {
         stop_degraded_reporter_global();
         assert!(DEGRADED_REPORTER.lock().unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory of the test's own. When the test ends, passed or not,
+    /// the degraded reporter is stopped (it would keep the port, and the
+    /// module's other test would find it) and the directory removed.
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            stop_degraded_reporter_global();
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The decoder-less fallback of a start that made another instance yield
+    /// runs the state that instance handed over (mgth/Omniphony#967). The
+    /// file has profile `b` active at -3 dB; the instance holding the port
+    /// runs profile `a` at -9 dB, unsaved, and hands it over as it yields;
+    /// the bridge then fails to load. The fallback must name `a` and run
+    /// -9 dB, marked unsaved: not name one profile over the file's settings
+    /// from before the yield, which a Save would then write.
+    #[test]
+    fn the_fallback_after_a_yield_runs_the_handed_over_state() {
+        const GRID: &str = "  evaluation_cartesian_x_size: 9\n  evaluation_cartesian_y_size: 9\n  evaluation_cartesian_z_size: 5\n";
+        let _session = SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("orender-ffi-yield-fallback-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).expect("temp dir");
+        let config_path = dir.0.join("config.yaml");
+        // A bridge that resolves (the yield is asked for) and does not load,
+        // named by the config: a host override would be unsaved state of its
+        // own, and the unsaved mark checked below would prove nothing.
+        let bridge_path = dir.0.join("libbroken_bridge.so");
+        std::fs::write(&bridge_path, b"").expect("write bridge");
+        let section = |gain: f32| {
+            format!(
+                "{GRID}  bridge_path: {}\n  master_gain: {gain:?}\n",
+                bridge_path.display()
+            )
+        };
+        // `active` runs at `gain`; `other`, listed under `profiles`, at the
+        // other gain.
+        let profiles = |active: &str, other: &str, gain: f32| {
+            let other_gain = if gain == -3.0 { -9.0 } else { -3.0 };
+            let nested: String = section(other_gain)
+                .lines()
+                .map(|line| format!("  {line}\n"))
+                .collect();
+            format!(
+                "active_profile: {active}\nrender:\n{}profiles:\n  {other}:\n{nested}",
+                section(gain)
+            )
+        };
+        std::fs::write(&config_path, profiles("b", "a", -3.0)).expect("write config");
+
+        // The instance that holds the port: on the yield request it hands
+        // its state over, then frees the port.
+        let port_in = free_port();
+        // On the address the engine negotiates on (`osc_bind` defaults to
+        // loopback): Windows lets a wildcard socket and a specific one share
+        // a port, and the engine would then never ask for a yield.
+        let holder = UdpSocket::bind(("127.0.0.1", port_in)).expect("hold the port");
+        holder
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let sidecar = dir.0.join("config.live.yaml");
+        let handed_over = profiles("a", "b", -9.0);
+        let yielded = std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            holder.recv_from(&mut buf).expect("a yield request");
+            std::fs::write(&sidecar, handed_over).expect("write the handoff");
+        });
+
+        let config = CString::new(config_path.to_str().expect("utf-8 path")).unwrap();
+        let cfg = OrenderConfig {
+            sample_rate: 48_000,
+            config_yaml_path: config.as_ptr(),
+            speaker_layout_path: ptr::null(),
+            bridge_path: ptr::null(),
+            codec: ptr::null(),
+            osc_enabled: 1,
+            osc_port_in: port_in,
+            osc_port_out: free_port(),
+            osc_bind: ptr::null(),
+            osc_host: ptr::null(),
+        };
+        // SAFETY: `cfg` and the strings it points to outlive the call.
+        let handle = unsafe { orender_create(&cfg) };
+        assert!(handle.is_null(), "no session without a bridge");
+        yielded.join().expect("the holder yielded");
+
+        let started = Instant::now();
+        let control = loop {
+            if let Some(runtime) = DEGRADED_REPORTER.lock().unwrap().as_ref() {
+                break runtime.control();
+            }
+            assert!(
+                DEGRADED_ACTIVE.load(Ordering::SeqCst),
+                "the degraded reporter failed to start"
+            );
+            assert!(
+                started.elapsed() < READY_DEADLINE,
+                "no degraded reporter after {READY_DEADLINE:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(
+            control.profiles_info().active,
+            "a",
+            "the handed-over profile"
+        );
+        // What the fallback runs, as a Save would store it.
+        let mut running = orender_engine::Config::default();
+        runtime_control::persist::store_live_into_config(&control, None, &mut running);
+        let gain = running.render.and_then(|render| render.master_gain);
+        assert_eq!(gain, Some(-9.0), "the handed-over gain, not the file's");
+        assert!(
+            control.config_dirty.load(Ordering::Relaxed),
+            "a handed-over state is unsaved"
+        );
+        assert_eq!(control.config_status().as_deref(), Some("loaded"));
     }
 }

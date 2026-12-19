@@ -693,11 +693,16 @@ pub struct HostStateSeed<'a> {
     /// The config file the host runs on: its path and load status (About),
     /// its profiles view, and where Save writes.
     pub config_path: Option<&'a std::path::Path>,
-    /// The render section the host resolved (the file, live-handoff sidecar
-    /// included, plus the host's own overrides).
-    pub render_cfg: Option<&'a RenderConfig>,
+    /// The config the host runs: the file, or the live handoff it restored
+    /// in its place, with the host's own overrides folded into its render
+    /// section. The one source of the settings seeded, the profiles view and
+    /// the load status, as for [`crate::engine::Engine::from_host`]. `None` is
+    /// a host on the built-in defaults.
+    pub config: Option<&'a renderer::config::Config>,
+    /// `config` came from a live handoff: what runs is unsaved.
+    pub live_restored: bool,
     /// The bridge paths the host itself was asked for (CLI flags, the C
-    /// config's field); the config's own come from `render_cfg`.
+    /// config's field); the config's own come from `config`.
     pub requested_bridge_paths: &'a [std::path::PathBuf],
     /// This host's monitoring cadence fallback, meter then diag, in Hz.
     pub cadence_defaults_hz: (f32, f32),
@@ -708,49 +713,53 @@ pub struct HostStateSeed<'a> {
 /// the unsaved mark of a restored live handoff, the cadence fallback and the
 /// runtime seed ([`seed_runtime_state_from_render_config`]).
 ///
-/// Shared by the CLI's render bootstrap and the no-bridge runtime of both
-/// hosts ([`crate::degraded::NoBridgeRuntime`]), so a renderer that came up
-/// without a decoder publishes — and saves — the same state as one that did.
+/// The no-bridge runtime of both hosts ([`crate::degraded::NoBridgeRuntime`])
+/// records it, so a renderer that came up without a decoder publishes — and
+/// saves — the same state as one that did ([`crate::engine::Engine::from_host`]).
+/// Like the engine, it takes the settings, the unsaved mark, the load status
+/// and the profiles view from the one config the host loaded, never from a
+/// second look at the path: the handoff cached for a path can change between
+/// a host's load and this call (another start in the process consuming a
+/// newer one, a Save clearing it), and a host that read the file before an
+/// instance handed its state over must not run one and publish the other.
 pub fn seed_host_state(control: &RendererControl, seed: &HostStateSeed<'_>) {
+    let render_cfg = seed.config.and_then(|config| config.render.as_ref());
     record_bridge_paths(
         control,
         seed.requested_bridge_paths,
-        &seed
-            .render_cfg
-            .map(RenderConfig::bridges)
-            .unwrap_or_default(),
+        &render_cfg.map(RenderConfig::bridges).unwrap_or_default(),
     );
-    record_input_path(control, seed.render_cfg);
+    record_input_path(control, render_cfg);
+    // State restored from a live-handoff sidecar is by definition unsaved.
+    if seed.live_restored {
+        control.mark_dirty();
+    }
     if let Some(path) = seed.config_path {
-        // State restored from a live-handoff sidecar is unsaved, unless the
-        // sidecar only carried which profile ran (`Config::live_saved`).
-        if renderer::config::live_overlay_unsaved(path) {
-            control.mark_dirty();
-        }
         control.set_config_path(path.to_path_buf());
         // Whether the config actually loaded, so Studio's About can compare
-        // hosts; `render_cfg` can't tell, `load_or_default` collapses a
-        // missing or broken file into defaults. A restored sidecar that was
+        // hosts; the config can't tell, `load_or_default` collapses a
+        // missing or broken file into defaults. A restored handoff that was
         // the previous instance's fallback keeps parse_error.
-        control.set_config_status(Some(
-            renderer::config::boot_load_status(path)
-                .as_str()
-                .to_string(),
-        ));
+        let status = match seed.config {
+            Some(config) => renderer::config::live_load_status(path, config, seed.live_restored),
+            None => renderer::config::Config::load_status(path),
+        };
+        control.set_config_status(Some(status.as_str().to_string()));
         // Client-visible profiles view (active name + list); see
-        // docs/config-profiles.md. The active one is the profile this host
-        // runs, the handed-over state's when it restored one, which every
-        // later write lands in.
+        // docs/config-profiles.md. The config's, as the engine publishes it
+        // (a restored handoff is built over the file, with the handed-over
+        // profile active); a host without one runs the built-in defaults.
         control.set_profiles_info(
-            renderer::config::Config::load_or_default(path)
-                .profiles_info_running(&renderer::config::running_profile_name(path)),
+            seed.config
+                .map(renderer::config::Config::profiles_info)
+                .unwrap_or_else(|| renderer::config::Config::default().profiles_info()),
         );
     }
     // Declared before the seed, which falls back to it; a later profile
     // switch, which replays the same seed, falls back to it too.
     let (meter_hz, diag_hz) = seed.cadence_defaults_hz;
     control.set_cadence_defaults_hz(meter_hz, diag_hz);
-    seed_runtime_state_from_render_config(control, seed.render_cfg);
+    seed_runtime_state_from_render_config(control, render_cfg);
 }
 
 /// The checks a render section has to pass before it replaces a running
@@ -974,11 +983,16 @@ mod tests {
             input_pipe: Some(std::path::PathBuf::from("/tmp/orender.pipe")),
             ..Default::default()
         };
+        let config = renderer::config::Config {
+            render: Some(cfg),
+            ..Default::default()
+        };
         seed_host_state(
             &control,
             &HostStateSeed {
                 config_path: None,
-                render_cfg: Some(&cfg),
+                config: Some(&config),
+                live_restored: false,
                 requested_bridge_paths: &[],
                 cadence_defaults_hz: (10.0, 10.0),
             },

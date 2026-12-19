@@ -699,12 +699,18 @@ impl Engine {
         let loaded_cfg = config;
         // Client-visible profiles view (active name + list), applied to the
         // control below once it exists; see docs/config-profiles.md. The
-        // names are the file's, which every profile operation acts on; the
-        // active one is the profile this host runs, the handed-over state's
-        // when it restored one.
-        let profiles_info = loaded_cfg
-            .as_ref()
-            .map(|loaded| host_profiles_info(config_yaml_path, loaded));
+        // config's own: a restored handoff is built over the file as it is
+        // (its names, which every profile operation acts on), with the
+        // handed-over profile active.
+        let profiles_info = loaded_cfg.as_ref().map(Config::profiles_info);
+        // Whether the config actually loaded, from the config this host runs
+        // and whether it came from a live handoff, as the decoder-less runtime
+        // takes it (`seed_host_state`): never a second look at the process's
+        // cached handoff, which can have changed since the host's read.
+        let load_status = config_yaml_path.map(|path| match loaded_cfg.as_ref() {
+            Some(cfg) => renderer::config::live_load_status(path, cfg, live_restored),
+            None => Config::load_status(path),
+        });
         let mut render_cfg = loaded_cfg.and_then(|c| c.render);
 
         let layout = if let Some(p) = speaker_layout_path {
@@ -802,7 +808,7 @@ impl Engine {
             // Surfaced in Studio's About to catch host config mismatches. A
             // restored sidecar that was the previous instance's fallback
             // keeps parse_error, whatever the file now holds.
-            let status = renderer::config::boot_load_status(path);
+            let status = load_status.unwrap_or_else(|| Config::load_status(path));
             match status {
                 renderer::config::ConfigLoadStatus::Loaded => {}
                 renderer::config::ConfigLoadStatus::NewerSchema => log::warn!(
@@ -1915,27 +1921,14 @@ impl Drop for DecodeWorker {
     }
 }
 
-/// The profiles view a host started on `loaded` publishes: the names of the
-/// file at `config_yaml_path`, which every profile operation acts on, with
-/// the profile `loaded` runs (a handed-over state's) as the active one.
-fn host_profiles_info(
-    config_yaml_path: Option<&Path>,
-    loaded: &Config,
-) -> renderer::live_params::ProfilesInfo {
-    match config_yaml_path {
-        Some(path) => {
-            Config::load_or_default(path).profiles_info_running(loaded.active_profile_name())
-        }
-        None => loaded.profiles_info(),
-    }
-}
-
 #[cfg(test)]
 mod running_profile_names {
     use super::*;
 
     /// A host started on a handed-over state lists the file's profiles, not
-    /// the handoff's copy of them, and runs the handed-over one.
+    /// the handoff's copy of them, and runs the handed-over one: the config
+    /// it restored is built over the file as it is, so its own profiles view
+    /// is that one, with no second read of the file.
     #[test]
     fn a_host_lists_the_files_profiles_and_runs_the_handed_over_one() {
         let dir = renderer::test_support::TempDir::new("orender-host-profiles-info");
@@ -1946,16 +1939,22 @@ mod running_profile_names {
             ..Default::default()
         };
         file.profiles.insert("a".into(), Default::default());
-        file.profiles.insert("new".into(), Default::default());
         file.save(&path).unwrap();
         let mut handed = Config::load(&path).unwrap();
-        handed.profiles.remove("new");
         handed.seat_profile("a");
+        handed
+            .save_without_backup(&renderer::config::live_sidecar_path(&path))
+            .unwrap();
+        // A profile the user adds after the handoff was written.
+        file.profiles.insert("new".into(), Default::default());
+        file.save(&path).unwrap();
 
-        let info = host_profiles_info(Some(&path), &handed);
+        let (loaded, restored) = Config::load_or_default_with_live(&path);
+        assert!(restored);
+        let info = loaded.profiles_info();
+        renderer::config::discard_live_sidecar(&path);
 
         assert_eq!(info.active, "a");
         assert_eq!(info.names, ["a", "b", "new"]);
-        assert_eq!(host_profiles_info(None, &handed).active, "a");
     }
 }

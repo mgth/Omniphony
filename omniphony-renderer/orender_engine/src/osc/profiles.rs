@@ -1654,12 +1654,13 @@ mod tests {
             let (_dir, path, _) = running_a_over_b("seed", true);
             let seeded = |path: &std::path::Path| {
                 let control = fixture_control();
-                let (config, _) = Config::load_or_default_with_live(path);
+                let (config, live_restored) = Config::load_or_default_with_live(path);
                 crate::renderer_build::seed_host_state(
                     &control,
                     &crate::renderer_build::HostStateSeed {
                         config_path: Some(path),
-                        render_cfg: config.render.as_ref(),
+                        config: Some(&config),
+                        live_restored,
                         requested_bridge_paths: &[],
                         cadence_defaults_hz: (10.0, 10.0),
                     },
@@ -1696,12 +1697,13 @@ mod tests {
 
             hand_over();
             let host = fixture_control();
-            let (config, _) = Config::load_or_default_with_live(&path);
+            let (config, live_restored) = Config::load_or_default_with_live(&path);
             crate::renderer_build::seed_host_state(
                 &host,
                 &crate::renderer_build::HostStateSeed {
                     config_path: Some(&path),
-                    render_cfg: config.render.as_ref(),
+                    config: Some(&config),
+                    live_restored,
                     requested_bridge_paths: &[],
                     cadence_defaults_hz: (10.0, 10.0),
                 },
