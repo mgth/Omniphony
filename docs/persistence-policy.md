@@ -189,9 +189,9 @@ A section that would not run (a layout file that does not load, for a switch;
 a room or a distance model a build refuses, for a switch, a resume from
 standby and a Reload) changes nothing: the switch, the adoption or the reload
 is refused, the engine keeps the profile it runs, its live state and its save
-flag. A handoff a resume refuses is not adopted, and not written back either
-(this process's next Reload or restart would read it): it is lost when this
-host next hands over or reloads. A host that started without a file is no longer on the
+flag. A handoff a resume refuses is dropped: not adopted, not written back
+(this process's next Reload or restart would read it), and not kept as this
+process's overlay either. A host that started without a file is no longer on the
 defaults of a missing one (`config_status`) once a write makes the file: a
 Save, a view write or a profile operation. Any write realigns the `profiles`
 mirror of the file's active profile with its `render`, as before.

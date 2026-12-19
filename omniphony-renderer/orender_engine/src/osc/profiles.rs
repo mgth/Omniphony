@@ -462,6 +462,9 @@ pub(crate) fn adopt_handoff_live_state(
             osc_contract::STATE_CONFIG_SAVE_ERROR,
             &format!("standby resume: the handed-over state was not adopted: {e}"),
         );
+        // Dropped, not kept as this process's overlay: it never ran here, and
+        // a later restart of this process would otherwise run it.
+        renderer::config::clear_live_overlay_cache(&path);
         control.bump_live_state();
         return;
     }
@@ -1799,6 +1802,10 @@ mod tests {
                     assert_eq!(placement(&control), SurroundPlacement::Back);
                     assert_eq!(dirty(&control), unsaved);
                     assert!(!sidecar.exists(), "not written back");
+                    assert!(
+                        !renderer::config::live_overlay_active(&path),
+                        "not kept for this process's next start"
+                    );
                     renderer::config::discard_live_sidecar(&path);
                 }
             }
