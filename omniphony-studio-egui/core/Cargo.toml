@@ -46,11 +46,12 @@ webpki-roots = "1"
 # SOFA global attributes for the HRTF browser's licence line. The same pin as
 # the renderer's (omniphony-renderer/Cargo.toml lists what the fork carries):
 # a corrupt download is an error rather than a panic or an endless read,
-# attributes written as UTF-8 or padded are read, and the root group's
-# attributes are read without parsing any variable (`sofar::hdf`). Pure Rust,
-# and without the default features it brings no DSP (we read three strings,
-# never convolve).
-sofar = { git = "https://github.com/mgth/sofar", rev = "471696c088978db597d2528bb407cfa82598ae17", default-features = false }
+# attributes written as UTF-8 or padded are read, and every readable row of a
+# dense attribute heap is read however many a set has (the IRCAM sets' licence
+# line). We read the root group's attributes without parsing any variable
+# (upstream's `sofar::hdf`). Pure Rust, and without the default features it
+# brings no DSP (we read three strings, never convolve).
+sofar = { git = "https://github.com/mgth/sofar", rev = "f13b866272f2c7030a711c1e449b93c67b9cd549", default-features = false }
 
 # The installed fonts, for the face that draws Han text in the UI language
 # (`fonts`). The version and features egui_system_font_provider uses, so the
@@ -73,7 +74,7 @@ mgth-i18n = { git = "https://github.com/mgth/mgth-toolbox.git", rev = "1547da1c2
 # dependency, which is exactly how this went unnoticed — nothing built the core
 # for Windows until it became that host's dependency.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
@@ -90,4 +91,4 @@ libc = "0.2"
 [dev-dependencies]
 # A self-signed certificate for the engine's side of `osc::secure`'s tests,
 # and a throwaway CA and server certificate for host::https's.
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
