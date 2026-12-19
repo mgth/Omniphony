@@ -5,14 +5,16 @@
 //! stand in its way, and this file counts both, so that the progress is
 //! measured and cannot be undone:
 //!
-//! - **`hand-wired-row`**: registry rows written by hand as an `OptionSpec`
-//!   literal rather than declared through `declared_options!`. Each costs
-//!   some thirty lines that repeat its bounds and default.
-//! - **`dedicated-address-command`**: Studio command functions
-//!   (`omniphony-studio-egui/core/src/`) that set a registry option through
-//!   an address of its own (an alias the registry row lists, or one of
-//!   [`OTHER_DEDICATED`]) rather than the generic
-//!   `/omniphony/control/option`.
+//! - **`hand-wired-row`**: registry rows written by hand (an `OptionSpec`
+//!   literal in `renderer/src`, a `HostOptionSpec` one in
+//!   `host_audio/src`) rather than declared through `declared_options!`.
+//!   Each costs some thirty lines that repeat its bounds and default.
+//! - **`dedicated-address`**: the addresses of their own (an alias the
+//!   registry row lists, or one of [`OTHER_DEDICATED`]) through which the
+//!   Studio's core (`omniphony-studio-egui/core/src/`) still sets a
+//!   registry option, rather than the generic `/omniphony/control/option`.
+//!   Distinct addresses per file, not functions: one function sending every
+//!   alias would be no progress.
 //!
 //! The counts are kept per file in `tests/option-registry-baseline.txt`, as
 //! the Studio's architecture ratchet keeps its own:
@@ -35,8 +37,9 @@
 //! can only shrink: which side is right is a behaviour decision, not this
 //! test's.
 //!
-//! The scans are lexical, not a parse: comments and `#[cfg(test)]` items are
-//! skipped. They are tripwires, cross-checked against the registry itself so
+//! The scans are lexical, not a parse: comments and test-only items
+//! (`#[cfg(test)]`, `#[cfg(all(test, …))]`, and the files of out-of-line
+//! test modules) are skipped. They are tripwires, cross-checked against the registry itself so
 //! that a scan that stops seeing what it counts fails instead of passing.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,7 +52,7 @@ const BASELINE: &str = "tests/option-registry-baseline.txt";
 const UPDATE_VAR: &str = "UPDATE_OPTION_REGISTRY_BASELINE";
 
 const HAND_WIRED_ROW: &str = "hand-wired-row";
-const DEDICATED_ADDRESS_COMMAND: &str = "dedicated-address-command";
+const DEDICATED_ADDRESS: &str = "dedicated-address";
 
 /// Addresses that set a registry option without being its alias: the
 /// option's row cannot list them, because they take another shape. Each is
@@ -72,6 +75,8 @@ struct Scanned {
     code: String,
     /// String literals kept as written.
     text: String,
+    /// The out-of-line modules it declares under a test-only `cfg`.
+    test_modules: Vec<String>,
 }
 
 fn is_ident(c: u8) -> bool {
@@ -222,8 +227,9 @@ fn scan(src: &str) -> Scanned {
     let mut scanned = Scanned {
         code: String::from_utf8(code).expect("only whole characters and spaces are copied"),
         text: String::from_utf8(text).expect("only whole characters and spaces are copied"),
+        test_modules: Vec::new(),
     };
-    blank_test_items(&mut scanned);
+    scanned.test_modules = blank_test_items(&mut scanned);
     scanned
 }
 
@@ -245,27 +251,81 @@ fn closing_brace(code: &[u8], open: usize) -> usize {
     code.len() - 1
 }
 
-/// Blank every item under `#[cfg(test)]`: a test module, inline or not.
-fn blank_test_items(scanned: &mut Scanned) {
-    const ATTR: &str = "#[cfg(test)]";
-    let mut from = 0;
-    while let Some(at) = scanned.code[from..].find(ATTR).map(|p| from + p) {
-        let code = scanned.code.as_bytes();
-        let after = at + ATTR.len();
-        let brace = code[after..].iter().position(|&c| c == b'{' || c == b';');
-        let end = match brace.map(|p| after + p) {
-            Some(k) if code[k] == b'{' => closing_brace(code, k) + 1,
-            Some(k) => k + 1,
-            None => code.len(),
-        };
-        let blanked: String = scanned.code[at..end]
-            .bytes()
-            .map(|c| blank_byte(c) as char)
-            .collect();
-        scanned.code.replace_range(at..end, &blanked);
-        scanned.text.replace_range(at..end, &blanked);
-        from = end;
+/// Where the item that starts at `from` opens its body or ends: the first
+/// `{` or `;` outside parentheses and brackets, so that a signature's
+/// `[f32; 3]` neither ends it nor opens it.
+fn item_end(code: &[u8], from: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (k, &c) in code.iter().enumerate().skip(from) {
+        match c {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'{' | b';' if depth == 0 => return Some(k),
+            _ => {}
+        }
     }
+    None
+}
+
+/// The `;` that ends the statement or item running from `from`: the first
+/// one outside parentheses, brackets and braces.
+fn statement_end(code: &[u8], from: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (k, &c) in code.iter().enumerate().skip(from) {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => return Some(k),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The attributes that keep an item out of every build but the tests'.
+/// `cfg(any(test, …))` is not one: the item builds outside the tests too.
+const TEST_ONLY: [&str; 2] = ["#[cfg(test)]", "#[cfg(all(test,"];
+
+/// Blank every item under a test-only `cfg`, and return the out-of-line
+/// test modules it declares (`mod tests;`), whose files are skipped too.
+fn blank_test_items(scanned: &mut Scanned) -> Vec<String> {
+    let mut modules = Vec::new();
+    for attr in TEST_ONLY {
+        let mut from = 0;
+        while let Some(at) = scanned.code[from..].find(attr).map(|p| from + p) {
+            let code = scanned.code.as_bytes();
+            // Past the attribute's closing bracket.
+            let after = at
+                + code[at..]
+                    .iter()
+                    .position(|&c| c == b']')
+                    .expect("an attribute ends")
+                + 1;
+            let end = match item_end(code, after) {
+                Some(k) if code[k] == b'{' => closing_brace(code, k) + 1,
+                Some(k) => {
+                    let item = scanned.code[after..k].trim();
+                    if let Some(name) = item
+                        .strip_prefix("pub(crate) mod ")
+                        .or_else(|| item.strip_prefix("pub mod "))
+                        .or_else(|| item.strip_prefix("mod "))
+                    {
+                        modules.push(name.trim().to_owned());
+                    }
+                    k + 1
+                }
+                None => code.len(),
+            };
+            let blanked: String = scanned.code[at..end]
+                .bytes()
+                .map(|c| blank_byte(c) as char)
+                .collect();
+            scanned.code.replace_range(at..end, &blanked);
+            scanned.text.replace_range(at..end, &blanked);
+            from = end;
+        }
+    }
+    modules
 }
 
 /// The identifier that starts at `at`, if any.
@@ -315,7 +375,7 @@ fn functions(scanned: &Scanned) -> Vec<Function> {
     let code = scanned.code.as_bytes();
     let impls: Vec<std::ops::Range<usize>> = word_positions(&scanned.code, "impl")
         .filter_map(|at| {
-            let open = at + code[at..].iter().position(|&c| c == b'{' || c == b';')?;
+            let open = item_end(code, at)?;
             (code[open] == b'{').then(|| open..closing_brace(code, open))
         })
         .collect();
@@ -336,11 +396,7 @@ fn functions(scanned: &Scanned) -> Vec<Function> {
             // `fn(` is a function pointer type.
             continue;
         }
-        let Some(open) = code[name_at..]
-            .iter()
-            .position(|&c| c == b'{' || c == b';')
-            .map(|p| name_at + p)
-        else {
+        let Some(open) = item_end(code, name_at) else {
             continue;
         };
         if code[open] == b';' {
@@ -357,9 +413,28 @@ fn functions(scanned: &Scanned) -> Vec<Function> {
     out
 }
 
-/// A numeric literal (`2`, `-0.5`, `1e-6`, `10_000.0`), as a number.
+/// A numeric literal (`2`, `-0.5`, `1e-6`, `10_000.0`) or a numeric
+/// type's `MAX` or `MIN`, as a number.
 fn parse_number(s: &str) -> Option<f64> {
     let s = s.trim();
+    let bound = match s {
+        "u8::MAX" => Some(f64::from(u8::MAX)),
+        "u16::MAX" => Some(f64::from(u16::MAX)),
+        "u32::MAX" => Some(f64::from(u32::MAX)),
+        "i32::MAX" => Some(f64::from(i32::MAX)),
+        "i32::MIN" => Some(f64::from(i32::MIN)),
+        "u64::MAX" => Some(u64::MAX as f64),
+        "i64::MAX" => Some(i64::MAX as f64),
+        "i64::MIN" => Some(i64::MIN as f64),
+        "f32::MAX" => Some(f64::from(f32::MAX)),
+        "f32::MIN" => Some(f64::from(f32::MIN)),
+        "f64::MAX" => Some(f64::MAX),
+        "f64::MIN" => Some(f64::MIN),
+        _ => None,
+    };
+    if bound.is_some() {
+        return bound;
+    }
     let cleaned: String = s.chars().filter(|&c| c != '_').collect();
     let cleaned = cleaned
         .trim_end_matches("f32")
@@ -373,34 +448,31 @@ fn parse_number(s: &str) -> Option<f64> {
     cleaned.parse().ok()
 }
 
-/// The last range written with two numeric literals (`a..=b`) that ends
-/// before `before` and after `after`, as `(a, b)`.
-fn last_literal_range(code: &str, after: usize, before: usize) -> Option<(f64, f64)> {
-    let token_char = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-';
-    code[after..before]
-        .match_indices("..=")
-        .filter_map(|(k, _)| {
-            let op = after + k;
-            let left = code[..op].trim_end();
-            let lo_start = left
-                .char_indices()
-                .rev()
-                .take_while(|&(_, c)| token_char(c))
-                .last()
-                .map_or(left.len(), |(i, _)| i);
-            let right = &code[op + 3..];
-            let skip = right.len() - right.trim_start().len();
-            let hi_len = right[skip..]
-                .char_indices()
-                .take_while(|&(i, c)| {
-                    token_char(c) && !(c == '.' && right[skip + i..].starts_with(".."))
-                })
-                .count();
-            let lo = parse_number(&left[lo_start..])?;
-            let hi = parse_number(&right[skip..skip + hi_len])?;
-            Some((lo, hi))
-        })
+/// The last inclusive range (`a..=b`) that starts after `after` and before
+/// `before`: each bound as written, and as a number when it is a literal.
+/// The last one only: a range further up belongs to another widget, and
+/// is never read in place of a bound that is not a literal.
+fn last_range(code: &str, after: usize, before: usize) -> Option<[(String, Option<f64>); 2]> {
+    let token_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':');
+    let (k, _) = code[after..before].rmatch_indices("..=").next()?;
+    let op = after + k;
+    let left = code[..op].trim_end();
+    let lo_start = left
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| token_char(c))
         .last()
+        .map_or(left.len(), |(i, _)| i);
+    let right = &code[op + 3..];
+    let skip = right.len() - right.trim_start().len();
+    let hi_len = right[skip..]
+        .char_indices()
+        .take_while(|&(i, c)| token_char(c) && !(c == '.' && right[skip + i..].starts_with("..")))
+        .count();
+    let lo = left[lo_start..].to_owned();
+    let hi = right[skip..skip + hi_len].to_owned();
+    let (lo_value, hi_value) = (parse_number(&lo), parse_number(&hi));
+    Some([(lo, lo_value), (hi, hi_value)])
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -427,12 +499,13 @@ fn repo_root() -> PathBuf {
 }
 
 /// Every Rust file under `dir` (repository-relative), scanned, keyed by its
-/// repository-relative path.
+/// repository-relative path. The files of out-of-line test modules are left
+/// out, as their inline peers are blanked.
 fn scanned_files(dir: &str) -> BTreeMap<String, Scanned> {
     let root = repo_root();
     let mut files = Vec::new();
     rust_files(&root.join(dir), &mut files);
-    files
+    let mut scanned: BTreeMap<String, Scanned> = files
         .into_iter()
         .map(|path| {
             let rel = path
@@ -444,7 +517,29 @@ fn scanned_files(dir: &str) -> BTreeMap<String, Scanned> {
                 .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
             (rel, scan(&text))
         })
-        .collect()
+        .collect();
+    // `a/b.rs` declares its modules in `a/b/`; `mod.rs`, `lib.rs` and
+    // `main.rs` in their own directory.
+    let mut skipped: Vec<String> = Vec::new();
+    for (rel, file) in &scanned {
+        let (dir, stem) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let stem = stem.trim_end_matches(".rs");
+        let base = if matches!(stem, "mod" | "lib" | "main") {
+            dir.to_owned()
+        } else {
+            format!("{dir}/{stem}")
+        };
+        for module in &file.test_modules {
+            skipped.push(format!("{base}/{module}.rs"));
+            skipped.push(format!("{base}/{module}/"));
+        }
+    }
+    scanned.retain(|rel, _| {
+        !skipped
+            .iter()
+            .any(|skip| rel == skip || (skip.ends_with('/') && rel.starts_with(skip.as_str())))
+    });
+    scanned
 }
 
 // ── The registry, as the wire knows it ──────────────────────────────────
@@ -462,14 +557,23 @@ fn contract_constants() -> BTreeMap<String, String> {
         let rest = &scanned.code[at + "const".len()..];
         let name_at = at + "const".len() + (rest.len() - rest.trim_start().len());
         let name = ident_at(&scanned.code, name_at);
-        let tail = &scanned.code[name_at + name.len()..];
-        let Some(eq) = tail.find('=') else { continue };
-        if !tail[..eq].contains("&str") {
+        let start = name_at + name.len();
+        let Some(eq) = scanned.code[start..].find('=').map(|k| start + k) else {
+            continue;
+        };
+        // `&str` alone: `[&str; N]` and other shapes hold no one address.
+        if scanned.code[start..eq]
+            .trim()
+            .trim_start_matches(':')
+            .trim()
+            != "&str"
+        {
             continue;
         }
-        let Some(semi) = tail.find(';') else { continue };
-        let start = name_at + name.len() + eq;
-        let literals = string_literals(&scanned, start..name_at + name.len() + semi);
+        let Some(semi) = statement_end(scanned.code.as_bytes(), eq) else {
+            continue;
+        };
+        let literals = string_literals(&scanned, eq..semi);
         if let [(_, value)] = literals[..] {
             out.insert(name.to_owned(), value.to_owned());
         }
@@ -550,8 +654,10 @@ fn dedicated_addresses(constants: &BTreeMap<String, String>) -> BTreeMap<String,
     out
 }
 
-/// The addresses a function body sends: each `osc_contract::NAME` it names,
-/// and each `format!("{}tail", osc_contract::PREFIX)` it builds.
+/// The addresses a span of code names: each contract constant it names
+/// (`osc_contract::NAME`, an imported `NAME`, a local constant set to one),
+/// each string literal spelling one, and each
+/// `format!("{}tail", osc_contract::PREFIX)` it builds.
 fn addresses_in(
     scanned: &Scanned,
     body: &std::ops::Range<usize>,
@@ -559,10 +665,18 @@ fn addresses_in(
 ) -> BTreeSet<String> {
     let code = &scanned.code[body.clone()];
     let mut out = BTreeSet::new();
-    for (k, _) in code.match_indices("osc_contract::") {
-        let name = ident_at(code, k + "osc_contract::".len());
-        if let Some(value) = constants.get(name) {
+    for (k, c) in code.char_indices() {
+        if !(c.is_ascii_uppercase() && (k == 0 || !is_ident(code.as_bytes()[k - 1]))) {
+            continue;
+        }
+        if let Some(value) = constants.get(ident_at(code, k)) {
             out.insert(value.clone());
+        }
+    }
+    let values: BTreeSet<&str> = constants.values().map(String::as_str).collect();
+    for (_, literal) in string_literals(scanned, body.clone()) {
+        if values.contains(literal) {
+            out.insert(literal.to_owned());
         }
     }
     for (k, _) in code.match_indices("format!(") {
@@ -600,50 +714,96 @@ fn addresses_in(
 
 type Counts = BTreeMap<(String, String), usize>;
 
-/// Hand-written `OptionSpec` rows per renderer file, and the keys they
-/// declare. The rows `declared_options!` generates are written once, in the
-/// macro, and are not hand-wired.
+/// Hand-written registry rows per file, and the keys they declare: the
+/// core's `OptionSpec` literals in `renderer/src`, and the standalone
+/// host's `HostOptionSpec` literals in `host_audio/src`. A row built by a
+/// local macro counts once per invocation; the rows `declared_options!`
+/// generates are written once, in the macro, and are not hand-wired.
 fn hand_wired_rows() -> (Counts, BTreeSet<String>) {
     let mut counts = Counts::new();
     let mut keys = BTreeSet::new();
-    for (rel, scanned) in scanned_files("omniphony-renderer/renderer/src") {
-        let code = &scanned.code;
-        // The macro that generates the declared rows.
-        let generated = code
-            .find("macro_rules! declared_options")
-            .map(|at| {
-                let open = at + code[at..].find('{').expect("a macro body");
-                at..closing_brace(code.as_bytes(), open)
-            })
-            .unwrap_or(0..0);
-        let mut n = 0;
-        for at in word_positions(code, "OptionSpec") {
-            let after = code[at + "OptionSpec".len()..].trim_start();
-            let before = code[..at].trim_end();
-            let declaration = ["struct", "impl", "for"]
-                .iter()
-                .any(|w| before.ends_with(w));
-            if !after.starts_with('{') || declaration || generated.contains(&at) {
-                continue;
+    for (dir, ty) in [
+        ("omniphony-renderer/renderer/src", "OptionSpec"),
+        ("omniphony-renderer/host_audio/src", "HostOptionSpec"),
+    ] {
+        for (rel, scanned) in scanned_files(dir) {
+            let mut n = 0;
+            for key in rows_in(&rel, &scanned, ty) {
+                assert!(
+                    keys.insert(key.clone()),
+                    "{rel}: the row `{key}` is written twice"
+                );
+                n += 1;
             }
-            let open = at + code[at..].find('{').expect("checked above");
-            let close = closing_brace(code.as_bytes(), open);
-            let body = &code[open..close];
-            let key_at = body
-                .find("key:")
-                .unwrap_or_else(|| panic!("{rel}: an OptionSpec literal without a key"));
-            let key = string_literals(&scanned, open + key_at..close)
-                .first()
-                .map(|(_, key)| (*key).to_owned())
-                .unwrap_or_else(|| panic!("{rel}: an OptionSpec key that is not a literal"));
-            keys.insert(key);
-            n += 1;
-        }
-        if n > 0 {
-            counts.insert((HAND_WIRED_ROW.to_owned(), rel), n);
+            if n > 0 {
+                counts.insert((HAND_WIRED_ROW.to_owned(), rel), n);
+            }
         }
     }
     (counts, keys)
+}
+
+/// The keys of the `ty { … }` rows written by hand in one file.
+fn rows_in(rel: &str, scanned: &Scanned, ty: &str) -> Vec<String> {
+    let code = &scanned.code;
+    let mut keys = Vec::new();
+    // Macros whose body writes a row: `declared_options!` declares rows,
+    // any other builds hand-written ones, one per invocation.
+    let mut macros = Vec::new();
+    for at in word_positions(code, "macro_rules") {
+        let name_at = at + code[at..].find('!').expect("a macro name") + 1;
+        let rest = &code[name_at..];
+        let name = ident_at(code, name_at + rest.len() - rest.trim_start().len());
+        let open = at + code[at..].find('{').expect("a macro body");
+        let span = at..closing_brace(code.as_bytes(), open);
+        let writes_rows = word_positions(&code[span.clone()], ty).any(|k| {
+            code[span.start + k + ty.len()..]
+                .trim_start()
+                .starts_with('{')
+        });
+        macros.push((name.to_owned(), span, writes_rows));
+    }
+    let in_macro = |at: usize| macros.iter().any(|(_, span, _)| span.contains(&at));
+    for at in word_positions(code, ty) {
+        let after = code[at + ty.len()..].trim_start();
+        let before = code[..at].trim_end();
+        let declaration = ["struct", "impl", "for"]
+            .iter()
+            .any(|w| before.ends_with(w));
+        if !after.starts_with('{') || declaration || in_macro(at) {
+            continue;
+        }
+        let open = at + code[at..].find('{').expect("checked above");
+        let close = closing_brace(code.as_bytes(), open);
+        let key_at = code[open..close]
+            .find("key:")
+            .unwrap_or_else(|| panic!("{rel}: a {ty} literal without a key"));
+        let key = string_literals(scanned, open + key_at..close)
+            .first()
+            .map(|(_, key)| (*key).to_owned())
+            .unwrap_or_else(|| panic!("{rel}: a {ty} key that is not a literal"));
+        keys.push(key);
+    }
+    for (name, _, writes_rows) in &macros {
+        if !writes_rows || name == "declared_options" {
+            continue;
+        }
+        for at in word_positions(code, name) {
+            if in_macro(at) || !code[at + name.len()..].starts_with('!') {
+                continue;
+            }
+            let open = at + name.len() + 1;
+            let end = statement_end(code.as_bytes(), open)
+                .or_else(|| code[open..].find(')').map(|k| open + k))
+                .unwrap_or(code.len());
+            let key = string_literals(scanned, open..end)
+                .first()
+                .map(|(_, key)| (*key).to_owned())
+                .unwrap_or_else(|| panic!("{rel}: `{name}!` builds a row with no literal key"));
+            keys.push(key);
+        }
+    }
+    keys
 }
 
 /// The keys of the rows of the `declared_options!` invocation.
@@ -681,24 +841,23 @@ fn declared_keys() -> BTreeSet<String> {
     keys
 }
 
-/// The Studio's core functions that set a registry option through a
-/// dedicated address, per file.
-fn dedicated_address_commands(
+/// The dedicated addresses (each a registry option's alias, or one of
+/// [`OTHER_DEDICATED`]) the Studio's core names, per file: each one an
+/// option it still sets outside the generic path. Addresses, not
+/// functions: folding the commands into one function that still sends
+/// every alias is no progress.
+fn dedicated_addresses_named(
     constants: &BTreeMap<String, String>,
     dedicated: &BTreeMap<String, &'static str>,
 ) -> Counts {
     let mut counts = Counts::new();
     for (rel, scanned) in scanned_files(STUDIO_CORE) {
-        let n = functions(&scanned)
+        let n = addresses_in(&scanned, &(0..scanned.code.len()), constants)
             .iter()
-            .filter(|f| {
-                addresses_in(&scanned, &f.body, constants)
-                    .iter()
-                    .any(|addr| dedicated.contains_key(addr))
-            })
+            .filter(|addr| dedicated.contains_key(*addr))
             .count();
         if n > 0 {
-            counts.insert((DEDICATED_ADDRESS_COMMAND.to_owned(), rel), n);
+            counts.insert((DEDICATED_ADDRESS.to_owned(), rel), n);
         }
     }
     counts
@@ -737,7 +896,7 @@ fn render_baseline(counts: &Counts) -> String {
          #\n\
          # Totals:\n",
     );
-    for rule in [HAND_WIRED_ROW, DEDICATED_ADDRESS_COMMAND] {
+    for rule in [HAND_WIRED_ROW, DEDICATED_ADDRESS] {
         let total: usize = counts
             .iter()
             .filter(|((r, _), _)| r == rule)
@@ -764,18 +923,19 @@ fn every_registry_row_is_hand_wired_or_declared() {
         "keys both hand-wired and declared: {both:?}"
     );
     let scanned: BTreeSet<&str> = hand.iter().chain(&declared).map(String::as_str).collect();
-    let registry: BTreeSet<&str> = LIVE_OPTIONS.iter().map(|spec| spec.key).collect();
+    let registry: BTreeSet<&str> = registry_aliases().iter().map(|(key, _)| *key).collect();
     assert_eq!(
         registry.len(),
-        LIVE_OPTIONS.len(),
+        registry_aliases().len(),
         "the registry holds a key twice"
     );
     let unseen: Vec<_> = registry.difference(&scanned).collect();
     let extra: Vec<_> = scanned.difference(&registry).collect();
     assert!(
         unseen.is_empty() && extra.is_empty(),
-        "the scans of renderer/src disagree with LIVE_OPTIONS:\n\
-         registry rows neither hand-written as an `OptionSpec` literal nor \
+        "the scans of renderer/src and host_audio/src disagree with the registry \
+         (LIVE_OPTIONS and HOST_OPTIONS):\n\
+         registry rows neither hand-written as an `OptionSpec` or `HostOptionSpec` literal nor \
          declared through `declared_options!`: {unseen:?}\n\
          rows the scans found that the registry lacks: {extra:?}\n\
          Teach tests/option_registry_ratchets.rs the new way rows are written."
@@ -787,7 +947,7 @@ fn option_registry_ratchet() {
     let constants = contract_constants();
     let dedicated = dedicated_addresses(&constants);
     let (mut counts, _) = hand_wired_rows();
-    counts.extend(dedicated_address_commands(&constants, &dedicated));
+    counts.extend(dedicated_addresses_named(&constants, &dedicated));
 
     let baseline_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(BASELINE);
     let update = std::env::var(UPDATE_VAR).ok();
@@ -828,7 +988,7 @@ fn option_registry_ratchet() {
             "The option registry ratchet grew:\n{}\n\
              - {HAND_WIRED_ROW}: declare the option through `declared_options!` \
              (renderer/src/options/declared.rs) instead of writing an `OptionSpec` by hand.\n\
-             - {DEDICATED_ADDRESS_COMMAND}: send the option through \
+             - {DEDICATED_ADDRESS}: send the option through \
              `engine::control_option` (/omniphony/control/option) instead of its \
              dedicated address.\n\
              Do not raise the baseline to get a change through.",
@@ -875,10 +1035,19 @@ impl Unit {
 /// registry option.
 #[derive(Clone, Copy, Debug)]
 enum Bounds {
-    /// A widget whose range is two literals: the last `a..=b` before
-    /// `anchor` (text found once in the file, the call that sends the
-    /// widget's value) in the same function.
+    /// A widget whose range is two literals (or a type's `MAX`): the last
+    /// `a..=b` before `anchor`, text found once in the file just after the
+    /// widget, within [`WIDGET_REACH`] bytes and the same function.
     Widget { anchor: &'static str, unit: Unit },
+    /// The same, for a widget whose lower bound is a variable: its upper
+    /// bound alone is held to the schema.
+    Upper { anchor: &'static str, unit: Unit },
+    /// A range the core hands the widget, written `(a, b)` just after
+    /// `anchor`, text found once in `file` (under `omniphony-studio-egui/`).
+    Pair {
+        file: &'static str,
+        anchor: &'static str,
+    },
     /// No literal range to hold to the schema, for the reason given.
     Unchecked(&'static str),
 }
@@ -914,6 +1083,33 @@ const fn widget_in(
     }
 }
 
+const fn upper(file: &'static str, key: &'static str, anchor: &'static str) -> UiRow {
+    UiRow {
+        file,
+        key,
+        bounds: Bounds::Upper {
+            anchor,
+            unit: Unit::Same,
+        },
+    }
+}
+
+const fn pair(
+    file: &'static str,
+    key: &'static str,
+    core_file: &'static str,
+    anchor: &'static str,
+) -> UiRow {
+    UiRow {
+        file,
+        key,
+        bounds: Bounds::Pair {
+            file: core_file,
+            anchor,
+        },
+    }
+}
+
 const fn unchecked(file: &'static str, key: &'static str, why: &'static str) -> UiRow {
     UiRow {
         file,
@@ -922,13 +1118,16 @@ const fn unchecked(file: &'static str, key: &'static str, why: &'static str) -> 
     }
 }
 
-/// How far before its anchor a widget's range may be: the widget and the
-/// call that sends its value are one statement apart, and a range further
-/// up belongs to another widget.
+/// How far before its anchor a widget's range may be: a range further up
+/// belongs to another widget.
 const WIDGET_REACH: usize = 800;
 
-/// Typed numbers bounded by their type, not by a range of literals.
-const TYPED_FIELD: &str = "a typed number field bounded by its type";
+/// The integer fields of the evaluation grids: `grid_field` bounds them by
+/// `floor..=u32::MAX`, its callers passing the floor.
+const GRID_FIELD: &str = "send(&self.host, value.max(floor) as i32)";
+
+/// The sync settings' ranges, which `SyncSetting::range` hands the widget.
+const SYNC_SETTINGS: &str = "core/src/host/commands/resampling.rs";
 
 /// Every place the Studio UI writes a numeric registry option. The test
 /// finds these places itself ([`ui_writes`]) and fails on one this table
@@ -944,7 +1143,19 @@ const UI_ROWS: &[UiRow] = &[
         "live_input_carrier_channels",
         "a range named by a constant (`input::CARRIER_CHANNELS`)",
     ),
-    unchecked("panels/latency.rs", "latency_target", TYPED_FIELD),
+    widget("panels/latency.rs", "latency_target", ".suffix(\" ms\"),"),
+    pair(
+        "panels/latency.rs",
+        "loop_bandwidth_hz",
+        SYNC_SETTINGS,
+        "Self::LoopBandwidthHz => (",
+    ),
+    pair(
+        "panels/latency.rs",
+        "realign_threshold_ms",
+        SYNC_SETTINGS,
+        "Self::RealignThresholdMs => (",
+    ),
     unchecked(
         "panels/room.rs",
         "room_ratio",
@@ -1082,39 +1293,43 @@ const UI_ROWS: &[UiRow] = &[
         "hybrid_curve_smoothing",
         "render::control_hybrid_curve_smoothing(",
     ),
-    unchecked(
+    widget(
         "panels/renderer.rs",
         "evaluation_object_size_intervals",
-        TYPED_FIELD,
+        "render::control_render_evaluation_object_size_intervals(",
     ),
-    unchecked(
+    upper(
         "panels/renderer.rs",
         "evaluation_cartesian_x_size",
-        TYPED_FIELD,
+        GRID_FIELD,
     ),
-    unchecked(
+    upper(
         "panels/renderer.rs",
         "evaluation_cartesian_y_size",
-        TYPED_FIELD,
+        GRID_FIELD,
     ),
-    unchecked(
+    upper(
         "panels/renderer.rs",
         "evaluation_cartesian_z_size",
-        TYPED_FIELD,
+        GRID_FIELD,
     ),
-    unchecked(
+    upper(
         "panels/renderer.rs",
         "evaluation_cartesian_z_neg_size",
-        TYPED_FIELD,
+        GRID_FIELD,
     ),
-    unchecked("panels/renderer.rs", "vbap_azimuth_resolution", TYPED_FIELD),
-    unchecked(
+    upper("panels/renderer.rs", "vbap_azimuth_resolution", GRID_FIELD),
+    upper(
         "panels/renderer.rs",
         "vbap_elevation_resolution",
-        TYPED_FIELD,
+        GRID_FIELD,
     ),
-    unchecked("panels/renderer.rs", "vbap_distance_res", TYPED_FIELD),
-    unchecked("panels/renderer.rs", "vbap_distance_max", TYPED_FIELD),
+    upper("panels/renderer.rs", "vbap_distance_res", GRID_FIELD),
+    widget(
+        "panels/renderer.rs",
+        "vbap_distance_max",
+        "render::control_render_evaluation_polar_distance_max(",
+    ),
     widget(
         "panels/renderer.rs",
         "distance_diffuse_threshold",
@@ -1155,31 +1370,114 @@ const KNOWN_DRIFT: &[(&str, &str, [f64; 2])] = &[
         "distance_diffuse_threshold",
         [0.1, 2.0],
     ),
+    // Bounded by a type's `MAX`, above the schema's: the engine clamps.
+    ("panels/latency.rs", "latency_target", [1.0, f64::MAX]),
+    (
+        "panels/renderer.rs",
+        "evaluation_object_size_intervals",
+        [0.0, U32_MAX],
+    ),
+    ("panels/renderer.rs", "vbap_distance_max", [0.01, F32_MAX]),
+    // `grid_field`'s `floor..=u32::MAX`: the upper bound alone is read, the
+    // lower recorded as the schema's.
+    (
+        "panels/renderer.rs",
+        "evaluation_cartesian_x_size",
+        [1.0, U32_MAX],
+    ),
+    (
+        "panels/renderer.rs",
+        "evaluation_cartesian_y_size",
+        [1.0, U32_MAX],
+    ),
+    (
+        "panels/renderer.rs",
+        "evaluation_cartesian_z_size",
+        [1.0, U32_MAX],
+    ),
+    (
+        "panels/renderer.rs",
+        "evaluation_cartesian_z_neg_size",
+        [0.0, U32_MAX],
+    ),
+    (
+        "panels/renderer.rs",
+        "vbap_azimuth_resolution",
+        [1.0, U32_MAX],
+    ),
+    (
+        "panels/renderer.rs",
+        "vbap_elevation_resolution",
+        [1.0, U32_MAX],
+    ),
+    ("panels/renderer.rs", "vbap_distance_res", [1.0, U32_MAX]),
 ];
+
+const U32_MAX: f64 = u32::MAX as f64;
+const F32_MAX: f64 = f32::MAX as f64;
+
+/// A bound as a reader would write it.
+fn bound(value: f64) -> String {
+    if value.abs() >= 1e9 {
+        format!("{value:e}")
+    } else {
+        // The schema's bounds are `f32`s widened: print them as written.
+        format!("{}", value as f32)
+    }
+}
 
 const STUDIO_UI: &str = "omniphony-studio-egui/src";
 const STUDIO_CORE: &str = "omniphony-studio-egui/core/src";
 /// Where the Studio's commands and their helpers live.
 const STUDIO_COMMANDS: &str = "omniphony-studio-egui/core/src/host";
-/// The core's command for the generic address, which takes the key.
-const GENERIC_COMMAND: &str = "control_option";
+/// Where a core function that sends the generic address without naming a
+/// key gets the key it sends.
+#[derive(Clone, Copy, Debug)]
+enum KeySource {
+    /// An argument: the keys its callers name are the ones it writes.
+    Caller,
+    /// Elsewhere (a method the scan does not follow): these keys.
+    Keys(&'static [&'static str]),
+}
+
+/// The core functions that send the generic address naming no key. Any
+/// other fails the test: a write the scan cannot see is a widget it cannot
+/// hold to the schema.
+const KEYS_ELSEWHERE: &[(&str, KeySource)] = &[
+    // The generic command itself.
+    ("control_option", KeySource::Caller),
+    // `SyncSetting::key()`.
+    (
+        "set_sync_setting",
+        KeySource::Keys(&["loop_bandwidth_hz", "realign_threshold_ms"]),
+    ),
+];
 
 /// The registry keys each Studio command function writes, by name: through
 /// a dedicated address, or through the generic address naming the key (a
 /// literal, or a `&str` constant), directly or through the functions it
-/// calls. Free functions of `core/src/host/` only: a method's name (`key`,
-/// `as_str`) says too little to follow, and the rest of the core reads the
-/// renderer's state rather than writing it.
+/// calls; and the problems met. Free functions of `core/src/host/` only: a
+/// method's name (`key`, `as_str`) says too little to follow, so a method
+/// that sends an option's address is a problem, and so is a function that
+/// sends the generic address naming no key ([`KEYS_ELSEWHERE`]). The rest
+/// of the core reads the renderer's state rather than writing it.
 fn core_writes(
     constants: &BTreeMap<String, String>,
     dedicated: &BTreeMap<String, &'static str>,
     keys: &BTreeSet<String>,
-) -> BTreeMap<String, BTreeSet<String>> {
+) -> (BTreeMap<String, BTreeSet<String>>, Vec<String>) {
     let files = scanned_files(STUDIO_COMMANDS);
     let generic: BTreeSet<&str> = ["CONTROL_OPTION", "CONTROL_OPTIONS"]
         .iter()
         .map(|name| constants[*name].as_str())
         .collect();
+    let elsewhere: BTreeMap<&str, KeySource> = KEYS_ELSEWHERE.iter().copied().collect();
+    let forwarders: BTreeSet<&str> = KEYS_ELSEWHERE
+        .iter()
+        .filter(|(_, source)| matches!(source, KeySource::Caller))
+        .map(|(name, _)| *name)
+        .collect();
+    let mut problems = Vec::new();
     // `const NAME: &str = "key";` anywhere in the core.
     let mut key_consts = BTreeMap::new();
     for scanned in files.values() {
@@ -1187,10 +1485,10 @@ fn core_writes(
             let rest = &scanned.code[at + "const".len()..];
             let name_at = at + "const".len() + (rest.len() - rest.trim_start().len());
             let name = ident_at(&scanned.code, name_at);
-            let Some(semi) = scanned.code[name_at..].find(';') else {
+            let Some(semi) = statement_end(scanned.code.as_bytes(), name_at) else {
                 continue;
             };
-            if let [(_, value)] = string_literals(scanned, name_at..name_at + semi)[..]
+            if let [(_, value)] = string_literals(scanned, name_at..semi)[..]
                 && keys.contains(value)
             {
                 key_consts.insert(name.to_owned(), value.to_owned());
@@ -1199,8 +1497,8 @@ fn core_writes(
     }
     let mut direct: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for scanned in files.values() {
-        for f in functions(scanned).into_iter().filter(|f| !f.method) {
+    for (rel, scanned) in &files {
+        for f in functions(scanned) {
             let mut written = BTreeSet::new();
             let mut named = BTreeSet::new();
             let mut sends_generic = false;
@@ -1209,6 +1507,16 @@ fn core_writes(
                     written.insert((*key).to_owned());
                 }
                 sends_generic |= generic.contains(addr.as_str());
+            }
+            if f.method {
+                if sends_generic || !written.is_empty() {
+                    problems.push(format!(
+                        "{rel}: the method `{}` sends an option's address; the scan \
+                         follows free functions only: send it from a free function",
+                        f.name
+                    ));
+                }
+                continue;
             }
             for (_, literal) in string_literals(scanned, f.body.clone()) {
                 if keys.contains(literal) {
@@ -1232,12 +1540,30 @@ fn core_writes(
                     called.insert(word.to_owned());
                 }
             }
-            // The generic command itself takes its key as an argument.
-            if sends_generic || called.contains(GENERIC_COMMAND) {
-                written.extend(named);
+            let forwards = called.iter().any(|name| forwarders.contains(name.as_str()));
+            if sends_generic || forwards {
+                match elsewhere.get(f.name.as_str()) {
+                    Some(KeySource::Keys(listed)) => {
+                        written.extend(listed.iter().map(|key| (*key).to_owned()));
+                    }
+                    Some(KeySource::Caller) => {}
+                    None if named.is_empty() => problems.push(format!(
+                        "{rel}: `{}` sends the generic option address naming no key: \
+                         name it, or list where the key comes from in KEYS_ELSEWHERE",
+                        f.name
+                    )),
+                    None => written.extend(named),
+                }
             }
             direct.entry(f.name.clone()).or_default().extend(written);
             calls.entry(f.name).or_default().extend(called);
+        }
+    }
+    for name in elsewhere.keys() {
+        if !direct.contains_key(*name) {
+            problems.push(format!(
+                "KEYS_ELSEWHERE names `{name}`, which is no function of {STUDIO_COMMANDS}"
+            ));
         }
     }
     // Through the core functions each one calls, to a fixed point.
@@ -1261,7 +1587,7 @@ fn core_writes(
             break;
         }
     }
-    writes
+    (writes, problems)
 }
 
 /// Every `(file, key)` where the Studio UI writes or names a numeric
@@ -1294,6 +1620,83 @@ fn ui_writes(
     out
 }
 
+/// The range a row's widget spans, in the option's unit: `(None, max)` for
+/// an [`Bounds::Upper`] row.
+fn read_bounds(
+    row: &UiRow,
+    files: &BTreeMap<String, Scanned>,
+) -> Result<(Option<f64>, f64), String> {
+    let found_once = |scanned: &Scanned, path: &str, anchor: &str| {
+        let hits: Vec<usize> = scanned
+            .text
+            .match_indices(anchor)
+            .map(|(at, _)| at)
+            .collect();
+        match hits[..] {
+            [at] => Ok(at),
+            _ => Err(format!(
+                "{path}: the anchor {anchor:?} of `{}` occurs {} times, not once",
+                row.key,
+                hits.len()
+            )),
+        }
+    };
+    let (anchor, unit, upper_only) = match row.bounds {
+        Bounds::Widget { anchor, unit } => (anchor, unit, false),
+        Bounds::Upper { anchor, unit } => (anchor, unit, true),
+        Bounds::Pair { file, anchor } => {
+            let path = repo_root().join("omniphony-studio-egui").join(file);
+            let source = std::fs::read_to_string(&path)
+                .map_err(|e| format!("reading {}: {e}", path.display()))?;
+            let scanned = scan(&source);
+            let at = found_once(&scanned, file, anchor)?;
+            let after = &scanned.code[at + anchor.len()..];
+            let close = after
+                .find(')')
+                .ok_or_else(|| format!("{file}: no `)` after {anchor:?}"))?;
+            let values: Vec<Option<f64>> = after[..close].split(',').map(parse_number).collect();
+            return match values[..] {
+                [Some(lo), Some(hi)] => Ok((Some(lo), hi)),
+                _ => Err(format!(
+                    "{file}: `{}` is not two literals after {anchor:?}",
+                    after[..close].trim()
+                )),
+            };
+        }
+        Bounds::Unchecked(_) => unreachable!("not read"),
+    };
+    let path = format!("{STUDIO_UI}/{}", row.file);
+    let scanned = files
+        .get(&path)
+        .ok_or_else(|| format!("UI_ROWS names {path}, which does not exist"))?;
+    let at = found_once(scanned, &path, anchor)?;
+    let function = functions(scanned)
+        .into_iter()
+        .find(|f| f.body.contains(&at))
+        .ok_or_else(|| format!("{path}: the anchor {anchor:?} is outside any function"))?;
+    let from = function.body.start.max(at.saturating_sub(WIDGET_REACH));
+    let [(lo_text, lo), (hi_text, hi)] = last_range(&scanned.code, from, at).ok_or_else(|| {
+        format!(
+            "{path}: no `..=` range within {WIDGET_REACH} bytes before {anchor:?} in `{}` for `{}`",
+            function.name, row.key
+        )
+    })?;
+    let not_literal = |text: &str| {
+        format!(
+            "{path}: `{}`'s range bound `{text}` before {anchor:?} is not a literal: \
+             write the schema's bounds, or make the row `unchecked` and say why",
+            row.key
+        )
+    };
+    let hi = hi.ok_or_else(|| not_literal(&hi_text))?;
+    let lo = match (lo, upper_only) {
+        (_, true) => None,
+        (Some(lo), false) => Some(unit.to_option(lo)),
+        (None, false) => return Err(not_literal(&lo_text)),
+    };
+    Ok((lo, unit.to_option(hi)))
+}
+
 fn same(a: f64, b: f64) -> bool {
     (a as f32) == (b as f32) || (a - b).abs() <= 1e-6 * a.abs().max(b.abs())
 }
@@ -1309,7 +1712,7 @@ fn studio_widget_ranges_follow_the_schema() {
         .filter(|(_, entry)| entry.get("min").is_some() && entry.get("max").is_some())
         .map(|(key, _)| key.clone())
         .collect();
-    let core = core_writes(&constants, &dedicated, &keys);
+    let (core, mut problems) = core_writes(&constants, &dedicated, &keys);
     let found = ui_writes(&core, &numeric);
     assert!(
         found.len() >= 20,
@@ -1317,7 +1720,6 @@ fn studio_widget_ranges_follow_the_schema() {
         found.len()
     );
 
-    let mut problems = Vec::new();
     let listed: BTreeSet<(String, String)> = UI_ROWS
         .iter()
         .map(|row| (row.file.to_owned(), row.key.to_owned()))
@@ -1335,77 +1737,51 @@ fn studio_widget_ranges_follow_the_schema() {
         ));
     }
 
+    let mut seen = BTreeSet::new();
+    for row in UI_ROWS {
+        if !seen.insert((row.file, row.key)) {
+            problems.push(format!("UI_ROWS lists `{}` in {} twice", row.key, row.file));
+        }
+    }
+
     let files = scanned_files(STUDIO_UI);
     let mut drift = BTreeMap::new();
     // Rows whose widget could not be read: their drift is unknown, not gone.
     let mut unread = BTreeSet::new();
     for row in UI_ROWS {
-        let (anchor, unit) = match row.bounds {
-            Bounds::Widget { anchor, unit } => (anchor, unit),
-            Bounds::Unchecked(why) => {
-                if why.trim().is_empty() {
-                    problems.push(format!(
-                        "UI_ROWS leaves `{}` unchecked without a reason",
-                        row.key
-                    ));
-                }
-                continue;
+        let id = (row.file.to_owned(), row.key.to_owned());
+        if let Bounds::Unchecked(why) = row.bounds {
+            if why.trim().is_empty() {
+                problems.push(format!(
+                    "UI_ROWS leaves `{}` unchecked without a reason",
+                    row.key
+                ));
             }
-        };
-        let Some(entry) = schema.get(row.key) else {
+            continue;
+        }
+        let bounds = schema
+            .get(row.key)
+            .and_then(|entry| Some((entry.get("min")?.as_f64()?, entry.get("max")?.as_f64()?)));
+        let Some((min, max)) = bounds else {
             problems.push(format!(
-                "UI_ROWS names `{}`, which the schema lacks",
+                "UI_ROWS holds `{}` to a range the schema does not publish",
                 row.key
             ));
+            unread.insert(id);
             continue;
         };
-        let path = format!("{STUDIO_UI}/{}", row.file);
-        let Some(scanned) = files.get(&path) else {
-            problems.push(format!("UI_ROWS names {path}, which does not exist"));
-            continue;
-        };
-        let hits: Vec<usize> = scanned
-            .text
-            .match_indices(anchor)
-            .map(|(at, _)| at)
-            .collect();
-        let [at] = hits[..] else {
-            problems.push(format!(
-                "{path}: the anchor {anchor:?} of `{}` occurs {} times, not once",
-                row.key,
-                hits.len()
-            ));
-            unread.insert((row.file.to_owned(), row.key.to_owned()));
-            continue;
-        };
-        let Some(function) = functions(scanned)
-            .into_iter()
-            .find(|f| f.body.contains(&at))
-        else {
-            problems.push(format!(
-                "{path}: the anchor {anchor:?} is outside any function"
-            ));
-            unread.insert((row.file.to_owned(), row.key.to_owned()));
-            continue;
-        };
-        let from = function.body.start.max(at.saturating_sub(WIDGET_REACH));
-        let Some((lo, hi)) = last_literal_range(&scanned.code, from, at) else {
-            problems.push(format!(
-                "{path}: no literal range within {WIDGET_REACH} bytes before {anchor:?} \
-                 in `{}` for `{}`",
-                function.name, row.key
-            ));
-            unread.insert((row.file.to_owned(), row.key.to_owned()));
-            continue;
-        };
-        let (lo, hi) = (unit.to_option(lo), unit.to_option(hi));
-        let min = entry["min"].as_f64().expect("a numeric min");
-        let max = entry["max"].as_f64().expect("a numeric max");
-        if !(same(lo, min) && same(hi, max)) {
-            drift.insert(
-                (row.file.to_owned(), row.key.to_owned()),
-                [lo, hi, min, max],
-            );
+        match read_bounds(row, &files) {
+            Ok((lo, hi)) => {
+                // An `Upper` row reads its upper bound only.
+                let lo = lo.unwrap_or(min);
+                if !(same(lo, min) && same(hi, max)) {
+                    drift.insert(id, [lo, hi, min, max]);
+                }
+            }
+            Err(problem) => {
+                problems.push(problem);
+                unread.insert(id);
+            }
         }
     }
 
@@ -1417,12 +1793,22 @@ fn studio_widget_ranges_follow_the_schema() {
         match known.get(&(file.clone(), key.clone())) {
             Some([klo, khi]) if same(*klo, *lo) && same(*khi, *hi) => {}
             Some([klo, khi]) => problems.push(format!(
-                "{STUDIO_UI}/{file}: `{key}` spans {lo}..={hi}, KNOWN_DRIFT records \
-                 {klo}..={khi} (schema {min}..={max}): give the widget the schema's range"
+                "{STUDIO_UI}/{file}: `{key}` spans {}..={}, KNOWN_DRIFT records \
+                 {}..={} (schema {}..={}): give the widget the schema's range",
+                bound(*lo),
+                bound(*hi),
+                bound(*klo),
+                bound(*khi),
+                bound(*min),
+                bound(*max)
             )),
             None => problems.push(format!(
-                "{STUDIO_UI}/{file}: `{key}` spans {lo}..={hi}, the schema {min}..={max}: \
-                 give the widget the schema's range (KNOWN_DRIFT only shrinks)"
+                "{STUDIO_UI}/{file}: `{key}` spans {}..={}, the schema {}..={}: \
+                 give the widget the schema's range (KNOWN_DRIFT only shrinks)",
+                bound(*lo),
+                bound(*hi),
+                bound(*min),
+                bound(*max)
             )),
         }
     }
