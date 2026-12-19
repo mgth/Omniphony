@@ -34,6 +34,9 @@ libc.workspace = true
 # Windows: ASIO is always compiled in (no cargo feature gates it).
 [target.'cfg(windows)'.dependencies]
 cpal = { workspace = true, features = ["asio"] }
+# cpal's own ASIO bindings (patched to the fork at the workspace root): the
+# driver names from the registry, which cpal cannot list while one plays.
+asio-sys = "0.4"
 
 # macOS: cpal's default host is CoreAudio, so no extra feature is needed.
 [target.'cfg(target_os = "macos")'.dependencies]
