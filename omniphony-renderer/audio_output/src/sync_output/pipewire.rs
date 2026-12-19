@@ -27,7 +27,7 @@ use anyhow::{Result, anyhow};
 use pipewire as pw;
 
 use super::core::{DeviceTiming, OutputCore};
-use crate::pipewire::{channel_position_id, output_target_properties, to_pipewire_position};
+use crate::pipewire::{channel_position_id, output_target_properties};
 use crate::pipewire_registry::{ThreadLoopConnection, connect_thread_loop};
 
 /// What the stream is opened with.
@@ -37,9 +37,12 @@ pub struct PipewireSyncOutputConfig {
     /// Pin to this sink (no move, no fallback); `None` follows the session
     /// manager's choice.
     pub target: Option<String>,
-    /// Device channel count and, optionally, their positions (`FL`, `FR`, …),
-    /// which the session manager routes by; a name PipeWire does not know
-    /// leaves its channel untagged.
+    /// Device channel count and, optionally, their positions in PipeWire's
+    /// spelling (`FL`, `FR`, `FC`, …), which the session manager routes by;
+    /// a name PipeWire does not know leaves its channel untagged. Stated as
+    /// given: a speaker's name is mapped to its position before it gets
+    /// here (orender's sync host does it through the channel-label table),
+    /// and a device's own map is PipeWire's spelling already.
     pub channels: u32,
     pub positions: Option<Vec<String>>,
     pub rate: u32,
@@ -143,16 +146,11 @@ fn run(
     let channels = config.channels.max(1);
     let channels_str = channels.to_string();
     props.insert("audio.channels", channels_str.as_str());
-    // The positions in PipeWire's spelling, once: for the format below,
+    // The positions, already in PipeWire's spelling: for the format below,
     // which is where PipeWire reads them, and the property, which only
     // shows them (`pw-dump`).
-    let positions = config.positions.as_ref().map(|names| {
-        names
-            .iter()
-            .map(|n| to_pipewire_position(n))
-            .collect::<Vec<_>>()
-    });
-    if let Some(names) = positions.as_deref() {
+    let positions = config.positions.as_deref();
+    if let Some(names) = positions {
         props.insert("audio.position", names.join(",").as_str());
     }
     if let Some(target) = config.target.as_deref() {
@@ -192,7 +190,7 @@ fn run(
         .register()
         .map_err(|e| anyhow!("PipeWire listener: {e:?}"))?;
 
-    let format = format_pod(config.rate, channels, positions.as_deref())?;
+    let format = format_pod(config.rate, channels, positions)?;
     let pod = pw::spa::pod::Pod::from_bytes(&format).ok_or_else(|| anyhow!("format pod"))?;
 
     {
