@@ -3042,8 +3042,31 @@ fn read_bounds(
     Ok((lo, unit.to_option(hi)))
 }
 
+/// Whether two bounds are the same. Two whole numbers (counts, indices,
+/// `i32::MAX`) compare exactly: one off is another limit. The schema's whole
+/// bounds come from integer kinds, or from `f32`s small enough to hold them
+/// exactly. Any other pair compares as `f32`s, or within a relative 1e-6:
+/// the schema publishes some fractional bounds as `f32`, and a scaled widget
+/// bound (kHz × 1000) can land an ulp off the whole number it means.
 fn same(a: f64, b: f64) -> bool {
+    if a.fract() == 0.0 && b.fract() == 0.0 {
+        return a == b;
+    }
     (a as f32) == (b as f32) || (a - b).abs() <= 1e-6 * a.abs().max(b.abs())
+}
+
+#[test]
+fn whole_bounds_compare_exactly_and_fractional_ones_through_f32() {
+    assert!(!same(I32_MAX, I32_MAX - 1.0));
+    assert!(!same(1.0, 2.0));
+    assert!(!same(0.0, 1.0));
+    // 16.1 kHz scaled to Hz is 16100.000000000002.
+    assert!(same(16100.0, 16.1 * 1000.0));
+    // Apart as f32s, within a relative 1e-6.
+    assert!(same(0.5, 0.500_000_25));
+    assert!(same(f64::from(0.999_f32), 0.999));
+    assert!(same(f64::from(0.1_f32), 0.1));
+    assert!(!same(0.999, 0.998));
 }
 
 #[test]
