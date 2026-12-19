@@ -138,6 +138,8 @@ pub struct StudioSpike {
     pub(crate) file_picker: Option<crate::ui::file_dialogs::PendingPicker>,
     pub(crate) layout_transfer: crate::ui::layout_transfer::LayoutTransfer,
     pub(crate) profiles: crate::panels::profiles::ProfilePanel,
+    /// Pair a device: the form's view state (`panels::pairing`).
+    pub(crate) pairing: crate::panels::pairing::PairingPanel,
     /// A bulk delay tool waiting for its confirmation: both rewrite every
     /// speaker, so neither runs on a single click.
     pub(crate) delay_tool_confirm: Option<crate::panels::speaker_editor::DelayTool>,
@@ -497,6 +499,7 @@ impl StudioSpike {
             file_picker: None,
             layout_transfer: Default::default(),
             profiles: Default::default(),
+            pairing: Default::default(),
             delay_tool_confirm: None,
             placement_reset_confirm: None,
             object_test_playing: false,
@@ -882,6 +885,11 @@ impl StudioSpike {
                             // needs (`panels::essentials`).
                             if self.advanced {
                                 self.osc_section(ui);
+                            }
+                            // In both views: pairing a phone or a laptop is
+                            // what a listener without a terminal does here.
+                            self.pairing_section(ui);
+                            if self.advanced {
                                 self.audio_input_section(ui);
                                 self.sources_2d_section(ui);
                                 self.room_geometry_section(ui);
