@@ -291,7 +291,7 @@ pub(crate) fn handle_profile_message(
     // overlay (the outgoing profile's unsaved edits) goes with it. The others
     // leave those edits pending: the overlay gets the same bookkeeping, or a
     // handoff would bring the old profile list back.
-    let handoff_wanted = runtime_control::persist::live_handoff_wanted(control, &path);
+    let handoff_wanted = runtime_control::persist::handoff_before_partial_write(control, &path);
     let written = if is_switch {
         runtime_control::persist::commit_config(&path, &config)
     } else {
@@ -342,7 +342,9 @@ pub(crate) fn handle_profile_message(
     }
 
     if is_switch {
-        if let Err(e) = apply_switched_profile(&config, control, socket, clients, gaintable_cache) {
+        if let Err(e) =
+            apply_switched_profile(&config, true, control, socket, clients, gaintable_cache)
+        {
             // Preflighted above, so not expected: the live state is still the
             // one it was, not the file's, and is not marked as saved.
             let message = format!("profile switch '{name}' not applied: {e}");
@@ -461,7 +463,14 @@ pub(crate) fn adopt_handoff_live_state(
     // A section that would not run changes nothing ([`apply_switched_profile`]
     // checks it first): it is not adopted under its name, and this instance
     // keeps what it ran, its save flag included.
-    if let Err(e) = apply_switched_profile(&config, control, socket, clients, gaintable_cache) {
+    if let Err(e) = apply_switched_profile(
+        &config,
+        status.read_a_file(),
+        control,
+        socket,
+        clients,
+        gaintable_cache,
+    ) {
         log::error!("standby resume: the handed-over state was not adopted: {e}");
         broadcast_string(
             socket,
@@ -527,7 +536,14 @@ pub(crate) fn reload_config_in_place(
     // A file whose section would not run changes nothing, the pending
     // handoff included ([`apply_switched_profile`] checks it first): the
     // reload is refused and the live state stays.
-    if let Err(e) = apply_switched_profile(&config, control, socket, clients, gaintable_cache) {
+    if let Err(e) = apply_switched_profile(
+        &config,
+        status.read_a_file(),
+        control,
+        socket,
+        clients,
+        gaintable_cache,
+    ) {
         let message = format!("reload refused: {e}");
         log::error!("OSC reload_config: {message}");
         broadcast_string(
@@ -561,8 +577,14 @@ pub(crate) fn reload_config_in_place(
 /// construction seeds, and kick the background topology rebuild. Audio keeps
 /// playing on the previous topology until the rebuilt one is published; a
 /// rebuild failure surfaces through the standard recompute_error broadcast.
+///
+/// `from_file`: whether `config` is a file's, read as it is. A file with no
+/// section for its active profile then runs that profile on the defaults;
+/// the defaults a missing or broken file falls back to leave the running
+/// settings (a command line's included) as they are.
 fn apply_switched_profile(
     config: &renderer::config::Config,
+    from_file: bool,
     control: &Arc<RendererControl>,
     socket: &Arc<UdpSocket>,
     clients: &Arc<OscClientRegistry>,
@@ -575,10 +597,11 @@ fn apply_switched_profile(
     let defaults;
     let render = match config.render.as_ref() {
         Some(render) => render,
-        None => {
+        None if from_file => {
             defaults = renderer::config::RenderConfig::default();
             &defaults
         }
+        None => return Ok(()),
     };
     // Nothing changes for a section that would not run: the callers then keep
     // the running profile's name and leave the state unsaved.
@@ -782,7 +805,7 @@ mod tests {
     fn adopting_a_profile_without_a_section_runs_the_defaults() {
         let fresh = fixture_control();
         let default_rate = fresh.meter_rate_hz();
-        let default_placement = fresh.live.read().options.surround_placement.clone();
+        let default_placement = fresh.live.read().options.surround_placement;
         for reload in [false, true] {
             let dir = TempDir::new(&format!("orender-adopt-no-section-{reload}"));
             let path = dir.join("config.yaml");
@@ -828,6 +851,17 @@ osc_port: 9000
                 Some(17.0),
                 "the outgoing rate was saved into b (reload: {reload})"
             );
+
+            // No file to read: the defaults it falls back to leave the
+            // running settings (a command line's) as they are.
+            std::fs::remove_file(&path).unwrap();
+            control.set_meter_rate_hz(17.0);
+            if reload {
+                reload_config_in_place(&control, None, &socket, &clients, &gaintable_cache);
+            } else {
+                adopt_handoff_live_state(&control, &socket, &clients, &gaintable_cache);
+            }
+            assert_eq!(control.meter_rate_hz(), 17.0, "no file (reload: {reload})");
         }
     }
 

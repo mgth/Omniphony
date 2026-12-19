@@ -566,7 +566,7 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
         return true;
     };
     let running = control.running_profile();
-    let handoff_wanted = live_handoff_wanted(control, &path);
+    let handoff_wanted = handoff_before_partial_write(control, &path);
     let placed = persist_render_fields_to_path(&path, running.as_deref(), |render| {
         let live = control.live.read();
         for op in ops {
@@ -584,14 +584,24 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
     placed && !write_ends_handoff(control, &path, handoff_wanted)
 }
 
-/// Whether a write that stores only part of the running state (a targeted
-/// view write, a profile's bookkeeping) has just ended the handoff that
-/// state needed: `handoff_wanted` is [`live_handoff_wanted`] from before the
-/// write. Remaking a file removed under the host, as the running profile's
-/// with the written fields alone, is such a write: the next start would run
-/// that file and drop the rest. What the write did not store is then
-/// unsaved, until a Save writes it or a switch replaces it; the caller marks
-/// it so, and its quit hands it over.
+/// Taken before a write that stores only part of the running state (a
+/// targeted view write, a profile's bookkeeping), for
+/// [`write_ends_handoff`]: whether the host's state needs a handoff because
+/// the file it ran on is gone. Such a write changes neither the running
+/// profile nor the one the file has active, so a file it remakes is the one
+/// way it ends a handoff; a file that is there is not read for this.
+pub fn handoff_before_partial_write(control: &RendererControl, path: &Path) -> bool {
+    !path.exists() && live_handoff_wanted(control, path)
+}
+
+/// Whether a write that stores only part of the running state has just
+/// ended the handoff that state needed: `handoff_wanted` is
+/// [`handoff_before_partial_write`] from before the write. Remaking a file
+/// removed under the host, as the running profile's with the written fields
+/// alone, is such a write: the next start would run that file and drop the
+/// rest. What the write did not store is then unsaved, until a Save writes
+/// it or a switch replaces it; the caller marks it so, and its quit hands it
+/// over.
 pub fn write_ends_handoff(control: &RendererControl, path: &Path, handoff_wanted: bool) -> bool {
     handoff_wanted && !live_handoff_wanted(control, path)
 }

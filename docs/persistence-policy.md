@@ -163,7 +163,10 @@ runs, or by a profile operation that names them.
 - **A targeted view write** (recenter, calibration, the cadences) goes to the
   running profile's section, and never makes one: where the file has no such
   profile, the value stays in the live state, which is marked unsaved, and
-  the Save writes it. A pending sidecar is amended only when it is that
+  the Save writes it. One that remakes a file removed under the host, as a
+  profile operation's bookkeeping can, stores only part of the running
+  state: the rest is then unsaved, and handed over at the quit. A pending
+  sidecar is amended only when it is that
   profile's: another profile's is not written at all, nor is one past its
   ten minutes, so its age, which decides whether it is still restored, stays
   its own.
@@ -193,7 +196,10 @@ A control no host seeded (no profiles view set) runs no profile of its own:
 its writes follow the file's active one. A file that names its active profile
 without a `render:` section is read, at every load, as that profile's
 `profiles` entry in `render`: a start, a reload, a handoff and the command
-line all run and write that entry.
+line all run and write that entry. A file with no section at all for its
+active profile (global keys alone) runs it on the built-in defaults, a resume
+from standby and a Reload included, as a start does; a missing or broken file,
+whose defaults are a fallback, leaves the running settings as they are.
 
 A section that would not run (a layout file that does not load, for a switch;
 a room or a distance model a build refuses, for a switch, a resume from

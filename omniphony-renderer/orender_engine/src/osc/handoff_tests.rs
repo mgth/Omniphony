@@ -292,6 +292,51 @@ fn a_standby_hands_over_once_until_it_holds_the_port_again() {
     drop(taker);
 }
 
+/// A clean host of the file's own profile hands nothing over as it stands
+/// by, and that counts as its handoff too: once the taker switched the file
+/// to another profile and left clean, neither a standby retry nor a
+/// teardown while standing by hands the pre-standby profile back, which the
+/// next start would otherwise run instead of the one the file has active.
+#[test]
+fn a_clean_standby_does_not_hand_its_profile_back_after_a_switch() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new("clean-standby-switch");
+    let file = |active: &str| {
+        let other = if active == "a" { "b" } else { "a" };
+        let mut file = Config {
+            active_profile: Some(active.into()),
+            render: Some(Default::default()),
+            ..Default::default()
+        };
+        file.profiles.insert(other.into(), Default::default());
+        file.save(&scratch.config()).unwrap();
+    };
+    file("a");
+    let (control, mut sender, port) = listener(&scratch);
+    control.set_profiles_info(Config::load(&scratch.config()).unwrap().profiles_info());
+    control.set_config_status(Some("loaded".into()));
+
+    sender.enter_standby();
+    assert!(
+        !scratch.sidecar().exists(),
+        "a clean host of the file's profile"
+    );
+
+    // The taker switches the file to b and quits clean, leaving the port
+    // held a moment longer: the resume fails and the host stands by again.
+    let taker = UdpSocket::bind(("127.0.0.1", port)).expect("the standby released the port");
+    file("b");
+    sender.resume().expect("a busy port is not an error");
+    assert!(!sender.is_listening(), "the taker holds the port");
+    sender.enter_standby();
+    assert!(!scratch.sidecar().exists(), "a standby retry");
+    drop(sender);
+    assert!(!scratch.sidecar().exists(), "a teardown in standby");
+    drop(taker);
+    let (config, _) = Config::load_or_default_with_live(&scratch.config());
+    assert_eq!(config.active_profile_name(), "b", "the file's profile runs");
+}
+
 /// A standby that does get its port back listens anew: what it accepts from
 /// then on is handed over like any listener's, to a same-process successor.
 #[test]
