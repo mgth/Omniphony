@@ -58,8 +58,10 @@ bundling is separate. It also gates:
   toolchain). Run `omniphony-renderer/scripts/clippy-ratchet.sh`; when you
   remove warnings, lock it in with `UPDATE_CLIPPY_BASELINE=1` and commit the
   baseline with your change.
-- **cargo-deny** (`cargo deny --workspace check` in `omniphony-renderer/`):
-  advisories, licences, sources and duplicate crate versions, per `deny.toml`.
+- **cargo-deny** (`cargo deny --workspace --locked check` in
+  `omniphony-renderer/`, `omniphony-studio-egui/` and `omniphony-tracker/`):
+  advisories, licences, sources and duplicate crate versions, per each
+  workspace's `deny.toml`.
 - **the MSRV**: the renderer workspace must still build on its declared
   `rust-version`.
 - **pinned actions**: every third-party action is referenced by commit SHA.
