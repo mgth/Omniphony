@@ -143,9 +143,7 @@ mod windows_impl {
     use std::os::windows::io::FromRawHandle;
     use std::path::Path;
 
-    use windows::Win32::Foundation::{
-        BOOL, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
-    };
+    use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows::Win32::Security::{
         DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
@@ -154,6 +152,7 @@ mod windows_impl {
     use windows::Win32::Storage::FileSystem::{
         CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE,
     };
+    use windows::core::BOOL;
     use windows::core::PCWSTR;
 
     fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -186,7 +185,7 @@ mod windows_impl {
     impl Drop for Descriptor {
         fn drop(&mut self) {
             unsafe {
-                let _ = LocalFree(HLOCAL(self.0.0));
+                let _ = LocalFree(Some(HLOCAL(self.0.0)));
             }
         }
     }
@@ -207,7 +206,7 @@ mod windows_impl {
                 Some(&sa as *const SECURITY_ATTRIBUTES),
                 CREATE_NEW,
                 FILE_ATTRIBUTE_NORMAL,
-                HANDLE::default(),
+                None,
             )
         }
         .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xffff))?;
@@ -252,19 +251,19 @@ mod windows_impl {
         .map_err(io::Error::other)?;
         let sddl = unsafe { text.to_string() }.map_err(io::Error::other);
         unsafe {
-            let _ = LocalFree(HLOCAL(text.0 as _));
+            let _ = LocalFree(Some(HLOCAL(text.0 as _)));
         }
         sddl
     }
 
     /// A SID as its string form (`S-1-5-18`), the system's buffer freed.
-    fn sid_string(sid: windows::Win32::Foundation::PSID) -> io::Result<String> {
+    fn sid_string(sid: windows::Win32::Security::PSID) -> io::Result<String> {
         use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
         let mut text = windows::core::PWSTR::null();
         unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(io::Error::other)?;
         let string = unsafe { text.to_string() }.map_err(io::Error::other);
         unsafe {
-            let _ = LocalFree(HLOCAL(text.0 as _));
+            let _ = LocalFree(Some(HLOCAL(text.0 as _)));
         }
         string
     }
@@ -299,8 +298,8 @@ mod windows_impl {
     pub(super) fn open_private(path: &Path) -> io::Result<File> {
         use std::os::windows::fs::MetadataExt;
         use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::PSID;
         use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+        use windows::Win32::Security::PSID;
         use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, SetKernelObjectSecurity};
         use windows::Win32::Storage::FileSystem::{
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, OPEN_EXISTING,
@@ -320,7 +319,7 @@ mod windows_impl {
                 None,
                 OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT,
-                HANDLE::default(),
+                None,
             )
         }
         .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xffff))?;
