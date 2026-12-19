@@ -1058,13 +1058,20 @@ impl Drop for DispatchHold {
 #[test]
 fn only_a_local_connection_revokes_a_relayed_session() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let bench = Bench::new("relay-revoke-misuse");
+    let mut bench = Bench::new("relay-revoke-misuse");
     let (mut target, session) = bench.relayed_session("viewer", "wall");
 
     // From a relayed session (whatever it says, it is not local).
     let mut relayed = bench.relayed("admin", "tablet");
     relayed.send(osc_contract::RELAY_SESSION_REVOKED, revocation(session));
     assert!(!relayed.is_disconnected(), "ignored, not acted on");
+    assert!(!target.is_disconnected());
+
+    // From a client of the authenticated listener, as the first packet it
+    // sends once admitted: an admin is still not local.
+    let (mut admin, _, _, _) = bench.pair("desk", "admin");
+    admin.send(osc_contract::RELAY_SESSION_REVOKED, revocation(session));
+    assert!(!admin.is_disconnected(), "ignored, not acted on");
     assert!(!target.is_disconnected());
 
     // Not the first packet of a local connection.
