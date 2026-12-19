@@ -7,7 +7,15 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+audio_output.workspace = true
+audio_rt.workspace = true
+log.workspace = true
 serde.workspace = true
+spdif.workspace = true
+sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire.workspace = true
