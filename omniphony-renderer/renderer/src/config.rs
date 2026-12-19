@@ -1359,16 +1359,28 @@ impl Config {
     /// ([`carry_input_plumbing`]) into the file's active `render`, where every
     /// start, reload and switch reads the machine's plumbing from. For a Save
     /// of a running profile the file does not have active: the plumbing it
-    /// saved is the machine's, not that profile's. Nothing changes when
-    /// `from` is the active profile or the file lacks it.
-    pub fn carry_plumbing_to_active(&mut self, from: &str) {
+    /// saved is the machine's, not that profile's. The input pipe and the
+    /// bridge paths are carried always (every host records them); the input
+    /// mode and the live input only with `host_fields`, when a host wrote
+    /// them into the saved section (`amend_saved_config`), since a host that
+    /// has none (the embedded one) leaves there what the file once held.
+    /// Nothing changes when `from` is the active profile or the file lacks
+    /// it.
+    pub fn carry_plumbing_to_active(&mut self, from: &str, host_fields: bool) {
         if self.active_profile_name() == from {
             return;
         }
         let Some(plumbing) = self.profiles.get(from).cloned() else {
             return;
         };
-        carry_input_plumbing(&plumbing, self.active_render_mut());
+        let active = self.active_render_mut();
+        if host_fields {
+            carry_input_plumbing(&plumbing, active);
+        } else {
+            active.input_pipe = plumbing.input_pipe;
+            active.bridge_path = plumbing.bridge_path;
+            active.bridge_paths = plumbing.bridge_paths;
+        }
         self.sync_active_profile();
     }
 

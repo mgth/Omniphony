@@ -46,7 +46,7 @@ pub fn save_live_config(
     store_live_into_render(control, host, config.profile_render_or_new(&running));
     // The input plumbing saved is the machine's: where the file has another
     // profile active, its `render` is where the next start reads it.
-    config.carry_plumbing_to_active(&running);
+    config.carry_plumbing_to_active(&running, host.is_some());
     // A deliberate save supersedes any pending live-handoff overlay.
     commit_config(&path, &config)?;
     control.mark_clean();
@@ -1679,6 +1679,52 @@ mod tests {
         /// the saved profile keeps it.
         #[test]
         fn the_save_writes_the_machines_plumbing_where_a_start_reads_it() {
+            use renderer::config::{InputModeConfig, LiveInputConfig};
+            /// A host that owns the input mode and the live input, as the
+            /// command line's does.
+            struct InputHost;
+            impl crate::HostControlHandler for InputHost {
+                fn handle(
+                    &self,
+                    _: &str,
+                    _: &rosc::OscMessage,
+                ) -> Option<crate::osc::ControlEffects> {
+                    None
+                }
+                fn extend_snapshot(&self) -> Vec<rosc::OscPacket> {
+                    Vec::new()
+                }
+                fn amend_saved_config(&self, render: &mut RenderConfig) {
+                    render.input_mode = Some(InputModeConfig::Bridge);
+                    render.live_input = Some(LiveInputConfig {
+                        node: Some("host-node".into()),
+                        ..Default::default()
+                    });
+                }
+            }
+            let node =
+                |render: &RenderConfig| render.live_input.as_ref().and_then(|l| l.node.clone());
+            // A host without input fields of its own (the embedded one)
+            // leaves the machine's input mode and live input as they are.
+            let (_dir, path) = two_profile_file("save-plumbing-hostless", "b", true);
+            let mut file = Config::load(&path).unwrap();
+            let b = file.render.as_mut().unwrap();
+            b.input_mode = Some(InputModeConfig::Pipewire);
+            b.live_input = Some(LiveInputConfig {
+                node: Some("machine-node".into()),
+                ..Default::default()
+            });
+            file.save_without_backup(&path).unwrap();
+            save_live_config(&running(&path, "a"), None).expect("save");
+            let b = Config::load(&path).unwrap().render.unwrap();
+            assert_eq!(b.input_mode, Some(InputModeConfig::Pipewire));
+            assert_eq!(node(&b).as_deref(), Some("machine-node"));
+            // One that has them writes them where a start reads them.
+            save_live_config(&running(&path, "a"), Some(&InputHost)).expect("save");
+            let b = Config::load(&path).unwrap().render.unwrap();
+            assert_eq!(b.input_mode, Some(InputModeConfig::Bridge));
+            assert_eq!(node(&b).as_deref(), Some("host-node"));
+
             let (_dir, path) = two_profile_file("save-plumbing", "b", true);
             let control = running(&path, "a");
             control.set_input_path(Some("new.pipe".into()));

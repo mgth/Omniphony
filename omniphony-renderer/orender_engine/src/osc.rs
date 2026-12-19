@@ -1289,8 +1289,13 @@ impl OscSender {
         if !runtime_control::persist::live_handoff_wanted(control, &path) {
             // An overlay consumed earlier is the file's state by now (a clean
             // host of the file's active profile): the next instance in this
-            // process reads the file, not that copy.
-            renderer::config::clear_live_overlay_cache(&path);
+            // process reads the file, not that copy. Unless the file fails
+            // to parse: the copy is then the last state that ran.
+            if control.config_status().as_deref()
+                != Some(renderer::config::ConfigLoadStatus::ParseError.as_str())
+            {
+                renderer::config::clear_live_overlay_cache(&path);
+            }
             return;
         }
         let sidecar = renderer::config::live_sidecar_path(&path);
@@ -2684,30 +2689,45 @@ mod handoff_running_profile {
 
     /// A clean host of the file's active profile hands nothing over, and
     /// drops the overlay it consumed at its start: the next instance in the
-    /// process reads the file, not that copy.
+    /// process reads the file, not that copy. A host on the fallback of a
+    /// file that fails to parse keeps it: it is the last state that ran.
     #[test]
     fn a_host_that_hands_nothing_over_drops_its_consumed_overlay() {
-        let dir = renderer::test_support::TempDir::new("orender-handoff-drops-overlay");
-        let path = dir.join("config.yaml");
-        let file = Config {
-            render: Some(Default::default()),
-            ..Default::default()
-        };
-        file.save(&path).unwrap();
-        file.save_without_backup(&live_sidecar_path(&path)).unwrap();
-        let _ = Config::load_or_default_with_live(&path);
-        assert!(renderer::config::live_overlay_active(&path));
-        let control = renderer::test_support::fixture_control();
-        control.set_config_path(path.clone());
-        control.set_profiles_info(Config::load(&path).unwrap().profiles_info());
-        let mut sender = test_support::test_sender();
-        sender.attach_renderer_control(control);
+        for parse_error in [false, true] {
+            let dir = renderer::test_support::TempDir::new(&format!(
+                "orender-handoff-drops-overlay-{parse_error}"
+            ));
+            let path = dir.join("config.yaml");
+            let file = Config {
+                render: Some(Default::default()),
+                ..Default::default()
+            };
+            file.save(&path).unwrap();
+            file.save_without_backup(&live_sidecar_path(&path)).unwrap();
+            let _ = Config::load_or_default_with_live(&path);
+            assert!(renderer::config::live_overlay_active(&path));
+            let control = renderer::test_support::fixture_control();
+            control.set_config_path(path.clone());
+            control.set_profiles_info(Config::load(&path).unwrap().profiles_info());
+            if parse_error {
+                control.set_config_status(Some(
+                    renderer::config::ConfigLoadStatus::ParseError
+                        .as_str()
+                        .into(),
+                ));
+            }
+            let mut sender = test_support::test_sender();
+            sender.attach_renderer_control(control);
 
-        sender.write_live_handoff_sidecar();
+            sender.write_live_handoff_sidecar();
 
-        assert!(!live_sidecar_path(&path).exists());
-        assert!(!renderer::config::live_overlay_active(&path));
-        drop(sender);
-        renderer::config::clear_live_overlay_cache(&path);
+            assert_eq!(
+                renderer::config::live_overlay_active(&path),
+                parse_error,
+                "parse error: {parse_error}"
+            );
+            drop(sender);
+            renderer::config::clear_live_overlay_cache(&path);
+        }
     }
 }
