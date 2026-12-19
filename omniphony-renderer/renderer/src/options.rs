@@ -26,8 +26,16 @@
 //! Adding a live option = one row of `declared_options!` (`declared`),
 //! which generates its `LiveParams::options` and `RenderConfig::options`
 //! fields, its default and its registry row, + the Studio i18n keys. An
-//! option whose value lives inside a larger structure (binaural, room,
-//! evaluation, hybrid) is a hand-written row in `HAND_WIRED_ROWS` instead.
+//! option whose value is a field inside a larger structure (binaural, room,
+//! evaluation, hybrid) can be a row of the macro's `@nested` form, which
+//! names the field's live and config paths and generates the registry row
+//! alone, listed in `HAND_WIRED_ROWS` in its place; the rows not folded yet,
+//! and those the form cannot express (an array element), are written there
+//! by hand.
+//!
+//! A kind is published in one shape, [`SchemaKind`] (shared with the
+//! plugins' [`ParamKind`](crate::backend_params::ParamKind)); the flat shape
+//! of `/state/options_schema` is converted from it at that edge.
 //! The conformance net in `runtime_control/tests/live_options_conformance.rs`
 //! fails when a row is missing a layer.
 //!
@@ -44,10 +52,12 @@ use omniphony_osc_contract as osc_contract;
 
 mod declared;
 pub mod doc_table;
+mod schema_kind;
 pub(crate) use declared::DECLARED_ENUM_KEYS;
 pub use declared::{
     DeclaredEnum, DeclaredOptions, DeclaredOptionsConfig, DeclaredValue, defaults, store,
 };
+pub use schema_kind::{SchemaChoice, SchemaKind};
 
 /// What kind of value an option takes. Drives wire validation, the published
 /// schema, and (later) which Studio control the binder renders.
@@ -3544,16 +3554,9 @@ fn schema_entry(
     i18n_key: &str,
     help_i18n_key: Option<&str>,
 ) -> serde_json::Value {
-    let (kind_name, values) = match kind {
-        OptionKind::Bool => ("bool", None),
-        OptionKind::Enum(values) => ("enum", Some(values)),
-        OptionKind::Str => ("string", None),
-        OptionKind::Float { .. } => ("float", None),
-        OptionKind::Int { .. } => ("int", None),
-        OptionKind::OptionalInt { .. } => ("optional_int", None),
-        OptionKind::DynamicEnum { .. } => ("dynamic_enum", None),
-        OptionKind::FloatArray { .. } => ("float_array", None),
-    };
+    // The kind in this schema's own, flat shape: converted from the one
+    // published shape (`SchemaKind`) at this edge.
+    let (kind_name, kind_fields) = kind.schema().flat_fields();
     let mut flags = Vec::new();
     if option_flags.contains(OptionFlags::REPLAN) {
         flags.push("replan");
@@ -3568,34 +3571,8 @@ fn schema_entry(
         "flags": flags,
         "i18nKey": i18n_key,
     });
-    if let Some(values) = values {
-        obj["values"] = values.into();
-    }
-    match kind {
-        OptionKind::Float { min, max, step } => {
-            obj["min"] = min.into();
-            obj["max"] = max.into();
-            obj["step"] = step.into();
-        }
-        OptionKind::Int { min, max } | OptionKind::OptionalInt { min, max } => {
-            obj["min"] = min.into();
-            obj["max"] = max.into();
-        }
-        OptionKind::DynamicEnum { source } => {
-            obj["source"] = source.into();
-        }
-        OptionKind::FloatArray {
-            len,
-            min,
-            max,
-            step,
-        } => {
-            obj["len"] = len.into();
-            obj["min"] = min.into();
-            obj["max"] = max.into();
-            obj["step"] = step.into();
-        }
-        _ => {}
+    for (field, value) in kind_fields {
+        obj[field] = value;
     }
     if let Some(group) = group {
         obj["group"] = serde_json::json!({

@@ -172,6 +172,8 @@ only Studio: the previous web-based (Tauri) Studio was removed, and the AUR
 
 - `omniphony-renderer/` — engine, CLI, crates, reference bridge
 - `omniphony-studio-egui/` — Omniphony Studio, the supervision / visualization app
+- `omniphony-tracker/` — the head-tracker helper the engine supervises
+- `omniphony-browser-capture/` — prototype Chrome extension that captures a tab's IAMF track or streams it to `orender`
 - `osc-contract/` — the OSC address catalogue shared by the engine and Studio
 - `layouts/` — bundled speaker layouts
 - `script-backends/` — example Lua render backends
