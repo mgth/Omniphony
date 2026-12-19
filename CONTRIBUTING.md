@@ -31,7 +31,7 @@ omniphony-renderer/          Cargo workspace (the engine)
   bridge_api/                versioned ABI for external format bridges
   spdif/                     IEC61937 / S/PDIF parsing
   orender_ffi/               the C ABI (liborender) embedding hosts link
-  host_audio/                OSC control of an embedding host's own audio I/O
+  host_audio/                OSC control of the standalone host's audio input and output
   reference_bridge/          a WAV/PCM bridge with no codec, for the tests and the demo
   dsp_fixtures/              scenes, signals and analysis shared by the DSP tests
   example_backend/           reference backend — copy this to start your own
