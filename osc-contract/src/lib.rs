@@ -792,6 +792,14 @@ pub const PLAYOUT_BLOCK: &str = "/omniphony/playout/block";
 /// such as Kodi) earlier.
 pub const PLAYOUT_HEARD: &str = "/omniphony/playout/heard";
 pub const TIMESTAMP: &str = "/omniphony/timestamp";
+/// `[port i, relay i?]`: a standby-capable engine's answer to
+/// [`CONTROL_YIELD_PORT`], to the one that asked. `port` is the loopback UDP
+/// port it takes [`CONTROL_RESUME`] on. `relay`, from revision 15, is the
+/// port of the authenticated listener it keeps through the standby and relays
+/// to the engine that takes the control port: that engine then opens no
+/// listener of its own, and sends the pairing requests it is asked
+/// ([`PAIR_BEGIN`], [`PAIR_LIST`], [`PAIR_REVOKE`]) to `port`, where the
+/// standby answers them with [`PAIR_REPLY`].
 pub const YIELD_RESUME_PORT: &str = "/omniphony/yield/resume_port";
 
 // ── Address catalogues (handy for clients / tests) ──────────────────────────

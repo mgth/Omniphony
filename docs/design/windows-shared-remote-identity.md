@@ -130,13 +130,23 @@ sent and has not handled yet, as it does for a revoked client of its own.
 Engine → client traffic is written straight to the TLS connection, with
 no queue in between. A slow client therefore slows the loopback
 connection, and the player's engine applies its own policy (drop
-telemetry, end the session on state) as it would for a direct client.
+telemetry, end the session on state) as it would for a direct client. A
+client that stops reading altogether is let go once a write to it has
+waited 20 seconds, so it cannot hold the relay's threads and sockets.
+
+The relay answers what it refuses itself in the order the client sent
+it. It numbers each sync it passes on (an argument of its own, put first
+and taken off the acknowledgement again) and, for a packet it refuses,
+sends the engine a sync of its own instead: the refusal goes to the
+client when that sync is acknowledged, after the engine's answers to
+everything sent before. A client's own syncs come back with its own
+arguments.
 
 ### 4. The player's engine and the relay
 
 - The yield reply (`/omniphony/yield/resume_port <port>`) gains a second
-  argument: the port the yielder keeps relaying remote control on (`0`
-  or absent: none). Older engines read the first argument only.
+  argument: the port the yielder keeps relaying remote control on
+  (absent: none). Older engines read the first argument only.
 - An engine that took the control port from a relaying yielder does not
   open an authenticated listener of its own. It could not bind the port,
   and on Windows it could not read the files anyway.
@@ -145,7 +155,9 @@ telemetry, end the session on state) as it would for a direct client.
   dispatcher thread, and its answer is sent back. `orender pair` and
   Studio's pairing panel work unchanged while a film plays. The answer
   carries the service's fingerprint and port, which are what the new
-  client must pin and reach.
+  client must pin and reach. If the yielder has gone meanwhile (the
+  service was stopped), the forwarded request is answered with that,
+  after two seconds at most.
 
 ### 5. Windows: remote control is the service's
 
@@ -190,13 +202,19 @@ is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
 | Player starts (service yields) | Route becomes relay; open sessions end; reconnecting clients are relayed | PR 2 |
 | Player stops (resume sent) | Route becomes local; relayed sessions end; reconnecting clients are served locally | PR 2 |
 | Player crashes (no resume) | Relayed sessions end when the loopback connection drops; new ones fail to connect and end; the standby's port probe resumes the service | PR 2 |
-| Resume while the port is still held | The service stands by again: route stays relay | PR 2 |
-| Service stops while relaying | The listener closes with the process; the player's engine has no listener and says why (section 5) | PRs 2, 3 |
+| Resume while the port is still held | The service stands by again on the same resume socket: route stays relay, pairing still forwarded | PR 2 |
+| Standby gone, a pairing request on the player's engine | Refused at once (the resume port refuses); the gone standby is forgotten, so the player's next engine decides afresh | PR 2 |
+| Revocation while the player's engine is busy | The word goes on its own connection before the revocation is answered; the relayed connection is shut down after it | PR 2 |
+| Player's engine older than revision 15 | It ignores the relay port in the yield reply and finds the authenticated port held: no remote control while it plays | PR 2 (documented) |
+| Service stops while relaying | The listener closes with the process; a pairing request on the player's engine is answered that the standby could not be asked | PR 2 |
 | Service stops, player then starts | The player has no yielder; on Windows with the service installed it opens no listener, and says the service is not running | PR 3 |
 | Both engines at once: service plays, player has OSC off | The player never binds the ports, so there is no relay; remote clients control the service, as today | PR 2 (test) |
 | Both engines at once: service started while a player holds the port | The service fails to start, as today (`starting the OSC server`); the player says the service is not running | PR 3 (reason); starting in standby is a follow-up |
-| Revocation while relaying | Forwarded to the service; its sweep ends the relayed sessions | PRs 2, 3 |
-| Pairing while relaying | Forwarded to the service's standby socket | PR 3 |
+| Revocation while relaying | Forwarded to the service; its sweep ends the relayed sessions, and the player's engine drops what they queued | PR 2 |
+| Pairing while relaying | Forwarded to the service's standby socket | PR 2 |
+| A track change in the player (a successor engine in its process) | The successor keeps the relay and forwards as well | PR 2 |
+| A relayed client stops reading | Let go after 20 seconds of a blocked write | PR 2 |
+| A client revoked just after its relayed session ended | The engine is still told (15 s), unless the port changed hands since; only the engine that numbered the session acts on the word, which names its instance (session numbers count per process) | PR 1, PR 2 |
 | Upgrade or install with files the player made | Handed to the service | PR 4 |
 | Service removed | Files handed back to the removing account | PR 4 |
 | A relay hello that is not the first packet, or on the authenticated listener | Ignored and not answered: the connection stays as it was | PR 1 |
@@ -208,11 +226,13 @@ is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
 1. Engine: the relayed session (section 1), with tests that a relayed
    session's refusals are a direct session's, role by role. This note
    is included.
-2. Engine: the listener outlives standby and relays (sections 2 and 3),
-   with end-to-end tests through two engines.
-3. Engine: the yield reply, no own listener behind a relay, pairing
-   forwarded, and the Windows "service installed" rule with its reasons
-   (sections 4 and 5).
+2. Engine: the listener outlives standby and relays; the yield reply
+   names the relay, and the player's engine opens no listener behind it
+   and forwards pairing (sections 2, 3 and 4), with end-to-end tests
+   through two engines. Pairing and revoking keep working while a player
+   plays from this change on.
+3. Engine: the Windows "service installed" rule with its reasons
+   (section 5).
 4. Installer and Studio: hand the files to the service at install and
    back at removal; docs (`remote-control.md`, `SECURITY.md`,
    `installer.md`, `crypto-inventory.md`).

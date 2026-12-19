@@ -1,0 +1,235 @@
+//! Who keeps this machine's authenticated listener (`docs/remote-control.md`,
+//! *Standby and the relay*), as an engine that takes the control port sees
+//! it, and how a pairing request reaches whoever that is.
+//!
+//! - The engine it took the port from may stand by and keep relaying: the
+//!   yield reply said so, with the port it relays on. This engine opens no
+//!   listener of its own, and sends the pairing requests made on its
+//!   control port on to that engine's standby socket, on loopback.
+//! - Otherwise this engine opens one when its config asks for it.
+
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use rosc::{OscMessage, OscPacket};
+use runtime_control::osc_contract;
+
+/// Who keeps the authenticated listener while this engine holds the
+/// control port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Keeper {
+    /// This engine: it opens the listener its config asks for.
+    Itself,
+    /// The engine this one took the control port from, which stands by and
+    /// relays the clients it admits on `relay`; it answers pairing requests
+    /// on its standby socket, `standby` on loopback.
+    Standby { standby: u16, relay: u16 },
+    /// Nobody this engine can reach: why, told to whoever asks to pair.
+    Nobody(String),
+}
+
+/// Who keeps the authenticated listener once this engine has taken the
+/// control port: `relayed` is what the yield reply said (standby socket,
+/// relay port), `configured` whether this engine's config asks for a
+/// listener.
+pub(crate) fn keeper(relayed: Option<(u16, u16)>, configured: bool) -> Keeper {
+    if let Some((standby, relay)) = relayed {
+        return Keeper::Standby { standby, relay };
+    }
+    if configured {
+        Keeper::Itself
+    } else {
+        Keeper::Nobody(
+            "the authenticated listener is off: set render.remote_control_port in \
+             config.yaml and restart the engine (with the port set, \
+             render.remote_control_bind must be an IPv4 address: the engine's log says \
+             when it is not)"
+                .to_string(),
+        )
+    }
+}
+
+/// How long the standby engine has to answer a forwarded pairing request.
+/// A revocation is answered once the engine relayed to has taken it, which
+/// may take [`super::relay::ENGINE_PATIENCE`] to connect and as long again
+/// for its answer. An engine that has stopped is told apart at once: the
+/// socket is connected to its port, which refuses.
+pub(crate) const FORWARD_PATIENCE: Duration = Duration::from_secs(12);
+
+/// Forwarded pairing requests in flight at once: each holds a thread for
+/// up to [`FORWARD_PATIENCE`].
+const MAX_FORWARDS: usize = 4;
+static FORWARDS: AtomicUsize = AtomicUsize::new(0);
+
+/// A pairing reply, as one datagram, is at most this long: a client list of
+/// a few hundred names.
+const REPLY_MAX: usize = 64 * 1024;
+
+/// Hold one of the [`MAX_FORWARDS`] forwarding slots until dropped.
+pub(crate) struct ForwardSlot(());
+
+impl ForwardSlot {
+    pub(crate) fn take() -> Option<Self> {
+        let previous = FORWARDS.fetch_add(1, Ordering::SeqCst);
+        if previous >= MAX_FORWARDS {
+            FORWARDS.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self(()))
+    }
+}
+
+impl Drop for ForwardSlot {
+    fn drop(&mut self) {
+        FORWARDS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Send a pairing request on to the standby engine at `standby` on
+/// loopback, and return its answer: the `/omniphony/pair/reply` datagram as
+/// it sent it, or why there is none. Blocks for up to
+/// [`FORWARD_PATIENCE`]: call it off the dispatcher's thread.
+pub(crate) fn forward_pairing(msg: &OscMessage, standby: u16) -> Result<Vec<u8>, String> {
+    let unreachable = |e: &dyn std::fmt::Display| {
+        format!(
+            "the engine standing by on this machine keeps remote control, and could not be \
+             asked ({e}): it may have stopped"
+        )
+    };
+    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, standby));
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| unreachable(&e))?;
+    // Connected: only the standby's datagrams are received, and a port
+    // nobody holds any more is said at the next receive.
+    socket.connect(target).map_err(|e| unreachable(&e))?;
+    let request =
+        rosc::encoder::encode(&OscPacket::Message(msg.clone())).map_err(|e| unreachable(&e))?;
+    socket.send(&request).map_err(|e| unreachable(&e))?;
+    let deadline = Instant::now() + FORWARD_PATIENCE;
+    let mut buf = vec![0u8; REPLY_MAX];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(unreachable(&"it did not answer"));
+        }
+        socket
+            .set_read_timeout(Some(left))
+            .map_err(|e| unreachable(&e))?;
+        match socket.recv(&mut buf) {
+            Ok(len) => {
+                let reply = &buf[..len];
+                if let Ok((_, OscPacket::Message(answer))) = rosc::decoder::decode_udp(reply)
+                    && answer.addr == osc_contract::PAIR_REPLY
+                {
+                    return Ok(reply.to_vec());
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(unreachable(&"it did not answer"));
+            }
+            Err(e) => return Err(unreachable(&e)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Told by the yield reply that the engine it displaced relays, an
+    /// engine opens nothing of its own, whatever its config says.
+    #[test]
+    fn behind_a_relay_an_engine_opens_nothing_of_its_own() {
+        for configured in [false, true] {
+            assert_eq!(
+                keeper(Some((40001, 9031)), configured),
+                Keeper::Standby {
+                    standby: 40001,
+                    relay: 9031
+                }
+            );
+        }
+    }
+
+    /// Otherwise the config decides, as before.
+    #[test]
+    fn otherwise_the_config_decides() {
+        assert_eq!(keeper(None, true), Keeper::Itself);
+        let Keeper::Nobody(reason) = keeper(None, false) else {
+            panic!("opened a listener the config does not ask for");
+        };
+        assert!(reason.contains("render.remote_control_port"), "{reason}");
+    }
+
+    /// The forwarding slots are bounded, and given back.
+    #[test]
+    fn forwarding_slots_are_bounded() {
+        let slots: Vec<_> = std::iter::from_fn(ForwardSlot::take).take(64).collect();
+        assert!(slots.len() <= MAX_FORWARDS);
+        drop(slots);
+        assert!(ForwardSlot::take().is_some());
+    }
+
+    /// Nobody on the standby socket: a clear refusal, in time.
+    #[test]
+    fn a_forward_to_nobody_says_so() {
+        let free = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let started = Instant::now();
+        let msg = OscMessage {
+            addr: osc_contract::PAIR_LIST.into(),
+            args: vec![],
+        };
+        let error = forward_pairing(&msg, port).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a port nobody holds is said at once: {:?}",
+            started.elapsed()
+        );
+        assert!(error.contains("standing by"), "{error}");
+    }
+
+    /// Only the standby's own answer, and only a pairing reply, is taken.
+    #[test]
+    fn a_forward_takes_only_the_standbys_pairing_reply() {
+        let standby = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = standby.local_addr().unwrap().port();
+        let answering = std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            let (_, asker) = standby.recv_from(&mut buf).unwrap();
+            let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let encode = |addr: &str| {
+                rosc::encoder::encode(&OscPacket::Message(OscMessage {
+                    addr: addr.into(),
+                    args: vec![rosc::OscType::String("{\"ok\":true}".into())],
+                }))
+                .unwrap()
+            };
+            stranger
+                .send_to(&encode(osc_contract::PAIR_REPLY), asker)
+                .unwrap();
+            standby
+                .send_to(&encode(osc_contract::CONTROL_GAIN), asker)
+                .unwrap();
+            standby
+                .send_to(&encode(osc_contract::PAIR_REPLY), asker)
+                .unwrap();
+        });
+        let msg = OscMessage {
+            addr: osc_contract::PAIR_LIST.into(),
+            args: vec![],
+        };
+        let reply = forward_pairing(&msg, port).unwrap();
+        let (_, OscPacket::Message(reply)) = rosc::decoder::decode_udp(&reply).unwrap() else {
+            panic!("not a message");
+        };
+        assert_eq!(reply.addr, osc_contract::PAIR_REPLY);
+        answering.join().unwrap();
+    }
+}

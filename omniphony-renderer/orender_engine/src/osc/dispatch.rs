@@ -796,9 +796,17 @@ pub(crate) fn handle_control_message(
                     // until a `resume` arrives on that port (mpv exit).
                     match crate::osc::prepare_standby_resume_port() {
                         Some(resume_port) => {
+                            // The port this engine's authenticated listener
+                            // keeps relaying on, when it has one: the
+                            // requester opens none of its own and forwards
+                            // pairing requests to the resume port.
+                            let mut args = vec![OscType::Int(resume_port as i32)];
+                            if let Some(relay_port) = super::inbound::running_front_port() {
+                                args.push(OscType::Int(relay_port as i32));
+                            }
                             let reply = OscMessage {
                                 addr: crate::osc::STANDBY_RESUME_REPLY.to_string(),
-                                args: vec![OscType::Int(resume_port as i32)],
+                                args,
                             };
                             if let Ok(bytes) =
                                 rosc::encoder::encode(&rosc::OscPacket::Message(reply))

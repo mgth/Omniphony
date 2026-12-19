@@ -36,6 +36,19 @@ impl<S: Read + Write> Wire<S> {
         self.stream.flush().unwrap();
     }
 
+    /// [`Self::send`], `false` once the connection no longer takes it.
+    fn try_send(&mut self, addr: &str, args: Vec<OscType>) -> bool {
+        let bytes = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+            addr: addr.to_string(),
+            args,
+        }))
+        .unwrap();
+        self.stream
+            .write_all(&frame(&bytes).unwrap())
+            .and_then(|()| self.stream.flush())
+            .is_ok()
+    }
+
     /// Every message up to `last` (included); `None` if the connection ends
     /// or stays silent first.
     fn until(&mut self, last: &str) -> Option<Vec<OscMessage>> {
@@ -56,6 +69,21 @@ impl<S: Read + Write> Wire<S> {
 
     /// Whether the engine has ended this connection: a sync it is sent goes
     /// unanswered (a live connection answers it, whatever its role).
+    /// Disconnected within a few seconds: what ends it runs just after
+    /// whatever the test did last was answered.
+    fn is_disconnected_soon(&mut self) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.is_disconnected() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn is_disconnected(&mut self) -> bool {
         let bytes = rosc::encoder::encode(&OscPacket::Message(OscMessage {
             addr: osc_contract::SYNC.to_string(),
@@ -180,7 +208,7 @@ fn tls_connect_with(port: u16, fingerprint: &str, provider: Arc<CryptoProvider>)
 
 /// An engine with both listeners, and a connection to the loopback one.
 struct Bench {
-    _sender: OscSender,
+    sender: OscSender,
     local: Wire<TcpStream>,
     /// The loopback control port, both transports.
     port: u16,
@@ -216,7 +244,7 @@ impl Bench {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         Self {
-            _sender: sender,
+            sender,
             local: Wire { stream },
             port,
             control,
@@ -279,18 +307,25 @@ impl Bench {
     /// the certificate's fingerprint.
     fn pair(&mut self, name: &str, role: &str) -> (Tls, String, u16, String) {
         let reply = self.ask(osc_contract::PAIR_BEGIN, vec![s(name), s(role)]);
-        assert_eq!(reply["ok"], true, "{reply}");
-        let port = reply["port"].as_u64().unwrap() as u16;
-        let fingerprint = reply["fingerprint"].as_str().unwrap().to_string();
-        let mut client = tls_connect(port, &fingerprint);
-        client.send(osc_contract::PAIR, vec![s(reply["code"].as_str().unwrap())]);
-        let token = client.next().expect("the token");
-        assert_eq!(token.addr, osc_contract::PAIR_TOKEN);
-        let ok = client.next().expect("the admission");
-        assert_eq!(ok.addr, osc_contract::AUTH_OK);
-        assert_eq!((text(&ok, 0), text(&ok, 1)), (role.into(), name.into()));
-        (client, text(&token, 0), port, fingerprint)
+        pair_with(&reply, name, role)
     }
+}
+
+/// Pair the client `name` as `role` with the code in `reply` (a
+/// `PAIR_BEGIN` answer): its connection, its token, the listener's port and
+/// the certificate's fingerprint.
+fn pair_with(reply: &serde_json::Value, name: &str, role: &str) -> (Tls, String, u16, String) {
+    assert_eq!(reply["ok"], true, "{reply}");
+    let port = reply["port"].as_u64().unwrap() as u16;
+    let fingerprint = reply["fingerprint"].as_str().unwrap().to_string();
+    let mut client = tls_connect(port, &fingerprint);
+    client.send(osc_contract::PAIR, vec![s(reply["code"].as_str().unwrap())]);
+    let token = client.next().expect("the token");
+    assert_eq!(token.addr, osc_contract::PAIR_TOKEN);
+    let ok = client.next().expect("the admission");
+    assert_eq!(ok.addr, osc_contract::AUTH_OK);
+    assert_eq!((text(&ok, 0), text(&ok, 1)), (role.into(), name.into()));
+    (client, text(&token, 0), port, fingerprint)
 }
 
 impl Drop for Bench {
@@ -397,12 +432,15 @@ fn a_paired_administrator_controls_the_engine_but_never_its_bridges() {
 /// the new client has only the role it was paired with now.
 #[test]
 fn pairing_a_name_again_ends_the_connections_it_had() {
+    // A listener of its own: not while another test relays or yields.
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut bench = Bench::new("repair");
     let (mut admin, token, port, fingerprint) = bench.pair("tablet", "admin");
     assert!(refusals(&mut admin).is_empty());
     let (mut viewer, ..) = bench.pair("tablet", "viewer");
+    // Ended once the new client has its answer.
     assert!(
-        admin.is_disconnected(),
+        admin.is_disconnected_soon(),
         "the replaced admin is disconnected"
     );
     let mut late = tls_connect(port, &fingerprint);
@@ -1108,4 +1146,967 @@ fn revocation(session: i64) -> Vec<OscType> {
         OscType::Long(session),
         OscType::Long(super::inbound::engine_instance()),
     ]
+}
+
+/// A paired client's new connection, admitted with its token.
+fn authed(port: u16, fingerprint: &str, token: &str) -> Tls {
+    let mut client = tls_connect(port, fingerprint);
+    client.send(osc_contract::AUTH, vec![s(token)]);
+    let ok = client.next().expect("the admission");
+    assert_eq!(ok.addr, osc_contract::AUTH_OK);
+    client
+}
+
+/// A player's engine on `port`, as it comes up when the engine there has
+/// yielded it: no authenticated listener of its own.
+fn player_on(port: u16) -> (OscSender, Arc<renderer::live_params::RendererControl>) {
+    let control = fixture_control();
+    let mut player = test_sender();
+    player.attach_renderer_control(Arc::clone(&control));
+    player.start_listener(port, false).unwrap();
+    assert!(
+        player.is_listening() && player.stream_bound_at_start(),
+        "the player takes both transports the standby released"
+    );
+    (player, control)
+}
+
+/// Standing by, the engine keeps its authenticated listener and relays the
+/// clients it admits to the engine holding the control port, which holds
+/// each to its role; every change of hands ends the sessions, and the
+/// clients reconnect to whoever holds the port then.
+#[test]
+fn a_standby_engine_relays_its_clients_to_the_engine_holding_the_port() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("relay-handover");
+    let (mut admin, admin_token, rport, fingerprint) = bench.pair("tablet", "admin");
+    let (_, viewer_token, ..) = bench.pair("wall", "viewer");
+
+    // Served by the engine itself.
+    admin.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.25)]);
+    assert!(refusals(&mut admin).is_empty());
+    assert_eq!(bench.control.live.read().master_gain, 0.25);
+
+    // The handover: the open sessions end; the listener stays.
+    bench.sender.enter_standby();
+    assert!(admin.is_disconnected(), "the handover ends the session");
+    let (player, player_control) = player_on(bench.port);
+    let player_before = player_control.live.read().master_gain;
+
+    let mut admin = authed(rport, &fingerprint, &admin_token);
+    admin.send(osc_contract::REGISTER, vec![]);
+    admin
+        .until(osc_contract::STATE_SNAPSHOT_COMPLETE)
+        .expect("the player's engine registers the relayed client");
+    admin.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.5)]);
+    admin.send(
+        osc_contract::CONTROL_RENDER_BRIDGE_PATH,
+        vec![s("/usr/lib/evil.so")],
+    );
+    assert_eq!(
+        refusals(&mut admin),
+        [(
+            osc_contract::CONTROL_RENDER_BRIDGE_PATH.to_string(),
+            osc_contract::CONTROL_ERROR_NOT_ALLOWED.to_string()
+        )]
+    );
+    assert_eq!(player_control.live.read().master_gain, 0.5, "the player's");
+    assert_eq!(
+        bench.control.live.read().master_gain,
+        0.25,
+        "not the standby's"
+    );
+
+    let mut viewer = authed(rport, &fingerprint, &viewer_token);
+    viewer.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.0)]);
+    assert_eq!(
+        refusals(&mut viewer),
+        [(
+            osc_contract::CONTROL_GAIN.to_string(),
+            osc_contract::CONTROL_ERROR_NOT_ALLOWED.to_string()
+        )]
+    );
+    assert_eq!(player_control.live.read().master_gain, 0.5);
+    assert_ne!(player_before, 0.5);
+
+    // The player leaves: its relayed sessions end with it.
+    drop(player);
+    assert!(admin.is_disconnected(), "the player's engine is gone");
+    assert!(viewer.is_disconnected());
+
+    // The engine takes the port back: clients are its own again.
+    bench.sender.resume().unwrap();
+    assert!(bench.sender.is_listening());
+    let mut admin = authed(rport, &fingerprint, &admin_token);
+    admin.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.75)]);
+    assert!(refusals(&mut admin).is_empty());
+    assert_eq!(bench.control.live.read().master_gain, 0.75);
+    let _ = sys::shutdown::take_resume_request();
+    drop(bench);
+}
+
+/// Standing by with nobody on the control port (a player that went away
+/// without a word), an admitted client is let go: nothing is served.
+#[test]
+fn a_relayed_session_ends_where_nobody_holds_the_port() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("relay-nobody");
+    let (_, token, rport, fingerprint) = bench.pair("tablet", "admin");
+    bench.sender.enter_standby();
+    let mut admin = authed(rport, &fingerprint, &token);
+    assert!(admin.is_disconnected());
+    bench.sender.resume().unwrap();
+    let _ = sys::shutdown::take_resume_request();
+    drop(bench);
+}
+
+/// The session number a stand-in engine gives the relayed session.
+const STAND_IN_SESSION: i64 = 77;
+/// The stand-in's number for its process, which its revocations must name.
+const STAND_IN_INSTANCE: i64 = 4242;
+
+/// A stand-in for the engine on the control port while the engine under
+/// test stands by. It takes the relayed connection, answers its first
+/// packet with `answer` (or not at all) and every sync with its
+/// acknowledgement, as an engine does; it also takes the connections a
+/// relay opens to revoke the session. Once the relayed connection closes,
+/// it hands back every packet it got, by connection (0 the relayed one).
+fn stand_in_engine(
+    port: u16,
+    answer: Option<Vec<OscType>>,
+) -> std::thread::JoinHandle<Vec<(usize, String, Vec<OscType>)>> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut readers = Vec::new();
+        let mut first_done: Option<std::thread::JoinHandle<()>> = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .unwrap();
+                    let conn = readers.len() + usize::from(first_done.is_some());
+                    let seen = Arc::clone(&seen);
+                    let answer = (conn == 0).then(|| answer.clone()).flatten();
+                    let handle = std::thread::spawn(move || {
+                        stand_in_connection(conn, stream, answer, &seen)
+                    });
+                    if conn == 0 {
+                        first_done = Some(handle);
+                    } else {
+                        readers.push(handle);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if first_done.as_ref().is_some_and(|h| h.is_finished())
+                        || std::time::Instant::now() >= deadline
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        for handle in first_done.into_iter().chain(readers) {
+            handle.join().unwrap();
+        }
+        std::mem::take(&mut *seen.lock().unwrap())
+    })
+}
+
+fn stand_in_connection(
+    conn: usize,
+    mut stream: TcpStream,
+    mut answer: Option<Vec<OscType>>,
+    seen: &std::sync::Mutex<Vec<(usize, String, Vec<OscType>)>>,
+) {
+    let send = |stream: &mut TcpStream, addr: &str, args: Vec<OscType>| {
+        let bytes = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+            addr: addr.into(),
+            args,
+        }))
+        .unwrap();
+        let _ = stream.write_all(&frame(&bytes).unwrap());
+    };
+    while let Ok(Some(packet)) = read_frame(&mut stream, MAX_PACKET) {
+        let (_, packet) = rosc::decoder::decode_udp(&packet).unwrap();
+        let mut syncs = Vec::new();
+        let mut revoked = false;
+        flatten(packet, &mut |m| {
+            if m.addr == osc_contract::SYNC {
+                syncs.push(m.args.clone());
+            }
+            revoked |= m.addr == osc_contract::RELAY_SESSION_REVOKED;
+            seen.lock().unwrap().push((conn, m.addr, m.args));
+        });
+        if let Some(mut answer) = answer.take() {
+            if answer.len() == 1 {
+                answer.push(OscType::Long(STAND_IN_SESSION));
+                answer.push(OscType::Long(STAND_IN_INSTANCE));
+            }
+            send(&mut stream, osc_contract::RELAY_SESSION_OK, answer);
+        }
+        for args in syncs {
+            send(&mut stream, osc_contract::SYNC_ACK, args);
+        }
+        if revoked {
+            return;
+        }
+    }
+}
+
+/// The packets of connection `conn`, without the syncs.
+fn on_connection(seen: &[(usize, String, Vec<OscType>)], conn: usize) -> Vec<&str> {
+    seen.iter()
+        .filter(|(c, a, _)| *c == conn && a != osc_contract::SYNC)
+        .map(|(_, a, _)| a.as_str())
+        .collect()
+}
+
+/// The relay checks each packet itself before passing it on: what the
+/// client's role may not send never reaches the engine on the port.
+#[test]
+fn the_relay_keeps_what_a_role_may_not_send_from_the_engine() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("relay-own-checks");
+    let (_, token, rport, fingerprint) = bench.pair("phone", "operator");
+    bench.sender.enter_standby();
+    let engine = stand_in_engine(bench.port, Some(vec![s("operator")]));
+
+    let mut operator = authed(rport, &fingerprint, &token);
+    operator.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.5)]);
+    operator.send(osc_contract::CONTROL_SAVE_CONFIG, vec![]);
+    operator.send(osc_contract::CONTROL_FILE_LIST, vec![s("hrtf")]);
+    // Ignored by an engine from anyone but a relay: dropped unanswered.
+    operator.send(osc_contract::RELAY_SESSION_REVOKED, vec![]);
+    operator.send(osc_contract::PAIR_BEGIN, vec![s("x"), s("admin")]);
+    // Answered by the relay itself, each once the engine has acknowledged
+    // what went before it, in order.
+    let mut answers = Vec::new();
+    for _ in 0..3 {
+        answers.push(operator.next().expect("the relay answers").addr);
+    }
+    assert_eq!(
+        answers,
+        [
+            osc_contract::STATE_CONTROL_ERROR,
+            osc_contract::STATE_CONTROL_ERROR,
+            osc_contract::PAIR_REPLY,
+        ]
+    );
+    drop(operator);
+    let seen = engine.join().unwrap();
+    assert_eq!(
+        on_connection(&seen, 0),
+        [osc_contract::RELAY_SESSION, osc_contract::CONTROL_GAIN],
+        "only the hello and what the operator may send"
+    );
+    assert_eq!(seen[0].2, vec![s("operator"), s("phone")]);
+    bench.sender.resume().unwrap();
+    let _ = sys::shutdown::take_resume_request();
+    drop(bench);
+}
+
+/// An engine on the port that does not answer the relay's first packet with
+/// the role asked for (one that predates the relay, and would treat the
+/// connection as local) is sent nothing more, and the client is let go.
+#[test]
+fn the_relay_sends_nothing_to_an_engine_that_did_not_take_the_role() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("relay-old-engine");
+    let (_, token, rport, fingerprint) = bench.pair("phone", "viewer");
+    bench.sender.enter_standby();
+    for answer in [
+        Some(vec![s("admin")]),
+        Some(vec![]),
+        Some(vec![s("viewer"), OscType::Int(77)]),
+        // Without the engine's instance, which a revocation must name.
+        Some(vec![s("viewer"), OscType::Long(77)]),
+        None,
+    ] {
+        let engine = stand_in_engine(bench.port, answer.clone());
+        let mut viewer = tls_connect(rport, &fingerprint);
+        viewer.send(osc_contract::AUTH, vec![s(&token)]);
+        viewer.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.5)]);
+        // Admitted, then let go: nothing is served.
+        let mut addresses = Vec::new();
+        while let Some(msg) = viewer.next() {
+            addresses.push(msg.addr);
+        }
+        assert_eq!(addresses, [osc_contract::AUTH_OK], "{answer:?}");
+        let seen = engine.join().unwrap();
+        assert_eq!(
+            on_connection(&seen, 0),
+            [osc_contract::RELAY_SESSION],
+            "{answer:?}"
+        );
+        assert!(seen.iter().all(|(c, ..)| *c == 0), "{answer:?}");
+    }
+    bench.sender.resume().unwrap();
+    let _ = sys::shutdown::take_resume_request();
+    drop(bench);
+}
+
+/// Revoking a client while it is relayed ends its session, and the relay
+/// tells the engine on the port, on a connection of its own, which drops
+/// what it had not handled.
+#[test]
+fn revoking_a_relayed_client_ends_its_session() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("relay-revoke");
+    let (_, token, rport, fingerprint) = bench.pair("tablet", "admin");
+    bench.sender.enter_standby();
+    let engine = stand_in_engine(bench.port, Some(vec![s("admin")]));
+    let mut admin = authed(rport, &fingerprint, &token);
+    admin.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.5)]);
+    // The gain reached the stand-in before the revocation.
+    std::thread::sleep(Duration::from_millis(200));
+    let desk = bench.sender.remote_front.as_ref().unwrap().desk();
+    assert_eq!(desk.revoke("tablet"), Ok(true));
+    assert!(admin.is_disconnected());
+    let seen = engine.join().unwrap();
+    assert_eq!(
+        on_connection(&seen, 0),
+        [osc_contract::RELAY_SESSION, osc_contract::CONTROL_GAIN]
+    );
+    // On a connection of its own, naming the session.
+    assert!(
+        seen.iter().any(|(c, a, args)| *c == 1
+            && a == osc_contract::RELAY_SESSION_REVOKED
+            && *args
+                == [
+                    OscType::Long(STAND_IN_SESSION),
+                    OscType::Long(STAND_IN_INSTANCE)
+                ]),
+        "{seen:?}"
+    );
+    let mut late = tls_connect(rport, &fingerprint);
+    late.send(osc_contract::AUTH, vec![s(&token)]);
+    assert_eq!(
+        late.next().map(|m| m.addr),
+        Some(osc_contract::AUTH_REFUSED.to_string())
+    );
+    bench.sender.resume().unwrap();
+    let _ = sys::shutdown::take_resume_request();
+    drop(bench);
+}
+
+/// The next connection on `listener`, which must come within `patience`.
+fn accept_within(listener: &std::net::TcpListener, patience: Duration) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + patience;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                listener.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(std::time::Instant::now() < deadline, "no connection came");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// The relayed session's hello taken and answered on `listener`, as an
+/// engine does: the connection, which then reads nothing more.
+fn take_relayed_session(listener: &std::net::TcpListener) -> TcpStream {
+    let (mut relayed, _) = listener.accept().unwrap();
+    read_frame(&mut relayed, MAX_PACKET).unwrap().unwrap();
+    let ok = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+        addr: osc_contract::RELAY_SESSION_OK.into(),
+        args: vec![
+            s("admin"),
+            OscType::Long(STAND_IN_SESSION),
+            OscType::Long(STAND_IN_INSTANCE),
+        ],
+    }))
+    .unwrap();
+    relayed.write_all(&frame(&ok).unwrap()).unwrap();
+    relayed
+}
+
+/// A relayed client revoked just after it left: the engine on the port is
+/// still told, as a direct client revoked as it left has what it queued
+/// dropped.
+#[test]
+fn a_revocation_after_a_relayed_session_ended_still_reaches_the_engine() {
+    revoked_after_the_session_ended("relay-revoke-after", false);
+}
+
+/// A relayed session the engine ended while keeping the port (as it ends
+/// one that sent too much): a revocation just after still reaches it.
+#[test]
+fn a_revocation_after_the_engine_ended_a_relayed_session_still_reaches_it() {
+    revoked_after_the_session_ended("relay-revoke-engine-ended", true);
+}
+
+/// Revoke a relayed client just after its session ended: ended by the
+/// engine on the port when `engine_ends`, else by the client leaving.
+fn revoked_after_the_session_ended(name: &str, engine_ends: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new(name);
+    let (_, token, rport, fingerprint) = bench.pair("tablet", "admin");
+    bench.sender.enter_standby();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", bench.port)).unwrap();
+    let mut admin = authed(rport, &fingerprint, &token);
+    let mut relayed = take_relayed_session(&listener);
+    if engine_ends {
+        drop(relayed);
+        // The relay ends the client's session with it, and records it, before
+        // the client leaves (on Windows the relay's reader waits for that
+        // last, as for a direct session).
+        #[cfg(not(windows))]
+        {
+            let desk = bench.sender.remote_front.as_ref().unwrap().desk();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while desk.ended_relays() == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "recorded as the engine ends it"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(admin.is_disconnected_soon(), "the session ends");
+        drop(admin);
+    } else {
+        drop(admin);
+        // The relay sees the client go, and closes the engine's connection.
+        relayed
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert!(matches!(
+            read_frame(&mut relayed, MAX_PACKET),
+            Ok(None) | Err(_)
+        ));
+    }
+    // Gone from the open sessions: only the record of the ended one can
+    // still tell the engine.
+    let desk = bench.sender.remote_front.as_ref().unwrap().desk();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while desk.open_sessions() > 0 || desk.ended_relays() == 0 {
+        assert!(std::time::Instant::now() < deadline, "the session ends");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let words = std::thread::spawn(move || {
+        let mut word = accept_within(&listener, Duration::from_secs(10));
+        word.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        read_frame(&mut word, MAX_PACKET).unwrap().unwrap()
+    });
+    assert_eq!(desk.revoke("tablet"), Ok(true));
+    let packet = words.join().unwrap();
+    let (_, OscPacket::Message(word)) = rosc::decoder::decode_udp(&packet).unwrap() else {
+        panic!("a message");
+    };
+    assert_eq!(word.addr, osc_contract::RELAY_SESSION_REVOKED);
+    assert_eq!(
+        word.args,
+        [
+            OscType::Long(STAND_IN_SESSION),
+            OscType::Long(STAND_IN_INSTANCE)
+        ]
+    );
+    bench.sender.resume().unwrap();
+    let _ = sys::shutdown::take_resume_request();
+    drop(bench);
+}
+
+/// An ended relayed session is forgotten once the port changes hands: its
+/// number meant something only to the engine that gave it.
+#[test]
+fn an_ended_relayed_session_is_forgotten_when_the_port_changes_hands() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("relay-ended-route");
+    let (_, token, rport, fingerprint) = bench.pair("tablet", "admin");
+    bench.sender.enter_standby();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", bench.port)).unwrap();
+    let admin = authed(rport, &fingerprint, &token);
+    let relayed = take_relayed_session(&listener);
+    drop(admin);
+    let desk = bench.sender.remote_front.as_ref().unwrap().desk();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while desk.ended_relays() == 0 {
+        assert!(std::time::Instant::now() < deadline, "the session ends");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(relayed);
+    drop(listener);
+    bench.sender.resume().unwrap();
+    let _ = sys::shutdown::take_resume_request();
+    assert_eq!(desk.ended_relays(), 0);
+    drop(bench);
+}
+
+/// A relayed client that stops reading is let go once a write to it has
+/// waited [`super::relay::CLIENT_PATIENCE`], on every system (the halves of the
+/// TLS connection write through handles of their own), and the engine's
+/// connection goes with it.
+#[test]
+fn a_relayed_client_that_stops_reading_is_let_go() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("relay-slow-client");
+    let (_, token, rport, fingerprint) = bench.pair("tablet", "admin");
+    bench.sender.enter_standby();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", bench.port)).unwrap();
+    let _admin = authed(rport, &fingerprint, &token);
+    let mut relayed = take_relayed_session(&listener);
+    // State for the client, far more than the connection holds; the client
+    // reads none of it.
+    let state = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+        addr: "/omniphony/state/flood".into(),
+        args: vec![OscType::Blob(vec![0; 256 << 10])],
+    }))
+    .unwrap();
+    let framed = frame(&state).unwrap();
+    let started = std::time::Instant::now();
+    relayed
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut written = 0usize;
+    while relayed.write_all(&framed).is_ok() {
+        written += framed.len();
+        assert!(written < 1 << 30, "the relay never let go");
+    }
+    assert!(
+        started.elapsed() < super::relay::CLIENT_PATIENCE + Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+    bench.sender.resume().unwrap();
+    let _ = sys::shutdown::take_resume_request();
+    drop(bench);
+}
+
+/// An engine dropped while it stands by takes its resume socket along: the
+/// engine holding the port then finds nobody standing by.
+#[test]
+fn an_engine_dropped_standing_by_leaves_no_resume_socket() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("standby-drop");
+    // As the yield handler makes it: polled, never blocking.
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    *super::RESUME_SOCKET.lock().unwrap() = Some(socket);
+    bench.sender.enter_standby();
+    drop(bench);
+    assert!(super::RESUME_SOCKET.lock().unwrap().is_none());
+    assert!(
+        std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok(),
+        "the resume socket is closed"
+    );
+
+    // Another engine's resume socket, made meanwhile, is left to it.
+    let mut bench = Bench::new("standby-drop-other");
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    *super::RESUME_SOCKET.lock().unwrap() = Some(socket);
+    bench.sender.enter_standby();
+    // Made while this engine's standby still holds its own.
+    let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let other_port = other.local_addr().unwrap().port();
+    *super::RESUME_SOCKET.lock().unwrap() = Some(other);
+    drop(bench);
+    let kept = super::RESUME_SOCKET.lock().unwrap().take();
+    assert_eq!(
+        kept.map(|s| s.local_addr().unwrap().port()),
+        Some(other_port)
+    );
+}
+
+/// Asked to stand by again while it stands by, the engine goes on with the
+/// resume socket it has, and leaves the process slot to whoever filled it.
+#[test]
+fn standing_by_again_keeps_the_resume_socket() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    *super::RESUME_SOCKET.lock().unwrap() = None;
+    let mut bench = Bench::new("standby-twice");
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    *super::RESUME_SOCKET.lock().unwrap() = Some(socket);
+    bench.sender.enter_standby();
+    // As the yield handler makes them: polled, never blocking.
+    let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    other.set_nonblocking(true).unwrap();
+    let other_port = other.local_addr().unwrap().port();
+    *super::RESUME_SOCKET.lock().unwrap() = Some(other);
+    bench.sender.enter_standby();
+    assert!(
+        std::net::UdpSocket::bind(("127.0.0.1", port)).is_err(),
+        "still standing by on its own socket"
+    );
+    let left = super::RESUME_SOCKET.lock().unwrap().take();
+    assert_eq!(
+        left.map(|s| s.local_addr().unwrap().port()),
+        Some(other_port)
+    );
+    drop(bench);
+    // Its probe found the control port free: not a request for the next
+    // test.
+    let _ = sys::shutdown::take_resume_request();
+    assert!(
+        std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok(),
+        "closed with the engine"
+    );
+}
+
+/// A revocation reaches the engine on the port at once, before the revoking
+/// request is answered, even while the relay is held up writing to it (an
+/// engine busy with what the client sent, which reads nothing more): the
+/// engine then drops what it has not handled.
+#[test]
+fn a_revocation_reaches_a_busy_engine_before_it_is_answered() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("relay-revoke-busy");
+    let (_, token, rport, fingerprint) = bench.pair("tablet", "admin");
+    bench.sender.enter_standby();
+    // An engine that answers the hello, then reads nothing more on that
+    // connection; the word comes on another.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", bench.port)).unwrap();
+    let engine = std::thread::spawn(move || {
+        let (mut relayed, _) = listener.accept().unwrap();
+        read_frame(&mut relayed, MAX_PACKET).unwrap().unwrap();
+        let ok = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+            addr: osc_contract::RELAY_SESSION_OK.into(),
+            args: vec![
+                s("admin"),
+                OscType::Long(STAND_IN_SESSION),
+                OscType::Long(STAND_IN_INSTANCE),
+            ],
+        }))
+        .unwrap();
+        relayed.write_all(&frame(&ok).unwrap()).unwrap();
+        let mut word = accept_within(&listener, Duration::from_secs(10));
+        word.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let packet = read_frame(&mut word, MAX_PACKET).unwrap().unwrap();
+        let taken = std::time::Instant::now();
+        drop(word);
+        let (_, OscPacket::Message(msg)) = rosc::decoder::decode_udp(&packet).unwrap() else {
+            panic!("a message");
+        };
+        (msg, taken, relayed)
+    });
+    let mut admin = authed(rport, &fingerprint, &token);
+    // More than the loopback connection holds, as a head-tracking feed the
+    // relay passes on: the relay ends up blocked writing to the engine.
+    let flood = std::thread::spawn(move || {
+        for _ in 0..48 {
+            if !admin.try_send("/flood/head", vec![OscType::Blob(vec![0; 900 << 10])]) {
+                break;
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(800));
+    let desk = bench.sender.remote_front.as_ref().unwrap().desk();
+    let asked = std::time::Instant::now();
+    assert_eq!(desk.revoke("tablet"), Ok(true));
+    let answered = std::time::Instant::now();
+    let (word, taken, _relayed) = engine.join().unwrap();
+    assert_eq!(word.addr, osc_contract::RELAY_SESSION_REVOKED);
+    assert_eq!(
+        word.args,
+        [
+            OscType::Long(STAND_IN_SESSION),
+            OscType::Long(STAND_IN_INSTANCE)
+        ]
+    );
+    assert!(
+        taken <= answered,
+        "taken before the revocation was answered"
+    );
+    assert!(
+        answered - asked < Duration::from_secs(5),
+        "{:?}",
+        answered - asked
+    );
+    let _ = flood.join();
+    bench.sender.resume().unwrap();
+    let _ = sys::shutdown::take_resume_request();
+    drop(bench);
+}
+
+/// Outside standby the listener goes with the control port, as before: an
+/// engine of this process that takes the port over (a player changing
+/// tracks) binds the authenticated port the one it replaces let go.
+#[test]
+fn a_successor_in_the_process_takes_the_authenticated_port_too() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let bench = Bench::new("relay-successor");
+    let reply = {
+        let mut bench_local = bench.loopback();
+        bench_local.send(osc_contract::PAIR_LIST, vec![]);
+        let reply = bench_local
+            .until(osc_contract::PAIR_REPLY)
+            .expect("answered");
+        serde_json::from_str::<serde_json::Value>(&text(reply.last().unwrap(), 0)).unwrap()
+    };
+    let rport = reply["port"].as_u64().unwrap() as u16;
+    let mut successor = test_sender();
+    successor.attach_renderer_control(fixture_control());
+    successor.set_remote_control(Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, rport)));
+    successor.set_remote_control_dir(bench.dir.clone());
+    successor.start_listener(bench.port, true).unwrap();
+    assert!(successor.is_listening());
+    assert!(
+        !bench.sender.remote_front.as_ref().unwrap().is_running(),
+        "the replaced engine's listener ended with its control port"
+    );
+    assert!(
+        successor
+            .remote_front
+            .as_ref()
+            .is_some_and(|front| front.is_running()),
+        "the successor bound the authenticated port"
+    );
+    drop(successor);
+    drop(bench);
+}
+
+/// Ask a pairing question on `wire`, a local connection to some engine.
+fn ask_on(wire: &mut Wire<TcpStream>, addr: &str, args: Vec<OscType>) -> serde_json::Value {
+    wire.send(addr, args);
+    let reply = wire
+        .until(osc_contract::PAIR_REPLY)
+        .expect("a pairing request is answered");
+    serde_json::from_str(&text(reply.last().unwrap(), 0)).unwrap()
+}
+
+fn local_to(port: u16) -> Wire<TcpStream> {
+    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    Wire { stream }
+}
+
+/// The relay answers in the order the client sent: a packet the relay
+/// refuses is answered after what the engine answers for the packets before
+/// it, and a client's sync is acknowledged with its own arguments.
+#[test]
+fn the_relay_answers_in_the_order_the_client_sent() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("relay-order");
+    let (_, token, rport, fingerprint) = bench.pair("phone", "operator");
+    bench.sender.enter_standby();
+    let (player, _player_control) = player_on(bench.port);
+
+    let mut operator = authed(rport, &fingerprint, &token);
+    operator.send(osc_contract::SYNC, vec![OscType::Int(1), s("first")]);
+    operator.send(osc_contract::CONTROL_SAVE_CONFIG, vec![]);
+    operator.send(osc_contract::SYNC, vec![OscType::Int(2)]);
+    operator.send(osc_contract::PAIR_LIST, vec![]);
+    operator.send(osc_contract::SYNC, vec![]);
+    let mut seen = Vec::new();
+    while seen.len() < 5 {
+        let msg = operator.next().expect("answered");
+        if [
+            osc_contract::SYNC_ACK,
+            osc_contract::STATE_CONTROL_ERROR,
+            osc_contract::PAIR_REPLY,
+        ]
+        .contains(&msg.addr.as_str())
+        {
+            seen.push((msg.addr, msg.args));
+        }
+    }
+    assert_eq!(
+        seen[0],
+        (
+            osc_contract::SYNC_ACK.into(),
+            vec![OscType::Int(1), s("first")]
+        )
+    );
+    assert_eq!(seen[1].0, osc_contract::STATE_CONTROL_ERROR);
+    assert_eq!(
+        seen[2],
+        (osc_contract::SYNC_ACK.into(), vec![OscType::Int(2)])
+    );
+    assert_eq!(seen[3].0, osc_contract::PAIR_REPLY);
+    assert_eq!(seen[4], (osc_contract::SYNC_ACK.into(), vec![]));
+    drop(operator);
+    drop(player);
+    bench.sender.resume().unwrap();
+    let _ = sys::shutdown::take_resume_request();
+    drop(bench);
+}
+
+/// The whole handover, as a player does it: the player's engine asks the
+/// engine on the port to yield, is told the port the standby keeps
+/// relaying on, opens no listener of its own, and sends the pairing
+/// requests it is asked on to the standby, which answers them with its
+/// registry. A client paired that way is relayed to the player's engine;
+/// revoked that way, its session ends. A successor in the player's process
+/// (a track change) does the same; the player quitting gives everything back.
+#[test]
+fn pairing_on_a_players_engine_goes_to_the_standby_that_relays() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    sys::shutdown::set_yieldable(true);
+    let _ = sys::shutdown::take_standby_request();
+    let mut bench = Bench::new("relay-pairing");
+    let port = bench.port;
+    let rport = bench.ask(osc_contract::PAIR_LIST, vec![])["port"]
+        .as_u64()
+        .unwrap() as u16;
+
+    // The player's engine is in another process: it finds the port held,
+    // not released by an engine of its own.
+    *super::LOCAL_RX_RELEASE.lock().unwrap() = None;
+    // The player's engine, configured for a listener of its own too.
+    let player_control = fixture_control();
+    let player = {
+        let control = Arc::clone(&player_control);
+        let dir = bench.dir.join("player");
+        std::thread::spawn(move || {
+            let mut player = test_sender();
+            player.attach_renderer_control(control);
+            player.set_remote_control(Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
+            player.set_remote_control_dir(dir);
+            player.start_listener(port, true).unwrap();
+            player
+        })
+    };
+    // The engine on the port stands by when asked, as its render loop does.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !sys::shutdown::take_standby_request() {
+        assert!(std::time::Instant::now() < deadline, "asked to yield");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    bench.sender.enter_standby();
+    let player = player.join().unwrap();
+    assert!(player.is_listening());
+    assert!(
+        player.remote_front.is_none(),
+        "the player opened no listener"
+    );
+    assert_eq!(super::relayed_by().map(|(_, relay)| relay), Some(rport));
+
+    // Pairing asked of the player's engine, answered by the standby.
+    let mut studio = local_to(port);
+    let reply = ask_on(
+        &mut studio,
+        osc_contract::PAIR_BEGIN,
+        vec![s("laptop"), s("operator")],
+    );
+    assert_eq!(reply["port"].as_u64(), Some(u64::from(rport)), "{reply}");
+    let (mut laptop, ..) = pair_with(&reply, "laptop", "operator");
+    laptop.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.5)]);
+    assert!(refusals(&mut laptop).is_empty());
+    assert_eq!(
+        player_control.live.read().master_gain,
+        0.5,
+        "relayed to the player's"
+    );
+    let listed = ask_on(&mut studio, osc_contract::PAIR_LIST, vec![]);
+    assert!(
+        listed["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "laptop"),
+        "{listed}"
+    );
+
+    // A relayed session asks the player's engine: not from this machine.
+    let mut relayed = local_to(port);
+    relayed.send(osc_contract::RELAY_SESSION, vec![s("admin"), s("x")]);
+    assert_eq!(relayed.next().unwrap().addr, osc_contract::RELAY_SESSION_OK);
+    let refused = ask_on(&mut relayed, osc_contract::PAIR_LIST, vec![]);
+    assert_eq!(refused["ok"], false, "{refused}");
+
+    // A successor in the player's process takes the port the same way.
+    let mut successor = test_sender();
+    successor.attach_renderer_control(Arc::clone(&player_control));
+    successor.set_remote_control(Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
+    successor.set_remote_control_dir(bench.dir.join("player"));
+    successor.start_listener(port, true).unwrap();
+    assert!(successor.is_listening() && successor.remote_front.is_none());
+    drop(player);
+    assert!(
+        super::relayed_by().is_some(),
+        "a track change keeps the relay"
+    );
+    let mut studio = local_to(port);
+
+    // Revoked through the successor: the relayed session ends.
+    let revoked = ask_on(&mut studio, osc_contract::PAIR_REVOKE, vec![s("laptop")]);
+    assert_eq!(revoked["ok"], true, "{revoked}");
+    assert!(laptop.is_disconnected());
+
+    // A resume while the player still holds the port (early, or sent by
+    // another program) fails, and the engine stands by again: on the same
+    // resume socket, so pairing through the player still reaches it.
+    // The player is another process: its port is not given back in-process.
+    let players = super::LOCAL_RX_RELEASE.lock().unwrap().take();
+    sys::shutdown::set_yieldable(false);
+    let _ = bench.sender.resume();
+    assert!(!bench.sender.is_listening(), "the port is the player's");
+    *super::LOCAL_RX_RELEASE.lock().unwrap() = players;
+    let _ = sys::shutdown::take_standby_request();
+    bench.sender.enter_standby();
+    sys::shutdown::set_yieldable(true);
+    let listed = ask_on(&mut studio, osc_contract::PAIR_LIST, vec![]);
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(listed["port"].as_u64(), Some(u64::from(rport)), "{listed}");
+
+    // The player quits: the standby is told to resume, and the relay is no
+    // longer this process's.
+    drop(successor);
+    assert!(super::relayed_by().is_none());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !sys::shutdown::take_resume_request() {
+        assert!(std::time::Instant::now() < deadline, "told to resume");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    bench.sender.resume().unwrap();
+    assert!(bench.sender.is_listening());
+    sys::shutdown::set_yieldable(false);
+    drop(bench);
+}
+
+/// The standby that relayed has gone (the renderer service was stopped
+/// while the player plays): a pairing request on the player's engine is
+/// answered with why, in time, and nothing else changes.
+#[test]
+fn pairing_on_a_players_engine_says_when_the_standby_is_gone() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // The process-wide state goes back as it was, the test passed or not.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *super::RESUME_TARGET.lock().unwrap() = None;
+            *super::RELAYED_BY.lock().unwrap() = None;
+        }
+    }
+    let _reset = Reset;
+    let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let gone_port = gone.local_addr().unwrap().port();
+    drop(gone);
+    *super::RESUME_TARGET.lock().unwrap() = Some(gone_port);
+    *super::RELAYED_BY.lock().unwrap() = Some(9);
+    let (player, _) = player_on(free_port_on_both());
+    let mut studio = local_to(player.rx_port);
+    let asked = std::time::Instant::now();
+    let reply = ask_on(&mut studio, osc_contract::PAIR_LIST, vec![]);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(
+        reply["error"].as_str().unwrap().contains("standing by"),
+        "{reply}"
+    );
+    assert!(asked.elapsed() < Duration::from_secs(3), "said at once");
+    // Its port is free: the engines started here from now on no longer
+    // count on it.
+    assert!(super::relayed_by().is_none());
+    drop(player);
 }

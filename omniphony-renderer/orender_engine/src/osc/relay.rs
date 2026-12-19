@@ -1,0 +1,827 @@
+//! The relay (`docs/remote-control.md`, *Standby and the relay*): while this
+//! engine stands by, the clients its authenticated listener admits are passed
+//! on to the engine that holds the control port, over loopback.
+//!
+//! The relay opens a loopback stream connection to that engine and says, in
+//! its first packet, whose session it carries (`osc_contract::RELAY_SESSION`):
+//! the engine then holds the connection to the client's role, with its own
+//! checks, as if it had admitted the client itself. The relay sends nothing
+//! more until the engine has answered that it did (`RELAY_SESSION_OK`): an
+//! engine that does not know the address would go on treating the connection
+//! as a local client's. No credential crosses the relay.
+//!
+//! The relay checks each packet as well, before forwarding it
+//! ([`check`]): what it refuses never reaches the engine, and what it
+//! forwards the engine checks again. A client gets through the relay no more
+//! than either would give it, and hears no more than the engine would tell
+//! it: what the engine would ignore, the relay drops without a word.
+//!
+//! What the engine sends back is written straight to the client's
+//! connection, with no queue between: a client that reads slowly slows the
+//! loopback connection, and the engine applies to it what it applies to a
+//! slow client of its own (telemetry dropped, the session ended on state).
+
+use std::io::Write;
+use std::net::{Shutdown, SocketAddrV4, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use renderer::live_params::RendererControl;
+use rosc::{OscMessage, OscPacket, OscType};
+use runtime_control::HostControlHandler;
+use runtime_control::osc_contract;
+use runtime_control::osc_contract::stream::{MAX_PACKET as STREAM_PACKET_MAX, frame, read_frame};
+use runtime_control::remote_policy::{self, Role};
+
+use super::inbound::is_address;
+use super::peer::StreamPeer;
+use super::tls::{TlsReader, TlsWriter};
+
+/// How long the engine holding the control port has to take a relayed
+/// connection, and to answer the relay's first packet.
+pub(crate) const ENGINE_PATIENCE: Duration = Duration::from_secs(5);
+
+/// The engine's answer to the relay's first packet is a few bytes.
+const ANSWER_MAX: usize = 256;
+
+/// What the relay checks a client's packets with: this engine's own controls
+/// and host, the same the engine's dispatcher asks `remote_policy` with. The
+/// engine it relays to may keep stores of its own (an embedded engine with
+/// `OMNIPHONY_CONFIG_DIR`): a store name only that engine knows is refused
+/// here, which narrows what a client may do and never widens it.
+#[derive(Clone, Default)]
+pub(crate) struct RelayChecks {
+    pub(crate) control: Option<Arc<RendererControl>>,
+    pub(crate) host: Option<Arc<dyn HostControlHandler>>,
+}
+
+/// What the relay does with one packet from its client.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Passed on to the engine, which checks it again.
+    Forward,
+    /// Not passed on, and not answered: what the engine would ignore
+    /// without a word (a viewer's head-tracking feed or bundle, a bundle
+    /// holding what the client may not send, the relay's own addresses) or
+    /// what the relay cannot read, and so cannot check.
+    Drop,
+    /// Not passed on: answered `/omniphony/state/control_error <address>
+    /// not_allowed <reason>`, as the engine answers a refused control.
+    Refuse { address: String, reason: String },
+    /// A pairing request: answered `{ok: false}`, as the engine answers one
+    /// from another machine, and not passed on.
+    Pairing,
+}
+
+/// The most of a client's address a refusal echoes back, and of its reason
+/// (which names the address again): a refused packet's answer stays small
+/// however large the packet was.
+const ECHO_MAX: usize = 256;
+const REASON_MAX: usize = 512;
+
+/// `text` cut to at most `max` bytes, on a character boundary.
+fn clip(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+fn refuse(address: &str, reason: impl Into<String>) -> Verdict {
+    Verdict::Refuse {
+        address: clip(address, ECHO_MAX),
+        reason: clip(&reason.into(), REASON_MAX),
+    }
+}
+
+/// What the relay does with `packet` from a client paired as `role`. It
+/// follows the dispatcher's routes: controls are asked of
+/// `remote_policy::refusal`, pairing is the engine's machine's, and what
+/// is neither a control nor a session address is a head-tracking feed,
+/// which moves nothing for a viewer. A bundle is forwarded only when all it
+/// holds would be, and otherwise dropped: the engine takes a bundle as a
+/// head-tracking feed and answers none. What cannot be decoded is dropped.
+pub(crate) fn check(packet: &[u8], role: Role, checks: &RelayChecks) -> Verdict {
+    match super::decode::decode_datagram(packet) {
+        Ok((_, packet)) => check_packet(&packet, role, checks, true),
+        Err(_) => Verdict::Drop,
+    }
+}
+
+fn check_packet(packet: &OscPacket, role: Role, checks: &RelayChecks, top: bool) -> Verdict {
+    match packet {
+        OscPacket::Message(msg) => check_message(msg, role, checks, top),
+        OscPacket::Bundle(bundle) => {
+            if role < Role::Operator {
+                return Verdict::Drop;
+            }
+            for inner in &bundle.content {
+                if check_packet(inner, role, checks, false) != Verdict::Forward {
+                    return Verdict::Drop;
+                }
+            }
+            Verdict::Forward
+        }
+    }
+}
+
+fn check_message(msg: &OscMessage, role: Role, checks: &RelayChecks, top: bool) -> Verdict {
+    let addr = msg.addr.as_str();
+    // The engine ignores a relay's word from anyone but a relay.
+    if addr.starts_with("/omniphony/relay/") {
+        return Verdict::Drop;
+    }
+    if matches!(
+        addr,
+        osc_contract::PAIR_BEGIN | osc_contract::PAIR_LIST | osc_contract::PAIR_REVOKE
+    ) {
+        return if top { Verdict::Pairing } else { Verdict::Drop };
+    }
+    if addr.starts_with("/omniphony/control/") {
+        let refused = match &checks.control {
+            Some(control) => remote_policy::refusal(msg, role, control, checks.host.as_deref()),
+            // Without this engine's controls the path checks cannot run:
+            // only what a viewer may send goes on.
+            None => (!remote_policy::VIEWER_ADDRESSES.contains(&addr))
+                .then(|| format!("{addr}: refused, the relay cannot check it")),
+        };
+        return match refused {
+            Some(reason) => refuse(addr, reason),
+            None => Verdict::Forward,
+        };
+    }
+    // The session's own exchanges (registration, heartbeat, sync), which
+    // every role makes.
+    if addr.starts_with("/omniphony/") {
+        return Verdict::Forward;
+    }
+    // A head-tracking feed on a user-configured address, which the engine
+    // ignores from a viewer.
+    if role < Role::Operator {
+        return Verdict::Drop;
+    }
+    Verdict::Forward
+}
+
+/// One OSC message, framed for a stream connection.
+fn framed(addr: &str, args: Vec<OscType>) -> std::io::Result<Vec<u8>> {
+    let packet = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+        addr: addr.to_string(),
+        args,
+    }))
+    .map_err(std::io::Error::other)?;
+    frame(&packet)
+}
+
+/// A relayed session on the engine holding the control port: the loopback
+/// connection, where it goes, and the engine's number for it and for its
+/// process (`osc_contract::RELAY_SESSION_OK`), which a revocation names.
+pub(crate) struct EngineSession {
+    stream: TcpStream,
+    target: SocketAddrV4,
+    session: i64,
+    instance: i64,
+}
+
+impl EngineSession {
+    /// Where the engine is, its number for the session, and its instance
+    /// (a number drawn at random once per engine process), which a
+    /// revocation names.
+    pub(crate) fn ids(&self) -> (SocketAddrV4, i64, i64) {
+        (self.target, self.session, self.instance)
+    }
+
+    /// End the session from the relay's side, before it ran.
+    pub(crate) fn close(self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+/// Connect to the engine holding the control port at `target`, and have it
+/// hold the connection to `role` for the client `name`. An engine that does
+/// not answer with that role (one older than contract revision 15, which
+/// would treat the connection as local) is an error: nothing more is sent.
+pub(crate) fn open_engine(
+    target: SocketAddrV4,
+    role: Role,
+    name: &str,
+) -> Result<EngineSession, String> {
+    let engine = TcpStream::connect_timeout(&target.into(), ENGINE_PATIENCE)
+        .map_err(|e| format!("no engine holds the control port at {target} ({e})"))?;
+    let opened = (|| {
+        engine.set_nodelay(true)?;
+        engine.set_read_timeout(Some(ENGINE_PATIENCE))?;
+        engine.set_write_timeout(Some(ENGINE_PATIENCE))?;
+        (&engine).write_all(&framed(
+            osc_contract::RELAY_SESSION,
+            vec![
+                OscType::String(role.as_str().to_string()),
+                OscType::String(name.to_string()),
+            ],
+        )?)?;
+        read_frame(&mut &engine, ANSWER_MAX)
+    })();
+    let answer = match opened {
+        Ok(Some(answer)) => answer,
+        Ok(None) => return Err(format!("the engine at {target} closed the relayed session")),
+        Err(e) => {
+            return Err(format!(
+                "the engine at {target} did not take the relayed session ({e})"
+            ));
+        }
+    };
+    let session = match super::decode::decode_datagram(&answer) {
+        Ok((_, OscPacket::Message(ok))) if ok.addr == osc_contract::RELAY_SESSION_OK => {
+            match ok.args.as_slice() {
+                [
+                    OscType::String(held),
+                    OscType::Long(session),
+                    OscType::Long(instance),
+                ] if held == role.as_str() => Some((*session, *instance)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let Some((session, instance)) = session else {
+        let _ = engine.shutdown(Shutdown::Both);
+        return Err(format!(
+            "the engine at {target} did not hold the relayed session to its role (an engine \
+             older than contract revision 15?)"
+        ));
+    };
+    engine
+        .set_read_timeout(None)
+        .and_then(|()| engine.set_write_timeout(None))
+        .map_err(|e| e.to_string())?;
+    Ok(EngineSession {
+        stream: engine,
+        target,
+        session,
+        instance,
+    })
+}
+
+/// How long a write to the relayed client may wait for it to read. The
+/// engine ends a client that does not keep up on its own terms; a client
+/// that stops reading altogether would otherwise hold the relay's threads
+/// and sockets until the next handover.
+#[cfg(not(test))]
+pub(crate) const CLIENT_PATIENCE: Duration = Duration::from_secs(20);
+/// Shorter in tests, which wait for it.
+#[cfg(test)]
+pub(crate) const CLIENT_PATIENCE: Duration = Duration::from_secs(2);
+
+/// Answers the relay gave itself and the engine has not caught up with yet,
+/// at most, in number and in bytes (the engine's own bound on what waits
+/// for a client): a client that sends refused packets faster than the
+/// engine acknowledges what went before them, or than it reads the
+/// answers, is ended.
+const MAX_PENDING: usize = 1024;
+const MAX_PENDING_BYTES: usize = super::peer::STREAM_QUEUE_MAX_BYTES;
+
+/// What an acknowledged sync the relay passed on stands for.
+enum Pending {
+    /// The client's own sync: the engine's acknowledgement goes back with
+    /// the client's arguments.
+    Client,
+    /// A packet the relay answered itself: the answer, framed, goes to the
+    /// client once the engine has handled everything the client sent before
+    /// it, where the engine would have answered it.
+    Answer(Vec<u8>),
+}
+
+/// The syncs the relay passed on and the engine has not acknowledged yet,
+/// in order. The relay numbers each with an argument of its own put first,
+/// which the acknowledgement echoes and the relay takes off again.
+#[derive(Default)]
+struct Order {
+    next: i32,
+    pending: std::collections::VecDeque<(i32, Pending)>,
+    /// The bytes of the answers in `pending`.
+    bytes: usize,
+}
+
+impl Pending {
+    fn len(&self) -> usize {
+        match self {
+            Pending::Client => 0,
+            Pending::Answer(answer) => answer.len(),
+        }
+    }
+}
+
+impl Order {
+    /// Number the next sync for `pending`; `None` past [`MAX_PENDING`] or
+    /// [`MAX_PENDING_BYTES`].
+    fn push(&mut self, pending: Pending) -> Option<i32> {
+        if self.pending.len() >= MAX_PENDING || self.bytes + pending.len() > MAX_PENDING_BYTES {
+            return None;
+        }
+        let number = self.next;
+        self.next = self.next.wrapping_add(1);
+        self.bytes += pending.len();
+        self.pending.push_back((number, pending));
+        Some(number)
+    }
+
+    /// What the acknowledgement of the sync numbered `number` releases, in
+    /// order, with everything numbered before it. The engine acknowledges
+    /// each numbered sync, in order (reliably: it ends the session rather
+    /// than drop one), so nothing before it should still be waiting; if
+    /// something were, its answer still goes out in the client's order.
+    fn ack(&mut self, number: i32) -> Option<Vec<Pending>> {
+        let at = self.pending.iter().position(|(n, _)| *n == number)?;
+        let released: Vec<Pending> = self.pending.drain(..=at).map(|(_, p)| p).collect();
+        self.bytes -= released.iter().map(Pending::len).sum::<usize>();
+        Some(released)
+    }
+}
+
+/// Relay an admitted client's session over `engine` (from [`open_engine`])
+/// until either side ends it. `peer` is the client's handle in the
+/// listener's session list: closing it (a handover) or revoking it ends the
+/// relay, and a revocation is passed on to the engine.
+pub(crate) fn run(
+    reader: TlsReader,
+    writer: TlsWriter,
+    engine: EngineSession,
+    peer: &Arc<StreamPeer>,
+    checks: &RelayChecks,
+) {
+    // A revocation is passed on as it happens, on a connection of its own,
+    // before the revoking request is answered: the engine drops what the
+    // session sent and it has not handled yet, however much that is. The
+    // session's close follows it.
+    let (target, session, instance) = engine.ids();
+    peer.on_revoke(Box::new(move || {
+        revoke_on_engine(target, session, instance)
+    }));
+    // Closing the session (a revocation, a handover, either side leaving)
+    // shuts the connection to the engine too: a forward blocked writing to a
+    // busy engine, or a copy back blocked reading it, is let go at once.
+    if let Ok(to_engine) = engine.stream.try_clone() {
+        peer.on_close(Box::new(move || {
+            let _ = to_engine.shutdown(Shutdown::Both);
+        }));
+    }
+    let order = Arc::new(Mutex::new(Order::default()));
+    let back = match engine.stream.try_clone() {
+        Ok(from_engine) => {
+            let (order, peer) = (Arc::clone(&order), Arc::clone(peer));
+            std::thread::Builder::new()
+                .name(format!("osc-relay-back-{}", peer.id()))
+                .spawn(move || copy_back(from_engine, writer, &order, &peer))
+                .ok()
+        }
+        Err(_) => None,
+    };
+    if back.is_some() {
+        forward(reader, &engine.stream, &order, peer, checks);
+    }
+    let _ = engine.stream.shutdown(Shutdown::Both);
+    peer.close();
+    if let Some(back) = back {
+        let _ = back.join();
+    }
+}
+
+/// Tell the engine at `target`, on a connection of its own, that the
+/// client of its relayed session `session` was revoked, naming the engine's
+/// `instance` (another engine on the port since ignores it); return once it
+/// has taken it (closed that connection), or gave up.
+pub(crate) fn revoke_on_engine(target: SocketAddrV4, session: i64, instance: i64) {
+    let said = (|| {
+        let word = TcpStream::connect_timeout(&target.into(), ENGINE_PATIENCE)?;
+        word.set_read_timeout(Some(ENGINE_PATIENCE))?;
+        word.set_write_timeout(Some(ENGINE_PATIENCE))?;
+        (&word).write_all(&framed(
+            osc_contract::RELAY_SESSION_REVOKED,
+            vec![OscType::Long(session), OscType::Long(instance)],
+        )?)?;
+        // Closed without an answer once taken.
+        read_frame(&mut &word, ANSWER_MAX).map(|_| ())
+    })();
+    if let Err(e) = said {
+        log::warn!(
+            "remote control: could not tell the engine at {} that relayed session {} was \
+             revoked ({e}); the session is closed",
+            target,
+            session
+        );
+    }
+}
+
+/// The client's packets to the engine, each checked first. What the relay
+/// answers itself waits for the engine to acknowledge what went before it
+/// (a sync the relay sends), so the client hears every answer in the order
+/// it sent the packets, as from the engine directly.
+fn forward(
+    mut reader: TlsReader,
+    engine: &TcpStream,
+    order: &Mutex<Order>,
+    peer: &StreamPeer,
+    checks: &RelayChecks,
+) {
+    let role = peer.role();
+    loop {
+        let packet = match read_frame(&mut reader, STREAM_PACKET_MAX) {
+            Ok(Some(packet)) => packet,
+            Ok(None) => return,
+            Err(e) => {
+                if !peer.is_closed() {
+                    log::info!("remote control: relayed client tcp#{}: {e}", peer.id());
+                }
+                return;
+            }
+        };
+        if peer.is_closed() {
+            return;
+        }
+        // Revoked: nothing more goes on while the revocation is passed on;
+        // the session closes once it has been, which ends this. Returning
+        // now would end the engine's connection before its word.
+        if peer.is_revoked() {
+            continue;
+        }
+        let answer = match check(&packet, role, checks) {
+            Verdict::Forward => None,
+            Verdict::Drop => continue,
+            Verdict::Refuse { address, reason } => {
+                log::debug!(
+                    "remote control: relayed client tcp#{}: {address} refused: {reason}",
+                    peer.id()
+                );
+                Some(framed(
+                    osc_contract::STATE_CONTROL_ERROR,
+                    vec![
+                        OscType::String(address),
+                        OscType::String(osc_contract::CONTROL_ERROR_NOT_ALLOWED.to_string()),
+                        OscType::String(reason),
+                    ],
+                ))
+            }
+            Verdict::Pairing => Some(framed(
+                osc_contract::PAIR_REPLY,
+                vec![OscType::String(
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "pairing is asked from the engine's own machine",
+                    })
+                    .to_string(),
+                )],
+            )),
+        };
+        // Numbered before it is written: the acknowledgement cannot come
+        // back before its number is known.
+        let out = match answer {
+            None => match client_sync(&packet) {
+                Some(args) => {
+                    let Some(number) = order.lock().unwrap().push(Pending::Client) else {
+                        return too_far_behind(peer);
+                    };
+                    tagged_sync(number, args)
+                }
+                None => frame(&packet),
+            },
+            Some(Ok(answer)) => {
+                let Some(number) = order.lock().unwrap().push(Pending::Answer(answer)) else {
+                    return too_far_behind(peer);
+                };
+                tagged_sync(number, Vec::new())
+            }
+            Some(Err(e)) => Err(e),
+        };
+        if peer.is_revoked() {
+            continue;
+        }
+        if out.and_then(|out| (&*engine).write_all(&out)).is_err() {
+            return;
+        }
+    }
+}
+
+fn too_far_behind(peer: &StreamPeer) {
+    log::info!(
+        "remote control: relayed client tcp#{}: over {MAX_PENDING} answers, or \
+         {MAX_PENDING_BYTES} bytes of them, wait for the engine or the client; session ended",
+        peer.id()
+    );
+}
+
+/// The arguments of `packet` when it is a sync, on its own (the engine
+/// acknowledges only those; one inside a bundle goes on as it is).
+fn client_sync(packet: &[u8]) -> Option<Vec<OscType>> {
+    if !is_address(packet, osc_contract::SYNC) {
+        return None;
+    }
+    match super::decode::decode_datagram(packet) {
+        Ok((_, OscPacket::Message(msg))) => Some(msg.args),
+        _ => None,
+    }
+}
+
+/// A sync for the engine, numbered `number` by the relay, then `args`.
+fn tagged_sync(number: i32, mut args: Vec<OscType>) -> std::io::Result<Vec<u8>> {
+    args.insert(0, OscType::Int(number));
+    framed(osc_contract::SYNC, args)
+}
+
+/// The engine's packets to the client, as they come; a sync's
+/// acknowledgement releases what it stands for ([`Order`]).
+fn copy_back(
+    mut engine: TcpStream,
+    mut writer: TlsWriter,
+    order: &Mutex<Order>,
+    peer: &StreamPeer,
+) {
+    while let Ok(Some(packet)) = read_frame(&mut engine, STREAM_PACKET_MAX) {
+        let sent = if is_address(&packet, osc_contract::SYNC_ACK) {
+            let released = match super::decode::decode_datagram(&packet) {
+                Ok((_, OscPacket::Message(mut ack))) => match ack.args.first() {
+                    Some(OscType::Int(number)) => {
+                        let number = *number;
+                        order.lock().unwrap().ack(number).map(|released| {
+                            ack.args.remove(0);
+                            (released, ack)
+                        })
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            // Every sync the engine gets on this connection is the relay's:
+            // an acknowledgement it cannot place means the two disagree.
+            let Some((released, mut ack)) = released else {
+                log::warn!(
+                    "remote control: relayed client tcp#{}: an acknowledgement the relay did \
+                     not ask for; session ended",
+                    peer.id()
+                );
+                break;
+            };
+            // The last is the sync acknowledged; a client's sync before it
+            // went unacknowledged by the engine, and stays so.
+            let last = released.len() - 1;
+            released
+                .into_iter()
+                .enumerate()
+                .try_for_each(|(at, pending)| match pending {
+                    Pending::Answer(answer) => writer.write_all(&answer),
+                    Pending::Client if at == last => {
+                        framed(osc_contract::SYNC_ACK, std::mem::take(&mut ack.args))
+                            .and_then(|framed| writer.write_all(&framed))
+                    }
+                    Pending::Client => Ok(()),
+                })
+        } else {
+            frame(&packet).and_then(|framed| writer.write_all(&framed))
+        };
+        if sent.is_err() {
+            break;
+        }
+    }
+    // The engine ended the session (it is leaving the port), or the client
+    // stopped reading: the client's connection goes too.
+    peer.close();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use renderer::test_support::fixture_control;
+
+    fn encode(addr: &str, args: Vec<OscType>) -> Vec<u8> {
+        rosc::encoder::encode(&OscPacket::Message(OscMessage {
+            addr: addr.to_string(),
+            args,
+        }))
+        .unwrap()
+    }
+
+    fn s(text: &str) -> OscType {
+        OscType::String(text.to_string())
+    }
+
+    fn checks() -> RelayChecks {
+        RelayChecks {
+            control: Some(fixture_control()),
+            host: None,
+        }
+    }
+
+    fn refused(verdict: &Verdict) -> bool {
+        matches!(verdict, Verdict::Refuse { .. })
+    }
+
+    fn dropped(verdict: &Verdict) -> bool {
+        *verdict == Verdict::Drop
+    }
+
+    /// The relay refuses what `remote_policy` refuses each role, before the
+    /// engine is asked, and lets the rest go to the engine's own check.
+    #[test]
+    fn the_relay_refuses_what_the_role_may_not_send() {
+        let checks = checks();
+        let gain = encode(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.5)]);
+        let save = encode(osc_contract::CONTROL_SAVE_CONFIG, vec![]);
+        let bridge = encode(osc_contract::CONTROL_RENDER_BRIDGE_PATH, vec![s("/x.so")]);
+        let clip = encode(
+            osc_contract::CONTROL_OBJECT_TEST_CLIP,
+            vec![s("/etc/passwd")],
+        );
+        let refresh = encode(osc_contract::CONTROL_STATE_REFRESH, vec![]);
+        let register = encode(osc_contract::REGISTER, vec![]);
+        let tracking = encode("/android/rotationvector", vec![OscType::Float(0.0)]);
+
+        let viewer = |p: &[u8]| check(p, Role::Viewer, &checks);
+        assert!(refused(&viewer(&gain)));
+        assert!(dropped(&viewer(&tracking)), "a viewer moves no head");
+        assert_eq!(viewer(&refresh), Verdict::Forward);
+        assert_eq!(viewer(&register), Verdict::Forward);
+
+        let operator = |p: &[u8]| check(p, Role::Operator, &checks);
+        assert_eq!(operator(&gain), Verdict::Forward);
+        assert_eq!(operator(&tracking), Verdict::Forward);
+        assert!(refused(&operator(&save)));
+
+        let admin = |p: &[u8]| check(p, Role::Admin, &checks);
+        assert_eq!(admin(&save), Verdict::Forward);
+        assert!(refused(&admin(&bridge)));
+        assert!(refused(&admin(&clip)), "no path on the engine's machine");
+
+        for role in [Role::Viewer, Role::Operator, Role::Admin] {
+            for pairing in [
+                encode(osc_contract::PAIR_BEGIN, vec![s("x"), s("admin")]),
+                encode(osc_contract::PAIR_LIST, vec![]),
+                encode(osc_contract::PAIR_REVOKE, vec![s("x")]),
+            ] {
+                assert_eq!(check(&pairing, role, &checks), Verdict::Pairing);
+            }
+            // A client never speaks for the relay.
+            for relay in [
+                encode(osc_contract::RELAY_SESSION, vec![s("admin"), s("x")]),
+                encode(osc_contract::RELAY_SESSION_REVOKED, vec![]),
+            ] {
+                assert!(dropped(&check(&relay, role, &checks)), "{role:?}");
+            }
+            assert!(dropped(&check(b"\x00garbage", role, &checks)));
+        }
+    }
+
+    /// A bundle goes on only when all it holds would, nested ones included;
+    /// a viewer sends none.
+    #[test]
+    fn a_bundle_goes_on_only_whole() {
+        let checks = checks();
+        let bundle = |content: Vec<OscPacket>| {
+            rosc::encoder::encode(&OscPacket::Bundle(rosc::OscBundle {
+                timetag: rosc::OscTime {
+                    seconds: 0,
+                    fractional: 1,
+                },
+                content,
+            }))
+            .unwrap()
+        };
+        let message = |addr: &str, args: Vec<OscType>| {
+            OscPacket::Message(OscMessage {
+                addr: addr.to_string(),
+                args,
+            })
+        };
+        let gain = message(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.5)]);
+        let bridge = message(osc_contract::CONTROL_RENDER_BRIDGE_PATH, vec![s("/x.so")]);
+        let pair = message(osc_contract::PAIR_BEGIN, vec![s("x"), s("admin")]);
+
+        let fine = bundle(vec![gain.clone(), gain.clone()]);
+        assert_eq!(check(&fine, Role::Admin, &checks), Verdict::Forward);
+        assert!(dropped(&check(&fine, Role::Viewer, &checks)));
+        let hidden = bundle(vec![
+            gain.clone(),
+            OscPacket::Bundle(rosc::OscBundle {
+                timetag: rosc::OscTime {
+                    seconds: 0,
+                    fractional: 1,
+                },
+                content: vec![bridge],
+            }),
+        ]);
+        assert!(dropped(&check(&hidden, Role::Admin, &checks)));
+        assert!(
+            dropped(&check(
+                &bundle(vec![gain.clone(), pair]),
+                Role::Admin,
+                &checks
+            )),
+            "pairing inside a bundle is dropped, not answered"
+        );
+        for relay in [
+            message(osc_contract::RELAY_SESSION, vec![s("admin"), s("x")]),
+            message(osc_contract::RELAY_SESSION_REVOKED, vec![OscType::Long(1)]),
+        ] {
+            assert!(
+                dropped(&check(
+                    &bundle(vec![gain.clone(), relay]),
+                    Role::Admin,
+                    &checks
+                )),
+                "a client never speaks for the relay, in a bundle either"
+            );
+        }
+    }
+
+    /// Without the engine's controls the relay cannot run the path checks:
+    /// it lets on only what a viewer may send.
+    #[test]
+    fn without_controls_only_a_viewers_controls_go_on() {
+        let none = RelayChecks::default();
+        let gain = encode(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.5)]);
+        let refresh = encode(osc_contract::CONTROL_STATE_REFRESH, vec![]);
+        for role in [Role::Operator, Role::Admin] {
+            assert!(refused(&check(&gain, role, &none)));
+            assert_eq!(check(&refresh, role, &none), Verdict::Forward);
+        }
+    }
+
+    /// An acknowledgement releases what its sync stands for, with every
+    /// answer before it whose own acknowledgement never came; a client's
+    /// sync the engine never acknowledged stays unacknowledged.
+    #[test]
+    fn an_acknowledgement_releases_what_went_before_it_in_order() {
+        let mut order = Order::default();
+        let a = order.push(Pending::Answer(b"a".to_vec())).unwrap();
+        let lost = order.push(Pending::Client).unwrap();
+        let b = order.push(Pending::Answer(b"b".to_vec())).unwrap();
+        let client = order.push(Pending::Client).unwrap();
+        assert_ne!(a, lost);
+        let released = order.ack(client).unwrap();
+        let kinds: Vec<Option<&[u8]>> = released
+            .iter()
+            .map(|p| match p {
+                Pending::Answer(answer) => Some(answer.as_slice()),
+                Pending::Client => None,
+            })
+            .collect();
+        assert_eq!(kinds, [Some(&b"a"[..]), None, Some(&b"b"[..]), None]);
+        assert!(order.ack(b).is_none(), "released once");
+        assert!(
+            order.ack(12345).is_none(),
+            "an acknowledgement nobody asked for"
+        );
+    }
+
+    /// The answers waiting for the engine are bounded, in number and in
+    /// bytes; what an acknowledgement releases makes room again.
+    #[test]
+    fn the_answers_waiting_are_bounded() {
+        let mut order = Order::default();
+        for _ in 0..MAX_PENDING {
+            assert!(order.push(Pending::Client).is_some());
+        }
+        assert!(order.push(Pending::Client).is_none());
+
+        let mut order = Order::default();
+        let big = MAX_PENDING_BYTES / 4;
+        let mut numbers = Vec::new();
+        for _ in 0..4 {
+            numbers.push(order.push(Pending::Answer(vec![0; big])).unwrap());
+        }
+        assert!(order.push(Pending::Answer(vec![0; 1])).is_none(), "full");
+        assert!(
+            order.push(Pending::Client).is_some(),
+            "a sync takes no bytes"
+        );
+        order.ack(numbers[1]).unwrap();
+        assert!(order.push(Pending::Answer(vec![0; big])).is_some());
+    }
+
+    /// A refusal's answer is small however large the refused packet was.
+    #[test]
+    fn a_refusal_echoes_a_bounded_address() {
+        let checks = checks();
+        let long = format!("/omniphony/control/{}", "é".repeat(300_000));
+        let packet = encode(&long, vec![]);
+        match check(&packet, Role::Viewer, &checks) {
+            Verdict::Refuse { address, reason } => {
+                assert!(
+                    address.len() <= ECHO_MAX + '…'.len_utf8(),
+                    "{}",
+                    address.len()
+                );
+                assert!(
+                    reason.len() <= REASON_MAX + '…'.len_utf8(),
+                    "{}",
+                    reason.len()
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(clip("abc", 8), "abc");
+        assert_eq!(clip("éé", 3), "é…");
+    }
+}

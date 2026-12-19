@@ -47,7 +47,12 @@ What the project protects, so a report can say which promise it breaks:
   connections. The engine's key and its client registry are private to the
   account that made them: an engine run by another account from the same
   config directory (a Windows service and a player's engine) has no
-  listener, and says so. The design, roles and threat model are in
+  listener of its own, and says so. While a player plays, the engine that
+  yielded the control port to it keeps its listener and relays its clients
+  to the player's engine over loopback; that engine holds each relayed
+  session to its client's role, and the relay checks each packet as well.
+  The TLS session ends at the relay: the loopback control port it relays to
+  is this machine's, as it is for every local program. The design, roles and threat model are in
   `docs/remote-control.md`. A paired client getting past its role or out of
   the Lua sandbox, or anyone getting in without a pairing, is a
   vulnerability.

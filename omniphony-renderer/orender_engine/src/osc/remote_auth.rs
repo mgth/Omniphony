@@ -383,6 +383,17 @@ pub(crate) struct Credential {
     token_hash: String,
 }
 
+#[cfg(test)]
+impl Credential {
+    /// A credential of `name`, for tests that only compare names.
+    pub(crate) fn of_name(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            token_hash: String::new(),
+        }
+    }
+}
+
 impl Refusal {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
