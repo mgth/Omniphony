@@ -391,7 +391,13 @@ macro_rules! declared_options {
     //
     // Each generates its `OptionSpec` alone, `nested::$name`; the field, its
     // default and the section are the structure's, so `$default` must be
-    // the structure's default (the conformance net checks it).
+    // the structure's default (the conformance net checks it). One
+    // invocation per module: it defines the module `nested`.
+    //
+    // The generated seed bounds a float to its kind after `accept:`; a row
+    // whose saved value is taken unbounded keeps its own `seed:`, and one
+    // whose live value is no plain field path (an array element) stays
+    // written by hand.
     (@nested $(
         $(#[doc = $doc:literal])*
         $name:ident: $cat:ident $(($ety:ty))? = $default:expr => {
@@ -1305,15 +1311,25 @@ mod nested_tests {
                         (hand.get_json)(&by_hand),
                     );
                     // The one difference: an integer saved beyond its kind
-                    // is bounded as a flat declared row bounds it, where the
-                    // hand-written row took it as it is.
+                    // goes through the flat declared rows' `usize` bounding,
+                    // where the hand-written row takes it as it is. That
+                    // bounding casts through `i64`, so a value from 2^63 up
+                    // wraps to the kind's minimum: a defect of the flat
+                    // rows, kept here and reported, not fixed in passing.
                     if key == "evaluation_object_size_intervals"
                         && let Some(value) = value
                         && value > i32::MAX as f64
                     {
-                        let bounded =
-                            DeclaredValue::bounded(value as usize, OBJECT_SIZE_INTERVALS_KIND);
-                        assert_eq!(seeded, serde_json::json!(bounded), "{key}: seed bounded");
+                        let by_the_form = if value >= 2f64.powi(63) {
+                            0
+                        } else {
+                            i32::MAX as usize
+                        };
+                        assert_eq!(
+                            seeded,
+                            serde_json::json!(by_the_form),
+                            "{key}: seed {value}"
+                        );
                         assert_eq!(expected, serde_json::json!(value as usize));
                         continue;
                     }

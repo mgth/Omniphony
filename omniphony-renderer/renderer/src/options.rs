@@ -26,11 +26,12 @@
 //! Adding a live option = one row of `declared_options!` (`declared`),
 //! which generates its `LiveParams::options` and `RenderConfig::options`
 //! fields, its default and its registry row, + the Studio i18n keys. An
-//! option whose value lives inside a larger structure (binaural, room,
-//! evaluation, hybrid) is a row of the macro's `@nested` form, which names
-//! the field's live and config paths and generates the registry row alone,
-//! listed in `HAND_WIRED_ROWS` in its place; the rows not folded yet are
-//! written there by hand.
+//! option whose value is a field inside a larger structure (binaural, room,
+//! evaluation, hybrid) can be a row of the macro's `@nested` form, which
+//! names the field's live and config paths and generates the registry row
+//! alone, listed in `HAND_WIRED_ROWS` in its place; the rows not folded yet,
+//! and those the form cannot express (an array element), are written there
+//! by hand.
 //!
 //! A kind is published in one shape, [`SchemaKind`] (shared with the
 //! plugins' [`ParamKind`](crate::backend_params::ParamKind)); the flat shape
