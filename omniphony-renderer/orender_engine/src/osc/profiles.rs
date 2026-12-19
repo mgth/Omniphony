@@ -596,20 +596,20 @@ fn apply_switched_profile(
     // it for, not the outgoing profile's settings left in place. Its layout
     // is the exception, as for any section that names none: the running one
     // is kept (`resolve_profile_layout`).
+    // The defaults a missing or broken file falls back to change nothing
+    // running, the stand-in mark on the layout included.
     let defaults;
     let render = match config.render.as_ref() {
-        Some(render) => Some(render),
+        Some(render) => render,
         None if from_file => {
             defaults = renderer::config::RenderConfig::default();
-            Some(&defaults)
+            &defaults
         }
-        None => None,
+        None => return Ok(()),
     };
     // Nothing changes for a section that would not run: the callers then keep
     // the running profile's name and leave the state unsaved.
-    if let Some(render) = render {
-        crate::renderer_build::check_render_config(render)?;
-    }
+    crate::renderer_build::check_render_config(render)?;
 
     // Preflighted by the handler, so a load failure here is unexpected — but
     // still keep the current layout rather than half-applying. A reload and a
@@ -618,7 +618,7 @@ fn apply_switched_profile(
     // (`SubstituteLayout`). A section without a layout of its own keeps the
     // one playing, which stands in for the host's own file where that did
     // not load; a layout that loads is the section's again.
-    let (new_layout, substitute) = match resolve_profile_layout(render) {
+    let (new_layout, substitute) = match resolve_profile_layout(Some(render)) {
         Ok(Some(layout)) => (Some(layout), None),
         Ok(None) => (
             None,
@@ -631,16 +631,13 @@ fn apply_switched_profile(
             (
                 None,
                 Some(renderer::live_params::SubstituteLayout {
-                    link: render.and_then(|r| r.speaker_layout.clone()),
+                    link: render.speaker_layout.clone(),
                     reason: e.to_string(),
                 }),
             )
         }
     };
     control.set_layout_substitute(substitute);
-    let Some(render) = render else {
-        return Ok(());
-    };
     if let Some(layout) = new_layout {
         // Per-speaker live params follow the layout: re-seed the delays the
         // same way construction does (shared helper), dropping the previous
@@ -895,6 +892,22 @@ osc_port: 9000
                 adopt_handoff_live_state(&control, &socket, &clients, &gaintable_cache);
             }
             assert_eq!(control.meter_rate_hz(), 17.0, "no file (reload: {reload})");
+            // Nor does it touch the stand-in mark on the layout playing.
+            let stand_in = renderer::live_params::SubstituteLayout {
+                link: Some("room.yaml".into()),
+                reason: "did not load".into(),
+            };
+            control.set_layout_substitute(Some(stand_in.clone()));
+            if reload {
+                reload_config_in_place(&control, None, &socket, &clients, &gaintable_cache);
+            } else {
+                adopt_handoff_live_state(&control, &socket, &clients, &gaintable_cache);
+            }
+            assert_eq!(
+                control.layout_substitute(),
+                Some(stand_in),
+                "no file (reload: {reload})"
+            );
         }
     }
 
