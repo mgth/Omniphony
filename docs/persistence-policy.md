@@ -42,7 +42,9 @@ stand:
   render state across an engine handoff (mpv track change, standby renderer
   resuming, a `/control/restart`) for up to ten minutes. It never touches
   `config.yaml`, and what it restores comes back unsaved. It is a relay, not a
-  save. The listener settings (`osc`, `osc_rx_port`, `osc_bind`,
+  save. A host with nothing unsaved writes one only to carry which profile it
+  runs, when the file has another active (below); that one is marked
+  `live_saved` and its state comes back saved. The listener settings (`osc`, `osc_rx_port`, `osc_bind`,
   `remote_control_port`, `remote_control_bind`) are not relayed: they are the
   machine's and always come from `config.yaml`, as across a profile switch, so
   an edit to them (closing remote control, moving a port) takes effect at the
@@ -99,6 +101,76 @@ button. Profile operations write the profile list, never the unsaved
 edits: a switch discards them unless it carries `"save"` (the full Save first,
 no switch if it fails), create copies the live state into the new profile
 only, rename and delete leave them pending.
+
+### Which profile a write lands in
+
+An engine writes the profile it **runs**: the one the configuration its live
+state was last seeded from names active — the file at a start, a live-handoff
+sidecar it restored, the state it adopted on resuming from standby, a Reload,
+a profile switch. It publishes that name as the active one of
+`/state/profiles` (`RendererControl::running_profile`). The file can have
+another profile active by then: a handoff restored over a file that was
+switched meanwhile, or a file switched under a running engine by another
+instance. The profile the file has active, and that profile's `render`, are
+the file's: a running engine changes them only when that is the profile it
+runs, or by a profile operation that names them.
+
+- **Save** (`/control/save_config`, a switch sent with `"save"`) writes the
+  whole live state into the running profile's section: `render` when the file
+  has that profile active, its `profiles` entry otherwise. A running profile
+  the file does not have is made, from what a new file starts from
+  (`render.osc: true`) and nothing of the file's active profile. A file that
+  does not exist (any more) has no active profile to leave alone: the write
+  that makes it makes the running profile its active one.
+- **The handoff sidecar** (at quit, on yielding to another instance, on
+  `/control/restart`) is the running profile's: it names that profile active
+  and holds the live state over that profile's section, with the file's own
+  active profile kept as a `profiles` entry, so the next instance runs, and
+  saves, the same profile. A host with nothing unsaved hands over too when it
+  runs another profile than the file's active one (`persist::live_handoff_wanted`),
+  as after a Save of that profile: the sidecar is marked `live_saved` and the
+  next instance runs the profile clean. A running profile the file no longer
+  holds (or a file gone) is handed over unsaved, since the sidecar is all
+  that has it; a host with nothing to hand over drops the overlay it
+  consumed, so a successor in the same process reads the file (unless the
+  file fails to parse: the overlay is then the last state that ran, and a
+  successor in the process runs it until a Save or a Reload, even once the
+  file is fixed). Past the sidecar's ten minutes, a
+  start reads the file's active profile again. The machine's input mode and
+  live input are the file's active section's, carried over as a switch
+  carries them; the pipe and bridge paths are the ones the host recorded. `--save-config` consuming such a handoff saves
+  that profile, as the file's active one: the command line saves the
+  configuration it resolved.
+- **A targeted view write** (recenter, calibration, the cadences) goes to the
+  running profile's section, and never makes one: where the file has no such
+  profile, the value stays in the live state, which is marked unsaved, and
+  the Save writes it. A pending sidecar is amended only when it is that
+  profile's.
+- **Profile operations** are about the running profile: switching to it is
+  the no-op, the profile the file has active is a target like any other,
+  create copies the live state over the running profile's section (over the
+  file's active section while the file lacks the running profile), a rename
+  of the running profile keeps it running under the new name, and it cannot
+  be deleted, nor can another profile be created under, or renamed to, its
+  name, also where the file does not have it yet.
+
+What a Save keeps is therefore the running profile's content, not which
+profile the next start runs: a start reads the file's active profile, and a
+running profile saved under `profiles:` is there to switch to. The
+machine-level input plumbing (`input_mode`, `input_pipe`, `live_input`, the
+bridge paths) is the machine's, not a profile's: a start, a reload and a
+switch read it from the file's `render` (`docs/config-profiles.md`), so a
+Save of a running profile the file does not have active writes it there too,
+the active profile's content otherwise left alone: the input pipe and the
+bridge paths always, the input mode and the live input's node, description
+and carrier channels when the saving host owns them (the command line's
+does, the embedded one has none and leaves the file's).
+
+A control no host seeded (no profiles view set) runs no profile of its own:
+its writes follow the file's active one. A file that names its active profile
+without a `render:` section runs that profile's `profiles` entry, which every
+write keeps. Any write realigns the `profiles`
+mirror of the file's active profile with its `render`, as before.
 
 A config read differently than it is written — one from before
 `render.evaluation_grid`, migrated when the bridges load
@@ -211,6 +283,11 @@ Written rules drift; these fail the build instead:
   `PersistOp` (a write that bypasses Save) must be one of the view-state
   exceptions above, and only the Save handler, the profile operations and the
   shutdown handoff may call the whole-state writers.
+- `persist::tests::running_profile` (in `runtime_control`) and
+  `osc::profiles::tests::running_profile` (in `orender_engine`) — with one
+  profile running and another active in the file, the Save, the handoff,
+  each `PersistOp` and each profile operation write the running profile and
+  leave the other as it was.
 - `live_options_conformance::every_option_dirties_on_a_change_and_only_then`
   — every registry option lights the Save button on a real change and never
   on a re-send of the current value.
