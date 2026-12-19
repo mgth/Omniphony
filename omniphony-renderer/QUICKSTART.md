@@ -51,10 +51,10 @@ sudo apt install build-essential pkg-config clang libclang-dev libpipewire-0.3-d
 sudo pacman -S base-devel clang pipewire
 ```
 
-PipeWire 0.3.65 or newer is needed at build time (`pipewire-rs` 0.10); Ubuntu
-24.04's own package is fine (the CI jobs use it). Ubuntu 22.04 ships 0.3.48:
-add the `pipewire-debian/pipewire-upstream` PPA, as the release build does
-(`.github/workflows/release.yml`).
+PipeWire 0.3.65 or newer is needed at build time (Omniphony's supported
+minimum); Ubuntu 24.04's own package is fine (the CI jobs use it). Ubuntu 22.04
+ships 0.3.48: add the `pipewire-debian/pipewire-upstream` PPA, as the release
+build does (`.github/workflows/release.yml`).
 
 ### Windows
 
