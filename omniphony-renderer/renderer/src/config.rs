@@ -1859,13 +1859,16 @@ fn sidecar_fresh(sidecar: &Path, ttl: Duration) -> bool {
 /// and whether it is unsaved, against the file as it is now.
 ///
 /// An overlay is one profile's state, the one that ran (its `render`), and
-/// which profile that was: everything else is the file's, as it is now, never
-/// the copy taken when the previous host left — its other profiles, a profile
-/// the user added, every key the file holds ([`Config::seat_profile`]). One
-/// that only carried which profile ran ([`Config::live_saved`]) is the file
-/// itself with that profile running, saved; one with unsaved state runs that
-/// state, unsaved, and so does a saved one whose profile the file no longer
-/// has (deleted since, or the file gone): the overlay is all that holds it.
+/// which profile that was: the rest of the file is the file's, as it is now,
+/// never the copy taken when the previous host left — its other profiles, a
+/// profile the user added, every top-level key ([`Config::seat_profile`]).
+/// One that only carried which profile ran ([`Config::live_saved`]) is the
+/// file itself with that profile running, saved, its room read as a load
+/// reads the active section's ([`RenderConfig::normalize_room_meters`]); one
+/// with unsaved state runs that `render` whole, the input plumbing it ran
+/// with included, unsaved, and so does a saved one whose profile the file no
+/// longer has (deleted since, or the file gone): the overlay is all that
+/// holds it.
 /// Over a file that fails to parse the overlay is taken whole, as it was
 /// written (that file is refused until a Reload anyway). Either way the
 /// machine's listener settings are the file's
@@ -1879,6 +1882,9 @@ fn restore_overlay(overlay: &Config, config_path: &Path) -> (Config, bool) {
             cfg.seat_profile(name);
             if unsaved && let Some(render) = &overlay.render {
                 cfg.render = Some(render.clone());
+            } else if let Some(render) = cfg.render.as_mut() {
+                // A `profiles` entry, which a load does not normalize.
+                render.normalize_room_meters();
             }
             cfg.live_from_parse_error = overlay.live_from_parse_error;
             cfg.take_listener_settings_from(&base);
@@ -1897,20 +1903,6 @@ fn restore_overlay(overlay: &Config, config_path: &Path) -> (Config, bool) {
             cfg.take_listener_settings_from(&Config::default());
             (cfg, unsaved)
         }
-    }
-}
-
-/// Put the overlay consumed for `config_path` back as its pending sidecar,
-/// and forget it in this process: for a host that consumed a handoff it
-/// cannot run (a resume that refused it), so that the state stays pending for
-/// one that can, instead of living on in this process's cache alone until
-/// its next handoff replaces it.
-pub fn return_live_overlay(config_path: &Path) {
-    let overlay = LIVE_OVERLAY.lock().unwrap().remove(config_path);
-    if let Some(overlay) = overlay
-        && let Err(e) = overlay.save_without_backup(&live_sidecar_path(config_path))
-    {
-        log::warn!("failed to put the handed-over state back: {e}");
     }
 }
 

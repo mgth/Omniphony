@@ -573,9 +573,9 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
             }
         }
     });
-    note_config_written(control);
     let what: Vec<&str> = ops.iter().map(|op| op.what).collect();
     if placed {
+        note_config_written(control);
         log::debug!("persisted {} to {}", what.join(", "), path.display());
     }
     placed
@@ -2046,6 +2046,31 @@ mod tests {
             clear_live_overlay_cache(&path);
         }
 
+        /// A clean handoff of a profile the file does not have active runs
+        /// that profile's room as a load reads the active section's: given
+        /// in metres, its ratios are the ones the metres make.
+        #[test]
+        fn a_clean_handoff_reads_its_room_in_metres() {
+            let (_dir, path) = a_beside_b("metres");
+            edit(&path, |config| {
+                let a = config.profiles.get_mut("a").unwrap();
+                a.room_width_m = Some(4.0);
+                a.room_front_m = Some(6.0);
+                a.room_ratio = None;
+            });
+            hand_over(&clean_running(&path, "a"), &path);
+            let (config, unsaved) = Config::load_or_default_with_live(&path);
+            assert!(!unsaved);
+            let a = config.render.unwrap();
+            assert_eq!(
+                a.room_ratio,
+                a.room_ratios_from_meters().map(|room| room.ratio),
+                "normalized"
+            );
+            assert!(a.room_ratio.is_some());
+            clear_live_overlay_cache(&path);
+        }
+
         /// A file removed under a clean host that ran on it, the implicit
         /// `default` profile included, leaves the state nowhere else: it is
         /// handed over, unsaved. A host that started without a file has
@@ -2078,6 +2103,20 @@ mod tests {
                 live_handoff_wanted(&control, &path),
                 "the saved one removed"
             );
+
+            // A view write that lands nowhere (the file, made by another
+            // process, has no section for the running profile) does not.
+            std::fs::write(&path, "active_profile: other\nrender:\n  output_file: x\n").unwrap();
+            let control = clean_running(&path, "default");
+            control.set_config_status(Some(ConfigLoadStatus::Missing.as_str().into()));
+            control.set_meter_rate_hz(7.0);
+            assert!(!persist_ops(&control, &[PersistOp::METER_RATE]));
+            assert_eq!(
+                control.config_status().as_deref(),
+                Some(ConfigLoadStatus::Missing.as_str()),
+                "nothing written"
+            );
+            std::fs::remove_file(&path).unwrap();
 
             // A view write that makes the file counts as well.
             let control = clean_running(&path, "default");

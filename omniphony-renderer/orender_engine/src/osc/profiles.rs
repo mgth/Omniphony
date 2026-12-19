@@ -462,10 +462,6 @@ pub(crate) fn adopt_handoff_live_state(
             osc_contract::STATE_CONFIG_SAVE_ERROR,
             &format!("standby resume: the handed-over state was not adopted: {e}"),
         );
-        // A handoff it cannot run stays pending, for a host that can (one
-        // that only carried which profile ran too); without one, the file
-        // read is the file's and nothing is put back.
-        renderer::config::return_live_overlay(&path);
         control.bump_live_state();
         return;
     }
@@ -1770,8 +1766,10 @@ mod tests {
                 }
             }
 
-            /// The handoff it cannot run, from a build that runs it, stays
-            /// pending for such a host, and this one keeps its save flag.
+            /// A handoff it cannot run (from a build that can) is not
+            /// adopted, and this host keeps its state and its save flag. It
+            /// is not put back on disk either: the next Reload or restart of
+            /// this very process would consume it.
             #[test]
             fn a_resume_does_not_adopt_it() {
                 for unsaved in [true, false] {
@@ -1800,16 +1798,7 @@ mod tests {
                     assert_eq!(running(&control), "a");
                     assert_eq!(placement(&control), SurroundPlacement::Back);
                     assert_eq!(dirty(&control), unsaved);
-                    assert!(
-                        !renderer::config::live_overlay_active(&path),
-                        "not kept in this process"
-                    );
-                    let pending = Config::load(&sidecar).expect("the handoff is pending again");
-                    assert_eq!(pending.active_profile_name(), "b");
-                    assert_eq!(
-                        pending.render.and_then(|r| r.output_file).as_deref(),
-                        Some("handed")
-                    );
+                    assert!(!sidecar.exists(), "not written back");
                     renderer::config::discard_live_sidecar(&path);
                 }
             }
