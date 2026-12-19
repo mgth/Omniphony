@@ -1557,15 +1557,7 @@ impl Config {
         // destroy→create cycle) must win over the older cached overlay.
         let sidecar = live_sidecar_path(path);
         if sidecar.exists() {
-            let fresh = std::fs::metadata(&sidecar)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|mtime| mtime.elapsed().ok())
-                .map(|age| age < ttl)
-                // Unreadable or future mtime: assume fresh rather than drop
-                // a handoff over filesystem clock noise.
-                .unwrap_or(true);
-            let parsed = if fresh {
+            let parsed = if sidecar_fresh(&sidecar, ttl) {
                 Self::load(&sidecar).ok()
             } else {
                 None
@@ -1851,33 +1843,75 @@ pub fn live_overlay_unsaved(config_path: &Path) -> bool {
     overlay.is_some_and(|overlay| restore_overlay(&overlay, config_path).1)
 }
 
+/// Whether the sidecar at `sidecar` is younger than `ttl`, as a start that
+/// finds it decides whether to restore it. An unreadable or future mtime
+/// counts as fresh rather than drop a handoff over filesystem clock noise.
+fn sidecar_fresh(sidecar: &Path, ttl: Duration) -> bool {
+    std::fs::metadata(sidecar)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mtime| mtime.elapsed().ok())
+        .map(|age| age < ttl)
+        .unwrap_or(true)
+}
+
 /// The live state a host on `config_path` runs from a handed-over `overlay`,
 /// and whether it is unsaved, against the file as it is now.
 ///
-/// An overlay with unsaved state is that state. One that only carried which
-/// profile ran ([`Config::live_saved`]) is the file itself with that profile
-/// running ([`Config::seat_profile`]): its other profiles, a profile the user
-/// added and every key the file holds are the file's, as they are now, never
-/// the copy taken when the previous host left. A profile the file no longer
-/// has (deleted since, or the file gone or broken) is held by the overlay
-/// alone, so it is unsaved. Either way the machine's listener settings are the
-/// file's ([`Config::take_listener_settings_from`]).
+/// An overlay is one profile's state, the one that ran (its `render`), and
+/// which profile that was: everything else is the file's, as it is now, never
+/// the copy taken when the previous host left — its other profiles, a profile
+/// the user added, every key the file holds ([`Config::seat_profile`]). One
+/// that only carried which profile ran ([`Config::live_saved`]) is the file
+/// itself with that profile running, saved; one with unsaved state runs that
+/// state, unsaved, and so does a saved one whose profile the file no longer
+/// has (deleted since, or the file gone): the overlay is all that holds it.
+/// Over a file that fails to parse the overlay is taken whole, as it was
+/// written (that file is refused until a Reload anyway). Either way the
+/// machine's listener settings are the file's
+/// ([`Config::take_listener_settings_from`]).
 fn restore_overlay(overlay: &Config, config_path: &Path) -> (Config, bool) {
-    let base = Config::load_if_present(config_path);
     let name = overlay.active_profile_name();
-    if overlay.live_saved
-        && let Ok(Some(base)) = &base
-        && base.has_profile(name)
-    {
-        let mut cfg = base.clone();
-        cfg.seat_profile(name);
-        cfg.take_listener_settings_from(base);
-        return (cfg, false);
+    match Config::load_if_present(config_path) {
+        Ok(Some(base)) => {
+            let unsaved = !(overlay.live_saved && base.has_profile(name));
+            let mut cfg = base.clone();
+            cfg.seat_profile(name);
+            if unsaved && let Some(render) = &overlay.render {
+                cfg.render = Some(render.clone());
+            }
+            cfg.live_from_parse_error = overlay.live_from_parse_error;
+            cfg.take_listener_settings_from(&base);
+            (cfg, unsaved)
+        }
+        Ok(None) => {
+            let mut cfg = overlay.clone();
+            cfg.live_saved = false;
+            cfg.take_listener_settings_from(&Config::default());
+            (cfg, true)
+        }
+        Err(_) => {
+            let mut cfg = overlay.clone();
+            let unsaved = !cfg.live_saved;
+            cfg.live_saved = false;
+            cfg.take_listener_settings_from(&Config::default());
+            (cfg, unsaved)
+        }
     }
-    let mut cfg = overlay.clone();
-    cfg.live_saved = false;
-    cfg.take_listener_settings_from(&base.ok().flatten().unwrap_or_default());
-    (cfg, true)
+}
+
+/// Put the overlay consumed for `config_path` back as its pending sidecar,
+/// and forget it in this process: for a host that consumed a handoff it
+/// cannot run (a resume that refused it), so that the state stays pending for
+/// one that can, instead of living on in this process's cache alone until
+/// its next handoff replaces it.
+pub fn return_live_overlay(config_path: &Path) {
+    let overlay = LIVE_OVERLAY.lock().unwrap().remove(config_path);
+    if let Some(overlay) = overlay
+        && let Err(e) = overlay.save_without_backup(&live_sidecar_path(config_path))
+    {
+        log::warn!("failed to put the handed-over state back: {e}");
+    }
 }
 
 /// Carry the machine-level input plumbing (`input_mode`, `input_pipe`,
@@ -1958,7 +1992,9 @@ pub fn amend_live_overlay(config_path: &Path, amend: impl Fn(&mut Config) -> boo
         amend(cfg);
     }
     let sidecar = live_sidecar_path(config_path);
-    if !sidecar.exists() {
+    // An expired one is left to expire: amending it would make it fresh, and
+    // the next start would restore it.
+    if !sidecar.exists() || !sidecar_fresh(&sidecar, LIVE_SIDECAR_TTL) {
         return;
     }
     match Config::load(&sidecar) {

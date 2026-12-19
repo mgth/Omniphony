@@ -50,17 +50,25 @@ pub fn save_live_config(
     // A deliberate save supersedes any pending live-handoff overlay.
     commit_config(&path, &config)?;
     control.mark_clean();
-    // A host that started without a file has one now, holding this state:
-    // it is no longer running on the defaults of a missing file
-    // ([`live_handoff_wanted`] keys on it).
-    if control.config_status().as_deref() == Some(ConfigLoadStatus::Missing.as_str()) {
-        control.set_config_status(Some(ConfigLoadStatus::Loaded.as_str().into()));
-    }
+    note_config_written(control);
 
     Ok(SaveLiveConfigResult {
         path,
         restart_required: false,
     })
+}
+
+/// After a write to the config file: a host that started without one has it
+/// now, so it no longer runs on the defaults of a missing file
+/// (`config_status`, which [`live_handoff_wanted`] keys on and Studio's
+/// About shows). Every writer that can make the file calls it: the Save, a
+/// targeted view write, a profile operation.
+pub fn note_config_written(control: &RendererControl) {
+    if control.config_status().as_deref() == Some(ConfigLoadStatus::Missing.as_str())
+        && control.config_path().is_some_and(|path| path.exists())
+    {
+        control.set_config_status(Some(ConfigLoadStatus::Loaded.as_str().into()));
+    }
 }
 
 /// Directory, next to the config file, where a Save writes the inline
@@ -565,6 +573,7 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
             }
         }
     });
+    note_config_written(control);
     let what: Vec<&str> = ops.iter().map(|op| op.what).collect();
     if placed {
         log::debug!("persisted {} to {}", what.join(", "), path.display());
@@ -1988,6 +1997,55 @@ mod tests {
             }
         }
 
+        /// A handoff with unsaved state runs that state, over the file as
+        /// it is now: what the user changed in the file since (another
+        /// profile edited, one added) is kept too.
+        #[test]
+        fn an_unsaved_handoff_runs_its_state_over_the_file_as_it_is_now() {
+            let (_dir, path) = a_beside_b("unsaved-now");
+            let control = clean_running(&path, "a");
+            control.live.write().options.surround_placement =
+                renderer::live_params::SurroundPlacement::Back;
+            control.mark_dirty();
+            hand_over(&control, &path);
+            edit(&path, |config| {
+                config.render.as_mut().unwrap().output_file = Some("of_b2".into());
+                config.create_profile("c").unwrap();
+            });
+
+            for pass in ["consumed", "cached"] {
+                let (config, unsaved) = Config::load_or_default_with_live(&path);
+                assert!(unsaved, "{pass}");
+                assert_eq!(config.active_profile_name(), "a", "{pass}");
+                let a = config.render.clone().unwrap();
+                assert_eq!(
+                    a.options.surround_placement,
+                    Some(renderer::live_params::SurroundPlacement::Back),
+                    "{pass}: the state handed over"
+                );
+                assert_eq!(output(&config, "b").as_deref(), Some("of_b2"), "{pass}");
+                assert!(config.has_profile("c"), "{pass}");
+                assert!(config.extra.contains_key("top_level_future"), "{pass}");
+            }
+            clear_live_overlay_cache(&path);
+        }
+
+        /// Over a file that fails to parse, a handoff is taken as it was
+        /// written, a clean one restored clean: that file is refused until
+        /// a Reload, which the state need not be relabelled for.
+        #[test]
+        fn a_clean_handoff_over_a_broken_file_is_taken_as_written() {
+            let (_dir, path) = a_beside_b("broken");
+            hand_over(&clean_running(&path, "a"), &path);
+            std::fs::write(&path, "render: [unclosed\n").unwrap();
+            let (config, unsaved) = Config::load_or_default_with_live(&path);
+            assert!(!unsaved);
+            assert_eq!(config.active_profile_name(), "a");
+            assert_eq!(output(&config, "a").as_deref(), Some("of_a"));
+            assert!(!config.live_from_parse_error);
+            clear_live_overlay_cache(&path);
+        }
+
         /// A file removed under a clean host that ran on it, the implicit
         /// `default` profile included, leaves the state nowhere else: it is
         /// handed over, unsaved. A host that started without a file has
@@ -2019,6 +2077,18 @@ mod tests {
             assert!(
                 live_handoff_wanted(&control, &path),
                 "the saved one removed"
+            );
+
+            // A view write that makes the file counts as well.
+            let control = clean_running(&path, "default");
+            control.set_config_status(Some(ConfigLoadStatus::Missing.as_str().into()));
+            control.set_meter_rate_hz(7.0);
+            persist_ops(&control, &[PersistOp::METER_RATE]);
+            assert!(path.exists());
+            assert_eq!(
+                control.config_status().as_deref(),
+                Some(ConfigLoadStatus::Loaded.as_str()),
+                "view write"
             );
         }
 
@@ -2074,16 +2144,19 @@ mod tests {
                 .unwrap();
             let before = std::fs::read(&sidecar).unwrap();
 
-            assert!(persist_render_fields_to_path(&path, Some("a"), |render| {
-                render.output_file = Some("written".into());
-            }));
-
-            assert_eq!(std::fs::read(&sidecar).unwrap(), before);
-            assert_eq!(
-                std::fs::metadata(&sidecar).unwrap().modified().unwrap(),
-                expired,
-                "the expired handoff was rewritten"
-            );
+            // Another profile's write, and one for the expired handoff's own
+            // profile alike.
+            for profile in ["a", "b"] {
+                persist_render_fields_to_path(&path, Some(profile), |render| {
+                    render.output_file = Some("written".into());
+                });
+                assert_eq!(std::fs::read(&sidecar).unwrap(), before, "{profile}");
+                assert_eq!(
+                    std::fs::metadata(&sidecar).unwrap().modified().unwrap(),
+                    expired,
+                    "{profile}: the expired handoff was rewritten"
+                );
+            }
             let (config, unsaved) = Config::load_or_default_with_live(&path);
             assert!(!unsaved, "expired, not restored");
             assert_eq!(config.active_profile_name(), "b");

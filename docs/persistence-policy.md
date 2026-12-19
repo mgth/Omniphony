@@ -129,9 +129,18 @@ runs, or by a profile operation that names them.
   saves, the same profile. A host with nothing unsaved hands over too when it
   runs another profile than the file's active one (`persist::live_handoff_wanted`),
   as after a Save of that profile: the sidecar is marked `live_saved` and the
-  next instance runs the profile clean. A running profile the file no longer
-  holds (or a file gone) is handed over unsaved, since the sidecar is all
-  that has it; a host with nothing to hand over drops the overlay it
+  next instance runs the profile clean. A sidecar carries one profile's
+  state and which profile ran, not a copy of the file: it is restored over
+  the file as it is then, with that profile running (its handed-over state
+  when unsaved, the file's section when clean), so what the user changed in
+  the file since (another profile edited or added) is kept, by the next start
+  and by its `--save-config` alike. A running profile the file no longer
+  holds (or a file gone) is handed over, and restored, unsaved, since the
+  sidecar is all that has it, also when the profile went missing after the
+  sidecar was written; over a file that fails to parse, the sidecar is taken
+  as it was written (that file is refused until a Reload anyway). A file removed under a host that ran on it
+  is handed over too, whatever profile it ran; a host that started without a
+  file hands over only what is unsaved, until a Save makes the file. A host with nothing to hand over drops the overlay it
   consumed, so a successor in the same process reads the file (unless the
   file fails to parse: the overlay is then the last state that ran, and a
   successor in the process runs it until a Save or a Reload, even once the
@@ -145,7 +154,9 @@ runs, or by a profile operation that names them.
   running profile's section, and never makes one: where the file has no such
   profile, the value stays in the live state, which is marked unsaved, and
   the Save writes it. A pending sidecar is amended only when it is that
-  profile's.
+  profile's: another profile's is not written at all, nor is one past its
+  ten minutes, so its age, which decides whether it is still restored, stays
+  its own.
 - **Profile operations** are about the running profile: switching to it is
   the no-op, the profile the file has active is a target like any other,
   create copies the live state over the running profile's section (over the
@@ -164,12 +175,24 @@ Save of a running profile the file does not have active writes it there too,
 the active profile's content otherwise left alone: the input pipe and the
 bridge paths always, the input mode and the live input's node, description
 and carrier channels when the saving host owns them (the command line's
-does, the embedded one has none and leaves the file's).
+does, the embedded one has none and leaves the file's). An input mode only a
+newer build knows, kept in the file's active section, stays there unless the
+saving host chose another mode, as every save keeps it.
 
 A control no host seeded (no profiles view set) runs no profile of its own:
 its writes follow the file's active one. A file that names its active profile
-without a `render:` section runs that profile's `profiles` entry, which every
-write keeps. Any write realigns the `profiles`
+without a `render:` section is read, at every load, as that profile's
+`profiles` entry in `render`: a start, a reload, a handoff and the command
+line all run and write that entry.
+
+A section that would not run (a layout file that does not load, for a switch;
+a room or a distance model a build refuses, for a switch, a resume from
+standby and a Reload) changes nothing: the switch, the adoption or the reload
+is refused, the engine keeps the profile it runs, its live state and its save
+flag. A handoff a resume refuses is put back as the pending sidecar, for a
+host that can run it. A host that started without a file is no longer on the
+defaults of a missing one (`config_status`) once a write makes the file: a
+Save, a view write or a profile operation. Any write realigns the `profiles`
 mirror of the file's active profile with its `render`, as before.
 
 A config read differently than it is written — one from before
