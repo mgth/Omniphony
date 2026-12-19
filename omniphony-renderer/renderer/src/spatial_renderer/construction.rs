@@ -215,33 +215,31 @@ impl SpatialRenderer {
             lower: room_ratio_lower,
             center_blend: room_ratio_center_blend,
         };
+        let build_config = evaluation_build_config(
+            RenderRequest {
+                adm_position: [0.0, 0.0, 0.0],
+                event_size: [0.0, 0.0, 0.0],
+                room_ratio,
+                room_ratio_rear,
+                room_ratio_lower,
+                room_ratio_center_blend,
+                use_distance_diffuse: distance_diffuse,
+                diffuse_mirror_axes: crate::spatial_vbap::MirrorAxes::default(),
+                distance_diffuse_threshold,
+                distance_diffuse_curve,
+                distance_model,
+            },
+            vbap_position_interpolation,
+            table_mode,
+            az_res_deg,
+            el_res_deg,
+            distance_step,
+            distance_max,
+            allow_negative_z,
+        );
         let topology = RenderTopology::new(
             Arc::new(wrap_unsampled_engine(
-                build_decorated_model(
-                    model,
-                    &evaluation_build_config(
-                        RenderRequest {
-                            adm_position: [0.0, 0.0, 0.0],
-                            event_size: [0.0, 0.0, 0.0],
-                            room_ratio,
-                            room_ratio_rear,
-                            room_ratio_lower,
-                            room_ratio_center_blend,
-                            use_distance_diffuse: distance_diffuse,
-                            diffuse_mirror_axes: crate::spatial_vbap::MirrorAxes::default(),
-                            distance_diffuse_threshold,
-                            distance_diffuse_curve,
-                            distance_model,
-                        },
-                        vbap_position_interpolation,
-                        table_mode,
-                        az_res_deg,
-                        el_res_deg,
-                        distance_step,
-                        distance_max,
-                        allow_negative_z,
-                    ),
-                ),
+                build_decorated_model(model, &build_config),
                 match table_mode {
                     VbapTableMode::Polar => EffectiveEvaluationMode::PrecomputedPolar,
                     VbapTableMode::Cartesian { .. } => {
@@ -250,7 +248,7 @@ impl SpatialRenderer {
                 },
             )),
             speaker_layout,
-            distance_model,
+            crate::live_params::DistanceSettings::of(&build_config),
         )?
         // The initial live backend (`backend_id: "vbap"` below) at generation 0,
         // so an evaluation-only rebuild can re-wrap this model.

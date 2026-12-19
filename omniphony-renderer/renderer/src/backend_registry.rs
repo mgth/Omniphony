@@ -469,9 +469,16 @@ impl TopologyBuildPlan {
             LiveEvaluationMode::Auto => unreachable!("topology build plan must resolve auto mode"),
         };
 
+        // The metrics are baked into the decorated model, and the topology
+        // records the plan's as its own (`RenderTopology::distance`): a model
+        // built with others is not reused, even at the same generation, which
+        // a metric written before its bump can share with a plan.
         let reused = current.and_then(|cur| {
             (cur.geometry_generation == self.geometry_generation
-                && cur.model_backend_id == self.backend_id)
+                && cur.model_backend_id == self.backend_id
+                && cur.distance.model_metric == self.evaluation_build_config.distance_model_metric
+                && cur.distance.diffuse_metric
+                    == self.evaluation_build_config.distance_diffuse_metric)
                 .then(|| cur.backend.decorated_model())
                 .flatten()
         });
@@ -495,7 +502,7 @@ impl TopologyBuildPlan {
         let mut topology = RenderTopology::new(
             Arc::new(engine),
             self.layout.clone(),
-            self.evaluation_build_config.request_template.distance_model,
+            crate::live_params::DistanceSettings::of(&self.evaluation_build_config),
         )?
         .with_model_origin(self.geometry_generation, &self.backend_id)
         .with_room(self.room)

@@ -6447,7 +6447,7 @@ fn a_live_distance_model_change_reaches_the_rendered_gains() {
         // Every topology records the model, the one a renderer is built
         // with included, though only the realtime path reads it.
         assert_eq!(
-            control.active_topology().distance_model,
+            control.active_topology().distance.model,
             DistanceModel::Linear,
             "{evaluation:?}"
         );
@@ -6576,5 +6576,246 @@ fn a_live_distance_diffuse_change_renders_as_if_configured_at_start_up() {
             "{evaluation:?}: set live, the diffuse renders as configured: max diff {}",
             max_diff(&changed, &expected)
         );
+    }
+}
+
+/// While the worker builds the bands of a change, the installed bands render
+/// on, and every request carries the distance settings they were built with:
+/// a change is heard whole once its bands land, never halfway. Halfway would
+/// be a distance model or a diffuse threshold applied with the old bands'
+/// metric (a corner object at unity gain once landed would drop to 0.58).
+/// The bands are built with their topology's settings, not with the
+/// live params as the worker finds them: a metric changed again meanwhile,
+/// and not yet published, waits for its own topology. Realtime; the
+/// precomputed tables ignore the request, so that pass is a regression guard
+/// for the pinned build only.
+#[test]
+fn a_distance_change_is_heard_whole_when_its_bands_are_installed() {
+    use crate::options::RawOptionValue::{Bool, Number, Str};
+    type Change = (&'static str, crate::options::RawOptionValue<'static>);
+    struct Scenario {
+        name: &'static str,
+        position: [f64; 3],
+        start: &'static [Change],
+        published: &'static [Change],
+        unpublished: &'static [Change],
+    }
+    let scenarios = [
+        Scenario {
+            name: "a distance model with its metric",
+            // 1 away for the cube, 1.73 for the sphere: unity gain once the
+            // change lands, 0.58 with the new model on the old metric.
+            position: [1.0, 1.0, 1.0],
+            start: &[],
+            published: &[
+                ("vbap_distance_model", Str("inverse-square")),
+                ("distance_model_metric", Str("chebyshev")),
+            ],
+            unpublished: &[("distance_model_metric", Str("spherical"))],
+        },
+        Scenario {
+            name: "a diffuse threshold with its metric",
+            // 0.5 away for the cube, 0.71 for the sphere: inside the new
+            // threshold for the one, outside it for the other.
+            position: [0.5, 0.5, 0.0],
+            start: &[("distance_diffuse", Bool(true))],
+            published: &[
+                ("distance_diffuse_threshold", Number(0.6)),
+                ("distance_diffuse_metric", Str("chebyshev")),
+            ],
+            unpublished: &[("distance_diffuse_metric", Str("spherical"))],
+        },
+    ];
+    let max_diff = |a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    for evaluation in [
+        LiveEvaluationMode::Realtime,
+        LiveEvaluationMode::PrecomputedCartesian,
+    ] {
+        for scenario in &scenarios {
+            let name = scenario.name;
+            let configured = |changes: &[&[Change]]| {
+                let r = distance_test_renderer(evaluation, |spec| spec);
+                let control = r.renderer_control();
+                for &(key, value) in changes.iter().copied().flatten() {
+                    set_option_and_rebuild(&control, key, value);
+                }
+                r
+            };
+            let mut r = configured(&[scenario.start]);
+            let control = r.renderer_control();
+            let before = steady_block(&mut r, Some(scenario.position));
+            // As a live host does: the worker builds, the audio renders on.
+            r.set_synchronous_stage_builds(false);
+            let builds = r.speaker_stage_builds();
+            for &(key, value) in scenario.published {
+                set_option_and_rebuild(&control, key, value);
+            }
+            for &(key, value) in scenario.unpublished {
+                let spec = crate::options::find(key).expect("declared option");
+                let batch = crate::options::apply_batch(&control, &[(spec, value)]);
+                assert!(batch.results[0].is_some(), "{key} = {value:?} is accepted");
+            }
+            let pcm = vec![0.5f32; 480];
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut pending = 0;
+            loop {
+                let out = r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
+                if r.speaker_stage_builds() > builds {
+                    break;
+                }
+                pending += 1;
+                assert!(
+                    max_diff(&out.samples, &before) < 1e-6,
+                    "{evaluation:?}, {name}: block {pending} on the old bands renders \
+                     their settings, max diff {}",
+                    max_diff(&out.samples, &before)
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{evaluation:?}, {name}: the bands never landed"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let after = steady_block(&mut r, None);
+
+            let expected = steady_block(
+                &mut configured(&[scenario.start, scenario.published]),
+                Some(scenario.position),
+            );
+            assert!(
+                max_diff(&after, &expected) < 1e-5,
+                "{evaluation:?}, {name}: once landed, the published change renders as \
+                 configured: max diff {}",
+                max_diff(&after, &expected)
+            );
+            // The unpublished change must be heard once published, or a
+            // build that took it would go unseen.
+            let unpublished = steady_block(
+                &mut configured(&[scenario.start, scenario.published, scenario.unpublished]),
+                Some(scenario.position),
+            );
+            assert!(
+                max_diff(&unpublished, &expected) > 1e-3,
+                "{evaluation:?}, {name}: the unpublished change must change the render"
+            );
+        }
+    }
+}
+
+/// The Studio's band gain table shows what the published topology's bands
+/// render: with its distance settings, not with a change of the live params
+/// that is not published yet.
+#[test]
+fn the_band_gain_table_shows_the_published_distance_settings() {
+    use crate::options::RawOptionValue::Str;
+    let r = distance_test_renderer(LiveEvaluationMode::Realtime, |spec| RendererSpec {
+        distance_model: DistanceModel::Linear,
+        ..spec
+    });
+    let control = r.renderer_control();
+    let gains = |control: &RendererControl| -> Vec<f32> {
+        let table = control
+            .build_band_gaintable_full()
+            .expect("band gain table");
+        table
+            .bands
+            .into_iter()
+            .flat_map(|band| band.gains)
+            .collect()
+    };
+    let max_diff = |a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    let published = gains(&control);
+    for (key, value) in [
+        // First, while the model attenuates: the metric is the bands'.
+        ("distance_model_metric", Str("chebyshev")),
+        ("vbap_distance_model", Str("none")),
+        (
+            "distance_diffuse",
+            crate::options::RawOptionValue::Bool(true),
+        ),
+    ] {
+        let spec = crate::options::find(key).expect("declared option");
+        let batch = crate::options::apply_batch(&control, &[(spec, value)]);
+        assert!(batch.results[0].is_some(), "{key} = {value:?} is accepted");
+        assert!(
+            max_diff(&gains(&control), &published) < 1e-6,
+            "{key} is not published yet: the table keeps the published settings"
+        );
+    }
+    let topology = control
+        .prepare_topology_rebuild()
+        .expect("rebuild plan")
+        .build_topology()
+        .expect("rebuild");
+    control.publish_topology(topology);
+    assert!(
+        max_diff(&gains(&control), &published) > 1e-3,
+        "published, the change shows"
+    );
+}
+
+/// A topology reuses the decorated model of the one it replaces only when
+/// that model was built with the plan's metrics: they are baked into it, and
+/// the topology records the plan's as its own (`RenderTopology::distance`).
+/// A metric written to the live params before its geometry bump, which a
+/// rebuild prepared on another thread can read, gets a model of its own.
+#[test]
+fn a_model_with_other_metrics_is_not_reused() {
+    use crate::options::RawOptionValue::Str;
+    let r = distance_test_renderer(LiveEvaluationMode::Realtime, |spec| spec);
+    let control = r.renderer_control();
+    let current = control.active_topology();
+    let rebuild = || {
+        control
+            .prepare_topology_rebuild()
+            .expect("rebuild plan")
+            .build_topology_reusing(Some(&current))
+            .expect("rebuild")
+    };
+    let same = rebuild();
+    assert!(
+        Arc::ptr_eq(
+            &current.backend.decorated_model().unwrap(),
+            &same.backend.decorated_model().unwrap()
+        ),
+        "the same settings reuse the model"
+    );
+    // One at a time, each set back after: either alone refuses the model.
+    let set = |key: &str, value: &'static str| {
+        let spec = crate::options::find(key).expect("declared option");
+        let batch = crate::options::apply_batch(&control, &[(spec, Str(value))]);
+        assert!(batch.results[0].is_some(), "{key} = {value} is accepted");
+    };
+    for key in ["distance_model_metric", "distance_diffuse_metric"] {
+        set(key, "chebyshev");
+        let rebuilt = rebuild();
+        assert!(
+            !Arc::ptr_eq(
+                &current.backend.decorated_model().unwrap(),
+                &rebuilt.backend.decorated_model().unwrap()
+            ),
+            "{key} changed: the model is built again"
+        );
+        let distance = rebuilt.distance;
+        assert_eq!(
+            (distance.model_metric, distance.diffuse_metric),
+            (
+                control.live.read().distance_model_metric,
+                control.live.read().distance_diffuse_metric
+            )
+        );
+        set(key, "spherical");
     }
 }

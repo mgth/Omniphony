@@ -2056,9 +2056,7 @@ impl SpeakerRenderStage {
         let same_topology = previous.topology.is_some_and(|p| Arc::ptr_eq(p, &topology));
         let (render_bands, crossover_filter_bank, crossover_info) = Self::build_crossover(
             control,
-            layout,
-            topology.room,
-            topology.geometry_generation,
+            &topology,
             num_speakers,
             sample_rate,
             previous.bands,
@@ -2636,17 +2634,15 @@ impl SpeakerRenderStage {
     /// `render_bands` always has at least one entry. The filter engine and
     /// FIR transition ratio are the ones the set is built for
     /// ([`BandSetKey`]); `info` describes the result, for the control once
-    /// the set is installed. `geometry_generation` and `room` are the ones
-    /// of the topology `layout` comes from, which the band gain models are
-    /// built for and in. `prev_bands_same_topology` says `prev_bands` were
-    /// built for that very topology: they are then taken over, table and
-    /// all.
+    /// the set is installed. The bands are those of `topology`'s layout,
+    /// and their gain models are built for its geometry generation, in its
+    /// room and with its distance settings ([`BandRenderer::from_band`]).
+    /// `prev_bands_same_topology` says `prev_bands` were built for that very
+    /// topology: they are then taken over, table and all.
     #[allow(clippy::too_many_arguments)]
     fn build_crossover(
         control: &Arc<RendererControl>,
-        layout: &SpeakerLayout,
-        room: crate::live_params::RoomRatios,
-        geometry_generation: u64,
+        topology: &RenderTopology,
         num_speakers: usize,
         sample_rate: u32,
         prev_bands: &[BandRenderer],
@@ -2664,18 +2660,11 @@ impl SpeakerRenderStage {
                 .find(|p| p.speaker_indices == b.speaker_indices);
             match prev {
                 Some(prev) if prev_bands_same_topology => Ok(prev.clone()),
-                _ => BandRenderer::from_band(
-                    b,
-                    layout,
-                    room,
-                    geometry_generation,
-                    num_speakers,
-                    control,
-                    prev,
-                ),
+                _ => BandRenderer::from_band(b, topology, num_speakers, control, prev),
             }
         };
 
+        let layout = &topology.speaker_layout;
         let bands = if virtual_room {
             compute_bands_without_bass_limits(layout)
         } else {

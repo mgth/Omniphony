@@ -94,13 +94,16 @@ struct LiveSnapshot<'a> {
     room_ratio_rear: f32,
     room_ratio_lower: f32,
     room_ratio_center_blend: f32,
+    /// The distance diffuse and the distance model: those of the topology
+    /// the installed bands were built for, which built them with these and
+    /// with the metrics that go with them ([`RenderTopology::distance`]).
+    /// Not the live params', nor the published topology's: a model changed
+    /// with its metric would be applied with the old one until the new bands
+    /// land, or for good if they could not be built.
     use_distance_diffuse: bool,
     distance_diffuse_threshold: f32,
     distance_diffuse_curve: f32,
     diffuse_mirror_axes: crate::spatial_vbap::MirrorAxes,
-    /// The published topology's distance model, for the same reason as the
-    /// room: a live change lands with the rebuild that carries it
-    /// ([`RenderTopology::distance_model`]).
     distance_model: DistanceModel,
 }
 
@@ -1054,6 +1057,16 @@ impl SpatialRenderer {
         {
             self.speaker_stage_builds += 1;
         }
+        // The distance settings every request carries: those the installed
+        // bands were built with, from the topology they were built for —
+        // the published one, or the one before it while the worker builds
+        // the bands of a change, or for good if it could not. The published
+        // one's before the first build, which has none.
+        let distance = self
+            .speaker_stage
+            .installed_topology()
+            .map_or(topology, |installed| &**installed)
+            .distance;
         // Cascaded binaural geometry: derived from the topology the installed
         // bands were built for, not the published one. The virtual speakers
         // must stand where the gains feeding them place them, so they move
@@ -1251,11 +1264,11 @@ impl SpatialRenderer {
                 room_ratio_rear: topology.room.rear,
                 room_ratio_lower: topology.room.lower,
                 room_ratio_center_blend: topology.room.center_blend,
-                use_distance_diffuse: g.use_distance_diffuse,
-                distance_diffuse_threshold: g.distance_diffuse_threshold,
-                distance_diffuse_curve: g.distance_diffuse_curve,
-                diffuse_mirror_axes: g.distance_diffuse_mirror_axes,
-                distance_model: topology.distance_model,
+                use_distance_diffuse: distance.diffuse,
+                distance_diffuse_threshold: distance.diffuse_threshold,
+                distance_diffuse_curve: distance.diffuse_curve,
+                diffuse_mirror_axes: distance.diffuse_mirror_axes,
+                distance_model: distance.model,
             }
         };
         self.speaker_stage
