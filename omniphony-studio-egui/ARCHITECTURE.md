@@ -15,12 +15,12 @@ of mgth/Omniphony.)
 This crate has to stay as replaceable. egui is a choice, not a foundation: the
 day another toolkit serves the Studio better, moving should mean rewriting the
 drawing, not re-porting the behaviour. The port lost the boundary on the way in
-— panels send raw OSC, write the model and run timers from draw code — and
+— panels sent raw OSC, wrote the model and ran timers from draw code — and
 three of its regressions came from exactly that (#447). This document states
-the boundary; `tests/architecture.rs` enforces it; the refactor that restores
-it is planned in [`docs/studio-egui-boundary-plan.md`](../docs/studio-egui-boundary-plan.md).
+the boundary and `tests/architecture.rs` enforces it; how it was restored is
+recorded in [`docs/studio-egui-boundary-plan.md`](../docs/studio-egui-boundary-plan.md).
 
-## Two tiers
+## Three tiers
 
 | Tier | Where | Owns | Must not |
 |---|---|---|---|
@@ -108,9 +108,9 @@ Not machine-checked, same rule:
    sends what the panel sends today.
 2. The panel calls it: `crate::host::commands::binaural::set_head_radius(&self.host, v)`.
 
-The address literal then lives only in the core. Once the renderer's
-`osc_contract` is shared (plan, phase 2) the core names it instead of spelling
-it.
+The address then lives only in the core, which names it from the shared
+contract crate (`../osc-contract`) rather than spelling it: declare a new
+address there first.
 
 ### Something that happens over time
 
