@@ -45,6 +45,9 @@ skip = [
     { crate = "toml_datetime@0.6.11", reason = "follows toml 0.8" },
     { crate = "serde_spanned@0.6.9", reason = "follows toml 0.8" },
     { crate = "winnow@0.7.15", reason = "toml 0.8" },
+    { crate = "windows@0.54.0", reason = "cpal 0.15; sys is on 0.62, which cpal 0.18 also uses (#1033)" },
+    { crate = "windows-core@0.54.0", reason = "follows windows 0.54 (cpal 0.15)" },
+    { crate = "windows-result@0.1.2", reason = "follows windows 0.54 (cpal 0.15)" },
     { crate = "vergen-lib@0.1.6", reason = "vergen-gitcl 1.x and vergen 9.x depend on different vergen-lib generations" },
 ]
 
