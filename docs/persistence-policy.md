@@ -196,8 +196,9 @@ defaults of a missing one (`config_status`) once a write makes the file: a
 Save, a view write or a profile operation. Any write realigns the `profiles`
 mirror of the file's active profile with its `render`, as before.
 
-A layout the decoder-less runtime shows in place of one that did not load
-(a stand-in, `docs/config-profiles.md`) is never written as the section's: a
+A layout shown in place of one that did not load (a stand-in,
+`docs/config-profiles.md`: at a start, embedded or decoder-less, or at a
+reload or resume whose link fails) is never written as the section's: a
 Save, a profile created from the live state and the handoff write the
 section's layout link instead, until the user edits the layout shown.
 
