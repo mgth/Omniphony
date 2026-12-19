@@ -188,7 +188,7 @@ carries what a client needs to notice either. The contract crate's
   carries `binaural.sphereCoordinates`. An older engine ignores the address
   and publishes no such key, which a client reads as off.
 - **Latency loop** (revision 7) — the output is held at a latency target by
-  one loop (`docs/resampling-rework-plan.md`), set with `/control/latency_target`
+  one loop (`docs/latency-regulation.md`), set with `/control/latency_target`
   and the host options `loop_bandwidth_hz`, `realign_threshold_ms` and
   `source_clock`. The regulation it replaces is gone with its addresses:
   everything under `/control/adaptive_resampling`, the live input's
@@ -315,7 +315,7 @@ held at; it is the host option `latency_target` of the `audio_output` group.
 The loop that holds it has three more host options with no address of their
 own, set through `/control/option(s)`: `loop_bandwidth_hz`,
 `realign_threshold_ms` and `source_clock` (group `sync`). See
-`docs/resampling-rework-plan.md`.
+`docs/latency-regulation.md`.
 
 ### Audio output & live input
 
