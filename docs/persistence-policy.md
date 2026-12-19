@@ -172,6 +172,11 @@ without a `render:` section runs that profile's `profiles` entry, which every
 write keeps. Any write realigns the `profiles`
 mirror of the file's active profile with its `render`, as before.
 
+A layout the decoder-less runtime shows in place of one that did not load
+(a stand-in, `docs/config-profiles.md`) is never written as the section's: a
+Save, a profile created from the live state and the handoff write the
+section's layout link instead, until the user edits the layout shown.
+
 A config read differently than it is written — one from before
 `render.evaluation_grid`, migrated when the bridges load
 (`docs/multi-bridge.md`) — is marked unsaved and left as it is on disk: the

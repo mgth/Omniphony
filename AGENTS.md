@@ -253,18 +253,6 @@ is accepted, and what would close it.
   changes, and the mix-up is visible in the Studio before a Save. Closed by
   mgth/Omniphony#945 (the fallback takes the profile name, the settings and
   the unsaved mark from one configuration), stacked on #914.
-- **Decoder-less runtime: the diagnostic layout can be saved** (accepted
-  2026-12-07, mgth/Omniphony#914). When the configured speaker-layout file
-  cannot be loaded at an embedded start, the decoder-less runtime shows a
-  7.1.4 layout to report the error; a Save, a save-and-switch, a profile
-  creation or a handoff from that runtime then stores those twelve speakers
-  in place of the configured link. Accepted because it predates #914 (on
-  main the decoder-less runtime already played 7.1.4 and Save embedded it),
-  needs a layout file missing at start and a save before the next restart,
-  and is repaired by restoring the link. Closed by mgth/Omniphony#949,
-  stacked on #914: a substituted layout is marked as such and is kept out
-  of saves, profile copies and handoffs until the configured layout loads
-  or one is chosen explicitly.
 - **Embedded host: room scale lost with a non-unit width ratio** (accepted
   2026-12-07, mgth/Omniphony#914). A configuration saved from the command
   line with a non-unit room ratio (`--room-ratio 2,3,1` for an 8 m room)

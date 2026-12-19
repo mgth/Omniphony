@@ -131,6 +131,28 @@ the previous layout.
    geometry refresh off the topology-identity check. No crossfade — a layout
    change is discontinuous by nature, exactly like today's layout edits.
 
+**Stand-in layout.** Only the decoder-less runtime (`orender_engine::degraded`)
+comes up on a layout a real start refuses: it exists to report an error, so a
+layout file that does not load is skipped and the section's own layout plays,
+else 7.1.4. That 7.1.4, shown for a file that did not load over a section that
+embeds no layout, is a stand-in, not configuration
+(`renderer::live_params::SubstituteLayout`); the section's own layout playing
+instead is that section's, saved as ever. While a stand-in is in use, a Save,
+a save-and-switch, a profile created from the live state and the handoff to
+the next instance write the section's `speaker_layout` link as the runtime
+found it and no embedded layout, never the stand-in (the room is still
+written in metres, as it plays).
+
+It ends when a configured layout loads (a switch to a profile with a layout of
+its own, the next start) or when the user makes the layout shown theirs:
+another layout put in its place, a speaker added, removed, moved or changed,
+a speaker's delay, trim or correction filter changed, speakers calibrated or
+filters applied by a measurement client. From then on it is saved like any
+layout. The room's size and a mute do not end it. A reload or a resume whose
+link does not load keeps the layout playing as a stand-in for that link.
+Where the host's own layout file did not load, a profile without a layout of
+its own is on a stand-in for as long as that runtime lives.
+
 Cheap live fields (output mode, binaural mode, gains) apply immediately in
 step 3; the topology follows a few tens of milliseconds later. The transient
 window is harmless: cascaded binaural re-derives its geometry when the new

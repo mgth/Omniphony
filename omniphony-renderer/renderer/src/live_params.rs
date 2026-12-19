@@ -2011,6 +2011,29 @@ pub struct BridgeStatus {
     pub error: Option<String>,
 }
 
+/// The speaker layout a section is configured with, kept while the engine
+/// runs on another one because that one did not load: a runtime that only
+/// exists to report an error (`orender_engine::degraded`) comes up on the
+/// next layout it finds, down to 7.1.4, rather than not at all.
+///
+/// It is a stand-in only where no layout of the section's own plays: the
+/// 7.1.4 shown for a layout file that did not load over a section that
+/// embeds none (a section that embeds a layout plays that one).
+///
+/// While [`RendererControl::layout_substitute`] holds one, the layout in
+/// use is not configuration: whatever writes the live state (a Save, a
+/// profile created from it, the handoff to the next instance) writes `link`
+/// and no embedded layout in its place, so the configured layout is still
+/// the one the next start loads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubstituteLayout {
+    /// The running section's `speaker_layout`, as the runtime found it: the
+    /// file that did not load, or none (the host's own file did not).
+    pub link: Option<std::path::PathBuf>,
+    /// What did not load, and why, for the log.
+    pub reason: String,
+}
+
 pub struct RendererControl {
     /// Transient measurement lease and prepared signals; never persisted.
     pub measurement: crate::measurement::MeasurementControl,
@@ -2257,6 +2280,12 @@ pub struct RendererControl {
     /// `None` until a host sets it: a control nobody seeded runs no profile
     /// of its own ([`RendererControl::running_profile`]).
     profiles_info: Mutex<Option<ProfilesInfo>>,
+    /// Why the layout this host was given explicitly did not load, when a
+    /// runtime came up without it ([`Self::set_host_layout_unavailable`]).
+    host_layout_unavailable: Mutex<Option<String>>,
+    /// Set while the layout in use stands in for the configured one, which
+    /// did not load ([`SubstituteLayout`]).
+    layout_substitute: Mutex<Option<SubstituteLayout>>,
 
     /// Where the evaluation grid stands: the latest grid request, the hints
     /// the active bridge offers, the grid the speaker stage installed (see
@@ -2401,6 +2430,8 @@ impl RendererControl {
                     .to_string(),
             ),
             profiles_info: Mutex::new(None),
+            host_layout_unavailable: Mutex::new(None),
+            layout_substitute: Mutex::new(None),
             grid: Default::default(),
         })
     }
@@ -2737,6 +2768,42 @@ impl RendererControl {
     pub fn set_diag_rate_hz(&self, hz: f32) {
         self.diag_rate_hz_bits
             .store(hz.clamp(1.0, 1000.0).to_bits(), Ordering::Relaxed);
+    }
+
+    /// Record that the layout this host was given explicitly did not load
+    /// and that the runtime came up without it (only one that exists to
+    /// report an error does: a real start fails), with the reason. For as
+    /// long as the runtime lives, a profile that has no layout of its own
+    /// plays on a stand-in for that layout, not on a layout to save.
+    pub fn set_host_layout_unavailable(&self, reason: String) {
+        *self.host_layout_unavailable.lock() = Some(reason);
+    }
+
+    /// Why the host's explicit layout is not there, if it did not load.
+    pub fn host_layout_unavailable(&self) -> Option<String> {
+        self.host_layout_unavailable.lock().clone()
+    }
+
+    /// Mark the layout in use as a stand-in for the configured one, which
+    /// did not load, or (`None`) as the configured one again: a layout that
+    /// loaded (a reload, a profile switch).
+    pub fn set_layout_substitute(&self, substitute: Option<SubstituteLayout>) {
+        *self.layout_substitute.lock() = substitute;
+    }
+
+    /// The configured layout the one in use stands in for, if it is a
+    /// stand-in ([`SubstituteLayout`]).
+    pub fn layout_substitute(&self) -> Option<SubstituteLayout> {
+        self.layout_substitute.lock().clone()
+    }
+
+    /// The user made the layout in use their own (an edit of its speakers,
+    /// their trims or filters, another layout put in its place): it is no
+    /// stand-in any more, and is saved like any layout.
+    pub fn adopt_layout_in_use(&self) {
+        if self.layout_substitute.lock().take().is_some() {
+            log::info!("the stand-in speaker layout was edited: it is saved from here on");
+        }
     }
 
     /// Record this host's fallback cadences, once, at boot.

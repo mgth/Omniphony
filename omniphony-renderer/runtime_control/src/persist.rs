@@ -432,6 +432,15 @@ pub fn store_live_into_render(
     if let Some(h) = host {
         h.amend_saved_config(render);
     }
+
+    // The layout in use stands in for the configured one, which did not
+    // load (`SubstituteLayout`): the configured one is written, as the
+    // runtime found it, never the stand-in. The room above is written in
+    // metres against the layout in use, as it plays.
+    if let Some(configured) = control.layout_substitute() {
+        render.speaker_layout = configured.link;
+        render.current_layout = None;
+    }
 }
 
 /// Write `config` to `path` as the new persistent config, then drop the

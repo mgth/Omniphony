@@ -119,10 +119,10 @@ impl NoBridgeRuntime {
     /// its own controls to [`control`](Self::control) first.
     pub fn build(setup: NoBridgeSetup) -> Result<Self> {
         let render_cfg = setup.render_cfg.as_ref();
-        let layout = resolve_layout(setup.speaker_layout_path.as_deref(), render_cfg)?;
+        let resolved = resolve_layout(setup.speaker_layout_path.as_deref(), render_cfg)?;
         let renderer = build_spatial_renderer(
             &setup.renderer_params,
-            layout,
+            resolved.layout,
             setup.sample_rate,
             NO_BRIDGE_VBAP_DEFAULTS,
             NO_BRIDGE_PREFERRED_MODE,
@@ -149,6 +149,12 @@ impl NoBridgeRuntime {
             control.set_host_abi(major, minor);
         }
         control.set_bridge_error(Some(summarize_bridge_error(&setup.bridge_error)));
+        // What a real start refuses is noted: the layout shown in its place
+        // is a stand-in, never saved nor handed over as the section's.
+        if let Some(reason) = resolved.host_unavailable {
+            control.set_host_layout_unavailable(reason);
+        }
+        control.set_layout_substitute(resolved.substitute);
 
         Ok(Self {
             osc: None,
@@ -203,26 +209,67 @@ impl NoBridgeRuntime {
     }
 }
 
+/// The layout the no-bridge runtime starts on ([`resolve_layout`]), and what
+/// it stands in for.
+struct ResolvedLayout {
+    layout: SpeakerLayout,
+    /// Set when the layout shown is not the section's: the explicit file did
+    /// not load and the section embeds no layout, so 7.1.4 stands in.
+    substitute: Option<renderer::live_params::SubstituteLayout>,
+    /// Why the host's own explicit file (not the section's `speaker_layout`
+    /// link, which the command line passes the same way) did not load.
+    host_unavailable: Option<String>,
+}
+
 /// The layout the real engine would start on: the host's explicit file, else
 /// the config's, else the 7.1.4 preset. A file that does not load is logged and
 /// skipped rather than fatal: this runtime exists to report the bridge error,
 /// and the host's normal start reports the layout error once a bridge loads.
+/// The 7.1.4 shown for a file that did not load over a section that embeds
+/// no layout stands in for it (`SubstituteLayout`); a section's own layout
+/// playing instead is that section's, saved as ever.
 fn resolve_layout(
     explicit: Option<&Path>,
     render_cfg: Option<&RenderConfig>,
-) -> Result<SpeakerLayout> {
+) -> Result<ResolvedLayout> {
+    let mut failure = None;
     if let Some(path) = explicit {
         match SpeakerLayout::from_file(path) {
-            Ok(layout) => return Ok(layout),
-            Err(e) => log::warn!(
-                "speaker layout '{}' did not load ({e:#}); the no-bridge runtime uses the configured layout",
-                path.display()
-            ),
+            Ok(layout) => {
+                return Ok(ResolvedLayout {
+                    layout,
+                    substitute: None,
+                    host_unavailable: None,
+                });
+            }
+            Err(e) => {
+                log::warn!(
+                    "speaker layout '{}' did not load ({e:#}); the no-bridge runtime uses the configured layout",
+                    path.display()
+                );
+                failure = Some(format!(
+                    "speaker layout '{}' did not load: {e:#}",
+                    path.display()
+                ));
+            }
         }
     }
+    let link = render_cfg.and_then(|c| c.speaker_layout.clone());
+    let host_unavailable = failure
+        .clone()
+        .filter(|_| explicit.map(Path::to_path_buf) != link);
     match render_cfg.and_then(|c| c.current_layout.clone()) {
-        Some(layout) => Ok(layout),
-        None => SpeakerLayout::preset("7.1.4"),
+        Some(layout) => Ok(ResolvedLayout {
+            layout,
+            substitute: None,
+            host_unavailable,
+        }),
+        None => Ok(ResolvedLayout {
+            layout: SpeakerLayout::preset("7.1.4")?,
+            substitute: failure
+                .map(|reason| renderer::live_params::SubstituteLayout { link, reason }),
+            host_unavailable,
+        }),
     }
 }
 
