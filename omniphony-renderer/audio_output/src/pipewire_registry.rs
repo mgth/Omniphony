@@ -75,9 +75,9 @@ where
         if remaining.is_zero() {
             return Ok(false);
         }
-        let _ = mainloop
-            .loop_()
-            .iterate(remaining.min(Duration::from_millis(50)));
+        let _ = mainloop.loop_().iterate(pipewire::loop_::Timeout::Finite(
+            remaining.min(Duration::from_millis(50)),
+        ));
     }
     Ok(true)
 }

@@ -110,9 +110,8 @@ jobs:
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
-          # PPA required: ubuntu-22.04 ships PipeWire 0.3.48 but pipewire-rs 0.9.x
-          # needs >= 0.3.65. PipeWire 1.0.x (ubuntu-24.04) removed some constants
-          # the crate relies on. This PPA provides a compatible 0.3.85+ build.
+          # PPA required: ubuntu-22.04 ships PipeWire 0.3.48, below Omniphony's
+          # supported minimum (0.3.65). This PPA provides a compatible 0.3.85+ build.
           # The PPA is added by hand, not with add-apt-repository: that tool
           # fetches the archive's signing key through Launchpad's API, which
           # answers 500 (GPGKeyTemporarilyNotFoundError) whenever Launchpad
@@ -163,7 +162,7 @@ jobs:
             pkg-config
           installed="$(dpkg-query -W -f='${Version}' libpipewire-0.3-dev)"
           if ! dpkg --compare-versions "$installed" ge 0.3.65; then
-            echo "libpipewire-0.3-dev $installed installed; pipewire-rs 0.9 needs >= 0.3.65" >&2
+            echo "libpipewire-0.3-dev $installed installed; Omniphony supports >= 0.3.65" >&2
             exit 1
           fi
           echo "libpipewire-0.3-dev $installed"
