@@ -1144,37 +1144,69 @@ fn rows_in(rel: &str, scanned: &Scanned, ty: &str) -> Vec<String> {
     keys
 }
 
-/// The keys of the rows of the `declared_options!` invocation.
+/// The keys of the rows every `declared_options!` invocation in
+/// `renderer/src` declares, of either form: the flat options and those at a
+/// nested path (`@nested`), which `HAND_WIRED_ROWS` lists by name.
 fn declared_keys() -> BTreeSet<String> {
-    let files = scanned_files("omniphony-renderer/renderer/src/options");
-    let scanned = files
-        .get("omniphony-renderer/renderer/src/options/declared.rs")
-        .expect("the declared options");
-    let code = &scanned.code;
-    let at = word_positions(code, "declared_options")
-        .find(|&at| code[at + "declared_options".len()..].starts_with("! {"))
-        .expect("the declared_options! invocation");
-    let open = at + code[at..].find('{').expect("an invocation body");
-    let close = closing_brace(code.as_bytes(), open);
-    // A row is `name: Category… = default => { … }` at the invocation's top
-    // level: walk it skipping the rows' bodies.
     let mut keys = BTreeSet::new();
-    let mut k = open + 1;
-    while k < close {
-        let rest = &code[k..close];
-        let skip = rest.len() - rest.trim_start().len();
-        k += skip;
-        if k >= close {
-            break;
+    for (rel, scanned) in scanned_files("omniphony-renderer/renderer/src") {
+        for key in declared_keys_in(&rel, &scanned) {
+            assert!(
+                keys.insert(key.clone()),
+                "{rel}: the option `{key}` is declared twice"
+            );
         }
-        let name = ident_at(code, k);
-        assert!(
-            !name.is_empty(),
-            "declared.rs: unexpected text in declared_options!"
-        );
-        keys.insert(name.to_owned());
-        let body_open = k + code[k..].find("=> {").expect("a row body") + 3;
-        k = closing_brace(code.as_bytes(), body_open) + 1;
+    }
+    keys
+}
+
+/// The keys the `declared_options!` invocations of one file declare. The
+/// macro's own text is no invocation (an arm may expand to one), and test
+/// modules are blanked by the scan.
+fn declared_keys_in(rel: &str, scanned: &Scanned) -> Vec<String> {
+    let code = &scanned.code;
+    let macros: Vec<std::ops::Range<usize>> = word_positions(code, "macro_rules")
+        .map(|at| {
+            let open = at + code[at..].find('{').expect("a macro body");
+            at..closing_brace(code.as_bytes(), open)
+        })
+        .collect();
+    let mut keys = Vec::new();
+    for at in word_positions(code, "declared_options") {
+        let after = code[at + "declared_options".len()..].trim_start();
+        if !after.starts_with('!') || macros.iter().any(|span| span.contains(&at)) {
+            continue;
+        }
+        let open = at + code[at..].find('{').expect("an invocation body");
+        let close = closing_brace(code.as_bytes(), open);
+        // A row is `name: Category… = default => { … }` at the invocation's
+        // top level, after the form's tag if it has one: walk it skipping
+        // the rows' bodies.
+        let mut k = open + 1;
+        let rest = &code[k..close];
+        if let Some(tagged) = rest.trim_start().strip_prefix("@nested") {
+            k = close - tagged.len();
+        }
+        while k < close {
+            let rest = &code[k..close];
+            k += rest.len() - rest.trim_start().len();
+            if k >= close {
+                break;
+            }
+            let name = ident_at(code, k);
+            assert!(
+                !name.is_empty(),
+                "{rel}: unexpected text in declared_options!: {:?}",
+                &code[k..close.min(k + 40)]
+            );
+            keys.push(name.to_owned());
+            let body_open = k
+                + code[k..close]
+                    .find("=> {")
+                    .unwrap_or_else(|| panic!("{rel}: the row `{name}` has no body"))
+                + 3;
+            k = closing_brace(code.as_bytes(), body_open) + 1;
+        }
     }
     keys
 }
@@ -1306,6 +1338,65 @@ fn render_baseline(counts: &Counts) -> String {
         let _ = writeln!(out, "{rule:<29} {path} {n}");
     }
     out
+}
+
+/// Every invocation of `declared_options!` is read, of either form and
+/// however spaced, and neither the macro's own text nor a test module's
+/// invocation; a row it declares is not hand-wired, even where
+/// `HAND_WIRED_ROWS` lists it by name. A fixture: no registry row has the
+/// nested form yet.
+#[test]
+fn every_declared_options_invocation_is_read() {
+    let source = r#"
+macro_rules! declared_options {
+    (@nested $($name:ident: $cat:ident = $default:expr => { $($row:tt)* })*) => {
+        pub mod nested {
+            $(pub const $name: OptionSpec = OptionSpec { key: stringify!($name) };)*
+        }
+    };
+    ($($name:ident: $cat:ident = $default:expr => { $($row:tt)* })*) => {
+        declared_options! { expanded: Bool = false => { kind: OptionKind::Bool, } }
+    };
+}
+
+declared_options! {
+    /// A flat row.
+    flat_one: Float = 1.0 => {
+        kind: OptionKind::Float { min: 0.0, max: 1.0, step: 0.1 },
+        set: |live, raw, _env| { Some(format!("{}", 1)) },
+    }
+    flat_two: Enum(Mode) = Mode::A => { kind: MODE_KIND, }
+}
+
+declared_options!{ @nested
+    /// A row at a nested path.
+    nested_one: Float = 0.25 => {
+        live: binaural.reverb.level,
+        config: (reverb_cfg / reverb_cfg_mut . level),
+        save: always,
+        accept: positive,
+        kind: UNIT_LEVEL_KIND,
+    }
+    nested_two: Bool = false => { live: a.b, config: (c), save: unless_default, kind: K, }
+}
+
+const HAND_WIRED_ROWS: &[OptionSpec] = &[
+    OptionSpec { key: "by_hand", kind: OptionKind::Bool },
+    nested::nested_one,
+    nested::nested_two,
+];
+
+#[cfg(test)]
+mod proofs {
+    declared_options! { @nested proof_only: Bool = false => { kind: K, } }
+}
+"#;
+    let scanned = scan(source);
+    assert_eq!(
+        declared_keys_in("fixture.rs", &scanned),
+        ["flat_one", "flat_two", "nested_one", "nested_two"]
+    );
+    assert_eq!(rows_in("fixture.rs", &scanned, "OptionSpec"), ["by_hand"]);
 }
 
 /// Every registry row is either hand-written or declared, and the scans see
