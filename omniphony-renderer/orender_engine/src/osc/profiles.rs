@@ -370,11 +370,6 @@ pub(crate) fn handle_profile_message(
     true
 }
 
-/// Resolve the speaker layout a profile's render section describes: the
-/// embedded layout wins, a `speaker_layout` path reference must load, and no
-/// layout at all means "keep the current one" (`Ok(None)`). Errors instead of
-/// falling back so the switch handler can refuse a profile whose layout file
-/// is gone rather than half-applying its params on the previous layout.
 /// Everything a section switched in has to pass before the switch commits
 /// anything: its layout ([`resolve_profile_layout`]) and its render settings
 /// ([`crate::renderer_build::check_render_config`]). A resume and a reload,
@@ -388,6 +383,11 @@ fn check_incoming(render: Option<&renderer::config::RenderConfig>) -> anyhow::Re
     Ok(())
 }
 
+/// Resolve the speaker layout a profile's render section describes: the
+/// embedded layout wins, a `speaker_layout` path reference must load, and no
+/// layout at all means "keep the current one" (`Ok(None)`). Errors instead of
+/// falling back so the switch handler can refuse a profile whose layout file
+/// is gone rather than half-applying its params on the previous layout.
 fn resolve_profile_layout(
     render: Option<&renderer::config::RenderConfig>,
 ) -> anyhow::Result<Option<renderer::speaker_layout::SpeakerLayout>> {
