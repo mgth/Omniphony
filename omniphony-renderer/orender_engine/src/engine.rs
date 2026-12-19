@@ -22,7 +22,6 @@ use bridge_api::{RChannelLabel, RDecodedFrame, RInputTransport};
 use renderer::config::{Config, RenderConfig};
 use renderer::metering::AudioMeter;
 use renderer::spatial_renderer::SpatialRenderer;
-use renderer::speaker_layout::SpeakerLayout;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -702,13 +701,7 @@ impl Engine {
         let profiles_info = loaded_cfg.as_ref().map(Config::profiles_info);
         let mut render_cfg = loaded_cfg.and_then(|c| c.render);
 
-        let layout = if let Some(p) = speaker_layout_path {
-            SpeakerLayout::from_file(p)?
-        } else if let Some(l) = render_cfg.as_ref().and_then(|c| c.current_layout.clone()) {
-            l
-        } else {
-            SpeakerLayout::preset("7.1.4")?
-        };
+        let layout = crate::start_layout::start_layout(speaker_layout_path, render_cfg.as_ref())?;
 
         // Resolve the bridges with the shared strict policy (identical for
         // the CLI and this FFI/mpv host): explicitly requested paths (FFI

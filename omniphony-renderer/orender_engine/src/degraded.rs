@@ -119,7 +119,10 @@ impl NoBridgeRuntime {
     /// its own controls to [`control`](Self::control) first.
     pub fn build(setup: NoBridgeSetup) -> Result<Self> {
         let render_cfg = setup.render_cfg.as_ref();
-        let layout = resolve_layout(setup.speaker_layout_path.as_deref(), render_cfg)?;
+        let layout = crate::start_layout::fit_to_room(
+            resolve_layout(setup.speaker_layout_path.as_deref(), render_cfg)?,
+            render_cfg,
+        );
         let renderer = build_spatial_renderer(
             &setup.renderer_params,
             layout,

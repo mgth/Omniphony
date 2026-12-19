@@ -457,6 +457,10 @@ fn apply_switched_profile(
             None
         }
     };
+    // Whichever layout plays, it plays at the scale the section's room
+    // stores (a profile without a layout keeps the current one, fitted).
+    let new_layout =
+        new_layout.map(|layout| crate::start_layout::fit_to_room(layout, Some(render)));
     if let Some(layout) = new_layout {
         // Per-speaker live params follow the layout: re-seed the delays the
         // same way construction does (shared helper), dropping the previous
@@ -470,6 +474,7 @@ fn apply_switched_profile(
         }
         control.with_editable_layout(|l| *l = layout);
     } else {
+        control.with_editable_layout(|layout| render.fit_layout_to_room(layout));
         // The unsaved inline filters belong to the state being left, like
         // every other unsaved edit: the files the layout names take over.
         let had_inline = {
@@ -1263,5 +1268,261 @@ mod tests {
         assert_eq!(config.profile_names(), vec!["main".to_string()]);
         assert!(!saved_back(&path, "main"));
         assert!(control.config_dirty.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
+mod room_scale_tests {
+    //! A profile's room plays and saves at the scale it stores, on every path
+    //! that reads a section into the running engine (switch, save-and-switch,
+    //! reload, standby resume) and whichever layout it plays on.
+
+    use super::*;
+    use renderer::config::{Config, RenderConfig};
+    use renderer::speaker_layout::SpeakerLayout;
+    use renderer::test_support::{TempDir, fixture_control};
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// `[width, front, height, rear, lower]` in metres: the room a section's
+    /// ratios stand for at `radius` (width is twice the ratio, as stored).
+    fn dimensions(ratio: [f32; 3], rear: f32, lower: f32, radius: f32) -> [f32; 5] {
+        [
+            2.0 * ratio[0] * radius,
+            ratio[1] * radius,
+            ratio[2] * radius,
+            rear * radius,
+            lower * radius,
+        ]
+    }
+
+    /// The room a start on `render` plays (no host layout).
+    fn started_dimensions(render: &RenderConfig) -> [f32; 5] {
+        let radius = crate::start_layout::start_layout(None, Some(render))
+            .expect("a start plays")
+            .radius_m;
+        let room = renderer::config_fields::room::resolve(render).unwrap();
+        dimensions(room.ratio, room.rear, room.lower, radius)
+    }
+
+    fn close(a: [f32; 5], b: [f32; 5]) -> bool {
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-3)
+    }
+
+    /// The rooms a section can store, and the radius it plays at (`None`: the
+    /// radius of the layout it plays on).
+    fn rooms() -> [(&'static str, RenderConfig, Option<f32>); 3] {
+        [
+            (
+                "metres",
+                RenderConfig {
+                    room_width_m: Some(8.0),
+                    room_front_m: Some(12.0),
+                    room_rear_m: Some(6.0),
+                    ..Default::default()
+                },
+                Some(4.0),
+            ),
+            (
+                "ratios and scale",
+                RenderConfig {
+                    room_ratio: Some("2,3,1".into()),
+                    room_ratio_rear: Some(1.5),
+                    room_scale_m: Some(4.0),
+                    ..Default::default()
+                },
+                Some(4.0),
+            ),
+            (
+                "ratios alone",
+                RenderConfig {
+                    room_ratio: Some("2,3,1".into()),
+                    room_ratio_rear: Some(1.5),
+                    ..Default::default()
+                },
+                None,
+            ),
+        ]
+    }
+
+    fn handle(control: &Arc<RendererControl>, addr: &str, args: &[&str]) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        let msg = OscMessage {
+            addr: addr.to_string(),
+            args: args
+                .iter()
+                .map(|a| OscType::String(a.to_string()))
+                .collect(),
+        };
+        assert!(handle_profile_message(
+            &msg,
+            control,
+            None,
+            &socket,
+            &clients,
+            &Arc::new(GaintableCache::new()),
+        ));
+    }
+
+    /// Read the file into the running engine the way `op` does.
+    fn apply(op: &str, control: &Arc<RendererControl>) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        let cache = Arc::new(GaintableCache::new());
+        match op {
+            "switch" => handle(control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]),
+            "save and switch" => handle(
+                control,
+                osc_contract::CONTROL_PROFILE_SWITCH,
+                &["b", "save"],
+            ),
+            "reload" => reload_config_in_place(control, None, &socket, &clients, &cache),
+            "standby resume" => adopt_handoff_live_state(control, &socket, &clients, &cache),
+            _ => unreachable!("{op}"),
+        }
+    }
+
+    /// The file `op` reads: the section under test as profile "b" for a
+    /// switch (from an active "a" on another room), as the active section for
+    /// a reload or a resume.
+    fn write_file(path: &Path, op: &str, section: RenderConfig) {
+        let mut config = Config {
+            active_profile: Some("a".into()),
+            render: Some(RenderConfig {
+                room_width_m: Some(3.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        if op.contains("switch") {
+            config.create_profile("b").unwrap();
+            config.profiles.insert("b".into(), section);
+        } else {
+            config.render = Some(section);
+        }
+        config.save(path).unwrap();
+    }
+
+    /// A section's room, stored in metres or in ratios next to its scale,
+    /// plays at that scale on every layout the section can play on (its own,
+    /// a file it links, none: the running one is kept) and through every path
+    /// that reads it into the engine. The next Save writes the same room, and
+    /// a start on the saved file plays it again. A room in ratios without a
+    /// scale (a file from before the key) plays at the layout's own radius,
+    /// as before. The Save, a profile created from the live state and the
+    /// handoff sidecar each write the room played, in metres.
+    #[test]
+    fn a_stored_room_scale_is_played_and_saved_back_on_every_layout() {
+        let mut embedded = SpeakerLayout::preset("5.1").unwrap();
+        embedded.radius_m = 1.5;
+        let mut linked = SpeakerLayout::preset("7.1").unwrap();
+        linked.radius_m = 2.5;
+        let running_radius = 1.0;
+        let mut failed = Vec::new();
+        let mut cells = 0;
+        for op in ["switch", "save and switch", "reload", "standby resume"] {
+            for (room, section, scale) in rooms() {
+                for (source, own_radius) in [
+                    ("embedded", embedded.radius_m),
+                    ("link", linked.radius_m),
+                    ("none", running_radius),
+                ] {
+                    cells += 1;
+                    let cell = format!("{op} × {room} × {source}");
+                    let dir = TempDir::new("orender-profile-room-scale");
+                    let path = dir.join("config.yaml");
+                    let link = dir.join("link.yaml");
+                    linked.save_to_file(&link).unwrap();
+                    let mut section = section.clone();
+                    match source {
+                        "embedded" => section.current_layout = Some(embedded.clone()),
+                        "link" => section.speaker_layout = Some(link.clone()),
+                        _ => {}
+                    }
+                    write_file(&path, op, section.clone());
+
+                    let control = fixture_control();
+                    control.set_config_path(path.clone());
+                    control.with_editable_layout(|layout| layout.radius_m = running_radius);
+                    apply(op, &control);
+
+                    let radius = scale.unwrap_or(own_radius);
+                    let mut expected_section = section;
+                    expected_section.normalize_room_meters();
+                    let room_ratios = renderer::config_fields::room::resolve(&expected_section)
+                        .expect("the room parses");
+                    let expected = dimensions(
+                        room_ratios.ratio,
+                        room_ratios.rear,
+                        room_ratios.lower,
+                        radius,
+                    );
+                    let played = {
+                        let live = control.live.read();
+                        dimensions(
+                            live.room_ratio,
+                            live.room_ratio_rear,
+                            live.room_ratio_lower,
+                            control.editable_layout().radius_m,
+                        )
+                    };
+                    if !close(played, expected) {
+                        failed.push(format!("{cell}: plays {played:?}, expected {expected:?}"));
+                        continue;
+                    }
+                    // Every write of the whole live state stores the room it
+                    // plays: the Save, a profile created from it, the handoff
+                    // sidecar a quit or a yield leaves; a start on what each
+                    // wrote plays it again.
+                    let sidecar = renderer::config::live_sidecar_path(&path);
+                    runtime_control::persist::save_live_config_to_path(
+                        &control, None, &path, &sidecar,
+                    )
+                    .expect("handoff");
+                    let (handed_over, restored) = Config::load_or_default_with_live(&path);
+                    assert!(restored, "{cell}");
+                    handle(&control, osc_contract::CONTROL_PROFILE_CREATE, &["c"]);
+                    let mut created = Config::load(&path)
+                        .unwrap()
+                        .profiles
+                        .remove("c")
+                        .expect("c");
+                    created.normalize_room_meters();
+                    runtime_control::persist::save_live_config(&control, None).expect("save");
+                    let saved = Config::load(&path).unwrap().render.unwrap();
+                    for (what, written) in [
+                        ("the Save", saved),
+                        ("the created profile", created),
+                        ("the handoff", handed_over.render.unwrap()),
+                    ] {
+                        let metres = [
+                            written.room_width_m,
+                            written.room_front_m,
+                            written.room_height_m,
+                            written.room_rear_m,
+                            written.room_lower_m,
+                        ]
+                        .map(|m| m.unwrap_or(f32::NAN));
+                        if !close(metres, expected) {
+                            failed.push(format!(
+                                "{cell}: {what} writes {metres:?}, expected {expected:?}"
+                            ));
+                        }
+                        if written.room_scale_m.is_some() {
+                            failed.push(format!("{cell}: {what} keeps room_scale_m"));
+                        }
+                        let restarted = started_dimensions(&written);
+                        if !close(restarted, expected) {
+                            failed.push(format!(
+                                "{cell}: a start on {what} plays {restarted:?}, expected {expected:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cells, 36);
+        assert!(failed.is_empty(), "\n{}", failed.join("\n"));
     }
 }

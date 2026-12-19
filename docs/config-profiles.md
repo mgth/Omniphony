@@ -117,7 +117,11 @@ the previous layout.
    layout may have changed; if one is already running, the request is queued
    and re-triggered when it finishes rather than dropped.
 4. **Stage + rebuild**: install the new profile's layout in
-   `editable_layout`, bump the geometry generation and run the existing
+   `editable_layout` (a profile without one keeps the running layout), at
+   the radius the profile's room stores: half its width in metres, or its
+   `room_scale_m` next to a room kept in ratios
+   (`RenderConfig::fit_layout_to_room`). Then bump the geometry generation
+   and run the existing
    background recompute (`catch_unwind`, `recompute_error` broadcast on
    failure — a broken profile shows the standard Studio error banner and the
    audio keeps playing on the previous topology).
