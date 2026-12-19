@@ -33,8 +33,10 @@
 //! A third test holds the Studio's sliders to the published schema: a widget
 //! that writes a numeric registry option and spells its range as literals
 //! must spell the schema's range ([`studio_widget_ranges_follow_the_schema`]).
-//! The ranges that already differ are listed in [`KNOWN_DRIFT`]: which side
-//! is right is a behaviour decision, not this test's. The exceptions it
+//! The ranges that already differ are listed in [`KNOWN_DRIFT`], the widget's
+//! and the schema's, so that a change on either side fails: which side is
+//! right is a behaviour decision, not this test's. A bound is a literal only
+//! when it is the whole operand of `..=`. The exceptions it
 //! allows are counted like the rest, against this file (`known-drift`,
 //! `unchecked-ui-row`, `extra-ui-site`), so that they only shrink.
 //!
@@ -44,10 +46,15 @@
 //! tripwires, not proofs: cross-checked against the registry itself where
 //! they can be, so that a scan that stops seeing what it counts fails
 //! instead of passing, and read by the reviewer of any change that lowers a
-//! count. An address is composed from a prefix and a literal tail within one
-//! function, or across one call (a helper taking or returning the tail), or
-//! for the count with a file-level table; a tail made by a local
-//! `macro_rules!` or held in a variable across functions is not seen.
+//! count. An address is composed from a prefix (a contract constant, or a
+//! literal spelling one, whole or opening a format string) and a literal
+//! tail within one function, or across one call (a helper taking or
+//! returning the tail), or for the count with a file-level table; a tail
+//! made by a local `macro_rules!` or held in a variable across functions is
+//! not seen. A key held in a `&str` constant counts once where it is
+//! declared, as its literal did, or once per write through its name when two
+//! or more are seen in its function or file: a use in another file, through
+//! a `use … as` alias or a format capture is not followed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -640,7 +647,21 @@ fn last_range(code: &str, after: usize, before: usize) -> Option<[(String, Optio
         .count();
     let lo = left[lo_start..].to_owned();
     let hi = right[skip..skip + hi_len].to_owned();
-    let (lo_value, hi_value) = (parse_number(&lo), parse_number(&hi));
+    // A bound is a literal only when it is the whole operand: what comes
+    // before the low one opens or separates (`(`, `,`, `[`, `{`, `=`, a
+    // field's `:`, an arm's `=>`), what follows the high one closes or ends
+    // (`)`, `,`, `]`, `}`, `;`). Else it is part of an expression
+    // (`1.0..=32.0 * 2.0`), not a literal.
+    let before = left[..lo_start].trim_end();
+    let lo_whole = before.ends_with(['(', ',', '[', '{', '=', ':']) && !before.ends_with("::")
+        || before.ends_with("=>");
+    let hi_whole = right[skip + hi_len..]
+        .trim_start()
+        .starts_with([')', ',', ']', '}', ';']);
+    let lo_value = parse_number(&lo).filter(|_| lo_whole);
+    let hi_value = parse_number(&hi).filter(|_| hi_whole);
+    let lo = if lo_whole { lo } else { format!("…{lo}") };
+    let hi = if hi_whole { hi } else { format!("{hi}…") };
     Some([(lo, lo_value), (hi, hi_value)])
 }
 
@@ -1007,6 +1028,14 @@ impl Addresses {
                 out.extend(values.iter().filter(|v| v.ends_with('/')).cloned());
             }
         }
+        // Spelled as a literal: a known prefix whole (`format!("{}tail",
+        // "/…/")`), or opening a format string before a placeholder
+        // (`format!("/…/{tail}")`).
+        let prefixes: BTreeSet<&String> = names
+            .values()
+            .flatten()
+            .filter(|v| v.ends_with('/'))
+            .collect();
         for (_, literal) in string_literals(scanned, span.clone()) {
             for (open, _) in literal.match_indices('{') {
                 let name = ident_at(literal, open + 1);
@@ -1014,6 +1043,15 @@ impl Addresses {
                     && literal[open + 1 + name.len()..].starts_with('}')
                 {
                     out.extend(values.iter().filter(|v| v.ends_with('/')).cloned());
+                }
+            }
+            for prefix in &prefixes {
+                if literal == prefix.as_str()
+                    || literal
+                        .strip_prefix(prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with('{') && !rest.starts_with("{{"))
+                {
+                    out.insert((*prefix).clone());
                 }
             }
         }
@@ -1546,6 +1584,10 @@ enum Bounds {
     /// The same, for a widget whose lower bound is a variable: its upper
     /// bound alone is held to the schema.
     Upper { anchor: &'static str, unit: Unit },
+    /// A field of an evaluation grid ([`GRID_FIELD`]): its upper bound is
+    /// `grid_field`'s, its lower the `floor` its one call naming `sender`
+    /// passes (a literal).
+    Grid { sender: &'static str },
     /// A range the core hands the widget, written `(a, b)` just after
     /// `anchor`, text found once in `file` (under `omniphony-studio-egui/`);
     /// the widget's file must spell each of `uses` (how it takes that
@@ -1590,14 +1632,11 @@ const fn widget_in(
     }
 }
 
-const fn upper(file: &'static str, key: &'static str, anchor: &'static str) -> UiRow {
+const fn grid(file: &'static str, key: &'static str, sender: &'static str) -> UiRow {
     UiRow {
         file,
         key,
-        bounds: Bounds::Upper {
-            anchor,
-            unit: Unit::Same,
-        },
+        bounds: Bounds::Grid { sender },
     }
 }
 
@@ -1659,6 +1698,10 @@ fn widget_call(code: &str) -> Option<&str> {
 /// The integer fields of the evaluation grids: `grid_field` bounds them by
 /// `floor..=u32::MAX`, its callers passing the floor.
 const GRID_FIELD: &str = "send(&self.host, value.max(floor) as i32)";
+/// The function [`GRID_FIELD`] is in, and its parameter the callers' floor
+/// is.
+const GRID_FN: &str = "grid_field";
+const GRID_FLOOR: &str = "floor";
 
 /// The sync settings' ranges, which `SyncSetting::range` hands the widget.
 const SYNC_SETTINGS: &str = "core/src/host/commands/resampling.rs";
@@ -1836,33 +1879,41 @@ const UI_ROWS: &[UiRow] = &[
         "evaluation_object_size_intervals",
         "render::control_render_evaluation_object_size_intervals(",
     ),
-    upper(
+    grid(
         "panels/renderer.rs",
         "evaluation_cartesian_x_size",
-        GRID_FIELD,
+        "render::control_render_evaluation_cartesian_x_size",
     ),
-    upper(
+    grid(
         "panels/renderer.rs",
         "evaluation_cartesian_y_size",
-        GRID_FIELD,
+        "render::control_render_evaluation_cartesian_y_size",
     ),
-    upper(
+    grid(
         "panels/renderer.rs",
         "evaluation_cartesian_z_size",
-        GRID_FIELD,
+        "render::control_render_evaluation_cartesian_z_size",
     ),
-    upper(
+    grid(
         "panels/renderer.rs",
         "evaluation_cartesian_z_neg_size",
-        GRID_FIELD,
+        "render::control_render_evaluation_cartesian_z_neg_size",
     ),
-    upper("panels/renderer.rs", "vbap_azimuth_resolution", GRID_FIELD),
-    upper(
+    grid(
+        "panels/renderer.rs",
+        "vbap_azimuth_resolution",
+        "render::control_render_evaluation_polar_azimuth_resolution",
+    ),
+    grid(
         "panels/renderer.rs",
         "vbap_elevation_resolution",
-        GRID_FIELD,
+        "render::control_render_evaluation_polar_elevation_resolution",
     ),
-    upper("panels/renderer.rs", "vbap_distance_res", GRID_FIELD),
+    grid(
+        "panels/renderer.rs",
+        "vbap_distance_res",
+        "render::control_render_evaluation_polar_distance_res",
+    ),
     widget(
         "panels/renderer.rs",
         "vbap_distance_max",
@@ -1891,67 +1942,100 @@ const UI_ROWS: &[UiRow] = &[
 ];
 
 /// A Studio range that differs from the published schema today, recorded as
-/// it is: `(file, key, [widget min, widget max])` in the option's unit.
-/// Which side is right is a behaviour decision. The list only shrinks: a new
-/// difference fails, and so does an entry that no longer differs (remove
-/// it) or now differs otherwise.
-const KNOWN_DRIFT: &[(&str, &str, [f64; 2])] = &[
-    ("panels/audio.rs", "master_gain", [0.0, 2.0]),
-    ("panels/binaural.rs", "binaural_unit_scale_m", [0.1, 10.0]),
-    ("panels/binaural.rs", "brir_max_length_s", [0.0, 5.0]),
-    ("panels/binaural.rs", "brir_tail_floor_db", [30.0, 90.0]),
-    ("panels/binaural.rs", "head_tracking_smoothing", [0.0, 0.99]),
-    ("panels/binaural.rs", "reverb_rt60_s", [0.1, 1.5]),
-    ("panels/renderer.rs", "distance_diffuse_curve", [0.5, 2.0]),
+/// it is, both sides: `(file, key, [widget min, widget max, schema min,
+/// schema max])` in the option's unit. Which side is right is a behaviour
+/// decision. The list only shrinks: a new difference fails, and so does an
+/// entry that no longer differs (remove it) or now differs otherwise, on
+/// either side (a schema widened past a widget it already differed from).
+const KNOWN_DRIFT: &[(&str, &str, [f64; 4])] = &[
+    ("panels/audio.rs", "master_gain", [0.0, 2.0, 0.0, 4.0]),
+    (
+        "panels/binaural.rs",
+        "binaural_unit_scale_m",
+        [0.1, 10.0, 0.01, 100.0],
+    ),
+    (
+        "panels/binaural.rs",
+        "brir_max_length_s",
+        [0.0, 5.0, 0.0, 10.0],
+    ),
+    (
+        "panels/binaural.rs",
+        "brir_tail_floor_db",
+        [30.0, 90.0, 20.0, 120.0],
+    ),
+    (
+        "panels/binaural.rs",
+        "head_tracking_smoothing",
+        [0.0, 0.99, 0.0, 0.999],
+    ),
+    ("panels/binaural.rs", "reverb_rt60_s", [0.1, 1.5, 0.1, 3.0]),
+    (
+        "panels/renderer.rs",
+        "distance_diffuse_curve",
+        [0.5, 2.0, 0.0, 100.0],
+    ),
     (
         "panels/renderer.rs",
         "distance_diffuse_threshold",
-        [0.1, 2.0],
+        [0.1, 2.0, 1e-6, 100.0],
     ),
     // Bounded by a type's `MAX`, above the schema's: the engine clamps.
-    ("panels/latency.rs", "latency_target", [1.0, f64::MAX]),
+    (
+        "panels/latency.rs",
+        "latency_target",
+        [1.0, f64::MAX, 1.0, 10000.0],
+    ),
     (
         "panels/renderer.rs",
         "evaluation_object_size_intervals",
-        [0.0, U32_MAX],
+        [0.0, U32_MAX, 0.0, I32_MAX],
     ),
-    ("panels/renderer.rs", "vbap_distance_max", [0.01, F32_MAX]),
-    // `grid_field`'s `floor..=u32::MAX`: the upper bound alone is read, the
-    // lower recorded as the schema's.
+    (
+        "panels/renderer.rs",
+        "vbap_distance_max",
+        [0.01, F32_MAX, 0.01, 1000.0],
+    ),
+    // `grid_field`'s `floor..=u32::MAX`, each caller passing its floor.
     (
         "panels/renderer.rs",
         "evaluation_cartesian_x_size",
-        [1.0, U32_MAX],
+        [1.0, U32_MAX, 1.0, I32_MAX],
     ),
     (
         "panels/renderer.rs",
         "evaluation_cartesian_y_size",
-        [1.0, U32_MAX],
+        [1.0, U32_MAX, 1.0, I32_MAX],
     ),
     (
         "panels/renderer.rs",
         "evaluation_cartesian_z_size",
-        [1.0, U32_MAX],
+        [1.0, U32_MAX, 1.0, I32_MAX],
     ),
     (
         "panels/renderer.rs",
         "evaluation_cartesian_z_neg_size",
-        [0.0, U32_MAX],
+        [0.0, U32_MAX, 0.0, I32_MAX],
     ),
     (
         "panels/renderer.rs",
         "vbap_azimuth_resolution",
-        [1.0, U32_MAX],
+        [1.0, U32_MAX, 1.0, I32_MAX],
     ),
     (
         "panels/renderer.rs",
         "vbap_elevation_resolution",
-        [1.0, U32_MAX],
+        [1.0, U32_MAX, 1.0, I32_MAX],
     ),
-    ("panels/renderer.rs", "vbap_distance_res", [1.0, U32_MAX]),
+    (
+        "panels/renderer.rs",
+        "vbap_distance_res",
+        [1.0, U32_MAX, 1.0, I32_MAX],
+    ),
 ];
 
 const U32_MAX: f64 = u32::MAX as f64;
+const I32_MAX: f64 = i32::MAX as f64;
 const F32_MAX: f64 = f32::MAX as f64;
 
 /// A bound as a reader would write it.
@@ -2283,15 +2367,14 @@ fn ui_writes(
         .chain(["commands".to_owned()])
         .collect();
     let mut out = BTreeMap::new();
-    for (rel, scanned) in scanned_files(STUDIO_UI) {
+    let ui_files = scanned_files(STUDIO_UI);
+    for (rel, scanned) in &ui_files {
         let file = rel
             .strip_prefix(&format!("{STUDIO_UI}/"))
             .expect("under the UI crate")
             .to_owned();
         let code = &scanned.code;
-        let uses: Vec<std::ops::Range<usize>> = word_positions(code, "use")
-            .filter_map(|at| Some(at..statement_end(code.as_bytes(), at)?))
-            .collect();
+        let uses = use_spans(code);
         let in_use = |at: usize| uses.iter().any(|span| span.contains(&at));
         // The core writers a `use` names, to follow by their bare names.
         let imported: BTreeSet<&str> = uses
@@ -2359,18 +2442,257 @@ fn ui_writes(
                 keys.intersection(numeric).for_each(&mut site);
             }
         }
-        for (at, literal) in string_literals(&scanned, 0..code.len()) {
-            if numeric.contains(literal) && !READS.contains(&enclosing_call(code, at)) {
-                site(&literal.to_owned());
-            }
+        for (key, n) in literal_sites(scanned, numeric) {
+            *out.entry((file.clone(), key)).or_insert(0) += n;
         }
     }
     out
 }
 
+/// The `use` statements of a file.
+fn use_spans(code: &str) -> Vec<std::ops::Range<usize>> {
+    word_positions(code, "use")
+        .filter_map(|at| Some(at..statement_end(code.as_bytes(), at)?))
+        .collect()
+}
+
+/// The writes a file makes of numeric keys spelled as literals, by key:
+/// each literal outside a read once, as a key's literal always counted.
+/// A key held in a constant (`const KEY: &str = "…";`) counts once at its
+/// declaration, as its literal did, or N times where N ≥ 2 writes through
+/// the name are seen in its function (a function's constant) or its file
+/// (a file-level one): a second widget writing through the constant is
+/// seen. The count never falls below the literal's one, so a use this
+/// scan misses (another file, a `use … as` alias, a format capture) is a
+/// gap the literal rule had too, never a write lost.
+fn literal_sites(scanned: &Scanned, numeric: &BTreeSet<String>) -> BTreeMap<String, usize> {
+    let code = &scanned.code;
+    let uses = use_spans(code);
+    let written = |at: usize| {
+        !uses.iter().any(|statement| statement.contains(&at))
+            && !READS.contains(&enclosing_call(code, at))
+    };
+    let mut out = BTreeMap::new();
+    let mut held = Vec::new();
+    for KeyConstant {
+        name,
+        literal,
+        decl,
+        scope,
+    } in key_constants(scanned)
+    {
+        if !numeric.contains(literal) {
+            continue;
+        }
+        let scope = scope.unwrap_or(0..code.len());
+        let writes = word_positions(code, name)
+            .filter(|at| scope.contains(at) && !decl.contains(at) && written(*at))
+            .count();
+        *out.entry(literal.to_owned()).or_insert(0) += writes.max(1);
+        held.push(decl);
+    }
+    for (at, literal) in string_literals(scanned, 0..code.len()) {
+        if numeric.contains(literal)
+            && !held.iter().any(|decl| decl.contains(&at))
+            && !READS.contains(&enclosing_call(code, at))
+        {
+            *out.entry(literal.to_owned()).or_insert(0) += 1;
+        }
+    }
+    out
+}
+
+/// A string constant of a file (`const NAME: &str = "…";`).
+struct KeyConstant<'a> {
+    name: &'a str,
+    literal: &'a str,
+    /// The declaration's span.
+    decl: std::ops::Range<usize>,
+    /// The function body it is named in: `None` at file level or in an
+    /// `impl` block, where other files may name it too.
+    scope: Option<std::ops::Range<usize>>,
+}
+
+/// The string constants of a file.
+fn key_constants(scanned: &Scanned) -> Vec<KeyConstant<'_>> {
+    let code = &scanned.code;
+    let bodies: Vec<std::ops::Range<usize>> =
+        functions(scanned).into_iter().map(|f| f.body).collect();
+    let mut out = Vec::new();
+    for at in word_positions(code, "const") {
+        let rest = code[at + 5..].trim_start();
+        let name_at = code.len() - rest.len();
+        let name = ident_at(code, name_at);
+        let after = code[name_at + name.len()..].trim_start();
+        if name.is_empty() || name == "fn" || !after.starts_with(':') {
+            continue;
+        }
+        let Some(end) = statement_end(code.as_bytes(), name_at) else {
+            continue;
+        };
+        let ty = &code[name_at + name.len()..end];
+        let ty = ty[..ty.find('=').unwrap_or(ty.len())].trim_start_matches(':');
+        if ty.split_whitespace().collect::<String>() != "&str"
+            && ty.split_whitespace().collect::<String>() != "&'staticstr"
+        {
+            continue;
+        }
+        let [(_, literal)] = string_literals(scanned, name_at..end)[..] else {
+            continue;
+        };
+        let scope = bodies
+            .iter()
+            .filter(|body| body.contains(&at))
+            .min_by_key(|body| body.len())
+            .cloned();
+        out.push(KeyConstant {
+            name,
+            literal,
+            decl: at..end,
+            scope,
+        });
+    }
+    out
+}
+
+/// A key held in a constant never counts below the one its literal counted:
+/// on each way a use escapes the scan (the fixtures below), and on the
+/// second write the constant is followed for.
+#[test]
+fn key_constants_never_count_below_their_literal() {
+    let numeric: BTreeSet<String> = ["k_gain", "k_other"].map(str::to_owned).into();
+    // The rule before constants were followed: each literal outside a read
+    // once.
+    let literal_rule = |scanned: &Scanned| -> BTreeMap<String, usize> {
+        let mut out = BTreeMap::new();
+        for (at, literal) in string_literals(scanned, 0..scanned.code.len()) {
+            if numeric.contains(literal) && !READS.contains(&enclosing_call(&scanned.code, at)) {
+                *out.entry(literal.to_owned()).or_insert(0) += 1;
+            }
+        }
+        out
+    };
+    // Each escape: (what, its files).
+    let escapes: &[(&str, &[&str])] = &[
+        (
+            "written from another file",
+            &[
+                r#"pub const KEY: &str = "k_gain";"#,
+                r#"fn draw(&mut self) { self.set_option(super::KEY, 1); self.set_option(super::KEY, 2); }"#,
+            ],
+        ),
+        (
+            "written through a `use … as` alias",
+            &[r#"pub const KEY: &str = "k_gain";
+fn shown(&self) -> bool { self.host.read().option_f64(KEY).is_some() }
+fn draw(&mut self) { use self::KEY as K; self.set_option(K, 1); self.set_option(K, 2); }"#],
+        ),
+        (
+            "written through a format capture",
+            &[r#"fn draw(&mut self) {
+    const KEY: &str = "k_gain";
+    self.set_option(&format!("{KEY}"), 1);
+}"#],
+        ),
+        (
+            "written through a re-export defined in another file",
+            &[
+                r#"pub use foo::GAIN as GAIN_KEY;"#,
+                r#"pub const GAIN: &str = "k_gain";
+fn shown(&self) -> bool { self.host.read().declares_option(GAIN) }"#,
+                r#"use super::GAIN_KEY;
+fn draw(&mut self) { self.set_option(GAIN_KEY, 1); }"#,
+            ],
+        ),
+        (
+            "used in another constant's initializer",
+            &[r#"const KEY_A: &str = "k_gain";
+const FLAG: bool = true;
+const ALIAS: &str = if FLAG { KEY_A } else { "k_other" };
+fn shown(&self) -> bool { self.host.read().option_f64(KEY_A).is_some() }
+fn draw(&mut self) { self.set_option(ALIAS, 1); }"#],
+        ),
+        (
+            "captured with a space (`{KEY }`)",
+            &[r#"fn draw(&mut self) {
+    const KEY: &str = "k_gain";
+    let _ = self.host.read().option_f64(KEY);
+    self.send_raw(&format!("{KEY }"));
+}"#],
+        ),
+        (
+            "written after a `+ use<>` bound",
+            &[r#"pub const GAIN: &str = "k_gain";
+fn shown(&self) -> bool { self.host.read().declares_option(GAIN) }
+fn label() -> impl Fn() + use<> { || {} }
+fn draw(&mut self) { self.set_option(GAIN, 1); }
+const LIMIT: u32 = 3;"#],
+        ),
+    ];
+    let mut problems = Vec::new();
+    for (what, files) in escapes {
+        for source in *files {
+            let scanned = scan(source);
+            let (now, before) = (literal_sites(&scanned, &numeric), literal_rule(&scanned));
+            for (key, n) in &before {
+                let counted = now.get(key).copied().unwrap_or(0);
+                if counted < *n {
+                    problems.push(format!(
+                        "a key constant {what}: `{key}` counts {counted}, its literal {n}"
+                    ));
+                }
+            }
+        }
+    }
+
+    // The case constants are followed for: a second widget writing through
+    // the same constant counts twice, where its literal counted once.
+    let count = |source: &str| {
+        literal_sites(&scan(source), &numeric)
+            .get("k_gain")
+            .copied()
+            .unwrap_or(0)
+    };
+    let second_write = r#"fn lfe_block(&mut self, ui: &mut Ui) {
+    const KEY: &str = "k_gain";
+    if !self.host.read().declares_option(KEY) { return; }
+    if changed { self.set_option(KEY, serde_json::json!(db)); }
+    if reset { self.set_option(KEY, serde_json::json!(10.0)); }
+}"#;
+    if count(second_write) != 2 {
+        problems.push(format!(
+            "two writes through a function's constant count {}, not 2",
+            count(second_write)
+        ));
+    }
+    let file_level = r#"const KEY: &str = "k_gain";
+fn a(&mut self) { self.set_option(KEY, 1); }
+fn b(&mut self) { self.set_option(KEY, 2); }"#;
+    if count(file_level) != 2 {
+        problems.push(format!(
+            "two writes through a file-level constant count {}, not 2",
+            count(file_level)
+        ));
+    }
+    // And one write, the Studio's case today, counts once.
+    let one_write = r#"fn lfe_block(&mut self, ui: &mut Ui) {
+    const KEY: &str = "k_gain";
+    let db = self.host.read().option_f64(KEY);
+    if changed { self.set_option(KEY, serde_json::json!(db)); }
+}"#;
+    if count(one_write) != 1 {
+        problems.push(format!(
+            "one write through a constant counts {}, not 1",
+            count(one_write)
+        ));
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
 /// The calls that read an option by its key: a key passed to one is no
 /// write.
 const READS: &[&str] = &[
+    "declares_option",
     "option_f64",
     "option_i64",
     "option_u64",
@@ -2412,6 +2734,190 @@ const UI_SITES: &[(&str, &str, usize)] = &[
     ("panels/audio_input.rs", "live_input_carrier_channels", 2),
 ];
 
+/// The `floor` the one call of [`GRID_FN`] naming `sender` passes, as a
+/// number: the argument at the place of [`GRID_FLOOR`] among the function's
+/// parameters. Fails unless `fn grid_field` is one, holds [`GRID_FIELD`],
+/// holds one range, `.range(floor..=…)`, before it, and uses `floor` only
+/// as the test knows (that range, `unwrap_or(floor)`, `max(floor)`): a
+/// widget that stopped taking its caller's floor would otherwise pass on
+/// the caller's literal.
+fn grid_floor(scanned: &Scanned, path: &str, key: &str, sender: &str) -> Result<f64, String> {
+    let code = &scanned.code;
+    // The arguments (or parameters) of the call (or declaration) whose
+    // parenthesis opens at `open`. `generics` also nests `<…>` (a
+    // declaration's types, never a call's comparisons). A comma this does
+    // not nest (a closure's parameters) makes one argument too many, which
+    // the count below refuses.
+    let args = |open: usize, generics: bool| -> Vec<&str> {
+        let bytes = code.as_bytes();
+        let close = closing_paren(bytes, open);
+        let mut parts = Vec::new();
+        let (mut depth, mut start) = (0usize, open + 1);
+        for k in open + 1..close {
+            match bytes[k] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b'<' if generics => depth += 1,
+                b'>' if generics && bytes[k - 1] != b'-' => depth = depth.saturating_sub(1),
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    parts.push(code[start..k].trim());
+                    start = k + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(code[start..close].trim());
+        parts.retain(|part| !part.is_empty());
+        parts
+    };
+    // A parameter's name: `mut floor: u32` → `floor`, `&mut self` → `self`.
+    let name_of = |param: &str| -> String {
+        let pattern = param.split(':').next().unwrap_or("").trim();
+        let pattern = pattern.trim_start_matches('&').trim_start();
+        let pattern = if pattern.starts_with('\'') {
+            pattern.split_once(' ').map_or(pattern, |(_, rest)| rest)
+        } else {
+            pattern
+        };
+        let pattern = pattern.strip_prefix("mut ").unwrap_or(pattern).trim();
+        ident_at(pattern, 0).to_owned()
+    };
+    let mut declared = Vec::new();
+    let mut calls = Vec::new();
+    for at in word_positions(code, GRID_FN) {
+        let after = code[at + GRID_FN.len()..].trim_start();
+        if !after.starts_with('(') {
+            continue;
+        }
+        let open = code.len() - after.len();
+        if code[..at].trim_end().ends_with("fn") {
+            let params: Vec<String> = args(open, true)
+                .iter()
+                .map(|param| name_of(param))
+                .filter(|name| name != "self")
+                .collect();
+            declared.push(params);
+        } else if args(open, false).last().is_some_and(|last| *last == sender) {
+            calls.push(args(open, false));
+        }
+    }
+    let [params] = &declared[..] else {
+        return Err(format!(
+            "{path}: {} `fn {GRID_FN}`, not one",
+            declared.len()
+        ));
+    };
+    let place = params
+        .iter()
+        .position(|name| name == GRID_FLOOR)
+        .ok_or_else(|| format!("{path}: `{GRID_FN}` has no `{GRID_FLOOR}` parameter"))?;
+    let [call] = &calls[..] else {
+        return Err(format!(
+            "{path}: `{key}`: {} calls of `{GRID_FN}` send through `{sender}`, not one",
+            calls.len()
+        ));
+    };
+    if call.len() != params.len() {
+        return Err(format!(
+            "{path}: `{key}`: a call of `{GRID_FN}` passes {} arguments where it takes {}: \
+             the floor's place is not known",
+            call.len(),
+            params.len()
+        ));
+    }
+
+    // The widget still bounds its range by the floor it is given.
+    let function = functions(scanned)
+        .into_iter()
+        .find(|f| f.name == GRID_FN)
+        .ok_or_else(|| format!("{path}: no body for `fn {GRID_FN}`"))?;
+    let anchor = code[function.body.clone()]
+        .find(GRID_FIELD)
+        .map(|k| function.body.start + k)
+        .ok_or_else(|| format!("{path}: `fn {GRID_FN}` no longer holds {GRID_FIELD:?}"))?;
+    let ranges: Vec<usize> = code[function.body.clone()]
+        .match_indices("..=")
+        .map(|(k, _)| function.body.start + k)
+        .collect();
+    let widget_range = match ranges[..] {
+        [op] => code[..op]
+            .trim_end()
+            .ends_with(&format!(".range({GRID_FLOOR}")),
+        _ => false,
+    };
+    if ranges.len() != 1 {
+        return Err(format!(
+            "{path}: `fn {GRID_FN}` holds {} `..=` ranges, the test knows one, the \
+             widget's `.range({GRID_FLOOR}..=…)`: another may be the one its upper \
+             bound is read from",
+            ranges.len()
+        ));
+    }
+    if !widget_range {
+        return Err(format!(
+            "{path}: `fn {GRID_FN}`'s range is not `.range({GRID_FLOOR}..=…)`: its \
+             widget may not take its caller's floor"
+        ));
+    }
+    let from = function.body.start.max(anchor.saturating_sub(WIDGET_REACH));
+    match last_range(code, from, anchor) {
+        Some([(lo, _), _]) if lo == GRID_FLOOR => {}
+        _ => {
+            return Err(format!(
+                "{path}: `fn {GRID_FN}`'s range before {GRID_FIELD:?} is not \
+                 `{GRID_FLOOR}..=…`: its widget may not take its caller's floor"
+            ));
+        }
+    }
+    let body = &code[function.body.clone()];
+    for k in word_positions(body, GRID_FLOOR) {
+        // `max(floor)` or `unwrap_or(floor)` as a method or a whole name,
+        // not `set_max(floor)`.
+        let called = |name: &str| {
+            body[..k]
+                .strip_suffix(&format!("{name}("))
+                .is_some_and(|before| {
+                    before.ends_with('.') || before.bytes().last().is_none_or(|c| !is_ident(c))
+                })
+        };
+        let known =
+            body[k + GRID_FLOOR.len()..].starts_with("..=") || called("unwrap_or") || called("max");
+        if !known {
+            return Err(format!(
+                "{path}: `fn {GRID_FN}` uses `{GRID_FLOOR}` otherwise than as its range's \
+                 low bound, `unwrap_or({GRID_FLOOR})` or `max({GRID_FLOOR})`: check that \
+                 the widget still takes its caller's floor, then teach this test"
+            ));
+        }
+    }
+
+    let floor = call[place];
+    parse_number(floor).ok_or_else(|| {
+        format!(
+            "{path}: `{key}`'s floor `{floor}` is not a literal: write the schema's \
+             minimum, or make the row `unchecked` and say why"
+        )
+    })
+}
+
+/// The closing parenthesis of the one at `open`.
+fn closing_paren(code: &[u8], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (k, &b) in code.iter().enumerate().skip(open) {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return k;
+                }
+            }
+            _ => {}
+        }
+    }
+    code.len()
+}
+
 /// The range a row's widget spans, in the option's unit: `(None, max)` for
 /// an [`Bounds::Upper`] row.
 fn read_bounds(
@@ -2436,6 +2942,22 @@ fn read_bounds(
     let (anchor, unit, upper_only) = match row.bounds {
         Bounds::Widget { anchor, unit } => (anchor, unit, false),
         Bounds::Upper { anchor, unit } => (anchor, unit, true),
+        Bounds::Grid { sender } => {
+            let path = format!("{STUDIO_UI}/{}", row.file);
+            let scanned = files
+                .get(&path)
+                .ok_or_else(|| format!("UI_ROWS names {path}, which does not exist"))?;
+            let floor = grid_floor(scanned, &path, row.key, sender)?;
+            let upper = UiRow {
+                bounds: Bounds::Upper {
+                    anchor: GRID_FIELD,
+                    unit: Unit::Same,
+                },
+                ..*row
+            };
+            let (_, hi) = read_bounds(&upper, files)?;
+            return Ok((Some(floor), hi));
+        }
         Bounds::Pair { file, anchor, uses } => {
             if uses.is_empty() || !file.starts_with("core/src/host/") {
                 return Err(format!(
@@ -2592,6 +3114,7 @@ fn studio_widget_ranges_follow_the_schema() {
         // The anchor still there: the widget is, and the scan lost it.
         let still = match row.bounds {
             Bounds::Widget { anchor, .. } | Bounds::Upper { anchor, .. } => text.contains(anchor),
+            Bounds::Grid { sender } => text.contains(sender),
             Bounds::Pair { uses, .. } => uses.iter().all(|u| text.contains(*u)),
             Bounds::Unchecked(_) => false,
         };
@@ -2656,7 +3179,7 @@ fn studio_widget_ranges_follow_the_schema() {
         }
     }
 
-    let known: BTreeMap<(String, String), [f64; 2]> = KNOWN_DRIFT
+    let known: BTreeMap<(String, String), [f64; 4]> = KNOWN_DRIFT
         .iter()
         .map(|(file, key, range)| (((*file).to_owned(), (*key).to_owned()), *range))
         .collect();
@@ -2676,16 +3199,24 @@ fn studio_widget_ranges_follow_the_schema() {
     }
     for ((file, key), [lo, hi, min, max]) in &drift {
         match known.get(&(file.clone(), key.clone())) {
-            Some([klo, khi]) if same(*klo, *lo) && same(*khi, *hi) => {}
-            Some([klo, khi]) => problems.push(format!(
-                "{STUDIO_UI}/{file}: `{key}` spans {}..={}, KNOWN_DRIFT records \
-                 {}..={} (schema {}..={}): give the widget the schema's range",
+            Some(recorded)
+                if recorded
+                    .iter()
+                    .zip([lo, hi, min, max])
+                    .all(|(a, b)| same(*a, *b)) => {}
+            Some([klo, khi, kmin, kmax]) => problems.push(format!(
+                "{STUDIO_UI}/{file}: `{key}` spans {}..={} against the schema's {}..={}; \
+                 KNOWN_DRIFT records {}..={} against {}..={}: give the widget the \
+                 schema's range, or, where the schema's side moved, decide which side \
+                 is right before recording it",
                 bound(*lo),
                 bound(*hi),
+                bound(*min),
+                bound(*max),
                 bound(*klo),
                 bound(*khi),
-                bound(*min),
-                bound(*max)
+                bound(*kmin),
+                bound(*kmax)
             )),
             None => problems.push(format!(
                 "{STUDIO_UI}/{file}: `{key}` spans {}..={}, the schema {}..={}: \
