@@ -176,13 +176,33 @@ link: omniphony://192.168.1.20:9001/?fp=sha384:3f9a…c2&code=7Q4K-M2PX-9TRD
 and port its config gives (`render.osc_bind`, `render.osc_rx_port`: an
 engine on `127.0.0.2` is asked there), or the ones `--bind` and `--port`
 name for an engine started with other flags. On a headless
-machine it is run over SSH, once per client; a local Studio can offer the
-same thing and show the string as a QR code for a phone. The client
-connects, checks the fingerprint, presents the code and receives a
-long-term 256-bit token. The engine stores only a hash of it, with the
-client's name and role, in `remote-clients.json` (owner-only, written by
-pairing and revocation, never by Save: it holds credentials, not render
-state, and is listed as such in the persistence policy's exceptions).
+machine it is run over SSH, once per client; on a desktop, Studio does the
+same (below). The client connects, checks the fingerprint, presents the code
+and receives a long-term 256-bit token. The engine stores only a hash of
+it, with the client's name and role, in `remote-clients.json` (owner-only,
+written by pairing and revocation, never by Save: it holds credentials, not
+render state, and is listed as such in the persistence policy's exceptions).
+
+**Pairing from Studio.** A Studio connected to an engine on its own machine
+shows a *Pair a device* section (both views): a name, a role, and which of
+this machine's addresses goes into the link (the one the default route leaves
+from is offered first); then the code, the link with a Copy button, its QR
+code for a phone or a tablet, and the time it has left; and the paired
+clients, each with Revoke. A code for a name no device holds can be
+withdrawn; one for a paired name replaces that device once used, and is
+taken back only by revoking the name.
+It sends the same `/omniphony/pair/begin`, `list` and `revoke` as
+`orender pair`, over its own loopback connection, asks the list before each
+code, and names the engine it pairs with: the Windows service, a player's
+engine, or a renderer started on its own (`service` in the `list` answer,
+and the engine's capabilities). An answer from another engine instance than
+the one Studio follows (`instance`) is dropped. While the listener is off it
+shows what to set in `config.yaml` when the config gives it no address, and
+the engine's reason when it failed to open; it never writes that setting.
+The code and the link are held in Studio's memory while they are valid, and
+never logged or saved (`host::commands::pairing_desk`). *Copy* puts the
+link on the system clipboard, where a clipboard manager may keep it: the
+code in it is worthless once used, withdrawn or expired.
 
 **One account per config directory.** The identity and the client registry
 are private to the account that made them: an engine reads them only when
