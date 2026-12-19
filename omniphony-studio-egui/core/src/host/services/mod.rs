@@ -77,6 +77,7 @@ impl Services {
             self.overlay.tick(state, now),
             self.object_test.tick(state, now),
             self.virtual_bed.tick(state, now),
+            crate::host::commands::pairing_desk::tick(state, now),
         ] {
             changed |= tick.changed;
             next = match (next, tick.next) {

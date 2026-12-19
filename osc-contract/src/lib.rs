@@ -710,7 +710,11 @@ pub const PAIR_TOKEN: &str = "/omniphony/pair/token";
 /// for a one-time code; `list` for the paired clients; `revoke [name s]`
 /// forgets one. Each is answered to its sender alone on [`PAIR_REPLY`]
 /// `[json s]`: `{ok, error?, code?, expiresSeconds?, fingerprint?, port?,
-/// clients?: [{name, role}]}`.
+/// clients?: [{name, role}], service?, listener?, instance?}`. `instance`
+/// (every answer) is the engine's heartbeat epoch; `service` (the answer to
+/// `list`) whether it runs as the Windows service; `listener` (a refusal
+/// because the authenticated listener is off) `unconfigured` (the config
+/// gives it no address) or `failed` (it could not open).
 pub const PAIR_BEGIN: &str = "/omniphony/pair/begin";
 pub const PAIR_LIST: &str = "/omniphony/pair/list";
 pub const PAIR_REVOKE: &str = "/omniphony/pair/revoke";

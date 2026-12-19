@@ -1053,11 +1053,21 @@ engine's own machine manages the pairings on the loopback transports:
 `/omniphony/pair/begin [name s, role s]`, `/omniphony/pair/list` and
 `/omniphony/pair/revoke [name s]`, each answered to its sender alone on
 `/omniphony/pair/reply [json s]` (`{ok, error?, code?, expiresSeconds?,
-fingerprint?, port?, clients?: [{name, role}]}`). From any other client they
-are answered `{ok: false}`. `fingerprint` is the digest of the engine's
-certificate with the name of its algorithm, `sha384:<hex>`; a client checks it
-with the digest it names (`sha384` or `sha512`) and refuses one it does not
-know.
+fingerprint?, port?, clients?: [{name, role}], service?, listener?,
+instance?}`). From any other client they are answered `{ok: false}`. Three
+keys came after revision 14 without a revision of their own: they only add
+to an answer, and a client reads their absence as an older engine.
+`instance` is the engine's heartbeat epoch, in every answer: a client that
+asked one engine tells its answer from that of an engine that took the
+control port since. The answer to `list` says, in `service`, whether the
+engine runs as the Windows service (`false` elsewhere), so Studio can name
+the engine it pairs others with. A refusal because the authenticated
+listener is off says why in `error` and, in `listener`, whether the config
+gives it no address (`unconfigured`: `render.remote_control_port` is not
+set, or `render.remote_control_bind` is not an IPv4 address) or it `failed`
+to open. `fingerprint` is the digest of the engine's certificate with the
+name of its algorithm, `sha384:<hex>`; a client checks it with the digest it
+names (`sha384` or `sha512`) and refuses one it does not know.
 
 ## Address index
 
