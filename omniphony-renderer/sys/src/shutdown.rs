@@ -88,7 +88,9 @@ pub fn take_resume_request() -> bool {
 }
 
 // Windows: HANDLE of the manual-reset event used to wake process_chunks_with_shutdown.
-// Stored as isize so it can live in an AtomicIsize (HANDLE is isize under the hood).
+// Stored as isize so it can live in an AtomicIsize. HANDLE wraps a pointer
+// (windows >= 0.58); a handle is an opaque value we never dereference, so the
+// cast to isize and back is lossless.
 // 0 = not yet created.
 #[cfg(windows)]
 use std::sync::atomic::AtomicIsize;
@@ -153,7 +155,7 @@ unsafe fn make_nonblock_cloexec_pipe(fds: *mut libc::c_int) -> libc::c_int {
 
 /// Ctrl event handler — Ctrl+C, Ctrl+Break, console close, system shutdown.
 #[cfg(windows)]
-unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> windows::Win32::Foundation::BOOL {
+unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> windows::core::BOOL {
     use windows::Win32::System::Console::{
         CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
     };
@@ -166,9 +168,9 @@ unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> windows::Win32::Founda
         // Wakes any thread blocked in WaitForMultipleObjects inside
         // process_chunks_with_shutdown.
         request_shutdown();
-        windows::Win32::Foundation::BOOL(1) // handled
+        windows::core::BOOL(1) // handled
     } else {
-        windows::Win32::Foundation::BOOL(0) // not handled — OS takes default action
+        windows::core::BOOL(0) // not handled — OS takes default action
     }
 }
 
@@ -276,29 +278,29 @@ impl ShutdownHandle {
             // in process_chunks_with_shutdown wakes up immediately.
             let event = unsafe {
                 CreateEventW(
-                    None,                                // default security
-                    windows::Win32::Foundation::BOOL(1), // manual-reset
-                    windows::Win32::Foundation::BOOL(0), // not signaled initially
-                    windows::core::PCWSTR::null(),       // unnamed
+                    None,                          // default security
+                    true,                          // manual-reset
+                    false,                         // not signaled initially
+                    windows::core::PCWSTR::null(), // unnamed
                 )
                 .map_err(|e| anyhow::anyhow!("Failed to create shutdown event: {e}"))?
             };
 
-            SHUTDOWN_EVENT_HANDLE.store(event.0, Ordering::Relaxed);
+            SHUTDOWN_EVENT_HANDLE.store(event.0 as isize, Ordering::Relaxed);
 
             unsafe {
-                SetConsoleCtrlHandler(Some(ctrl_handler), windows::Win32::Foundation::BOOL(1))
+                SetConsoleCtrlHandler(Some(ctrl_handler), true)
                     .map_err(|e| anyhow::anyhow!("Failed to register Ctrl handler: {e}"))?;
             }
 
             log::debug!(
                 "Windows Ctrl handler registered (Ctrl+C / close / shutdown → shutdown), \
                  shutdown_event handle={:#x}",
-                event.0
+                event.0 as isize
             );
 
             return Ok(Self {
-                shutdown_event: event.0,
+                shutdown_event: event.0 as isize,
             });
         }
 
@@ -397,11 +399,11 @@ impl Drop for ShutdownHandle {
             unsafe {
                 let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(
                     Some(ctrl_handler),
-                    windows::Win32::Foundation::BOOL(0),
+                    false,
                 );
                 let h = SHUTDOWN_EVENT_HANDLE.swap(0, Ordering::Relaxed);
                 if h != 0 {
-                    let _ = CloseHandle(HANDLE(h));
+                    let _ = CloseHandle(HANDLE(h as *mut std::ffi::c_void));
                 }
             }
         }
@@ -440,7 +442,7 @@ fn wake(code: u8) {
         let h = SHUTDOWN_EVENT_HANDLE.load(Ordering::Relaxed);
         if h != 0 {
             unsafe {
-                let _ = SetEvent(HANDLE(h));
+                let _ = SetEvent(HANDLE(h as *mut std::ffi::c_void));
             }
         }
     }

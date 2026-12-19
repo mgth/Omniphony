@@ -156,7 +156,7 @@ egui_system_font_provider = "0.38.0"
 # Must match egui-wgpu's wgpu major.
 wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
-glam = { version = "0.30", features = ["bytemuck"] }
+glam = { version = "0.34", features = ["bytemuck"] }
 
 # OSC transport, same crate/version as the Tauri Studio.
 rosc = "0.11"

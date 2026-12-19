@@ -1,0 +1,54 @@
+# cargo-deny policy for the head-tracker helper's workspace, gated in CI
+# (.github/workflows/ci.yml, job `lint`). Same rules as
+# omniphony-renderer/deny.toml; the duplicates differ, and only the licences
+# this graph has are allowed.
+#
+# Run it as CI does, from omniphony-tracker/:
+#
+#   cargo deny --workspace --locked check
+
+[graph]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+all-features = true
+
+[advisories]
+unmaintained = "workspace"
+
+[bans]
+# A second version of a crate fails the check, so a new duplicate is a
+# decision made in review rather than lockfile drift. The duplicates already in
+# the graph are listed below, each pinned to the version that is the odd one
+# out: when an upgrade removes one, cargo-deny warns that its skip is
+# unnecessary, and the entry goes.
+multiple-versions = "deny"
+wildcards = 'allow'
+skip = [
+    { crate = "syn@3.0.10", reason = "serde_derive, thiserror 2, async-trait and futures-macro; clap_derive, tokio-macros and the windows macros are still on 2" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+
+[licenses]
+confidence-threshold = 0.93
+
+# The project is GPL-3.0-or-later; everything allowed here is compatible with
+# distributing the combined work under it.
+allow = [
+    "GPL-3.0-or-later",
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "Zlib",
+]
+
+exceptions = [
+    { allow = ["Unicode-3.0"], crate = "unicode-ident" },
+]
