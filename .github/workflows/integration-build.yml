@@ -89,7 +89,7 @@ jobs:
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
-          # PPA required: ubuntu-22.04 ships PipeWire 0.3.48 but pipewire-rs 0.9.x
+          # PPA required: ubuntu-22.04 ships PipeWire 0.3.48 but pipewire-rs 0.10
           # needs >= 0.3.65. This PPA provides a compatible 0.3.85+ build.
           for attempt in 1 2 3; do
             if sudo add-apt-repository ppa:pipewire-debian/pipewire-upstream -y; then
