@@ -1,6 +1,5 @@
 use omniphony_geometry::f64 as geometry;
 use rosc::OscType;
-use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoordinateFormat {
@@ -111,30 +110,22 @@ fn find_id_in_address(parts: &[&str]) -> Option<String> {
 
 // ── return types ────────────────────────────────────────────────────────────
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct Position {
     pub x: f64,
     pub y: f64,
     pub z: f64,
-    #[serde(rename = "coordMode")]
     pub coord_mode: String,
-    #[serde(rename = "azimuthDeg", skip_serializing_if = "Option::is_none")]
     pub azimuth_deg: Option<f64>,
-    #[serde(rename = "elevationDeg", skip_serializing_if = "Option::is_none")]
     pub elevation_deg: Option<f64>,
-    #[serde(rename = "distanceM", skip_serializing_if = "Option::is_none")]
     pub distance_m: Option<f64>,
-    #[serde(rename = "gainDb", skip_serializing_if = "Option::is_none")]
     pub gain_db: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
-    #[serde(rename = "directSpeakerIndex", skip_serializing_if = "Option::is_none")]
     pub direct_speaker_index: Option<u32>,
-    #[serde(rename = "sourceTag", skip_serializing_if = "Option::is_none")]
     pub source_tag: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct LogEntry {
     pub seq: u64,
     pub level: String,
@@ -142,180 +133,135 @@ pub struct LogEntry {
     pub message: String,
 }
 
-#[derive(Debug, Serialize, Clone)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone)]
 pub enum OscEvent {
-    #[serde(rename = "spatial:frame")]
     SpatialFrame {
-        #[serde(rename = "samplePos")]
         sample_pos: i64,
         generation: u64,
-        #[serde(rename = "objectCount")]
         object_count: u32,
-        #[serde(rename = "coordinateFormat")]
         coordinate_format: u8,
     },
 
-    #[serde(rename = "update")]
     Update {
         id: String,
         position: Position,
-        #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
-    #[serde(rename = "update:meta")]
     UpdateMeta {
         id: String,
         fixed: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
         label: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
         generation: Option<u64>,
         /// `"height"`, `"phantom"`, or absent for an ordinary object.
-        #[serde(skip_serializing_if = "Option::is_none")]
         kind: Option<String>,
         /// The renderer holds it as static (`false` from a renderer that
         /// predates the field).
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
         still: bool,
     },
-    #[serde(rename = "update:size")]
     UpdateSize {
         id: String,
         size: [f32; 3],
-        #[serde(skip_serializing_if = "Option::is_none")]
         generation: Option<u64>,
     },
-    #[serde(rename = "remove")]
     Remove {
         id: String,
     },
 
-    #[serde(rename = "meter:object")]
     MeterObject {
         id: String,
-        #[serde(rename = "peakDbfs")]
         peak_dbfs: f64,
-        #[serde(rename = "rmsDbfs")]
         rms_dbfs: f64,
         /// Per-crossover-band RMS (extra args after peak/rms), band order
         /// matching the band gain table. Empty when no crossover is active.
-        #[serde(rename = "bandRmsDbfs", skip_serializing_if = "Vec::is_empty")]
         band_rms_dbfs: Vec<f64>,
     },
 
-    #[serde(rename = "meter:object:gains")]
     MeterObjectGains {
         id: String,
         gains: Vec<f64>,
     },
 
-    #[serde(rename = "meter:object:band_gains")]
     MeterObjectBandGains {
         id: String,
         band: usize,
         gains: Vec<f64>,
     },
 
-    #[serde(rename = "meter:speaker")]
     MeterSpeaker {
         id: String,
-        #[serde(rename = "peakDbfs")]
         peak_dbfs: f64,
-        #[serde(rename = "rmsDbfs")]
         rms_dbfs: f64,
     },
 
-    #[serde(rename = "meter:ear")]
     MeterEar {
         id: String,
-        #[serde(rename = "peakDbfs")]
         peak_dbfs: f64,
-        #[serde(rename = "rmsDbfs")]
         rms_dbfs: f64,
     },
 
-    #[serde(rename = "meter:master")]
     MeterMaster {
-        #[serde(rename = "peakDbfs")]
         peak_dbfs: f64,
-        #[serde(rename = "rmsDbfs")]
         rms_dbfs: f64,
     },
 
-    #[serde(rename = "meter:drc_gain")]
     MeterDrcGain {
         value: f64,
     },
 
-    #[serde(rename = "state:speaker:gain")]
     StateSpeakerGain {
         id: String,
         gain: f64,
     },
-    #[serde(rename = "state:speaker:delay")]
     StateSpeakerDelay {
         id: String,
         delay_ms: f64,
     },
-    #[serde(rename = "state:object:mute")]
     StateObjectMute {
         id: String,
         muted: bool,
     },
-    #[serde(rename = "state:object:source_tag")]
     StateObjectSourceTag {
         id: String,
         source_tag: String,
     },
-    #[serde(rename = "state:speaker:mute")]
     StateSpeakerMute {
         id: String,
         muted: bool,
     },
-    #[serde(rename = "state:speaker:spatialize")]
     StateSpeakerSpatialize {
         id: String,
         spatialize: bool,
     },
-    #[serde(rename = "state:speaker:name")]
     StateSpeakerName {
         id: String,
         name: String,
     },
-    #[serde(rename = "state:speaker:freq_low")]
     StateSpeakerFreqLow {
         id: String,
         freq_low: Option<f32>,
     },
-    #[serde(rename = "state:speaker:freq_high")]
     StateSpeakerFreqHigh {
         id: String,
         freq_high: Option<f32>,
     },
 
-    #[serde(rename = "state:capabilities")]
     StateCapabilities {
         value: String,
     },
-    #[serde(rename = "state:renderer")]
     StateRenderer {
         value: String,
     },
-    #[serde(rename = "state:head_pose")]
     StateHeadPose {
         w: f32,
         x: f32,
         y: f32,
         z: f32,
     },
-    #[serde(rename = "state:clip")]
     StateClip {
         speaker: i32,
     },
     /// The output a measurement companion plays level noise on (`-1`: none)
     /// and whether that noise skips the output's gain.
-    #[serde(rename = "state:measurement_noise")]
     StateMeasurementNoise {
         output: i32,
         gain_bypassed: bool,
@@ -325,60 +271,46 @@ pub enum OscEvent {
     StateOverlay {
         json: String,
     },
-    #[serde(rename = "state:audio")]
     StateAudio {
         value: String,
     },
-    #[serde(rename = "state:layout")]
     StateLayout {
         value: String,
     },
-    #[serde(rename = "state:speakers")]
     StateSpeakers {
         value: String,
     },
-    #[serde(rename = "state:input")]
     StateInput {
         value: String,
     },
-    #[serde(rename = "state:loudness")]
     StateLoudness {
         value: String,
     },
-    #[serde(rename = "state:monitoring")]
     StateMonitoring {
         value: String,
     },
-    #[serde(rename = "state:profiles")]
     StateProfiles {
         value: String,
     },
-    #[serde(rename = "state:session")]
     StateSession {
         value: String,
     },
-    #[serde(rename = "state:debug:speaker_gaintable:meta")]
     StateDebugSpeakerGaintableMeta {
         value: String,
     },
-    #[serde(rename = "state:debug:speaker_gaintable:chunk")]
     StateDebugSpeakerGaintableChunk {
         bytes: Vec<u8>,
     },
-    #[serde(rename = "state:debug:speaker_gaintable:unavailable")]
     StateDebugSpeakerGaintableUnavailable {
         value: String,
     },
-    #[serde(rename = "state:debug:speaker_gaintable:uptodate")]
     StateDebugSpeakerGaintableUptodate {
         version: i32,
     },
-    #[serde(rename = "state:snapshot_complete")]
     StateSnapshotComplete,
     /// `/state/generation`: where the state the engine sent stands; `full`
     /// in each datagram of a snapshot, with that datagram's index and the
     /// snapshot's count (osc-contract `STATE_GENERATION`).
-    #[serde(rename = "state:generation")]
     StateGeneration {
         generation: i32,
         full: bool,
@@ -386,73 +318,57 @@ pub enum OscEvent {
         parts: u32,
     },
     /// `/state/control_error`: a control this client sent was not applied.
-    #[serde(rename = "state:control_error")]
     StateControlError {
         address: String,
         code: String,
         message: String,
     },
-    #[serde(rename = "state:realtime:master_gain")]
     StateRealtimeMasterGain {
         value: f64,
         seq: i32,
     },
-    #[serde(rename = "state:realtime:speaker_gain")]
     StateRealtimeSpeakerGain {
         id: String,
         value: f64,
         seq: i32,
     },
-    #[serde(rename = "state:latency")]
     StateLatency {
         value: f64,
     },
-    #[serde(rename = "state:latency:instant")]
     StateLatencyInstant {
         value: f64,
     },
-    #[serde(rename = "state:latency:target")]
     StateLatencyTarget {
         value: f64,
     },
-    #[serde(rename = "state:latency:target_requested")]
     StateLatencyTargetRequested {
         value: f64,
     },
-    #[serde(rename = "state:diag:schema")]
     StateDiagSchema {
         value: String,
     },
-    #[serde(rename = "state:diag:values")]
     StateDiagValues {
         value: String,
     },
-    #[serde(rename = "state:object_generators")]
     StateObjectGenerators {
         value: String,
     },
-    #[serde(rename = "state:phantom")]
     StatePhantom {
         value: String,
     },
-    #[serde(rename = "state:options_schema")]
     StateOptionsSchema {
         value: String,
     },
-    #[serde(rename = "state:host_options")]
     StateHostOptions {
         value: String,
     },
-    #[serde(rename = "state:decode_time_ms")]
     StateDecodeTimeMs {
         value: f64,
     },
-    #[serde(rename = "state:render_time_ms")]
     StateRenderTimeMs {
         value: f64,
     },
     /// The box sources must sit in to be heard, as the renderer clamped it.
-    #[serde(rename = "state:source_bounds")]
     StateSourceBounds {
         enabled: bool,
         min: [f32; 3],
@@ -461,10 +377,8 @@ pub enum OscEvent {
     /// Whether the renderer mutes everything that is not moving, and how long
     /// an object still moves after its last move (absent from a renderer that
     /// predates the hold).
-    #[serde(rename = "state:mute_static_objects")]
     StateMuteStaticObjects {
         on: bool,
-        #[serde(rename = "holdMs", skip_serializing_if = "Option::is_none")]
         hold_ms: Option<f32>,
     },
     /// Where the object test's source is right now, orbit and clamp applied.
@@ -477,159 +391,123 @@ pub enum OscEvent {
         peak_dbfs: f64,
         rms_dbfs: f64,
     },
-    #[serde(rename = "state:crossover_time_ms")]
     StateCrossoverTimeMs {
         value: f64,
     },
-    #[serde(rename = "state:write_time_ms")]
     StateWriteTimeMs {
         value: f64,
     },
-    #[serde(rename = "state:frame_duration_ms")]
     StateFrameDurationMs {
         value: f64,
     },
-    #[serde(rename = "state:resample_ratio")]
     StateResampleRatio {
         value: f64,
     },
-    #[serde(rename = "state:render:bridge_path")]
     StateRenderBridgePath {
         value: String,
     },
-    #[serde(rename = "state:render:config_path")]
     StateRenderConfigPath {
         value: String,
     },
-    #[serde(rename = "state:render:config_status")]
     StateRenderConfigStatus {
         value: String,
     },
-    #[serde(rename = "state:render:version")]
     StateRenderVersion {
         value: String,
     },
     StateRenderExecutable {
         value: String,
     },
-    #[serde(rename = "state:render:abi")]
     StateRenderAbi {
         value: String,
     },
-    #[serde(rename = "state:render:bridge_api")]
     StateRenderBridgeApi {
         value: String,
     },
-    #[serde(rename = "state:render:bridge_error")]
     StateRenderBridgeError {
         value: String,
     },
     /// JSON: the bridges asked for, then each one loaded or failed.
-    #[serde(rename = "state:render:bridges")]
     StateRenderBridges {
         value: String,
     },
-    #[serde(rename = "state:input_pipe")]
     StateInputPipe {
         value: String,
     },
     /// JSON describing the object test's clip, or its refusal. Passed straight
     /// through: the shape belongs to the renderer, and re-modelling it here
     /// would be one more place to update when a field is added.
-    #[serde(rename = "state:object_test:clip")]
     StateObjectTestClip {
         value: String,
     },
-    #[serde(rename = "state:osc:metering")]
     StateOscMetering {
         enabled: bool,
     },
-    #[serde(rename = "state:osc:diag")]
     StateOscDiag {
         enabled: bool,
     },
-    #[serde(rename = "state:render_evaluation:object_size_intervals")]
     StateRenderEvaluationObjectSizeIntervals {
         value: u32,
     },
-    #[serde(rename = "state:log_level")]
     StateLogLevel {
         value: String,
     },
-    #[serde(rename = "log")]
     Log {
         entry: LogEntry,
     },
-    #[serde(rename = "state:render_evaluation:cartesian:x_size")]
     StateRenderEvaluationCartesianXSize {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:cartesian:y_size")]
     StateRenderEvaluationCartesianYSize {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:cartesian:z_size")]
     StateRenderEvaluationCartesianZSize {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:cartesian:z_neg_size")]
     StateRenderEvaluationCartesianZNegSize {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:polar:azimuth_resolution")]
     StateRenderEvaluationPolarAzimuthResolution {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:polar:elevation_resolution")]
     StateRenderEvaluationPolarElevationResolution {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:polar:distance_res")]
     StateRenderEvaluationPolarDistanceRes {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:polar:distance_max")]
     StateRenderEvaluationPolarDistanceMax {
         value: f64,
     },
-    #[serde(rename = "state:render_evaluation:position_interpolation")]
     StateRenderEvaluationPositionInterpolation {
         enabled: bool,
     },
-    #[serde(rename = "state:vbap:allow_negative_z")]
     StateVbapAllowNegativeZ {
         enabled: bool,
     },
-    #[serde(rename = "state:speakers:recomputing")]
     StateSpeakersRecomputing {
         enabled: bool,
     },
-    #[serde(rename = "state:speakers:recompute_error")]
     StateSpeakersRecomputeError {
         message: String,
     },
-    #[serde(rename = "state:backend:file:content")]
     StateBackendFileContent {
         backend: String,
         key: String,
         name: String,
         content: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
-    #[serde(rename = "state:backend:file:list")]
     StateBackendFileList {
         backend: String,
         json: String,
     },
     /// The files of one of the engine's stores (`hrtf`, `filters`, `clips`).
-    #[serde(rename = "state:file:list")]
     StateFileList {
         store: String,
         json: String,
     },
     /// How an upload into a store ended: `status` is `stored` or `error`.
-    #[serde(rename = "state:file:upload")]
     StateFileUpload {
         store: String,
         name: String,
@@ -638,19 +516,15 @@ pub enum OscEvent {
         /// The id the uploader gave it at `begin`, echoed (empty if none).
         id: String,
     },
-    #[serde(rename = "state:backend:file:error")]
     StateBackendFileError {
         backend: String,
         key: String,
         message: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
-    #[serde(rename = "state:config:save_error")]
     StateConfigSaveError {
         message: String,
     },
-    #[serde(rename = "state:config:saved")]
     StateConfigSaved {
         saved: bool,
     },
