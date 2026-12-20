@@ -54,13 +54,19 @@ impl OrbitCamera {
     }
 
     pub fn view(&self) -> Mat4 {
-        Mat4::look_at_rh(self.eye(), self.target, Vec3::Y)
+        glam::camera::rh::view::look_at_mat4(self.eye(), self.target, Vec3::Y)
     }
 
     /// Projection with the lens shift applied (`camera.setViewOffset`):
     /// `x_ndc -= 2·panX/W`, `y_ndc += 2·panY/H`.
     pub fn proj(&self, aspect: f32, viewport_points: [f32; 2]) -> Mat4 {
-        let p = Mat4::perspective_rh(self.fov_y, aspect.max(1e-3), Self::NEAR, Self::FAR);
+        // wgpu clip space: right-handed view, depth in [0, 1], Y up.
+        let p = glam::camera::rh::proj::directx::perspective(
+            self.fov_y,
+            aspect.max(1e-3),
+            Self::NEAR,
+            Self::FAR,
+        );
         let shift = Mat4::from_translation(Vec3::new(
             -2.0 * self.pan[0] / viewport_points[0].max(1.0),
             2.0 * self.pan[1] / viewport_points[1].max(1.0),
