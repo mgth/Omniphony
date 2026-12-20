@@ -277,8 +277,8 @@ struct ResolvedLayout {
 }
 
 /// The layout the real engine would start on: the host's explicit file, else
-/// the section's ([`section_start_layout`]). A file that does not load is logged and
-/// skipped rather than fatal: this runtime exists to report the bridge error,
+/// the section's. A file that does not load is logged and skipped rather than
+/// fatal: this runtime exists to report the bridge error,
 /// and the host's normal start reports the layout error once a bridge loads.
 /// The 7.1.4 shown for a file that did not load over a section that embeds
 /// no layout stands in for it (`SubstituteLayout`); a section's own layout
@@ -818,12 +818,11 @@ mod handoff_tests {
             // A link that loads plays as the section's; one that does not
             // leaves 7.1.4 as its stand-in, never saved over the link.
             let substitute = runtime.control().layout_substitute();
-            assert_eq!(
-                substitute.and_then(|s| s.link),
-                (link != linked).then(|| link.clone()),
-                "{}",
-                link.display()
-            );
+            if link == linked {
+                assert!(substitute.is_none(), "{substitute:?}");
+            } else {
+                assert_eq!(substitute.and_then(|s| s.link), Some(link.clone()));
+            }
             let (renderer, _) = runtime.into_parts();
             assert_eq!(renderer.num_speakers(), speakers, "{}", link.display());
             renderer::config::clear_live_overlay_cache(&path);
