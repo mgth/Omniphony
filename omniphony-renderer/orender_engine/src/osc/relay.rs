@@ -151,7 +151,10 @@ fn check_message(msg: &OscMessage, role: Role, checks: &RelayChecks, top: bool) 
     }
     if matches!(
         addr,
-        osc_contract::PAIR_BEGIN | osc_contract::PAIR_LIST | osc_contract::PAIR_REVOKE
+        osc_contract::PAIR_BEGIN
+            | osc_contract::PAIR_LIST
+            | osc_contract::PAIR_REVOKE
+            | osc_contract::PAIR_WITHDRAW
     ) {
         return if top { Verdict::Pairing } else { Verdict::Drop };
     }
@@ -795,6 +798,14 @@ mod tests {
                 encode(osc_contract::PAIR_BEGIN, vec![s("x"), s("admin")]),
                 encode(osc_contract::PAIR_LIST, vec![]),
                 encode(osc_contract::PAIR_REVOKE, vec![s("x")]),
+                encode(
+                    osc_contract::PAIR_WITHDRAW,
+                    vec![s("x"), s("ABCD-EFGH-JKLM")],
+                ),
+                encode(
+                    osc_contract::PAIR_WITHDRAW,
+                    vec![s("x"), s("code"), OscType::Int(3)],
+                ),
             ] {
                 assert_eq!(check(&pairing, role, &checks), Verdict::Pairing);
             }
@@ -851,14 +862,17 @@ mod tests {
             }),
         ]);
         assert!(dropped(&check(&hidden, Role::Admin, &checks)));
-        assert!(
-            dropped(&check(
-                &bundle(vec![gain.clone(), pair]),
-                Role::Admin,
-                &checks
-            )),
-            "pairing inside a bundle is dropped, not answered"
-        );
+        let withdraw = message(osc_contract::PAIR_WITHDRAW, vec![s("x"), s("code")]);
+        for pair in [pair, withdraw] {
+            assert!(
+                dropped(&check(
+                    &bundle(vec![gain.clone(), pair]),
+                    Role::Admin,
+                    &checks
+                )),
+                "pairing inside a bundle is dropped, not answered"
+            );
+        }
         for relay in [
             message(osc_contract::RELAY_SESSION, vec![s("admin"), s("x")]),
             message(osc_contract::RELAY_SESSION_REVOKED, vec![OscType::Long(1)]),

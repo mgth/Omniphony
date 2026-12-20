@@ -255,10 +255,10 @@ that deletes the old code. `main` stays buildable throughout.
 
 ## 6. Phase 0 outcome (2026-10-01)
 
-Reports are in [`docs/resampling-rework/`](resampling-rework/). Throwaway code
+Reports are in [`docs/resampling-rework/`](../resampling-rework/). Throwaway code
 is in `spikes/`, standalone and outside the cargo workspace.
 
-### 6.1 S1 — `own` clock: PipeWire timer driver + follower sink ([report](resampling-rework/spike-s1-own-clock.md))
+### 6.1 S1 — `own` clock: PipeWire timer driver + follower sink ([report](../resampling-rework/spike-s1-own-clock.md))
 
 **Decision.** orender creates its own timer driver: `spa-node-factory` →
 `support.node.driver`, `clock.id = monotonic`, `priority.driver = 0`, and a
@@ -283,7 +283,7 @@ follower: `RT_PROCESS`, `node.always-process = true`, no `DRIVER` flag.
 - **Rejected options:** null-audio-sink (cannot carry IEC958). The app-filled
   driver (option a) works but is fragile; it is kept as a fallback.
 
-### 6.2 S2 — output timestamps and D-rate estimation ([report](resampling-rework/spike-s2-output-timestamps.md))
+### 6.2 S2 — output timestamps and D-rate estimation ([report](../resampling-rework/spike-s2-output-timestamps.md))
 
 **PipeWire.**
 - `pw_stream_get_time_n` per callback gives `now`, `ticks`, `delay`,
@@ -309,7 +309,7 @@ latencies, and ASIO timestamps are 1 ms coarse. Phase 3 needs a small
 cpal/asio-sys patch or thin native adapters. Hardware verification on
 Windows and macOS is still to do.
 
-### 6.3 S3 — in-house polyphase resampler ([report](resampling-rework/spike-s3-resampler.md))
+### 6.3 S3 — in-house polyphase resampler ([report](../resampling-rework/spike-s3-resampler.md))
 
 **Decision.** Replace rubato.
 
@@ -337,7 +337,7 @@ Windows and macOS is still to do.
   tone.
 - The aarch64 build was checked in the asm but never run.
 
-### 6.4 S4 — sample accounting ([report](resampling-rework/spike-s4-sample-accounting.md))
+### 6.4 S4 — sample accounting ([report](../resampling-rework/spike-s4-sample-accounting.md))
 
 **No path conserves the frame count today**: silent `try_send` drops, the
 bootstrap gate, stream-not-ready, partial-frame pushes that rotate the
@@ -2427,7 +2427,7 @@ box.
 ## 30. A burst carrier on the sink's linear PCM (2026-10-13)
 
 Not a phase of this plan: the receiving end of
-[iamf-transport-plan.md](iamf-transport-plan.md), on this host.
+[iamf-transport-plan.md](../iamf-transport-plan.md), on this host.
 
 - The capture's pump passes the sink's linear PCM through a gate
   (`audio_input::carrier`). PCM that holds IAMF bursts of the private IEC

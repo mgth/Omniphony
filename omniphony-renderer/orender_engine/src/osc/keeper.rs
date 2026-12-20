@@ -30,7 +30,12 @@ pub(crate) enum Keeper {
     /// relays the clients it admits on `relay`; it answers pairing requests
     /// on its standby socket, `standby` on loopback.
     Standby { standby: u16, relay: u16 },
-    /// Nobody this engine can reach: why, told to whoever asks to pair.
+    /// The renderer service, which keeps remote control on this machine
+    /// and is not standing by for this engine: why, and how to start it,
+    /// told to whoever asks to pair.
+    Service(String),
+    /// Nobody: this engine's config gives the listener no address. Why,
+    /// told to whoever asks to pair.
     Nobody(String),
 }
 
@@ -55,7 +60,7 @@ pub(crate) fn keeper(
     if !is_service {
         let service = service();
         if service != RendererService::NotInstalled {
-            return Keeper::Nobody(service_reason(service));
+            return Keeper::Service(service_reason(service));
         }
     }
     if configured {
@@ -231,7 +236,7 @@ mod tests {
     fn with_the_service_installed_only_the_service_opens_one() {
         for service in &STATES[1..] {
             for configured in [false, true] {
-                let Keeper::Nobody(reason) = keeper(None, false, || *service, configured) else {
+                let Keeper::Service(reason) = keeper(None, false, || *service, configured) else {
                     panic!("{service:?}: a player's engine opened a listener");
                 };
                 assert!(
@@ -251,7 +256,7 @@ mod tests {
             );
         }
         let reason = |service| match keeper(None, false, || service, true) {
-            Keeper::Nobody(reason) => reason,
+            Keeper::Service(reason) => reason,
             other => panic!("{other:?}"),
         };
         let stopped = reason(RendererService::Stopped);

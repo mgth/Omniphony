@@ -252,14 +252,7 @@ fn resolve_evaluation_table_mode(
             let z_neg_cells = params
                 .evaluation_cartesian_z_neg_size
                 .unwrap_or(vbap_cartesian_defaults.z_neg_size as usize);
-            if x_cells < 1 || y_cells < 1 || z_cells < 1 {
-                bail!(
-                    "Invalid cartesian VBAP cell count: x={}, y={}, z+={} (each must be >= 1)",
-                    x_cells,
-                    y_cells,
-                    z_cells
-                );
-            }
+            check_cartesian_cells(x_cells, y_cells, z_cells)?;
             VbapTableMode::Cartesian {
                 x_size: x_cells + 1,
                 y_size: y_cells + 1,
@@ -269,6 +262,20 @@ fn resolve_evaluation_table_mode(
         }
     };
     Ok((vbap_table_mode, vbap_allow_negative_z))
+}
+
+/// The cell counts a Cartesian table is built with: at least one along each
+/// axis (none below the floor is fine).
+fn check_cartesian_cells(x_cells: usize, y_cells: usize, z_cells: usize) -> Result<()> {
+    if x_cells < 1 || y_cells < 1 || z_cells < 1 {
+        bail!(
+            "Invalid cartesian VBAP cell count: x={}, y={}, z+={} (each must be >= 1)",
+            x_cells,
+            y_cells,
+            z_cells
+        );
+    }
+    Ok(())
 }
 
 /// Build a fully-configured [`SpatialRenderer`] from `params` and the bridge's
@@ -693,11 +700,18 @@ pub struct HostStateSeed<'a> {
     /// The config file the host runs on: its path and load status (About),
     /// its profiles view, and where Save writes.
     pub config_path: Option<&'a std::path::Path>,
-    /// The render section the host resolved (the file, live-handoff sidecar
-    /// included, plus the host's own overrides).
-    pub render_cfg: Option<&'a RenderConfig>,
+    /// The config the host runs: the file, or the live handoff it restored
+    /// in its place, with the host's own overrides folded into its render
+    /// section. The one source of the settings seeded, the profiles view and
+    /// the load status, as for [`crate::engine::Engine::from_host`]. `None` is
+    /// a host on the built-in defaults.
+    pub config: Option<&'a renderer::config::Config>,
+    /// `config` carries the unsaved state of a live handoff (a clean
+    /// handoff, which only says which profile ran, does not): what runs is
+    /// unsaved.
+    pub live_restored: bool,
     /// The bridge paths the host itself was asked for (CLI flags, the C
-    /// config's field); the config's own come from `render_cfg`.
+    /// config's field); the config's own come from `config`.
     pub requested_bridge_paths: &'a [std::path::PathBuf],
     /// This host's monitoring cadence fallback, meter then diag, in Hz.
     pub cadence_defaults_hz: (f32, f32),
@@ -708,43 +722,78 @@ pub struct HostStateSeed<'a> {
 /// the unsaved mark of a restored live handoff, the cadence fallback and the
 /// runtime seed ([`seed_runtime_state_from_render_config`]).
 ///
-/// Shared by the CLI's render bootstrap and the no-bridge runtime of both
-/// hosts ([`crate::degraded::NoBridgeRuntime`]), so a renderer that came up
-/// without a decoder publishes — and saves — the same state as one that did.
+/// The no-bridge runtime of both hosts ([`crate::degraded::NoBridgeRuntime`])
+/// records it, so a renderer that came up without a decoder publishes — and
+/// saves — the same state as one that did ([`crate::engine::Engine::from_host`]).
+/// Like the engine, it takes the settings, the unsaved mark, the load status
+/// and the profiles view from the one config the host loaded, never from a
+/// second look at the path: the handoff cached for a path can change between
+/// a host's load and this call (another start in the process consuming a
+/// newer one, a Save clearing it), and a host that read the file before an
+/// instance handed its state over must not run one and publish the other.
 pub fn seed_host_state(control: &RendererControl, seed: &HostStateSeed<'_>) {
+    let render_cfg = seed.config.and_then(|config| config.render.as_ref());
     record_bridge_paths(
         control,
         seed.requested_bridge_paths,
-        &seed
-            .render_cfg
-            .map(RenderConfig::bridges)
-            .unwrap_or_default(),
+        &render_cfg.map(RenderConfig::bridges).unwrap_or_default(),
     );
-    record_input_path(control, seed.render_cfg);
+    record_input_path(control, render_cfg);
+    // State restored from a live-handoff sidecar is by definition unsaved.
+    if seed.live_restored {
+        control.mark_dirty();
+    }
     if let Some(path) = seed.config_path {
-        // State restored from a live-handoff sidecar is by definition unsaved.
-        if renderer::config::live_overlay_active(path) {
-            control.mark_dirty();
-        }
         control.set_config_path(path.to_path_buf());
         // Whether the config actually loaded, so Studio's About can compare
-        // hosts; `render_cfg` can't tell, `load_or_default` collapses a
-        // missing or broken file into defaults. A restored sidecar that was
+        // hosts; the config can't tell, `load_or_default` collapses a
+        // missing or broken file into defaults. A restored handoff that was
         // the previous instance's fallback keeps parse_error.
-        control.set_config_status(Some(
-            renderer::config::boot_load_status(path)
-                .as_str()
-                .to_string(),
-        ));
+        let status = match seed.config {
+            Some(config) => renderer::config::live_load_status(path, config, seed.live_restored),
+            None => renderer::config::Config::load_status(path),
+        };
+        control.set_config_status(Some(status.as_str().to_string()));
         // Client-visible profiles view (active name + list); see
-        // docs/config-profiles.md.
-        control.set_profiles_info(renderer::config::Config::load_or_default(path).profiles_info());
+        // docs/config-profiles.md. The config's, as the engine publishes it
+        // (a restored handoff is built over the file, with the handed-over
+        // profile active); a host without one runs the built-in defaults.
+        control.set_profiles_info(
+            seed.config
+                .map(renderer::config::Config::profiles_info)
+                .unwrap_or_else(|| renderer::config::Config::default().profiles_info()),
+        );
     }
     // Declared before the seed, which falls back to it; a later profile
     // switch, which replays the same seed, falls back to it too.
     let (meter_hz, diag_hz) = seed.cadence_defaults_hz;
     control.set_cadence_defaults_hz(meter_hz, diag_hz);
-    seed_runtime_state_from_render_config(control, seed.render_cfg);
+    seed_runtime_state_from_render_config(control, render_cfg);
+}
+
+/// The checks a render section has to pass before it replaces a running
+/// engine's ([`apply_render_config_live`]): a malformed room or distance
+/// model fails it, as it fails a build, and so does a Cartesian grid size a
+/// table cannot be built with, unless the section picks the polar table: a
+/// build whose table resolves to Cartesian, the bridge's preference included,
+/// refuses it ([`resolve_evaluation_table_mode`]). A switch, a resume and a
+/// reload run them before they change anything, so a section that would fail
+/// is refused whole rather than half-applied under its name, or committed as
+/// the profile the next start fails on.
+pub fn check_render_config(render_cfg: &RenderConfig) -> Result<()> {
+    let params = SpatialRendererParams::from_render_config(Some(render_cfg));
+    parse_room_ratio(&params)?;
+    DistanceModel::from_str(&params.vbap_distance_model)
+        .map_err(|e| anyhow!("Invalid distance model: {}", e))?;
+    if params.render_evaluation_mode != Some(EvalMode::Polar) {
+        // An absent size is the bridge's: not the section's to answer for.
+        check_cartesian_cells(
+            params.evaluation_cartesian_x_size.unwrap_or(1),
+            params.evaluation_cartesian_y_size.unwrap_or(1),
+            params.evaluation_cartesian_z_size.unwrap_or(1),
+        )?;
+    }
+    Ok(())
 }
 
 /// Re-apply a render config to a RUNNING engine — the live profile switch
@@ -757,13 +806,8 @@ pub fn apply_render_config_live(
     control: &RendererControl,
     render_cfg: &RenderConfig,
 ) -> Result<()> {
+    check_render_config(render_cfg)?;
     let params = SpatialRendererParams::from_render_config(Some(render_cfg));
-    // A malformed room or distance model fails the switch, as it fails a
-    // build; both are declared options, reset and seeded with the others
-    // below.
-    parse_room_ratio(&params)?;
-    DistanceModel::from_str(&params.vbap_distance_model)
-        .map_err(|e| anyhow!("Invalid distance model: {}", e))?;
     {
         let mut live = control.live.write();
         // Absent-means-default first: the shared seeds below only assign the
@@ -808,6 +852,74 @@ pub fn apply_render_config_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mgth/Omniphony#1083, review round 8: a section the switch preflight
+    /// accepts is one a start can build, its table resolving to Cartesian
+    /// (the bridge's preference, here) or not; a polar one keeps its
+    /// Cartesian keys, which it never builds with, whatever they are.
+    #[test]
+    fn the_preflight_accepts_only_a_grid_a_start_builds() {
+        let defaults = bridge_api::RVbapCartesianDefaults {
+            x_size: 9,
+            y_size: 9,
+            z_size: 5,
+            z_neg_size: 0,
+            allow_negative_z: true,
+        };
+        for mode in [
+            None,
+            Some("precomputed_cartesian"),
+            Some("realtime"),
+            Some("auto"),
+        ] {
+            for (x, y, z, z_neg) in [
+                (0, 9, 5, 0),
+                (9, 0, 5, 0),
+                (9, 9, 0, 0),
+                (9, 9, 5, 0),
+                (1, 1, 1, 0),
+            ] {
+                let section = RenderConfig {
+                    render_evaluation_mode: mode.map(str::to_string),
+                    evaluation_cartesian_x_size: Some(x),
+                    evaluation_cartesian_y_size: Some(y),
+                    evaluation_cartesian_z_size: Some(z),
+                    evaluation_cartesian_z_neg_size: Some(z_neg),
+                    ..RenderConfig::default()
+                };
+                let params = SpatialRendererParams::from_render_config(Some(&section));
+                let starts = resolve_evaluation_table_mode(
+                    &params,
+                    defaults,
+                    bridge_api::RVbapTableMode::Cartesian,
+                )
+                .is_ok();
+                assert_eq!(
+                    check_render_config(&section).is_ok(),
+                    starts,
+                    "{mode:?} {x} {y} {z}"
+                );
+                assert_eq!(starts, x > 0 && y > 0 && z > 0, "{mode:?} {x} {y} {z}");
+            }
+        }
+        let polar = RenderConfig {
+            render_evaluation_mode: Some("precomputed_polar".into()),
+            evaluation_cartesian_x_size: Some(0),
+            ..RenderConfig::default()
+        };
+        check_render_config(&polar).expect("a polar section");
+        // A grid that follows the bridge reads none of the keys, at a start
+        // as here.
+        let bridge = RenderConfig {
+            evaluation_grid: Some("bridge".into()),
+            evaluation_cartesian_x_size: Some(0),
+            ..RenderConfig::default()
+        };
+        check_render_config(&bridge).expect("a grid that follows the bridge");
+        let params = SpatialRendererParams::from_render_config(Some(&bridge));
+        resolve_evaluation_table_mode(&params, defaults, bridge_api::RVbapTableMode::Cartesian)
+            .expect("its start");
+    }
 
     fn test_renderer() -> renderer::spatial_renderer::SpatialRenderer {
         let params = SpatialRendererParams::from_render_config(None);
@@ -960,11 +1072,16 @@ mod tests {
             input_pipe: Some(std::path::PathBuf::from("/tmp/orender.pipe")),
             ..Default::default()
         };
+        let config = renderer::config::Config {
+            render: Some(cfg),
+            ..Default::default()
+        };
         seed_host_state(
             &control,
             &HostStateSeed {
                 config_path: None,
-                render_cfg: Some(&cfg),
+                config: Some(&config),
+                live_restored: false,
                 requested_bridge_paths: &[],
                 cadence_defaults_hz: (10.0, 10.0),
             },

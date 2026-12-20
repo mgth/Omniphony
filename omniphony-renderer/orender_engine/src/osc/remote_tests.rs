@@ -224,6 +224,15 @@ impl Bench {
     /// As [`Bench::new`], with the config directory filled by `prepare`
     /// before the engine opens its listener.
     fn prepared(tag: &str, prepare: impl FnOnce(&std::path::Path)) -> Self {
+        Self::built(tag, true, prepare)
+    }
+
+    /// An engine whose config sets no `render.remote_control_port`.
+    fn without_listener(tag: &str) -> Self {
+        Self::built(tag, false, |_| {})
+    }
+
+    fn built(tag: &str, remote: bool, prepare: impl FnOnce(&std::path::Path)) -> Self {
         let dir = std::env::temp_dir().join(format!("remote-tests-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -231,7 +240,7 @@ impl Bench {
         let control = fixture_control();
         let mut sender = test_sender();
         sender.attach_renderer_control(Arc::clone(&control));
-        sender.set_remote_control(Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
+        sender.set_remote_control(remote.then(|| SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
         sender.set_remote_control_dir(dir.clone());
         // Both transports: the local client connects over the stream one.
         let port = listen_on_both(
@@ -413,6 +422,11 @@ fn a_paired_administrator_controls_the_engine_but_never_its_bridges() {
 
     let reply = bench.ask(osc_contract::PAIR_LIST, vec![]);
     assert_eq!(reply["clients"][0]["name"], "tablet", "{reply}");
+    // A test is never the Windows service.
+    assert_eq!(reply["service"], false, "{reply}");
+    assert_eq!(reply["instance"], bench.sender.instance_epoch, "{reply}");
+    // A paired engine's answers say nothing of a listener that is off.
+    assert!(reply.get("listener").is_none(), "{reply}");
 
     // Revoking the client ends its connections and its token.
     let reply = bench.ask(osc_contract::PAIR_REVOKE, vec![s("tablet")]);
@@ -424,6 +438,132 @@ fn a_paired_administrator_controls_the_engine_but_never_its_bridges() {
         late.next().map(|m| m.addr),
         Some(osc_contract::AUTH_REFUSED.to_string())
     );
+    drop(bench);
+}
+
+/// A waiting code is taken back by naming it, and nothing else goes with
+/// it: not a code for the name made since, not a client paired under the
+/// name, and not one that used the code first.
+#[test]
+fn withdrawing_a_code_takes_back_that_code_alone() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("withdraw");
+    let begin = |bench: &mut Bench, name: &str| {
+        let reply = bench.ask(osc_contract::PAIR_BEGIN, vec![s(name), s("viewer")]);
+        assert_eq!(reply["ok"], true, "{reply}");
+        let port = reply["port"].as_u64().unwrap() as u16;
+        let fingerprint = reply["fingerprint"].as_str().unwrap().to_string();
+        (
+            reply["code"].as_str().unwrap().to_string(),
+            port,
+            fingerprint,
+        )
+    };
+    let withdraw = |bench: &mut Bench, name: &str, code: &str| {
+        let reply = bench.ask(osc_contract::PAIR_WITHDRAW, vec![s(name), s(code)]);
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply
+    };
+    let names = |reply: &serde_json::Value| -> Vec<String> {
+        reply["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|client| client["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // A code replaced by a newer one for the name is not waiting; the newer
+    // one is, and nothing else is.
+    let (first, port, fingerprint) = begin(&mut bench, "tablet");
+    let (second, ..) = begin(&mut bench, "tablet");
+    assert_eq!(withdraw(&mut bench, "tablet", &first)["withdrawn"], false);
+    assert_eq!(withdraw(&mut bench, "phone", &second)["withdrawn"], false);
+    assert_eq!(withdraw(&mut bench, "tablet", &second)["withdrawn"], true);
+    let mut late = tls_connect(port, &fingerprint);
+    late.send(osc_contract::PAIR, vec![s(&second)]);
+    assert_eq!(
+        late.next().map(|m| m.addr),
+        Some(osc_contract::AUTH_REFUSED.to_string()),
+        "a withdrawn code pairs nobody"
+    );
+
+    // A code for a paired name, withdrawn: the client stays, connected.
+    let (mut phone, ..) = bench.pair("phone", "viewer");
+    let (again, ..) = begin(&mut bench, "phone");
+    let reply = withdraw(&mut bench, "phone", &again);
+    assert_eq!(reply["withdrawn"], true, "{reply}");
+    assert_eq!(names(&reply), ["phone"]);
+    assert!(refusals(&mut phone).is_empty(), "the phone is still in");
+
+    // A code used first: it no longer waits, and the client it paired stays.
+    let (used, ..) = begin(&mut bench, "laptop");
+    let mut laptop = tls_connect(port, &fingerprint);
+    laptop.send(osc_contract::PAIR, vec![s(&used)]);
+    assert_eq!(
+        laptop.next().map(|m| m.addr),
+        Some(osc_contract::PAIR_TOKEN.to_string())
+    );
+    assert_eq!(
+        laptop.next().map(|m| m.addr),
+        Some(osc_contract::AUTH_OK.to_string())
+    );
+    let reply = withdraw(&mut bench, "laptop", &used);
+    assert_eq!(reply["withdrawn"], false, "{reply}");
+    assert!(names(&reply).contains(&"laptop".to_string()), "{reply}");
+    assert!(refusals(&mut laptop).is_empty(), "the laptop is still in");
+    drop(bench);
+}
+
+/// A request meant for another engine instance (one that took the control
+/// port after the one a client read) is refused and changes nothing; one
+/// meant for this instance, or naming none, is carried out.
+#[test]
+fn a_request_meant_for_another_instance_changes_nothing() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("instance");
+    let instance = bench.sender.instance_epoch;
+    let other = OscType::Int(instance.wrapping_add(1));
+    let (mut tablet, ..) = bench.pair("tablet", "viewer");
+    let reply = bench.ask(osc_contract::PAIR_REVOKE, vec![s("tablet"), other.clone()]);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["instance"], instance, "{reply}");
+    let reply = bench.ask(
+        osc_contract::PAIR_BEGIN,
+        vec![s("phone"), s("viewer"), other],
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply.get("code").is_none(), "{reply}");
+    assert!(refusals(&mut tablet).is_empty(), "the tablet is still in");
+    // A code says whether it replaces a client paired under its name.
+    let reply = bench.ask(osc_contract::PAIR_BEGIN, vec![s("tablet"), s("viewer")]);
+    assert_eq!(reply["replaces"], true, "{reply}");
+    let reply = bench.ask(
+        osc_contract::PAIR_REVOKE,
+        vec![s("tablet"), OscType::Int(instance)],
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(
+        tablet.is_disconnected(),
+        "revoked on the engine it was meant for"
+    );
+
+    // A withdrawal meant for another instance leaves the code waiting.
+    let reply = bench.ask(osc_contract::PAIR_BEGIN, vec![s("phone"), s("viewer")]);
+    assert_eq!(reply["replaces"], false, "{reply}");
+    let code = reply["code"].as_str().unwrap().to_string();
+    let other = OscType::Int(instance.wrapping_add(1));
+    let reply = bench.ask(
+        osc_contract::PAIR_WITHDRAW,
+        vec![s("phone"), s(&code), other.clone()],
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    // The instance is the last argument: an integer before it is not.
+    let reply = bench.ask(
+        osc_contract::PAIR_WITHDRAW,
+        vec![s("phone"), s(&code), other, OscType::Int(instance)],
+    );
+    assert_eq!(reply["withdrawn"], true, "the code still waited: {reply}");
     drop(bench);
 }
 
@@ -748,6 +888,8 @@ fn a_pairing_request_is_told_why_the_listener_is_off() {
     });
     let reply = bench.ask(osc_contract::PAIR_LIST, vec![]);
     assert_eq!(reply["ok"], false);
+    // The port is set: a client does not advise setting it.
+    assert_eq!(reply["listener"], "failed", "{reply}");
     let error = reply["error"].as_str().unwrap();
     assert!(
         error.contains("the authenticated listener is off")
@@ -774,6 +916,72 @@ fn a_pairing_request_is_told_why_the_listener_is_off() {
             & 0o777,
         0
     );
+    drop(bench);
+}
+
+/// A player's engine on a machine whose renderer service keeps remote
+/// control, and does not stand by for it, tells a client to start the
+/// service: `failed`, never to set a port, whatever its own config says;
+/// an engine whose config gives no address says `unconfigured`.
+#[test]
+fn a_pairing_refusal_advises_the_service_or_the_config() {
+    use super::keeper::{Keeper, service_reason};
+    let msg = OscMessage {
+        addr: osc_contract::PAIR_LIST.into(),
+        args: vec![],
+    };
+    let answer = |keeper| {
+        super::pairing_answer(
+            &msg,
+            runtime_control::remote_policy::Role::Local,
+            Err(&super::listener_off(keeper)),
+        )
+    };
+    for service in [
+        sys::RendererService::Stopped,
+        sys::RendererService::Running,
+        sys::RendererService::Unknown,
+    ] {
+        let reply = answer(Keeper::Service(service_reason(service)));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["listener"], "failed", "{service:?}: {reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("needs it running"),
+            "{reply}"
+        );
+    }
+    let reply = answer(Keeper::Nobody("set render.remote_control_port".into()));
+    assert_eq!(reply["listener"], "unconfigured", "{reply}");
+}
+
+/// An engine whose config asks for no listener says so in words a client
+/// can act on, and every answer names the engine's instance, refusals
+/// included: a client tells it from an engine that takes the port after it.
+#[test]
+fn a_pairing_request_says_the_listener_is_not_set_and_names_the_engine() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::without_listener("unset");
+    let instance = bench.sender.instance_epoch;
+    for (addr, args) in [
+        (osc_contract::PAIR_LIST, vec![]),
+        (osc_contract::PAIR_BEGIN, vec![s("tablet"), s("viewer")]),
+        (osc_contract::PAIR_REVOKE, vec![s("tablet")]),
+    ] {
+        let reply = bench.ask(addr, args);
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["listener"], "unconfigured", "{reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("remote_control_port"),
+            "{reply}"
+        );
+        assert_eq!(reply["instance"], instance, "{reply}");
+    }
     drop(bench);
 }
 
@@ -2533,6 +2741,148 @@ fn a_standby_relays_to_the_address_the_player_listens_on() {
     assert_eq!(relay_address(lan, Some(lan)), Ipv4Addr::LOCALHOST);
 }
 
+/// The player's engine answers for itself the pairing requests it passes
+/// on: Studio reads one engine's list and acts on that engine. Its answers
+/// name its own instance, not the standby's; a request naming the instance
+/// it was meant for goes on when that is the player's engine, without the
+/// argument (the standby is another instance), and is refused by the
+/// player's engine itself when it names another, with nothing changed; and
+/// withdrawing a code goes on like the other requests.
+#[test]
+fn a_players_engine_answers_for_itself_the_pairing_it_passes_on() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = HandoverReset;
+    sys::shutdown::set_yieldable(true);
+    let _ = sys::shutdown::take_standby_request();
+    let mut bench = Bench::new("relay-pairing-instance");
+    let port = bench.port;
+    let standby_instance = bench.sender.instance_epoch;
+    *super::LOCAL_RX_RELEASE.lock().unwrap() = None;
+    let player = std::thread::spawn(move || {
+        let mut player = test_sender();
+        player.attach_renderer_control(fixture_control());
+        player.start_listener(port, true).unwrap();
+        player
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !sys::shutdown::take_standby_request() {
+        assert!(std::time::Instant::now() < deadline, "asked to yield");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    bench.sender.enter_standby();
+    let player = player.join().unwrap();
+    assert!(super::relayed_by().is_some(), "the standby relays");
+    let instance = player.instance_epoch;
+    assert_ne!(instance, standby_instance, "two engines, two instances");
+    let mine = || OscType::Int(instance);
+    let names = |reply: &serde_json::Value| -> Vec<String> {
+        reply["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let mut studio = local_to(port);
+    let listed = ask_on(&mut studio, osc_contract::PAIR_LIST, vec![mine()]);
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(listed["instance"], instance, "the player's: {listed}");
+
+    // A code, then withdrawn, both meant for the player's engine.
+    let begun = ask_on(
+        &mut studio,
+        osc_contract::PAIR_BEGIN,
+        vec![s("laptop"), s("viewer"), mine()],
+    );
+    assert_eq!(begun["ok"], true, "{begun}");
+    assert_eq!(begun["instance"], instance, "{begun}");
+    let code = begun["code"].as_str().unwrap().to_string();
+    let withdrawn = ask_on(
+        &mut studio,
+        osc_contract::PAIR_WITHDRAW,
+        vec![s("laptop"), s(&code), mine()],
+    );
+    assert_eq!(withdrawn["ok"], true, "{withdrawn}");
+    assert_eq!(withdrawn["withdrawn"], true, "{withdrawn}");
+    assert_eq!(withdrawn["instance"], instance, "{withdrawn}");
+
+    // A client paired through the player's engine; a revocation meant for
+    // another engine (here the standby's own instance) changes nothing.
+    let begun = ask_on(
+        &mut studio,
+        osc_contract::PAIR_BEGIN,
+        vec![s("phone"), s("viewer")],
+    );
+    let _phone = pair_with(&begun, "phone", "viewer");
+    let refused = ask_on(
+        &mut studio,
+        osc_contract::PAIR_REVOKE,
+        vec![s("phone"), OscType::Int(standby_instance)],
+    );
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["error"], super::ANOTHER_INSTANCE, "{refused}");
+    assert_eq!(refused["instance"], instance, "{refused}");
+    let listed = ask_on(&mut studio, osc_contract::PAIR_LIST, vec![]);
+    assert_eq!(names(&listed), vec!["phone".to_string()], "{listed}");
+    let revoked = ask_on(
+        &mut studio,
+        osc_contract::PAIR_REVOKE,
+        vec![s("phone"), mine()],
+    );
+    assert_eq!(revoked["ok"], true, "{revoked}");
+    assert!(names(&revoked).is_empty(), "{revoked}");
+
+    drop(studio);
+    drop(player);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !sys::shutdown::take_resume_request() {
+        assert!(std::time::Instant::now() < deadline, "told to resume");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    bench.sender.resume().unwrap();
+    drop(bench);
+}
+
+/// The standby's answer, passed back by the engine that forwarded the
+/// request, names that engine; an answer that is not a pairing reply's
+/// object is refused, never passed on half read.
+#[test]
+fn a_forwarded_answer_names_the_engine_that_passes_it_on() {
+    let packet = |json: &str| {
+        rosc::encoder::encode(&OscPacket::Message(OscMessage {
+            addr: osc_contract::PAIR_REPLY.into(),
+            args: vec![s(json)],
+        }))
+        .unwrap()
+    };
+    let answer = super::answer_as(&packet(r#"{"ok":true,"instance":1,"clients":[]}"#), 9);
+    assert_eq!(answer["instance"], 9, "{answer}");
+    assert_eq!(answer["ok"], true, "{answer}");
+    for unreadable in [
+        packet(r#""a string""#),
+        packet("not json"),
+        b"\x00garbage".to_vec(),
+    ] {
+        let answer = super::answer_as(&unreadable, 9);
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["instance"], 9, "{answer}");
+    }
+    // Meant for this engine: goes on without the argument; for another:
+    // refused here, naming this one.
+    let ask = |args: Vec<OscType>| OscMessage {
+        addr: osc_contract::PAIR_REVOKE.into(),
+        args,
+    };
+    let sent = super::for_this_instance(ask(vec![s("x"), OscType::Int(9)]), 9).unwrap();
+    assert_eq!(sent.args, vec![s("x")]);
+    let sent = super::for_this_instance(ask(vec![s("x")]), 9).unwrap();
+    assert_eq!(sent.args, vec![s("x")]);
+    let refused = super::for_this_instance(ask(vec![s("x"), OscType::Int(8)]), 9).unwrap_err();
+    assert_eq!(refused["ok"], false);
+    assert_eq!(refused["instance"], 9);
+}
+
 /// The standby that relayed has gone (the renderer service was stopped
 /// while the player plays): a pairing request on the player's engine is
 /// answered with why, in time, and nothing else changes.
@@ -2562,6 +2912,7 @@ fn pairing_on_a_players_engine_says_when_the_standby_is_gone() {
         reply["error"].as_str().unwrap().contains("standing by"),
         "{reply}"
     );
+    assert_eq!(reply["instance"], player.instance_epoch, "{reply}");
     assert!(asked.elapsed() < Duration::from_secs(3), "said at once");
     // Its port is free: the engines started here from now on no longer
     // count on it.
@@ -2610,14 +2961,15 @@ fn forwarded_pairing_answers_keep_the_clients_order() {
     let asks = [osc_contract::PAIR_BEGIN]
         .into_iter()
         .chain([osc_contract::PAIR_LIST; 5]);
-    // Each tagged with its rank, which the stand-in echoes.
+    // Each tagged with its rank, which the stand-in echoes (a text: an
+    // integer last would name an instance).
     for (rank, addr) in asks.enumerate() {
         let msg = OscMessage {
             addr: addr.into(),
-            args: vec![OscType::Int(rank as i32)],
+            args: vec![s(&rank.to_string())],
         };
         // As the dispatcher does with an answer given at once.
-        if let Some(now) = super::forward_pairing(msg, port, src.clone(), Arc::clone(&socket)) {
+        if let Some(now) = super::forward_pairing(msg, port, 7, src.clone(), Arc::clone(&socket)) {
             let bytes = super::pair_reply_packet(&now).unwrap();
             src.send(&socket, &bytes).unwrap();
         }
@@ -2630,16 +2982,16 @@ fn forwarded_pairing_answers_keep_the_clients_order() {
             panic!("a message");
         };
         let reply: serde_json::Value = serde_json::from_str(&text(&reply, 0)).unwrap();
+        assert_eq!(
+            reply["instance"], 7,
+            "named by the engine forwarding: {reply}"
+        );
         heard.push(reply["asked"].as_str().map(str::to_string));
     }
     // The n-th answer is the n-th request's, or its refusal.
     for (rank, answer) in heard.iter().enumerate() {
         if let Some(asked) = answer {
-            assert_eq!(
-                *asked,
-                format!("{:?}", [OscType::Int(rank as i32)]),
-                "{heard:?}"
-            );
+            assert_eq!(*asked, format!("{:?}", [s(&rank.to_string())]), "{heard:?}");
         }
     }
     assert!(heard[0].is_some(), "the begin is forwarded: {heard:?}");

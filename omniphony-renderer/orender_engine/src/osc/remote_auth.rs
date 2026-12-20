@@ -6,7 +6,7 @@
 //!   directory (`remote-identity.pem`). There is no authority: a client pins
 //!   the certificate's fingerprint when it is paired.
 //! - **Pairing.** A client on the engine's machine asks for a one-time code
-//!   ([`RemoteAuth::begin_pairing`]), carried to the new client out of band
+//!   ([`RemoteAuth::begin_code`]), carried to the new client out of band
 //!   with the fingerprint. The new client presents it over TLS and receives
 //!   a long-term token ([`RemoteAuth::pair`]).
 //! - **Clients.** `remote-clients.json` holds each client's name, role and
@@ -351,6 +351,23 @@ pub(crate) struct Client {
     token_hash: String,
 }
 
+/// A code [`RemoteAuth::begin_code`] made. A credential: its `Debug` leaves
+/// the code out.
+pub(crate) struct IssuedCode {
+    pub(crate) code: String,
+    /// A client was paired under the name: once used, the code replaces its
+    /// key.
+    pub(crate) replaces: bool,
+}
+
+impl std::fmt::Debug for IssuedCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedCode")
+            .field("replaces", &self.replaces)
+            .finish_non_exhaustive()
+    }
+}
+
 struct PendingCode {
     code: String,
     name: String,
@@ -585,9 +602,18 @@ impl RemoteAuth {
         Ok(bytes)
     }
 
-    /// A one-time code for a client to be paired as `name` with `role`,
-    /// written `XXXX-XXXX-XXXX`. Asked by a client on the engine's machine.
+    /// [`Self::begin_code`]'s code alone, for the tests.
+    #[cfg(test)]
     pub(crate) fn begin_pairing(&self, name: &str, role: Role) -> Result<String, String> {
+        self.begin_code(name, role).map(|issued| issued.code)
+    }
+
+    /// A one-time code for a client to be paired as `name` with `role`,
+    /// written `XXXX-XXXX-XXXX`, and whether a client was paired under the
+    /// name when it was made: decided under the lock that issues it, so a
+    /// code used meanwhile is not missed. Asked by a client on the engine's
+    /// machine.
+    pub(crate) fn begin_code(&self, name: &str, role: Role) -> Result<IssuedCode, String> {
         if let Some(why) = &self.unusable {
             return Err(format!("the paired clients' file cannot be used: {why}"));
         }
@@ -620,8 +646,8 @@ impl RemoteAuth {
         }
         // The places the others take: a name already paired keeps its own
         // (and a file read with more clients than kept is still refused).
-        let others = Self::places_taken(&state)
-            - usize::from(state.clients.iter().any(|client| client.name == name));
+        let replaces = state.clients.iter().any(|client| client.name == name);
+        let others = Self::places_taken(&state) - usize::from(replaces);
         if others >= MAX_CLIENTS {
             return Err(format!(
                 "{MAX_CLIENTS} clients are paired or waiting to be: revoke one, or pair again a \
@@ -634,7 +660,10 @@ impl RemoteAuth {
             role,
             expires: now + CODE_LIFETIME,
         });
-        Ok(format!("{}-{}-{}", &code[..4], &code[4..8], &code[8..]))
+        Ok(IssuedCode {
+            code: format!("{}-{}-{}", &code[..4], &code[4..8], &code[8..]),
+            replaces,
+        })
     }
 
     /// Clients kept, and waiting codes for names not among them.
@@ -730,7 +759,7 @@ impl RemoteAuth {
             .filter(|client| client.name != pending.name)
             .cloned()
             .collect();
-        // A waiting code holds its place (`begin_pairing`), so this is not
+        // A waiting code holds its place (`begin_code`), so this is not
         // expected; should it happen, the client is told why, and the code,
         // which was right, still works once a client is revoked.
         if candidate.len() >= MAX_CLIENTS {
@@ -848,6 +877,30 @@ impl RemoteAuth {
         state.clients = candidate;
         Ok(true)
     }
+
+    /// Take back the waiting code `code` for `name`, and nothing else: a
+    /// client already paired under the name stays, and so does a code that
+    /// replaced this one. False when no such code waits (used, expired,
+    /// replaced or never given). Checked and done under one lock, so a code
+    /// used meanwhile is either used or withdrawn, never both.
+    pub(crate) fn withdraw_code(&self, name: &str, code: &str) -> bool {
+        let Some(name) = valid_name(name) else {
+            return false;
+        };
+        let code = normalise_code(code);
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        state.pending.retain(|pending| pending.expires > now);
+        let Some(index) = state
+            .pending
+            .iter()
+            .position(|pending| pending.name == name && same(&pending.code, &code))
+        else {
+            return false;
+        };
+        state.pending.remove(index);
+        true
+    }
 }
 
 #[cfg(test)]
@@ -946,6 +999,24 @@ mod tests {
             Err(Refusal::Unknown),
             "revoked with its name"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whether a code replaces a paired client is decided when it is made: a
+    /// code for the name used since the caller last read the list still
+    /// counts.
+    #[test]
+    fn a_code_says_whether_it_replaces_a_paired_client() {
+        let dir = dir("replaces");
+        let auth = RemoteAuth::open(&dir);
+        let first = auth.begin_code("tablet", Role::Admin).unwrap();
+        assert!(!first.replaces, "nobody paired as tablet yet");
+        assert!(auth.clients().is_empty(), "what a caller reads first");
+        auth.pair_credential(&first.code, ip(1)).unwrap();
+        let second = auth.begin_code("tablet", Role::Viewer).unwrap();
+        assert!(second.replaces, "paired meanwhile");
+        assert!(!auth.begin_code("phone", Role::Viewer).unwrap().replaces);
+        assert!(!format!("{second:?}").contains(&second.code));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
