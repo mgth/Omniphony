@@ -286,9 +286,14 @@ const MAX_PENDING_BYTES: usize = super::peer::STREAM_QUEUE_MAX_BYTES;
 
 /// What an acknowledged sync the relay passed on stands for.
 enum Pending {
-    /// The client's own sync: the engine's acknowledgement goes back with
-    /// the client's arguments.
-    Client,
+    /// The client's own sync. As a rule its arguments go on to the engine
+    /// after the relay's number, and come back in the acknowledgement, which
+    /// the relay passes on without the number (`None`). A sync so near the
+    /// packet bound that the number would push the acknowledgement past it
+    /// goes on as the number alone, and the relay keeps the acknowledgement
+    /// the engine would have sent, encoded as it would encode it (`Some`,
+    /// counted in [`MAX_PENDING_BYTES`]).
+    Client(Option<Vec<u8>>),
     /// A packet the relay answered itself: the answer, framed, goes to the
     /// client once the engine has handled everything the client sent before
     /// it, where the engine would have answered it.
@@ -302,14 +307,14 @@ enum Pending {
 struct Order {
     next: i32,
     pending: std::collections::VecDeque<(i32, Pending)>,
-    /// The bytes of the answers in `pending`.
+    /// The bytes of the answers and client syncs in `pending`.
     bytes: usize,
 }
 
 impl Pending {
     fn len(&self) -> usize {
         match self {
-            Pending::Client => 0,
+            Pending::Client(kept) => kept.as_ref().map_or(0, Vec::len),
             Pending::Answer(answer) => answer.len(),
         }
     }
@@ -480,19 +485,30 @@ fn forward(
         // back before its number is known.
         let out = match answer {
             None => match client_sync(&packet) {
-                Some(args) => {
-                    let Some(number) = order.lock().unwrap().push(Pending::Client) else {
-                        return too_far_behind(peer);
-                    };
-                    tagged_sync(number, args)
-                }
+                Some(args) => match numbered_client_sync(args) {
+                    Ok(ClientSync::Numbered(mut sync)) => {
+                        let Some(number) = order.lock().unwrap().push(Pending::Client(None)) else {
+                            return too_far_behind(peer);
+                        };
+                        sync.number(number);
+                        sync.framed()
+                    }
+                    Ok(ClientSync::Kept(ack)) => {
+                        let Some(number) = order.lock().unwrap().push(Pending::Client(Some(ack)))
+                        else {
+                            return too_far_behind(peer);
+                        };
+                        numbered_sync(number)
+                    }
+                    Err(e) => Err(e),
+                },
                 None => frame(&packet),
             },
             Some(Ok(answer)) => {
                 let Some(number) = order.lock().unwrap().push(Pending::Answer(answer)) else {
                     return too_far_behind(peer);
                 };
-                tagged_sync(number, Vec::new())
+                numbered_sync(number)
             }
             Some(Err(e)) => Err(e),
         };
@@ -525,10 +541,65 @@ fn client_sync(packet: &[u8]) -> Option<Vec<OscType>> {
     }
 }
 
-/// A sync for the engine, numbered `number` by the relay, then `args`.
-fn tagged_sync(number: i32, mut args: Vec<OscType>) -> std::io::Result<Vec<u8>> {
-    args.insert(0, OscType::Int(number));
-    framed(osc_contract::SYNC, args)
+/// A sync for the engine, numbered `number` by the relay, with nothing of
+/// the client's.
+fn numbered_sync(number: i32) -> std::io::Result<Vec<u8>> {
+    framed(osc_contract::SYNC, vec![OscType::Int(number)])
+}
+
+/// The bytes an OSC string of `text` takes: its null, padded to four.
+fn osc_string_len(text: &str) -> usize {
+    (text.len() + 4) & !3
+}
+
+/// A client's sync with the relay's number put first, to be numbered.
+struct NumberedSync(OscPacket);
+
+impl NumberedSync {
+    fn number(&mut self, number: i32) {
+        if let OscPacket::Message(sync) = &mut self.0 {
+            sync.args[0] = OscType::Int(number);
+        }
+    }
+
+    fn framed(&self) -> std::io::Result<Vec<u8>> {
+        frame(&rosc::encoder::encode(&self.0).map_err(std::io::Error::other)?)
+    }
+}
+
+/// How a client's sync goes on to the engine.
+enum ClientSync {
+    /// With a number put first, to be set.
+    Numbered(NumberedSync),
+    /// As the number alone: the engine's acknowledgement of the numbered
+    /// sync would pass the packet bound. This is the acknowledgement the
+    /// engine would have sent for the client's sync, encoded as it encodes
+    /// it (past the bound too, then dropped as the engine drops it).
+    Kept(Vec<u8>),
+}
+
+/// How the client's sync of `args` goes on ([`ClientSync`]).
+fn numbered_client_sync(mut args: Vec<OscType>) -> std::io::Result<ClientSync> {
+    args.insert(0, OscType::Int(0));
+    let mut sync = OscPacket::Message(OscMessage {
+        addr: osc_contract::SYNC.to_string(),
+        args,
+    });
+    // A number's size does not depend on its value.
+    let len = rosc::encoder::encode(&sync)
+        .map_err(std::io::Error::other)?
+        .len();
+    let ack_len = len - osc_string_len(osc_contract::SYNC) + osc_string_len(osc_contract::SYNC_ACK);
+    if ack_len <= STREAM_PACKET_MAX {
+        return Ok(ClientSync::Numbered(NumberedSync(sync)));
+    }
+    if let OscPacket::Message(ack) = &mut sync {
+        ack.addr = osc_contract::SYNC_ACK.to_string();
+        ack.args.remove(0);
+    }
+    Ok(ClientSync::Kept(
+        rosc::encoder::encode(&sync).map_err(std::io::Error::other)?,
+    ))
 }
 
 /// The engine's packets to the client, as they come; a sync's
@@ -572,11 +643,18 @@ fn copy_back(
                 .enumerate()
                 .try_for_each(|(at, pending)| match pending {
                     Pending::Answer(answer) => writer.write_all(&answer),
-                    Pending::Client if at == last => {
+                    Pending::Client(None) if at == last => {
                         framed(osc_contract::SYNC_ACK, std::mem::take(&mut ack.args))
                             .and_then(|framed| writer.write_all(&framed))
                     }
-                    Pending::Client => Ok(()),
+                    // The acknowledgement the engine would have sent; one
+                    // past the packet bound is dropped, as the engine drops
+                    // its own.
+                    Pending::Client(Some(ack)) if at == last => match frame(&ack) {
+                        Ok(framed) => writer.write_all(&framed),
+                        Err(_) => Ok(()),
+                    },
+                    Pending::Client(_) => Ok(()),
                 })
         } else {
             frame(&packet).and_then(|framed| writer.write_all(&framed))
@@ -753,18 +831,19 @@ mod tests {
     /// sync the engine never acknowledged stays unacknowledged.
     #[test]
     fn an_acknowledgement_releases_what_went_before_it_in_order() {
+        let client_sync = || Pending::Client(None);
         let mut order = Order::default();
         let a = order.push(Pending::Answer(b"a".to_vec())).unwrap();
-        let lost = order.push(Pending::Client).unwrap();
+        let lost = order.push(client_sync()).unwrap();
         let b = order.push(Pending::Answer(b"b".to_vec())).unwrap();
-        let client = order.push(Pending::Client).unwrap();
+        let client = order.push(client_sync()).unwrap();
         assert_ne!(a, lost);
         let released = order.ack(client).unwrap();
         let kinds: Vec<Option<&[u8]>> = released
             .iter()
             .map(|p| match p {
                 Pending::Answer(answer) => Some(answer.as_slice()),
-                Pending::Client => None,
+                Pending::Client { .. } => None,
             })
             .collect();
         assert_eq!(kinds, [Some(&b"a"[..]), None, Some(&b"b"[..]), None]);
@@ -775,15 +854,17 @@ mod tests {
         );
     }
 
-    /// The answers waiting for the engine are bounded, in number and in
-    /// bytes; what an acknowledgement releases makes room again.
+    /// The answers and client syncs waiting for the engine are bounded, in
+    /// number and in bytes; what an acknowledgement releases makes room
+    /// again.
     #[test]
     fn the_answers_waiting_are_bounded() {
+        let client_sync = |bytes: usize| Pending::Client((bytes > 0).then(|| vec![0; bytes]));
         let mut order = Order::default();
         for _ in 0..MAX_PENDING {
-            assert!(order.push(Pending::Client).is_some());
+            assert!(order.push(client_sync(0)).is_some());
         }
-        assert!(order.push(Pending::Client).is_none());
+        assert!(order.push(client_sync(0)).is_none());
 
         let mut order = Order::default();
         let big = MAX_PENDING_BYTES / 4;
@@ -793,11 +874,36 @@ mod tests {
         }
         assert!(order.push(Pending::Answer(vec![0; 1])).is_none(), "full");
         assert!(
-            order.push(Pending::Client).is_some(),
-            "a sync takes no bytes"
+            order.push(client_sync(0)).is_some(),
+            "a sync with nothing to keep takes no bytes"
+        );
+        assert!(
+            order.push(client_sync(1)).is_none(),
+            "the arguments the relay keeps count"
         );
         order.ack(numbers[1]).unwrap();
         assert!(order.push(Pending::Answer(vec![0; big])).is_some());
+    }
+
+    /// A client's sync is numbered and sent on with its arguments up to the
+    /// largest whose acknowledgement fits the packet bound; past it the
+    /// relay keeps the acknowledgement the engine would have sent, encoded
+    /// as the engine encodes it.
+    #[test]
+    fn a_sync_is_numbered_up_to_the_packet_bound() {
+        // `/omniphony/sync/ack`, the type tags `,ib`, the number and the
+        // blob's length: 32 bytes besides the blob.
+        let largest = STREAM_PACKET_MAX - 32;
+        assert!(matches!(
+            numbered_client_sync(vec![OscType::Blob(vec![1; largest])]).unwrap(),
+            ClientSync::Numbered(_)
+        ));
+        let blob = vec![OscType::Blob(vec![1; largest + 4])];
+        let ClientSync::Kept(ack) = numbered_client_sync(blob.clone()).unwrap() else {
+            panic!("numbered past the bound");
+        };
+        assert_eq!(ack, encode(osc_contract::SYNC_ACK, blob));
+        assert!(frame(&ack).is_ok(), "as the engine would send it");
     }
 
     /// A refusal's answer is small however large the refused packet was.
