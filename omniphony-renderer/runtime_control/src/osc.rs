@@ -573,18 +573,17 @@ fn apply_layout_speaker_patch(
     let use_cartesian = has_cartesian && (!has_polar || coord_mode == "cartesian");
     let use_polar = has_polar && (!has_cartesian || coord_mode == "polar");
 
+    // Whether the speaker moved is read from the block the patch gives,
+    // before the other one is derived from it: a position sent again as it
+    // is (a client echoing the speakers it was shown) is no edit, although
+    // the round trip through the other representation need not give back
+    // the same bits.
     if use_cartesian {
         let x = patch.x.unwrap_or(speaker.x).clamp(-1.0, 1.0);
         let y = patch.y.unwrap_or(speaker.y).clamp(-1.0, 1.0);
         let z = patch.z.unwrap_or(speaker.z).clamp(-1.0, 1.0);
-        let (azimuth, elevation, distance) = geometry::hydrate_from_cartesian(x, y, z);
-        if speaker.x != x
-            || speaker.y != y
-            || speaker.z != z
-            || speaker.azimuth != azimuth
-            || speaker.elevation != elevation
-            || speaker.distance != distance
-        {
+        if speaker.x != x || speaker.y != y || speaker.z != z {
+            let (azimuth, elevation, distance) = geometry::hydrate_from_cartesian(x, y, z);
             speaker.x = x;
             speaker.y = y;
             speaker.z = z;
@@ -603,14 +602,11 @@ fn apply_layout_speaker_patch(
             .unwrap_or(speaker.elevation)
             .clamp(-90.0, 90.0);
         let distance = patch.distance.unwrap_or(speaker.distance).max(0.01);
-        let (x, y, z) = geometry::hydrate_from_spherical(azimuth, elevation, distance);
         if speaker.azimuth != azimuth
             || speaker.elevation != elevation
             || speaker.distance != distance
-            || speaker.x != x
-            || speaker.y != y
-            || speaker.z != z
         {
+            let (x, y, z) = geometry::hydrate_from_spherical(azimuth, elevation, distance);
             speaker.azimuth = azimuth;
             speaker.elevation = elevation;
             speaker.distance = distance;
@@ -1799,3 +1795,5 @@ mod head_capture_tests;
 mod master_gain_tests;
 #[cfg(test)]
 mod persistence_class_tests;
+#[cfg(test)]
+mod position_echo_tests;
