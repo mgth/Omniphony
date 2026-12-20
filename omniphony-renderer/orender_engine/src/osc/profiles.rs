@@ -1868,3 +1868,339 @@ mod room_scale_tests {
         assert_eq!(control.editable_layout().radius_m, 4.0);
     }
 }
+
+#[cfg(test)]
+mod running_profile_tests {
+    //! The file can name another active profile than the one the engine
+    //! runs: a reload in place or a standby resume that refused the file's
+    //! keeps the running one. Every write of the live state then goes into
+    //! the running profile, and the file's active profile is left as the
+    //! user wrote it.
+
+    use super::*;
+    use renderer::config::{Config, RenderConfig};
+    use renderer::speaker_layout::SpeakerLayout;
+    use renderer::test_support::{TempDir, fixture_control};
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn handle(control: &Arc<RendererControl>, addr: &str, args: &[&str]) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        let msg = OscMessage {
+            addr: addr.to_string(),
+            args: args
+                .iter()
+                .map(|a| OscType::String(a.to_string()))
+                .collect(),
+        };
+        assert!(handle_profile_message(
+            &msg,
+            control,
+            None,
+            &socket,
+            &clients,
+            &Arc::new(GaintableCache::new()),
+        ));
+    }
+
+    fn reload(control: &Arc<RendererControl>) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        reload_config_in_place(
+            control,
+            None,
+            &socket,
+            &clients,
+            &Arc::new(GaintableCache::new()),
+        );
+    }
+
+    fn resume(control: &Arc<RendererControl>) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        adopt_handoff_live_state(control, &socket, &clients, &Arc::new(GaintableCache::new()));
+    }
+
+    /// A section that plays on `preset`, in a room of `width` metres.
+    fn section(preset: &str, width: f32) -> RenderConfig {
+        RenderConfig {
+            current_layout: Some(SpeakerLayout::preset(preset).unwrap()),
+            room_width_m: Some(width),
+            ..Default::default()
+        }
+    }
+
+    /// Profile `name`'s section as the file holds it.
+    fn stored(path: &Path, name: &str) -> String {
+        let config = Config::load(path).unwrap();
+        let section = if config.active_profile_name() == name {
+            config.render.clone()
+        } else {
+            config.profiles.get(name).cloned()
+        };
+        serde_yaml_ng::to_string(&section).unwrap()
+    }
+
+    /// The gain of profile `name`'s first speaker, as the file holds it.
+    fn first_gain_db(path: &Path, name: &str) -> Option<f32> {
+        let config = Config::load(path).unwrap();
+        let section = if config.active_profile_name() == name {
+            config.render
+        } else {
+            config.profiles.get(name).cloned()
+        };
+        Some(section?.current_layout?.speakers.first()?.gain_db)
+    }
+
+    /// The edit the running profile carries and only it may receive.
+    const EDITED_GAIN_DB: f32 = -6.0;
+
+    /// A file on profiles "a" (5.1), "b" and "c" (7.1); the engine runs "a"
+    /// with an unsaved speaker gain, and the file then names "b" active with
+    /// `break_b` done to its section, which `refusal` refuses.
+    fn running_a_while_the_file_names_b(
+        dir: &TempDir,
+        refusal: &str,
+        break_b: &str,
+    ) -> (std::path::PathBuf, Arc<RendererControl>, String) {
+        let path = dir.join("config.yaml");
+        let mut config = Config {
+            active_profile: Some("a".into()),
+            render: Some(section("5.1", 4.0)),
+            ..Default::default()
+        };
+        for name in ["b", "c"] {
+            config.create_profile(name).unwrap();
+            config.profiles.insert(name.into(), section("7.1", 6.0));
+        }
+        config.save(&path).unwrap();
+        let control = fixture_control();
+        control.set_config_path(path.clone());
+        reload(&control);
+        assert_eq!(control.profiles_info().active, "a");
+        control.live.write().speakers.entry(0).or_default().gain = 0.5;
+        control.mark_dirty();
+
+        // The user edits the file: "b" active, its section broken.
+        let mut edited = Config::load(&path).unwrap();
+        edited.switch_profile("b").unwrap();
+        let b = edited.render.as_mut().unwrap();
+        match break_b {
+            "overflowing ratio" => {
+                b.room_width_m = None;
+                b.room_ratio = Some("1,1e39,1".into());
+                b.room_scale_m = Some(4.0);
+            }
+            "missing layout link" => {
+                b.current_layout = None;
+                b.speaker_layout = Some(dir.join("missing.yaml"));
+            }
+            _ => unreachable!("{break_b}"),
+        }
+        edited.save(&path).unwrap();
+        let b_before = stored(&path, "b");
+
+        match refusal {
+            "reload" => reload(&control),
+            "standby resume" => resume(&control),
+            _ => unreachable!("{refusal}"),
+        }
+        assert_eq!(
+            control.profiles_info().active,
+            "a",
+            "{refusal} × {break_b}: refused"
+        );
+        (path, control, b_before)
+    }
+
+    /// After a refused reload or standby resume, each write of the live
+    /// state (the Save, a save-and-switch, a targeted write, the handoff a
+    /// quit or a yield leaves and a save by the host that takes it over,
+    /// a profile created from the live state, a rename of the running
+    /// profile followed by a Save, a delete of the running profile) leaves
+    /// the file's "b" as the user wrote it, and its active profile too
+    /// unless the write switches; the Saves store the edit into "a". A
+    /// switch to the file's active profile, once fixed, is a real one.
+    #[test]
+    fn a_write_after_a_refused_file_goes_into_the_running_profile() {
+        let steps = [
+            "save",
+            "save and switch",
+            "targeted write",
+            "handoff then resume and save",
+            "handoff then start and save",
+            "create",
+            "rename then save",
+            "delete the running profile",
+            "switch to the fixed file profile",
+        ];
+        let failed = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for step in steps {
+                let failed = &failed;
+                scope.spawn(move || {
+                    let mut found = Vec::new();
+                    for refusal in ["reload", "standby resume"] {
+                        for break_b in ["overflowing ratio", "missing layout link"] {
+                            let cell = format!("{refusal} × {break_b} × {step}");
+                            let dir = TempDir::new("orender-running-profile");
+                            let (path, control, b_before) =
+                                running_a_while_the_file_names_b(&dir, refusal, break_b);
+                            let sidecar = renderer::config::live_sidecar_path(&path);
+                            let mut saved_into = Some("a");
+                            let mut active_after = "b";
+                            match step {
+                                "save" => {
+                                    runtime_control::persist::save_live_config(&control, None)
+                                        .expect("save");
+                                }
+                                "save and switch" => {
+                                    handle(
+                                        &control,
+                                        osc_contract::CONTROL_PROFILE_SWITCH,
+                                        &["c", "save"],
+                                    );
+                                    active_after = "c";
+                                    if control.profiles_info().active != "c" {
+                                        found.push(format!(
+                                            "{cell}: runs {:?}",
+                                            control.profiles_info()
+                                        ));
+                                    }
+                                }
+                                "targeted write" => {
+                                    saved_into = None;
+                                    control.set_meter_rate_hz(7.0);
+                                    runtime_control::persist::persist_ops(
+                                        &control,
+                                        &[runtime_control::persist::PersistOp::METER_RATE],
+                                    );
+                                    let config = Config::load(&path).unwrap();
+                                    let a_rate =
+                                        config.profiles.get("a").and_then(|a| a.meter_rate);
+                                    if a_rate != Some(7.0) {
+                                        found.push(format!("{cell}: \"a\" meter rate {a_rate:?}"));
+                                    }
+                                }
+                                "handoff then resume and save" | "handoff then start and save" => {
+                                    runtime_control::persist::save_live_config_to_path(
+                                        &control, None, &path, &sidecar,
+                                    )
+                                    .expect("handoff");
+                                    let next = fixture_control();
+                                    next.set_config_path(path.clone());
+                                    if step == "handoff then resume and save" {
+                                        resume(&next);
+                                    } else {
+                                        let (handed_over, restored) =
+                                            Config::load_or_default_with_live(&path);
+                                        assert!(restored, "{cell}");
+                                        crate::renderer_build::seed_host_state(
+                                            &next,
+                                            &crate::renderer_build::HostStateSeed {
+                                                config_path: Some(&path),
+                                                render_cfg: handed_over.render.as_ref(),
+                                                requested_bridge_paths: &[],
+                                                cadence_defaults_hz: (30.0, 1.0),
+                                            },
+                                        );
+                                        if let Some(layout) =
+                                            handed_over.render.and_then(|r| r.current_layout)
+                                        {
+                                            next.with_editable_layout(|l| *l = layout.clone());
+                                            next.live.write().speakers =
+                                                renderer::live_params::speaker_live_from_layout(
+                                                    &layout,
+                                                );
+                                        }
+                                    }
+                                    if next.profiles_info().active != "a" {
+                                        found.push(format!(
+                                            "{cell}: the next host runs {:?}",
+                                            next.profiles_info()
+                                        ));
+                                    }
+                                    runtime_control::persist::save_live_config(&next, None)
+                                        .expect("save");
+                                    renderer::config::clear_live_overlay_cache(&path);
+                                }
+                                "create" => {
+                                    saved_into = Some("d");
+                                    handle(&control, osc_contract::CONTROL_PROFILE_CREATE, &["d"]);
+                                }
+                                "rename then save" => {
+                                    saved_into = Some("a2");
+                                    handle(
+                                        &control,
+                                        osc_contract::CONTROL_PROFILE_RENAME,
+                                        &["a", "a2"],
+                                    );
+                                    if control.profiles_info().active != "a2" {
+                                        found.push(format!(
+                                            "{cell}: runs {:?}",
+                                            control.profiles_info()
+                                        ));
+                                    }
+                                    runtime_control::persist::save_live_config(&control, None)
+                                        .expect("save");
+                                }
+                                "delete the running profile" => {
+                                    saved_into = None;
+                                    handle(&control, osc_contract::CONTROL_PROFILE_DELETE, &["a"]);
+                                    if !Config::load(&path).unwrap().has_profile("a") {
+                                        found.push(format!("{cell}: the running profile is gone"));
+                                    }
+                                }
+                                "switch to the fixed file profile" => {
+                                    saved_into = None;
+                                    let mut fixed = Config::load(&path).unwrap();
+                                    fixed.render = Some(section("7.1", 6.0));
+                                    fixed.save(&path).unwrap();
+                                    handle(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
+                                    if control.profiles_info().active != "b"
+                                        || control.editable_layout().speakers.len() != 8
+                                    {
+                                        found.push(format!(
+                                            "{cell}: runs {:?} on {} speakers",
+                                            control.profiles_info(),
+                                            control.editable_layout().speakers.len()
+                                        ));
+                                    }
+                                }
+                                _ => unreachable!("{step}"),
+                            }
+                            let config = Config::load(&path).unwrap();
+                            if step != "switch to the fixed file profile"
+                                && stored(&path, "b") != b_before
+                            {
+                                found.push(format!("{cell}: \"b\" changed"));
+                            }
+                            if config.active_profile_name() != active_after {
+                                found.push(format!(
+                                    "{cell}: the file names {:?} active",
+                                    config.active_profile_name()
+                                ));
+                            }
+                            if let Some(name) = saved_into
+                                && first_gain_db(&path, name) != Some(EDITED_GAIN_DB)
+                            {
+                                found.push(format!(
+                                    "{cell}: {name:?} holds {:?}",
+                                    first_gain_db(&path, name)
+                                ));
+                            }
+                            renderer::config::clear_live_overlay_cache(&path);
+                        }
+                    }
+                    failed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend(found);
+                });
+            }
+        });
+        let failed = failed.into_inner().unwrap();
+        assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+    }
+}
