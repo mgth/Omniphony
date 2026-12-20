@@ -1,0 +1,29 @@
+# Option registry ratchet baseline (mgth/Omniphony#1068): what the
+# registry workstream has not folded yet, per file. See
+# tests/option_registry_ratchets.rs and docs/live-options-registry.md.
+#
+# Counts only ever go down. After lowering one, regenerate with
+#   UPDATE_OPTION_REGISTRY_BASELINE=1 cargo test --test option_registry_ratchets
+# and commit this file with the change.
+#
+# Totals:
+#   hand-wired-row              76
+#   dedicated-address           73
+#   known-drift                 18
+#   unchecked-ui-row            5
+#   extra-ui-site               1
+#
+# rule                        file   count
+dedicated-address             omniphony-studio-egui/core/src/host/commands/audio.rs 5
+dedicated-address             omniphony-studio-egui/core/src/host/commands/binaural.rs 30
+dedicated-address             omniphony-studio-egui/core/src/host/commands/engine.rs 3
+dedicated-address             omniphony-studio-egui/core/src/host/commands/gain.rs 4
+dedicated-address             omniphony-studio-egui/core/src/host/commands/input.rs 3
+dedicated-address             omniphony-studio-egui/core/src/host/commands/render.rs 23
+dedicated-address             omniphony-studio-egui/core/src/host/commands/resampling.rs 1
+dedicated-address             omniphony-studio-egui/core/src/host/commands/speakers.rs 4
+extra-ui-site                 omniphony-renderer/tests/option_registry_ratchets.rs 1
+hand-wired-row                omniphony-renderer/host_audio/src/options.rs 13
+hand-wired-row                omniphony-renderer/renderer/src/options.rs 63
+known-drift                   omniphony-renderer/tests/option_registry_ratchets.rs 18
+unchecked-ui-row              omniphony-renderer/tests/option_registry_ratchets.rs 5
