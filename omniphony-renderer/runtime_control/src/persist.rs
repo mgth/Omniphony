@@ -555,10 +555,14 @@ fn non_identity_quat(pose: renderer::binaural::HeadPose) -> Option<[f32; 4]> {
 /// Returns `false` when the change is not saved by this write, and the
 /// caller then marks the live state unsaved, or it would be lost on a clean
 /// quit: when the file has no section for the running profile, so the fields
-/// wait for the Save that makes it, when the write fails
-/// ([`persist_render_fields_to_path`]), and
-/// when the write ends a handoff the rest of the state still needed
-/// ([`write_ends_handoff`]).
+/// wait for the Save that makes it, when the write fails or the file no
+/// longer loads ([`persist_render_fields_to_path`]), and when the write ends
+/// a handoff the rest of the state still needed ([`write_ends_handoff`]).
+/// The one exception is a state that is the defaults of a file that failed
+/// to parse when it was loaded (`config_status = parse_error`): nothing it
+/// holds is the user's to keep, no Save writes over it
+/// ([`refuse_live_state_from_defaults`]), so a file it still cannot load
+/// leaves it as it was.
 pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
     if ops.is_empty() {
         return true;
@@ -568,7 +572,7 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
     };
     let running = control.running_profile();
     let handoff_wanted = handoff_before_partial_write(control, &path);
-    let placed = persist_render_fields_to_path(&path, running.as_deref(), |render| {
+    let write = persist_render_fields_to_path(&path, running.as_deref(), |render| {
         let live = control.live.read();
         for op in ops {
             match op.store {
@@ -577,8 +581,15 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
             }
         }
     });
+    let placed = match write {
+        FieldWrite::Written => true,
+        FieldWrite::NotWritten => false,
+        FieldWrite::Refused => {
+            control.config_status().as_deref() == Some(ConfigLoadStatus::ParseError.as_str())
+        }
+    };
     let what: Vec<&str> = ops.iter().map(|op| op.what).collect();
-    if placed {
+    if write == FieldWrite::Written {
         note_config_written(control);
         log::debug!("persisted {} to {}", what.join(", "), path.display());
     }
@@ -619,11 +630,8 @@ pub fn write_ends_handoff(control: &RendererControl, path: &Path, handoff_wanted
 /// `profiles` entry. A file that has no such profile is left as it is — the
 /// value stays in the live state, and the Save, which makes the profile,
 /// writes it — while a file that does not exist is made, as that profile's.
-/// A pending overlay is amended only when it is that profile's. Returns
-/// `false` when the fields did not reach the file: they wait for the Save
-/// that way, or the write failed (logged); and `true` once they are written,
-/// or when the file is one this build refuses (it fails to parse, or a newer
-/// build wrote it: logged, left untouched), which no Save writes either.
+/// A pending overlay is amended only when it is that profile's. Says whether
+/// the fields reached the file ([`FieldWrite`]).
 ///
 /// The same fields are written into a pending live-handoff overlay, if there
 /// is one, rather than discarding it: the overlay holds the *other* edits the
@@ -634,7 +642,7 @@ pub fn persist_render_fields_to_path(
     path: &Path,
     running: Option<&str>,
     store: impl Fn(&mut RenderConfig),
-) -> bool {
+) -> FieldWrite {
     let loaded = renderer::config::Config::load_for_update(path);
     let mut placed = true;
     // The profile written, in the file and in a pending overlay alike; only
@@ -645,10 +653,8 @@ pub fn persist_render_fields_to_path(
             .ok()
             .map(|config| config.active_profile_name().to_string())
     });
-    // A file this build refuses (it fails to parse, or a newer build wrote
-    // it) is left untouched, and so is the state: the Save is refused on it
-    // too, so an unsaved mark would be one no Save could clear, and would
-    // hand the fallback state over as if it were the user's.
+    // A file this build refuses (it fails to parse, it cannot be read, or a
+    // newer build wrote it) is left untouched.
     let refused = loaded.is_err();
     let written = loaded.and_then(|mut config| {
         let name = running_profile_in(&mut config, path, running.map(str::to_string));
@@ -670,9 +676,7 @@ pub fn persist_render_fields_to_path(
         // A write that failed: the value is the live state's alone, unsaved
         // until a Save writes it (and handed over as such when the host
         // leaves).
-        if !refused {
-            placed = false;
-        }
+        placed = false;
     }
     renderer::config::amend_live_overlay(path, |overlay| {
         // An overlay is one profile's unsaved state, in its `render`.
@@ -684,7 +688,26 @@ pub fn persist_render_fields_to_path(
         }
         ours
     });
-    placed
+    match (refused, placed) {
+        (true, _) => FieldWrite::Refused,
+        (false, true) => FieldWrite::Written,
+        (false, false) => FieldWrite::NotWritten,
+    }
+}
+
+/// What a targeted write ([`persist_render_fields_to_path`]) did with the
+/// fields it was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldWrite {
+    /// They are in the file.
+    Written,
+    /// They are not: the file has no section for the profile (the Save that
+    /// makes it writes them) or the write failed (logged).
+    NotWritten,
+    /// The file is one this build refuses, which it left untouched: it does
+    /// not load (it fails to parse, or it cannot be read) or a newer build
+    /// wrote it. Logged.
+    Refused,
 }
 
 #[cfg(test)]
@@ -2256,11 +2279,47 @@ mod tests {
             assert_eq!(handed.render.and_then(|r| r.meter_rate), Some(17.0));
             clear_live_overlay_cache(&path);
 
-            // A file this build refuses is left as it is, and so is the
-            // state: no Save writes such a file, so none could clear the mark.
+            // A file that no longer loads under a host that ran on it (one the
+            // user is editing, one it cannot read, one a newer build wrote
+            // over it) is left as it is, and the value is unsaved: the Save
+            // writes it once the file loads again.
+            let good = std::fs::read_to_string(&path).unwrap();
             let broken = "render: [not, a, section\n";
+            let newer = format!(
+                "schema_version: {}\nrender:\n  output_file: kept\n",
+                renderer::config::CONFIG_SCHEMA_VERSION + 1
+            );
+            for (case, text, mode) in [
+                ("malformed", broken, 0o644),
+                ("unreadable", good.as_str(), 0o200),
+                ("newer", newer.as_str(), 0o644),
+            ] {
+                std::fs::write(&path, text).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+                control.set_meter_rate_hz(23.0);
+                let placed = persist_ops(&control, &[PersistOp::METER_RATE]);
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                assert!(!placed, "{case}: reported as saved");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{case}");
+            }
+            // So does one a host started on: a newer build's file holds the
+            // user's state, which this build runs and does not write over.
+            std::fs::write(&path, &newer).unwrap();
+            control.set_config_status(Some(ConfigLoadStatus::NewerSchema.as_str().into()));
+            control.set_meter_rate_hz(27.0);
+            assert!(
+                !persist_ops(&control, &[PersistOp::METER_RATE]),
+                "newer_schema host"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+
+            // A state that is the defaults of a file that failed to parse
+            // when it was loaded holds nothing of the user's: the file it
+            // still cannot load is left as it is, and so is the state, which
+            // no Save writes over.
             std::fs::write(&path, broken).unwrap();
-            control.set_meter_rate_hz(23.0);
+            control.set_config_status(Some(ConfigLoadStatus::ParseError.as_str().into()));
+            control.set_meter_rate_hz(29.0);
             assert!(persist_ops(&control, &[PersistOp::METER_RATE]));
             assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
         }
