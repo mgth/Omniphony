@@ -98,9 +98,11 @@ latency and ratio limits are measured on settled samples only: callbacks
 after the scenario's warm-up (30 s by default, 120 s or more in some
 scenarios), outside each pause or loss and the settling time after it (30 s
 by default), outside the loop's starting and realigning phases, and playing
-no silence. Startup and recovery can exceed them. The target checks take
-every callback after the warm-up; the first-sample, realign and underrun
-checks take the whole run.
+no silence. Startup and recovery can exceed them. The lowest latency the
+pipeline sustains, which the target is compared with, is the highest floor
+the loop measured after the warm-up; the target's final value, the time of
+its last raise, the first sample and the realign and underrun counts are
+taken over the whole run.
 
 - a latency that varies less than 0.5 ms about its median at the 99th
   percentile (1 ms for a `follow` source), and, where a scenario checks it,
@@ -112,7 +114,8 @@ checks take the whole run.
 - no more realigns than a scenario allows, none on steady clocks, and an
   underrun only ever ending in a realign;
 - a target the pipeline sustains left as it is, and one it cannot sustain
-  raised to just above the lowest it can.
+  raised: where a scenario checks it, to just above the lowest it can,
+  within 3 s of the start.
 
 ## Settings
 
