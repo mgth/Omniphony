@@ -22,7 +22,6 @@ use bridge_api::{RChannelLabel, RDecodedFrame, RInputTransport};
 use renderer::config::{Config, RenderConfig};
 use renderer::metering::AudioMeter;
 use renderer::spatial_renderer::SpatialRenderer;
-use renderer::speaker_layout::SpeakerLayout;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -715,12 +714,11 @@ impl Engine {
         let mut render_cfg = loaded_cfg.and_then(|c| c.render);
 
         // The host's own file, else the section's layout as a profile switch
-        // reads it; a link that does not load leaves a stand-in, never saved
-        // in its place (mgth/Omniphony#965).
-        let (layout, layout_substitute) = match speaker_layout_path {
-            Some(p) => (SpeakerLayout::from_file(p)?, None),
-            None => crate::degraded::section_start_layout(render_cfg.as_ref())?,
-        };
+        // reads it (`section_start_layout`), at the room's scale; a link
+        // that does not load leaves a stand-in, never saved in its place
+        // (mgth/Omniphony#965).
+        let (layout, layout_substitute) =
+            crate::start_layout::start_layout(speaker_layout_path, render_cfg.as_ref())?;
 
         // Resolve the bridges with the shared strict policy (identical for
         // the CLI and this FFI/mpv host): explicitly requested paths (FFI

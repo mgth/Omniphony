@@ -226,8 +226,9 @@ What the implementation settled on, where it differs from the proposal below:
   or a value always written. The other options sit inside a larger structure
   (binaural, room, evaluation, hybrid) and are listed in `HAND_WIRED_ROWS`:
   declared through the macro's `@nested` form, which names the live field
-  and the saved field (the binaural late reverb so far), or still written
-  by hand there; `LIVE_OPTIONS` is the declared rows, then those.
+  and the saved field (the binaural late reverb and scalars so far), or
+  still written by hand there; `LIVE_OPTIONS` is the declared rows, then
+  those.
 - **Per-row extras**: `help_i18n_key` is optional; `legacy_control_addr` names
   the pre-registry address kept as an alias.
 - **Profile switch**: `reset_live_to_defaults` puts every declared option (and
@@ -370,11 +371,18 @@ The schema entry of a grouped option carries its group:
 `"group": {"key", "mode", "effect", "i18nKey"}` — enough for Studio to draw a
 generic group header or, for a `Staged` group, an Apply button.
 
-The room keeps its file representation: `config_fields::room` writes metres
-against the layout radius (`store_ratio` / `store_rear` / `store_lower`) and
+The room keeps its file representation: `config_fields::room::store` writes
+the whole room once, from `room_ratio`'s row (the rear and lower rows store
+nothing of their own), in metres against the layout radius, or in its ratio
+keys next to `room_scale_m` when a load would not read the metres back within
+the bounds (see `docs/persistence-policy.md`), and `config_fields::room`
 reads ratios back through `room::resolve`, the single reading shared by the
 renderer build, the live seed and the profile switch — so the dependent
-default (an absent rear follows the length) lives in one place.
+default (an absent rear follows the length) lives in one place. The scale
+those ratios play at is read once too, by `RenderConfig::room_scale` (half
+the width in metres, or `room_scale_m` next to a room kept in ratios), and
+every layout a section plays on is fitted to it
+(`RenderConfig::fit_layout_to_room`, `orender_engine::start_layout`).
 
 ### Command-line flags
 
@@ -392,7 +400,10 @@ on a blank `HostIo`): validated and bounded as an OSC write, refused with an
 error naming the flag, kept by `--save-config`. A room flag is pinned as its
 ratio key rather than stored in metres as a save does: the metres carry a
 width other than 1 in the layout radius, folded in only when the file is
-loaded again, and a launch reads the ratio keys.
+loaded again, and a launch reads the ratio keys. `--save-config` stores a
+room so edited at the scale the file's room had: in metres for a width of 1,
+in the ratio keys next to `room_scale_m` otherwise; without a room flag the
+room stays as the file stored it.
 
 ### Outside the registry: the command tables
 
@@ -440,9 +451,9 @@ Why these are not options:
    default and the registry row. (An option inside the binaural, room,
    evaluation or hybrid structures is a row of the macro's `@nested` form,
    which names its live field and its saved field, listed by name in
-   `HAND_WIRED_ROWS` at its place; one the form cannot express, such as an
-   array element or a value seeded unbounded, is a hand-written `OptionSpec`
-   there.) Regenerate the options
+   `HAND_WIRED_ROWS` at its place, with a `seed:` of its own where a saved
+   value is taken unbounded; one the form cannot express, such as an array
+   element, is a hand-written `OptionSpec` there.) Regenerate the options
    tables of this RFC and of the OSC contract:
    `UPDATE_DOC_TABLES=1 cargo test -p host_audio doc_tables` (the same test
    fails in CI when they drift).
