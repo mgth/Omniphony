@@ -59,7 +59,8 @@ Progress:
   `live_input` (`Staged`, restarts the input when applied) groups, with an
   adaptive-resampling group the resampling rework has since removed; the
   `sync` group (live, restarts the output) now holds the latency
-  regulation's settings (`docs/latency-regulation.md`), for 13 host options
+  regulation's loop settings (`docs/latency-regulation.md`; its
+  `latency_target` stays in `audio_output`), for 13 host options
   in all (the host table below); the JSON patches and their `/apply` as
   aliases; `/control/options/apply`; `/state/host_options`; the
   `OptionalInt` kind, the `Unset` default and a `Null` raw value;
@@ -410,8 +411,7 @@ registries (`src/cli/options.rs`): `--<key>` with `-` for `_`, or the pair
 array takes `n,n,n`, an optional integer takes `none`. Core rows offered on
 a host with audio I/O and the standalone host's rows (`HOST_OPTIONS`) are
 generated; `master_gain` stays a hand-written flag in decibels (the option's
-wire value is linear) and `adaptive_resampling_integral_discharge_ratio` has
-no flag. A value given goes into the run's config through its row, as a
+wire value is linear). A value given goes into the run's config through its row, as a
 save of the same live change writes it (`options::store_client_values`, on
 a scratch `LiveParams` seeded from the file; `host_audio::store_host_values`
 on a blank `HostIo`): validated and bounded as an OSC write, refused with an
