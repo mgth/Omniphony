@@ -37,6 +37,7 @@ use crate::pipewire_pods::{
     build_pipewire_bridge_raw_format_pod_at, build_pipewire_bridge_stream_properties,
 };
 use anyhow::{Result, anyhow};
+use audio_output::pipewire_registry::{MainLoopConnection, connect_main_loop};
 use audio_output::sync_output::reference_now_s;
 use audio_rt::{Consumer, Producer, frame_ring};
 use pipewire as pw;
@@ -214,10 +215,11 @@ fn run_sink(
     stop: &AtomicBool,
     latency_ns: &AtomicI64,
 ) -> Result<()> {
-    pw::init();
-    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
-    let context = pw::context::ContextRc::new(&mainloop, None)?;
-    let core = context.connect_rc(None)?;
+    let MainLoopConnection {
+        mainloop,
+        context: _context,
+        core,
+    } = connect_main_loop()?;
     let group = format!("orender.own-clock.{}", std::process::id());
 
     // 1. The driver: PipeWire's own timer node on the monotonic clock.

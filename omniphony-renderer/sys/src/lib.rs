@@ -6,14 +6,13 @@ pub mod trust;
 #[cfg(windows)]
 pub mod windows;
 
-pub use input::InputReader;
 pub use shutdown::ShutdownHandle;
 
 /// Platform-agnostic shutdown signal for interrupt-aware I/O.
 ///
-/// Created via [`ShutdownHandle::shutdown_signal()`]. Pass to
-/// `InputReader::process_chunks_with_shutdown` so that blocking reads
-/// can be interrupted immediately when a shutdown or reload is requested.
+/// Created via [`ShutdownHandle::shutdown_signal()`], for an I/O loop that
+/// waits on its descriptor or event so that a blocking read is interrupted
+/// as soon as a shutdown or reload is requested.
 pub struct ShutdownSignal {
     /// Unix: read end of the self-pipe (for poll(2)).
     #[cfg(unix)]

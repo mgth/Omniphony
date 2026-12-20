@@ -87,7 +87,7 @@ pub fn take_resume_request() -> bool {
     RESUME_REQUESTED.swap(false, Ordering::Relaxed)
 }
 
-// Windows: HANDLE of the manual-reset event used to wake process_chunks_with_shutdown.
+// Windows: HANDLE of the manual-reset event `wake` signals (see `ShutdownSignal`).
 // Stored as isize so it can live in an AtomicIsize. HANDLE wraps a pointer
 // (windows >= 0.58); a handle is an opaque value we never dereference, so the
 // cast to isize and back is lossless.
@@ -165,8 +165,7 @@ unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> windows::core::BOOL {
         || ctrl_type == CTRL_SHUTDOWN_EVENT
         || ctrl_type == CTRL_LOGOFF_EVENT
     {
-        // Wakes any thread blocked in WaitForMultipleObjects inside
-        // process_chunks_with_shutdown.
+        // Signals the shutdown event (`wake`), for a thread waiting on it.
         request_shutdown();
         windows::core::BOOL(1) // handled
     } else {
@@ -194,8 +193,8 @@ pub struct ShutdownHandle {
     pub read_fd: i32,
 
     /// Windows manual-reset event signaled by ctrl_handler.
-    /// Pass to process_chunks_with_shutdown so it can WaitForMultipleObjects
-    /// alongside the I/O completion event.
+    /// Handed out through [`ShutdownSignal`](crate::ShutdownSignal), for a read that waits on it
+    /// beside its own I/O completion event.
     #[cfg(windows)]
     pub shutdown_event: isize, // HANDLE stored as isize
 }
@@ -274,8 +273,8 @@ impl ShutdownHandle {
             use windows::Win32::System::Threading::CreateEventW;
 
             // Create a manual-reset, initially non-signaled event.
-            // ctrl_handler calls SetEvent on it so that WaitForMultipleObjects
-            // in process_chunks_with_shutdown wakes up immediately.
+            // ctrl_handler and `wake` call SetEvent on it, so a wait on it
+            // ends at once.
             let event = unsafe {
                 CreateEventW(
                     None,                          // default security
@@ -327,14 +326,6 @@ impl ShutdownHandle {
         RELOAD_REQUESTED.load(Ordering::Relaxed)
     }
 
-    /// Returns the Windows shutdown event handle if signal handling has already
-    /// been installed, or `0` otherwise.
-    #[cfg(windows)]
-    #[inline]
-    pub(crate) fn current_shutdown_event() -> isize {
-        SHUTDOWN_EVENT_HANDLE.load(Ordering::Relaxed)
-    }
-
     /// Clear the reload flag after the reload has been handled.
     #[inline]
     pub fn clear_reload() {
@@ -361,8 +352,8 @@ impl ShutdownHandle {
         RESTART_KEEPS_LIVE.load(Ordering::Relaxed)
     }
 
-    /// Return a platform-agnostic shutdown signal suitable for passing to
-    /// interrupt-aware I/O helpers such as `InputReader::process_chunks_with_shutdown`.
+    /// Return a platform-agnostic shutdown signal, for interrupt-aware I/O
+    /// that waits on it beside its own descriptor or handle.
     pub fn shutdown_signal(&self) -> crate::ShutdownSignal {
         crate::ShutdownSignal {
             #[cfg(unix)]
@@ -419,10 +410,10 @@ const WAKE_RELOAD: u8 = 1;
 const WAKE_RESTART_FROM_CONFIG: u8 = 2;
 const WAKE_STANDBY: u8 = 3;
 
-/// Wake the render loop out of a blocking input read so it checks the request
-/// flags promptly, even when its input is idle: a byte on the self-pipe it
-/// polls on Unix, the overlapped-I/O event `process_chunks_with_shutdown`
-/// waits on under Windows.
+/// Signal a pending request to a read that waits through [`ShutdownSignal`](crate::ShutdownSignal):
+/// a byte on the self-pipe on Unix, the shutdown event on Windows. No input
+/// read in this repository waits on them any more (`sync_host` wakes its
+/// reader itself); the flags are what the render loop checks.
 ///
 /// Async-signal-safe on Unix (an atomic load and `write(2)`), so the signal
 /// handlers use it too.
