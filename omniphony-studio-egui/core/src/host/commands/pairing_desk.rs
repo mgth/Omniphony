@@ -483,15 +483,24 @@ pub fn apply(state: &SharedState, action: Action) -> bool {
         }
         Action::Revoke { name, .. } => start(state, &mut desk, engine, Job::Revoke { name }),
         Action::Withdraw { .. } => {
-            let Some((name, code)) = desk
+            let Some((name, code, new_name)) = desk
                 .issued
                 .as_ref()
                 .filter(|_| current.checks_instance)
-                .map(|issued| (issued.name.clone(), issued.code.clone()))
+                .map(|issued| (issued.name.clone(), issued.code.clone(), issued.new_name))
             else {
                 return false;
             };
-            start(state, &mut desk, engine, Job::Withdraw { name, code })
+            start(
+                state,
+                &mut desk,
+                engine,
+                Job::Withdraw {
+                    name,
+                    code,
+                    new_name,
+                },
+            )
         }
     }
 }
@@ -515,6 +524,9 @@ enum Job {
     Withdraw {
         name: String,
         code: String,
+        /// The code was for a name no device had: once used, the list
+        /// shows it.
+        new_name: bool,
     },
     /// The list, to see whether the device has used its code.
     Follow,
@@ -593,20 +605,31 @@ fn start(state: &SharedState, desk: &mut Desk, engine: EngineKey, job: Job) -> b
 /// and the QR code are done without the desk's lock.
 fn run(shared: &SharedDesk, engine: EngineKey, checks_instance: bool, ticket: Ticket, job: Job) {
     let (target, instance) = engine;
-    let settle = |request: &Request, answer: Result<Answer, Failure>, made: Option<Made>| {
-        lock(shared).settle(engine, ticket, request, answer, made, Instant::now())
+    let settle = |request: &Request, answer: Result<Answer, Failure>, known: Known| {
+        lock(shared).settle(engine, ticket, request, answer, known, Instant::now())
     };
     match job {
         Job::Refresh => {
             let answer = wire::ask(target, &Request::List);
             let addresses = lan_addresses();
             let mut desk = lock(shared);
-            if desk.settle(engine, ticket, &Request::List, answer, None, Instant::now()) {
+            if desk.settle(
+                engine,
+                ticket,
+                &Request::List,
+                answer,
+                Known::Nothing,
+                Instant::now(),
+            ) {
                 desk.addresses = addresses;
             }
         }
         Job::Follow => {
-            settle(&Request::List, wire::ask(target, &Request::List), None);
+            settle(
+                &Request::List,
+                wire::ask(target, &Request::List),
+                Known::Nothing,
+            );
         }
         Job::Revoke { name } => {
             let request = Request::Revoke { name, instance };
@@ -618,9 +641,13 @@ fn run(shared: &SharedDesk, engine: EngineKey, checks_instance: bool, ticket: Ti
                 Some(instance) => wire::ask_of(target, instance, &request),
                 None => wire::ask(target, &request),
             };
-            settle(&request, answer, None);
+            settle(&request, answer, Known::Nothing);
         }
-        Job::Withdraw { name, code } => {
+        Job::Withdraw {
+            name,
+            code,
+            new_name,
+        } => {
             let request = Request::Withdraw {
                 name,
                 code,
@@ -632,7 +659,7 @@ fn run(shared: &SharedDesk, engine: EngineKey, checks_instance: bool, ticket: Ti
                 Some(instance) => wire::ask_of(target, instance, &request),
                 None => wire::ask(target, &request),
             };
-            settle(&request, answer, None);
+            settle(&request, answer, Known::Withdrawal { new_name });
         }
         Job::Begin { name, role, host } => {
             let request = Request::Begin {
@@ -655,10 +682,10 @@ fn run(shared: &SharedDesk, engine: EngineKey, checks_instance: bool, ticket: Ti
                         })
                     });
                     list_settled = true;
-                    settle(&Request::List, list.clone(), None).then(|| request.clone())
+                    settle(&Request::List, list.clone(), Known::Nothing).then(|| request.clone())
                 });
             if !list_settled {
-                settle(&Request::List, list, None);
+                settle(&Request::List, list, Known::Nothing);
             }
             let Some(answer) = answer else {
                 return;
@@ -676,12 +703,28 @@ fn run(shared: &SharedDesk, engine: EngineKey, checks_instance: bool, ticket: Ti
                     role,
                     link,
                     qr,
-                    new_name,
+                    // The engine's word, decided as it made the code: a
+                    // device may have used an earlier code for the name
+                    // since the list was read. The list, from an engine
+                    // before the word.
+                    new_name: answer.replaces.map_or(new_name, |replaces| !replaces),
                 })
             });
-            settle(&request, answer, made);
+            settle(&request, answer, made.map_or(Known::Nothing, Known::Code));
         }
     }
+}
+
+/// What a job knew when it asked, to settle its answer with.
+enum Known {
+    Nothing,
+    /// What a `begin` answer is shown with.
+    Code(Made),
+    /// Whether the code a withdrawal takes back was for a name no device
+    /// had: its outcome is said even once the code is no longer shown.
+    Withdrawal {
+        new_name: bool,
+    },
 }
 
 /// What a `begin` answer is shown with, made before the desk is locked.
@@ -715,7 +758,7 @@ impl Desk {
         ticket: Ticket,
         request: &Request,
         answer: Result<Answer, Failure>,
-        made: Option<Made>,
+        known: Known,
         now: Instant,
     ) -> bool {
         if self.engine != Some(engine) {
@@ -776,6 +819,15 @@ impl Desk {
         };
         if let Some(clients) = answer.clients {
             self.clients = clients;
+            // A device said paired that the engine no longer lists was
+            // revoked since, from here or elsewhere.
+            if self
+                .paired
+                .as_ref()
+                .is_some_and(|paired| !self.clients.iter().any(|c| &c.name == paired))
+            {
+                self.paired = None;
+            }
         }
         match request {
             Request::List => {
@@ -796,6 +848,10 @@ impl Desk {
                     .expires_seconds
                     .map(|seconds| Duration::from_secs(seconds).min(CODE_LIFETIME_MAX))
                     .and_then(|lifetime| now.checked_add(lifetime));
+                let made = match known {
+                    Known::Code(made) => Some(made),
+                    _ => None,
+                };
                 match (made, answer.code, expires) {
                     (Some(made), Some(code), Some(expires)) => {
                         self.listener = Listener::On;
@@ -818,20 +874,26 @@ impl Desk {
                 }
             }
             Request::Withdraw { name, code, .. } => {
+                // Only the code withdrawn stops showing.
                 let was_shown = self
                     .issued
                     .as_ref()
                     .is_some_and(|issued| &issued.name == name && &issued.code == code);
                 if was_shown {
-                    let issued = self.issued.take();
+                    self.issued = None;
                     self.next_follow = None;
+                }
+                // What became of it is said even when it is no longer shown
+                // (it expired here, or was dismissed, while the engine was
+                // asked).
+                let new_name = matches!(known, Known::Withdrawal { new_name: true });
+                if answer.withdrawn == Some(false) {
                     // Not waiting any more, and the name is listed: the device
                     // used it first, and stays paired.
-                    let used = answer.withdrawn == Some(false)
-                        && self.clients.iter().any(|client| &client.name == name);
-                    if used && issued.is_some_and(|issued| issued.new_name) {
+                    let listed = self.clients.iter().any(|client| &client.name == name);
+                    if listed && new_name {
                         self.paired = Some(name.clone());
-                    } else if answer.withdrawn == Some(false) {
+                    } else {
                         // Used under a paired name (whose device it replaced),
                         // replaced by another code, or expired: not taken
                         // back, and the section says so.
@@ -1500,6 +1562,115 @@ mod tests {
         assert_eq!(after.error, Some(Problem::CodeGone));
     }
 
+    /// The code was withdrawn while it expired here: what became of it is
+    /// said all the same, though it is no longer shown.
+    #[test]
+    fn a_withdrawal_answered_once_the_code_expired_still_says_what_became_of_it() {
+        for (new_name, listed, paired, error) in [
+            (false, true, None, Some(Problem::CodeGone)),
+            (true, false, None, Some(Problem::CodeGone)),
+            (true, true, Some("phone"), None),
+        ] {
+            let (addr, engine) = fake_engine(vec![list_reply(&[], 3), begin_reply(3)]);
+            let state = connected(addr, 3);
+            apply(&state, begin(&state, "phone"));
+            settled(&state);
+            engine.join().unwrap();
+            let engine_key = lock(&state.pairing_desk).engine.unwrap();
+            // The code expires while the withdrawal is asked.
+            tick(&state, Instant::now() + CODE_LIFETIME_MAX);
+            let mut desk = lock(&state.pairing_desk);
+            assert!(desk.issued.is_none());
+            desk.generation += 1;
+            let ticket = Ticket::Asked(desk.generation);
+            let clients = listed.then(|| Client {
+                name: "phone".into(),
+                role: "operator".into(),
+            });
+            assert!(desk.settle(
+                engine_key,
+                ticket,
+                &Request::Withdraw {
+                    name: "phone".into(),
+                    code: CODE.into(),
+                    instance: Some(3),
+                },
+                Ok(Answer {
+                    withdrawn: Some(false),
+                    clients: Some(clients.into_iter().collect()),
+                    instance: Some(3),
+                    ..Answer::default()
+                }),
+                Known::Withdrawal { new_name },
+                Instant::now(),
+            ));
+            assert_eq!(desk.paired.as_deref(), paired, "{new_name} {listed}");
+            assert_eq!(desk.error, error, "{new_name} {listed}");
+        }
+    }
+
+    /// The engine says, as it makes the code, whether a device is paired
+    /// under the name: one that used an earlier code since the list was
+    /// read is replaced by this one, which is not dropped when the list
+    /// shows its name; and a name revoked since is followed.
+    #[test]
+    fn a_code_replaces_what_the_engine_says_it_replaces() {
+        let replacing =
+            begin_reply(3).replacen(r#"{"ok":true,"#, r#"{"ok":true,"replaces":true,"#, 1);
+        let (addr, engine) = fake_engine(vec![
+            list_reply(&[], 3),
+            replacing,
+            list_reply(&["tablet"], 3),
+        ]);
+        let state = connected(addr, 3);
+        apply(&state, begin(&state, "tablet"));
+        settled(&state);
+        let code = Snapshot::read(&state, Instant::now()).code.unwrap();
+        assert!(code.replaces, "the engine's word, not the list's");
+        assert!(lock(&state.pairing_desk).next_follow.is_none());
+        assert!(apply(&state, Action::Refresh));
+        settled(&state);
+        engine.join().unwrap();
+        let after = Snapshot::read(&state, Instant::now());
+        assert!(after.code.is_some(), "still usable, still withdrawable");
+        assert_eq!(after.paired, None);
+
+        let new = begin_reply(3).replacen(r#"{"ok":true,"#, r#"{"ok":true,"replaces":false,"#, 1);
+        let (addr, engine) = fake_engine(vec![list_reply(&["tablet"], 3), new]);
+        let state = connected(addr, 3);
+        apply(&state, begin(&state, "tablet"));
+        settled(&state);
+        engine.join().unwrap();
+        let code = Snapshot::read(&state, Instant::now()).code.unwrap();
+        assert!(!code.replaces, "revoked since the list was read");
+        assert!(lock(&state.pairing_desk).next_follow.is_some());
+    }
+
+    /// A device shown as paired that a later list no longer names (revoked
+    /// from a terminal, say) is no longer said to be paired.
+    #[test]
+    fn a_device_no_longer_listed_is_no_longer_said_paired() {
+        let (addr, engine) = fake_engine(vec![
+            list_reply(&[], 3),
+            begin_reply(3),
+            list_reply(&["tablet"], 3),
+            list_reply(&[], 3),
+        ]);
+        let state = connected(addr, 3);
+        apply(&state, begin(&state, "tablet"));
+        settled(&state);
+        assert!(apply(&state, Action::Refresh));
+        settled(&state);
+        let shown = Snapshot::read(&state, Instant::now());
+        assert_eq!(shown.paired.as_deref(), Some("tablet"));
+        assert!(apply(&state, Action::Refresh));
+        settled(&state);
+        engine.join().unwrap();
+        let shown = Snapshot::read(&state, Instant::now());
+        assert_eq!(shown.paired, None);
+        assert!(shown.clients.is_empty());
+    }
+
     /// An engine of revision 16 says its instance in every answer: one that
     /// does not, an older engine that took the port, is another engine, and
     /// what it says is dropped.
@@ -1683,7 +1854,7 @@ mod tests {
                 instance: Some(3),
             },
             Ok(Answer::default()),
-            None,
+            Known::Nothing,
             Instant::now(),
         ));
         assert!(desk.issued.is_some(), "a late revocation withdraws nothing");

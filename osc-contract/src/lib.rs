@@ -716,14 +716,16 @@ pub const PAIR_TOKEN: &str = "/omniphony/pair/token";
 /// forgets one; `withdraw [name s, code s]` takes back a waiting code and
 /// nothing else. Each is answered to its sender alone on [`PAIR_REPLY`]
 /// `[json s]`: `{ok, error?, code?, expiresSeconds?, fingerprint?, port?,
-/// clients?: [{name, role}], service?, listener?, instance?, withdrawn?}`.
-/// `instance` (every answer) is the engine's heartbeat epoch; `service` (the
-/// answer to `list`) whether it runs as the Windows service; `listener` (a
-/// refusal because the authenticated listener is off) `unconfigured` (the
-/// config gives it no address) or `failed` (it could not open); `withdrawn`
-/// whether the code was still waiting. A request may end with `[instance
-/// i]`, the epoch it is meant for: another instance refuses it. `withdraw`,
-/// that argument and the keys after `clients` came in revision 16.
+/// clients?: [{name, role}], service?, listener?, instance?, withdrawn?,
+/// replaces?}`. `instance` (every answer) is the engine's heartbeat epoch;
+/// `service` (the answer to `list`) whether it runs as the Windows service;
+/// `listener` (a refusal because the authenticated listener is off)
+/// `unconfigured` (the config gives it no address) or `failed` (it could not
+/// open); `withdrawn` whether the code was still waiting; `replaces` (the
+/// answer to `begin`) whether a client was paired under the name when the
+/// code was made. A request may end with `[instance i]`, the epoch it is
+/// meant for: another instance refuses it. `withdraw`, that argument and the
+/// keys after `clients` came in revision 16.
 pub const PAIR_BEGIN: &str = "/omniphony/pair/begin";
 pub const PAIR_LIST: &str = "/omniphony/pair/list";
 pub const PAIR_REVOKE: &str = "/omniphony/pair/revoke";

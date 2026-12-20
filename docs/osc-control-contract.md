@@ -1055,9 +1055,10 @@ engine's own machine manages the pairings on the loopback transports:
 `/omniphony/pair/withdraw [name s, code s]`, each answered to its sender alone
 on `/omniphony/pair/reply [json s]` (`{ok, error?, code?, expiresSeconds?,
 fingerprint?, port?, clients?: [{name, role}], service?, listener?, instance?,
-withdrawn?}`). From any other client they are answered `{ok: false}`. Contract
-revision 16 adds `withdraw`, the `instance` argument below and the keys
-`service`, `listener`, `instance` and `withdrawn`: an older engine answers
+withdrawn?, replaces?}`). From any other client they are answered
+`{ok: false}`. Contract revision 16 adds `withdraw`, the `instance` argument
+below and the keys `service`, `listener`, `instance`, `withdrawn` and
+`replaces`: an older engine answers
 without them, ignores the argument, and does not know `withdraw`. `instance`
 is the engine's heartbeat epoch, in every answer: a client that asked one
 engine tells its answer from that of an engine that took the control port
@@ -1068,7 +1069,10 @@ engine's list never revokes a name on the engine that took the port after it.
 else: a client paired under the name stays, and so does a newer code that
 replaced it. Its answer says in `withdrawn` whether the code was still
 waiting, with the list; checked and done at once, so a code used meanwhile is
-either used or withdrawn. The answer to `list` says, in `service`, whether the
+either used or withdrawn. The answer to `begin` says in `replaces` whether a
+client was paired under the name when the code was made, decided with the
+code: once used, it replaces that client's key, which a list read before may
+not show. The answer to `list` says, in `service`, whether the
 engine runs as the Windows service (`false` elsewhere), so Studio can name the
 engine it pairs others with. A refusal because the authenticated listener is
 off says why in `error` and, in `listener`, whether the config gives it no
