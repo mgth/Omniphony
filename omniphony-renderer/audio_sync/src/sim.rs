@@ -536,7 +536,7 @@ fn windowed_peak_to_peak(samples: &[(f64, f64)], window_s: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    //! The Phase 1 acceptance thresholds (`docs/resampling-rework-plan.md`).
+    //! What the loop is held to (`docs/latency-regulation.md`).
     use super::*;
     use crate::servo::FLOOR_SETTLE_S;
 
@@ -549,7 +549,8 @@ mod tests {
     /// over ten times below the 0.05 % wow of a good turntable.
     const FOLLOW_RATIO_PP_PPM: f64 = 30.0;
     /// p99 latency deviation for a `follow` source with one-sided jitter:
-    /// 1 ms, as decided (plan §14). Measured from 2 min: 0.45–0.47 ms.
+    /// 1 ms, as decided (`docs/archive/resampling-rework-plan.md` §14).
+    /// Measured from 2 min: 0.45–0.47 ms.
     const FOLLOW_P99_S: f64 = 1.0e-3;
 
     fn check(name: &str, sc: &Scenario, expect_realigns: u64) -> Report {

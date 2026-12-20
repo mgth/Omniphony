@@ -29,28 +29,26 @@ log = "0.4"
 tempfile = "3"
 # Cross-platform RSS readout for the stats panel.
 memory-stats = "1"
-# The one HTTP client, for the SOFA catalogue. Same crate and major as the
-# Tauri host's; `rustls` rather than a system TLS stack so the three CI
-# targets build the same way.
-ureq = { version = "2", default-features = false, features = ["tls", "json", "gzip"] }
+# The one HTTP client, for the release check and the SOFA catalogue.
+# `rustls` rather than a system TLS stack so the three CI targets build the
+# same way, and with no crypto provider of its own (`rustls-no-provider`):
+# `host::https` hands it the policy's `aws-lc-rs` provider, so no `ring` is
+# compiled in. `rustls-webpki-roots` gives it the bundled Mozilla roots.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json", "gzip"] }
 # TLS, with the hybrid post-quantum key exchange, which only `aws-lc-rs` has
 # among rustls' providers (../docs/crypto-inventory.md): to an engine on
 # another machine (`osc::secure`) and for those requests (`host::https`).
-# `ureq` still builds rustls with `ring`; each client configuration names
-# `aws-lc-rs`, so `ring` is never used. `prebuilt-nasm` spares a Windows
-# build NASM.
+# `prebuilt-nasm` spares a Windows build NASM.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
-# The roots `ureq` used to load itself, now passed to that configuration.
-webpki-roots = "1"
 # SOFA global attributes for the HRTF browser's licence line. The same pin as
 # the renderer's (omniphony-renderer/Cargo.toml lists what the fork carries):
 # a corrupt download is an error rather than a panic or an endless read,
-# attributes written as UTF-8 or padded are read, every global attribute is
-# read however many a set has (the IRCAM sets' licence line), and a set is
-# opened without its responses (`LazySofa`), a room set included. Pure Rust,
-# and without the default features it brings no DSP (we read three strings,
-# never convolve).
+# attributes written as UTF-8 or padded are read, and every readable row of a
+# dense attribute heap is read however many a set has (the IRCAM sets' licence
+# line). We read the root group's attributes without parsing any variable
+# (upstream's `sofar::hdf`). Pure Rust, and without the default features it
+# brings no DSP (we read three strings, never convolve).
 sofar = { git = "https://github.com/mgth/sofar", rev = "f13b866272f2c7030a711c1e449b93c67b9cd549", default-features = false }
 
 # The installed fonts, for the face that draws Han text in the UI language
@@ -92,3 +90,6 @@ libc = "0.2"
 # A self-signed certificate for the engine's side of `osc::secure`'s tests,
 # and a throwaway CA and server certificate for host::https's.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# The roots `ureq` checks servers against, for the network test's own
+# connection.
+webpki-roots = "1"
