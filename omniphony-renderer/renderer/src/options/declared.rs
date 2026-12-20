@@ -25,8 +25,10 @@
 //! written by hand there.
 
 use super::{
-    LegacyAddr, OptionDefault, OptionEnv, OptionFlags, OptionKind, OptionSpec, RawOptionValue,
-    bool_canonical, clamp_to, raw_bool, raw_float, raw_float_if, raw_int, raw_str, round6,
+    LegacyAddr, OptionDefault, OptionEnv, OptionFlags, OptionKind, OptionSpec, PREDELAY_KIND,
+    REVERB_SIZE_KIND, RT60_KIND, RT60_RATIO_KIND, RawOptionValue, UNIT_LEVEL_KIND, bool_canonical,
+    clamp_to, non_negative, positive, raw_bool, raw_float, raw_float_if, raw_int, raw_str,
+    reverb_cfg, reverb_cfg_mut, round6,
 };
 use crate::config::RenderConfig;
 use crate::config::unknown_values::{EnumKey, keep_unknown};
@@ -325,8 +327,6 @@ macro_rules! given_or {
 
 /// A nested row's `accept` predicate: given on a `Float` row only, every
 /// value accepted when absent.
-// Used by the `@nested` form only, which no registry row invokes yet.
-#[cfg_attr(not(test), allow(unused_macros))]
 macro_rules! nested_accept {
     (Float ; $accept:expr) => {
         $accept
@@ -342,8 +342,6 @@ macro_rules! nested_accept {
 /// A nested row's saved value (`Option<_>`), read from a field of the config
 /// (`(field)`) or of a section (`(section / section_mut . field)`: `section`
 /// reads it as an `Option<&_>`, `section_mut` creates it when absent).
-// Used by the `@nested` form only, which no registry row invokes yet.
-#[cfg_attr(not(test), allow(unused_macros))]
 macro_rules! nested_saved {
     ($render:ident ; $field:ident) => {
         $render.$field.clone()
@@ -357,8 +355,6 @@ macro_rules! nested_saved {
 /// it is, its section created when absent (the binaural sections' rows).
 /// `unless_default`: as a flat declared row, rounded, absent at the default;
 /// an absent section is not created to hold nothing.
-// Used by the `@nested` form only, which no registry row invokes yet.
-#[cfg_attr(not(test), allow(unused_macros))]
 macro_rules! nested_store {
     (always, $render:ident, $value:expr, $default:expr ; $field:ident) => {
         $render.$field = Some($value.clone())
@@ -903,6 +899,106 @@ declared_options! {
     }
 }
 
+// The registry rows declared at a nested path (`@nested`), listed in
+// `HAND_WIRED_ROWS` at the place each row had. Their defaults must be the
+// live structure's (`BinauralReverb::default`): the conformance tests check
+// it.
+//
+// The binaural late reverb, saved always in `binaural.reverb`. A client
+// value is bounded by its kind, a saved one too after its predicate, as the
+// hand-written rows did.
+declared_options! { @nested
+    /// A switch.
+    reverb_enabled: Bool = false => {
+        live: binaural.reverb.enabled,
+        config: (reverb_cfg / reverb_cfg_mut . enabled),
+        save: always,
+        kind: OptionKind::Bool,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "binaural.lateReverb",
+        help: Some("help.binaural.lateReverb"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_ENABLED),
+    }
+    /// Its level, any value bounded to 0–1.
+    reverb_level: Float = 0.25 => {
+        live: binaural.reverb.level,
+        config: (reverb_cfg / reverb_cfg_mut . level),
+        save: always,
+        kind: UNIT_LEVEL_KIND,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "binaural.reverbLevel",
+        help: Some("help.binaural.reverbLevel"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_LEVEL),
+    }
+    /// Its decay time: positive.
+    reverb_rt60_s: Float = 0.35 => {
+        live: binaural.reverb.rt60_s,
+        config: (reverb_cfg / reverb_cfg_mut . rt60_s),
+        save: always,
+        accept: positive,
+        kind: RT60_KIND,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "binaural.rt60",
+        help: Some("help.binaural.rt60"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_RT60),
+    }
+    /// Its pre-delay: not negative.
+    reverb_predelay_ms: Float = 20.0 => {
+        live: binaural.reverb.predelay_ms,
+        config: (reverb_cfg / reverb_cfg_mut . predelay_ms),
+        save: always,
+        accept: non_negative,
+        kind: PREDELAY_KIND,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "binaural.reverbPredelay",
+        help: None,
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_PREDELAY),
+    }
+    /// Its size: positive.
+    reverb_size: Float = 1.0 => {
+        live: binaural.reverb.size,
+        config: (reverb_cfg / reverb_cfg_mut . size),
+        save: always,
+        accept: positive,
+        kind: REVERB_SIZE_KIND,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "binaural.reverbSize",
+        help: Some("help.binaural.reverbSize"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_SIZE),
+    }
+    /// The bass decay, as a ratio of the decay time: positive.
+    reverb_rt60_low_ratio: Float = 1.0 => {
+        live: binaural.reverb.rt60_low_ratio,
+        config: (reverb_cfg / reverb_cfg_mut . rt60_low_ratio),
+        save: always,
+        accept: positive,
+        kind: RT60_RATIO_KIND,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "binaural.reverbBassDecay",
+        help: Some("help.binaural.reverbBassDecay"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_RT60_LOW_RATIO),
+    }
+    /// The treble decay, as a ratio of the decay time: positive.
+    reverb_rt60_high_ratio: Float = 1.0 => {
+        live: binaural.reverb.rt60_high_ratio,
+        config: (reverb_cfg / reverb_cfg_mut . rt60_high_ratio),
+        save: always,
+        accept: positive,
+        kind: RT60_RATIO_KIND,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "binaural.reverbTrebleDecay",
+        help: Some("help.binaural.reverbTrebleDecay"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_RT60_HIGH_RATIO),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,75 +1082,27 @@ mod tests {
 
 #[cfg(test)]
 mod nested_tests {
-    //! The `@nested` form, proven against the rows still written by hand: a
-    //! row declared through it behaves as the hand-written row of the same
-    //! key on every layer (schema, client write, read, save, seed), each of
-    //! its config shapes (a field, a section, saved always or unless at the
-    //! default) and predicates covered. The proof rows are declared here, under
-    //! test; the registry's own rows are folded separately.
+    //! The `@nested` form, proven on every layer (schema, client write, read,
+    //! save, seed):
+    //!
+    //! * the registry's folded rows behave as the hand-written rows they
+    //!   replaced, kept here as they were (`replaced`);
+    //! * proof rows, declared here under test, behave as the rows of the same
+    //!   key still written by hand, so that each config shape (a field, a
+    //!   section, saved always or unless at the default) and predicate is
+    //!   covered before a row of that shape is folded.
 
     use super::*;
     use crate::options::{
         BRIR, BRIR_TAIL_FLOOR_KIND, EVALUATION, HEAD_TRACKING, LIVE_OPTIONS,
-        OBJECT_SIZE_INTERVALS_KIND, PREDELAY_KIND, REVERB_SIZE_KIND, RT60_KIND, UNIT_LEVEL_KIND,
-        binaural_cfg, binaural_cfg_mut, head_tracking_cfg, head_tracking_cfg_mut, non_negative,
-        positive, reverb_cfg, reverb_cfg_mut, schema_entry,
+        OBJECT_SIZE_INTERVALS_KIND, any_value, binaural_cfg, binaural_cfg_mut, head_tracking_cfg,
+        head_tracking_cfg_mut, schema_entry,
     };
 
     mod proof {
         use super::*;
 
         declared_options! { @nested
-            /// A switch in a section of a section, saved always.
-            reverb_enabled: Bool = false => {
-                live: binaural.reverb.enabled,
-                config: (reverb_cfg / reverb_cfg_mut . enabled),
-                save: always,
-                kind: OptionKind::Bool,
-                flags: OptionFlags::NONE,
-                group: None,
-                i18n: "binaural.lateReverb",
-                help: Some("help.binaural.lateReverb"),
-                alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_ENABLED),
-            }
-            /// A float with no predicate.
-            reverb_level: Float = 0.25 => {
-                live: binaural.reverb.level,
-                config: (reverb_cfg / reverb_cfg_mut . level),
-                save: always,
-                kind: UNIT_LEVEL_KIND,
-                flags: OptionFlags::NONE,
-                group: None,
-                i18n: "binaural.reverbLevel",
-                help: Some("help.binaural.reverbLevel"),
-                alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_LEVEL),
-            }
-            /// A float that must be positive.
-            reverb_rt60_s: Float = 0.35 => {
-                live: binaural.reverb.rt60_s,
-                config: (reverb_cfg / reverb_cfg_mut . rt60_s),
-                save: always,
-                accept: positive,
-                kind: RT60_KIND,
-                flags: OptionFlags::NONE,
-                group: None,
-                i18n: "binaural.rt60",
-                help: Some("help.binaural.rt60"),
-                alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_RT60),
-            }
-            /// A float that must not be negative.
-            reverb_predelay_ms: Float = 20.0 => {
-                live: binaural.reverb.predelay_ms,
-                config: (reverb_cfg / reverb_cfg_mut . predelay_ms),
-                save: always,
-                accept: non_negative,
-                kind: PREDELAY_KIND,
-                flags: OptionFlags::NONE,
-                group: None,
-                i18n: "binaural.reverbPredelay",
-                help: None,
-                alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_PREDELAY),
-            }
             /// A float of a one-level section, in a group.
             brir_tail_floor_db: Float = 60.0 => {
                 live: binaural.brir.tail_floor_db,
@@ -1130,6 +1178,221 @@ mod nested_tests {
         }
     }
 
+    /// The registry rows the folded ones replaced, as they were written by
+    /// hand (`options.rs`, before the fold): what the folded rows are proven
+    /// against.
+    mod replaced {
+        use super::*;
+
+        pub(super) const ROWS: &[OptionSpec] = &[
+            OptionSpec {
+                key: "reverb_enabled",
+                kind: OptionKind::Bool,
+                default: OptionDefault::Bool(false),
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n_key: "binaural.lateReverb",
+                help_i18n_key: Some("help.binaural.lateReverb"),
+                legacy_control_addr: LegacyAddr::Exact(
+                    osc_contract::CONTROL_BINAURAL_REVERB_ENABLED,
+                ),
+                set: |live, raw, _env| {
+                    let enabled = raw_bool(raw)?;
+                    live.binaural.reverb.enabled = enabled;
+                    Some(bool_canonical(enabled))
+                },
+                get_json: |live| live.binaural.reverb.enabled.into(),
+                config_store: |render, live, _env| {
+                    reverb_cfg_mut(render).enabled = Some(live.binaural.reverb.enabled);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = reverb_cfg(render).and_then(|r| r.enabled) {
+                        live.binaural.reverb.enabled = v;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "reverb_level",
+                kind: UNIT_LEVEL_KIND,
+                default: OptionDefault::Float(0.25),
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n_key: "binaural.reverbLevel",
+                help_i18n_key: Some("help.binaural.reverbLevel"),
+                legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_LEVEL),
+                set: |live, raw, _env| {
+                    let v = raw_float_if(raw, UNIT_LEVEL_KIND, any_value)?;
+                    live.binaural.reverb.level = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.binaural.reverb.level.into(),
+                config_store: |render, live, _env| {
+                    reverb_cfg_mut(render).level = Some(live.binaural.reverb.level);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = reverb_cfg(render).and_then(|r| r.level)
+                        && v.is_finite()
+                        && true
+                    {
+                        live.binaural.reverb.level = v.clamp(0.0, 1.0);
+                    }
+                },
+            },
+            OptionSpec {
+                key: "reverb_rt60_s",
+                kind: RT60_KIND,
+                default: OptionDefault::Float(0.35),
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n_key: "binaural.rt60",
+                help_i18n_key: Some("help.binaural.rt60"),
+                legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_RT60),
+                set: |live, raw, _env| {
+                    let v = raw_float_if(raw, RT60_KIND, positive)?;
+                    live.binaural.reverb.rt60_s = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.binaural.reverb.rt60_s.into(),
+                config_store: |render, live, _env| {
+                    reverb_cfg_mut(render).rt60_s = Some(live.binaural.reverb.rt60_s);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = reverb_cfg(render).and_then(|r| r.rt60_s)
+                        && v.is_finite()
+                        && v > 0.0
+                    {
+                        live.binaural.reverb.rt60_s = v.clamp(0.1, 3.0);
+                    }
+                },
+            },
+            OptionSpec {
+                key: "reverb_predelay_ms",
+                kind: PREDELAY_KIND,
+                default: OptionDefault::Float(20.0),
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n_key: "binaural.reverbPredelay",
+                help_i18n_key: None,
+                legacy_control_addr: LegacyAddr::Exact(
+                    osc_contract::CONTROL_BINAURAL_REVERB_PREDELAY,
+                ),
+                set: |live, raw, _env| {
+                    let v = raw_float_if(raw, PREDELAY_KIND, non_negative)?;
+                    live.binaural.reverb.predelay_ms = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.binaural.reverb.predelay_ms.into(),
+                config_store: |render, live, _env| {
+                    reverb_cfg_mut(render).predelay_ms = Some(live.binaural.reverb.predelay_ms);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = reverb_cfg(render).and_then(|r| r.predelay_ms)
+                        && v.is_finite()
+                        && v >= 0.0
+                    {
+                        live.binaural.reverb.predelay_ms = v.clamp(0.0, 100.0);
+                    }
+                },
+            },
+            OptionSpec {
+                key: "reverb_size",
+                kind: REVERB_SIZE_KIND,
+                default: OptionDefault::Float(1.0),
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n_key: "binaural.reverbSize",
+                help_i18n_key: Some("help.binaural.reverbSize"),
+                legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_SIZE),
+                set: |live, raw, _env| {
+                    let v = raw_float_if(raw, REVERB_SIZE_KIND, positive)?;
+                    live.binaural.reverb.size = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.binaural.reverb.size.into(),
+                config_store: |render, live, _env| {
+                    reverb_cfg_mut(render).size = Some(live.binaural.reverb.size);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = reverb_cfg(render).and_then(|r| r.size)
+                        && v.is_finite()
+                        && v > 0.0
+                    {
+                        live.binaural.reverb.size = v.clamp(
+                            crate::binaural::reverb::SIZE_MIN,
+                            crate::binaural::reverb::SIZE_MAX,
+                        );
+                    }
+                },
+            },
+            OptionSpec {
+                key: "reverb_rt60_low_ratio",
+                kind: RT60_RATIO_KIND,
+                default: OptionDefault::Float(1.0),
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n_key: "binaural.reverbBassDecay",
+                help_i18n_key: Some("help.binaural.reverbBassDecay"),
+                legacy_control_addr: LegacyAddr::Exact(
+                    osc_contract::CONTROL_BINAURAL_REVERB_RT60_LOW_RATIO,
+                ),
+                set: |live, raw, _env| {
+                    let v = raw_float_if(raw, RT60_RATIO_KIND, positive)?;
+                    live.binaural.reverb.rt60_low_ratio = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.binaural.reverb.rt60_low_ratio.into(),
+                config_store: |render, live, _env| {
+                    reverb_cfg_mut(render).rt60_low_ratio =
+                        Some(live.binaural.reverb.rt60_low_ratio);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = reverb_cfg(render).and_then(|r| r.rt60_low_ratio)
+                        && v.is_finite()
+                        && v > 0.0
+                    {
+                        live.binaural.reverb.rt60_low_ratio = v.clamp(
+                            crate::binaural::reverb::RT60_RATIO_MIN,
+                            crate::binaural::reverb::RT60_RATIO_MAX,
+                        );
+                    }
+                },
+            },
+            OptionSpec {
+                key: "reverb_rt60_high_ratio",
+                kind: RT60_RATIO_KIND,
+                default: OptionDefault::Float(1.0),
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n_key: "binaural.reverbTrebleDecay",
+                help_i18n_key: Some("help.binaural.reverbTrebleDecay"),
+                legacy_control_addr: LegacyAddr::Exact(
+                    osc_contract::CONTROL_BINAURAL_REVERB_RT60_HIGH_RATIO,
+                ),
+                set: |live, raw, _env| {
+                    let v = raw_float_if(raw, RT60_RATIO_KIND, positive)?;
+                    live.binaural.reverb.rt60_high_ratio = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.binaural.reverb.rt60_high_ratio.into(),
+                config_store: |render, live, _env| {
+                    reverb_cfg_mut(render).rt60_high_ratio =
+                        Some(live.binaural.reverb.rt60_high_ratio);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = reverb_cfg(render).and_then(|r| r.rt60_high_ratio)
+                        && v.is_finite()
+                        && v > 0.0
+                    {
+                        live.binaural.reverb.rt60_high_ratio = v.clamp(
+                            crate::binaural::reverb::RT60_RATIO_MIN,
+                            crate::binaural::reverb::RT60_RATIO_MAX,
+                        );
+                    }
+                },
+            },
+        ];
+    }
+
     fn hand_written(key: &str) -> &'static OptionSpec {
         LIVE_OPTIONS
             .iter()
@@ -1184,7 +1447,7 @@ mod nested_tests {
         raws
     }
 
-    /// Write `value` into a proof row's saved field as a hand-edited file
+    /// Write `value` into a compared row's saved field as a hand-edited file
     /// would, bypassing every check.
     fn poke(key: &str, render: &mut RenderConfig, value: f64) {
         match key {
@@ -1192,6 +1455,9 @@ mod nested_tests {
             "reverb_level" => reverb_cfg_mut(render).level = Some(value as f32),
             "reverb_rt60_s" => reverb_cfg_mut(render).rt60_s = Some(value as f32),
             "reverb_predelay_ms" => reverb_cfg_mut(render).predelay_ms = Some(value as f32),
+            "reverb_size" => reverb_cfg_mut(render).size = Some(value as f32),
+            "reverb_rt60_low_ratio" => reverb_cfg_mut(render).rt60_low_ratio = Some(value as f32),
+            "reverb_rt60_high_ratio" => reverb_cfg_mut(render).rt60_high_ratio = Some(value as f32),
             "brir_tail_floor_db" => {
                 binaural_cfg_mut(render).brir_tail_floor_db = Some(value as f32)
             }
@@ -1221,29 +1487,67 @@ mod nested_tests {
         f64::NEG_INFINITY,
     ];
 
+    /// The hand-written rows every compared row is checked against.
+    fn references() -> impl Iterator<Item = &'static OptionSpec> {
+        proof::nested::ROWS
+            .iter()
+            .map(|spec| hand_written(spec.key))
+            .chain(replaced::ROWS)
+    }
+
     /// A config holding the sections a save may write into, filled by the
     /// hand-written rows from a live state of their own.
     fn populated() -> RenderConfig {
         let mut live = LiveParams::default();
         let env = OptionEnv::detached();
-        for spec in proof::nested::ROWS {
-            let spec = hand_written(spec.key);
+        for spec in references() {
             (spec.set)(&mut live, &RawOptionValue::Number(2.5), &env);
         }
         let mut render = RenderConfig::default();
-        for spec in proof::nested::ROWS {
-            (hand_written(spec.key).config_store)(&mut render, &live, &env);
+        for spec in references() {
+            (spec.config_store)(&mut render, &live, &env);
         }
         render
     }
 
     #[test]
     fn a_nested_row_behaves_as_the_hand_written_row_of_its_key() {
-        let env = OptionEnv::detached();
-        assert_eq!(proof::nested::ROWS.len(), 8);
+        assert_eq!(proof::nested::ROWS.len(), 4);
         for generated in proof::nested::ROWS {
+            assert_behaves_as(generated, hand_written(generated.key));
+        }
+    }
+
+    /// The folded rows: each behaves as the row it replaced, and the
+    /// registry lists them where those were, in their order (the schema's).
+    #[test]
+    fn a_folded_row_behaves_as_the_row_it_replaced() {
+        let keys = |rows: &[OptionSpec]| rows.iter().map(|spec| spec.key).collect::<Vec<_>>();
+        assert_eq!(keys(nested::ROWS), keys(replaced::ROWS));
+        for (generated, hand) in nested::ROWS.iter().zip(replaced::ROWS) {
+            assert_behaves_as(generated, hand);
+        }
+        let first = LIVE_OPTIONS
+            .iter()
+            .position(|spec| spec.key == replaced::ROWS[0].key)
+            .expect("listed");
+        assert_eq!(
+            keys(&LIVE_OPTIONS[first..first + replaced::ROWS.len()]),
+            keys(replaced::ROWS)
+        );
+        assert_eq!(LIVE_OPTIONS[first - 1].key, "reflections_room_height_m");
+        assert_eq!(
+            LIVE_OPTIONS[first + replaced::ROWS.len()].key,
+            "head_tracking_smoothing"
+        );
+    }
+
+    /// `generated` behaves as `hand` on every layer.
+    fn assert_behaves_as(generated: &OptionSpec, hand: &OptionSpec) {
+        let env = OptionEnv::detached();
+        {
             let key = generated.key;
-            let hand = hand_written(key);
+            assert_eq!(key, hand.key);
             // Published alike.
             assert_eq!(schema(generated), schema(hand), "{key}: schema");
             assert_eq!(
