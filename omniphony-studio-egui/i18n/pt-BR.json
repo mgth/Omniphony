@@ -208,7 +208,7 @@
   "pairing.roleNote.admin": "Tudo o que um operador faz, mais salvar, perfis, envios, reiniciar e sair.",
   "pairing.address": "Endereço desta máquina",
   "help.pairing.address": "O endereço que o link dá ao outro dispositivo para alcançar esta máquina. O mais provável na sua rede vem primeiro; escolha outro se o dispositivo estiver em outra rede. Se render.remote_control_bind do motor indicar um endereço, escolha esse.",
-  "pairing.noAddress": "Esta máquina não tem nenhum endereço de rede que outro dispositivo possa alcançar.",
+  "pairing.noAddress": "Esta máquina não tem nenhum endereço de rede que outro dispositivo possa alcançar. Atualizar os lê de novo assim que ela tiver um.",
   "pairing.begin": "Obter um código",
   "pairing.paired": "{name} está pareado.",
   "pairing.error": "Não realizado: {error}",

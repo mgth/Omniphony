@@ -172,8 +172,8 @@ pub(crate) struct Desk {
     /// Something changed that whoever draws should see.
     changed: bool,
     /// Where this machine's addresses are read: [`lan_addresses`], or a
-    /// test's own.
-    address_source: Option<fn() -> Vec<Ipv4Addr>>,
+    /// test's own. `None` from it: the system could not say.
+    address_source: Option<fn() -> Option<Vec<Ipv4Addr>>>,
 }
 
 pub(crate) type SharedDesk = Arc<Mutex<Desk>>;
@@ -609,6 +609,8 @@ fn run(shared: &SharedDesk, engine: EngineKey, checks_instance: bool, ticket: Ti
     match job {
         Job::Refresh => {
             let answer = wire::ask(target, &Request::List);
+            // A list the system could not give leaves the choices as they
+            // were: it says nothing of them.
             let addresses = addresses_of(shared);
             let mut desk = lock(shared);
             if desk.settle(
@@ -618,7 +620,8 @@ fn run(shared: &SharedDesk, engine: EngineKey, checks_instance: bool, ticket: Ti
                 answer,
                 Known::Nothing,
                 Instant::now(),
-            ) {
+            ) && let Some(addresses) = addresses
+            {
                 desk.addresses = addresses;
             }
         }
@@ -661,12 +664,13 @@ fn run(shared: &SharedDesk, engine: EngineKey, checks_instance: bool, ticket: Ti
         }
         Job::Begin { name, role, host } => {
             // The link names an address of this machine's: one that left
-            // with a change of network (the choices were read earlier)
-            // would reach nobody. Nothing is asked then, and the choices
-            // are read again. Finding none proves nothing (the system may
-            // not have said): the code is asked.
-            let addresses = addresses_of(shared);
-            if !addresses.is_empty() && !addresses.contains(&host) {
+            // with a change of network (the choices were read earlier, and
+            // the machine may have none left) would reach nobody. Nothing
+            // is asked then, and the choices are read again. A system that
+            // cannot list its interfaces proves nothing: the code is asked.
+            if let Some(addresses) = addresses_of(shared)
+                && !addresses.contains(&host)
+            {
                 let mut desk = lock(shared);
                 if desk.engine == Some(engine)
                     && matches!(ticket, Ticket::Asked(generation) if generation == desk.generation)
@@ -1003,17 +1007,18 @@ pub fn want_follow(state: &SharedState, now: Instant) {
 }
 
 /// This machine's addresses, from the desk's source.
-fn addresses_of(shared: &SharedDesk) -> Vec<Ipv4Addr> {
+fn addresses_of(shared: &SharedDesk) -> Option<Vec<Ipv4Addr>> {
     let source = lock(shared).address_source;
     source.unwrap_or(lan_addresses)()
 }
 
 /// This machine's IPv4 addresses another machine could reach: not loopback,
 /// not link-local. The one the default route leaves from first, which is the
-/// LAN address in most homes; the private ranges next.
-fn lan_addresses() -> Vec<Ipv4Addr> {
+/// LAN address in most homes; the private ranges next. `None` when the system
+/// cannot list its interfaces; none of them reachable is an empty list.
+fn lan_addresses() -> Option<Vec<Ipv4Addr>> {
     let mut addresses: Vec<Ipv4Addr> = if_addrs::get_if_addrs()
-        .unwrap_or_default()
+        .ok()?
         .into_iter()
         .filter_map(|interface| match interface.ip() {
             IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() => {
@@ -1025,7 +1030,7 @@ fn lan_addresses() -> Vec<Ipv4Addr> {
     addresses.sort();
     addresses.dedup();
     rank(&mut addresses, routed_address());
-    addresses
+    Some(addresses)
 }
 
 /// The address this machine would send from to the rest of the network: a
@@ -1067,7 +1072,8 @@ mod tests {
         }));
         drop(live);
         // This machine has the address the tests' links name.
-        lock(&state.pairing_desk).address_source = Some(|| vec![Ipv4Addr::new(192, 168, 1, 20)]);
+        lock(&state.pairing_desk).address_source =
+            Some(|| Some(vec![Ipv4Addr::new(192, 168, 1, 20)]));
         state
     }
 
@@ -1594,25 +1600,58 @@ mod tests {
     /// this machine's addresses now.
     #[test]
     fn a_code_is_not_asked_with_an_address_that_left() {
+        // The engine is gone before the test asks anything: a request would
+        // fail to connect, and the error would not be AddressGone.
         let (addr, engine) = fake_engine(Vec::new());
+        engine.join().unwrap();
         let state = connected(addr, 3);
-        lock(&state.pairing_desk).address_source = Some(|| vec![Ipv4Addr::new(10, 0, 0, 7)]);
+        lock(&state.pairing_desk).address_source = Some(|| Some(vec![Ipv4Addr::new(10, 0, 0, 7)]));
         assert!(apply(&state, begin(&state, "tablet")));
         settled(&state);
-        assert!(engine.join().unwrap().is_empty(), "nothing asked");
         let shown = Snapshot::read(&state, Instant::now());
         assert!(shown.code.is_none());
         assert_eq!(shown.error, Some(Problem::AddressGone));
         assert_eq!(shown.addresses, [Ipv4Addr::new(10, 0, 0, 7)]);
+
+        // Off its only network, the machine has no address left: refused
+        // as well, and no choice is left to offer.
+        let (addr, engine) = fake_engine(Vec::new());
+        engine.join().unwrap();
+        let state = connected(addr, 3);
+        self::shown(&state);
+        {
+            let mut desk = lock(&state.pairing_desk);
+            desk.address_source = Some(|| Some(Vec::new()));
+            desk.addresses = vec![Ipv4Addr::new(192, 168, 1, 20)];
+        }
+        assert!(apply(&state, begin(&state, "tablet")));
+        settled(&state);
+        let shown = Snapshot::read(&state, Instant::now());
+        assert_eq!(shown.error, Some(Problem::AddressGone));
+        assert!(shown.addresses.is_empty());
     }
 
-    /// No address found at all says nothing about the one chosen (the
-    /// system may not have said): the code is asked.
+    /// A system that cannot list its interfaces says nothing about the
+    /// address chosen: the code is asked.
     #[test]
-    fn finding_no_address_does_not_refuse_the_code() {
+    fn an_unreadable_address_list_does_not_refuse_the_code() {
+        // Nor does a refresh clear the choices with it.
+        let (addr, engine) = fake_engine(vec![list_reply(&[], 3), list_reply(&[], 3)]);
+        let state = connected(addr, 3);
+        apply(&state, Action::Refresh);
+        settled(&state);
+        lock(&state.pairing_desk).address_source = Some(|| None);
+        apply(&state, Action::Refresh);
+        settled(&state);
+        engine.join().unwrap();
+        assert_eq!(
+            Snapshot::read(&state, Instant::now()).addresses,
+            [Ipv4Addr::new(192, 168, 1, 20)]
+        );
+
         let (addr, engine) = fake_engine(vec![list_reply(&[], 3), begin_reply(3)]);
         let state = connected(addr, 3);
-        lock(&state.pairing_desk).address_source = Some(Vec::new);
+        lock(&state.pairing_desk).address_source = Some(|| None);
         apply(&state, begin(&state, "tablet"));
         settled(&state);
         engine.join().unwrap();
@@ -2081,7 +2120,12 @@ mod tests {
                 Ipv4Addr::new(100, 64, 0, 1)
             ]
         );
-        assert!(!lan_addresses().iter().any(|ip| ip.is_loopback()));
+        assert!(
+            !lan_addresses()
+                .unwrap_or_default()
+                .iter()
+                .any(|ip| ip.is_loopback())
+        );
     }
 
     /// Decode `qr` as a phone would see it: drawn with its quiet margin,
