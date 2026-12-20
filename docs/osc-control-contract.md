@@ -784,7 +784,7 @@ and heatmap configuration.
 | `/control/reload_config` | — | Discard the live state (including a handoff sidecar) and reload config from disk. The CLI renderer restarts its pipeline; an embedded (mpv) renderer re-applies the config in place — layout, live params, active profile — while host-owned fields (output device, live input, bridge path) wait for the next engine start. |
 | `/control/restart` | — | Restart the render pipeline keeping the unsaved live state, which comes back unsaved (it rides the live-handoff sidecar). For a change only a restart applies, such as a new bridge. CLI renderer only; an embedded renderer ignores it. |
 | `/control/quit` | — | Shut the engine down. |
-| `/control/yield_port` | — | Ask this instance to free the OSC RX port. Honoured only by instances started with `--osc-yield` (a Studio-launched standby renderer); ignored otherwise, so an embedded (mpv) renderer can never be evicted. Sent automatically by a starting instance that finds the port busy. The instance replies `/omniphony/yield/resume_port [port, relay?]` and stands by; `relay` (revision 15) is the authenticated port it keeps relaying on, and the pairing requests the new holder is asked then go to `port`. |
+| `/control/yield_port` | — | Ask this instance to free the OSC RX port. Honoured only by instances started with `--osc-yield` (a Studio-launched standby renderer); ignored otherwise, so an embedded (mpv) renderer can never be evicted. Sent automatically by a starting instance that finds the port busy. The instance replies `/omniphony/yield/resume_port [port, relay?]` and stands by; `relay` (revision 16) is the authenticated port it keeps relaying on, and the pairing requests the new holder is asked then go to `port`. |
 | `/control/resume` | — | Sent to a standing-by instance, on the resume port it advertised, to re-acquire the OSC port and audio. |
 | `/control/state/refresh` | int reply port (optional) | Resend the live-state snapshot to the sender, and nothing else: for a client whose state generation fell behind (see [Session and reliability](#session-and-reliability)). |
 
@@ -1085,8 +1085,9 @@ it does for a revoked client of its own, then closes the new connection
 without an answer. Said on a connection of its own, the revocation is not
 queued behind what the session sent.
 
-A standby that keeps its authenticated listener says so in its yield
-reply: `/omniphony/yield/resume_port [port, relay]`, `relay` being the
+Contract revision 16 adds an argument to the yield reply, and no
+address: a standby that keeps its authenticated listener says so in its
+yield reply, `/omniphony/yield/resume_port [port, relay]`, `relay` being the
 authenticated port. The engine that took the control port then opens no
 listener of its own, and sends each pairing request a local client makes
 (`/omniphony/pair/begin|list|revoke`) to the standby's resume `port`, on

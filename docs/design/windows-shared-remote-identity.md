@@ -205,7 +205,7 @@ is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
 | Resume while the port is still held | The service stands by again on the same resume socket: route stays relay, pairing still forwarded | PR 2 |
 | Standby gone, a pairing request on the player's engine | Refused at once (the resume port refuses); the gone standby is forgotten, so the player's next engine decides afresh | PR 2 |
 | Revocation while the player's engine is busy | The word goes on its own connection before the revocation is answered; the relayed connection is shut down after it | PR 2 |
-| Player's engine older than revision 15 | It ignores the relay port in the yield reply and finds the authenticated port held: no remote control while it plays | PR 2 (documented) |
+| Player's engine older than revision 16 | It ignores the relay port in the yield reply and finds the authenticated port held: no remote control while it plays | PR 2 (documented) |
 | Service stops while relaying | The listener closes with the process; a pairing request on the player's engine is answered that the standby could not be asked | PR 2 |
 | Service stops, player then starts | The player has no yielder; on Windows with the service installed it opens no listener, and says the service is not running | PR 3 |
 | Both engines at once: service plays, player has OSC off | The player never binds the ports, so there is no relay; remote clients control the service, as today | PR 2 (test) |

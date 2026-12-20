@@ -61,7 +61,7 @@ pub mod stream;
 /// a change to arguments only is for the author to remember.
 ///
 /// An engine that predates this advertises none, which a client reads as 0.
-pub const CONTRACT_REVISION: u32 = 15;
+pub const CONTRACT_REVISION: u32 = 16;
 
 /// Versioned local TCP measurement requests; one JSON string. See docs/measurement-protocol.md.
 pub const CONTROL_MEASUREMENT: &str = "/omniphony/control/measurement";
@@ -794,7 +794,7 @@ pub const PLAYOUT_HEARD: &str = "/omniphony/playout/heard";
 pub const TIMESTAMP: &str = "/omniphony/timestamp";
 /// `[port i, relay i?]`: a standby-capable engine's answer to
 /// [`CONTROL_YIELD_PORT`], to the one that asked. `port` is the loopback UDP
-/// port it takes [`CONTROL_RESUME`] on. `relay`, from revision 15, is the
+/// port it takes [`CONTROL_RESUME`] on. `relay`, from revision 16, is the
 /// port of the authenticated listener it keeps through the standby and relays
 /// to the engine that takes the control port: that engine then opens no
 /// listener of its own, and sends the pairing requests it is asked
@@ -1352,7 +1352,7 @@ mod tests {
     /// `(revision, fingerprint)`. Change both together, and only together with
     /// a bump: a new fingerprint under the old revision tells clients nothing
     /// changed when it did.
-    const PINNED_ADDRESS_SET: (u32, u64) = (15, 0x167b1d712d199307);
+    const PINNED_ADDRESS_SET: (u32, u64) = (16, 0x167b1d712d199307);
 
     /// FNV-1a over the sorted catalogue, so the fingerprint follows the set
     /// and not the order the lists happen to be written in.

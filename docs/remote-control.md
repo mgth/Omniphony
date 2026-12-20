@@ -242,7 +242,7 @@ engine says so; its remote clients went with it, and the engines the player
 starts from then on decide afresh. A resume that finds the port still held
 (one sent early, or by another program) leaves the standby standing by,
 relaying, on the same resume port. A player whose engine predates contract
-revision 15 does not know the relay: it opens a listener of its own, which
+revision 16 does not know the relay: it opens a listener of its own, which
 finds the authenticated port held, so remote control is off while it plays.
 
 `orender pair --list` and `orender pair --revoke <name>` manage clients;
