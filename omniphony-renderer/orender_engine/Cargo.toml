@@ -46,7 +46,7 @@ socket2.workspace = true
 # not (docs/crypto-inventory.md). It builds AWS-LC from C, with `cc` where it
 # can and cmake elsewhere; `prebuilt-nasm` spares a Windows build NASM.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 # Real-input FFT for the DirAC diffuse→height object generator (pure Rust, no
 # system deps — safe for the liborender cdylib). Already in the workspace lock.

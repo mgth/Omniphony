@@ -12,11 +12,11 @@
 //!   runs at a quarter of real time.
 //! - Beside the IEC 958 formats the sink takes linear PCM: audio on the fixed
 //!   7.1 map, in which a burst carrier is recognised and taken as its words
-//!   ([`carrier`](super::carrier)); or, when the config asks for a carrier
+//!   ([`carrier`](crate::carrier)); or, when the config asks for a carrier
 //!   sink, a carrier and nothing else, on as many channels as it says.
 //!
 //! The realtime `process` callback only copies: the buffer's bytes into a
-//! byte ring, and one [`CycleStamp`] per cycle (its graph time, the byte count
+//! byte ring, and one `CycleStamp` per cycle (its graph time, the byte count
 //! at its end, the format, the epoch) into a stamp ring. A pump thread turns
 //! those into the [`ReaderMsg`]s the engine thread already consumes for the
 //! pipe, with the exact transport position attached.
@@ -28,8 +28,7 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
-use audio_input::pipewire_pods::{
+use crate::pipewire_pods::{
     IEC958_AC3_CHANNELS, IEC958_CONTENT_RATES_HZ, IEC958_DTS_CHANNELS, IEC958_DTSHD_CHANNELS,
     IEC958_DTSHD_RATE_HZ, build_pipewire_bridge_carrier_format_pod_at,
     build_pipewire_bridge_carrier_properties, build_pipewire_bridge_codec_format_pod,
@@ -37,13 +36,15 @@ use audio_input::pipewire_pods::{
     build_pipewire_bridge_latency_pod, build_pipewire_bridge_quantum_buffers_pod,
     build_pipewire_bridge_raw_format_pod_at, build_pipewire_bridge_stream_properties,
 };
+use anyhow::{Result, anyhow};
+use audio_output::sync_output::reference_now_s;
 use audio_rt::{Consumer, Producer, frame_ring};
 use pipewire as pw;
 use pw::spa;
 use pw::spa::pod::Pod;
 
-use super::carrier::{CarrierGate, Take};
-use super::reader::{Capture, CarrierFormat, END_OF_STREAM_S, ReaderMsg, ReaderStats, Transport};
+use crate::carrier::{CarrierGate, Take};
+use crate::reader::{Capture, CarrierFormat, END_OF_STREAM_S, ReaderMsg, ReaderStats, Transport};
 
 /// `SPA_IO_CLOCK_FLAG_XRUN_RECOVER | SPA_IO_CLOCK_FLAG_DISCONT`
 /// (`spa/node/io.h`): the driver's clock restarted. Spelled out because the
@@ -111,7 +112,7 @@ struct CycleStamp {
     epoch: u32,
 }
 
-use super::pcm::{PCM_CHANNELS, PCM_RATE_HZ};
+use crate::pcm::{PCM_CHANNELS, PCM_RATE_HZ};
 
 /// Byte ring capacity: 4 s of the widest IEC 958 carrier (8 ch × 2 B ×
 /// 192 kHz), which is 8 s of the sink's linear PCM.
@@ -523,7 +524,9 @@ fn run_sink(
     let mut last_report = std::time::Instant::now();
     let mut level_restores = 0u64;
     loop {
-        mainloop.loop_().iterate(Duration::from_millis(50));
+        mainloop
+            .loop_()
+            .iterate(pipewire::loop_::Timeout::Finite(Duration::from_millis(50)));
         if last_report.elapsed() >= Duration::from_secs(5) {
             last_report = std::time::Instant::now();
             log::debug!(
@@ -651,8 +654,8 @@ fn pump(
                 }
             }
             let cap =
-                super::cycle_wait::initial_cap(next_s, last_data_at, Duration::from_millis(5));
-            super::cycle_wait::sleep(next_s, super::reference_now_s(), cap);
+                crate::cycle_wait::initial_cap(next_s, last_data_at, Duration::from_millis(5));
+            crate::cycle_wait::sleep(next_s, reference_now_s(), cap);
             continue;
         }
         let s = stamp[0];

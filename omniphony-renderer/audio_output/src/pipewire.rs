@@ -309,7 +309,9 @@ pub fn sink_channel_map(target: &str) -> Result<Option<Vec<String>>> {
         let _ = conn
             .mainloop
             .loop_()
-            .iterate(remaining.min(Duration::from_millis(50)));
+            .iterate(pipewire::loop_::Timeout::Finite(
+                remaining.min(Duration::from_millis(50)),
+            ));
     }
     let map = map.borrow().clone();
     Ok(map)
