@@ -543,6 +543,14 @@ mod registry {
         "reverb_size",
         "reverb_rt60_low_ratio",
         "reverb_rt60_high_ratio",
+        "brir_max_length_s",
+        "brir_tail_floor_db",
+        "brir_room_level_db",
+        "binaural_unit_scale_m",
+        "binaural_head_radius_m",
+        "binaural_air_absorption",
+        "binaural_diffuse_field_eq",
+        "binaural_sphere_coordinates",
     ];
 
     /// Each folded row alone, through the file: its sample, saved to a

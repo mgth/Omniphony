@@ -226,8 +226,9 @@ What the implementation settled on, where it differs from the proposal below:
   or a value always written. The other options sit inside a larger structure
   (binaural, room, evaluation, hybrid) and are listed in `HAND_WIRED_ROWS`:
   declared through the macro's `@nested` form, which names the live field
-  and the saved field (the binaural late reverb so far), or still written
-  by hand there; `LIVE_OPTIONS` is the declared rows, then those.
+  and the saved field (the binaural late reverb and scalars so far), or
+  still written by hand there; `LIVE_OPTIONS` is the declared rows, then
+  those.
 - **Per-row extras**: `help_i18n_key` is optional; `legacy_control_addr` names
   the pre-registry address kept as an alias.
 - **Profile switch**: `reset_live_to_defaults` puts every declared option (and
@@ -450,9 +451,9 @@ Why these are not options:
    default and the registry row. (An option inside the binaural, room,
    evaluation or hybrid structures is a row of the macro's `@nested` form,
    which names its live field and its saved field, listed by name in
-   `HAND_WIRED_ROWS` at its place; one the form cannot express, such as an
-   array element or a value seeded unbounded, is a hand-written `OptionSpec`
-   there.) Regenerate the options
+   `HAND_WIRED_ROWS` at its place, with a `seed:` of its own where a saved
+   value is taken unbounded; one the form cannot express, such as an array
+   element, is a hand-written `OptionSpec` there.) Regenerate the options
    tables of this RFC and of the OSC contract:
    `UPDATE_DOC_TABLES=1 cargo test -p host_audio doc_tables` (the same test
    fails in CI when they drift).
