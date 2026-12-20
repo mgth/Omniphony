@@ -28,18 +28,9 @@ pub const IEC958_DTSHD_CHANNELS: u16 = 8;
 /// leaves that channel unpositioned.
 const IEC958_AUDIO_POSITION_PROP_8CH: &str = "[ FL FR FC LFE SL SR RL RR ]";
 const IEC958_AUDIO_POSITION_PROP_2CH: &str = "[ FL FR ]";
-const SPA_PARAM_BUFFERS_META_TYPE_RAW: u32 = 7;
 /// PipeWire's default `clock.quantum-limit`: the largest number of frames a
 /// graph cycle can carry.
 const PW_QUANTUM_LIMIT_FRAMES: u32 = 8192;
-
-/// Rates the linear-PCM alternative accepts.
-///
-/// Offering only the encoded carrier's rate left desktop audio — which runs at
-/// 48 kHz — with nothing it could negotiate, and `resample.disable` means the
-/// node will not paper over the gap. The default stays first so a client with
-/// no preference lands on the renderer's own rate.
-const RAW_RATES_HZ: [u32; 4] = [48_000, 44_100, 96_000, 192_000];
 
 fn iec958_audio_position(channels: u16) -> &'static str {
     match channels {
@@ -53,27 +44,6 @@ fn iec958_codec_for_channels(channels: u16) -> u32 {
         2 => spa::sys::SPA_AUDIO_IEC958_CODEC_EAC3,
         _ => spa::sys::SPA_AUDIO_IEC958_CODEC_TRUEHD,
     }
-}
-
-/// Copy a borrowed SPA pod into an owned byte buffer.
-///
-/// Callbacks receive pods that only live for the duration of the call, so a pod
-/// that must outlive the callback has to be cloned out first.
-///
-/// # Safety
-///
-/// `param` must be null or point to a valid SPA pod whose header and
-/// `size`-byte body are readable for the duration of the call, as PipeWire
-/// guarantees for the pods it hands to a callback.
-pub unsafe fn clone_spa_pod_bytes(param: *const spa::sys::spa_pod) -> Option<Vec<u8>> {
-    if param.is_null() {
-        return None;
-    }
-    // SAFETY: non-null, and valid per this function's contract.
-    let pod = unsafe { &*param };
-    let total_size = std::mem::size_of::<spa::sys::spa_pod>() + pod.size as usize;
-    // SAFETY: the contract covers the header plus `pod.size` body bytes.
-    Some(unsafe { std::slice::from_raw_parts(param.cast::<u8>(), total_size) }.to_vec())
 }
 
 #[derive(Copy, Clone)]
@@ -117,10 +87,6 @@ pub fn build_pipewire_bridge_stream_properties(
     props
 }
 
-pub fn build_pipewire_bridge_buffers_pod(channels: u16, sample_rate_hz: u32) -> Result<Vec<u8>> {
-    build_buffers_pod(channels, sample_rate_hz, std::mem::size_of::<u16>(), 0)
-}
-
 /// One Buffers param for every format a driver-following sink offers, sized
 /// for the largest graph cycle of the widest one.
 ///
@@ -154,72 +120,6 @@ pub fn build_pipewire_bridge_quantum_buffers_pod(max_frame_bytes: u32) -> Result
         &spa::pod::Value::Object(obj),
     )
     .map_err(|e| anyhow!("Failed to serialize the quantum buffers pod: {e:?}"))?
-    .0
-    .into_inner();
-    Ok(values)
-}
-
-/// Buffer pod matching the linear-PCM alternative, whose samples are four bytes
-/// wide instead of the two-byte IEC 61937 transport container.
-///
-/// Unlike an encoded burst, a PCM buffer carries a whole graph cycle, so it has
-/// to be sized for the largest quantum PipeWire may pick — not for the 10 ms
-/// window that suits the deframer. A buffer smaller than the negotiated quantum
-/// makes every cycle arrive oversized and get dropped.
-pub fn build_pipewire_bridge_raw_buffers_pod(
-    channels: u16,
-    sample_rate_hz: u32,
-) -> Result<Vec<u8>> {
-    build_buffers_pod(
-        channels,
-        sample_rate_hz,
-        std::mem::size_of::<f32>(),
-        PW_QUANTUM_LIMIT_FRAMES,
-    )
-}
-
-/// Byte size a buffer must have to hold one graph cycle.
-fn buffers_nominal_size(
-    channels: u16,
-    sample_rate_hz: u32,
-    bytes_per_sample: usize,
-    min_frames: u32,
-) -> usize {
-    let port_bytes_per_frame = (channels as usize) * bytes_per_sample;
-    let nominal_frames = sample_rate_hz.div_ceil(100).max(min_frames);
-    (port_bytes_per_frame * nominal_frames as usize).max(1024)
-}
-
-fn build_buffers_pod(
-    channels: u16,
-    sample_rate_hz: u32,
-    bytes_per_sample: usize,
-    min_frames: u32,
-) -> Result<Vec<u8>> {
-    let port_bytes_per_frame = (channels as usize) * bytes_per_sample;
-    let nominal_size = buffers_nominal_size(channels, sample_rate_hz, bytes_per_sample, min_frames);
-    let obj = object! {
-        spa::utils::SpaTypes::ObjectParamBuffers,
-        spa::param::ParamType::Buffers,
-        property!(RawSpaPodKey(spa::sys::SPA_PARAM_BUFFERS_buffers), Int, 8i32),
-        property!(RawSpaPodKey(spa::sys::SPA_PARAM_BUFFERS_blocks), Int, 1i32),
-        property!(RawSpaPodKey(spa::sys::SPA_PARAM_BUFFERS_size), Int, nominal_size as i32),
-        property!(RawSpaPodKey(spa::sys::SPA_PARAM_BUFFERS_stride), Int, port_bytes_per_frame as i32),
-        property!(RawSpaPodKey(spa::sys::SPA_PARAM_BUFFERS_align), Int, 16i32),
-        property!(
-            RawSpaPodKey(spa::sys::SPA_PARAM_BUFFERS_dataType),
-            pw::spa::pod::Value::Int(spa::sys::SPA_DATA_MemPtr as i32)
-        ),
-        property!(
-            RawSpaPodKey(SPA_PARAM_BUFFERS_META_TYPE_RAW),
-            pw::spa::pod::Value::Int(1i32 << (spa::sys::SPA_META_Header as i32))
-        ),
-    };
-    let values: Vec<u8> = spa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(obj),
-    )
-    .map_err(|e| anyhow!("Failed to serialize PipeWire bridge buffer pod: {e:?}"))?
     .0
     .into_inner();
     Ok(values)
@@ -270,7 +170,10 @@ pub fn build_pipewire_bridge_codec_format_pod_at_rates(
     build_format_pod(rates_hz, channels, codec, param_type)
 }
 
-/// Advertise a linear-PCM alternative next to the IEC 61937 formats.
+/// Advertise a linear-PCM alternative next to the IEC 61937 formats, at one
+/// rate only: for a sink whose renderer runs at that rate and neither
+/// resamples nor follows the stream's. A player at another rate converts on
+/// its side.
 ///
 /// A sink that only exposes an encoded format is skipped by every client that
 /// builds its device list from `SPA_PARAM_EnumFormat`: Kodi's PipeWire sink
@@ -282,22 +185,6 @@ pub fn build_pipewire_bridge_codec_format_pod_at_rates(
 ///
 /// Values are wrapped in `Choice` pods because that is what those clients
 /// expect to parse; a fixed scalar reads back as an empty capability set.
-pub fn build_pipewire_bridge_raw_format_pod(
-    sample_rate_hz: u32,
-    channels: u16,
-    param_type: spa::param::ParamType,
-) -> Result<Vec<u8>> {
-    build_raw_format_pod(
-        sample_rate_hz,
-        &RAW_RATES_HZ,
-        raw_audio_positions(channels),
-        param_type,
-    )
-}
-
-/// [`build_pipewire_bridge_raw_format_pod`] at one rate only: for a sink
-/// whose renderer runs at that rate and neither resamples nor follows the
-/// stream's. A player at another rate converts on its side.
 pub fn build_pipewire_bridge_raw_format_pod_at(
     sample_rate_hz: u32,
     channels: u16,
@@ -466,110 +353,12 @@ fn build_format_pod(
     Ok(values)
 }
 
-pub fn build_pipewire_bridge_io_buffers_pod() -> Result<Vec<u8>> {
-    let obj = object! {
-        spa::utils::SpaTypes::ObjectParamIO,
-        spa::param::ParamType::IO,
-        property!(
-            RawSpaPodKey(spa::sys::SPA_PARAM_IO_id),
-            pw::spa::pod::Value::Id(pw::spa::utils::Id(spa::sys::SPA_IO_Buffers))
-        ),
-        property!(RawSpaPodKey(spa::sys::SPA_PARAM_IO_size), Int, std::mem::size_of::<spa::sys::spa_io_buffers>() as i32),
-    };
-    let values: Vec<u8> = spa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(obj),
-    )
-    .map_err(|e| anyhow!("Failed to serialize PipeWire bridge IO pod: {e:?}"))?
-    .0
-    .into_inner();
-    Ok(values)
-}
-
-pub fn build_pipewire_bridge_props_pod() -> Result<Vec<u8>> {
-    let obj = object! {
-        spa::utils::SpaTypes::ObjectParamProps,
-        spa::param::ParamType::Props,
-        property!(RawSpaPodKey(spa::sys::SPA_PROP_mute), Bool, false),
-        property!(RawSpaPodKey(spa::sys::SPA_PROP_volume), Float, 1.0f32),
-    };
-    let values: Vec<u8> = spa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(obj),
-    )
-    .map_err(|e| anyhow!("Failed to serialize PipeWire bridge props pod: {e:?}"))?
-    .0
-    .into_inner();
-    Ok(values)
-}
-
-pub fn build_pipewire_bridge_meta_pod() -> Result<Vec<u8>> {
-    let obj = object! {
-        spa::utils::SpaTypes::ObjectParamMeta,
-        spa::param::ParamType::Meta,
-        property!(
-            RawSpaPodKey(spa::sys::SPA_PARAM_META_type),
-            pw::spa::pod::Value::Id(pw::spa::utils::Id(spa::sys::SPA_META_Header))
-        ),
-        property!(RawSpaPodKey(spa::sys::SPA_PARAM_META_size), Int, 32i32),
-    };
-    let values: Vec<u8> = spa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(obj),
-    )
-    .map_err(|e| anyhow!("Failed to serialize PipeWire bridge meta pod: {e:?}"))?
-    .0
-    .into_inner();
-    Ok(values)
-}
-
-/// Node-internal processing latency in nanoseconds. Zero at startup; the
-/// client-node backend republishes it with the real figure (render DSP +
-/// output chain) once the pipeline reports one — see
-/// `pipewire_client_node.rs`.
-pub fn build_pipewire_bridge_process_latency_pod(latency_ns: i64) -> Result<Vec<u8>> {
-    let obj = object! {
-        spa::utils::SpaTypes::ObjectParamProcessLatency,
-        spa::param::ParamType::ProcessLatency,
-        property!(RawSpaPodKey(spa::sys::SPA_PARAM_PROCESS_LATENCY_quantum), Float, 0.0f32),
-        property!(RawSpaPodKey(spa::sys::SPA_PARAM_PROCESS_LATENCY_rate), Int, 0i32),
-        property!(RawSpaPodKey(spa::sys::SPA_PARAM_PROCESS_LATENCY_ns), Long, latency_ns),
-    };
-    let values: Vec<u8> = spa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(obj),
-    )
-    .map_err(|e| anyhow!("Failed to serialize PipeWire bridge process latency pod: {e:?}"))?
-    .0
-    .into_inner();
-    Ok(values)
-}
-
-pub fn build_pipewire_bridge_tag_pod(direction: spa::sys::spa_direction) -> Result<Vec<u8>> {
-    let obj = object! {
-        pw::spa::utils::SpaTypes::from_raw(spa::sys::SPA_TYPE_OBJECT_ParamTag),
-        RawSpaPodKey(spa::sys::SPA_PARAM_Tag),
-        property!(
-            RawSpaPodKey(spa::sys::SPA_PARAM_TAG_direction),
-            pw::spa::pod::Value::Id(pw::spa::utils::Id(direction))
-        ),
-    };
-    let values: Vec<u8> = spa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(obj),
-    )
-    .map_err(|e| anyhow!("Failed to serialize PipeWire bridge tag pod: {e:?}"))?
-    .0
-    .into_inner();
-    Ok(values)
-}
-
 /// Input-port Latency param, direction INPUT — the convention a sink's input
 /// port uses to advertise "time from a sample delivered here until it is
 /// heard" (hardware ALSA sinks report their device buffering the same way,
 /// as quantum/rate fields; we use nanoseconds because our chain spans
-/// several sample rates). Zero at startup; republished with the real figure
-/// by the client-node backend.
+/// several sample rates). The sync host's own sink advertises its latency
+/// target with it, and again whenever that setpoint moves.
 pub fn build_pipewire_bridge_latency_pod(latency_ns: i64) -> Result<Vec<u8>> {
     let obj = object! {
         spa::utils::SpaTypes::ObjectParamLatency,
@@ -595,95 +384,10 @@ pub fn build_pipewire_bridge_latency_pod(latency_ns: i64) -> Result<Vec<u8>> {
     Ok(values)
 }
 
-pub fn build_pipewire_bridge_enum_port_config_pod() -> Result<Vec<u8>> {
-    let obj = object! {
-        spa::utils::SpaTypes::ObjectParamPortConfig,
-        spa::param::ParamType::EnumPortConfig,
-        property!(
-            RawSpaPodKey(spa::sys::SPA_PARAM_PORT_CONFIG_direction),
-            pw::spa::pod::Value::Id(pw::spa::utils::Id(spa::sys::SPA_DIRECTION_INPUT))
-        ),
-        property!(
-            RawSpaPodKey(spa::sys::SPA_PARAM_PORT_CONFIG_mode),
-            pw::spa::pod::Value::Id(pw::spa::utils::Id(
-                spa::sys::SPA_PARAM_PORT_CONFIG_MODE_none
-            ))
-        ),
-        property!(RawSpaPodKey(spa::sys::SPA_PARAM_PORT_CONFIG_monitor), Bool, false),
-        property!(RawSpaPodKey(spa::sys::SPA_PARAM_PORT_CONFIG_control), Bool, false),
-    };
-    let values: Vec<u8> = spa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(obj),
-    )
-    .map_err(|e| anyhow!("Failed to serialize PipeWire bridge enum port config pod: {e:?}"))?
-    .0
-    .into_inner();
-    Ok(values)
-}
-
-pub fn build_pipewire_bridge_port_config_pod() -> Result<Vec<u8>> {
-    let obj = object! {
-        spa::utils::SpaTypes::ObjectParamPortConfig,
-        spa::param::ParamType::PortConfig,
-        property!(
-            RawSpaPodKey(spa::sys::SPA_PARAM_PORT_CONFIG_direction),
-            pw::spa::pod::Value::Id(pw::spa::utils::Id(spa::sys::SPA_DIRECTION_INPUT))
-        ),
-        property!(
-            RawSpaPodKey(spa::sys::SPA_PARAM_PORT_CONFIG_mode),
-            pw::spa::pod::Value::Id(pw::spa::utils::Id(
-                spa::sys::SPA_PARAM_PORT_CONFIG_MODE_none
-            ))
-        ),
-        property!(RawSpaPodKey(spa::sys::SPA_PARAM_PORT_CONFIG_monitor), Bool, false),
-        property!(RawSpaPodKey(spa::sys::SPA_PARAM_PORT_CONFIG_control), Bool, false),
-    };
-    let values: Vec<u8> = spa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(obj),
-    )
-    .map_err(|e| anyhow!("Failed to serialize PipeWire bridge port config pod: {e:?}"))?
-    .0
-    .into_inner();
-    Ok(values)
-}
-
-pub fn spa_param_info(id: u32, flags: u32) -> spa::sys::spa_param_info {
-    spa::sys::spa_param_info {
-        id,
-        flags,
-        user: 0,
-        seq: 0,
-        padding: [0; 4],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use pw::spa::pod::Pod;
-
-    /// A PCM buffer carries a whole graph cycle, so sizing it from the 10 ms
-    /// window that suits the deframer makes every cycle arrive oversized and
-    /// get dropped before it reaches the PCM consumer.
-    #[test]
-    fn raw_buffers_hold_a_full_quantum() {
-        let channels = 8u16;
-        let stride = channels as usize * std::mem::size_of::<f32>();
-        for rate in [48_000u32, 96_000, 192_000] {
-            let size = buffers_nominal_size(
-                channels,
-                rate,
-                std::mem::size_of::<f32>(),
-                PW_QUANTUM_LIMIT_FRAMES,
-            );
-            assert!(
-                size >= PW_QUANTUM_LIMIT_FRAMES as usize * stride,
-                "rate {rate}: buffer of {size} B cannot hold a {PW_QUANTUM_LIMIT_FRAMES}-frame quantum",
-            );
-        }
-    }
 
     /// A codec format at one rate is the pod it always was; at several, the
     /// rate becomes a choice and nothing else changes.
@@ -710,14 +414,6 @@ mod tests {
             assert!(several.windows(4).any(|w| w == needle), "{rate}");
             assert!(!one.windows(4).any(|w| w == needle), "{rate}");
         }
-    }
-
-    /// The encoded path keeps its 10 ms sizing: bursts are far smaller than a
-    /// quantum, and oversizing them would add latency to the deframer.
-    #[test]
-    fn encoded_buffers_track_the_transport_window() {
-        let size = buffers_nominal_size(2, 192_000, std::mem::size_of::<u16>(), 0);
-        assert_eq!(size, 2 * std::mem::size_of::<u16>() * 1_920);
     }
 
     #[test]
