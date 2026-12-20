@@ -274,8 +274,13 @@ mirror of the file's active profile with its `render`, as before.
 A layout shown in place of one that did not load (a stand-in,
 `docs/config-profiles.md`: at a start, embedded or decoder-less, or at a
 reload or resume whose link fails) is never written as the section's: a
-Save, a profile created from the live state and the handoff write the
-section's layout link instead, until the user edits the layout shown.
+Save, a save-and-switch, a profile created from the live state and the
+handoff write the section's layout link instead, until the user edits the
+layout shown. Its radius is not written as the room scale either: where the
+section stores a scale the stand-in was fitted to it, and the room is
+written in metres as for any layout; a section that stores none keeps none,
+its room written in ratio keys alone, so the linked layout plays at its own
+radius once it loads.
 
 A config read differently than it is written — one from before
 `render.evaluation_grid`, migrated when the bridges load

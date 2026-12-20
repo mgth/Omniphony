@@ -3023,7 +3023,10 @@ mod room_scale_tests {
     /// a start on the saved file plays it again. A room in ratios without a
     /// scale (a file from before the key) plays at the layout's own radius,
     /// as before. The Save, a profile created from the live state and the
-    /// handoff sidecar each write the room played, in metres.
+    /// handoff sidecar each write the room played, in metres, except over a
+    /// stand-in for a link that does not load, where a room without a scale
+    /// is written in its ratios alone and the link plays at its own radius
+    /// once it loads.
     #[test]
     fn a_stored_room_scale_is_played_and_saved_back_on_every_layout() {
         let mut embedded = SpeakerLayout::preset("5.1").unwrap();
@@ -3067,6 +3070,12 @@ mod room_scale_tests {
                     apply(op, &control);
 
                     let radius = scale.unwrap_or(own_radius);
+                    // The running layout kept in place of a link that does
+                    // not load stands in for it (mgth/Omniphony#1088).
+                    let stand_in = control.layout_substitute().is_some();
+                    if stand_in != (source == "missing link") {
+                        failed.push(format!("{cell}: stand-in {stand_in}"));
+                    }
                     let mut expected_section = section;
                     expected_section.normalize_room_meters();
                     let room_ratios = renderer::config_fields::room::resolve(&expected_section)
@@ -3112,11 +3121,48 @@ mod room_scale_tests {
                     created.normalize_room_meters();
                     runtime_control::persist::save_live_config(&control, None).expect("save");
                     let saved = Config::load(&path).unwrap().render.unwrap();
+                    // The link comes back for the starts below.
+                    linked.save_to_file(dir.join("missing.yaml")).unwrap();
                     for (what, written) in [
                         ("the Save", saved),
                         ("the created profile", created),
                         ("the handoff", handed_over.render.unwrap()),
                     ] {
+                        // A stand-in over a room that stores no scale leaves
+                        // none: the room in its ratios alone, and the link,
+                        // once it loads, plays at its own radius, not the
+                        // stand-in's.
+                        if stand_in && scale.is_none() {
+                            if written.room_scale().is_some() {
+                                failed.push(format!("{cell}: {what} stores a room scale"));
+                            }
+                            let ratios = renderer::config_fields::room::resolve(&written)
+                                .expect("the room parses");
+                            let written_room =
+                                dimensions(ratios.ratio, ratios.rear, ratios.lower, 1.0);
+                            let section_room = dimensions(
+                                room_ratios.ratio,
+                                room_ratios.rear,
+                                room_ratios.lower,
+                                1.0,
+                            );
+                            if !close(written_room, section_room) {
+                                failed.push(format!(
+                                    "{cell}: {what} writes the room {written_room:?}, expected {section_room:?}"
+                                ));
+                            }
+                            let back = crate::start_layout::start_layout(None, Some(&written))
+                                .expect("the link loads")
+                                .0
+                                .radius_m;
+                            if back != linked.radius_m {
+                                failed.push(format!(
+                                    "{cell}: a start on {what} plays the link at {back}, expected {}",
+                                    linked.radius_m
+                                ));
+                            }
+                            continue;
+                        }
                         let metres = [
                             written.room_width_m,
                             written.room_front_m,

@@ -372,6 +372,9 @@ pub fn store_live_into_render(
     host: Option<&dyn HostControlHandler>,
     render: &mut RenderConfig,
 ) {
+    // Read before the room is written: a section that stores no room scale
+    // keeps none while a stand-in plays (below).
+    let unscaled = render.room_scale().is_none();
     let live = control.live.read();
     render.set_bridges(&control.bridge_paths());
     render.input_pipe = control
@@ -460,10 +463,23 @@ pub fn store_live_into_render(
     // The layout in use stands in for the configured one, which did not
     // load (`SubstituteLayout`): the configured one is written, as the
     // runtime found it, never the stand-in. The room above is written in
-    // metres against the layout in use, as it plays.
+    // metres against the layout in use, as it plays, where the section
+    // stores a scale (the stand-in was fitted to it); a section that stores
+    // none keeps none, or the stand-in's radius would become the scale the
+    // configured layout is fitted to once it loads: its room goes in ratios
+    // alone, and that layout plays at its own radius, as it did.
     if let Some(configured) = control.layout_substitute() {
         render.speaker_layout = configured.link;
         render.current_layout = None;
+        if unscaled {
+            let live = control.live.read();
+            renderer::config_fields::room::store_unscaled(
+                render,
+                live.room_ratio,
+                live.room_ratio_rear,
+                live.room_ratio_lower,
+            );
+        }
     }
 }
 
