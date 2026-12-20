@@ -6,20 +6,18 @@ use renderer::config::RenderConfig;
 use renderer::speaker_layout::SpeakerLayout;
 use std::path::Path;
 
-/// The layout a start plays: the host's explicit file, else the layout the
-/// section embeds, else the 7.1.4 preset; whichever it is, at the radius
-/// the section's room stores ([`fit_to_room`]). A file that does not load is
-/// an error.
+/// The layout a start plays: the host's explicit file, else the section's
+/// own ([`crate::degraded::section_start_layout`]: the layout it embeds,
+/// else its link, else the 7.1.4 preset); whichever it is, at the radius the
+/// section's room stores ([`fit_to_room`]). An explicit file that does not
+/// load is an error.
 pub fn start_layout(
     explicit: Option<&Path>,
     render_cfg: Option<&RenderConfig>,
 ) -> Result<SpeakerLayout> {
-    let layout = if let Some(path) = explicit {
-        SpeakerLayout::from_file(path)?
-    } else if let Some(layout) = render_cfg.and_then(|c| c.current_layout.clone()) {
-        layout
-    } else {
-        SpeakerLayout::preset("7.1.4")?
+    let layout = match explicit {
+        Some(path) => SpeakerLayout::from_file(path)?,
+        None => crate::degraded::section_start_layout(render_cfg)?,
     };
     Ok(fit_to_room(layout, render_cfg))
 }
@@ -111,7 +109,11 @@ mod tests {
 
                 let runtime = NoBridgeRuntime::build(NoBridgeSetup::embedded(
                     None,
-                    Some(render.clone()),
+                    Some(renderer::config::Config {
+                        render: Some(render.clone()),
+                        ..Default::default()
+                    }),
+                    false,
                     explicit.map(Path::to_path_buf),
                     Vec::new(),
                     48_000,

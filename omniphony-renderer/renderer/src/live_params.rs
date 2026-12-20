@@ -1791,7 +1791,6 @@ pub struct VbapModelRebuildParams {
     pub spread_resolution: f32,
     pub distance_max: f32,
     pub allow_negative_z: bool,
-    pub distance_model: crate::spatial_vbap::DistanceModel,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1851,6 +1850,52 @@ fn evaluation_build_config_from_live(
     }
 }
 
+/// The distance settings a topology's gain model and tables were built with:
+/// the attenuation model and the metric it measures with, and the distance
+/// diffuse with its own metric. The metrics are baked into the gain model,
+/// while the model and the diffuse go on every request, so a request must
+/// carry those of the topology whose gains evaluate it, and a band engine
+/// is built with its topology's ([`Self::pin`]), not with the live params
+/// as they stand when the worker gets to it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DistanceSettings {
+    pub model: crate::spatial_vbap::DistanceModel,
+    pub model_metric: crate::spatial_vbap::DistanceMetric,
+    pub diffuse: bool,
+    pub diffuse_threshold: f32,
+    pub diffuse_curve: f32,
+    pub diffuse_mirror_axes: crate::spatial_vbap::MirrorAxes,
+    pub diffuse_metric: crate::spatial_vbap::DistanceMetric,
+}
+
+impl DistanceSettings {
+    /// The settings `config` builds with.
+    pub fn of(config: &EvaluationBuildConfig) -> Self {
+        let request = &config.request_template;
+        Self {
+            model: request.distance_model,
+            model_metric: config.distance_model_metric,
+            diffuse: request.use_distance_diffuse,
+            diffuse_threshold: request.distance_diffuse_threshold,
+            diffuse_curve: request.distance_diffuse_curve,
+            diffuse_mirror_axes: request.diffuse_mirror_axes,
+            diffuse_metric: config.distance_diffuse_metric,
+        }
+    }
+
+    /// Make `config` build with these settings.
+    pub fn pin(self, config: &mut EvaluationBuildConfig) {
+        let request = &mut config.request_template;
+        request.distance_model = self.model;
+        request.use_distance_diffuse = self.diffuse;
+        request.distance_diffuse_threshold = self.diffuse_threshold;
+        request.distance_diffuse_curve = self.diffuse_curve;
+        request.diffuse_mirror_axes = self.diffuse_mirror_axes;
+        config.distance_model_metric = self.model_metric;
+        config.distance_diffuse_metric = self.diffuse_metric;
+    }
+}
+
 /// Immutable render-time snapshot published atomically to the audio thread.
 ///
 /// This is the only topology state the renderer should consume during a frame:
@@ -1892,6 +1937,12 @@ pub struct RenderTopology {
     /// ([`OutputWarp::for_output`]). The live room for the editable layout,
     /// the measured room for a BRIR set's loudspeakers (`brir_layout`).
     pub room: RoomRatios,
+    /// The distance settings its plan built the gain model and sampled its
+    /// tables with. The speaker stage's band engines are built with their
+    /// topology's, and every request carries those of the topology the
+    /// installed bands were built for: a live change reaches the gains whole,
+    /// when its bands land.
+    pub distance: DistanceSettings,
     /// The measured room `room` was derived from, while `brir_layout`: the
     /// box in metres and whether it is the file's or an estimate, for the
     /// state. `None` on the editable layout.
@@ -1905,7 +1956,11 @@ pub struct RenderTopology {
 }
 
 impl RenderTopology {
-    pub fn new(backend: Arc<PreparedRenderEngine>, speaker_layout: SpeakerLayout) -> Result<Self> {
+    pub fn new(
+        backend: Arc<PreparedRenderEngine>,
+        speaker_layout: SpeakerLayout,
+        distance: DistanceSettings,
+    ) -> Result<Self> {
         let num_speakers = speaker_layout.num_speakers();
         let (_, spatializable_mapping) = speaker_layout.spatializable_positions();
         let num_spatializable = spatializable_mapping.len();
@@ -1946,6 +2001,7 @@ impl RenderTopology {
             // Every construction records the room it placed the speakers
             // in (`with_room`); the cube until then.
             room: RoomRatios::UNIT,
+            distance,
             measured_room: None,
             grid: None,
             grid_generation: std::sync::atomic::AtomicU64::new(0),
@@ -2254,7 +2310,9 @@ pub struct RendererControl {
     /// (see docs/config-profiles.md). Seeded from the config at boot and
     /// updated by the OSC profile operations; read by the state snapshot.
     /// Control-plane only, never touched on the audio path.
-    profiles_info: Mutex<ProfilesInfo>,
+    /// `None` until a host sets it: a control nobody seeded runs no profile
+    /// of its own ([`RendererControl::running_profile`]).
+    profiles_info: Mutex<Option<ProfilesInfo>>,
 
     /// Where the evaluation grid stands: the latest grid request, the hints
     /// the active bridge offers, the grid the speaker stage installed (see
@@ -2398,14 +2456,16 @@ impl RendererControl {
                 r#"{"stream":"idle","labels":[],"phantom":"no_stream","height":"no_stream"}"#
                     .to_string(),
             ),
-            profiles_info: Mutex::new(ProfilesInfo::default()),
+            profiles_info: Mutex::new(None),
             grid: Default::default(),
         })
     }
 
-    /// Set the client-visible profiles view (boot seed and OSC profile ops).
+    /// Set the client-visible profiles view (boot seed and OSC profile ops),
+    /// whose active name is the profile this engine runs
+    /// ([`RendererControl::running_profile`]).
     pub fn set_profiles_info(&self, info: ProfilesInfo) {
-        *self.profiles_info.lock() = info;
+        *self.profiles_info.lock() = Some(info);
     }
 
     /// Drop every host-set plugin parameter. The live profile switch calls
@@ -2421,7 +2481,20 @@ impl RendererControl {
 
     /// Current client-visible profiles view (active name + name list).
     pub fn profiles_info(&self) -> ProfilesInfo {
-        self.profiles_info.lock().clone()
+        self.profiles_info.lock().clone().unwrap_or_default()
+    }
+
+    /// The profile this engine runs: the one the config its live state was
+    /// last seeded from names active (a start, a restored live handoff, a
+    /// standby resume, a reload, a profile switch), which the file may no
+    /// longer have active. Every write a running engine makes lands in it
+    /// (docs/persistence-policy.md). `None` on a control no host seeded: its
+    /// writes follow the file's active profile.
+    pub fn running_profile(&self) -> Option<String> {
+        self.profiles_info
+            .lock()
+            .as_ref()
+            .map(|info| info.active.clone())
     }
 
     /// Register an additional render backend. Call at startup, before audio runs;
@@ -3298,8 +3371,9 @@ impl RendererControl {
 
     /// Build a band-aware speaker gain table and serialize it for transfer.
     ///
-    /// For each crossover band (`compute_bands`), builds the band-restricted VBAP
-    /// topology and samples it over the SAME cartesian grid as the full table,
+    /// For each crossover band (`compute_bands`), builds the band-restricted
+    /// topology as `BandRenderer` does, one or two speakers included, and
+    /// samples it over the SAME cartesian grid as the full table,
     /// scattering band-local gains into full speaker-index order. Layouts with no
     /// crossover yield a single band (= the full layout). The result is cached raw
     /// and serialized per speaker for transfer (see [`crate::band_gaintable`]).
@@ -3320,12 +3394,14 @@ impl RendererControl {
             let live = self.live.read();
             // The published topology's room: the bands are built from its
             // layout, so the table reads positions in the room its speakers
-            // were placed in.
-            let config = evaluation_build_config_from_live(
+            // were placed in. Its distance settings too, which its bands
+            // render with (`DistanceSettings`).
+            let mut config = evaluation_build_config_from_live(
                 &live,
                 topology.room,
                 live.evaluation.allow_negative_z,
             );
+            topology.distance.pin(&mut config);
             // The axes below are as long as the sizes asked for: refuse a
             // grid past the table budget before allocating them.
             let c = &config.cartesian;
@@ -3367,7 +3443,10 @@ impl RendererControl {
             let indices = band.speaker_indices.clone();
             let n = indices.len();
             let mut gains = vec![0.0f32; cell_count * speaker_count];
-            if n >= 3 {
+            // Every band with a speaker has an engine, as `BandRenderer`
+            // builds it: one or two speakers have no triangle, but their
+            // engine still attenuates with distance and pans between two.
+            if n > 0 {
                 let band_layout = crate::speaker_layout::SpeakerLayout {
                     radius_m: layout.radius_m,
                     speakers: indices
@@ -3375,10 +3454,11 @@ impl RendererControl {
                         .map(|&i| layout.speakers[i].clone())
                         .collect(),
                 };
-                let band_topology = self
+                let mut plan = self
                     .prepare_topology_rebuild_for_layout(band_layout, topology.room)
-                    .ok_or_else(|| anyhow::anyhow!("failed to prepare band topology"))?
-                    .build_band_topology_reusing(None)?;
+                    .ok_or_else(|| anyhow::anyhow!("failed to prepare band topology"))?;
+                topology.distance.pin(&mut plan.evaluation_build_config);
+                let band_topology = plan.build_band_topology_reusing(None)?;
                 // The band's own gains, one row of `n` per cell, then scattered
                 // to the layout's speakers.
                 let backend = &band_topology.backend;
@@ -3404,15 +3484,6 @@ impl RendererControl {
                     let base = idx * speaker_count;
                     for (gi, &g) in cell.iter().enumerate() {
                         gains[base + indices[gi]] = g;
-                    }
-                }
-            } else if n > 0 {
-                // <3 speakers: no VBAP solution — uniform fill for the band's speakers.
-                let v = 1.0 / (n as f32).sqrt();
-                for idx in 0..cell_count {
-                    let base = idx * speaker_count;
-                    for &gi in &indices {
-                        gains[base + gi] = v;
                     }
                 }
             }

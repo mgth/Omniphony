@@ -49,9 +49,10 @@ computed from those same cartesian corners. The unsupported-unit variant
 keeps the cartesian numbers but labels them `foot`.
 
 `RoomType` is updated in place, keeping its original fixed-length storage.
-Deleting/recreating it with `H5LTset_attribute_string` leaves a gap in the
-dense attribute heap; the current sofar reader then misses subsequent
-attributes, including the global corner metadata.
+Deleting/recreating it with `H5LTset_attribute_string` leaves free space in
+the dense attribute heap, where sofar's reader before mgth/sofar#1 stopped,
+missing the later attributes, the global corner metadata among them;
+updating in place keeps the fixtures readable by either reader.
 
 The shared `RoomCorners` variable has shape `[I][I]`, contains an unused zero
 and carries `Type` / `Units` attributes alone. The own-metadata and global

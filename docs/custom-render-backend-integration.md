@@ -9,7 +9,7 @@ and executed by the render pipeline.
 
 The goal of the current design is that adding a backend costs **one new file and
 one registration line** — no edits to any central enum, `match`, serde bridge,
-or Studio JavaScript. A buggy contributor backend is rejected at build time and
+or Studio code. A buggy contributor backend is rejected at build time and
 can never crash the audio thread.
 
 > **Starting point:** copy the `example_backend` crate
@@ -256,7 +256,7 @@ The runtime snapshot
 ([`snapshot.rs`](../omniphony-renderer/runtime_control/src/snapshot.rs)) publishes
 the registry's `available_backends` (id, label, **and parameter schema**, the
 listing format every plugin kind publishes) plus the current param values. Studio populates its backend dropdown and generates the
-parameter controls from that snapshot — no per-backend JavaScript, no manual
+parameter controls from that snapshot — no per-backend UI code, no manual
 serde bridge. If your capabilities are correct, the surrounding UI sections adapt
 on their own.
 

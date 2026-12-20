@@ -26,8 +26,16 @@
 //! Adding a live option = one row of `declared_options!` (`declared`),
 //! which generates its `LiveParams::options` and `RenderConfig::options`
 //! fields, its default and its registry row, + the Studio i18n keys. An
-//! option whose value lives inside a larger structure (binaural, room,
-//! evaluation, hybrid) is a hand-written row in `HAND_WIRED_ROWS` instead.
+//! option whose value is a field inside a larger structure (binaural, room,
+//! evaluation, hybrid) can be a row of the macro's `@nested` form, which
+//! names the field's live and config paths and generates the registry row
+//! alone, listed in `HAND_WIRED_ROWS` in its place; the rows not folded yet,
+//! and those the form cannot express (an array element), are written there
+//! by hand.
+//!
+//! A kind is published in one shape, [`SchemaKind`] (shared with the
+//! plugins' [`ParamKind`](crate::backend_params::ParamKind)); the flat shape
+//! of `/state/options_schema` is converted from it at that edge.
 //! The conformance net in `runtime_control/tests/live_options_conformance.rs`
 //! fails when a row is missing a layer.
 //!
@@ -44,10 +52,12 @@ use omniphony_osc_contract as osc_contract;
 
 mod declared;
 pub mod doc_table;
+mod schema_kind;
 pub(crate) use declared::DECLARED_ENUM_KEYS;
 pub use declared::{
     DeclaredEnum, DeclaredOptions, DeclaredOptionsConfig, DeclaredValue, defaults, store,
 };
+pub use schema_kind::{SchemaChoice, SchemaKind};
 
 /// What kind of value an option takes. Drives wire validation, the published
 /// schema, and (later) which Studio control the binder renders.
@@ -1040,7 +1050,7 @@ fn round6(v: f32) -> f32 {
     (v * 1_000_000.0).round() / 1_000_000.0
 }
 
-/// Every live option: the `declared` rows, then the rows written by hand.
+/// Every live option: the flat `declared` rows, then `HAND_WIRED_ROWS`.
 /// Iterated by the OSC dispatcher, persistence, seeding, the snapshot, the
 /// schema dump, and the conformance net.
 pub static LIVE_OPTIONS: &[OptionSpec] = &concat_rows::<
@@ -1063,8 +1073,10 @@ const fn concat_rows<const N: usize>(a: &[OptionSpec], b: &[OptionSpec]) -> [Opt
 }
 
 /// The options whose live value sits inside a larger structure (the binaural
-/// stage, the room, the evaluation layer, the hybrid backend), so that they
-/// cannot be [`declared`].
+/// stage, the room, the evaluation layer, the hybrid backend), in schema
+/// order: written by hand here, or declared once at their nested path
+/// (`declared::nested`, the `@nested` form of [`declared`]) and listed here
+/// by name, where the hand-written row was.
 const HAND_WIRED_ROWS: &[OptionSpec] = &[
     OptionSpec {
         key: "hrir_update_lattice",
@@ -2627,205 +2639,14 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
             }
         },
     },
-    OptionSpec {
-        key: "reverb_enabled",
-        kind: OptionKind::Bool,
-        default: OptionDefault::Bool(false),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.lateReverb",
-        help_i18n_key: Some("help.binaural.lateReverb"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_ENABLED),
-        set: |live, raw, _env| {
-            let enabled = raw_bool(raw)?;
-            live.binaural.reverb.enabled = enabled;
-            Some(bool_canonical(enabled))
-        },
-        get_json: |live| live.binaural.reverb.enabled.into(),
-        config_store: |render, live, _env| {
-            reverb_cfg_mut(render).enabled = Some(live.binaural.reverb.enabled);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reverb_cfg(render).and_then(|r| r.enabled) {
-                live.binaural.reverb.enabled = v;
-            }
-        },
-    },
-    OptionSpec {
-        key: "reverb_level",
-        kind: UNIT_LEVEL_KIND,
-        default: OptionDefault::Float(0.25),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.reverbLevel",
-        help_i18n_key: Some("help.binaural.reverbLevel"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_LEVEL),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, UNIT_LEVEL_KIND, any_value)?;
-            live.binaural.reverb.level = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.reverb.level.into(),
-        config_store: |render, live, _env| {
-            reverb_cfg_mut(render).level = Some(live.binaural.reverb.level);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reverb_cfg(render).and_then(|r| r.level)
-                && v.is_finite()
-                && true
-            {
-                live.binaural.reverb.level = v.clamp(0.0, 1.0);
-            }
-        },
-    },
-    OptionSpec {
-        key: "reverb_rt60_s",
-        kind: RT60_KIND,
-        default: OptionDefault::Float(0.35),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.rt60",
-        help_i18n_key: Some("help.binaural.rt60"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_RT60),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, RT60_KIND, positive)?;
-            live.binaural.reverb.rt60_s = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.reverb.rt60_s.into(),
-        config_store: |render, live, _env| {
-            reverb_cfg_mut(render).rt60_s = Some(live.binaural.reverb.rt60_s);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reverb_cfg(render).and_then(|r| r.rt60_s)
-                && v.is_finite()
-                && v > 0.0
-            {
-                live.binaural.reverb.rt60_s = v.clamp(0.1, 3.0);
-            }
-        },
-    },
-    OptionSpec {
-        key: "reverb_predelay_ms",
-        kind: PREDELAY_KIND,
-        default: OptionDefault::Float(20.0),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.reverbPredelay",
-        help_i18n_key: None,
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_PREDELAY),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, PREDELAY_KIND, non_negative)?;
-            live.binaural.reverb.predelay_ms = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.reverb.predelay_ms.into(),
-        config_store: |render, live, _env| {
-            reverb_cfg_mut(render).predelay_ms = Some(live.binaural.reverb.predelay_ms);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reverb_cfg(render).and_then(|r| r.predelay_ms)
-                && v.is_finite()
-                && v >= 0.0
-            {
-                live.binaural.reverb.predelay_ms = v.clamp(0.0, 100.0);
-            }
-        },
-    },
-    OptionSpec {
-        key: "reverb_size",
-        kind: REVERB_SIZE_KIND,
-        default: OptionDefault::Float(1.0),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.reverbSize",
-        help_i18n_key: Some("help.binaural.reverbSize"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_SIZE),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, REVERB_SIZE_KIND, positive)?;
-            live.binaural.reverb.size = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.reverb.size.into(),
-        config_store: |render, live, _env| {
-            reverb_cfg_mut(render).size = Some(live.binaural.reverb.size);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reverb_cfg(render).and_then(|r| r.size)
-                && v.is_finite()
-                && v > 0.0
-            {
-                live.binaural.reverb.size = v.clamp(
-                    crate::binaural::reverb::SIZE_MIN,
-                    crate::binaural::reverb::SIZE_MAX,
-                );
-            }
-        },
-    },
-    OptionSpec {
-        key: "reverb_rt60_low_ratio",
-        kind: RT60_RATIO_KIND,
-        default: OptionDefault::Float(1.0),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.reverbBassDecay",
-        help_i18n_key: Some("help.binaural.reverbBassDecay"),
-        legacy_control_addr: LegacyAddr::Exact(
-            osc_contract::CONTROL_BINAURAL_REVERB_RT60_LOW_RATIO,
-        ),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, RT60_RATIO_KIND, positive)?;
-            live.binaural.reverb.rt60_low_ratio = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.reverb.rt60_low_ratio.into(),
-        config_store: |render, live, _env| {
-            reverb_cfg_mut(render).rt60_low_ratio = Some(live.binaural.reverb.rt60_low_ratio);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reverb_cfg(render).and_then(|r| r.rt60_low_ratio)
-                && v.is_finite()
-                && v > 0.0
-            {
-                live.binaural.reverb.rt60_low_ratio = v.clamp(
-                    crate::binaural::reverb::RT60_RATIO_MIN,
-                    crate::binaural::reverb::RT60_RATIO_MAX,
-                );
-            }
-        },
-    },
-    OptionSpec {
-        key: "reverb_rt60_high_ratio",
-        kind: RT60_RATIO_KIND,
-        default: OptionDefault::Float(1.0),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.reverbTrebleDecay",
-        help_i18n_key: Some("help.binaural.reverbTrebleDecay"),
-        legacy_control_addr: LegacyAddr::Exact(
-            osc_contract::CONTROL_BINAURAL_REVERB_RT60_HIGH_RATIO,
-        ),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, RT60_RATIO_KIND, positive)?;
-            live.binaural.reverb.rt60_high_ratio = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.reverb.rt60_high_ratio.into(),
-        config_store: |render, live, _env| {
-            reverb_cfg_mut(render).rt60_high_ratio = Some(live.binaural.reverb.rt60_high_ratio);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reverb_cfg(render).and_then(|r| r.rt60_high_ratio)
-                && v.is_finite()
-                && v > 0.0
-            {
-                live.binaural.reverb.rt60_high_ratio = v.clamp(
-                    crate::binaural::reverb::RT60_RATIO_MIN,
-                    crate::binaural::reverb::RT60_RATIO_MAX,
-                );
-            }
-        },
-    },
+    // Late reverb: declared once (`declared::nested`).
+    declared::nested::reverb_enabled,
+    declared::nested::reverb_level,
+    declared::nested::reverb_rt60_s,
+    declared::nested::reverb_predelay_ms,
+    declared::nested::reverb_size,
+    declared::nested::reverb_rt60_low_ratio,
+    declared::nested::reverb_rt60_high_ratio,
     OptionSpec {
         key: "head_tracking_smoothing",
         kind: TRACKING_SMOOTHING_KIND,
@@ -3551,16 +3372,9 @@ fn schema_entry(
     i18n_key: &str,
     help_i18n_key: Option<&str>,
 ) -> serde_json::Value {
-    let (kind_name, values) = match kind {
-        OptionKind::Bool => ("bool", None),
-        OptionKind::Enum(values) => ("enum", Some(values)),
-        OptionKind::Str => ("string", None),
-        OptionKind::Float { .. } => ("float", None),
-        OptionKind::Int { .. } => ("int", None),
-        OptionKind::OptionalInt { .. } => ("optional_int", None),
-        OptionKind::DynamicEnum { .. } => ("dynamic_enum", None),
-        OptionKind::FloatArray { .. } => ("float_array", None),
-    };
+    // The kind in this schema's own, flat shape: converted from the one
+    // published shape (`SchemaKind`) at this edge.
+    let (kind_name, kind_fields) = kind.schema().flat_fields();
     let mut flags = Vec::new();
     if option_flags.contains(OptionFlags::REPLAN) {
         flags.push("replan");
@@ -3575,34 +3389,8 @@ fn schema_entry(
         "flags": flags,
         "i18nKey": i18n_key,
     });
-    if let Some(values) = values {
-        obj["values"] = values.into();
-    }
-    match kind {
-        OptionKind::Float { min, max, step } => {
-            obj["min"] = min.into();
-            obj["max"] = max.into();
-            obj["step"] = step.into();
-        }
-        OptionKind::Int { min, max } | OptionKind::OptionalInt { min, max } => {
-            obj["min"] = min.into();
-            obj["max"] = max.into();
-        }
-        OptionKind::DynamicEnum { source } => {
-            obj["source"] = source.into();
-        }
-        OptionKind::FloatArray {
-            len,
-            min,
-            max,
-            step,
-        } => {
-            obj["len"] = len.into();
-            obj["min"] = min.into();
-            obj["max"] = max.into();
-            obj["step"] = step.into();
-        }
-        _ => {}
+    for (field, value) in kind_fields {
+        obj[field] = value;
     }
     if let Some(group) = group {
         obj["group"] = serde_json::json!({

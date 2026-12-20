@@ -20,7 +20,8 @@ struct ResolvedRun {
     /// The config file as this run loaded it (live-handoff sidecar included):
     /// the base `--save-config` writes the flags over.
     config: renderer::config::Config,
-    /// A live-handoff sidecar came with it: what runs is unsaved.
+    /// It carries the unsaved state of a live handoff (a clean handoff, which
+    /// only says which profile ran, does not): what runs is unsaved.
     live_restored: bool,
     /// The render section this run uses: the file with the CLI flags applied.
     render_cfg: renderer::config::RenderConfig,
@@ -552,7 +553,8 @@ live_input:
     /// seeded runtime state, catalogues — save for what is each host's own:
     /// the embedded host's C-ABI, the CLI's input pipe, audio/input domains
     /// and faster monitoring cadence. The embedded setup is the one liborender
-    /// builds (`NoBridgeSetup::embedded`); this host's is the one its run
+    /// builds (`NoBridgeSetup::embedded_after_failed_start` reads the config
+    /// as this test does); this host's is the one its run
     /// without a bridge keeps up.
     #[test]
     fn both_hosts_publish_the_same_no_bridge_state() {
@@ -624,12 +626,13 @@ live_input:
             "the CLI's no-bridge runtime serves OSC"
         );
 
+        let (embedded_config, embedded_restored) =
+            renderer::config::Config::load_or_default_with_live(&config);
         let embedded =
             orender_engine::NoBridgeRuntime::build(orender_engine::NoBridgeSetup::embedded(
                 Some(config.clone()),
-                renderer::config::Config::load_or_default_with_live(&config)
-                    .0
-                    .render,
+                Some(embedded_config),
+                embedded_restored,
                 None,
                 vec![bridge.into()],
                 48_000,
@@ -673,5 +676,119 @@ live_input:
             "the hosts' no-bridge states differ at {differing:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The CLI's run without a bridge publishes the config its run resolved, with
+/// that run's handoff mark (mgth/Omniphony#967), not a second look at the
+/// process's cached handoff.
+#[cfg(test)]
+mod no_bridge_handoff_tests {
+    use super::*;
+    use crate::cli::command::{Commands, ParsedCli};
+    use std::sync::atomic::Ordering;
+
+    /// A small grid, so the renderer builds fast, and a bridge that is not
+    /// there, named by the config: a flag would be unsaved state of its own,
+    /// and the unsaved marks checked below would prove nothing.
+    const GRID: &str = "  bridge_path: /nonexistent/libnone_bridge.so\n  evaluation_cartesian_x_size: 9\n  evaluation_cartesian_y_size: 9\n  evaluation_cartesian_z_size: 5\n";
+
+    /// No OSC server: the runtime must neither take a port from a live
+    /// instance nor broadcast to one, even with `OMNIPHONY_OSC_PORT` set in
+    /// the environment (which turns OSC on).
+    const NO_OSC: &str = "--no-osc";
+
+    /// The gain a Save from `control` writes, in dB, and its unsaved mark.
+    fn saved_gain_and_mark(
+        control: &std::sync::Arc<renderer::live_params::RendererControl>,
+    ) -> (Option<f32>, bool) {
+        let mut saved = renderer::config::Config::default();
+        runtime_control::persist::store_live_into_config(control, None, &mut saved);
+        (
+            saved.render.and_then(|render| render.master_gain),
+            control.config_dirty.load(Ordering::Relaxed),
+        )
+    }
+
+    #[test]
+    fn a_run_without_a_bridge_keeps_its_handoff_once_the_cache_is_gone() {
+        let dir = renderer::test_support::TempDir::new("orender-cli-no-bridge-handoff");
+        let config = dir.join("config.yaml");
+        std::fs::write(&config, format!("render:\n{GRID}  master_gain: -3.0\n")).unwrap();
+        std::fs::write(
+            renderer::config::live_sidecar_path(&config),
+            format!("render:\n{GRID}  master_gain: -9.0\n"),
+        )
+        .unwrap();
+        let parsed = ParsedCli::parse_from([
+            "orender",
+            "--config",
+            config.to_str().expect("utf-8 path"),
+            "render",
+            "--output-backend",
+            "file",
+            NO_OSC,
+            "in.thd",
+        ])
+        .expect("parse render args");
+        let Commands::Render(args) = &parsed.cli.command else {
+            unreachable!("render subcommand")
+        };
+        let run = resolve_effective_decode_args(args, &parsed.cli, &parsed.render_sources())
+            .expect("resolved");
+        assert!(run.live_restored, "the run read the handoff");
+        // Gone from the process before the runtime is built: a Save or a
+        // reload of another instance on the same path.
+        renderer::config::clear_live_overlay_cache(&config);
+
+        let host_config = host_config(&run).expect("a run's config");
+        let (runtime, _controls) =
+            crate::cli::sync_host::no_bridge_runtime(&host_config, "no bridge")
+                .expect("CLI no-bridge runtime");
+        assert_eq!(
+            saved_gain_and_mark(&runtime.control()),
+            (Some(-9.0), true),
+            "the handed-over state this run runs, unsaved"
+        );
+    }
+
+    /// A host config without a resolved config leaves the read to the host,
+    /// which then runs the file and its handoff together, as `run` has the
+    /// engine read them.
+    #[test]
+    fn a_host_config_without_a_resolved_config_reads_its_path() {
+        let dir = renderer::test_support::TempDir::new("orender-cli-no-bridge-unresolved");
+        let config = dir.join("config.yaml");
+        std::fs::write(&config, format!("render:\n{GRID}  master_gain: -3.0\n")).unwrap();
+        let parsed = ParsedCli::parse_from([
+            "orender",
+            "--config",
+            config.to_str().expect("utf-8 path"),
+            "render",
+            "--output-backend",
+            "file",
+            NO_OSC,
+            "in.thd",
+        ])
+        .expect("parse render args");
+        let Commands::Render(args) = &parsed.cli.command else {
+            unreachable!("render subcommand")
+        };
+        let run = resolve_effective_decode_args(args, &parsed.cli, &parsed.render_sources())
+            .expect("resolved");
+        let mut host_config = host_config(&run).expect("a run's config");
+        host_config.resolved_config = None;
+        // Handed over after the run's own read.
+        std::fs::write(
+            renderer::config::live_sidecar_path(&config),
+            format!("render:\n{GRID}  master_gain: -9.0\n"),
+        )
+        .unwrap();
+        let (runtime, _controls) =
+            crate::cli::sync_host::no_bridge_runtime(&host_config, "no bridge")
+                .expect("CLI no-bridge runtime");
+        let published = saved_gain_and_mark(&runtime.control());
+        renderer::config::discard_live_sidecar(&config);
+        assert_eq!(published, (Some(-9.0), true));
     }
 }

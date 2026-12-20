@@ -1,12 +1,13 @@
 # omniphony-studio-egui
 
 Omniphony Studio, the native egui/wgpu app. It replaced the Tauri web
-frontend, which was removed in 0.7.0 (#677). Phase 0 (the spike and its measurements) is documented in
-[`docs/studio-native-ui-spike.md`](../docs/archive/studio-native-ui-spike.md); phase 1
+frontend, which was removed in 0.7.0 (#677). The port is documented in the
+archive: phase 0 (the spike and its measurements) in
+[`studio-native-ui-spike.md`](../docs/archive/studio-native-ui-spike.md), phase 1
 (viewport parity with the three.js scene) in
-[`docs/studio-native-ui-phase1.md`](../docs/archive/studio-native-ui-phase1.md), phase 2
+[`studio-native-ui-phase1.md`](../docs/archive/studio-native-ui-phase1.md), phase 2
 (the panels) in
-[`docs/studio-native-ui-phase2.md`](../docs/archive/studio-native-ui-phase2.md).
+[`studio-native-ui-phase2.md`](../docs/archive/studio-native-ui-phase2.md).
 
 The toolkit-free core owns OSC, state and domain behavior. The scene is a
 separate wgpu crate; the frontend owns drawing and view state. Start with the
@@ -36,13 +37,14 @@ records current acceptance gaps; the phase reports above are historical.
 
 The core is its own crate so that egui can be replaced the way the web
 frontend was: see [`ARCHITECTURE.md`](ARCHITECTURE.md). CI keeps UI crates out of
-its dependency graph, `tests/architecture.rs` keeps protocol and behaviour out
-of the UI, and [`docs/studio-egui-boundary-plan.md`](../docs/studio-egui-boundary-plan.md)
-is the plan for the parts that do not respect the boundary yet.
+its dependency graph and `tests/architecture.rs` keeps protocol and behaviour
+out of the UI; [`docs/archive/studio-egui-boundary-plan.md`](../docs/archive/studio-egui-boundary-plan.md)
+records how the boundary was restored.
 
 ## Build and run
 
-Requires Rust 1.95+ (`rust-toolchain.toml` pins 1.97.1 for this directory).
+The compiler is the one `rust-toolchain.toml` pins for this directory; the
+minimum is each manifest's `rust-version`.
 
 ```bash
 cd omniphony-studio-egui

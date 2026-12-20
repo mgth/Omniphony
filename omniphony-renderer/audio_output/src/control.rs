@@ -30,9 +30,9 @@ pub struct RequestedAudioOutputConfig {
     pub source_clock: SourceClock,
 }
 
-/// The clock a source runs on, as asked for (`docs/resampling-rework-plan.md`
-/// §2.1). The input decides what is possible: a setting it cannot have falls
-/// back to its own.
+/// The clock a source runs on, as asked for (`docs/latency-regulation.md`,
+/// "The source's clock"). The input decides what is possible: a setting it
+/// cannot have falls back to its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SourceClock {
     /// The input's own: `own` for the renderer's sink, `follow` for a pipe,
@@ -152,48 +152,24 @@ impl AudioControl {
         self.update_requested(|requested| requested.output_device = output_device);
     }
 
-    pub fn requested_output_device(&self) -> Option<String> {
-        self.requested_snapshot().output_device
-    }
-
     pub fn set_requested_output_backend(&self, backend: Option<String>) {
         self.update_requested(|requested| requested.output_backend = backend);
-    }
-
-    pub fn requested_output_backend(&self) -> Option<String> {
-        self.requested_snapshot().output_backend
     }
 
     pub fn set_requested_output_file(&self, output_file: Option<String>) {
         self.update_requested(|requested| requested.output_file = output_file);
     }
 
-    pub fn requested_output_file(&self) -> Option<String> {
-        self.requested_snapshot().output_file
-    }
-
     pub fn set_requested_output_file_format(&self, format: Option<String>) {
         self.update_requested(|requested| requested.output_file_format = format);
-    }
-
-    pub fn requested_output_file_format(&self) -> Option<String> {
-        self.requested_snapshot().output_file_format
     }
 
     pub fn set_requested_output_sample_rate(&self, rate_hz: Option<u32>) {
         self.update_requested(|requested| requested.output_sample_rate_hz = rate_hz);
     }
 
-    pub fn requested_output_sample_rate(&self) -> Option<u32> {
-        self.requested_snapshot().output_sample_rate_hz
-    }
-
     pub fn set_requested_latency_target_ms(&self, value: Option<u32>) {
         self.update_requested(|requested| requested.latency_target_ms = value);
-    }
-
-    pub fn requested_latency_target_ms(&self) -> Option<u32> {
-        self.requested_snapshot().latency_target_ms
     }
 
     pub fn set_requested_loop_bandwidth_hz(&self, value: f32) {

@@ -1,6 +1,6 @@
 # Spike S4 — Sample accounting through capture, decoder bridge and renderer
 
-Phase-0 spike of [the resampling rework plan](../resampling-rework-plan.md)
+Phase-0 spike of [the resampling rework plan](../archive/resampling-rework-plan.md)
 (§2.2 "Accounting invariant", §4 Phase 0 S4). State read: workflow
 `resampling-rework`, Omniphony `8450cbff` (= `main` `8eb253a6` + the audit
 docs), bridge = `workflows/integration/harletty-bridge/` (read-only). Paths
