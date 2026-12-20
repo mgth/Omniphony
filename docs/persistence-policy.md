@@ -50,6 +50,10 @@ stand:
   live state from there, so the previous owner does not write it again when it
   is torn down later (a track change creates the new engine before it destroys
   the old one), nor when it stands by again or is torn down while standing by.
+  An engine that never held the port (another kept it and would not yield,
+  and it runs on without a listener) hands nothing over: the port's holder
+  owns the live state, and this engine's teardown does not replace its
+  handoff.
   That early write is for a successor that asks for the same port; one that
   binds another port, or reads its configuration before it binds, gets the
   write the departing engine makes at its teardown. A successor that could not
@@ -164,7 +168,8 @@ runs, or by a profile operation that names them.
 - **A targeted view write** (recenter, calibration, the cadences) goes to the
   running profile's section, and never makes one: where the file has no such
   profile, the value stays in the live state, which is marked unsaved, and
-  the Save writes it. One that remakes a file removed under the host, as a
+  the Save writes it; so does a write that fails. (A file this build refuses
+  is left untouched, and the state with it: see below.) One that remakes a file removed under the host, as a
   profile operation's bookkeeping can, stores only part of the running
   state: the rest is then unsaved, and handed over as the host leaves the
   port. A pending

@@ -233,7 +233,11 @@ struct LocalRelease {
     /// that someone owns the live state, and a later write by this sender (its
     /// teardown, a standby entered again after a resume that could not rebind)
     /// would put an older state on disk for whatever starts next. Re-armed
-    /// only when the sender binds the port again for a new listener.
+    /// only when the sender binds the port again for a new listener. A
+    /// sender starts with nothing to hand over: until it has held the port,
+    /// whoever holds it owns the live state, and this sender's teardown
+    /// (one whose first bind failed, the port held by an engine that would
+    /// not yield) must not replace that owner's handoff with its own state.
     handed_off: Mutex<bool>,
 }
 
@@ -242,7 +246,8 @@ impl LocalRelease {
         Arc::new(Self {
             stop,
             handoff_requested: AtomicBool::new(false),
-            handed_off: Mutex::new(false),
+            // Nothing held yet: armed by the first successful bind.
+            handed_off: Mutex::new(true),
         })
     }
 

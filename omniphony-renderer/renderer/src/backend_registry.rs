@@ -469,9 +469,16 @@ impl TopologyBuildPlan {
             LiveEvaluationMode::Auto => unreachable!("topology build plan must resolve auto mode"),
         };
 
+        // The metrics are baked into the decorated model, and the topology
+        // records the plan's as its own (`RenderTopology::distance`): a model
+        // built with others is not reused, even at the same generation, which
+        // a metric written before its bump can share with a plan.
         let reused = current.and_then(|cur| {
             (cur.geometry_generation == self.geometry_generation
-                && cur.model_backend_id == self.backend_id)
+                && cur.model_backend_id == self.backend_id
+                && cur.distance.model_metric == self.evaluation_build_config.distance_model_metric
+                && cur.distance.diffuse_metric
+                    == self.evaluation_build_config.distance_diffuse_metric)
                 .then(|| cur.backend.decorated_model())
                 .flatten()
         });
@@ -492,10 +499,14 @@ impl TopologyBuildPlan {
         } else {
             wrap_unsampled_engine(model, effective_mode)
         };
-        let mut topology = RenderTopology::new(Arc::new(engine), self.layout.clone())?
-            .with_model_origin(self.geometry_generation, &self.backend_id)
-            .with_room(self.room)
-            .with_grid(self.grid, self.grid_generation);
+        let mut topology = RenderTopology::new(
+            Arc::new(engine),
+            self.layout.clone(),
+            crate::live_params::DistanceSettings::of(&self.evaluation_build_config),
+        )?
+        .with_model_origin(self.geometry_generation, &self.backend_id)
+        .with_room(self.room)
+        .with_grid(self.grid, self.grid_generation);
         topology.brir_layout = self.brir_layout;
         topology.measured_room = self.measured_room.clone();
         smoke_test_engine(
@@ -1875,7 +1886,6 @@ mod tests {
                     spread_resolution: 0.25,
                     distance_max: 1.0,
                     allow_negative_z: true,
-                    distance_model: DistanceModel::default(),
                 }),
             }),
             registry: &registry,
@@ -2124,7 +2134,6 @@ mod tests {
                     spread_resolution: 0.25,
                     distance_max: 1.0,
                     allow_negative_z: true,
-                    distance_model: DistanceModel::default(),
                 }),
             }),
             registry: &registry,
