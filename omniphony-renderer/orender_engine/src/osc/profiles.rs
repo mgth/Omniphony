@@ -1918,6 +1918,26 @@ osc_port: 9000
                 }
             }
 
+            /// mgth/Omniphony#1083, review round 8: a Cartesian grid size
+            /// no table is built with is refused as well: committed as the
+            /// running profile, it would fail the next start.
+            #[test]
+            fn a_switch_to_an_unbuildable_grid_is_refused() {
+                let (_dir, path, control) = running_a_over_b("bad-grid-switch", true);
+                let mut config = Config::load(&path).unwrap();
+                let b = config.render.as_mut().unwrap();
+                b.render_evaluation_mode = Some("precomputed_cartesian".into());
+                b.evaluation_cartesian_x_size = Some(0);
+                config.save(&path).unwrap();
+                let before = std::fs::read(&path).unwrap();
+
+                let errors = run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
+
+                assert!(errors.iter().any(|e| e.contains("refused")), "{errors:?}");
+                assert_eq!(running(&control), "a");
+                assert_eq!(std::fs::read(&path).unwrap(), before, "file committed");
+            }
+
             /// A handoff it cannot run (from a build that can) is not
             /// adopted, and this host keeps its state and its save flag. It
             /// is not put back on disk either: the next Reload or restart of

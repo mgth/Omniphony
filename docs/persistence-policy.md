@@ -220,8 +220,9 @@ missing or broken file falls back to change no running setting on a resume or
 a Reload; the next start runs that fallback.
 
 A section that would not run (a layout file that does not load, for a switch;
-a room or a distance model a build refuses, for a switch, a resume from
-standby and a Reload) changes nothing: the switch, the adoption or the reload
+a room, a distance model or, unless the section picks the polar table, a
+Cartesian grid size a build refuses, for a switch, a resume from standby and
+a Reload) changes nothing: the switch, the adoption or the reload
 is refused, the engine keeps the profile it runs, its live state and its save
 flag. A handoff a resume refuses is dropped: not adopted, not written back
 (this process's next Reload or restart would read it), and not kept as this

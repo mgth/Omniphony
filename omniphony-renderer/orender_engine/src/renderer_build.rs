@@ -252,14 +252,7 @@ fn resolve_evaluation_table_mode(
             let z_neg_cells = params
                 .evaluation_cartesian_z_neg_size
                 .unwrap_or(vbap_cartesian_defaults.z_neg_size as usize);
-            if x_cells < 1 || y_cells < 1 || z_cells < 1 {
-                bail!(
-                    "Invalid cartesian VBAP cell count: x={}, y={}, z+={} (each must be >= 1)",
-                    x_cells,
-                    y_cells,
-                    z_cells
-                );
-            }
+            check_cartesian_cells(x_cells, y_cells, z_cells)?;
             VbapTableMode::Cartesian {
                 x_size: x_cells + 1,
                 y_size: y_cells + 1,
@@ -269,6 +262,20 @@ fn resolve_evaluation_table_mode(
         }
     };
     Ok((vbap_table_mode, vbap_allow_negative_z))
+}
+
+/// The cell counts a Cartesian table is built with: at least one along each
+/// axis (none below the floor is fine).
+fn check_cartesian_cells(x_cells: usize, y_cells: usize, z_cells: usize) -> Result<()> {
+    if x_cells < 1 || y_cells < 1 || z_cells < 1 {
+        bail!(
+            "Invalid cartesian VBAP cell count: x={}, y={}, z+={} (each must be >= 1)",
+            x_cells,
+            y_cells,
+            z_cells
+        );
+    }
+    Ok(())
 }
 
 /// Build a fully-configured [`SpatialRenderer`] from `params` and the bridge's
@@ -766,14 +773,26 @@ pub fn seed_host_state(control: &RendererControl, seed: &HostStateSeed<'_>) {
 
 /// The checks a render section has to pass before it replaces a running
 /// engine's ([`apply_render_config_live`]): a malformed room or distance
-/// model fails it, as it fails a build. A switch, a resume and a reload run
-/// them before they change anything, so a section that would fail is refused
-/// whole rather than half-applied under its name.
+/// model fails it, as it fails a build, and so does a Cartesian grid size a
+/// table cannot be built with, unless the section picks the polar table: a
+/// build whose table resolves to Cartesian, the bridge's preference included,
+/// refuses it ([`resolve_evaluation_table_mode`]). A switch, a resume and a
+/// reload run them before they change anything, so a section that would fail
+/// is refused whole rather than half-applied under its name, or committed as
+/// the profile the next start fails on.
 pub fn check_render_config(render_cfg: &RenderConfig) -> Result<()> {
     let params = SpatialRendererParams::from_render_config(Some(render_cfg));
     parse_room_ratio(&params)?;
     DistanceModel::from_str(&params.vbap_distance_model)
         .map_err(|e| anyhow!("Invalid distance model: {}", e))?;
+    if params.render_evaluation_mode != Some(EvalMode::Polar) {
+        // An absent size is the bridge's: not the section's to answer for.
+        check_cartesian_cells(
+            params.evaluation_cartesian_x_size.unwrap_or(1),
+            params.evaluation_cartesian_y_size.unwrap_or(1),
+            params.evaluation_cartesian_z_size.unwrap_or(1),
+        )?;
+    }
     Ok(())
 }
 
@@ -833,6 +852,74 @@ pub fn apply_render_config_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mgth/Omniphony#1083, review round 8: a section the switch preflight
+    /// accepts is one a start can build, its table resolving to Cartesian
+    /// (the bridge's preference, here) or not; a polar one keeps its
+    /// Cartesian keys, which it never builds with, whatever they are.
+    #[test]
+    fn the_preflight_accepts_only_a_grid_a_start_builds() {
+        let defaults = bridge_api::RVbapCartesianDefaults {
+            x_size: 9,
+            y_size: 9,
+            z_size: 5,
+            z_neg_size: 0,
+            allow_negative_z: true,
+        };
+        for mode in [
+            None,
+            Some("precomputed_cartesian"),
+            Some("realtime"),
+            Some("auto"),
+        ] {
+            for (x, y, z, z_neg) in [
+                (0, 9, 5, 0),
+                (9, 0, 5, 0),
+                (9, 9, 0, 0),
+                (9, 9, 5, 0),
+                (1, 1, 1, 0),
+            ] {
+                let section = RenderConfig {
+                    render_evaluation_mode: mode.map(str::to_string),
+                    evaluation_cartesian_x_size: Some(x),
+                    evaluation_cartesian_y_size: Some(y),
+                    evaluation_cartesian_z_size: Some(z),
+                    evaluation_cartesian_z_neg_size: Some(z_neg),
+                    ..RenderConfig::default()
+                };
+                let params = SpatialRendererParams::from_render_config(Some(&section));
+                let starts = resolve_evaluation_table_mode(
+                    &params,
+                    defaults,
+                    bridge_api::RVbapTableMode::Cartesian,
+                )
+                .is_ok();
+                assert_eq!(
+                    check_render_config(&section).is_ok(),
+                    starts,
+                    "{mode:?} {x} {y} {z}"
+                );
+                assert_eq!(starts, x > 0 && y > 0 && z > 0, "{mode:?} {x} {y} {z}");
+            }
+        }
+        let polar = RenderConfig {
+            render_evaluation_mode: Some("precomputed_polar".into()),
+            evaluation_cartesian_x_size: Some(0),
+            ..RenderConfig::default()
+        };
+        check_render_config(&polar).expect("a polar section");
+        // A grid that follows the bridge reads none of the keys, at a start
+        // as here.
+        let bridge = RenderConfig {
+            evaluation_grid: Some("bridge".into()),
+            evaluation_cartesian_x_size: Some(0),
+            ..RenderConfig::default()
+        };
+        check_render_config(&bridge).expect("a grid that follows the bridge");
+        let params = SpatialRendererParams::from_render_config(Some(&bridge));
+        resolve_evaluation_table_mode(&params, defaults, bridge_api::RVbapTableMode::Cartesian)
+            .expect("its start");
+    }
 
     fn test_renderer() -> renderer::spatial_renderer::SpatialRenderer {
         let params = SpatialRendererParams::from_render_config(None);
