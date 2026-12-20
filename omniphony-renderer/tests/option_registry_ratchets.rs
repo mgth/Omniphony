@@ -2469,49 +2469,125 @@ fn ui_writes(
 /// callers (#1093's review, remark 6): a widget that writes through a
 /// helper (`self.set_master_gain(value)`) is a place of its own, as a
 /// second widget calling the same helper is another. A helper is a
-/// function that builds no widget ([`widget_call`]) and spans no `a..=b`:
-/// it forwards a value its caller's widget chose. A function that draws
-/// its widgets itself (`hrtf_rows`, drawn by two views) keeps its writes
-/// where they are, each checked against its row once. A call whose
-/// arguments are all literals (`self.set_master_gain(1.0)`) sets a fixed
-/// value, a reset rather than a widget, and is not counted; a reference
-/// that is not a call (the function passed as a value) is. A function the
-/// file does not call (a panel's `show`, called from elsewhere) keeps its
-/// writes where they are.
+/// function that builds no widget ([`widget_call`]): it forwards a value
+/// its caller's widget chose. A function that draws its widgets itself
+/// (`hrtf_rows`, drawn by two views) keeps its writes where they are, each
+/// checked against its row once.
+///
+/// A call whose arguments are all literals (`self.set_master_gain(1.0)`)
+/// sets a fixed value, a reset rather than a widget, and is not counted; a
+/// helper whose every call is one keeps its writes, counted once where
+/// they are. A reference that is not a call (the function passed as a
+/// value) counts. A function the file does not call (a panel's `show`,
+/// called from elsewhere) keeps its writes. Helpers that call each other in
+/// a cycle count as one, at the calls into the cycle from outside it.
 fn follow_helpers(
     scanned: &Scanned,
     mut sites: Vec<(usize, String, usize)>,
 ) -> Vec<(usize, String, usize)> {
+    /// Beyond this, call paths multiply past anything a panel holds: a
+    /// scan gone wrong, stopped before it fills the memory.
+    const SITE_CAP: usize = 100_000;
     let code = &scanned.code;
-    let functions = functions(scanned);
-    // Innermost helpers first, then their callers in turn: at most one
-    // pass per function, so mutual recursion cannot spin.
-    for _ in 0..=functions.len() {
-        let mut moved = false;
-        for f in &functions {
-            let body = &code[f.body.clone()];
-            if widget_call(body).is_some() || body.contains("..=") {
-                continue;
-            }
-            let inside: Vec<(usize, String, usize)> = sites
-                .iter()
-                .filter(|(at, ..)| f.body.contains(at))
-                .cloned()
-                .collect();
-            if inside.is_empty() {
-                continue;
-            }
-            let callers: Vec<usize> = references(code, &f.name)
+    let types = impl_types(code);
+    struct Helper {
+        name: String,
+        body: std::ops::Range<usize>,
+        callers: Vec<usize>,
+    }
+    let helpers: Vec<Helper> = functions(scanned)
+        .into_iter()
+        .filter(|f| widget_call(&code[f.body.clone()]).is_none())
+        .map(|f| {
+            let callers = references(code, &f.name, f.method, &types)
                 .filter(|at| !f.body.contains(at) && !is_definition(code, *at))
                 .collect();
-            if callers.is_empty() {
+            Helper {
+                name: f.name,
+                body: f.body,
+                callers,
+            }
+        })
+        .filter(|h| !h.callers.is_empty())
+        .collect();
+    // `calls[i]`: the helpers helper `i` calls; `reach[i][j]`: `i` reaches
+    // `j` through calls.
+    let calls: Vec<Vec<usize>> = helpers
+        .iter()
+        .map(|h| {
+            (0..helpers.len())
+                .filter(|&j| helpers[j].callers.iter().any(|at| h.body.contains(at)))
+                .collect()
+        })
+        .collect();
+    let reach: Vec<Vec<bool>> = (0..helpers.len())
+        .map(|i| {
+            let mut seen = vec![false; helpers.len()];
+            let mut stack = calls[i].clone();
+            while let Some(j) = stack.pop() {
+                if !std::mem::replace(&mut seen[j], true) {
+                    stack.extend(&calls[j]);
+                }
+            }
+            seen
+        })
+        .collect();
+    // Helpers that call each other in a cycle move as one: their writes go
+    // to the calls into the cycle from outside it, never round it.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, reached) in reach.iter().enumerate() {
+        if !groups.iter().any(|g| g.contains(&i)) {
+            groups.push(
+                (0..helpers.len())
+                    .filter(|&j| j == i || (reached[j] && reach[j][i]))
+                    .collect(),
+            );
+        }
+    }
+    // Each group's bodies, and the calls into it: (where, name length).
+    type Group = (Vec<std::ops::Range<usize>>, Vec<(usize, usize)>);
+    let groups: Vec<Group> = groups
+        .into_iter()
+        .map(|members| {
+            let bodies: Vec<std::ops::Range<usize>> =
+                members.iter().map(|&i| helpers[i].body.clone()).collect();
+            let callers = members
+                .iter()
+                .flat_map(|&i| {
+                    let helper = &helpers[i];
+                    helper.callers.iter().map(|&at| (at, helper.name.len()))
+                })
+                .filter(|(at, _)| !bodies.iter().any(|b| b.contains(at)))
+                .collect();
+            (bodies, callers)
+        })
+        .collect();
+    // Callees before callers: one pass per level of calls.
+    for _ in 0..=groups.len() {
+        let mut moved = false;
+        for (bodies, callers) in &groups {
+            let within = |at: &usize| bodies.iter().any(|b| b.contains(at));
+            let inside: Vec<(usize, String, usize)> = sites
+                .iter()
+                .filter(|(at, ..)| within(at))
+                .cloned()
+                .collect();
+            let counted: Vec<usize> = callers
+                .iter()
+                .filter(|&&(at, len)| !literal_call(code, at + len))
+                .map(|&(at, _)| at)
+                .collect();
+            if inside.is_empty() || counted.is_empty() {
                 continue;
             }
-            sites.retain(|(at, ..)| !f.body.contains(at));
-            for at in callers {
-                if literal_call(code, at + f.name.len()) {
-                    continue;
-                }
+            sites.retain(|(at, ..)| !within(at));
+            let added = inside.len().saturating_mul(counted.len());
+            assert!(
+                sites.len().saturating_add(added) <= SITE_CAP,
+                "following helpers would make {} more write sites: a scan gone wrong",
+                added
+            );
+            for at in counted {
                 sites.extend(inside.iter().map(|(_, key, n)| (at, key.clone(), *n)));
             }
             moved = true;
@@ -2523,15 +2599,79 @@ fn follow_helpers(
     sites
 }
 
-/// Where `name` is named as a function of this file: `self.name`,
-/// `Self::name` or a bare `name`, not a method or path of something else
-/// (`ui.show(…)`, `Group::new`).
-fn references<'a>(code: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+/// The types a file implements: the self type of each item-level `impl`
+/// block (`Panel` in `impl Panel`, `impl Default for Panel`,
+/// `impl<'a> Panel<'a>`), not its trait, its generics, nor an `impl Trait`
+/// in a signature.
+fn impl_types(code: &str) -> BTreeSet<&str> {
+    word_positions(code, "impl")
+        .filter(|&at| {
+            let before = code[..at].trim_end();
+            before.is_empty()
+                || before.ends_with(['}', ';', '{', ']'])
+                || before.ends_with("unsafe")
+        })
+        .filter_map(|at| {
+            let open = item_end(code.as_bytes(), at)?;
+            let mut header = code[at + 4..open].trim_start();
+            if header.starts_with('<') {
+                let mut depth = 0usize;
+                let close = header.char_indices().find_map(|(k, c)| {
+                    match c {
+                        '<' => depth += 1,
+                        '>' if header[..k].ends_with('-') => {}
+                        '>' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                return Some(k);
+                            }
+                        }
+                        _ => {}
+                    }
+                    None
+                })?;
+                header = &header[close + 1..];
+            }
+            let header = header.split(" where ").next()?;
+            let ty = header
+                .rsplit_once(" for ")
+                .map_or(header, |(_, ty)| ty)
+                .trim_start();
+            let name = ident_at(ty, 0);
+            (!name.is_empty()).then_some(name)
+        })
+        .collect()
+}
+
+/// Where `name`, a function of this file, is named: `self.name`,
+/// `Self::name`, `Type::name` for a type the file implements, or, for a
+/// free function, a bare `name`. Not a method or path of something else
+/// (`ui.show(…)`, `Group::new`), nor a method's name used bare (a local
+/// of the same name).
+fn references<'a>(
+    code: &'a str,
+    name: &'a str,
+    method: bool,
+    types: &'a BTreeSet<&'a str>,
+) -> impl Iterator<Item = usize> + 'a {
     word_positions(code, name).filter(move |&at| {
         let before = &code[..at];
-        let own = before.ends_with("self.") || before.ends_with("Self::");
-        let other = before.ends_with('.') || before.ends_with("::");
-        own || !other
+        let own = ["self.", "Self::"].iter().any(|p| {
+            before
+                .strip_suffix(p)
+                .is_some_and(|b| !b.ends_with(|c: char| c == '_' || c.is_ascii_alphanumeric()))
+        });
+        if own {
+            return true;
+        }
+        if let Some(path) = before.strip_suffix("::") {
+            let start = path
+                .bytes()
+                .rposition(|c| !is_ident(c))
+                .map_or(0, |p| p + 1);
+            return types.contains(&path[start..]);
+        }
+        !method && !before.ends_with('.')
     })
 }
 
@@ -3085,23 +3225,49 @@ fn pair_key_matches(
             methods.len()
         ));
     };
-    let arm = format!("{variant} =>");
     let body = &core.code[method.body.clone()];
-    let arms: Vec<usize> = body
-        .match_indices(&arm)
-        .map(|(at, _)| method.body.start + at)
-        .filter(|&at| core.code[at + variant.len()..].starts_with(" =>"))
-        .filter(|&at| !is_ident(core.code.as_bytes()[at + variant.len()]))
-        .collect();
-    let [at] = arms[..] else {
-        return Err(format!(
-            "`{key_method}` has {} arms for {variant}, not one",
-            arms.len()
-        ));
-    };
-    let spelled = string_literals(core, at..method.body.end)
-        .first()
-        .map(|&(_, text)| text);
+    // A plain match: every arm one `Type::Variant` and a bare string, so
+    // no or-pattern, guard, catch-all, nested match or computed key can
+    // send the variant elsewhere.
+    let mut spelled = None;
+    let mut arms = 0;
+    for (k, _) in body.match_indices("=>") {
+        let pattern = body[..k]
+            .rsplit([',', '{', '}'])
+            .next()
+            .unwrap_or_default()
+            .trim();
+        let arm = body[k + 2..].trim_start();
+        // The scan blanks a literal's text: read it from the source.
+        let open = method.body.start + body.len() - arm.len();
+        let literal = arm
+            .strip_prefix('"')
+            .and_then(|a| a.split_once('"'))
+            .filter(|(_, rest)| rest.trim_start().starts_with([',', '}']))
+            .map(|(blank, _)| &core.text[open + 1..open + 1 + blank.len()])
+            .filter(|text| !text.contains('\\'));
+        let plain = pattern.split_once("::").is_some_and(|(ty, name)| {
+            !ty.is_empty()
+                && ty.bytes().all(is_ident)
+                && !name.is_empty()
+                && name.bytes().all(is_ident)
+        });
+        let (true, Some(text)) = (plain, literal) else {
+            return Err(format!(
+                "`{key_method}` has an arm `{pattern} => …` that is not one variant and a \
+                 string key: keep it a plain match"
+            ));
+        };
+        arms += 1;
+        if pattern.rsplit("::").next() == Some(variant.rsplit("::").next().unwrap_or(variant))
+            && spelled.replace(text).is_some()
+        {
+            return Err(format!("`{key_method}` has two arms for {variant}"));
+        }
+    }
+    if arms == 0 {
+        return Err(format!("`{key_method}` is not a match of its variants"));
+    }
     if spelled != Some(key) {
         return Err(format!(
             "`{key_method}` gives {variant} the key {spelled:?}, not {key:?}: the widget \
@@ -3134,12 +3300,12 @@ fn pair_range_reaches_widget(ui: &Scanned, uses: &[&str]) -> Result<(), String> 
     let code = ui.code.as_bytes();
     let mut depth = 0usize;
     let mut end = None;
-    for k in from..code.len() {
+    for (k, &c) in code.iter().enumerate().skip(from) {
         if ui.code[k..].starts_with(last) {
             end = Some(k);
             break;
         }
-        match code[k] {
+        match c {
             b'{' => depth += 1,
             b'}' if depth == 0 => break,
             b'}' => depth -= 1,
@@ -3149,6 +3315,31 @@ fn pair_range_reaches_widget(ui: &Scanned, uses: &[&str]) -> Result<(), String> 
     let end = end.ok_or_else(|| {
         format!("{last:?} does not follow {first:?} within its braces: the widget may take another range")
     })?;
+    // The rest of the braces the range is bound in: a second `.range(…)`,
+    // on the widget or a later statement, would replace it.
+    let taken = end + last.len();
+    let mut depth = 0usize;
+    let close = code[from..]
+        .iter()
+        .position(|&c| match c {
+            b'{' => {
+                depth += 1;
+                false
+            }
+            b'}' if depth == 0 => true,
+            b'}' => {
+                depth -= 1;
+                false
+            }
+            _ => false,
+        })
+        .map_or(code.len(), |k| from + k);
+    if ui.code[taken..close.max(taken)].contains(".range(") {
+        return Err(format!(
+            "a second `.range(…)` follows {last:?} where the range is bound: the range the \
+             core hands the widget may be replaced"
+        ));
+    }
     let between = &ui.code[from..end];
     if let Some(name) = names
         .iter()
@@ -3261,14 +3452,12 @@ fn read_bounds(
     if let Unit::Scaled(conversion) = unit {
         scale_factor(conversion).map_err(|e| format!("UI_ROWS, `{}`: {e}", row.key))?;
         let body = &scanned.code[function.body.clone()];
-        let n = word_positions(body, conversion).count();
-        if n != 1 {
-            return Err(format!(
-                "{path}: `{}` converts its widget's value with {conversion:?}, which \
-                 `{}` writes {n} times, not once: the widget may scale it otherwise",
+        scaled_once(body, conversion).map_err(|e| {
+            format!(
+                "{path}: `{}`'s widget, in `{}`: {e}: the widget may scale it otherwise",
                 row.key, function.name
-            ));
-        }
+            )
+        })?;
     }
     let from = function.body.start.max(at.saturating_sub(WIDGET_REACH));
     let [(lo_text, lo), (hi_text, hi)] = last_range(&scanned.code, from, at).ok_or_else(|| {
@@ -3303,6 +3492,176 @@ fn read_bounds(
         (None, false) => return Err(not_literal(&lo_text)),
     };
     Ok((lo, unit.to_option(hi)))
+}
+
+/// That `body` (a widget's function) scales the conversion's value once,
+/// and so: `conversion` is written once, as the whole value its statement
+/// sends (a call's last argument) or stores (an assignment's right side),
+/// with nothing around it but brackets, an `as f32`/`as f64` cast or an
+/// `f32::from`/`f64::from` (`radius_cm / 100.0 / 10.0` and
+/// `(percent / 100.0) as f32 * 0.5` are refused); and the value it scales
+/// (`radius_cm`) is not otherwise scaled in the function
+/// (`let shown = radius_cm / 100.0;` beside a send of
+/// `radius_cm as f64 / 1000.0`).
+fn scaled_once(body: &str, conversion: &str) -> Result<(), String> {
+    let hits: Vec<usize> = word_positions(body, conversion).collect();
+    let [at] = hits[..] else {
+        return Err(format!(
+            "the conversion {conversion:?} is written {} times, not once",
+            hits.len()
+        ));
+    };
+    let sent = sent_value(body, at).map(strip_value_wrappers);
+    if sent != Some(conversion) {
+        return Err(format!(
+            "the conversion {conversion:?} is not the whole value its statement writes \
+             ({:?})",
+            sent.unwrap_or("not a call's last argument or an assignment")
+        ));
+    }
+    let value = conversion
+        .split([' ', '/', '*'])
+        .next()
+        .filter(|v| !v.is_empty() && v.bytes().all(is_ident))
+        .ok_or_else(|| format!("the conversion {conversion:?} does not scale a name"))?;
+    // A factor: `*` or `/`. An offset (`100.0 - percent`, a shown
+    // complement) leaves the scale alone.
+    let factor = ['/', '*'];
+    let other = word_positions(body, value).filter(|&k| k != at).find(|&k| {
+        // Past a cast or the brackets closing around the value.
+        let mut after = body[k + value.len()..].trim_start();
+        loop {
+            if let Some(rest) = after.strip_prefix(')') {
+                after = rest.trim_start();
+            } else if let Some(rest) = after.strip_prefix("as ") {
+                let ty = ident_at(rest.trim_start(), 0);
+                after = rest.trim_start()[ty.len()..].trim_start();
+            } else {
+                break;
+            }
+        }
+        // Before: a binary operator, not a dereference (`*radius_cm`).
+        let before = body[..k].trim_end().trim_end_matches(['(', ' ']);
+        let binary = before
+            .strip_suffix(factor)
+            .map(str::trim_end)
+            .is_some_and(|b| {
+                b.ends_with(|c: char| c == '_' || c == ')' || c.is_ascii_alphanumeric())
+            });
+        after.starts_with(factor) || binary
+    });
+    if let Some(k) = other {
+        let end = body[k..].find([';', ',']).map_or(body.len(), |e| k + e);
+        return Err(format!(
+            "`{value}` is scaled again, `{}`, besides {conversion:?}",
+            body[k..end].trim()
+        ));
+    }
+    Ok(())
+}
+
+/// The value the statement holding `at` writes: the right side of its
+/// assignment (`*blend = value;`, `let w = value;`), or else the last
+/// argument of the call it is (`control_x(&self.host, value);`). `None` for
+/// a compound assignment (`*blend *= value;`) or any other statement.
+fn sent_value(body: &str, at: usize) -> Option<&str> {
+    let start = body[..at].rfind([';', '{', '}']).map_or(0, |k| k + 1);
+    let end = at + body[at..].find(';')?;
+    let statement = body[start..end].trim();
+    // A `=` outside brackets that is not part of `==`, `!=`, `<=`, `>=` or
+    // `=>`: the assignment, whose right side is the whole value.
+    let bytes = statement.as_bytes();
+    let mut depth = 0usize;
+    for (k, &c) in bytes.iter().enumerate() {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 => {
+                let prev = k.checked_sub(1).map(|p| bytes[p]);
+                let next = bytes.get(k + 1).copied();
+                if matches!(prev, Some(b'=' | b'!' | b'<' | b'>'))
+                    || matches!(next, Some(b'=' | b'>'))
+                {
+                    continue;
+                }
+                if matches!(
+                    prev,
+                    Some(b'*' | b'/' | b'+' | b'-' | b'%' | b'&' | b'|' | b'^')
+                ) {
+                    return None;
+                }
+                return Some(statement[k + 1..].trim());
+            }
+            _ => {}
+        }
+    }
+    let inner = statement.strip_suffix(')')?;
+    // The call's own `(`: the one its closing bracket matches.
+    let mut depth = 0usize;
+    let open = inner.char_indices().rev().find_map(|(k, c)| {
+        match c {
+            ')' | ']' | '}' => depth += 1,
+            '(' if depth == 0 => return Some(k),
+            '(' | '[' | '{' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        None
+    })?;
+    // A trailing comma, as rustfmt leaves after a wrapped last argument.
+    let args = inner[open + 1..].trim_end();
+    let args = args.strip_suffix(',').unwrap_or(args);
+    let mut depth = 0usize;
+    let last = args
+        .char_indices()
+        .filter(|&(_, c)| {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            c == ',' && depth == 0
+        })
+        .last()
+        .map_or(0, |(k, _)| k + 1);
+    Some(args[last..].trim())
+}
+
+/// A value without the wrappers that keep its scale: brackets,
+/// `as f32`/`as f64`, `f32::from(…)`/`f64::from(…)`.
+fn strip_value_wrappers(mut value: &str) -> &str {
+    loop {
+        let before = value;
+        value = value.trim();
+        for cast in [" as f32", " as f64"] {
+            value = value.strip_suffix(cast).unwrap_or(value);
+        }
+        for from in ["f32::from(", "f64::from(", "("] {
+            if let Some(inner) = value.strip_prefix(from).and_then(|v| v.strip_suffix(')'))
+                && balanced(inner)
+            {
+                value = inner;
+            }
+        }
+        if value == before {
+            return value;
+        }
+    }
+}
+
+/// Whether every bracket in `text` closes, in order.
+fn balanced(text: &str) -> bool {
+    let mut depth = 0usize;
+    for c in text.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            _ => {}
+        }
+    }
+    depth == 0
 }
 
 /// The factor a [`Unit::Scaled`] conversion applies: `x / 100.0` is 0.01,
@@ -3400,6 +3759,47 @@ fn rows(&mut self, ui: &mut Ui) {
     );
     assert!(key_ok(&twice, realign).is_err());
 
+    // An arm shared with another variant, or guarded: not this variant's
+    // alone.
+    let shared = CORE.replace(
+        "            Self::RealignThresholdMs => \"realign_threshold_ms\",",
+        "            Self::RealignThresholdMs | Self::Other => \"realign_threshold_ms\",",
+    );
+    assert!(key_ok(&shared, realign).is_err(), "an or-pattern");
+    let second_in_pattern = CORE.replace(
+        "            Self::RealignThresholdMs => \"realign_threshold_ms\",",
+        "            Self::Other | Self::RealignThresholdMs => \"realign_threshold_ms\",",
+    );
+    assert!(
+        key_ok(&second_in_pattern, realign).is_err(),
+        "second in an or-pattern"
+    );
+    let caught_first = CORE.replace(
+        "            Self::LoopBandwidthHz => \"loop_bandwidth_hz\",",
+        "            _ if late => \"loop_bandwidth_hz\",\n            Self::LoopBandwidthHz => \"loop_bandwidth_hz\",",
+    );
+    assert!(
+        key_ok(&caught_first, realign).is_err(),
+        "a guarded catch-all first"
+    );
+    // A computed key, a binding catch-all, a nested match: not a plain
+    // match.
+    for arm in [
+        "Self::RealignThresholdMs => if legacy { \"realign_threshold_ms\" } else { \"loop_bandwidth_hz\" },",
+        "Self::RealignThresholdMs => REALIGN,",
+        "Self::RealignThresholdMs => \"realign_threshold_ms\".replace(\"realign_threshold_ms\", \"loop_bandwidth_hz\"),",
+        "Self::RealignThresholdMs => \"realign_threshold_ms\",\n            other => \"loop_bandwidth_hz\",",
+        "Self::RealignThresholdMs => match late { _ => \"realign_threshold_ms\" },",
+    ] {
+        let core = CORE.replace("Self::RealignThresholdMs => \"realign_threshold_ms\",", arm);
+        assert!(key_ok(&core, realign).is_err(), "{arm}");
+    }
+    let guarded = CORE.replace(
+        "            Self::RealignThresholdMs => \"realign_threshold_ms\",",
+        "            Self::RealignThresholdMs if late => \"loop_bandwidth_hz\",\n            _ => \"realign_threshold_ms\",",
+    );
+    assert!(key_ok(&guarded, realign).is_err(), "a guard");
+
     // A bound narrowed between the range and the widget.
     let narrowed = UI.replace(
         "let (min, max) = setting.range();",
@@ -3411,6 +3811,17 @@ fn rows(&mut self, ui: &mut Ui) {
         "let mut value = setting.get(&self.host).max(min);",
     );
     assert!(widget_ok(&lowered).is_err(), "a bound named in between");
+    // A second range on the widget, which replaces the first.
+    let replaced = UI.replace(".range(min..=max)", ".range(min..=max).range(0.0..=100.0)");
+    assert!(widget_ok(&replaced).is_err(), "a second `.range`");
+    let restated = UI.replace(
+        "        row(ui, |ui| {",
+        "        let drag = egui::DragValue::new(&mut value).range(min..=max);\n        let drag = drag.range(0.0..=100.0);\n        row(ui, |ui| {",
+    );
+    assert!(
+        widget_ok(&restated).is_err(),
+        "re-ranged in a later statement"
+    );
     // The widget's range outside the braces the range is bound in: the
     // `min` and `max` it takes are the function's, not the setting's.
     let elsewhere = UI
@@ -3483,6 +3894,113 @@ fn other(&mut self) {
         "    let shown = radius_cm / 100.0;\n    if slider(",
     );
     assert!(read(&twice, "radius_cm / 100.0").is_err());
+    // Chained after the conversion: 0.001, read as 0.01.
+    let chained = UI.replace(
+        "cmd::control_radius(&self.host, radius_cm / 100.0)",
+        "cmd::control_radius(&self.host, radius_cm / 100.0 / 10.0)",
+    );
+    assert!(read(&chained, "radius_cm / 100.0").is_err(), "chained");
+    for sent in [
+        "(radius_cm / 100.0) / 10.0",
+        "2.0 * (radius_cm / 100.0)",
+        "((radius_cm / 100.0)) * 0.1",
+    ] {
+        let bracketed = UI.replace(
+            "cmd::control_radius(&self.host, radius_cm / 100.0)",
+            &format!("cmd::control_radius(&self.host, {sent})"),
+        );
+        assert!(read(&bracketed, "radius_cm / 100.0").is_err(), "{sent}");
+    }
+    // Brackets alone, or a cast, change nothing.
+    let cast = UI.replace(
+        "cmd::control_radius(&self.host, radius_cm / 100.0)",
+        "cmd::control_radius(&self.host, f64::from((radius_cm / 100.0) as f32))",
+    );
+    assert!(read(&cast, "radius_cm / 100.0").is_ok(), "a cast");
+    // Anything else around the conversion: a factor after a cast or a
+    // call, an offset.
+    for sent in [
+        "(radius_cm / 100.0) as f64 * 0.5",
+        "f64::from(radius_cm / 100.0) * 2.0",
+        "1.0 - f64::from(radius_cm / 100.0)",
+        "f64::from(radius_cm / 100.0).max(0.1)",
+    ] {
+        let wrapped = UI.replace(
+            "cmd::control_radius(&self.host, radius_cm / 100.0)",
+            &format!("cmd::control_radius(&self.host, {sent})"),
+        );
+        assert!(read(&wrapped, "radius_cm / 100.0").is_err(), "{sent}");
+    }
+    // Stored rather than sent: the whole right side.
+    let stored = UI.replace(
+        "cmd::control_radius(&self.host, radius_cm / 100.0);",
+        "*radius = f64::from(radius_cm / 100.0);\n        cmd::control_radius(&self.host, *radius);",
+    );
+    assert!(read(&stored, "radius_cm / 100.0").is_ok(), "stored");
+    // Stored with anything else around it, or compounded.
+    for store in [
+        "*radius = 0.5 * f64::from(radius_cm / 100.0);",
+        "*radius = 1.0 - f64::from(radius_cm / 100.0);",
+        "*radius *= f64::from(radius_cm / 100.0);",
+        "let m = 2.0 * (radius_cm / 100.0);",
+    ] {
+        let wrong = UI.replace(
+            "cmd::control_radius(&self.host, radius_cm / 100.0);",
+            &format!("{store}\n        cmd::control_radius(&self.host, *radius);"),
+        );
+        assert!(read(&wrong, "radius_cm / 100.0").is_err(), "{store}");
+    }
+    // rustfmt's wrapped call, with its trailing comma.
+    let wrapped = UI.replace(
+        "cmd::control_radius(&self.host, radius_cm / 100.0);",
+        "cmd::control_radius(\n            &self.host,\n            radius_cm / 100.0,\n        );",
+    );
+    assert!(
+        read(&wrapped, "radius_cm / 100.0").is_ok(),
+        "a wrapped call"
+    );
+    // Scaled elsewhere past a cast or a call; not by a method or an offset.
+    for elsewhere in [
+        "radius_cm as f64 / 1000.0",
+        "f64::from(radius_cm) / 1000.0",
+        "(radius_cm) * 0.1",
+    ] {
+        let other = UI.replace(
+            "    if slider(",
+            &format!("    let shown = {elsewhere};\n    if slider("),
+        );
+        assert!(read(&other, "radius_cm / 100.0").is_err(), "{elsewhere}");
+    }
+    for harmless in ["radius_cm.round()", "100.0 - radius_cm", "*radius_cm"] {
+        let other = UI.replace(
+            "    if slider(",
+            &format!("    let shown = {harmless};\n    if slider("),
+        );
+        assert!(read(&other, "radius_cm / 100.0").is_ok(), "{harmless}");
+    }
+    // A factor before the value elsewhere.
+    let factor = UI.replace(
+        "    if slider(",
+        "    let shown = 0.01 * radius_cm;\n    if slider(",
+    );
+    assert!(
+        read(&factor, "radius_cm / 100.0").is_err(),
+        "a factor before the value"
+    );
+    // The conversion shown, another sent.
+    let shown = UI
+        .replace(
+            "    if slider(",
+            "    let shown = radius_cm / 100.0;\n    if slider(",
+        )
+        .replace(
+            "cmd::control_radius(&self.host, radius_cm / 100.0)",
+            "cmd::control_radius(&self.host, radius_cm / 1000.0)",
+        );
+    assert!(
+        read(&shown, "radius_cm / 100.0").is_err(),
+        "shown one way, sent another"
+    );
 }
 
 /// A write through a helper counts at each widget that calls it, not once
@@ -3571,12 +4089,54 @@ impl Panel {
     }
 }"#;
     assert_eq!(count(DRAWS), 1, "a widget drawn by two views");
-    // Mutual recursion ends.
+    // Helpers calling each other in a cycle keep their writes, however
+    // often they call each other: no site multiplies.
     let looped = r#"
-fn a(x: f32) { b(x); WRITE(x); }
-fn b(x: f32) { a(x); }
+fn a(x: f32) { b(x); b(x); WRITE(x); }
+fn b(x: f32) { a(x); a(x); }
 fn show(ui: &mut Ui) { if ui.add(egui::Slider::new(&mut v, 0.0..=1.0)).changed() { a(v); } }"#;
-    assert!(count(looped) >= 1);
+    assert_eq!(count(looped), 1, "a cycle of helpers");
+    let looped_twice = looped.replace(
+        " { a(v); } }",
+        " { a(v); } if ui.add(egui::Slider::new(&mut w, 0.0..=1.0)).changed() { b(w); } }",
+    );
+    assert_eq!(count(&looped_twice), 2, "a cycle entered by two widgets");
+    // Only the implemented type's path is a call: not a trait's.
+    let traits = ONE
+        .replace("impl Panel {", "impl Default for Panel {")
+        .replace(
+            "self.set_gain(value);",
+            "self.set_gain(value);\n            Default::set_gain(value);",
+        );
+    assert_eq!(count(&traits), 1, "a trait's path");
+    // Called through the type's path.
+    let typed = ONE.replace(
+        "self.set_gain(value);",
+        "self.set_gain(value);\n            Panel::set_gain(self, value);",
+    );
+    assert_eq!(count(&typed), 2, "`Panel::set_gain(self, …)`");
+    let generic = typed.replace("impl Panel {", "impl<F: Fn() -> R> Panel<F> {");
+    assert_eq!(count(&generic), 2, "a generic impl with an arrow");
+    let other_self = ONE.replace(
+        "self.set_gain(value);",
+        "self.set_gain(value);\n            MySelf::set_gain(value);",
+    );
+    assert_eq!(count(&other_self), 1, "`MySelf::` is not `Self::`");
+    // A local of a method helper's name is not a call of it.
+    let local = ONE.replace(
+        "self.set_gain(value);",
+        "self.set_gain(value);\n            let set_gain = value;\n            take(set_gain);",
+    );
+    assert_eq!(count(&local), 1, "a local named like the method");
+    // A helper that checks a range is still a helper.
+    let checks = second.replace(
+        "        WRITE(&self.host, gain);",
+        "        if (0.0..=2.0).contains(&gain) {\n            WRITE(&self.host, gain);\n        }",
+    );
+    assert_eq!(count(&checks), 2, "a helper with a `..=` of its own");
+    // Only resets call it: its write stays, once.
+    let resets = ONE.replace("self.set_gain(value);", "self.set_gain(0.5);");
+    assert_eq!(count(&resets), 1, "resets only");
 }
 
 #[test]
