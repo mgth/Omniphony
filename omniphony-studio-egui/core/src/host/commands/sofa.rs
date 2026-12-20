@@ -142,7 +142,78 @@ pub struct SofaMeta {
     pub license: String,
     pub author: String,
     pub organization: String,
+    /// The [`META_VERSION`] of the reading that found these, as kept in the
+    /// sidecar; 0 for a sidecar written before there was one.
+    pub version: u32,
+    /// The length of the file they were read from: a sidecar left by a file
+    /// since replaced by one of another length (a download of a newer
+    /// version) is read again.
+    pub file_len: u64,
+    /// The licence's class when `license` keeps only its start
+    /// ([`MAX_ATTRIBUTE_BYTES`]): that of the whole text, whose terms can be
+    /// in the part cut, unless only the part kept warns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut_license_class: Option<LicenseClass>,
 }
+
+impl SofaMeta {
+    /// The licence's [`license_class`], kept from its whole text when
+    /// [`Self::license`] keeps only its start ([`Self::cut_license_class`]).
+    pub fn license_class(&self) -> LicenseClass {
+        self.cut_license_class
+            .unwrap_or_else(|| license_class(&self.license))
+    }
+}
+
+/// What a `GLOBAL:License` attribute lets one do with a set, as the browser
+/// sorts it ([`license_class`]). A code, kept in the sidecar: the browser
+/// words it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LicenseClass {
+    /// No licence given.
+    Missing,
+    /// A licence that says there is none.
+    NoLicense,
+    /// Non-commercial, share alike (CC BY-NC-SA).
+    NonCommercialShareAlike,
+    /// Non-commercial (CC BY-NC, or a licence that says so).
+    NonCommercial,
+    /// CC0 or public domain.
+    PublicDomain,
+    /// CC BY-SA.
+    ShareAlike,
+    /// CC BY, as a link to it or its short name.
+    Attribution,
+    /// MIT.
+    Mit,
+    /// Anything else, shown as it is written (shortened to fit a row).
+    Other,
+}
+
+impl LicenseClass {
+    /// Whether the set may not simply be shipped: a restriction, or no
+    /// licence to go by.
+    pub fn warns(self) -> bool {
+        matches!(
+            self,
+            Self::Missing | Self::NoLicense | Self::NonCommercialShareAlike | Self::NonCommercial
+        )
+    }
+}
+
+/// How the attributes are read now. A sidecar written by an older reading is
+/// read again: one that found nothing (a room set, before the browser read
+/// them; any set it refused) would otherwise show no licence line for good.
+/// Raise it when a change of the reading can find attributes it missed, or
+/// when [`license_class`] changes the class of a licence: a cut one keeps
+/// the class it was given ([`SofaMeta::cut_license_class`]).
+const META_VERSION: u32 = 1;
+
+/// The most of each attribute kept, in bytes, its closing `…` included.
+/// JSON escapes a control character to six bytes, so three fields of this
+/// size always fit the sidecar's 64 KiB ([`crate::bounded_file::FileKind::SofaMeta`]): a longer
+/// sidecar would be refused at every listing and the set read whole again.
+const MAX_ATTRIBUTE_BYTES: usize = 2048;
 
 #[derive(Clone, Debug)]
 pub struct LocalSofa {
@@ -153,42 +224,193 @@ pub struct LocalSofa {
 }
 
 /// Read the SOFA global attributes that matter for licensing/attribution.
-/// Parsing a big file is not free, so the result is cached in a JSON sidecar
-/// (`<file>.meta.json`) written next to the .sofa.
+/// Only the file's root group is parsed ([`global_attributes`]), but the file
+/// is still read whole, hundreds of MB for a room set, so the result is cached
+/// in a JSON sidecar (`<file>.meta.json`) written next to the .sofa. The
+/// sidecar answers while its reading is current ([`META_VERSION`]) and the
+/// file has the length it was read at; a file replaced outside the Studio by
+/// another of the very same length is not noticed.
 pub fn file_meta(path: &Path) -> SofaMeta {
+    file_meta_with(path, global_attributes)
+}
+
+/// Where [`file_meta`] keeps what it read of the set at `path`. Whatever
+/// writes or removes a set in the cache drops this sidecar ([`forget_meta`]):
+/// the sidecar is trusted while the length matches, and a set replaced by
+/// another of the same length would otherwise show the old one's licence.
+fn sidecar_path(path: &Path) -> PathBuf {
+    path.with_extension("sofa.meta.json")
+}
+
+/// The set at `path` in the cache was written anew or removed: what was read
+/// of the one before is forgotten, and a set there now is read again at the
+/// next listing.
+fn forget_meta(path: &Path) {
+    let sidecar = sidecar_path(path);
+    if let Err(e) = std::fs::remove_file(&sidecar)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("stale SOFA metadata kept at {}: {e}", sidecar.display());
+    }
+}
+
+/// [`file_meta`], with the attributes read from the file's bytes by `read`.
+fn file_meta_with(path: &Path, read: impl Fn(&[u8]) -> Option<SofaMeta>) -> SofaMeta {
     use crate::bounded_file::{self, FileKind};
-    let sidecar = path.with_extension("sofa.meta.json");
+    let sidecar = sidecar_path(path);
+    let file_len = std::fs::metadata(path).map(|m| m.len()).ok();
     if let Ok(bytes) = bounded_file::read(&sidecar, FileKind::SofaMeta)
         && let Ok(meta) = serde_json::from_slice::<SofaMeta>(&bytes)
+        && meta.version >= META_VERSION
+        && Some(meta.file_len) == file_len
     {
         return meta;
     }
     // Bounded like any file the user names: a FIFO or a device in the cache
-    // folder is refused (no metadata) rather than read until it ends.
-    // Opened without its responses: the reader that decodes them takes
-    // `Data.IR` as `[M][R][N]` only, and a room set (`[M][R][E][N]`) has the
-    // same three attributes to show.
-    let bytes = bounded_file::read(path, FileKind::Sofa);
-    let parsed = bytes
-        .as_deref()
-        .map_err(String::clone)
-        .and_then(|bytes| sofar::reader::LazySofa::open(bytes).map_err(|e| e.to_string()));
-    let meta = match &parsed {
-        Ok(sofa) => {
-            let attrs = &sofa.hrtf().attributes;
-            let get = |k: &str| attrs.get(k).cloned().unwrap_or_default();
-            SofaMeta {
-                license: get("License"),
-                author: get("AuthorContact"),
-                organization: get("Organization"),
-            }
-        }
-        Err(_) => SofaMeta::default(),
+    // folder is refused (no metadata) rather than read until it ends. Nothing
+    // is kept of a file that was not read: one refused costs a `stat` at the
+    // next listing, and one that could not be read this time is read then.
+    let Ok(bytes) = bounded_file::read(path, FileKind::Sofa) else {
+        return SofaMeta::default();
     };
-    if let Ok(bytes) = serde_json::to_vec(&meta) {
-        let _ = bounded_file::write_replacing(&sidecar, &bytes);
+    // The parser is not ours, and a file it panics on would end the
+    // listing's job, on every listing since no sidecar gets written: such a
+    // file shows no licence line, like any it refuses. Nothing it could
+    // leave half-changed is used after a panic: `bytes` is only read.
+    let mut meta = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&bytes)))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    // A licence that is cut keeps a class: that of its whole text, whose
+    // restrictions can come after the part kept. Unless only the part kept
+    // warns: a permissive word further on (a note that the licence text
+    // itself is in the public domain, say) would take its warning away.
+    let whole = (meta.license.len() > MAX_ATTRIBUTE_BYTES).then(|| license_class(&meta.license));
+    let cut = fit_attribute(&mut meta.license);
+    meta.cut_license_class = whole.filter(|_| cut).map(|whole| {
+        let kept = license_class(&meta.license);
+        if kept.warns() && !whole.warns() {
+            kept
+        } else {
+            whole
+        }
+    });
+    fit_attribute(&mut meta.author);
+    fit_attribute(&mut meta.organization);
+    meta.version = META_VERSION;
+    meta.file_len = bytes.len() as u64;
+    if let Ok(bytes) = serde_json::to_vec(&meta)
+        && let Err(e) = bounded_file::write_replacing(&sidecar, &bytes)
+    {
+        // Not fatal, but the set is read whole again at every listing.
+        log::warn!("SOFA metadata not cached: {e}");
     }
     meta
+}
+
+/// Fit an attribute in [`MAX_ATTRIBUTE_BYTES`]: one too long loses its
+/// padding, then what still does not fit, its end marked with a `…`.
+/// Whether any of its text was cut.
+fn fit_attribute(value: &mut String) -> bool {
+    if value.len() <= MAX_ATTRIBUTE_BYTES {
+        return false;
+    }
+    // In place, and the buffer given back: a licence can be most of a
+    // file of up to a gigabyte, and the listing keeps what is read.
+    value.truncate(value.trim_end().len());
+    let padding = value.len() - value.trim_start().len();
+    value.drain(..padding);
+    if value.len() <= MAX_ATTRIBUTE_BYTES {
+        value.shrink_to_fit();
+        return false;
+    }
+    let room = MAX_ATTRIBUTE_BYTES - '…'.len_utf8();
+    let end = (0..=room)
+        .rev()
+        .find(|&i| value.is_char_boundary(i))
+        .unwrap_or(0);
+    value.truncate(end);
+    value.push('…');
+    value.shrink_to_fit();
+    true
+}
+
+/// The licensing attributes of the SOFA file in `bytes`, read from its root
+/// group's own header; `None` unless that root says `Conventions` = `SOFA`.
+///
+/// No variable of the file is parsed, not even its header. A dataset's
+/// elements are allocated at the size its dataspace *declares* (up to the
+/// reader's 4 GiB per dataset), not at the size the file holds, and the
+/// readers of whole sets read every variable but `Data.IR`
+/// (`sofar::reader::LazySofa`) or all of them (`Sofar`): a file of a hundred
+/// kilobytes declaring a huge `Data.Delay` or `Data.IR` would have the
+/// browser allocate gigabytes to show three strings. The root group's own
+/// header is parsed by the reader as before, and what that parse costs is
+/// the reader's to bound.
+///
+/// The strings are the ones those readers give for a file they open, from the
+/// same parsed root and looked up as they look them up (UTF-8 or padded ones
+/// included). A set they refuse for its variables (a `Data.IR` of another
+/// shape, say) still shows its attributes.
+fn global_attributes(bytes: &[u8]) -> Option<SofaMeta> {
+    let parsed = sofar::hdf::parse_with_children(bytes).ok()?;
+    let attributes = &parsed.root.parsed_attributes;
+    // The first `Conventions`, as the set readers check it before anything
+    // else.
+    let conventions = attributes.iter().find(|a| a.name == "Conventions");
+    if conventions.and_then(|a| a.value.as_deref()) != Some("SOFA") {
+        return None;
+    }
+    // The others as they map them: the last of that name that has a value.
+    let get = |name: &str| {
+        attributes
+            .iter()
+            .rev()
+            .find_map(|a| a.value.as_ref().filter(|_| a.name == name))
+            .cloned()
+            .unwrap_or_default()
+    };
+    Some(SofaMeta {
+        license: get("License"),
+        author: get("AuthorContact"),
+        organization: get("Organization"),
+        ..SofaMeta::default()
+    })
+}
+
+/// The [`LicenseClass`] of a `GLOBAL:License` attribute. SOFA files embed
+/// anything from a short identifier to the full licence paragraph; the
+/// common cases are recognised by their wording, the rest is
+/// [`LicenseClass::Other`].
+pub fn license_class(raw: &str) -> LicenseClass {
+    let t = raw.trim();
+    if t.is_empty() {
+        return LicenseClass::Missing;
+    }
+    let l = t.to_ascii_lowercase();
+    let has = |xs: &[&str]| xs.iter().all(|x| l.contains(x));
+    if has(&["cc0"]) || has(&["public domain"]) {
+        return LicenseClass::PublicDomain;
+    }
+    if has(&["by-nc-sa"]) || has(&["nc-sa"]) {
+        return LicenseClass::NonCommercialShareAlike;
+    }
+    if has(&["by-nc"]) || has(&["non-commercial"]) {
+        return LicenseClass::NonCommercial;
+    }
+    if has(&["by-sa"]) {
+        return LicenseClass::ShareAlike;
+    }
+    if has(&["creativecommons", "/by/"]) || l.starts_with("cc by") || l == "cc-by" {
+        return LicenseClass::Attribution;
+    }
+    if has(&["mit license"]) || l == "mit" {
+        return LicenseClass::Mit;
+    }
+    if has(&["no license"]) {
+        return LicenseClass::NoLicense;
+    }
+    LicenseClass::Other
 }
 
 /// List the already-downloaded `.sofa` files in the cache directory. This is
@@ -249,7 +471,7 @@ pub fn delete_local(dir: &Path, paths: &[PathBuf]) -> Result<(), String> {
             return Err(format!("not a .sofa file: {}", path.display()));
         }
         std::fs::remove_file(path).map_err(|e| format!("delete {}: {e}", path.display()))?;
-        let _ = std::fs::remove_file(path.with_extension("sofa.meta.json"));
+        forget_meta(path);
     }
     Ok(())
 }
@@ -269,7 +491,7 @@ pub fn import_local(dir: &Path, src: &Path) -> Result<PathBuf, String> {
     // A regular file of at most the SOFA limit, as every file the user names
     // (`bounded_file`): a FIFO is refused rather than waited on.
     crate::bounded_file::copy(src, crate::bounded_file::FileKind::Sofa, &dest)?;
-    let _ = std::fs::remove_file(dest.with_extension("sofa.meta.json"));
+    forget_meta(&dest);
     Ok(dest)
 }
 
@@ -589,8 +811,17 @@ pub fn download(
         }
     }
     progress(done, total);
-    std::fs::rename(&tmp, &dest).map_err(|e| format!("finalize {}: {e}", dest.display()))?;
+    finish_download(&tmp, &dest)?;
     Ok(dest)
+}
+
+/// Put a finished download in its place in the cache. A server that sends no
+/// Content-Length skips the cached-copy check above, so this can replace a
+/// set already there, of the same length as well.
+fn finish_download(tmp: &Path, dest: &Path) -> Result<(), String> {
+    std::fs::rename(tmp, dest).map_err(|e| format!("finalize {}: {e}", dest.display()))?;
+    forget_meta(dest);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1253,6 +1484,420 @@ mod tests {
         assert!(meta.license.is_empty() && meta.organization.is_empty());
     }
 
+    /// The root-only read gives the attributes the set reader gave, on every
+    /// file of the repository's fixtures it opens, fuzzed ones included; the
+    /// ones it refuses are only required not to panic.
+    #[test]
+    fn global_attributes_match_the_set_reader_on_the_fixtures() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../omniphony-renderer/renderer/tests/sofa");
+        let mut files: Vec<_> = [fixtures.clone(), fixtures.join("malformed")]
+            .iter()
+            .flat_map(|dir| std::fs::read_dir(dir).unwrap())
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "sofa"))
+            .collect();
+        files.sort();
+        let (mut compared, mut top_folder) = (0, 0);
+        for file in &files {
+            let bytes = std::fs::read(file).unwrap();
+            let ours = global_attributes(&bytes);
+            let Ok(sofa) = sofar::reader::LazySofa::open(&bytes) else {
+                continue;
+            };
+            let attrs = &sofa.hrtf().attributes;
+            let get = |k: &str| attrs.get(k).cloned().unwrap_or_default();
+            let ours = ours.unwrap_or_else(|| panic!("{}: not read", file.display()));
+            assert_eq!(ours.license, get("License"), "{}", file.display());
+            assert_eq!(ours.author, get("AuthorContact"), "{}", file.display());
+            assert_eq!(ours.organization, get("Organization"), "{}", file.display());
+            compared += 1;
+            top_folder += usize::from(file.parent() == Some(fixtures.as_path()));
+        }
+        // The 12 sets of the top folder open (it may gain more), and some
+        // fuzzed ones.
+        assert!(top_folder >= 12, "{compared} of {} compared", files.len());
+        assert!(compared > top_folder);
+
+        let pulse = std::fs::read(fixtures.join("Pulse.sofa")).unwrap();
+        // Where the one attribute named `name` is named, in `bytes`.
+        let named = |bytes: &[u8], name: &str| {
+            let name = [b"\0\0", name.as_bytes(), b"\0"].concat();
+            let at: Vec<_> = bytes
+                .windows(name.len())
+                .enumerate()
+                .filter(|(_, w)| *w == name.as_slice())
+                .map(|(i, _)| i + 2)
+                .collect();
+            assert_eq!(at.len(), 1, "{}", String::from_utf8_lossy(&name));
+            at[0]
+        };
+
+        // Two attributes of one name, as a crafted file can have: the set
+        // reader keeps the last that has a value. `Comment`, before
+        // `License`, and `DatabaseName`, after `Organization`, renamed to
+        // them (same lengths).
+        let mut bytes = pulse.clone();
+        assert!(named(&bytes, "Comment") < named(&bytes, "License"));
+        assert!(named(&bytes, "DatabaseName") > named(&bytes, "Organization"));
+        let at = named(&bytes, "Comment");
+        bytes[at..at + 7].copy_from_slice(b"License");
+        let at = named(&bytes, "DatabaseName");
+        bytes[at..at + 12].copy_from_slice(b"Organization");
+        let before = global_attributes(&pulse).unwrap();
+        let ours = global_attributes(&bytes).unwrap();
+        let sofa = sofar::reader::LazySofa::open(&bytes).unwrap();
+        let attrs = &sofa.hrtf().attributes;
+        assert_eq!(ours.license, attrs["License"]);
+        assert_eq!(ours.organization, attrs["Organization"]);
+        // The renaming took: the organisation is now the database's name.
+        assert_eq!(ours.license, before.license);
+        assert_ne!(ours.organization, before.organization);
+
+        // A set the set reader refuses for its variables still shows its
+        // attributes: `Pulse.sofa` with `Data.IR` renamed `Data.IX`.
+        let mut bytes = pulse.clone();
+        let at: Vec<_> = bytes
+            .windows(7)
+            .enumerate()
+            .filter(|(_, w)| *w == b"Data.IR")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(at.len(), 1);
+        bytes[at[0] + 6] = b'X';
+        assert!(sofar::reader::LazySofa::open(&bytes).is_err());
+        let ours = global_attributes(&bytes).unwrap();
+        assert_eq!(ours.license, before.license);
+        assert!(!ours.license.is_empty());
+
+        // An HDF5 file that is not a SOFA set has no licence line to show,
+        // as the set reader has none: `Pulse.sofa` with its `Conventions`
+        // attribute rewritten from `SOFA` to `SOFX`, which parses.
+        let mut bytes = pulse;
+        // The name, then the datatype and dataspace before the value.
+        let value = named(&bytes, "Conventions") + "Conventions\0".len() + 12;
+        assert_eq!(&bytes[value..value + 4], b"SOFA");
+        bytes[value + 3] = b'X';
+        assert!(sofar::hdf::parse_with_children(&bytes).is_ok());
+        assert!(sofar::reader::LazySofa::open(&bytes).is_err());
+        assert!(global_attributes(&bytes).is_none());
+    }
+
+    /// A sidecar written by an older reading is read again, so a set it found
+    /// nothing in gets its licence line; so is one left by a file of another
+    /// length; a current one is trusted.
+    #[test]
+    fn an_older_sidecar_is_read_again() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../omniphony-renderer/renderer/tests/sofa");
+        let dir = tempfile::tempdir().unwrap();
+        let set = dir.path().join("set.sofa");
+        std::fs::copy(fixtures.join("chunked_multispeaker_brir.sofa"), &set).unwrap();
+        let sidecar = set.with_extension("sofa.meta.json");
+
+        // What a Studio wrote for a room set before it read their attributes,
+        // given the file's length here so that its version alone is stale.
+        let len = std::fs::metadata(&set).unwrap().len();
+        let old = format!(r#"{{"license":"","author":"","organization":"","file_len":{len}}}"#);
+        std::fs::write(&sidecar, old).unwrap();
+        let meta = file_meta(&set);
+        assert!(!meta.license.is_empty(), "{meta:?}");
+        assert_eq!(meta.version, META_VERSION);
+        let kept: SofaMeta = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!((&kept.license, kept.version), (&meta.license, META_VERSION));
+
+        assert_eq!(kept.file_len, len);
+        let current = |file_len| SofaMeta {
+            license: "kept".into(),
+            version: META_VERSION,
+            file_len,
+            ..SofaMeta::default()
+        };
+        std::fs::write(&sidecar, serde_json::to_vec(&current(len)).unwrap()).unwrap();
+        assert_eq!(file_meta(&set).license, "kept");
+        // One written by a newer Studio too.
+        let newer = SofaMeta {
+            version: META_VERSION + 1,
+            ..current(len)
+        };
+        std::fs::write(&sidecar, serde_json::to_vec(&newer).unwrap()).unwrap();
+        assert_eq!(file_meta(&set).license, "kept");
+        // The file was replaced by one of another length since.
+        std::fs::write(&sidecar, serde_json::to_vec(&current(len + 1)).unwrap()).unwrap();
+        assert_eq!(file_meta(&set).license, meta.license);
+    }
+
+    /// A file the parser panics on shows no licence line and gets its
+    /// sidecar, instead of ending the listing's job on every listing.
+    #[test]
+    fn a_reader_that_panics_leaves_the_licence_line_blank() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = dir.path().join("set.sofa");
+        std::fs::write(&set, b"not read").unwrap();
+        let meta = file_meta_with(&set, |_| panic!("the parser's own panic"));
+        assert!(meta.license.is_empty());
+        let kept: SofaMeta =
+            serde_json::from_slice(&std::fs::read(set.with_extension("sofa.meta.json")).unwrap())
+                .unwrap();
+        assert_eq!(kept.version, META_VERSION);
+        // Not read again: the sidecar answers.
+        let meta = file_meta_with(&set, |_| Some(read_again()));
+        assert!(meta.license.is_empty());
+    }
+
+    fn read_again() -> SofaMeta {
+        SofaMeta {
+            license: "read again".into(),
+            ..SofaMeta::default()
+        }
+    }
+
+    /// A set put in the cache over another of the same length, by a download
+    /// or an import, shows its own attributes and not those its sidecar kept
+    /// of the set before: the sidecar is only checked against the length.
+    #[test]
+    fn a_set_replaced_by_one_of_the_same_length_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |bytes: &[u8]| {
+            Some(SofaMeta {
+                license: String::from_utf8_lossy(bytes).into_owned(),
+                ..SofaMeta::default()
+            })
+        };
+        let set = dir.path().join("set.sofa");
+        std::fs::write(&set, b"licence A").unwrap();
+        assert_eq!(file_meta_with(&set, read).license, "licence A");
+
+        let part = set.with_extension("part");
+        std::fs::write(&part, b"licence B").unwrap();
+        finish_download(&part, &set).unwrap();
+        assert_eq!(file_meta_with(&set, read).license, "licence B");
+
+        let picked = tempfile::tempdir().unwrap();
+        let src = picked.path().join("set.sofa");
+        std::fs::write(&src, b"licence C").unwrap();
+        assert_eq!(import_local(dir.path(), &src).unwrap(), set);
+        assert_eq!(file_meta_with(&set, read).license, "licence C");
+
+        // And the cached copy, untouched, keeps answering from its sidecar.
+        assert_eq!(
+            file_meta_with(&set, |_| Some(read_again())).license,
+            "licence C"
+        );
+    }
+
+    /// A file that is not read leaves no sidecar: what kept it from being
+    /// read may not last, and a sidecar would keep its blank line for good.
+    #[test]
+    fn a_file_not_read_leaves_no_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = dir.path().join("gone.sofa");
+        assert!(
+            file_meta_with(&set, |_| Some(read_again()))
+                .license
+                .is_empty()
+        );
+        assert!(!set.with_extension("sofa.meta.json").exists());
+        std::fs::write(&set, b"there now").unwrap();
+        assert_eq!(
+            file_meta_with(&set, |_| Some(read_again())).license,
+            "read again"
+        );
+    }
+
+    /// Attributes as long as a crafted file likes, control characters that
+    /// JSON writes six bytes long included, still fit their sidecar: one
+    /// that did not would be refused, and the set read whole, at every
+    /// listing.
+    #[test]
+    fn long_attributes_are_cut_to_fit_their_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = dir.path().join("set.sofa");
+        std::fs::write(&set, b"read by the closure").unwrap();
+        // A two-byte character straddling the room left for the `…`, then
+        // control characters.
+        let room = MAX_ATTRIBUTE_BYTES - '…'.len_utf8();
+        let long = format!("{}é{}", "a".repeat(room - 1), "\u{1}".repeat(70_000));
+        let meta = file_meta_with(&set, |_| {
+            Some(SofaMeta {
+                license: long.clone(),
+                author: "\u{1}".repeat(70_000),
+                organization: "\u{1}".repeat(70_000),
+                ..SofaMeta::default()
+            })
+        });
+        // Cut before the two-byte character that would end past the room.
+        assert_eq!(meta.license, format!("{}…", "a".repeat(room - 1)));
+        assert_eq!(meta.author.len(), MAX_ATTRIBUTE_BYTES);
+        assert!(meta.author.ends_with('…'));
+        let sidecar = std::fs::read(set.with_extension("sofa.meta.json")).unwrap();
+        let max = crate::bounded_file::FileKind::SofaMeta.max_bytes();
+        assert!(sidecar.len() as u64 <= max, "{} B", sidecar.len());
+        // Kept: the sidecar answers the next listing.
+        let again = file_meta_with(&set, |_| Some(read_again()));
+        assert_eq!(again.license, meta.license);
+        assert_eq!(again.organization, meta.organization);
+    }
+
+    /// A licence longer than what is kept of it is classified whole: a
+    /// restriction past the cut still warns, at the first reading and at
+    /// every listing the sidecar answers. One that is not cut is classified
+    /// from its text, and its sidecar holds no class.
+    #[test]
+    fn a_cut_licence_keeps_the_class_of_its_whole_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = dir.path().join("set.sofa");
+        std::fs::write(&set, b"read by the closure").unwrap();
+        let long = format!(
+            "{} Non-commercial use only.",
+            "These measurements are provided as they are. ".repeat(48)
+        );
+        assert!(long.len() > MAX_ATTRIBUTE_BYTES);
+        let meta = file_meta_with(&set, |_| {
+            Some(SofaMeta {
+                license: long.clone(),
+                ..SofaMeta::default()
+            })
+        });
+        assert!(!meta.license.contains("commercial"), "the cut kept the end");
+        assert_eq!(license_class(&meta.license), LicenseClass::Other);
+        assert_eq!(meta.license_class(), LicenseClass::NonCommercial);
+        let again = file_meta_with(&set, |_| Some(read_again()));
+        assert_eq!(again.license, meta.license);
+        assert_eq!(again.license_class(), LicenseClass::NonCommercial);
+
+        let short = dir.path().join("short.sofa");
+        std::fs::write(&short, b"read by the closure").unwrap();
+        let meta = file_meta_with(&short, |_| {
+            Some(SofaMeta {
+                license: "CC BY 4.0".into(),
+                ..SofaMeta::default()
+            })
+        });
+        assert_eq!(meta.cut_license_class, None);
+        assert_eq!(meta.license_class(), LicenseClass::Attribution);
+        let sidecar = std::fs::read_to_string(short.with_extension("sofa.meta.json")).unwrap();
+        assert!(!sidecar.contains("cut_license_class"), "{sidecar}");
+        // No licence at all, a set that could not be read included, warns.
+        assert_eq!(SofaMeta::default().license_class(), LicenseClass::Missing);
+        assert!(LicenseClass::Missing.warns());
+    }
+
+    /// A cut licence whose part kept warns keeps its warning when a word
+    /// further on would classify the whole text as free (a note that the
+    /// licence text itself is in the public domain); when both warn, the
+    /// whole text's class is kept. Padding is dropped before anything is
+    /// cut, and only from a value too long to keep.
+    #[test]
+    fn a_cut_licence_keeps_a_warning_either_part_gives() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = dir.path().join("set.sofa");
+        std::fs::write(&set, b"read by the closure").unwrap();
+        let long = format!(
+            "Licensed under CC BY-NC-SA 4.0. {} This legal code is dedicated to the \
+             public domain under CC0.",
+            "Section text. ".repeat(200)
+        );
+        assert_eq!(license_class(&long), LicenseClass::PublicDomain);
+        let meta = file_meta_with(&set, |_| {
+            Some(SofaMeta {
+                license: long.clone(),
+                ..SofaMeta::default()
+            })
+        });
+        assert!(meta.license.ends_with('…'));
+        assert_eq!(meta.license_class(), LicenseClass::NonCommercialShareAlike);
+        let again = file_meta_with(&set, |_| Some(read_again()));
+        assert_eq!(again.license_class(), LicenseClass::NonCommercialShareAlike);
+
+        // Padding is not text: a short licence padded past the limit is
+        // kept whole, and classified from its text.
+        let padded = dir.path().join("padded.sofa");
+        std::fs::write(&padded, b"read by the closure").unwrap();
+        let meta = file_meta_with(&padded, |_| {
+            Some(SofaMeta {
+                license: format!("{}CC BY 4.0{}", " ".repeat(3000), " ".repeat(3000)),
+                organization: format!("Lab{}", "\n".repeat(3000)),
+                ..SofaMeta::default()
+            })
+        });
+        assert_eq!(meta.license, "CC BY 4.0");
+        assert_eq!(meta.organization, "Lab");
+        assert_eq!(meta.cut_license_class, None);
+        assert_eq!(meta.license_class(), LicenseClass::Attribution);
+
+        // A value that fits is kept as it is, padding included, up to the
+        // limit itself.
+        let short = dir.path().join("short.sofa");
+        std::fs::write(&short, b"read by the closure").unwrap();
+        let meta = file_meta_with(&short, |_| {
+            Some(SofaMeta {
+                license: " CC0 ".into(),
+                author: format!(" {} ", "a".repeat(MAX_ATTRIBUTE_BYTES - 2)),
+                organization: "  Lab  ".into(),
+                ..SofaMeta::default()
+            })
+        });
+        assert_eq!(
+            (
+                meta.license.as_str(),
+                meta.author.as_str(),
+                meta.organization.as_str()
+            ),
+            (
+                " CC0 ",
+                format!(" {} ", "a".repeat(MAX_ATTRIBUTE_BYTES - 2)).as_str(),
+                "  Lab  "
+            )
+        );
+
+        // Both parts warn: the whole text's class, the more precise one.
+        let both = dir.path().join("both.sofa");
+        std::fs::write(&both, b"read by the closure").unwrap();
+        let meta = file_meta_with(&both, |_| {
+            Some(SofaMeta {
+                license: format!(
+                    "CC BY-NC 4.0. {} Derivatives: by-nc-sa.",
+                    "Terms. ".repeat(400)
+                ),
+                ..SofaMeta::default()
+            })
+        });
+        assert_eq!(license_class(&meta.license), LicenseClass::NonCommercial);
+        assert_eq!(meta.license_class(), LicenseClass::NonCommercialShareAlike);
+    }
+
+    /// The classifier's job is to say "you may not ship this" at a glance: the
+    /// non-commercial variants and a missing licence are the warnings, the
+    /// permissive ones are not.
+    #[test]
+    fn non_commercial_and_missing_licences_warn() {
+        use LicenseClass::*;
+        for (licence, class) in [
+            ("CC BY-NC-SA 4.0", NonCommercialShareAlike),
+            ("Creative Commons non-commercial", NonCommercial),
+            ("CC BY-NC 4.0", NonCommercial),
+            ("  ", Missing),
+            ("No license", NoLicense),
+            ("CC0", PublicDomain),
+            ("Public domain", PublicDomain),
+            ("CC BY-SA 4.0", ShareAlike),
+            ("https://creativecommons.org/licenses/by/4.0/", Attribution),
+            ("CC BY 4.0", Attribution),
+            ("cc-by", Attribution),
+            ("MIT", Mit),
+            ("Ask the lab", Other),
+        ] {
+            assert_eq!(license_class(licence), class, "{licence}");
+        }
+        for warns in [Missing, NoLicense, NonCommercialShareAlike, NonCommercial] {
+            assert!(warns.warns(), "{warns:?}");
+        }
+        for free in [PublicDomain, ShareAlike, Attribution, Mit, Other] {
+            assert!(!free.warns(), "{free:?}");
+        }
+    }
+
     #[test]
     fn sizes_switch_unit_at_a_megabyte() {
         assert_eq!(human_size(1024 * 1024), "1.0 MB");
@@ -1287,6 +1932,8 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("a FIFO named like a SOFA set must not block its readers");
         assert!(meta.license.is_empty());
+        // Nothing kept of a file not read.
+        assert!(!fifo.with_extension("sofa.meta.json").exists());
         let err = import.unwrap_err();
         assert!(err.contains("not a regular file"), "{err}");
         assert!(!cache.join("pipe.sofa").exists());
