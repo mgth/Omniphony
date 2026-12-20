@@ -79,6 +79,18 @@ pub(crate) enum Peer {
 }
 
 impl Peer {
+    /// The loopback address the client sends from, when it is one (IPv4).
+    pub(crate) fn loopback_v4(&self) -> Option<std::net::Ipv4Addr> {
+        let addr = match self {
+            Self::Udp(addr) => *addr,
+            Self::Tcp(peer) => peer.addr,
+        };
+        match addr {
+            SocketAddr::V4(v4) if v4.ip().is_loopback() => Some(*v4.ip()),
+            _ => None,
+        }
+    }
+
     /// Send one OSC packet (unframed: the stream framing is added here).
     pub(crate) fn send(&self, socket: &UdpSocket, bytes: &[u8]) -> io::Result<()> {
         self.send_with(socket, bytes, Delivery::Reliable)

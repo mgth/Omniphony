@@ -14,7 +14,9 @@
 //! ([`check`]): what it refuses never reaches the engine, and what it
 //! forwards the engine checks again. A client gets through the relay no more
 //! than either would give it, and hears no more than the engine would tell
-//! it: what the engine would ignore, the relay drops without a word.
+//! it: what the engine would ignore, the relay drops without a word, and
+//! what the engine cannot read is answered as the engine answers it, at its
+//! rate.
 //!
 //! What the engine sends back is written straight to the client's
 //! connection, with no queue between: a client that reads slowly slows the
@@ -62,9 +64,13 @@ pub(crate) enum Verdict {
     Forward,
     /// Not passed on, and not answered: what the engine would ignore
     /// without a word (a viewer's head-tracking feed or bundle, a bundle
-    /// holding what the client may not send, the relay's own addresses) or
-    /// what the relay cannot read, and so cannot check.
+    /// holding what the client may not send, the relay's own addresses).
     Drop,
+    /// Not passed on, since it cannot be read and so cannot be checked:
+    /// answered `/omniphony/state/control_error "" undecodable <reason>`,
+    /// as the engine answers a packet it cannot decode, and at the rate it
+    /// does ([`UNDECODABLE_ANSWERS`]).
+    Undecodable(String),
     /// Not passed on: answered `/omniphony/state/control_error <address>
     /// not_allowed <reason>`, as the engine answers a refused control.
     Refuse { address: String, reason: String },
@@ -104,13 +110,21 @@ fn refuse(address: &str, reason: impl Into<String>) -> Verdict {
 /// is neither a control nor a session address is a head-tracking feed,
 /// which moves nothing for a viewer. A bundle is forwarded only when all it
 /// holds would be, and otherwise dropped: the engine takes a bundle as a
-/// head-tracking feed and answers none. What cannot be decoded is dropped.
+/// head-tracking feed and answers none. What cannot be decoded is answered
+/// as the engine answers it.
 pub(crate) fn check(packet: &[u8], role: Role, checks: &RelayChecks) -> Verdict {
     match super::decode::decode_datagram(packet) {
         Ok((_, packet)) => check_packet(&packet, role, checks, true),
-        Err(_) => Verdict::Drop,
+        Err(e) => Verdict::Undecodable(clip(&e.to_string(), REASON_MAX)),
     }
 }
+
+/// The rate at which undecodable packets are answered: the engine's (one
+/// answer each [`super::WarnLimiter::INTERVAL`], logged alike), over all
+/// the sessions relayed from this process, as the engine's is over all its
+/// clients.
+pub(super) static UNDECODABLE_ANSWERS: Mutex<super::WarnLimiter> =
+    Mutex::new(super::WarnLimiter::new());
 
 fn check_packet(packet: &OscPacket, role: Role, checks: &RelayChecks, top: bool) -> Verdict {
     match packet {
@@ -387,6 +401,20 @@ pub(crate) fn run(
     };
     if back.is_some() {
         forward(reader, &engine.stream, &order, peer, checks);
+        // The tail of a burst of undecodable packets, held back and not
+        // carried by a later one, is logged as a session ends once the
+        // interval is over (else by the next report): counted under the
+        // lock, logged after it.
+        let tail = UNDECODABLE_ANSWERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .overdue(std::time::Instant::now());
+        if let Some(held_back) = tail {
+            log::warn!(
+                "remote control: {held_back} more undecodable relayed packet(s) dropped since \
+                 the last report"
+            );
+        }
     }
     let _ = engine.stream.shutdown(Shutdown::Both);
     peer.close();
@@ -456,6 +484,36 @@ fn forward(
         let answer = match check(&packet, role, checks) {
             Verdict::Forward => None,
             Verdict::Drop => continue,
+            Verdict::Undecodable(reason) => {
+                // Counted under the lock, logged after it.
+                let counted = UNDECODABLE_ANSWERS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .record(std::time::Instant::now());
+                let (id, len) = (peer.id(), packet.len());
+                let what = format_args!(
+                    "remote control: relayed client tcp#{id}: dropped an undecodable \
+                     {len}-byte packet: {reason}"
+                );
+                match counted {
+                    Some(0) => log::warn!("{what}"),
+                    Some(held_back) => {
+                        log::warn!("{what} ({held_back} more since the last report)")
+                    }
+                    None => {
+                        log::debug!("{what}");
+                        continue;
+                    }
+                }
+                Some(framed(
+                    osc_contract::STATE_CONTROL_ERROR,
+                    vec![
+                        OscType::String(String::new()),
+                        OscType::String(osc_contract::CONTROL_ERROR_UNDECODABLE.to_string()),
+                        OscType::String(reason),
+                    ],
+                ))
+            }
             Verdict::Refuse { address, reason } => {
                 log::debug!(
                     "remote control: relayed client tcp#{}: {address} refused: {reason}",
@@ -747,7 +805,10 @@ mod tests {
             ] {
                 assert!(dropped(&check(&relay, role, &checks)), "{role:?}");
             }
-            assert!(dropped(&check(b"\x00garbage", role, &checks)));
+            assert!(matches!(
+                check(b"\x00garbage", role, &checks),
+                Verdict::Undecodable(_)
+            ));
         }
     }
 
