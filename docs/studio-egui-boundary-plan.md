@@ -121,7 +121,7 @@ behaviour unless it says so, and lowers the ratchet baseline in the same commit.
 - `tests/architecture.rs`: the per-file ratchet over eight rules, with the
   baseline in `tests/architecture-baseline.txt`.
 - `ARCHITECTURE.md`: the tiers, the rules and the recipes. The crate's
-  `CLAUDE.md` (and the `AGENTS.md` link to it) carries the short version for
+  `AGENTS.md` (imported by its `CLAUDE.md`) carries the short version for
   coding agents.
 - A single realtime sequence counter: panels now stamp with the host's, so a
   control moved into `host::commands` cannot interleave a second sequence.
