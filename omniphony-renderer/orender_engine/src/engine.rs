@@ -714,12 +714,11 @@ impl Engine {
         });
         let mut render_cfg = loaded_cfg.and_then(|c| c.render);
 
-        let layout = if let Some(p) = speaker_layout_path {
-            SpeakerLayout::from_file(p)?
-        } else if let Some(l) = render_cfg.as_ref().and_then(|c| c.current_layout.clone()) {
-            l
-        } else {
-            SpeakerLayout::preset("7.1.4")?
+        // The host's own file, else the section's layout as a profile switch
+        // reads it: embedded, else its link (`section_start_layout`).
+        let layout = match speaker_layout_path {
+            Some(p) => SpeakerLayout::from_file(p)?,
+            None => crate::degraded::section_start_layout(render_cfg.as_ref())?,
         };
 
         // Resolve the bridges with the shared strict policy (identical for

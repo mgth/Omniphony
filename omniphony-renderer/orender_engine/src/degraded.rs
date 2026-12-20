@@ -259,7 +259,7 @@ impl NoBridgeRuntime {
 }
 
 /// The layout the real engine would start on: the host's explicit file, else
-/// the config's, else the 7.1.4 preset. A file that does not load is logged and
+/// the section's ([`section_start_layout`]). A file that does not load is logged and
 /// skipped rather than fatal: this runtime exists to report the bridge error,
 /// and the host's normal start reports the layout error once a bridge loads.
 fn resolve_layout(
@@ -275,10 +275,31 @@ fn resolve_layout(
             ),
         }
     }
-    match render_cfg.and_then(|c| c.current_layout.clone()) {
-        Some(layout) => Ok(layout),
-        None => SpeakerLayout::preset("7.1.4"),
+    section_start_layout(render_cfg)
+}
+
+/// The layout a section configures, for a host start without a layout file
+/// of its own (the embedded host, mpv, passes none): its embedded layout,
+/// else its `speaker_layout` link, else 7.1.4, as a profile switch reads a
+/// section. A clean handoff restores a profile from the file's own section,
+/// which holds the link rather than the layout embedded, so the link must be
+/// read here as anywhere else. A link that does not load is not fatal (the
+/// embedded host comes up rather than not at all): it is logged, and 7.1.4
+/// plays.
+pub(crate) fn section_start_layout(render_cfg: Option<&RenderConfig>) -> Result<SpeakerLayout> {
+    if let Some(layout) = render_cfg.and_then(|c| c.current_layout.clone()) {
+        return Ok(layout);
     }
+    if let Some(link) = render_cfg.and_then(|c| c.speaker_layout.as_ref()) {
+        match SpeakerLayout::from_file(link) {
+            Ok(layout) => return Ok(layout),
+            Err(e) => log::warn!(
+                "speaker layout '{}' did not load ({e:#}); 7.1.4 plays in its place",
+                link.display()
+            ),
+        }
+    }
+    SpeakerLayout::preset("7.1.4")
 }
 
 /// Upper bound of the bridge error text carried in the live state. abi_stable
@@ -691,5 +712,51 @@ mod handoff_tests {
         let info = control.profiles_info();
         assert_eq!(info.active, "music");
         assert!(info.names.iter().any(|name| name == "music"), "{info:?}");
+    }
+
+    /// A clean handoff restores its profile from the file's own section,
+    /// which links its layout rather than embedding it: the runtime plays the
+    /// linked layout, as a profile switch and the command line do, not the
+    /// 7.1.4 preset (which a Save would then write over the link). A link
+    /// that does not load still lets the runtime come up, on 7.1.4.
+    #[test]
+    fn a_clean_handoff_of_a_linked_profile_plays_its_layout() {
+        let (dir, path) = file_at_minus_3("linked");
+        let linked = dir.join("five-one.yaml");
+        let five_one = SpeakerLayout::preset_5_1().unwrap();
+        five_one.save_to_file(&linked).unwrap();
+        let grid_a: String = GRID.lines().map(|line| format!("  {line}\n")).collect();
+        for (link, speakers) in [
+            (linked.clone(), five_one.speakers.len()),
+            (
+                dir.join("missing.yaml"),
+                SpeakerLayout::preset("7.1.4").unwrap().speakers.len(),
+            ),
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    "active_profile: b\nrender:\n{GRID}profiles:\n  a:\n{grid_a}    \
+                     speaker_layout: {}\n  b: {{}}\n",
+                    link.display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                renderer::config::live_sidecar_path(&path),
+                "active_profile: a\nlive_saved: true\n",
+            )
+            .unwrap();
+            let (config, restored) = Config::load_or_default_with_live(&path);
+            assert!(!restored, "a clean handoff restores a saved state");
+            assert_eq!(config.active_profile_name(), "a");
+            let (renderer, _) = embedded(&path, config, restored).into_parts();
+            assert_eq!(renderer.num_speakers(), speakers, "{}", link.display());
+            renderer::config::clear_live_overlay_cache(&path);
+        }
+        assert_ne!(
+            five_one.speakers.len(),
+            SpeakerLayout::preset("7.1.4").unwrap().speakers.len()
+        );
     }
 }
