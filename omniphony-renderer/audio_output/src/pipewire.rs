@@ -12,18 +12,6 @@ use crate::pipewire_registry::{
     ClientEntry, client_from_props, connect_main_loop, non_empty, owner_pid, registry_snapshot,
 };
 
-/// Convert speaker name to PipeWire channel position name
-/// PipeWire expects lowercase positions like "FL", "FR", "FC", "LFE", "RL", "RR", etc.
-pub(crate) fn to_pipewire_position(name: &str) -> String {
-    match name {
-        "C" => "FC".to_string(),    // Center → Front-Center
-        "BL" => "RL".to_string(),   // Back-Left → Rear-Left
-        "BR" => "RR".to_string(),   // Back-Right → Rear-Right
-        "BC" => "RC".to_string(),   // Back-Center → Rear-Center
-        other => other.to_string(), // FL, FR, LFE, SL, SR, etc. stay as-is
-    }
-}
-
 /// Properties that pin the output stream to `target`.
 ///
 /// Four properties, because stating the device once is not enough:

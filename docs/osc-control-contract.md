@@ -188,7 +188,7 @@ carries what a client needs to notice either. The contract crate's
   carries `binaural.sphereCoordinates`. An older engine ignores the address
   and publishes no such key, which a client reads as off.
 - **Latency loop** (revision 7) — the output is held at a latency target by
-  one loop (`docs/resampling-rework-plan.md`), set with `/control/latency_target`
+  one loop (`docs/latency-regulation.md`), set with `/control/latency_target`
   and the host options `loop_bandwidth_hz`, `realign_threshold_ms` and
   `source_clock`. The regulation it replaces is gone with its addresses:
   everything under `/control/adaptive_resampling`, the live input's
@@ -315,7 +315,7 @@ held at; it is the host option `latency_target` of the `audio_output` group.
 The loop that holds it has three more host options with no address of their
 own, set through `/control/option(s)`: `loop_bandwidth_hz`,
 `realign_threshold_ms` and `source_clock` (group `sync`). See
-`docs/resampling-rework-plan.md`.
+`docs/latency-regulation.md`.
 
 ### Audio output & live input
 
@@ -629,7 +629,7 @@ snapshot, but none commits the user's unsaved edits
 |---|---|---|
 | `/control/profile/switch` | name s, mode s? | Switch to a profile (refused if its layout file is missing). The outgoing profile's unsaved edits are discarded, unless `mode` is `"save"`: then they are saved into it first (the full Save), and a failed save cancels the switch. |
 | `/control/profile/create` | name s | Create a profile from the current state, unsaved edits included; the active profile's file and unsaved state are untouched. |
-| `/control/profile/delete` | name s | Delete a profile. Unsaved edits stay pending. |
+| `/control/profile/delete` | name s | Delete a profile; refused for the active one (the profile this engine runs, and the one the file has active). Unsaved edits stay pending. |
 | `/control/profile/rename` | old s, new s | Rename a profile. Unsaved edits stay pending. |
 
 A name that comes in — `create`'s, `rename`'s `new` — is trimmed, and refused
@@ -780,11 +780,11 @@ and heatmap configuration.
 | `/control/option` | s key, value | Generic setter for any declared live option — see [Live options](#live-options). |
 | `/control/options` | (s key, value)… | Grouped setter: several declared live options applied at once, one rebuild and one notification — see [Live options](#live-options). |
 | `/control/options/apply` | s group | Apply a group of declared options (a `staged` group's staged values; a `live` group is acknowledged) — see [Live options](#live-options). |
-| `/control/save_config` | — | Persist the current config. |
+| `/control/save_config` | — | Persist the current config, into the profile this engine runs (`/state/profiles` `active`), whichever profile the file has active (`docs/persistence-policy.md`). |
 | `/control/reload_config` | — | Discard the live state (including a handoff sidecar) and reload config from disk. The CLI renderer restarts its pipeline; an embedded (mpv) renderer re-applies the config in place — layout, live params, active profile — while host-owned fields (output device, live input, bridge path) wait for the next engine start. |
 | `/control/restart` | — | Restart the render pipeline keeping the unsaved live state, which comes back unsaved (it rides the live-handoff sidecar). For a change only a restart applies, such as a new bridge. CLI renderer only; an embedded renderer ignores it. |
 | `/control/quit` | — | Shut the engine down. |
-| `/control/yield_port` | — | Ask this instance to free the OSC RX port. Honoured only by instances started with `--osc-yield` (a Studio-launched standby renderer); ignored otherwise, so an embedded (mpv) renderer can never be evicted. Sent automatically by a starting instance that finds the port busy. The instance replies `/omniphony/yield/resume_port [port, relay?]` and stands by; `relay` (revision 16) is the authenticated port it keeps relaying on, and the pairing requests the new holder is asked then go to `port`. |
+| `/control/yield_port` | — | Ask this instance to free the OSC RX port. Honoured only by instances started with `--osc-yield` (a Studio-launched standby renderer); ignored otherwise, so an embedded (mpv) renderer can never be evicted. Sent automatically by a starting instance that finds the port busy. The instance replies `/omniphony/yield/resume_port [port, relay?]` and stands by; `relay` (revision 17) is the authenticated port it keeps relaying on, and the pairing requests the new holder is asked then go to `port`. |
 | `/control/resume` | — | Sent to a standing-by instance, on the resume port it advertised, to re-acquire the OSC port and audio. |
 | `/control/state/refresh` | int reply port (optional) | Resend the live-state snapshot to the sender, and nothing else: for a client whose state generation fell behind (see [Session and reliability](#session-and-reliability)). |
 
@@ -1050,14 +1050,37 @@ that could not be is answered `{ok: false, error}` and changes nothing. A newer
 code for a name replaces the one still pending, and revoking a name withdraws
 its pending code. A client on the
 engine's own machine manages the pairings on the loopback transports:
-`/omniphony/pair/begin [name s, role s]`, `/omniphony/pair/list` and
-`/omniphony/pair/revoke [name s]`, each answered to its sender alone on
-`/omniphony/pair/reply [json s]` (`{ok, error?, code?, expiresSeconds?,
-fingerprint?, port?, clients?: [{name, role}]}`). From any other client they
-are answered `{ok: false}`. `fingerprint` is the digest of the engine's
-certificate with the name of its algorithm, `sha384:<hex>`; a client checks it
-with the digest it names (`sha384` or `sha512`) and refuses one it does not
-know.
+`/omniphony/pair/begin [name s, role s]`, `/omniphony/pair/list`,
+`/omniphony/pair/revoke [name s]` and
+`/omniphony/pair/withdraw [name s, code s]`, each answered to its sender alone
+on `/omniphony/pair/reply [json s]` (`{ok, error?, code?, expiresSeconds?,
+fingerprint?, port?, clients?: [{name, role}], service?, listener?, instance?,
+withdrawn?, replaces?}`). From any other client they are answered
+`{ok: false}`. Contract revision 16 adds `withdraw`, the `instance` argument
+below and the keys `service`, `listener`, `instance`, `withdrawn` and
+`replaces`: an older engine answers
+without them, ignores the argument, and does not know `withdraw`. `instance`
+is the engine's heartbeat epoch, in every answer: a client that asked one
+engine tells its answer from that of an engine that took the control port
+since. A request may also end with `[instance i]`, the epoch it is meant for:
+any other instance refuses it and changes nothing, so a client that read one
+engine's list never revokes a name on the engine that took the port after it.
+`withdraw` takes back the waiting code it names for that name, and nothing
+else: a client paired under the name stays, and so does a newer code that
+replaced it. Its answer says in `withdrawn` whether the code was still
+waiting, with the list; checked and done at once, so a code used meanwhile is
+either used or withdrawn. The answer to `begin` says in `replaces` whether a
+client was paired under the name when the code was made, decided with the
+code: once used, it replaces that client's key, which a list read before may
+not show. The answer to `list` says, in `service`, whether the
+engine runs as the Windows service (`false` elsewhere), so Studio can name the
+engine it pairs others with. A refusal because the authenticated listener is
+off says why in `error` and, in `listener`, whether the config gives it no
+address (`unconfigured`: `render.remote_control_port` is not set, or
+`render.remote_control_bind` is not an IPv4 address) or it `failed` to open.
+`fingerprint` is the digest of the engine's certificate with the name of its
+algorithm, `sha384:<hex>`; a client checks it with the digest it names
+(`sha384` or `sha512`) and refuses one it does not know.
 
 Contract revision 15 adds `/omniphony/relay/session [role s, name s]`, the
 first packet of a loopback stream connection that carries a remote client's
@@ -1085,14 +1108,23 @@ it does for a revoked client of its own, then closes the new connection
 without an answer. Said on a connection of its own, the revocation is not
 queued behind what the session sent.
 
-Contract revision 16 adds an argument to the yield reply, and no
+Contract revision 17 adds an argument to the yield reply, and no
 address: a standby that keeps its authenticated listener says so in its
 yield reply, `/omniphony/yield/resume_port [port, relay]`, `relay` being the
 authenticated port. The engine that took the control port then opens no
 listener of its own, and sends each pairing request a local client makes
-(`/omniphony/pair/begin|list|revoke`) to the standby's resume `port`, on
-loopback; the standby answers it there, with `/omniphony/pair/reply`, from
-its own registry, and the engine passes the answer back.
+(`/omniphony/pair/begin|list|revoke|withdraw`) to the standby's resume
+`port`, on loopback; the standby answers it there, with
+`/omniphony/pair/reply`, from its own registry, and the engine passes the
+answer back. The client asked that engine, and that engine answers for
+it: a request whose `[instance i]` names another instance it refuses
+itself, as it would one it answered; it sends the request on without that
+argument (the standby is another instance); and the answer it passes back
+names its own `instance`, as do its own refusals (a standby that has gone,
+too many requests at once), which carry no `listener`. A remote client
+relayed by the standby is refused pairing by the relay itself, with
+`{ok: false, error}` and no `instance`: the relay does not know the
+heartbeat epoch of the engine it relays to.
 
 ## Address index
 
@@ -1345,7 +1377,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 
 </details>
 
-<details><summary>Session and streams (27)</summary>
+<details><summary>Session and streams (28)</summary>
 
 - `/omniphony/auth`
 - `/omniphony/auth/ok`
@@ -1363,6 +1395,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/pair/reply`
 - `/omniphony/pair/revoke`
 - `/omniphony/pair/token`
+- `/omniphony/pair/withdraw`
 - `/omniphony/playout/block`
 - `/omniphony/playout/heard`
 - `/omniphony/register`
