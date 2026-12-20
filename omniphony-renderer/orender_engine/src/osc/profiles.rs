@@ -3101,4 +3101,34 @@ mod running_profile_tests {
         let failed = failed.into_inner().unwrap();
         assert!(failed.is_empty(), "\n{}", failed.join("\n"));
     }
+
+    /// The running profile gone from the file too (the user removed it while
+    /// making another active): a targeted write leaves the file alone, and a
+    /// Save makes the running profile again from the live state, the file's
+    /// active profile and its section left as they are.
+    #[test]
+    fn a_running_profile_the_file_dropped_comes_back_only_from_a_save() {
+        for refusal in ["reload", "standby resume"] {
+            let dir = TempDir::new("orender-running-profile-dropped");
+            let (path, control, b_before) =
+                running_a_while_the_file_names_b(&dir, refusal, "overflowing ratio");
+            let mut dropped = Config::load(&path).unwrap();
+            dropped.delete_profile("a").unwrap();
+            dropped.save(&path).unwrap();
+            let before = std::fs::read_to_string(&path).unwrap();
+
+            control.set_meter_rate_hz(7.0);
+            runtime_control::persist::persist_ops(
+                &control,
+                &[runtime_control::persist::PersistOp::METER_RATE],
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "{refusal}");
+
+            runtime_control::persist::save_live_config(&control, None).expect("save");
+            let config = Config::load(&path).unwrap();
+            assert_eq!(config.active_profile_name(), "b", "{refusal}");
+            assert_eq!(stored(&path, "b"), b_before, "{refusal}");
+            assert_eq!(first_gain_db(&path, "a"), Some(EDITED_GAIN_DB), "{refusal}");
+        }
+    }
 }
