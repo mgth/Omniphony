@@ -1776,19 +1776,31 @@ pub fn no_bridge_runtime(
     config: &HostConfig,
     bridge_error: &str,
 ) -> Result<(orender_engine::NoBridgeRuntime, Controls)> {
-    let render_cfg = config
-        .resolved_config
-        .as_ref()
-        .and_then(|(resolved, _)| resolved.render.clone());
+    // The config the run resolved, whole, with whether it came from a live
+    // handoff: the settings, the unsaved mark, the load status and the
+    // profiles view are all published from it.
+    // `None` lets the host read `config_path` itself, as `run` has the engine
+    // do it.
+    let (resolved, live_restored) = match (&config.resolved_config, &config.config_path) {
+        (Some((resolved, live_restored)), _) => (Some(resolved.clone()), *live_restored),
+        (None, Some(path)) => {
+            let (loaded, live_restored) = renderer::config::Config::load_or_default_with_live(path);
+            (Some(loaded), live_restored)
+        }
+        (None, None) => (None, false),
+    };
     let mut renderer_params =
         orender_engine::renderer_build::SpatialRendererParams::from_render_config(
-            render_cfg.as_ref(),
+            resolved
+                .as_ref()
+                .and_then(|resolved| resolved.render.as_ref()),
         );
     renderer_params.vbap_table = config.vbap_table.clone();
     renderer_params.log_object_positions = config.log_object_positions;
     let mut runtime = orender_engine::NoBridgeRuntime::build(orender_engine::NoBridgeSetup {
         config_path: config.config_path.clone(),
-        render_cfg,
+        config: resolved,
+        live_restored,
         renderer_params,
         speaker_layout_path: config.speaker_layout.clone(),
         requested_bridge_paths: config.bridge_paths.clone(),

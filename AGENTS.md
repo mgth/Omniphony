@@ -288,17 +288,6 @@ is accepted, and what would close it.
   device's command format, and a longer `--secs` settles the doubt. Closed
   by a verdict based on the measured cadence, saying "inconclusive" when
   the observation is too short.
-- **Embedded host: decoder-less fallback after a yield** (accepted
-  2026-12-07, mgth/Omniphony#914). When an embedded host makes a standalone
-  engine yield from profile A and its decoder or bridge then fails to load,
-  the decoder-less fallback advertises A but runs the settings it read
-  before the yield (those of the file's active profile), and a Save then
-  writes them into A. Accepted because it needs a handoff with unsaved
-  state, a file whose active profile differs, and a decoder that fails to
-  load in the same start; the fallback takes its inputs outside what #914
-  changes, and the mix-up is visible in the Studio before a Save. Closed by
-  mgth/Omniphony#945 (the fallback takes the profile name, the settings and
-  the unsaved mark from one configuration), stacked on #914.
 - **Decoder-less runtime: the diagnostic layout can be saved** (accepted
   2026-12-07, mgth/Omniphony#914). When the configured speaker-layout file
   cannot be loaded at an embedded start, the decoder-less runtime shows a

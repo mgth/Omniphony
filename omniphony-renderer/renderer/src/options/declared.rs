@@ -25,10 +25,11 @@
 //! written by hand there.
 
 use super::{
+    BRIR, BRIR_MAX_LENGTH_KIND, BRIR_ROOM_LEVEL_KIND, BRIR_TAIL_FLOOR_KIND, HEAD_RADIUS_KIND,
     LegacyAddr, OptionDefault, OptionEnv, OptionFlags, OptionKind, OptionSpec, PREDELAY_KIND,
-    REVERB_SIZE_KIND, RT60_KIND, RT60_RATIO_KIND, RawOptionValue, UNIT_LEVEL_KIND, bool_canonical,
-    clamp_to, non_negative, positive, raw_bool, raw_float, raw_float_if, raw_int, raw_str,
-    reverb_cfg, reverb_cfg_mut, round6,
+    REVERB_SIZE_KIND, RT60_KIND, RT60_RATIO_KIND, RawOptionValue, UNIT_LEVEL_KIND, UNIT_SCALE_KIND,
+    binaural_cfg, binaural_cfg_mut, bool_canonical, clamp_to, non_negative, positive, raw_bool,
+    raw_float, raw_float_if, raw_int, raw_str, reverb_cfg, reverb_cfg_mut, round6,
 };
 use crate::config::RenderConfig;
 use crate::config::unknown_values::{EnumKey, keep_unknown};
@@ -901,12 +902,13 @@ declared_options! {
 
 // The registry rows declared at a nested path (`@nested`), listed in
 // `HAND_WIRED_ROWS` at the place each row had. Their defaults must be the
-// live structure's (`BinauralReverb::default`): the conformance tests check
-// it.
+// live structure's (`BinauralReverb`, `BrirLiveParams` and
+// `BinauralLiveParams::default`): the conformance tests check it.
 //
-// The binaural late reverb, saved always in `binaural.reverb`. A client
-// value is bounded by its kind, a saved one too after its predicate, as the
-// hand-written rows did.
+// All are saved always, as the hand-written rows were: the binaural late
+// reverb in `binaural.reverb`, the binaural scalars in `binaural`. A client
+// value is bounded by its kind, a saved one too after its predicate, except
+// where a row's `seed:` takes it unbounded as before.
 declared_options! { @nested
     /// A switch.
     reverb_enabled: Bool = false => {
@@ -996,6 +998,127 @@ declared_options! { @nested
         i18n: "binaural.reverbTrebleDecay",
         help: Some("help.binaural.reverbTrebleDecay"),
         alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_RT60_HIGH_RATIO),
+    }
+    /// The longest response kept, in seconds (`0` = whole responses): a
+    /// client write is bounded, a saved value is taken as written when it
+    /// is not negative (unbounded).
+    brir_max_length_s: Float = 2.0 => {
+        live: binaural.brir.max_length_s,
+        config: (binaural_cfg / binaural_cfg_mut . brir_max_length_s),
+        save: always,
+        accept: non_negative,
+        kind: BRIR_MAX_LENGTH_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&BRIR),
+        i18n: "binaural.brirMaxLength",
+        help: Some("help.binaural.brirMaxLength"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_BRIR_MAX_LENGTH),
+        seed: |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
+            if let Some(v) = binaural_cfg(render).and_then(|b| b.brir_max_length_s)
+                && v.is_finite()
+                && v >= 0.0
+            {
+                live.binaural.brir.max_length_s = v;
+            }
+        },
+    }
+    /// Decibels below a response's total energy at which its tail is cut:
+    /// positive.
+    brir_tail_floor_db: Float = 60.0 => {
+        live: binaural.brir.tail_floor_db,
+        config: (binaural_cfg / binaural_cfg_mut . brir_tail_floor_db),
+        save: always,
+        accept: positive,
+        kind: BRIR_TAIL_FLOOR_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&BRIR),
+        i18n: "binaural.brirTailFloor",
+        help: Some("help.binaural.brirTailFloor"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_BRIR_TAIL_FLOOR),
+    }
+    /// The level of the room against the direct sound, in decibels, above
+    /// the BRIR's split frequency (`0` = as measured).
+    brir_room_level_db: Float = 0.0 => {
+        live: binaural.brir.room_level_db,
+        config: (binaural_cfg / binaural_cfg_mut . brir_room_level_db),
+        save: always,
+        kind: BRIR_ROOM_LEVEL_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&BRIR),
+        i18n: "binaural.brirRoomLevel",
+        help: Some("help.binaural.brirRoomLevel"),
+        alias: LegacyAddr::None,
+    }
+    /// The metres one ADM unit stands for: a client write is bounded, a
+    /// saved value is taken as written when it is positive (unbounded).
+    binaural_unit_scale_m: Float = 1.0 => {
+        live: binaural.unit_scale_m,
+        config: (binaural_cfg / binaural_cfg_mut . unit_scale_m),
+        save: always,
+        accept: positive,
+        kind: UNIT_SCALE_KIND,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "binaural.distanceScale",
+        help: Some("help.binaural.distanceScale"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_UNIT_SCALE),
+        seed: |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
+            if let Some(v) = binaural_cfg(render).and_then(|b| b.unit_scale_m)
+                && v.is_finite()
+                && v > 0.0
+            {
+                live.binaural.unit_scale_m = v;
+            }
+        },
+    }
+    /// The effective head radius for the ITD model, in metres: positive.
+    binaural_head_radius_m: Float = crate::binaural::itd::DEFAULT_HEAD_RADIUS_M => {
+        live: binaural.head_radius_m,
+        config: (binaural_cfg / binaural_cfg_mut . head_radius_m),
+        save: always,
+        accept: positive,
+        kind: HEAD_RADIUS_KIND,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "binaural.headRadius",
+        help: Some("help.binaural.headRadius"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_HEAD_RADIUS),
+    }
+    /// The distance low-pass on the direct path (air absorption).
+    binaural_air_absorption: Bool = true => {
+        live: binaural.air_absorption,
+        config: (binaural_cfg / binaural_cfg_mut . air_absorption),
+        save: always,
+        kind: OptionKind::Bool,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "binaural.airAbsorption",
+        help: Some("help.binaural.airAbsorption"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_AIR_ABSORPTION),
+    }
+    /// The HRIR set divided by its own diffuse-field response.
+    binaural_diffuse_field_eq: Bool = crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ => {
+        live: binaural.diffuse_field_eq,
+        config: (binaural_cfg / binaural_cfg_mut . diffuse_field_eq),
+        save: always,
+        kind: OptionKind::Bool,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "binaural.diffuseFieldEq",
+        help: Some("help.binaural.diffuseFieldEq"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_DIFFUSE_FIELD_EQ),
+    }
+    /// The direct path reads positions on a sphere rather than a cube.
+    binaural_sphere_coordinates: Bool = false => {
+        live: binaural.sphere_coordinates,
+        config: (binaural_cfg / binaural_cfg_mut . sphere_coordinates),
+        save: always,
+        kind: OptionKind::Bool,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "binaural.sphereCoordinates",
+        help: Some("help.binaural.sphereCoordinates"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_SPHERE_COORDINATES),
     }
 }
 
@@ -1094,40 +1217,14 @@ mod nested_tests {
 
     use super::*;
     use crate::options::{
-        BRIR, BRIR_TAIL_FLOOR_KIND, EVALUATION, HEAD_TRACKING, LIVE_OPTIONS,
-        OBJECT_SIZE_INTERVALS_KIND, any_value, binaural_cfg, binaural_cfg_mut, head_tracking_cfg,
-        head_tracking_cfg_mut, schema_entry,
+        EVALUATION, HEAD_TRACKING, LIVE_OPTIONS, OBJECT_SIZE_INTERVALS_KIND, any_value,
+        head_tracking_cfg, head_tracking_cfg_mut, schema_entry,
     };
 
     mod proof {
         use super::*;
 
         declared_options! { @nested
-            /// A float of a one-level section, in a group.
-            brir_tail_floor_db: Float = 60.0 => {
-                live: binaural.brir.tail_floor_db,
-                config: (binaural_cfg / binaural_cfg_mut . brir_tail_floor_db),
-                save: always,
-                accept: positive,
-                kind: BRIR_TAIL_FLOOR_KIND,
-                flags: OptionFlags::NONE,
-                group: Some(&BRIR),
-                i18n: "binaural.brirTailFloor",
-                help: Some("help.binaural.brirTailFloor"),
-                alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_BRIR_TAIL_FLOOR),
-            }
-            /// A switch whose default is true.
-            binaural_air_absorption: Bool = true => {
-                live: binaural.air_absorption,
-                config: (binaural_cfg / binaural_cfg_mut . air_absorption),
-                save: always,
-                kind: OptionKind::Bool,
-                flags: OptionFlags::NONE,
-                group: None,
-                i18n: "binaural.airAbsorption",
-                help: Some("help.binaural.airAbsorption"),
-                alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_AIR_ABSORPTION),
-            }
             /// A switch of another section, in a group.
             head_tracking_invert: Bool = false => {
                 live: binaural.tracking.invert,
@@ -1390,6 +1487,227 @@ mod nested_tests {
                     }
                 },
             },
+            OptionSpec {
+                key: "brir_max_length_s",
+                kind: BRIR_MAX_LENGTH_KIND,
+                default: OptionDefault::Float(2.0),
+                flags: OptionFlags::NONE,
+                group: Some(&BRIR),
+                i18n_key: "binaural.brirMaxLength",
+                help_i18n_key: Some("help.binaural.brirMaxLength"),
+                legacy_control_addr: LegacyAddr::Exact(
+                    osc_contract::CONTROL_BINAURAL_BRIR_MAX_LENGTH,
+                ),
+                set: |live, raw, _env| {
+                    let v = raw_float_if(raw, BRIR_MAX_LENGTH_KIND, non_negative)?;
+                    live.binaural.brir.max_length_s = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.binaural.brir.max_length_s.into(),
+                config_store: |render, live, _env| {
+                    binaural_cfg_mut(render).brir_max_length_s =
+                        Some(live.binaural.brir.max_length_s);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = binaural_cfg(render).and_then(|b| b.brir_max_length_s)
+                        && v.is_finite()
+                        && v >= 0.0
+                    {
+                        live.binaural.brir.max_length_s = v;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "brir_tail_floor_db",
+                kind: BRIR_TAIL_FLOOR_KIND,
+                default: OptionDefault::Float(60.0),
+                flags: OptionFlags::NONE,
+                group: Some(&BRIR),
+                i18n_key: "binaural.brirTailFloor",
+                help_i18n_key: Some("help.binaural.brirTailFloor"),
+                legacy_control_addr: LegacyAddr::Exact(
+                    osc_contract::CONTROL_BINAURAL_BRIR_TAIL_FLOOR,
+                ),
+                set: |live, raw, _env| {
+                    let v = raw_float_if(raw, BRIR_TAIL_FLOOR_KIND, positive)?;
+                    live.binaural.brir.tail_floor_db = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.binaural.brir.tail_floor_db.into(),
+                config_store: |render, live, _env| {
+                    binaural_cfg_mut(render).brir_tail_floor_db =
+                        Some(live.binaural.brir.tail_floor_db);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = binaural_cfg(render).and_then(|b| b.brir_tail_floor_db)
+                        && v.is_finite()
+                        && v > 0.0
+                    {
+                        live.binaural.brir.tail_floor_db = v.clamp(20.0, 120.0);
+                    }
+                },
+            },
+            OptionSpec {
+                key: "brir_room_level_db",
+                kind: BRIR_ROOM_LEVEL_KIND,
+                default: OptionDefault::Float(0.0),
+                flags: OptionFlags::NONE,
+                group: Some(&BRIR),
+                i18n_key: "binaural.brirRoomLevel",
+                help_i18n_key: Some("help.binaural.brirRoomLevel"),
+                legacy_control_addr: LegacyAddr::None,
+                set: |live, raw, _env| {
+                    let v = raw_float_if(raw, BRIR_ROOM_LEVEL_KIND, any_value)?;
+                    live.binaural.brir.room_level_db = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.binaural.brir.room_level_db.into(),
+                config_store: |render, live, _env| {
+                    binaural_cfg_mut(render).brir_room_level_db =
+                        Some(live.binaural.brir.room_level_db);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = binaural_cfg(render).and_then(|b| b.brir_room_level_db)
+                        && v.is_finite()
+                    {
+                        live.binaural.brir.room_level_db = v.clamp(-30.0, 6.0);
+                    }
+                },
+            },
+            OptionSpec {
+                key: "binaural_unit_scale_m",
+                kind: UNIT_SCALE_KIND,
+                default: OptionDefault::Float(1.0),
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n_key: "binaural.distanceScale",
+                help_i18n_key: Some("help.binaural.distanceScale"),
+                legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_UNIT_SCALE),
+                set: |live, raw, _env| {
+                    let v = raw_float_if(raw, UNIT_SCALE_KIND, positive)?;
+                    live.binaural.unit_scale_m = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.binaural.unit_scale_m.into(),
+                config_store: |render, live, _env| {
+                    binaural_cfg_mut(render).unit_scale_m = Some(live.binaural.unit_scale_m);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = binaural_cfg(render).and_then(|b| b.unit_scale_m)
+                        && v.is_finite()
+                        && v > 0.0
+                    {
+                        live.binaural.unit_scale_m = v;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "binaural_head_radius_m",
+                kind: HEAD_RADIUS_KIND,
+                default: OptionDefault::Float(crate::binaural::itd::DEFAULT_HEAD_RADIUS_M),
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n_key: "binaural.headRadius",
+                help_i18n_key: Some("help.binaural.headRadius"),
+                legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_HEAD_RADIUS),
+                set: |live, raw, _env| {
+                    let v = raw_float_if(raw, HEAD_RADIUS_KIND, positive)?;
+                    live.binaural.head_radius_m = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.binaural.head_radius_m.into(),
+                config_store: |render, live, _env| {
+                    binaural_cfg_mut(render).head_radius_m = Some(live.binaural.head_radius_m);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = binaural_cfg(render).and_then(|b| b.head_radius_m)
+                        && v.is_finite()
+                        && v > 0.0
+                    {
+                        live.binaural.head_radius_m = v.clamp(0.05, 0.15);
+                    }
+                },
+            },
+            OptionSpec {
+                key: "binaural_air_absorption",
+                kind: OptionKind::Bool,
+                default: OptionDefault::Bool(true),
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n_key: "binaural.airAbsorption",
+                help_i18n_key: Some("help.binaural.airAbsorption"),
+                legacy_control_addr: LegacyAddr::Exact(
+                    osc_contract::CONTROL_BINAURAL_AIR_ABSORPTION,
+                ),
+                set: |live, raw, _env| {
+                    let enabled = raw_bool(raw)?;
+                    live.binaural.air_absorption = enabled;
+                    Some(bool_canonical(enabled))
+                },
+                get_json: |live| live.binaural.air_absorption.into(),
+                config_store: |render, live, _env| {
+                    binaural_cfg_mut(render).air_absorption = Some(live.binaural.air_absorption);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = binaural_cfg(render).and_then(|b| b.air_absorption) {
+                        live.binaural.air_absorption = v;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "binaural_diffuse_field_eq",
+                kind: OptionKind::Bool,
+                default: OptionDefault::Bool(crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ),
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n_key: "binaural.diffuseFieldEq",
+                help_i18n_key: Some("help.binaural.diffuseFieldEq"),
+                legacy_control_addr: LegacyAddr::Exact(
+                    osc_contract::CONTROL_BINAURAL_DIFFUSE_FIELD_EQ,
+                ),
+                set: |live, raw, _env| {
+                    let enabled = raw_bool(raw)?;
+                    live.binaural.diffuse_field_eq = enabled;
+                    Some(bool_canonical(enabled))
+                },
+                get_json: |live| live.binaural.diffuse_field_eq.into(),
+                config_store: |render, live, _env| {
+                    binaural_cfg_mut(render).diffuse_field_eq =
+                        Some(live.binaural.diffuse_field_eq);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = binaural_cfg(render).and_then(|b| b.diffuse_field_eq) {
+                        live.binaural.diffuse_field_eq = v;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "binaural_sphere_coordinates",
+                kind: OptionKind::Bool,
+                default: OptionDefault::Bool(false),
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n_key: "binaural.sphereCoordinates",
+                help_i18n_key: Some("help.binaural.sphereCoordinates"),
+                legacy_control_addr: LegacyAddr::Exact(
+                    osc_contract::CONTROL_BINAURAL_SPHERE_COORDINATES,
+                ),
+                set: |live, raw, _env| {
+                    let enabled = raw_bool(raw)?;
+                    live.binaural.sphere_coordinates = enabled;
+                    Some(bool_canonical(enabled))
+                },
+                get_json: |live| live.binaural.sphere_coordinates.into(),
+                config_store: |render, live, _env| {
+                    binaural_cfg_mut(render).sphere_coordinates =
+                        Some(live.binaural.sphere_coordinates);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = binaural_cfg(render).and_then(|b| b.sphere_coordinates) {
+                        live.binaural.sphere_coordinates = v;
+                    }
+                },
+            },
         ];
     }
 
@@ -1458,11 +1776,23 @@ mod nested_tests {
             "reverb_size" => reverb_cfg_mut(render).size = Some(value as f32),
             "reverb_rt60_low_ratio" => reverb_cfg_mut(render).rt60_low_ratio = Some(value as f32),
             "reverb_rt60_high_ratio" => reverb_cfg_mut(render).rt60_high_ratio = Some(value as f32),
+            "brir_max_length_s" => binaural_cfg_mut(render).brir_max_length_s = Some(value as f32),
             "brir_tail_floor_db" => {
                 binaural_cfg_mut(render).brir_tail_floor_db = Some(value as f32)
             }
+            "brir_room_level_db" => {
+                binaural_cfg_mut(render).brir_room_level_db = Some(value as f32)
+            }
+            "binaural_unit_scale_m" => binaural_cfg_mut(render).unit_scale_m = Some(value as f32),
+            "binaural_head_radius_m" => binaural_cfg_mut(render).head_radius_m = Some(value as f32),
             "binaural_air_absorption" => {
                 binaural_cfg_mut(render).air_absorption = Some(value > 0.0)
+            }
+            "binaural_diffuse_field_eq" => {
+                binaural_cfg_mut(render).diffuse_field_eq = Some(value > 0.0)
+            }
+            "binaural_sphere_coordinates" => {
+                binaural_cfg_mut(render).sphere_coordinates = Some(value > 0.0)
             }
             "head_tracking_invert" => head_tracking_cfg_mut(render).invert = Some(value > 0.0),
             "evaluation_object_size_intervals" => {
@@ -1512,14 +1842,21 @@ mod nested_tests {
 
     #[test]
     fn a_nested_row_behaves_as_the_hand_written_row_of_its_key() {
-        assert_eq!(proof::nested::ROWS.len(), 4);
+        assert_eq!(proof::nested::ROWS.len(), 2);
         for generated in proof::nested::ROWS {
             assert_behaves_as(generated, hand_written(generated.key));
         }
     }
 
+    /// The folded groups, as runs of [`replaced::ROWS`]: the registry row
+    /// before each, its length, and the row after it, as they were.
+    const GROUPS: &[(&str, usize, &str)] = &[
+        ("reflections_room_height_m", 7, "head_tracking_smoothing"),
+        ("brir_head_tracking", 8, "reflections_enabled"),
+    ];
+
     /// The folded rows: each behaves as the row it replaced, and the
-    /// registry lists them where those were, in their order (the schema's).
+    /// registry lists each group where it was, in its order (the schema's).
     #[test]
     fn a_folded_row_behaves_as_the_row_it_replaced() {
         let keys = |rows: &[OptionSpec]| rows.iter().map(|spec| spec.key).collect::<Vec<_>>();
@@ -1527,19 +1864,19 @@ mod nested_tests {
         for (generated, hand) in nested::ROWS.iter().zip(replaced::ROWS) {
             assert_behaves_as(generated, hand);
         }
-        let first = LIVE_OPTIONS
-            .iter()
-            .position(|spec| spec.key == replaced::ROWS[0].key)
-            .expect("listed");
-        assert_eq!(
-            keys(&LIVE_OPTIONS[first..first + replaced::ROWS.len()]),
-            keys(replaced::ROWS)
-        );
-        assert_eq!(LIVE_OPTIONS[first - 1].key, "reflections_room_height_m");
-        assert_eq!(
-            LIVE_OPTIONS[first + replaced::ROWS.len()].key,
-            "head_tracking_smoothing"
-        );
+        let mut rows = replaced::ROWS;
+        for &(before, len, after) in GROUPS {
+            let (group, rest) = rows.split_at(len);
+            rows = rest;
+            let first = LIVE_OPTIONS
+                .iter()
+                .position(|spec| spec.key == group[0].key)
+                .expect("listed");
+            assert_eq!(keys(&LIVE_OPTIONS[first..first + len]), keys(group));
+            assert_eq!(LIVE_OPTIONS[first - 1].key, before);
+            assert_eq!(LIVE_OPTIONS[first + len].key, after);
+        }
+        assert!(rows.is_empty(), "a folded row in no group");
     }
 
     /// `generated` behaves as `hand` on every layer.
