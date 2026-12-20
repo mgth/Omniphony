@@ -1556,9 +1556,13 @@ fn option_registry_ratchet() {
 enum Unit {
     /// In the option's own unit.
     Same,
-    /// Scaled: the option's value is the widget's times this (a percent or
-    /// centimetres for 0.01, kilohertz for 1000).
-    Times(f64),
+    /// Scaled, as the widget's function converts it before sending:
+    /// `radius_cm / 100.0` (centimetres), `cutoff_khz * 1000.0`
+    /// (kilohertz). The conversion must be written so, once, in that
+    /// function, and the factor is read from it ([`scale_factor`]): a
+    /// widget that converts otherwise fails rather than being read with a
+    /// factor it no longer applies.
+    Scaled(&'static str),
     /// In octaves: the option's value is two to the widget's.
     Octaves,
 }
@@ -1567,7 +1571,9 @@ impl Unit {
     fn to_option(self, value: f64) -> f64 {
         match self {
             Self::Same => value,
-            Self::Times(factor) => value * factor,
+            Self::Scaled(conversion) => {
+                value * scale_factor(conversion).expect("checked by read_bounds")
+            }
             Self::Octaves => value.exp2(),
         }
     }
@@ -1766,7 +1772,7 @@ const UI_ROWS: &[UiRow] = &[
         "panels/room.rs",
         "room_ratio_center_blend",
         "slider.double_clicked() || value.double_clicked()",
-        Unit::Times(0.01),
+        Unit::Scaled("percent / 100.0"),
     ),
     widget(
         "panels/audio.rs",
@@ -1777,7 +1783,7 @@ const UI_ROWS: &[UiRow] = &[
         "panels/binaural.rs",
         "binaural_head_radius_m",
         "cmd::control_binaural_head_radius(",
-        Unit::Times(0.01),
+        Unit::Scaled("radius_cm / 100.0"),
     ),
     widget(
         "panels/binaural.rs",
@@ -1823,7 +1829,7 @@ const UI_ROWS: &[UiRow] = &[
         "panels/binaural.rs",
         "reflections_wall_cutoff_hz",
         "cmd::control_binaural_reflections_wall_cutoff(",
-        Unit::Times(1000.0),
+        Unit::Scaled("cutoff_khz * 1000.0"),
     ),
     widget(
         "panels/binaural.rs",
@@ -1872,7 +1878,7 @@ const UI_ROWS: &[UiRow] = &[
         "panels/drc.rs",
         "drc_weight",
         "engine::control_drc_weight(",
-        Unit::Times(0.01),
+        Unit::Scaled("percent / 100.0"),
     ),
     widget(
         "panels/drc.rs",
@@ -3130,6 +3136,18 @@ fn read_bounds(
         .into_iter()
         .find(|f| f.body.contains(&at))
         .ok_or_else(|| format!("{path}: the anchor {anchor:?} is outside any function"))?;
+    if let Unit::Scaled(conversion) = unit {
+        scale_factor(conversion).map_err(|e| format!("UI_ROWS, `{}`: {e}", row.key))?;
+        let body = &scanned.code[function.body.clone()];
+        let n = word_positions(body, conversion).count();
+        if n != 1 {
+            return Err(format!(
+                "{path}: `{}` converts its widget's value with {conversion:?}, which \
+                 `{}` writes {n} times, not once: the widget may scale it otherwise",
+                row.key, function.name
+            ));
+        }
+    }
     let from = function.body.start.max(at.saturating_sub(WIDGET_REACH));
     let [(lo_text, lo), (hi_text, hi)] = last_range(&scanned.code, from, at).ok_or_else(|| {
         format!(
@@ -3163,6 +3181,26 @@ fn read_bounds(
         (None, false) => return Err(not_literal(&lo_text)),
     };
     Ok((lo, unit.to_option(hi)))
+}
+
+/// The factor a [`Unit::Scaled`] conversion applies: `x / 100.0` is 0.01,
+/// `x * 1000.0` is 1000.
+fn scale_factor(conversion: &str) -> Result<f64, String> {
+    let (by, divide) = match (conversion.rsplit_once(" / "), conversion.rsplit_once(" * ")) {
+        (Some((_, by)), None) => (by, true),
+        (None, Some((_, by))) => (by, false),
+        _ => {
+            return Err(format!(
+                "the conversion {conversion:?} is not `value / n` or `value * n`"
+            ));
+        }
+    };
+    match parse_number(by) {
+        Some(n) if n != 0.0 && n.is_finite() => Ok(if divide { 1.0 / n } else { n }),
+        _ => Err(format!(
+            "the conversion {conversion:?} does not scale by a literal"
+        )),
+    }
 }
 
 /// Whether two bounds are the same. Two whole numbers (counts, indices,
@@ -3268,6 +3306,61 @@ fn rows(&mut self, ui: &mut Ui) {
         widget_ok(&elsewhere).is_err(),
         "range taken in another scope"
     );
+}
+
+/// A scaled row is read with the factor its widget's function applies, and
+/// fails when that function converts otherwise (#1093's review, remark 7:
+/// a divisor of 1000 for 100, a multiplier of 100 for 1000).
+#[test]
+fn scaled_rows_read_the_conversion_their_widget_applies() {
+    assert_eq!(scale_factor("radius_cm / 100.0"), Ok(0.01));
+    assert_eq!(scale_factor("cutoff_khz * 1000.0"), Ok(1000.0));
+    assert!(scale_factor("radius_cm").is_err());
+    assert!(scale_factor("radius_cm / scale").is_err());
+    assert!(scale_factor("radius_cm / 0.0").is_err());
+
+    const UI: &str = r#"
+fn draw(&mut self, ui: &mut Ui) {
+    let mut radius_cm = (self.radius * 100.0) as f32;
+    if slider(ui, &mut radius_cm, 5.0..=15.0) {
+        cmd::control_radius(&self.host, radius_cm / 100.0);
+    }
+}
+fn other(&mut self) {
+    let x = radius_cm / 100.0;
+}"#;
+    let read = |ui: &str, conversion: &'static str| {
+        let files: BTreeMap<String, Scanned> =
+            [(format!("{STUDIO_UI}/panels/fixture.rs"), scan(ui))].into();
+        let row = widget_in(
+            "panels/fixture.rs",
+            "radius_m",
+            "cmd::control_radius(",
+            Unit::Scaled(conversion),
+        );
+        read_bounds(&row, &files)
+    };
+    let (lo, hi) = read(UI, "radius_cm / 100.0").unwrap();
+    assert!(same(lo.unwrap(), 0.05) && same(hi, 0.15), "{lo:?} {hi}");
+    // The widget's function divides by 1000: the row's conversion is gone.
+    let thousand = UI.replace(
+        "cmd::control_radius(&self.host, radius_cm / 100.0)",
+        "cmd::control_radius(&self.host, radius_cm / 1000.0)",
+    );
+    assert!(read(&thousand, "radius_cm / 100.0").is_err());
+    // Multiplied where the row divides.
+    let multiplied = UI.replace(
+        "cmd::control_radius(&self.host, radius_cm / 100.0)",
+        "cmd::control_radius(&self.host, radius_cm * 100.0)",
+    );
+    assert!(read(&multiplied, "radius_cm / 100.0").is_err());
+    // Converted twice in the widget's function: which one is sent is not
+    // read.
+    let twice = UI.replace(
+        "    if slider(",
+        "    let shown = radius_cm / 100.0;\n    if slider(",
+    );
+    assert!(read(&twice, "radius_cm / 100.0").is_err());
 }
 
 #[test]
