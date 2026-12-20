@@ -552,3 +552,103 @@ fn a_cli_save_never_writes_a_room_that_is_no_length() {
     }
     assert!(failed.is_empty(), "\n{}", failed.join("\n"));
 }
+
+/// A CLI save writes only a room the run can play. A room ratio that
+/// overflows or does not parse fails the save (the renderer would refuse
+/// to start on it) and leaves the file as it was, whatever the room flags
+/// beside it, unless a `--room-ratio` flag replaces it. A rear, lower or
+/// centre blend that is no number, which a load reads as absent, is not
+/// written back next to the ratio keys the save keeps.
+#[test]
+fn a_cli_save_writes_only_a_room_the_run_can_play() {
+    let files = files("orender-cli-room-unplayable");
+    let unplayable = [
+        ("overflowing length", "1,1e39,1"),
+        ("overflowing width", "1e39,2,1"),
+        ("length that does not parse", "1,abc,1"),
+        ("two parts", "1,2"),
+    ];
+    let mut failed = Vec::new();
+    for (what, ratio) in unplayable {
+        let room = RenderConfig {
+            room_ratio: Some(ratio.into()),
+            room_scale_m: Some(4.0),
+            ..Default::default()
+        };
+        let refused: [&[&str]; 4] = [
+            &[],
+            &["--room-ratio-rear", "2"],
+            &["--room-ratio-lower", "0.25"],
+            &["--master-gain", "-3"],
+        ];
+        for flags in refused {
+            for source in SOURCES {
+                let cell = format!("{what} × {flags:?} × {source}");
+                files.write(room.clone(), source);
+                let before = std::fs::read_to_string(&files.path).unwrap();
+                match files.save_and_restart(source, flags) {
+                    Ok(restarts) => failed.push(format!(
+                        "{cell}: saved, writes {:?}",
+                        restarts.written.room_ratio
+                    )),
+                    Err(e) if !format!("{e:#}").contains("room") => {
+                        failed.push(format!("{cell}: refused without naming the room: {e:#}"))
+                    }
+                    Err(_) => {}
+                }
+                if std::fs::read_to_string(&files.path).unwrap() != before {
+                    failed.push(format!("{cell}: the file changed"));
+                }
+            }
+        }
+        // A room flag that replaces the ratio is a room the run plays.
+        for source in SOURCES {
+            files.write(room.clone(), source);
+            if let Err(e) = files.save_and_restart(source, &["--room-ratio", "2,3,1"]) {
+                failed.push(format!("{what} × --room-ratio × {source}: {e:#}"));
+            }
+        }
+    }
+
+    let no_number = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+    for value in no_number {
+        let room = RenderConfig {
+            room_ratio: Some("2,3,1".into()),
+            room_ratio_rear: Some(value),
+            room_ratio_lower: Some(value),
+            room_ratio_center_blend: Some(value),
+            room_scale_m: Some(4.0),
+            ..Default::default()
+        };
+        let flags: [&[&str]; 3] = [&[], &["--room-ratio-rear", "2"], &["--master-gain", "-3"]];
+        for flags in flags {
+            for source in SOURCES {
+                let cell = format!("{value} × {flags:?} × {source}");
+                files.write(room.clone(), source);
+                let restarts = match files.save_and_restart(source, flags) {
+                    Ok(restarts) => restarts,
+                    Err(e) => {
+                        failed.push(format!("{cell}: save failed: {e:#}"));
+                        continue;
+                    }
+                };
+                let w = &restarts.written;
+                let kept = [
+                    w.room_ratio_rear,
+                    w.room_ratio_lower,
+                    w.room_ratio_center_blend,
+                ];
+                if kept.iter().flatten().any(|v| !v.is_finite()) {
+                    failed.push(format!("{cell}: writes {kept:?}"));
+                }
+                if !same(restarts.cli, restarts.run) {
+                    failed.push(format!(
+                        "{cell}: restarts on {:?}, the run played {:?}",
+                        restarts.cli, restarts.run
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+}

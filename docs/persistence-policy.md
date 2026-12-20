@@ -126,13 +126,17 @@ is no length or not above 0 is ignored, so the layout keeps its own radius),
 an extent in metres that is no length reads as absent and one beyond 100 km
 is lowered to it, and every room ratio lies within the bounds the room
 options take (0.01 to 100; a `room_ratio` part that is no number makes the
-config malformed, so a start or a profile switch on it is refused, as on any
-other malformed ratio; a rear, lower or centre blend that is no number reads
-as absent). The live writers store the room, in metres rounded to the
+config malformed, as any other malformed ratio: a start on it is refused,
+and so are a profile switch, a reload in place and a standby resume,
+before they change anything (the state a refused reload or resume keeps is
+marked unsaved); a rear, lower or centre blend that is no number reads as
+absent). The live writers store the room, in metres rounded to the
 micrometre or in ratios, against the layout radius brought within the same
 bounds (a section without a scale on a layout wider than 1 km reloads at
-1 km), and `--save-config` drops a room length or scale the
-file held that is no length.
+1 km). `--save-config` drops a room length, scale, rear, lower or centre
+blend the file held that is no number, and refuses to write a room the run
+cannot play (a malformed `room_ratio`, whatever flags come with it, unless a
+`--room-ratio` replaces it), leaving the file as it was.
 
 A config read differently than it is written — one from before
 `render.evaluation_grid`, migrated when the bridges load

@@ -91,10 +91,22 @@ restart-required behaviour elsewhere.
 ## Switching semantics
 
 `switch(new_name)` on the control thread. Switching to the already-active
-name is a strict no-op (state re-broadcast only), and the target profile's
-layout is preflighted first: a profile whose `speaker_layout` file no longer
-loads refuses the switch outright instead of half-applying its parameters on
-the previous layout.
+name is a strict no-op (state re-broadcast only), and the target profile is
+preflighted first: a profile whose `speaker_layout` file no longer loads, or
+whose room or distance model the engine cannot take (a `room_ratio` that
+overflows or does not parse, an unknown distance model), refuses the switch
+outright, before anything is saved or committed, instead of half-applying
+its parameters on the previous layout. A reload in place (an embedded
+host, which cannot restart) and a standby resume check the section they
+read the same way: on one the engine cannot take they keep the layout,
+live parameters, profile list and load status it ran, mark that state
+unsaved (it is no longer the file's), and say why on
+`/state/config/save_error`. A refused resume does not keep the handed-over
+state for a later start either. The checks are the layout and the room and
+distance model a build needs; an evaluation grid only the topology rebuild
+refuses surfaces through the rebuild's error. The CLI reloads by
+restarting on the file, which a start checks as it always has: one it
+cannot start on ends the run.
 
 1. **Unsaved edits** of the outgoing profile are discarded: a profile
    operation never saves behind the user's back

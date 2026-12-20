@@ -320,6 +320,21 @@ pub(super) fn effective_to_config(
     // The other renderer flags over the file's values — the same effective
     // config the run builds its renderer from.
     apply_explicit_renderer_args(&mut render, args, sources);
+    // The room the run plays. One the renderer refuses to start on (a ratio
+    // that overflows or does not parse) is not saved, whichever flags came
+    // with it: only a `--room-ratio` that replaces it makes it playable.
+    let played_room = renderer::config_fields::room::resolve(&render).map_err(|e| {
+        anyhow::anyhow!("config not saved: the room is not one the renderer can play: {e}")
+    })?;
+    // A rear, lower or centre blend that is no number reads as absent: it
+    // is not written back.
+    for value in [
+        &mut render.room_ratio_rear,
+        &mut render.room_ratio_lower,
+        &mut render.room_ratio_center_blend,
+    ] {
+        *value = value.filter(|value| value.is_finite());
+    }
     if !room_flag {
         if room_in_metres.0.is_some() {
             // As stored: the ratio keys were derived from these metres at
@@ -338,18 +353,18 @@ pub(super) fn effective_to_config(
     } else if let Some(scale) = file_scale {
         // Bounded ratios at a bounded scale: finite lengths.
         let metres = |ratio: f32| Some(renderer::config_fields::room::metres(ratio, scale));
-        match renderer::config_fields::room::resolve(&render) {
-            Ok(room) if (room.ratio[0] - 1.0).abs() <= 1e-6 => {
-                render.room_width_m = metres(room.ratio[0] * 2.0);
-                render.room_front_m = metres(room.ratio[1]);
-                render.room_height_m = metres(room.ratio[2]);
-                render.room_rear_m = metres(room.rear);
-                render.room_lower_m = metres(room.lower);
-                render.room_ratio = None;
-                render.room_ratio_rear = None;
-                render.room_ratio_lower = None;
-                render.room_scale_m = None;
-            }
+        let room = played_room;
+        if (room.ratio[0] - 1.0).abs() <= 1e-6 {
+            render.room_width_m = metres(room.ratio[0] * 2.0);
+            render.room_front_m = metres(room.ratio[1]);
+            render.room_height_m = metres(room.ratio[2]);
+            render.room_rear_m = metres(room.rear);
+            render.room_lower_m = metres(room.lower);
+            render.room_ratio = None;
+            render.room_ratio_rear = None;
+            render.room_ratio_lower = None;
+            render.room_scale_m = None;
+        } else {
             // Metres hold a width of 1 (the width is the scale): a room
             // edited to another width keeps its ratio keys, which the run
             // played. In metres it would load at another radius with other
@@ -357,7 +372,7 @@ pub(super) fn effective_to_config(
             // measured in ratio units). Its scale is stored next to the
             // ratios, so the next start plays it on whichever layout it
             // resolves.
-            _ => render.room_scale_m = Some(scale),
+            render.room_scale_m = Some(scale);
         }
     }
     if render.room_ratio.as_deref() == Some(DEFAULT_ROOM_RATIO) {
